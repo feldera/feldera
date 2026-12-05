@@ -5,7 +5,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
-import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.expression.DBSPFieldExpression;
 import org.dbsp.util.Linq;
 
 /** Rewrites closures to use fresh parameter objects with the same names and types. */
@@ -26,8 +26,17 @@ public class FreshenParameters extends InnerRewriteVisitor {
     }
 
     @Override
-    public VisitDecision preorder(DBSPType type) {
+    public VisitDecision preorder(DBSPFieldExpression field) {
+        this.push(field);
+        var tuple = this.transform(field.expression);
+        this.pop(field);
+        this.map(field, tuple.field(field.getNode(), field.fieldNo));
         return VisitDecision.STOP;
+    }
+
+    @Override
+    protected boolean rewritesTypes() {
+        return false;
     }
 
     /** Freshen the parameters of the closures nested inside 'expression'; if the

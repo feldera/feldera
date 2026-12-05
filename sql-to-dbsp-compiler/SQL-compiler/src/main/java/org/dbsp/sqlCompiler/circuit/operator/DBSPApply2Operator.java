@@ -20,10 +20,10 @@ import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
  * which applies an arbitrary function to its 2 inputs.
  * The inputs and outputs cannot be Z-sets or indexed Z-sets.
  * The comments from {@link DBSPApplyOperator} apply to this operator as well. */
-public final class DBSPApply2Operator extends DBSPBinaryOperator implements ILinear {
+public final class DBSPApply2Operator extends DBSPBinaryOperator implements ILinear, IPrimitive {
     public DBSPApply2Operator(CalciteRelNode node, DBSPClosureExpression function,
                               OutputPort left, OutputPort right) {
-        super(node, "apply2", function, function.getResultType(), false, left, right);
+        super(node, "apply2", function, function.getResultType(), left, right);
         Utilities.enforce(function.parameters.length == 2,
                 () -> "Expected 2 parameters for function " + function);
         DBSPType param0Type = function.parameters[0].getType().deref();

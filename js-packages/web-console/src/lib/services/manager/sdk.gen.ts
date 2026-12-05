@@ -80,13 +80,13 @@ import type {
   GetPipelineCircuitJsonProfileData,
   GetPipelineCircuitJsonProfileErrors,
   GetPipelineCircuitJsonProfileResponses,
-  GetPipelineCircuitProfileData,
-  GetPipelineCircuitProfileErrors,
-  GetPipelineCircuitProfileResponses,
   GetPipelineData,
   GetPipelineDataflowGraphData,
   GetPipelineDataflowGraphErrors,
   GetPipelineDataflowGraphResponses,
+  GetPipelineDeploymentData,
+  GetPipelineDeploymentErrors,
+  GetPipelineDeploymentResponses,
   GetPipelineErrors,
   GetPipelineEventData,
   GetPipelineEventErrors,
@@ -544,11 +544,7 @@ export const getConfigSession = <ThrowOnError extends boolean = true>(
  *
  * Required role: `read` or higher.
  *
- * Retrieve the metrics of all running pipelines belonging to this tenant.
- *
- * The metrics are collected by making individual HTTP requests to `/metrics`
- * endpoint of each pipeline, of which only successful responses are included
- * in the returned list.
+ * Retrieve the metrics of all pipelines belonging to this tenant.
  */
 export const getMetrics = <ThrowOnError extends boolean = true>(
   options?: Options<GetMetricsData, ThrowOnError>
@@ -733,6 +729,10 @@ export const getPipeline = <ThrowOnError extends boolean = true>(
  * Required role: `write` or higher.
  *
  * Partially update a pipeline.
+ *
+ * A `deployment_config` changes the CPU, memory, storage, and volume attributes class of a
+ * running pipeline in place (experimental, enabled by `--enable-pipeline-resize`). It cannot be
+ * combined with other fields.
  */
 export const patchPipeline = <ThrowOnError extends boolean = true>(
   options: Options<PatchPipelineData, ThrowOnError>
@@ -1004,33 +1004,6 @@ export const getPipelineCircuitJsonProfile = <ThrowOnError extends boolean = tru
   })
 
 /**
- * Get Performance Profile
- *
- * Required role: `read` or higher.
- *
- * Retrieve the circuit performance profile of a running or paused pipeline.
- */
-export const getPipelineCircuitProfile = <ThrowOnError extends boolean = true>(
-  options: Options<GetPipelineCircuitProfileData, ThrowOnError>
-): RequestResult<
-  GetPipelineCircuitProfileResponses,
-  GetPipelineCircuitProfileErrors,
-  ThrowOnError,
-  'data'
-> =>
-  (options.client ?? client).get<
-    GetPipelineCircuitProfileResponses,
-    GetPipelineCircuitProfileErrors,
-    ThrowOnError,
-    'data'
-  >({
-    responseStyle: 'data',
-    security: [{ scheme: 'bearer', type: 'http' }],
-    url: '/v0/pipelines/{pipeline_name}/circuit_profile',
-    ...options
-  })
-
-/**
  * Clear Storage
  *
  * Required role: `write` or higher.
@@ -1165,6 +1138,40 @@ export const getPipelineDataflowGraph = <ThrowOnError extends boolean = true>(
     responseStyle: 'data',
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/v0/pipelines/{pipeline_name}/dataflow_graph',
+    ...options
+  })
+
+/**
+ * Get Pipeline Deployment
+ *
+ * Required role: `read` or higher.
+ *
+ * Desired versus current CPU, memory, and storage per host, and the state of each change.
+ * The pipeline's `deployment_status` is the lifecycle Feldera wants; this endpoint is what
+ * exists in the runner's platform (for example Kubernetes) now.
+ *
+ * `state` values follow Kubernetes
+ * [kstatus](https://github.com/kubernetes-sigs/cli-utils/blob/master/pkg/kstatus/README.md):
+ * `Current`, `InProgress`, `Failed`, `Terminating`, `NotFound`, and `Unknown`. `status.state`
+ * summarizes `status.hosts`. Runners that do not observe their resources return the spec only.
+ */
+export const getPipelineDeployment = <ThrowOnError extends boolean = true>(
+  options: Options<GetPipelineDeploymentData, ThrowOnError>
+): RequestResult<
+  GetPipelineDeploymentResponses,
+  GetPipelineDeploymentErrors,
+  ThrowOnError,
+  'data'
+> =>
+  (options.client ?? client).get<
+    GetPipelineDeploymentResponses,
+    GetPipelineDeploymentErrors,
+    ThrowOnError,
+    'data'
+  >({
+    responseStyle: 'data',
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/v0/pipelines/{pipeline_name}/deployment',
     ...options
   })
 
@@ -1393,10 +1400,15 @@ export const httpInput = <ThrowOnError extends boolean = true>(
  *
  * Retrieve logs of a pipeline as a stream.
  *
+ * Error lines can contain record values, for example the input of a parse error.
+ *
  * The logs stream catches up to the extent of the internally configured per-pipeline
  * circular logs buffer (limited to a certain byte size and number of lines, whichever
  * is reached first). After the catch-up, new lines are pushed whenever they become
  * available.
+ *
+ * Pass `follow=false` to receive only the retained buffer: the response then ends instead
+ * of waiting for new lines. It cannot be combined with `cursor`.
  *
  * It is possible for the logs stream to end prematurely due to the API server temporarily losing
  * connection to the runner. In this case, it is needed to issue again a new request to this
@@ -1466,7 +1478,7 @@ export const getPipelineLogs = <ThrowOnError extends boolean = true>(
  *
  * Required role: `read` or higher.
  *
- * Retrieve the metrics of a running or paused pipeline.
+ * Retrieve the metrics of a pipeline.
  */
 export const getPipelineMetrics = <ThrowOnError extends boolean = true>(
   options: Options<GetPipelineMetricsData, ThrowOnError>
@@ -1592,7 +1604,8 @@ export const postPipelineResume = <ThrowOnError extends boolean = true>(
  * Required role: `read` or higher.
  *
  * Retrieve the last samply profile of a pipeline, regardless of whether profiling is currently in progress.
- * If ?latest parameter is specified and Samply profile collection is in progress, returns HTTP 307 with Retry-After header.
+ * If ?latest parameter is specified and Samply profile collection is in progress, returns HTTP 204 with Retry-After header.
+ * If ?latest parameter is specified and no Samply profile was collected, returns HTTP 204 without Retry-After header.
  */
 export const getPipelineSamplyProfile = <ThrowOnError extends boolean = true>(
   options: Options<GetPipelineSamplyProfileData, ThrowOnError>
@@ -1795,6 +1808,14 @@ export const postPipelineStop = <ThrowOnError extends boolean = true>(
  * This endpoint collects various diagnostic data from the pipeline including
  * circuit profile, heap profile, metrics, logs, stats, and connector statistics,
  * and packages them into a single ZIP file for support purposes.
+ *
+ * The response starts before the data is collected, and has no
+ * `Content-Length`. When the bundle collects new data, its first entry,
+ * `collection_log.txt`, gets a line every 10 seconds until the collection is
+ * complete, so that the response is never idle for long. Data that the
+ * pipeline cannot supply is reported inside the bundle. A failure after the
+ * response started cuts the response short, so a client must check that the
+ * ZIP file is complete.
  */
 export const getPipelineSupportBundle = <ThrowOnError extends boolean = true>(
   options: Options<GetPipelineSupportBundleData, ThrowOnError>

@@ -1,6 +1,7 @@
 import invariant from 'tiny-invariant'
 import { match, P } from 'ts-pattern'
-import { getAuthConfig } from '$lib/services/pipelineManager'
+import { OIDC_CALLBACK_PATH } from '#lib/services/auth.ts'
+import { getAuthConfig } from '#lib/services/pipelineManager.ts'
 
 // import { decode } from '@auth/core/jwt'
 //
@@ -20,7 +21,7 @@ import type { StringMap } from '@axa-fr/oidc-client'
 //   Provider,
 //   TokenEndpointHandler
 // } from '@auth/sveltekit/providers'
-import { resolve } from '$lib/functions/svelte'
+import { resolve } from '#lib/functions/svelte.ts'
 
 // type AuthDetails =
 //   | {
@@ -219,8 +220,7 @@ export type OidcConfig = {
 
 type AuthConfig = { oidc: OidcConfig; logoutExtras?: Record<string, string> }
 
-const redirectUri =
-  'window' in globalThis ? window.location.origin + resolve(`/auth/callback/`) : ''
+const redirectUri = 'window' in globalThis ? window.location.origin + OIDC_CALLBACK_PATH : ''
 
 export const loadAuthConfig = async () => {
   const authConfig = await getAuthConfig()

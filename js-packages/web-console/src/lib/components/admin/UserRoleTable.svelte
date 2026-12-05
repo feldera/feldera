@@ -1,8 +1,8 @@
 <script lang="ts">
   import { asyncReadable } from '@square/svelte-store'
   import { Select } from 'common-ui'
-  import GenericDialog from '$lib/components/dialogs/GenericDialog.svelte'
-  import { useGlobalDialog } from '$lib/compositions/layout/useGlobalDialog.svelte'
+  import GenericDialog from '#lib/components/dialogs/GenericDialog.svelte'
+  import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
   import {
     addTenantUser,
     getAuthConfig,
@@ -10,7 +10,7 @@
     removeTenantUser,
     setTenantUserRole,
     type TenantUser
-  } from '$lib/services/pipelineManager'
+  } from '#lib/services/pipelineManager.ts'
 
   // Optional tenant (UUID/name): an owner viewing another tenant's members via
   // the admin page's per-tenant picker, without changing the global selection.
@@ -155,7 +155,7 @@
       </label>
       <label class="flex flex-col text-sm">
         <span class="text-surface-800-200">Role</span>
-        <Select bind:value={newRole} class="h-9 w-28">
+        <Select bind:value={newRole} class="w-28">
           <option value="read">read</option>
           <option value="write">write</option>
           <option value="admin">admin</option>
@@ -237,7 +237,7 @@
                 | 'write'
                 | 'admin'
             }}
-            class="h-9 w-28"
+            class="w-28"
             aria-label="Role for {labelOf(user)}"
           >
             <option value="read">read</option>

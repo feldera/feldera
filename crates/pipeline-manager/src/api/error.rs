@@ -1,3 +1,4 @@
+use crate::db::types::program::RUST_UDFS_NOT_ALLOWED;
 use actix_web::{HttpResponse, ResponseError, body::BoxBody, http::StatusCode};
 use feldera_types::error::{DetailedError, ErrorResponse};
 use serde::Serialize;
@@ -14,7 +15,6 @@ pub enum ApiError {
     // very likely already not be matched if it misses a URL-encoded parameter.
     MissingUrlEncodedParam { param: &'static str },
     InvalidUuidParam { value: String, error: String },
-    InvalidNameParam { value: String, error: String },
     InvalidChecksumParam { value: String, error: String },
     InvalidVersionParam { value: String, error: String },
     InvalidLogCursorParam { value: String, error: String },
@@ -35,6 +35,8 @@ pub enum ApiError {
     InvalidNewProgramSql { error: String },
     NewProgramCompilationFailed { error: String },
     BootstrapNotAllowed { error: String },
+    RustUdfsNotAllowed,
+    JsonBodyTooLarge { error: String },
 }
 
 impl DetailedError for ApiError {
@@ -42,7 +44,6 @@ impl DetailedError for ApiError {
         match self {
             Self::MissingUrlEncodedParam { .. } => Cow::from("MissingUrlEncodedParam"),
             Self::InvalidUuidParam { .. } => Cow::from("InvalidUuidParam"),
-            Self::InvalidNameParam { .. } => Cow::from("InvalidNameParam"),
             Self::InvalidChecksumParam { .. } => Cow::from("InvalidChecksumParam"),
             Self::InvalidVersionParam { .. } => Cow::from("InvalidVersionParam"),
             Self::InvalidLogCursorParam { .. } => Cow::from("InvalidLogCursorParam"),
@@ -65,6 +66,8 @@ impl DetailedError for ApiError {
             Self::InvalidNewProgramSql { .. } => Cow::from("InvalidNewProgramSql"),
             Self::NewProgramCompilationFailed { .. } => Cow::from("NewProgramCompilationFailed"),
             Self::BootstrapNotAllowed { .. } => Cow::from("BootstrapNotAllowed"),
+            Self::RustUdfsNotAllowed => Cow::from("RustUdfsNotAllowed"),
+            Self::JsonBodyTooLarge { .. } => Cow::from("JsonBodyTooLarge"),
         }
     }
 }
@@ -77,9 +80,6 @@ impl Display for ApiError {
             }
             Self::InvalidUuidParam { value, error } => {
                 write!(f, "Invalid UUID string '{value}': {error}")
-            }
-            Self::InvalidNameParam { value, error } => {
-                write!(f, "Invalid name string '{value}': {error}")
             }
             Self::InvalidChecksumParam { value, error } => {
                 write!(f, "Invalid checksum string '{value}': {error}")
@@ -163,6 +163,13 @@ impl Display for ApiError {
             Self::BootstrapNotAllowed { error } => {
                 write!(f, "The requested change cannot be bootstrapped: {error}")
             }
+            Self::RustUdfsNotAllowed => write!(f, "{RUST_UDFS_NOT_ALLOWED}"),
+            Self::JsonBodyTooLarge { error } => {
+                write!(
+                    f,
+                    "{error} Raise the limit with --max-json-body-bytes or FELDERA_MAX_JSON_BODY_BYTES."
+                )
+            }
         }
     }
 }
@@ -180,7 +187,6 @@ impl ResponseError for ApiError {
         match self {
             Self::MissingUrlEncodedParam { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidUuidParam { .. } => StatusCode::BAD_REQUEST,
-            Self::InvalidNameParam { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidChecksumParam { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidVersionParam { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidLogCursorParam { .. } => StatusCode::BAD_REQUEST,
@@ -201,6 +207,8 @@ impl ResponseError for ApiError {
             Self::InvalidNewProgramSql { .. } => StatusCode::BAD_REQUEST,
             Self::NewProgramCompilationFailed { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BootstrapNotAllowed { .. } => StatusCode::BAD_REQUEST,
+            Self::RustUdfsNotAllowed => StatusCode::BAD_REQUEST,
+            Self::JsonBodyTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         }
     }
 

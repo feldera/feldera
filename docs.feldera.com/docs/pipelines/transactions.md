@@ -58,7 +58,7 @@ Use the [`start_transaction`](/api/begin-transaction) API to start a transaction
     ```shell
     $ curl -X POST 'http://localhost:8080/v0/pipelines/my_pipeline/start_transaction'
 
-    {"transaction_id":1}
+    {"transaction_id":1,"incarnation_uuid":"019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b"}
     ```
     </TabItem>
 
@@ -75,6 +75,7 @@ Use the [`start_transaction`](/api/begin-transaction) API to start a transaction
     $ fda start-transaction my_pipeline
 
     Transaction started successfully with ID: 1
+    Pipeline incarnation UUID: 019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b
     ```
     </TabItem>
 </Tabs>
@@ -106,7 +107,7 @@ commit the transaction using the [`commit_transaction`](/api/commit-transaction)
 
     <TabItem value="fda" label="fda CLI">
     ```shell
-    $ fda commit-transaction my_pipeline
+    $ fda commit-transaction my_pipeline --tid 1 --incarnation-uuid 019a2b3c-4d5e-7f60-8a9b-0c1d2e3f4a5b
 
     Transaction committed successfully.
     ```
@@ -115,6 +116,24 @@ commit the transaction using the [`commit_transaction`](/api/commit-transaction)
 
 * The `commit_transaction` REST API initiates the commit. The commit can take some time and complete later.
   Use the [`/stats` endpoint](#monitoring-transaction-status) to monitor transaction status.
+
+* Before the commit starts, the pipeline ingests the input that its input connectors received
+  before `commit_transaction`. Thus, the transaction can also include some input that arrives
+  after `commit_transaction`, until the commit starts. During the synchronization phase of
+  [concurrent bootstrapping](/pipelines/modifying#concurrent-bootstrapping), which pauses input
+  ingestion, the commit starts without the input that is still queued. A
+  [paused](/tutorials/testing#pausing-a-pipeline) pipeline still ingests this input, so that the
+  commit can finish.
+
+* The optional `transaction_id` query parameter, as in `commit_transaction?transaction_id=42`, names the
+  transaction that `start_transaction` returned. The pipeline then commits only that transaction. If the
+  last `commit_transaction` request already committed it, the request succeeds without doing anything, so
+  it is safe to retry. The Python SDK and `fda` CLI always send it.
+
+* The optional `incarnation_uuid` query parameter names the `incarnation_uuid` that `start_transaction`
+  returned. Transaction IDs start again when the pipeline restarts, so after a restart another transaction
+  can have the same ID. If the pipeline restarted, the request fails with error code
+  `IncarnationUuidMismatch` instead. The Python SDK's `start_transaction_response` returns both values.
 
 * The Python SDK and `fda` CLI provide both blocking and non-blocking variants of the commit operation.
   The blocking variant waits until the commit is complete before returning control to the caller.
@@ -178,6 +197,50 @@ Transaction status is also available through [metrics](/operations/metrics.md#tr
     </TabItem>
 </Tabs>
 
+### Commit at known input offsets
+
+To commit a transaction once an input connector has taken in its input up to
+known offsets, watch the connector's
+[circuit input frontier](/pipelines/latency#circuit-input-frontier).  Unlike
+the completed frontier, it moves while the transaction is open, as the circuit
+takes in input that the commit will include.
+
+For example, a pipeline backfills a table from a lakehouse snapshot, then
+continues from a Kafka topic whose messages overlap the snapshot.  While the
+pipeline replays the overlap, the table goes back to older values for a short
+time.  To hide this, start a transaction before the pipeline reads any input,
+and commit it once the Kafka connector has taken in every message up to each
+partition's high watermark at start.  The topic's latest messages at start
+are newer than the snapshot, so once the transaction includes them, the
+committed state has no older values.
+
+In the Kafka connector's frontier, `end` is the next offset to read in each
+partition, so `end` at or past a partition's high watermark means that the
+transaction includes the partition's last message at start.  A connector that
+is not [distributed](/connectors#distributed) lists its partitions in order:
+
+```python
+import time
+
+# The high watermark of each partition when the pipeline starts, for example
+# from `confluent_kafka.Consumer.get_watermark_offsets`.
+targets = [high_watermark(topic, partition) for partition in sorted(partitions)]
+
+pipeline.start_paused()
+transaction_id = pipeline.start_transaction()
+pipeline.resume()
+while True:
+    status = pipeline.input_connector_stats("my_table", "kafka_cdc")
+    frontier = status.circuit_input_frontier
+    if frontier is not None and all(
+        offsets["end"] >= target
+        for offsets, target in zip(frontier.metadata["offsets"], targets)
+    ):
+        break
+    time.sleep(0.5)
+pipeline.commit_transaction(transaction_id, wait=True)
+```
+
 ## Automatic Transaction Orchestration
 
 In addition to initiating transactions programmatically via the API, certain input connectors can also be configured to initiate transactions automatically.
@@ -200,12 +263,21 @@ In this case, Feldera automatically combines these individual transaction reques
 For example, if several connectors performing backfill are configured to use transactions, their operations will be merged into one composite transaction, effectively
 equivalent to initiating a single transaction through the REST API that ingests all historical inputs together.
 
+If a connector is [paused](/connectors/orchestration#input-connectors) before it commits its
+part of a transaction, the transaction stays open until the connector is
+started again and commits.  Until then, the pipeline produces no output
+and takes no checkpoints.  The pipeline logs a warning while a paused
+connector holds a transaction open.  If a connector fails, or is
+removed, before it commits its part, its part commits with the input
+that it had already sent.
+
 ### Supported Connectors
 
 The following input connectors support automatic transaction
 orchestration:
 
-- Delta Lake (see [Delta Lake transactions])
+- Delta Lake (see [Delta Lake transactions]).  This connector starts
+  transactions by default.
 - Data generator (see [Datagen input connector config parameters])
 
 [Delta Lake transactions]: /connectors/sources/delta#transactions

@@ -8,7 +8,6 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.FindUnboundedState;
 import org.junit.Assert;
 import org.junit.Test;
 
-
 /** Tests for the {@link FindUnboundedState#WARNING} warnings.
  * Only incremental circuits contain the garbage collection operators that bound state,
  * so these tests compile incrementally, like the pipeline manager does. */
@@ -68,6 +67,12 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
 
     // ---- Programs that must not produce warnings ----
 
+    /** Issue 7086: deduplication of a CDC stream bounds all of its state. */
+    @Test
+    public void deduplicationIsBounded() {
+        this.assertNoUnboundedStateWarnings(DeduplicationIncrementalTests.DEDUP);
+    }
+
     /** A view with an 'emit_final' builds a Window operator. */
     @Test
     public void emitFinalWaterlineBound() {
@@ -91,6 +96,20 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
     }
 
     @Test
+    public void nonIncrementalProgram() {
+        // The compiler reports unbounded state only for incremental circuits: the program
+        // of tableLateness gives no warning when the compilation is not incremental
+        CompilerOptions options = this.testOptions();
+        options.languageOptions.incrementalize = false;
+        DBSPCompiler compiler = new DBSPCompiler(options);
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE orders(id INT, customer INT, ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR);
+                """ + UNBOUNDED_JOIN);
+        compiler.getFinalCircuit(false);
+        this.assertUnboundedStateWarnings(compiler, "");
+    }
+
+    @Test
     public void silenced() {
         this.assertNoUnboundedStateWarnings("""
                 SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON;
@@ -107,6 +126,24 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
                 CREATE VIEW V AS
                 SELECT CAST(ts AS DATE) AS d, COUNT(*) AS c, MAX(x) AS m
                 FROM T GROUP BY CAST(ts AS DATE);""");
+    }
+
+    @Test
+    public void groupBySafeCastThatCannotFail() {
+        // A SAFE_CAST from INT to BIGINT never returns NULL, so it is monotone like a CAST
+        this.assertNoUnboundedStateWarnings("""
+                CREATE TABLE T(ts INT NOT NULL LATENESS 10, x INT NOT NULL);
+                CREATE VIEW V AS SELECT SAFE_CAST(ts AS BIGINT) AS g, SUM(x) AS s
+                FROM T GROUP BY SAFE_CAST(ts AS BIGINT);""");
+    }
+
+    @Test
+    public void groupByHourOfTime() {
+        // EXTRACT(HOUR) of a TIME is monotone, so the aggregate keeps only the recent groups
+        this.assertNoUnboundedStateWarnings("""
+                CREATE TABLE T(t TIME NOT NULL LATENESS INTERVAL 1 HOUR, x INT NOT NULL);
+                CREATE VIEW V AS SELECT EXTRACT(HOUR FROM t) AS h, SUM(x) AS s
+                FROM T GROUP BY EXTRACT(HOUR FROM t);""");
     }
 
     @Test
@@ -207,6 +244,25 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
         this.assertUnboundedStateWarnings("""
                 CREATE TABLE orders(id INT, customer INT, ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR);
                 """ + UNBOUNDED_JOIN, JOIN_WARNING);
+    }
+
+    @Test
+    public void groupBySafeCastThatCanFail() {
+        // A SAFE_CAST from BIGINT to INT returns NULL below and above the INT range, so it
+        // is not monotone for either position of NULL in the order
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts BIGINT NOT NULL LATENESS 10, x INT NOT NULL);
+                CREATE VIEW V AS SELECT SAFE_CAST(ts AS INT) AS g, SUM(x) AS s
+                FROM T GROUP BY SAFE_CAST(ts AS INT);""",
+                """
+                (no input file): Unbounded state
+                (no input file):2:52: warning: Unbounded state: The state of an aggregate in the code implementing view 'v' may grow without bound
+                    2|CREATE VIEW V AS SELECT SAFE_CAST(ts AS INT) AS g, SUM(x) AS s
+                                                                         ^^^^^^
+                    3|FROM T GROUP BY SAFE_CAST(ts AS INT);
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
     }
 
     @Test
@@ -461,9 +517,10 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
                     5|SELECT c.region, COUNT(*) AS cnt FROM recent e JOIN customers c ON e.customer = c.region_id GROUP BY c.region;
                                                                                          ^^^^^^^^^^^^^^^^^^^^^^^^
                 (no input file): Unbounded state
-                (no input file):4:1: warning: Unbounded state: The state of an aggregate in the code implementing view 'v' may grow without bound
+                (no input file):5:18: warning: Unbounded state: The state of an aggregate in the code implementing view 'v' may grow without bound
                     4|CREATE VIEW V AS
                     5|SELECT c.region, COUNT(*) AS cnt FROM recent e JOIN customers c ON e.customer = c.region_id GROUP BY c.region;
+                                       ^^^^^^^^
                 """);
     }
 
@@ -567,9 +624,10 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
                     5|SELECT c.region, COUNT(*) AS cnt FROM recent e JOIN customers c ON e.customer = c.id GROUP BY c.region;
                                                                                          ^^^^^^^^^^^^^^^^^
                 (no input file): Unbounded state
-                (no input file):4:1: warning: Unbounded state: The state of an aggregate in the code implementing view 'v' may grow without bound
+                (no input file):5:18: warning: Unbounded state: The state of an aggregate in the code implementing view 'v' may grow without bound
                     4|CREATE VIEW V AS
                     5|SELECT c.region, COUNT(*) AS cnt FROM recent e JOIN customers c ON e.customer = c.id GROUP BY c.region;
+                                       ^^^^^^^^
                 """);
     }
 
@@ -656,9 +714,9 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
                 FROM input GROUP BY b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10;""",
                 """
                 (no input file): Unbounded state
-                (no input file):5:1: warning: Unbounded state: The state of an aggregate in the code implementing view 'output' may grow without bound
-                    5|CREATE VIEW output AS
+                (no input file):6:53: warning: Unbounded state: The state of an aggregate in the code implementing view 'output' may grow without bound
                     6|SELECT b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, COUNT(*) AS cnt
+                                                                          ^^^^^^^^
                     7|FROM input GROUP BY b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10;
                 Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
                 See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
@@ -675,9 +733,10 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
                 SELECT b0, b1, b2, b3, b4, b5, b6, COUNT(*) AS cnt FROM input GROUP BY b0, b1, b2, b3, b4, b5, b6;""",
                 """
                 (no input file): Unbounded state
-                (no input file):3:1: warning: Unbounded state: The state of an aggregate in the code implementing view 'output' may grow without bound
+                (no input file):4:36: warning: Unbounded state: The state of an aggregate in the code implementing view 'output' may grow without bound
                     3|CREATE VIEW output AS
                     4|SELECT b0, b1, b2, b3, b4, b5, b6, COUNT(*) AS cnt FROM input GROUP BY b0, b1, b2, b3, b4, b5, b6;
+                                                         ^^^^^^^^
                 Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
                 See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
                 """);
@@ -785,6 +844,216 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
                                                                    ^^^^^^^^^^^^
                 Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
                 See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+    }
+
+    @Test
+    public void lagPartitionedByLatenessColumn() {
+        // The traces of a LAG grow with its input: only a waterline of the first ORDER BY
+        // column bounds them
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, x INT);
+                CREATE VIEW V AS SELECT ts, x, LAG(x) OVER (PARTITION BY ts ORDER BY x) AS prev FROM T;""",
+                """
+                (no input file): Unbounded state
+                (no input file):2:32: warning: Unbounded state: The state of a window function in the code implementing view 'v' may grow without bound
+                    1|CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, x INT);
+                    2|CREATE VIEW V AS SELECT ts, x, LAG(x) OVER (PARTITION BY ts ORDER BY x) AS prev FROM T;
+                                                     ^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+    }
+
+    @Test
+    public void lagOverAggregateGroupedByLatenessColumn() {
+        // A RetainKeys bounds the state of the aggregate, but not its output, which has a row for
+        // every group; the LAG keeps every row of its input
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, x INT);
+                CREATE LOCAL VIEW A AS SELECT ts, SUM(x) AS s FROM T GROUP BY ts;
+                CREATE VIEW V AS SELECT ts, s, LAG(s) OVER (PARTITION BY ts ORDER BY s) AS prev FROM A;""",
+                """
+                (no input file): Unbounded state
+                (no input file):3:32: warning: Unbounded state: The state of a window function in the code implementing view 'v' may grow without bound
+                    2|CREATE LOCAL VIEW A AS SELECT ts, SUM(x) AS s FROM T GROUP BY ts;
+                    3|CREATE VIEW V AS SELECT ts, s, LAG(s) OVER (PARTITION BY ts ORDER BY s) AS prev FROM A;
+                                                     ^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, x INT);
+                CREATE LOCAL VIEW A AS SELECT window_start AS ws, SUM(x) AS s FROM TABLE(TUMBLE(TABLE T, DESCRIPTOR(ts), INTERVAL 1 HOUR)) GROUP BY window_start;
+                CREATE VIEW V AS SELECT ws, s, LAG(s) OVER (PARTITION BY ws ORDER BY s) AS prev FROM A;""",
+                """
+                (no input file): Unbounded state
+                (no input file):3:32: warning: Unbounded state: The state of a window function in the code implementing view 'v' may grow without bound
+                    2|CREATE LOCAL VIEW A AS SELECT window_start AS ws, SUM(x) AS s FROM TABLE(TUMBLE(TABLE T, DESCRIPTOR(ts), INTERVAL 1 HOUR)) GROUP BY window_start;
+                    3|CREATE VIEW V AS SELECT ws, s, LAG(s) OVER (PARTITION BY ws ORDER BY s) AS prev FROM A;
+                                                     ^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+    }
+
+    @Test
+    public void starJoinOfWindowAggregates() {
+        // Three window aggregates compile to a star join of the rows and three rolling
+        // aggregates.  The waterline of ts bounds each input of the star join
+        this.assertNoUnboundedStateWarnings("""
+                CREATE TABLE T(k INT NOT NULL, ts INT NOT NULL LATENESS 10, v INT NOT NULL);
+                CREATE VIEW V AS SELECT k, ts, v,
+                    SUM(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS s5,
+                    SUM(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 20 PRECEDING AND CURRENT ROW) AS s20,
+                    SUM(v) OVER (PARTITION BY k ORDER BY ts RANGE BETWEEN 50 PRECEDING AND CURRENT ROW) AS s50
+                FROM T;""");
+    }
+
+    @Test
+    public void starJoinOfAggregatesGroupedByLatenessColumn() {
+        // The star join reads the aggregates through noop operators, which carry the streams
+        // that the RetainKeys of the aggregates prune
+        this.assertNoUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, x INT, y INT);
+                CREATE VIEW V AS SELECT ts, MIN(x) AS lo, MAX(y) AS hi, SUM(x) AS s FROM T GROUP BY ts;""");
+    }
+
+    @Test
+    public void joinOverAggregateGroupedByLatenessColumn() {
+        // A RetainKeys bounds the state of the aggregate, but not its output, which has a row for
+        // every group; the join keeps every row of A, since s has no waterline
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, x INT);
+                CREATE TABLE B(s INT, y INT) WITH ('expected_size' = '100');
+                CREATE LOCAL VIEW A AS SELECT ts, SUM(x) AS s FROM T GROUP BY ts;
+                CREATE VIEW W AS SELECT A.ts, B.y FROM A JOIN B ON A.s = B.s;""",
+                """
+                (no input file): Unbounded state
+                (no input file):4:52: warning: Unbounded state: The state of a JOIN in the code implementing view 'w' may grow without bound
+                    3|CREATE LOCAL VIEW A AS SELECT ts, SUM(x) AS s FROM T GROUP BY ts;
+                    4|CREATE VIEW W AS SELECT A.ts, B.y FROM A JOIN B ON A.s = B.s;
+                                                                         ^^^^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+    }
+
+    @Test
+    public void lagOverTemporalFilter() {
+        this.assertNoUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL, x INT);
+                CREATE VIEW V AS SELECT ts, x, LAG(x) OVER (PARTITION BY ts ORDER BY x) AS prev
+                FROM T WHERE ts >= NOW() - INTERVAL 1 HOUR;""");
+    }
+
+    @Test
+    public void lagOrderedByLatenessColumn() {
+        // The waterline of the first ORDER BY column bounds the traces of LAG and LEAD
+        this.assertNoUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, k INT, x INT);
+                CREATE VIEW V AS SELECT ts, k, x,
+                LAG(x) OVER (PARTITION BY k ORDER BY ts) AS prev_x,
+                LEAD(x, 2) OVER (PARTITION BY k ORDER BY ts) AS next_x FROM T;""");
+    }
+
+    @Test
+    public void lagOrderedByLatenessColumnDescending() {
+        // In descending order the rows that can still change come first, so the waterline
+        // does not bound the traces
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, k INT, x INT);
+                CREATE VIEW V AS SELECT ts, k, x, LAG(x) OVER (PARTITION BY k ORDER BY ts DESC) AS prev FROM T;""",
+                """
+                (no input file): Unbounded state
+                (no input file):2:35: warning: Unbounded state: The state of a window function in the code implementing view 'v' may grow without bound
+                    1|CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, k INT, x INT);
+                    2|CREATE VIEW V AS SELECT ts, k, x, LAG(x) OVER (PARTITION BY k ORDER BY ts DESC) AS prev FROM T;
+                                                        ^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+    }
+
+    @Test
+    public void lagOrderedByNullableLatenessColumn() {
+        // NULL values are never late and sort first in ascending order, next to the oldest
+        // rows, so the waterline does not bound the traces.  The warning says so when only the
+        // NULL order keeps the waterline from bounding them
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP LATENESS INTERVAL 1 HOUR, k INT, x INT);
+                CREATE VIEW V AS SELECT ts, k, x, LAG(x) OVER (PARTITION BY k ORDER BY ts) AS prev FROM T;""",
+                """
+                (no input file): Unbounded state
+                (no input file):2:35: warning: Unbounded state: The state of a window function in the code implementing view 'v' may grow without bound, because the first ORDER BY column is nullable and NULL values sort first; with NULLS LAST or a NOT NULL column the state is bounded
+                    1|CREATE TABLE T(ts TIMESTAMP LATENESS INTERVAL 1 HOUR, k INT, x INT);
+                    2|CREATE VIEW V AS SELECT ts, k, x, LAG(x) OVER (PARTITION BY k ORDER BY ts) AS prev FROM T;
+                                                        ^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+        // With NULLS LAST the NULL values sort after the rows at or above the waterline
+        this.assertNoUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP LATENESS INTERVAL 1 HOUR, k INT, x INT);
+                CREATE VIEW V AS SELECT ts, k, x, LAG(x) OVER (PARTITION BY k ORDER BY ts NULLS LAST) AS prev FROM T;""");
+        // In descending order NULLS LAST does not bound the state, so the warning does not suggest it
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP LATENESS INTERVAL 1 HOUR, k INT, x INT);
+                CREATE VIEW V AS SELECT ts, k, x, LAG(x) OVER (PARTITION BY k ORDER BY ts DESC NULLS FIRST) AS prev FROM T;""",
+                """
+                (no input file): Unbounded state
+                (no input file):2:35: warning: Unbounded state: The state of a window function in the code implementing view 'v' may grow without bound
+                    1|CREATE TABLE T(ts TIMESTAMP LATENESS INTERVAL 1 HOUR, k INT, x INT);
+                    2|CREATE VIEW V AS SELECT ts, k, x, LAG(x) OVER (PARTITION BY k ORDER BY ts DESC NULLS FIRST) AS prev FROM T;
+                                                        ^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+    }
+
+    @Test
+    public void joinOfAggregateOutput() {
+        // Issue 8121.  Table B has no LATENESS, so the join keeps each row of the aggregate
+        // output; the GC operator of the aggregate output does not bound the state of the join
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts BIGINT NOT NULL LATENESS 10, x INT);
+                CREATE TABLE B(k BIGINT, y INT);
+                CREATE LOCAL VIEW A AS SELECT ts, COUNT(*) AS c FROM T GROUP BY ts;
+                CREATE VIEW V AS SELECT A.ts, A.c, B.y FROM A JOIN B ON A.ts = B.k;""",
+                """
+                (no input file): Unbounded state
+                (no input file):4:57: warning: Unbounded state: The state of a JOIN in the code implementing view 'v' may grow without bound
+                    3|CREATE LOCAL VIEW A AS SELECT ts, COUNT(*) AS c FROM T GROUP BY ts;
+                    4|CREATE VIEW V AS SELECT A.ts, A.c, B.y FROM A JOIN B ON A.ts = B.k;
+                                                                              ^^^^^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                """);
+    }
+
+    @Test
+    public void sessionKeepsItsInput() {
+        // SESSION is built on a LAG partitioned by the session key and ordered by ts, an
+        // aggregate of the bounds of each session, and a join.  The waterline of ts bounds the
+        // state of the LAG, but the aggregate and the join keep every row; the warnings point at
+        // the SESSION call
+        this.assertUnboundedStateWarnings("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, k INT);
+                CREATE VIEW V AS SELECT * FROM
+                TABLE(SESSION(TABLE T, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));""",
+                """
+                (no input file): Unbounded state
+                (no input file):3:7: warning: Unbounded state: The state of an aggregate in the code implementing view 'v' may grow without bound
+                    2|CREATE VIEW V AS SELECT * FROM
+                    3|TABLE(SESSION(TABLE T, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
+                See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
+                (no input file): Unbounded state
+                (no input file):3:7: warning: Unbounded state: The state of a JOIN in the code implementing view 'v' may grow without bound
+                    2|CREATE VIEW V AS SELECT * FROM
+                    3|TABLE(SESSION(TABLE T, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));
+                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
                 """);
     }
 

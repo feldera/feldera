@@ -14,11 +14,12 @@ use crate::storage::{
         format::{
             BatchMetadata, BlockHeader, BloomFilterBlockRef, COMPATIBLE_FEATURE_FILTER64,
             COMPATIBLE_FEATURE_NEGATIVE_WEIGHT_COUNT, DATA_BLOCK_MAGIC, DataBlockHeader,
-            FILE_TRAILER_BLOCK_MAGIC, FileTrailer, FileTrailerColumn, FixedLen,
-            INCOMPATIBLE_FEATURE_MODULAR_FILTERS, INCOMPATIBLE_FEATURE_ROARING_FILTERS,
-            INDEX_BLOCK_MAGIC, IndexBlockHeader, MODULAR_BLOOM_FILTER_BLOCK_MAGIC,
-            ModularBloomFilterBlockRef, NodeType, ROARING_BITMAP_FILTER_BLOCK_MAGIC,
-            RoaringBitmapFilterBlockRef, VERSION_NUMBER, Varint,
+            FILE_TRAILER_BLOCK_MAGIC, FILE_TRAILER_SIZE, FileTrailer, FileTrailerColumn, FixedLen,
+            INCOMPATIBLE_FEATURE_HIDDEN_VALUE_COLUMN, INCOMPATIBLE_FEATURE_MODULAR_FILTERS,
+            INCOMPATIBLE_FEATURE_ROARING_FILTERS, INDEX_BLOCK_MAGIC, IndexBlockHeader,
+            MODULAR_BLOOM_FILTER_BLOCK_MAGIC, ModularBloomFilterBlockRef, NodeType,
+            ROARING_BITMAP_FILTER_BLOCK_MAGIC, RoaringBitmapFilterBlockRef, RuntimeVersion,
+            VERSION_NUMBER, Varint, bloom_filter_block_is_legacy,
         },
         reader::TreeNode,
     },
@@ -90,8 +91,18 @@ impl VarintWriter {
 /// The default parameters should usually be good enough.
 #[derive(Clone, Debug)]
 pub struct Parameters {
-    /// Minimum size of a data block, in bytes.  Must be a power of 2 and at
-    /// least 4096.
+    /// Minimum size of a data block in column 0, in bytes.  Must be a power of
+    /// 2 and at least 4096.
+    ///
+    /// Column 0 holds the keys, and a cursor that walks keys without touching
+    /// values reads this column alone, one block per request, with the other
+    /// columns' blocks interleaved between them on disk.  A larger block here
+    /// means fewer requests for the same keys, at the price of more to
+    /// decompress per point lookup and coarser cache entries.
+    pub min_key_data_block: usize,
+
+    /// Minimum size of a data block in every column but the first, in bytes.
+    /// Must be a power of 2 and at least 4096.
     ///
     /// Larger data blocks reduce the size of the indexes (by allowing an
     /// individual index entry to span a wider range of data, reducing the
@@ -163,6 +174,41 @@ impl Parameters {
         Self { max_branch, ..self }
     }
 
+    /// Set the minimum data block size of column 0 to `bytes`;
+    /// see [`min_key_data_block`](Self::min_key_data_block).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - the minimum size, which must be a power of two.
+    pub fn with_min_key_data_block(self, bytes: usize) -> Self {
+        assert!(
+            bytes.is_power_of_two() && bytes >= 4096,
+            "a key data block minimum must be a power of two and at least 4096, not {bytes}",
+        );
+        Self {
+            min_key_data_block: bytes,
+            ..self
+        }
+    }
+
+    /// The minimum data block size for `column`.
+    ///
+    /// # Arguments
+    ///
+    /// * `column` - which column to size.
+    ///
+    /// # Returns
+    ///
+    /// [`min_key_data_block`](Self::min_key_data_block) for column 0 and
+    /// [`min_data_block`](Self::min_data_block) for the rest.
+    pub(crate) fn min_data_block_for(&self, column: usize) -> usize {
+        if column == 0 {
+            self.min_key_data_block
+        } else {
+            self.min_data_block
+        }
+    }
+
     /// Returns these parameters with `compression` updated.
     pub fn with_compression(self, compression: Option<Compression>) -> Self {
         Self {
@@ -183,12 +229,13 @@ impl Parameters {
 impl Default for Parameters {
     fn default() -> Self {
         Self {
+            min_key_data_block: 8192,
             min_data_block: 8192,
             min_index_block: 8192,
             min_branch: 32,
             #[cfg(test)]
             max_branch: usize::MAX,
-            compression: Some(Compression::Snappy),
+            compression: Some(Compression::Lz4),
             compression_level: None,
         }
     }
@@ -230,11 +277,11 @@ struct ColumnWriter {
 }
 
 impl ColumnWriter {
-    fn new(factories: &AnyFactories, parameters: &Arc<Parameters>) -> Self {
+    fn new(factories: &AnyFactories, parameters: &Arc<Parameters>, column: usize) -> Self {
         ColumnWriter {
             parameters: parameters.clone(),
             rows: 0..0,
-            data_block: DataBlockBuilder::new(factories, parameters),
+            data_block: DataBlockBuilder::new(factories, parameters, column),
             index_blocks: Vec::new(),
             factories: factories.clone(),
         }
@@ -469,6 +516,8 @@ impl StrideBuilder {
 
 struct DataBlockBuilder {
     parameters: Arc<Parameters>,
+    /// The column's minimum, resolved once from `parameters`.
+    min_data_block: usize,
     raw: FBuf,
     value_offsets: Vec<usize>,
     value_offset_stride: StrideBuilder,
@@ -501,11 +550,13 @@ where
 }
 
 impl DataBlockBuilder {
-    fn new(factories: &AnyFactories, parameters: &Arc<Parameters>) -> Self {
-        let mut raw = FBuf::with_capacity(parameters.min_data_block);
+    fn new(factories: &AnyFactories, parameters: &Arc<Parameters>, column: usize) -> Self {
+        let min_data_block = parameters.min_data_block_for(column);
+        let mut raw = FBuf::with_capacity(min_data_block);
         raw.resize(DataBlockHeader::LEN, 0);
         Self {
             parameters: parameters.clone(),
+            min_data_block,
             raw,
             row_groups: ContiguousRanges::with_capacity(parameters.min_branch),
             value_offsets: Vec::with_capacity(parameters.min_branch),
@@ -577,7 +628,7 @@ impl DataBlockBuilder {
                 self.specs()
                     .len
                     .next_multiple_of(512)
-                    .max(self.parameters.min_data_block),
+                    .max(self.min_data_block),
             );
         }
 
@@ -1212,7 +1263,8 @@ impl Writer {
         let parameters = Arc::new(parameters);
         let cws = factories
             .iter()
-            .map(|factories| ColumnWriter::new(factories, &parameters))
+            .enumerate()
+            .map(|(column, factories)| ColumnWriter::new(factories, &parameters, column))
             .collect();
         let finished_columns = Vec::with_capacity(n_columns);
         let worker = format!("w{}-", Runtime::worker_index());
@@ -1276,9 +1328,17 @@ impl Writer {
 
     pub fn close(
         mut self,
-        metadata: BatchMetadata,
+        mut metadata: BatchMetadata,
     ) -> Result<(Arc<dyn FileReader>, Option<BatchKeyFilter>), StorageError> {
         debug_assert_eq!(self.cws.len(), self.finished_columns.len());
+        metadata.runtime_version = RuntimeVersion::current();
+
+        // A file with no rows gets no filter. Every lookup misses such a file
+        // anyway, and its filter block would start at offset 0, which the
+        // trailer uses to mean that there is no filter block.
+        if self.n_rows() == 0 {
+            self.key_filter = None;
+        }
 
         if let Some(key_filter) = &mut self.key_filter {
             key_filter.finalize();
@@ -1290,17 +1350,15 @@ impl Writer {
             match key_filter {
                 BatchKeyFilter::Bloom(filter) => {
                     let layout = *filter.layout();
-                    let data: Vec<u64> = filter.module_words().concat();
-                    if layout.total_modules() == 1 {
-                        // A one-module filter is a plain fastbloom filter, so
-                        // writing it in the original encoding keeps the file
-                        // readable by binaries that predate modular filters.
+                    let built = filter.built();
+                    let modules = built.modules();
+                    if bloom_filter_block_is_legacy(layout.total_modules()) {
                         let filter_block = BloomFilterBlockRef {
                             header: BlockHeader::new(
                                 &crate::storage::file::format::BLOOM_FILTER_BLOCK_MAGIC,
                             ),
                             num_hashes: layout.hashes_per_module(),
-                            data: &data,
+                            data: modules[0],
                         };
                         let estimated_block_size = (std::mem::size_of::<BloomFilterBlockRef>()
                             + std::mem::size_of_val(filter_block.data))
@@ -1310,18 +1368,18 @@ impl Writer {
                             .1
                     } else {
                         incompatible_features |= INCOMPATIBLE_FEATURE_MODULAR_FILTERS;
-                        let set_bits = filter.density().set_bits().to_vec();
+                        let set_bits = built.density().set_bits().to_vec();
                         let filter_block = ModularBloomFilterBlockRef {
                             header: BlockHeader::new(&MODULAR_BLOOM_FILTER_BLOCK_MAGIC),
                             total_modules: layout.total_modules(),
                             hashes_per_module: layout.hashes_per_module(),
                             words_per_module: u64::from(layout.words_per_module()),
                             set_bits: &set_bits,
-                            data: &data,
+                            modules: &modules,
                         };
                         let estimated_block_size =
                             (std::mem::size_of::<ModularBloomFilterBlockRef>()
-                                + std::mem::size_of_val(filter_block.data))
+                                + built.resident_bytes())
                             .next_multiple_of(512);
                         self.writer
                             .write_block(filter_block.into_block(estimated_block_size), None)?
@@ -1350,6 +1408,12 @@ impl Writer {
             BlockLocation { offset: 0, size: 0 }
         };
 
+        // A stamped value column is unreadable to a binary that does not know to
+        // hide the trailing column, so advertise it as incompatible.
+        if metadata.value_stamp.is_stamped() {
+            incompatible_features |= INCOMPATIBLE_FEATURE_HIDDEN_VALUE_COLUMN;
+        }
+
         // Write the file trailer block.
 
         let mut file_trailer = FileTrailer {
@@ -1366,6 +1430,7 @@ impl Writer {
             metadata,
         };
         if filter_location.size > 0 {
+            debug_assert_ne!(filter_location.offset, 0, "offset 0 means no filter block");
             if let Ok(size) = u32::try_from(filter_location.size)
                 && size < i32::MAX as u32
             {
@@ -1379,7 +1444,13 @@ impl Writer {
         }
         let (_block, location) = self
             .writer
-            .write_block(file_trailer.clone().into_block(4096), None)?;
+            .write_block(file_trailer.clone().into_block(FILE_TRAILER_SIZE), None)?;
+        // The reader reads only the last FILE_TRAILER_SIZE bytes, so it could
+        // not read a file with a bigger trailer.
+        assert_eq!(
+            location.size, FILE_TRAILER_SIZE,
+            "file trailer does not fit in {FILE_TRAILER_SIZE} bytes"
+        );
         self.writer
             .insert_cache_entry(location, Arc::new(file_trailer));
 
@@ -1501,7 +1572,10 @@ where
     }
 
     /// Finishes writing the layer file and returns the file handle, optional
-    /// bloom filter, and column-0 key bounds.
+    /// membership filter, and column-0 key bounds.
+    ///
+    /// The filter is `None` for a file with no rows, even if the writer was
+    /// created with one.
     ///
     /// # Arguments
     ///
@@ -1704,7 +1778,10 @@ where
     }
 
     /// Finishes writing the layer file and returns the file handle, optional
-    /// bloom filter, and column-0 key bounds.
+    /// membership filter, and column-0 key bounds.
+    ///
+    /// The filter is `None` for a file with no rows, even if the writer was
+    /// created with one.
     ///
     /// This function will panic if [`write1`](Self::write1) has been called
     /// without a subsequent call to [`write0`](Self::write0).

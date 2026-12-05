@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { InlineDropdown } from 'common-ui'
+  import { errorTextClass } from 'common-ui/statusTone'
   import { slide } from 'svelte/transition'
-  import IconLoader from '$assets/icons/generic/loader-alt.svg?component'
-  import RBAC from '$lib/components/auth/RBAC.svelte'
-  import InlineDropdown from '$lib/components/common/InlineDropdown.svelte'
-  // import type { PipelineDiff } from '$lib/services/manager'
-  import type { PipelineDiff } from '$lib/types/pipelineManager'
-  import type { Snippet } from '$lib/types/svelte'
+  import IconLoader from '#assets/icons/generic/loader-alt.svg?component'
+  import RBAC from '#lib/components/auth/RBAC.svelte'
+  // import type { PipelineDiff } from '#lib/services/manager/index.ts'
+  import type { PipelineDiff } from '#lib/types/pipelineManager.ts'
+  import type { Snippet } from '#lib/types/svelte.ts'
 
   const {
     changes,
@@ -117,7 +118,7 @@
                 {@render list(
                   'Deleted Tables',
                   changes.tables.removed,
-                  'fd fd-circle-slash text-error-500',
+                  `fd fd-circle-slash ${errorTextClass}`,
                   'line-through'
                 )}
               {/if}
@@ -125,7 +126,7 @@
                 {@render list(
                   'Deleted Views',
                   changes.views.removed,
-                  'fd fd-circle-slash text-error-500',
+                  `fd fd-circle-slash ${errorTextClass}`,
                   'line-through'
                 )}
               {/if}
@@ -224,7 +225,7 @@
                 {@render list(
                   'Deleted Input Connectors',
                   changes.inputConnectors.removed,
-                  'fd fd-circle-slash text-error-500',
+                  `fd fd-circle-slash ${errorTextClass}`,
                   'line-through'
                 )}
               {/if}
@@ -232,7 +233,7 @@
                 {@render list(
                   'Deleted Output Connectors',
                   changes.outputConnectors.removed,
-                  'fd fd-circle-slash text-error-500',
+                  `fd fd-circle-slash ${errorTextClass}`,
                   'line-through'
                 )}
               {/if}

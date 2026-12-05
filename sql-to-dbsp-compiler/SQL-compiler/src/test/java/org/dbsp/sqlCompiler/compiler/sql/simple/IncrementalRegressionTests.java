@@ -10,7 +10,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinFilterMapOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPUnaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
@@ -46,8 +45,10 @@ import org.junit.Test;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /** Regression tests that executed in incremental mode */
 public class IncrementalRegressionTests extends SqlIoTest {
@@ -329,6 +330,68 @@ public class IncrementalRegressionTests extends SqlIoTest {
     }
 
     @Test
+    public void asofDeterministicCircuit() {
+        // Compiling a program twice must give the same circuit and the same Rust code.
+        // For each ASOF join with bounded state the compiler adds two operators that
+        // discard old rows from the join inputs: an IntegrateTraceRetainValues operator
+        // for the left input and an IntegrateTraceRetainNValues operator for the right input.
+        // LowerAsof sets their position in the circuit with extra dependency edges on the join.
+        // The order of these edges was different from one compilation to the next,
+        // thus the two operators changed places.
+        // One compilation shows only one of the possible orders, so compile many times.
+        String sql = """
+                create table l1 (
+                    id BIGINT NOT NULL,
+                    ts timestamp NOT NULL LATENESS INTERVAL 0 days
+                );
+
+                create table r1 (
+                    id BIGINT NOT NULL,
+                    ts timestamp NOT NULL LATENESS INTERVAL 0 days
+                );
+
+                create table l2 (
+                    id BIGINT NOT NULL,
+                    ts timestamp NOT NULL LATENESS INTERVAL 0 days
+                );
+
+                create table r2 (
+                    id BIGINT NOT NULL,
+                    ts timestamp NOT NULL LATENESS INTERVAL 0 days
+                );
+
+                create view v1 as
+                select l1.id as id, l1.ts as lts, r1.ts as rts
+                from l1 left asof join r1
+                    MATCH_CONDITION (r1.ts <= l1.ts)
+                ON l1.id = r1.id;
+
+                create view v2 as
+                select l2.id as id, l2.ts as lts, r2.ts as rts
+                from l2 left asof join r2
+                    MATCH_CONDITION (r2.ts <= l2.ts)
+                ON l2.id = r2.id;""";
+        Set<String> circuits = new HashSet<>();
+        for (int i = 0; i < 30; i++) {
+            var cc = this.getCC(sql);
+            StringBuilder operators = new StringBuilder();
+            cc.visit(new CircuitVisitor(cc.compiler) {
+                @Override
+                public void postorder(DBSPOperator operator) {
+                    operators.append(operator.getClass().getSimpleName()).append("\n");
+                }
+            });
+            circuits.add(operators.toString());
+        }
+        // The Rust code contains operator ids, which are different for each compilation
+        // in the same JVM. Thus compare the sequence of operators, not the Rust code.
+        Assert.assertEquals(1, circuits.size());
+        String operators = circuits.iterator().next();
+        Assert.assertTrue(operators.contains(DBSPIntegrateTraceRetainValuesOperator.class.getSimpleName()));
+        Assert.assertTrue(operators.contains(DBSPIntegrateTraceRetainNValuesOperator.class.getSimpleName()));
+    }
+
+    @Test
     public void issue2502() {
         // Generates DBSPPartitionedRollingAggregateWithWaterlineOperator
         String sql = """
@@ -341,7 +404,7 @@ public class IncrementalRegressionTests extends SqlIoTest {
 
                 -- Credit card transactions.
                 CREATE TABLE transaction (
-                    ts TIMESTAMP LATENESS INTERVAL 10 MINUTES,
+                    ts TIMESTAMP NOT NULL LATENESS INTERVAL 10 MINUTES,
                     amt DOUBLE,
                     customer_id BIGINT NOT NULL,
                     cc_num BIGINT NOT NULL,
@@ -693,6 +756,69 @@ public class IncrementalRegressionTests extends SqlIoTest {
                 AS select 1 as type_path;""");
     }
 
+    /** Two views compute the same non-linear aggregate.  CSE must merge the two
+     * aggregate operators, which otherwise have the same persistent id. */
+    @Test
+    public void duplicatePersistentIds() {
+        this.getCCS("""
+                CREATE TABLE t(r BIGINT, k BIGINT);
+                CREATE VIEW v1 AS SELECT k, MIN(r) AS a FROM t GROUP BY k;
+                CREATE VIEW v2 AS SELECT k, MIN(r) AS a FROM t GROUP BY k;""");
+    }
+
+    /** Two views compute the same fold aggregate.  CSE must merge the two
+     * aggregate operators, which otherwise have the same persistent id. */
+    @Test
+    public void duplicateFoldAggregates() {
+        this.getCCS("""
+                CREATE TABLE t(r BIGINT, k BIGINT);
+                CREATE VIEW v1 AS SELECT k, ARRAY_AGG(r) AS a FROM t GROUP BY k;
+                CREATE VIEW v2 AS SELECT k, ARRAY_AGG(r) AS a FROM t GROUP BY k;""");
+    }
+
+    /** The LEFT JOINs of the subqueries in two views read one aggregate.  CSE must merge
+     * the indexes that compute the same value from it, which otherwise have the same
+     * persistent id. */
+    @Test
+    public void issue7832() {
+        this.getCC("""
+                CREATE TABLE e (a VARCHAR NOT NULL, b VARCHAR NOT NULL, c VARCHAR NOT NULL);
+                CREATE TABLE r (a VARCHAR NOT NULL, b VARCHAR NOT NULL, c VARCHAR NOT NULL);
+                CREATE TABLE s (k VARCHAR NOT NULL PRIMARY KEY);
+                CREATE TABLE t (k VARCHAR NOT NULL PRIMARY KEY);
+                CREATE TABLE u (k VARCHAR NOT NULL PRIMARY KEY);
+                CREATE TABLE p (k VARCHAR NOT NULL PRIMARY KEY);
+                CREATE VIEW v1 AS SELECT r.a FROM e, r WHERE r.b = e.b
+                    AND (SELECT MIN(1) FROM s s1, UNNEST(ARRAY[0]) AS x WHERE s1.k = e.a) IS NULL
+                    AND (SELECT MIN(1) FROM s s2, UNNEST(ARRAY[0]) AS x WHERE s2.k = r.a) IS NULL;
+                CREATE VIEW v2 AS SELECT t.k FROM t, u, p WHERE p.k = t.k
+                    AND (SELECT MIN(1) FROM s s3, UNNEST(ARRAY[0]) AS x WHERE s3.k = t.k) IS NULL;""");
+    }
+
+    /** Two views differ only in the strictness of a NOW() bound.  CSE must not
+     * merge their window operators. */
+    @Test
+    public void windowBoundsNotMerged() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(ts TIMESTAMP NOT NULL, v INT);
+                CREATE VIEW ge AS SELECT v FROM t WHERE ts >= NOW() - INTERVAL 1 HOUR;
+                CREATE VIEW gt AS SELECT v FROM t WHERE ts > NOW() - INTERVAL 1 HOUR;""");
+        // The row with v = 1 is exactly on the lower bound
+        ccs.stepMultiView("""
+                INSERT INTO now VALUES('2024-01-01 12:00:00');
+                INSERT INTO t VALUES('2024-01-01 11:00:00', 1);
+                INSERT INTO t VALUES('2024-01-01 11:30:00', 2);""", Map.of(
+                "ge", """
+                 v | weight
+                ------------
+                 1 | 1
+                 2 | 1""",
+                "gt", """
+                 v | weight
+                ------------
+                 2 | 1"""));
+    }
+
     @Test
     public void cseTest() {
         var ccs = this.getCCS("""
@@ -840,8 +966,8 @@ public class IncrementalRegressionTests extends SqlIoTest {
                 CREATE VIEW V AS SELECT T.x FROM T WHERE T.x < NOW();""");
         ccs.visit(new CircuitVisitor(ccs.compiler) {
             @Override public void postorder(DBSPWindowOperator window) {
-                // only 1 field used by the window
-                Assert.assertEquals(1,
+                // The only field used is the window's key, which is not repeated in the value
+                Assert.assertEquals(0,
                         window.left().getOutputIndexedZSetType().elementType.getToplevelFieldCount());
             }
         });
@@ -1494,6 +1620,37 @@ public class IncrementalRegressionTests extends SqlIoTest {
     }
 
     @Test
+    public void unnestNullableRowsWithOrdinalityAndLateness() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR,
+                               items ROW(i INT, label VARCHAR) ARRAY);
+                CREATE VIEW V AS SELECT x.ord, T.ts, x.label, x.i
+                FROM T CROSS JOIN UNNEST(T.items) WITH ORDINALITY AS x(i, label, ord);""")
+                .withStringTrim();
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES ('2024-01-01 10:00:00',
+                    ARRAY[ROW(4, 'x'), CAST(NULL AS ROW(i INT, label VARCHAR))]);""", """
+                 ord | ts                  | label | i
+                ----------------------------------------
+                 1   | 2024-01-01 10:00:00 | x     | 4
+                 2   | 2024-01-01 10:00:00 |NULL   | NULL""");
+    }
+
+    @Test
+    public void unnestOrdinalityLateness() {
+        // Monotonicity analysis of UNNEST WITH ORDINALITY whose element type differs from the ordinality type
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, arr VARCHAR ARRAY);
+                CREATE VIEW V AS SELECT T.ts, x.s, x.o FROM T, UNNEST(T.arr) WITH ORDINALITY AS x(s, o);""")
+                .withStringTrim();
+        ccs.stepWeightOne("INSERT INTO T VALUES ('2024-01-01 10:00:00', ARRAY['a', 'b']);", """
+                 ts                  | s | o
+                -------------------------------
+                 2024-01-01 10:00:00 | a | 1
+                 2024-01-01 10:00:00 | b | 2""");
+    }
+
+    @Test
     public void outerJoin() {
         // Validated on postgres
         var ccs = this.getCCS("""
@@ -1523,16 +1680,6 @@ public class IncrementalRegressionTests extends SqlIoTest {
                 CREATE VIEW v AS SELECT
                 roww = ROW(4, 'cat', 'dog') AS roww
                 FROM tbl;""", "Unequal number of entries in ROW expressions");
-    }
-
-    @Test
-    public void issue4877() {
-        this.getCC("""
-                CREATE TABLE tbl(roww ROW(i1 INT, v1 VARCHAR NULL));
-                
-                CREATE MATERIALIZED VIEW v AS SELECT
-                roww < ROW(3, 'cat') AS roww
-                FROM tbl;""");
     }
 
     @Test
@@ -2275,7 +2422,7 @@ public class IncrementalRegressionTests extends SqlIoTest {
             int joins = 0;
 
             @Override
-            public void postorder(DBSPStarJoinIndexOperator operator) {
+            public void postorder(DBSPStarJoinFilterMapOperator operator) {
                 this.joins++;
             }
 
@@ -2287,47 +2434,10 @@ public class IncrementalRegressionTests extends SqlIoTest {
     }
 
     @Test
-    public void starJoinFlatmapOptOutTest() {
-        // Test that we can inhibit the use of star joins using options
-        // This test may eventually be removed
-        var ccs = this.getCCS("""
-                SET FELDERA_AVOID_STAR_JOINS = ON;
-                
-                CREATE TABLE T(x INT, y INT);
-                CREATE VIEW V AS SELECT
-                y,
-                MIN(x),
-                MAX(x),
-                STDDEV(x),
-                ARG_MAX(y, x)
-                FROM T GROUP BY y
-                HAVING y > 1;""");
-        ccs.step("INSERT INTO T VALUES(0, 0), (1, 2), (2, 2)", """
-                 y | min | max | stddev | arg_max | weight
-                -------------------------------------------
-                 2 |   1 |   2 |      1 |       2 | 1""");
-        ccs.visit(new CircuitVisitor(ccs.compiler) {
-            int joins = 0;
-
-            @Override
-            public void postorder(DBSPStarJoinFilterMapOperator operator) {
-                this.joins++;
-            }
-
-            @Override
-            public void endVisit() {
-                Assert.assertEquals(0, this.joins);
-            }
-        });
-    }
-
-    @Test
     public void testEmitFinalStarJoin() {
         // Test waterline propagation through star join.
         // This will fail if propagation is not good enough because of the 'emit_final' view annotation.
         this.getCCS("""
-                SET FELDERA_AVOID_STAR_JOINS = ON;
-                
                 CREATE TABLE T (
                   ts TIMESTAMP NOT NULL LATENESS INTERVAL 5 MINUTE,
                   a VARCHAR NOT NULL
@@ -2441,5 +2551,531 @@ public class IncrementalRegressionTests extends SqlIoTest {
                 Assert.assertEquals(1, this.errorPortsRead.size());
             }
         });
+    }
+
+    /** Run the same steps on the program with and without its LATENESS clause.
+     * No input row is late, so both programs must produce the same outputs. */
+    void runWithAndWithoutLateness(String sql, Consumer<CompilerCircuitStream> steps) {
+        Assert.assertTrue(sql.contains(" LATENESS 10"));
+        for (String program : List.of(sql, sql.replace(" LATENESS 10", ""))) {
+            CompilerCircuitStream ccs = this.getCCS(program).compactAfterEachStep();
+            steps.accept(ccs);
+        }
+    }
+
+    /** A row inserted above the waterline changes the LEAD of its predecessor,
+     * which can be below the waterline.  Expected outputs validated with Postgres. */
+    void checkLeadBelowWaterline(String lead) {
+        String sql = """
+                CREATE TABLE t (ts BIGINT NOT NULL LATENESS 10, v BIGINT NOT NULL);
+                CREATE LOCAL VIEW V AS SELECT ts, LEAD_CALL AS nv FROM t;
+                CREATE VIEW C AS SELECT ts, MAX(nv) AS m FROM V GROUP BY ts;"""
+                .replace("LEAD_CALL", lead);
+        // Comments show V
+        this.runWithAndWithoutLateness(sql, ccs -> {
+            ccs.step("INSERT INTO t VALUES(10, 1);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | 1""");
+            ccs.step("INSERT INTO t VALUES(50, 2);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 2
+                    //  50  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | -1
+                     10 | 2 | 1
+                     50 | 0 | 1""");
+            ccs.step("INSERT INTO t VALUES(45, 3);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 3
+                    //  45  | 2
+                    //  50  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 2 | -1
+                     10 | 3 | 1
+                     45 | 2 | 1""");
+        });
+    }
+
+    @Test
+    public void issue7236() {
+        // LEAD with ASC and LAG with DESC produce the same result
+        this.checkLeadBelowWaterline("LEAD(v, 1, 0) OVER (ORDER BY ts)");
+        this.checkLeadBelowWaterline("LAG(v, 1, 0) OVER (ORDER BY ts DESC)");
+    }
+
+    /** A row with a NULL sort column is never late.  With LAG and NULLS FIRST, or LEAD and
+     * NULLS LAST, the rows that such a row changes are non-NULL rows, which can be below
+     * the waterline.  Expected outputs validated with Postgres. */
+    void checkNullBelowWaterline(String lag) {
+        String sql = """
+                CREATE TABLE t (ts BIGINT LATENESS 10, v BIGINT NOT NULL);
+                CREATE LOCAL VIEW V AS SELECT ts, LAG_CALL AS nv FROM t;
+                CREATE VIEW C AS SELECT ts, MAX(nv) AS m FROM V GROUP BY ts;"""
+                .replace("LAG_CALL", lag);
+        // Comments show V
+        this.runWithAndWithoutLateness(sql, ccs -> {
+            ccs.step("INSERT INTO t VALUES(10, 1);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | 1""");
+            ccs.step("INSERT INTO t VALUES(50, 2);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 0
+                    //  50  | 1
+                    """
+                     ts | m | weight
+                    -----------------
+                     50 | 1 | 1""");
+            // The NULL row becomes the neighbor of 10, which is below the waterline 40
+            ccs.step("INSERT INTO t VALUES(NULL, 3);",
+                    //  ts  | nv
+                    // ----------
+                    //  NULL| 0
+                    //  10  | 3
+                    //  50  | 1
+                    """
+                     ts  | m | weight
+                    ------------------
+                     10  | 0 | -1
+                     10  | 3 | 1
+                     NULL| 0 | 1""");
+        });
+    }
+
+    @Test
+    public void issue7236NullsFirst() {
+        this.checkNullBelowWaterline("LAG(v, 1, 0) OVER (ORDER BY ts NULLS FIRST)");
+        this.checkNullBelowWaterline("LEAD(v, 1, 0) OVER (ORDER BY ts DESC NULLS LAST)");
+    }
+
+    /** A LAG sorted on a column without LATENESS changes rows with any timestamp.
+     * Expected outputs validated with Postgres. */
+    @Test
+    public void issue7236OtherSortColumn() {
+        String sql = """
+                CREATE TABLE t (ts BIGINT NOT NULL LATENESS 10, v BIGINT NOT NULL);
+                CREATE LOCAL VIEW V AS SELECT ts, LAG(v, 1, 0) OVER (ORDER BY v) AS nv FROM t;
+                CREATE VIEW C AS SELECT ts, MAX(nv) AS m FROM V GROUP BY ts;""";
+        // Comments show V
+        this.runWithAndWithoutLateness(sql, ccs -> {
+            ccs.step("INSERT INTO t VALUES(10, 5);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | 1""");
+            ccs.step("INSERT INTO t VALUES(50, 1);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 1
+                    //  50  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | -1
+                     10 | 1 | 1
+                     50 | 0 | 1""");
+            // 45 is not late; in the order of v it becomes the predecessor of 10
+            ccs.step("INSERT INTO t VALUES(45, 3);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 3
+                    //  45  | 1
+                    //  50  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 1 | -1
+                     10 | 3 | 1
+                     45 | 1 | 1""");
+        });
+    }
+
+    /** Only the first sort column can keep its waterline; here it is v DESC, so ts has none.
+     * Expected outputs validated with Postgres. */
+    @Test
+    public void issue7236MultiColumnSort() {
+        String sql = """
+                CREATE TABLE t (ts BIGINT NOT NULL LATENESS 10, v BIGINT NOT NULL, w BIGINT NOT NULL);
+                CREATE LOCAL VIEW V AS SELECT ts, LAG(w, 1, 0) OVER (ORDER BY v DESC, ts) AS nv FROM t;
+                CREATE VIEW C AS SELECT ts, MAX(nv) AS m FROM V GROUP BY ts;""";
+        // Comments show V
+        this.runWithAndWithoutLateness(sql, ccs -> {
+            ccs.step("INSERT INTO t VALUES(10, 5, 1);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | 1""");
+            ccs.step("INSERT INTO t VALUES(50, 9, 2);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 2
+                    //  50  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | -1
+                     10 | 2 | 1
+                     50 | 0 | 1""");
+            // 45 is not late; in the order of v DESC it becomes the predecessor of 10
+            ccs.step("INSERT INTO t VALUES(45, 7, 3);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 3
+                    //  45  | 2
+                    //  50  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 2 | -1
+                     10 | 3 | 1
+                     45 | 2 | 1""");
+        });
+    }
+
+    /** Issue 8121: a join reads the output of an aggregate whose output integral is garbage
+     * collected.  Table b has no LATENESS, so a row of b is never late, and it can match a
+     * group below the waterline of ts.  Expected outputs validated with Postgres. */
+    @Test
+    public void issue8121JoinOfAggregateOutput() {
+        String sql = """
+                CREATE TABLE t (ts BIGINT NOT NULL LATENESS 10, x INT);
+                CREATE TABLE b (k BIGINT, y INT);
+                CREATE LOCAL VIEW A AS SELECT ts, COUNT(*) AS c FROM t GROUP BY ts;
+                CREATE VIEW V AS SELECT A.ts, A.c, b.y FROM A JOIN b ON A.ts = b.k;""";
+        this.runWithAndWithoutLateness(sql, ccs -> {
+            // Enough steps for the compaction after each step to prune the integrals
+            for (int ts = 100; ts <= 4000; ts += 100)
+                ccs.step("INSERT INTO t VALUES(" + ts + ", 1);", """
+                         ts | c | y | weight
+                        ---------------------""");
+            ccs.step("INSERT INTO b VALUES(100, 7);", """
+                     ts | c | y | weight
+                    ---------------------
+                     100 | 1 | 7 | 1""");
+        });
+    }
+
+    /** LEAD within a partition changes the predecessor in the same partition.
+     * Expected outputs validated with Postgres. */
+    @Test
+    public void issue7236Partitioned() {
+        String sql = """
+                CREATE TABLE t (ts BIGINT NOT NULL LATENESS 10, k BIGINT NOT NULL, v BIGINT NOT NULL);
+                CREATE LOCAL VIEW V AS SELECT ts, LEAD(v, 1, 0) OVER (PARTITION BY k ORDER BY ts) AS nv FROM t;
+                CREATE VIEW C AS SELECT ts, MAX(nv) AS m FROM V GROUP BY ts;""";
+        // Comments show V
+        this.runWithAndWithoutLateness(sql, ccs -> {
+            ccs.step("INSERT INTO t VALUES(10, 1, 1);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | 1""");
+            ccs.step("INSERT INTO t VALUES(20, 2, 5);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 0
+                    //  20  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     20 | 0 | 1""");
+            ccs.step("INSERT INTO t VALUES(50, 1, 2);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 2
+                    //  20  | 0
+                    //  50  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 0 | -1
+                     10 | 2 | 1
+                     50 | 0 | 1""");
+            // 45 is not late; in partition 1 it becomes the successor of 10
+            ccs.step("INSERT INTO t VALUES(45, 1, 3);",
+                    //  ts  | nv
+                    // ----------
+                    //  10  | 3
+                    //  20  | 0
+                    //  45  | 2
+                    //  50  | 0
+                    """
+                     ts | m | weight
+                    -----------------
+                     10 | 2 | -1
+                     10 | 3 | 1
+                     45 | 2 | 1""");
+        });
+    }
+
+    /** LAG and LEAD that change rows on the ascending side of the sort column keep its waterline. */
+    @Test
+    public void issue7236KeepsWaterline() {
+        String[][] cases = {
+                { "NOT NULL", "LAG(v, 1, 0) OVER (ORDER BY ts)" },
+                { "NOT NULL", "LEAD(v, 1, 0) OVER (ORDER BY ts DESC)" },
+                { "", "LAG(v, 1, 0) OVER (ORDER BY ts NULLS LAST)" },
+                { "", "LEAD(v, 1, 0) OVER (ORDER BY ts DESC NULLS FIRST)" },
+        };
+        for (String[] c : cases) {
+            String sql = """
+                    CREATE TABLE t (ts BIGINT NULLABILITY LATENESS 10, v BIGINT NOT NULL);
+                    CREATE LOCAL VIEW V AS SELECT ts, LAG_CALL AS nv FROM t;
+                    CREATE VIEW C AS SELECT ts, MAX(nv) AS m FROM V GROUP BY ts;"""
+                    .replace("NULLABILITY", c[0])
+                    .replace("LAG_CALL", c[1]);
+            CompilerCircuit cc = this.getCC(sql);
+            cc.visit(new CircuitVisitor(cc.compiler) {
+                int retainKeys = 0;
+
+                @Override
+                public void postorder(DBSPIntegrateTraceRetainKeysOperator operator) {
+                    this.retainKeys++;
+                }
+
+                @Override
+                public void endVisit() {
+                    // The LAG input and the GROUP BY integral
+                    Assert.assertEquals(c[1], 2, this.retainKeys);
+                }
+            });
+        }
+    }
+
+    /** DATEDIFF(DAY, d, literal) decreases as d grows, so it has no waterline.
+     * The program runs with and without LATENESS; no input row is late. */
+    @Test
+    public void datediffLiteralSecond() {
+        String sql = """
+                CREATE TABLE T (ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR);
+                CREATE VIEW V AS SELECT DATEDIFF(DAY, CAST(ts AS DATE), DATE '2030-01-01') AS d, COUNT(*) AS c
+                FROM T GROUP BY DATEDIFF(DAY, CAST(ts AS DATE), DATE '2030-01-01');""";
+        for (String program : new String[] { sql, sql.replace(" LATENESS INTERVAL 1 HOUR", "") }) {
+            var ccs = this.getCCS(program).compactAfterEachStep();
+            ccs.step("INSERT INTO T VALUES('2024-01-10 12:00:00');", """
+                     d    | c | weight
+                    ---------------------
+                     2183 | 1 | 1""");
+            ccs.step("INSERT INTO T VALUES('2024-01-20 12:00:00');", """
+                     d    | c | weight
+                    ---------------------
+                     2173 | 1 | 1""");
+            ccs.step("INSERT INTO T VALUES('2024-01-20 13:00:00');", """
+                     d    | c | weight
+                    ---------------------
+                     2173 | 1 | -1
+                     2173 | 2 | 1""");
+        }
+    }
+
+    /** DATEDIFF(unit, constant, d) grows with d, so the GROUP BY keeps a waterline. */
+    @Test
+    public void datediffConstantFirst() {
+        String[][] cases = {
+                { "DAY", "DATE '2000-01-01'" },
+                { "MONTH", "DATE '2000-01-01'" },
+                { "QUARTER", "DATE '2000-01-01'" },
+                { "DAY", "CAST(TIMESTAMP '2000-01-01 00:00:00' AS DATE)" },
+        };
+        for (String[] c : cases) {
+            String unit = c[0] + " " + c[1];
+            String sql = """
+                    CREATE TABLE T (ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR);
+                    CREATE VIEW V AS SELECT COUNT(*) AS c FROM T
+                    GROUP BY DATEDIFF(UNIT, FIRST, CAST(ts AS DATE));"""
+                    .replace("UNIT", c[0])
+                    .replace("FIRST", c[1]);
+            CompilerCircuit cc = this.getCC(sql);
+            cc.visit(new CircuitVisitor(cc.compiler) {
+                int retainKeys = 0;
+
+                @Override
+                public void postorder(DBSPIntegrateTraceRetainKeysOperator operator) {
+                    this.retainKeys++;
+                }
+
+                @Override
+                public void endVisit() {
+                    Assert.assertEquals(unit, 1, this.retainKeys);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void issue7212() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(k INT NOT NULL, a INT);
+                CREATE TABLE S(k INT NOT NULL, b INT);
+                CREATE VIEW V AS SELECT * FROM T WHERE T.a NOT IN (SELECT S.b FROM S WHERE S.k = T.k);""");
+        // Expected outputs validated with Postgres
+        // k=1: a matches; k=2: no match; k=3: a is NULL; k=4: NULL in S;
+        // k=5 and k=6: no S rows, so NOT IN is TRUE even for a NULL a
+        ccs.step("""
+                INSERT INTO T VALUES (1, 10), (2, 20), (3, NULL), (4, 40), (5, 50), (6, NULL);
+                INSERT INTO S VALUES (1, 10), (1, 20), (2, 30), (3, 30), (4, NULL), (4, 41);""", """
+                 k | a    | weight
+                -------------------
+                 2 | 20   | 1
+                 5 | 50   | 1
+                 6 |NULL  | 1""");
+        ccs.step("INSERT INTO S VALUES (2, 20);", """
+                 k | a  | weight
+                -----------------
+                 2 | 20 | -1""");
+        ccs.step("REMOVE FROM S VALUES (4, NULL);", """
+                 k | a  | weight
+                -----------------
+                 4 | 40 | 1""");
+        ccs.step("INSERT INTO S VALUES (6, 1);", """
+                 k | a    | weight
+                -------------------
+                 6 |NULL  | -1""");
+    }
+
+    @Test
+    public void issue8033() {
+        // Every grouping set () produces one row, also for an empty input
+        var ccs = this.getCCS("""
+                CREATE TABLE orders (id INT NOT NULL, cust INT, amount INT NOT NULL, status VARCHAR);
+                CREATE VIEW r AS SELECT status, cust, COUNT(*) AS n, SUM(amount) AS s, GROUPING(status, cust) AS g
+                FROM orders GROUP BY ROLLUP(status, cust);
+                CREATE VIEW c AS SELECT status, cust, COUNT(*) AS n FROM orders GROUP BY CUBE(status, cust);
+                CREATE VIEW gs AS SELECT status, cust, COUNT(*) AS n
+                FROM orders GROUP BY GROUPING SETS ((status), (cust), ());
+                CREATE VIEW d AS SELECT status, COUNT(*) AS n FROM orders GROUP BY GROUPING SETS ((), (), (status));
+                CREATE VIEW na AS SELECT status FROM orders GROUP BY ROLLUP(status);
+                CREATE VIEW dr AS SELECT status, SUM(amount) AS s, COUNT(DISTINCT cust) AS dc, COUNT(*) AS n
+                FROM orders GROUP BY ROLLUP(status);""").withStringTrim();
+        // Expected outputs validated with Postgres
+        ccs.stepMultiView("", Map.of(
+                "r", """
+                 status | cust | n | s    | g | weight
+                ---------------------------------------
+                NULL    |NULL  | 0 |NULL  | 3 | 1""",
+                "c", """
+                 status | cust | n | weight
+                ---------------------------
+                NULL    |NULL  | 0 | 1""",
+                "gs", """
+                 status | cust | n | weight
+                ---------------------------
+                NULL    |NULL  | 0 | 1""",
+                "d", """
+                 status | n | weight
+                --------------------
+                NULL    | 0 | 2""",
+                "na", """
+                 status | weight
+                ----------------
+                NULL    | 1""",
+                "dr", """
+                 status | s    | dc | n | weight
+                --------------------------------
+                NULL    |NULL  | 0  | 0 | 1"""));
+        ccs.stepMultiView("INSERT INTO orders VALUES (1, 2, 5, 'paid');", Map.of(
+                "r", """
+                 status | cust | n | s    | g | weight
+                ---------------------------------------
+                NULL    |NULL  | 0 |NULL  | 3 | -1
+                NULL    |NULL  | 1 | 5    | 3 | 1
+                 paid   |NULL  | 1 | 5    | 1 | 1
+                 paid   | 2    | 1 | 5    | 0 | 1""",
+                "c", """
+                 status | cust | n | weight
+                ---------------------------
+                NULL    |NULL  | 0 | -1
+                NULL    |NULL  | 1 | 1
+                NULL    | 2    | 1 | 1
+                 paid   |NULL  | 1 | 1
+                 paid   | 2    | 1 | 1""",
+                "gs", """
+                 status | cust | n | weight
+                ---------------------------
+                NULL    |NULL  | 0 | -1
+                NULL    |NULL  | 1 | 1
+                NULL    | 2    | 1 | 1
+                 paid   |NULL  | 1 | 1""",
+                "d", """
+                 status | n | weight
+                --------------------
+                NULL    | 0 | -2
+                NULL    | 1 | 2
+                 paid   | 1 | 1""",
+                "na", """
+                 status | weight
+                ----------------
+                 paid   | 1""",
+                "dr", """
+                 status | s    | dc | n | weight
+                --------------------------------
+                NULL    |NULL  | 0  | 0 | -1
+                NULL    | 5    | 1  | 1 | 1
+                 paid   | 5    | 1  | 1 | 1"""));
+        // Deleting the only row restores the output of the empty input
+        ccs.stepMultiView("REMOVE FROM orders VALUES (1, 2, 5, 'paid');", Map.of(
+                "r", """
+                 status | cust | n | s    | g | weight
+                ---------------------------------------
+                NULL    |NULL  | 0 |NULL  | 3 | 1
+                NULL    |NULL  | 1 | 5    | 3 | -1
+                 paid   |NULL  | 1 | 5    | 1 | -1
+                 paid   | 2    | 1 | 5    | 0 | -1""",
+                "c", """
+                 status | cust | n | weight
+                ---------------------------
+                NULL    |NULL  | 0 | 1
+                NULL    |NULL  | 1 | -1
+                NULL    | 2    | 1 | -1
+                 paid   |NULL  | 1 | -1
+                 paid   | 2    | 1 | -1""",
+                "gs", """
+                 status | cust | n | weight
+                ---------------------------
+                NULL    |NULL  | 0 | 1
+                NULL    |NULL  | 1 | -1
+                NULL    | 2    | 1 | -1
+                 paid   |NULL  | 1 | -1""",
+                "d", """
+                 status | n | weight
+                --------------------
+                NULL    | 0 | 2
+                NULL    | 1 | -2
+                 paid   | 1 | -1""",
+                "na", """
+                 status | weight
+                ----------------
+                 paid   | -1""",
+                "dr", """
+                 status | s    | dc | n | weight
+                --------------------------------
+                NULL    |NULL  | 0  | 0 | 1
+                NULL    | 5    | 1  | 1 | -1
+                 paid   | 5    | 1  | 1 | -1"""));
     }
 }

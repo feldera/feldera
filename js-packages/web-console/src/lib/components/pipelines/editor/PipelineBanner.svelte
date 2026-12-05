@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { ClipboardCopyButton } from 'common-ui'
+  import { errorBorderClass, errorTextClass } from 'common-ui/statusTone'
   import { slide } from 'svelte/transition'
-  import ClipboardCopyButton from '$lib/components/other/ClipboardCopyButton.svelte'
 
   const {
     header,
@@ -44,42 +45,38 @@
     return () => observer.disconnect()
   })
 
-  const textClass = $derived(
-    style === 'info'
-      ? 'text-surface-950-50'
-      : style === 'warning'
-        ? 'text-warning-950-50'
-        : 'text-error-950-50'
-  )
+  // The text stays neutral; the border and icon carry the warning or error colour.
+  const textClass = 'text-surface-950-50'
+  const messageClass = 'text-surface-700-300'
 </script>
 
 <div
   transition:slide
-  class="flex flex-nowrap gap-2 rounded-container border {style === 'info'
+  class="flex flex-nowrap gap-2 rounded-md border {style === 'info'
     ? 'border-surface-500'
     : style === 'warning'
       ? 'border-warning-500'
-      : 'border-error-500'} p-4"
+      : errorBorderClass} px-3 py-2.5"
 >
   <div
     class=" fd fd-circle-alert text-[20px] {style === 'info'
       ? 'text-surface-500'
       : style === 'warning'
         ? 'text-warning-500'
-        : 'text-error-500'}"
+        : errorTextClass}"
   ></div>
   <div class="flex flex-col {showMore ? 'gap-2' : 'sm:flex-row'} w-full overflow-hidden">
     <div class=" flex w-full flex-col">
-      <div class="flex justify-between pb-2 font-semibold">
+      <div class="flex justify-between pb-1 font-medium">
         <span class={textClass}>{header}</span>
-        <div class="flex flex-nowrap gap-4">
+        <div class="flex flex-nowrap gap-2.5">
           {#if message}
             <ClipboardCopyButton value={message} class="-m-2"></ClipboardCopyButton>
           {/if}
           {#if onClose}
             <button
               onclick={onClose}
-              class="fd fd-x -m-2 btn-icon text-[24px]"
+              class="fd fd-x -m-2 btn-icon text-[20px]"
               aria-label="Dismiss pipeline deployment error"
             >
             </button>
@@ -88,7 +85,7 @@
       </div>
       <span
         bind:this={spanEl}
-        class="{textClass} break-all whitespace-pre-wrap {showMore
+        class="{messageClass} break-all whitespace-pre-wrap {showMore
           ? 'scrollbar max-h-[30vh] overflow-auto '
           : 'line-clamp-1'}"
       >
@@ -99,7 +96,7 @@
           onclick={() => {
             showMore = !showMore
           }}
-          class="text-start underline"
+          class="text-start text-surface-600-400 underline hover:text-surface-950-50"
         >
           {#if showMore}
             Show less

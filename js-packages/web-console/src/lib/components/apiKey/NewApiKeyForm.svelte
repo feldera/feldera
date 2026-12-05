@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { Select, Tooltip } from 'common-ui'
+  import { ClipboardCopyButton, Select, Tooltip } from 'common-ui'
+  import { errorTextClass } from 'common-ui/statusTone'
   import { Control, Field, FieldErrors, Label } from 'formsnap'
   import { setError, superForm } from 'sveltekit-superforms'
   import { valibot } from 'sveltekit-superforms/adapters'
   import * as va from 'valibot'
-  import ClipboardCopyButton from '$lib/components/other/ClipboardCopyButton.svelte'
-  import { usePipelineManager } from '$lib/compositions/usePipelineManager.svelte'
+  import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
 
   const { onSubmit, onSuccess }: { onSubmit?: () => void; onSuccess?: () => void } = $props()
 
@@ -82,7 +82,7 @@
       <FieldErrors>
         {#snippet children({ errors, errorProps })}
           {#each errors as error}
-            <span class="text-error-500" {...errorProps}>{error}</span>
+            <span class={errorTextClass} {...errorProps}>{error}</span>
           {/each}
         {/snippet}
       </FieldErrors>
@@ -102,7 +102,7 @@
           {/if}
         </span>
         <button
-          class="fd fd-x ml-auto btn-icon text-[24px]"
+          class="fd fd-x ml-auto btn-icon text-[20px]"
           onclick={() => {
             lastGenerated = []
           }}
@@ -110,7 +110,8 @@
         ></button>
       </div>
 
-      <div class="pt-4 pl-8">
+      <!-- PostHog session replays leave out elements under `ph-no-capture`, so they do not record the API keys -->
+      <div class="ph-no-capture pt-4 pl-8">
         {#each lastGenerated as { name, key }}
           <div class="flex w-full flex-nowrap items-center gap-2">
             <span class="text-nowrap">{name}:</span>

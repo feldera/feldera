@@ -1,27 +1,40 @@
-use super::{AsAny, Comparable, DowncastTrait};
+use super::{AsAny, Comparable, DowncastTrait, OrdRepr};
 use crate::{
+    Error,
+    circuit::checkpointer::checkpoint_invalid_data_error,
     derive_comparison_traits,
-    storage::file::{DbspSerializer, Deserializer},
+    storage::{
+        buffer_cache::FBuf,
+        file::{DbspSerializer, Deserializer},
+    },
 };
 use rkyv::{Archive, Archived, Deserialize, Fallible, Serialize, archived_value};
-use std::{cmp::Ordering, marker::PhantomData, mem::transmute};
+use std::{
+    cmp::Ordering,
+    marker::PhantomData,
+    mem::{size_of, transmute},
+};
 
 /// Trait for DBData that can be deserialized with [`rkyv`].
 ///
 /// The associated type `Repr` with the bound + connecting it to Archived
 /// seems to be the key for rust to know the bounds exist globally in the code
 /// without having to specify the bounds everywhere.
+///
+/// `Repr: OrdRepr<Self>` is what lets storage order an archived value
+/// against an unarchived one without deserializing it; see [`OrdRepr`] for
+/// the contract that the implementation must meet.
 pub trait ArchivedDBData:
     for<'a> Serialize<DbspSerializer<'a>> + Archive<Archived = Self::Repr> + Sized
 {
-    type Repr: Deserialize<Self, Deserializer> + Ord;
+    type Repr: Deserialize<Self, Deserializer> + Ord + OrdRepr<Self>;
 }
 
 /// We also automatically implement this bound for everything that satisfies it.
 impl<T> ArchivedDBData for T
 where
     T: Archive + for<'a> Serialize<DbspSerializer<'a>>,
-    Archived<T>: Deserialize<T, Deserializer> + Ord,
+    Archived<T>: Deserialize<T, Deserializer> + Ord + OrdRepr<T>,
 {
     type Repr = Archived<T>;
 }
@@ -59,6 +72,19 @@ pub trait DeserializableDyn {
         let mut deserializer = Deserializer::default();
         unsafe { self.deserialize_from_bytes_with(bytes, pos, &mut deserializer) };
     }
+
+    /// Deserialize `self` from `bytes`, which holds a value that
+    /// [`SerializeDyn::serialize`] wrote as the root (last) object of the
+    /// buffer.  `bytes` does not need to be aligned.
+    ///
+    /// Returns an error if `bytes` is too short to hold the root object.  This
+    /// does not validate the archive.
+    ///
+    /// # Safety
+    ///
+    /// `bytes` must hold a valid serialized value of the concrete type that
+    /// `self` points to, as its root object.
+    unsafe fn deserialize_root(&mut self, bytes: &[u8]) -> Result<(), Error>;
 }
 
 impl<T> SerializeDyn for T
@@ -88,6 +114,31 @@ where
             *self = archived.deserialize(deserializer).unwrap();
         }
     }
+
+    unsafe fn deserialize_root(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        // rkyv writes the root object last, so it is at the end of the
+        // buffer.  This is the same position that `rkyv::archived_root` uses.
+        let Some(pos) = bytes.len().checked_sub(size_of::<Archived<Self>>()) else {
+            return Err(checkpoint_invalid_data_error(
+                "deserialize root object",
+                format!(
+                    "{} bytes is too short for a {}-byte root object",
+                    bytes.len(),
+                    size_of::<Archived<Self>>()
+                ),
+            ));
+        };
+
+        // Copy into an aligned buffer, because rkyv requires alignment.
+        let mut aligned = FBuf::new();
+        aligned.extend_from_slice(bytes);
+        // SAFETY: `aligned` is aligned for any archived type.  `pos` is where
+        // the root object starts, and rkyv aligned the root object for its
+        // type when it wrote it.  The caller guarantees that the root object
+        // is a valid `Archived<Self>`.
+        unsafe { self.deserialize_from_bytes(&aligned, pos) };
+        Ok(())
+    }
 }
 
 /// Object-safe version of the `Deserialize` trait.
@@ -99,8 +150,12 @@ pub trait DeserializeDyn<Trait: ?Sized>: AsAny + Comparable {
         self.deserialize_with(target, &mut deserializer);
     }
 
+    /// Whether the archived value equals `target`.
     fn eq_target(&self, target: &Trait) -> bool;
-    fn cmp_target(&self, target: &Trait) -> Option<Ordering>;
+
+    /// Orders the archived value against `target`, as [`Ord`] on the
+    /// unarchived value would.
+    fn cmp_target(&self, target: &Trait) -> Ordering;
 }
 
 #[repr(transparent)]
@@ -172,19 +227,18 @@ where
     }
 
     fn eq_target(&self, other: &Trait) -> bool {
-        let mut deserializer = Deserializer::default();
-        self.archived
-            .deserialize(&mut deserializer)
-            .unwrap()
-            .eq(unsafe { other.downcast::<T>() })
+        self.cmp_target(other) == Ordering::Equal
     }
 
-    fn cmp_target(&self, other: &Trait) -> Option<Ordering> {
-        let mut deserializer = Deserializer::default();
-        self.archived
-            .deserialize(&mut deserializer)
-            .unwrap()
-            .partial_cmp(unsafe { other.downcast::<T>() })
+    fn cmp_target(&self, other: &Trait) -> Ordering {
+        // Compares the archived form directly; `T::Repr: OrdRepr<T>` is part
+        // of `ArchivedDBData`.
+        //
+        // SAFETY: `other` holds a `T`, as `deserialize_with` above assumes
+        // of its target: a `DeserializeImpl<T, Trait>` only meets `Trait`
+        // values erased from `T`, the invariant the dynamic-dispatch design
+        // rests on (see the `dynamic` module documentation).
+        self.archived.ord_cmp(unsafe { other.downcast::<T>() })
     }
 }
 

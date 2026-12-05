@@ -1,7 +1,8 @@
-use crate::api::demo::{Demo, read_demos_from_directories};
+use crate::api::demo::{Demo, demos_without_rust_udfs, read_demos_from_directories};
 use crate::api::endpoints;
+use crate::api::error::ApiError;
 use crate::api::support_data_collector::SupportDataCollector;
-use crate::auth::{IssuerJwkCache, JwkCache};
+use crate::auth::IssuerJwkCache;
 use crate::config::{ApiServerConfig, BasePath, CommonConfig};
 use crate::db::probe::DbProbe;
 use crate::db::storage_postgres::StoragePostgres;
@@ -16,6 +17,7 @@ use actix_http::body::BoxBody;
 use actix_web::Scope;
 use actix_web::body::MessageBody;
 use actix_web::dev::{Service, ServiceResponse};
+use actix_web::error::JsonPayloadError;
 use actix_web::http::{Method, header};
 use actix_web::{
     App, HttpResponse, HttpServer, middleware,
@@ -200,6 +202,7 @@ It contains the following fields:
         endpoints::pipeline_management::post_pipeline_dismiss_error,
         endpoints::pipeline_management::post_pipeline_clear,
         endpoints::pipeline_management::get_pipeline_logs,
+        endpoints::pipeline_management::get_pipeline_deployment,
         endpoints::pipeline_management::pipeline_events::list_pipeline_events,
         endpoints::pipeline_management::pipeline_events::get_pipeline_event,
 
@@ -213,7 +216,6 @@ It contains the following fields:
         endpoints::pipeline_interaction::post_pipeline_output_connector_command,
         endpoints::pipeline_interaction::get_pipeline_stats,
         endpoints::pipeline_interaction::get_pipeline_metrics,
-        endpoints::pipeline_interaction::get_pipeline_circuit_profile,
         endpoints::pipeline_interaction::get_pipeline_circuit_json_profile,
         endpoints::pipeline_interaction::get_pipeline_dataflow_graph,
         endpoints::pipeline_interaction::get_pipeline_heap_profile,
@@ -307,6 +309,19 @@ It contains the following fields:
         feldera_types::pipeline_diff::ProgramDiff,
         feldera_types::pipeline_diff::PipelineDiff,
         feldera_types::runtime_status::RuntimeStatus,
+        feldera_types::deployment::PipelineDeployment,
+        feldera_types::deployment::DeploymentSpec,
+        feldera_types::deployment::DeploymentSpecResources,
+        feldera_types::deployment::DeploymentStatus,
+        feldera_types::deployment::DeploymentState,
+        feldera_types::deployment::ResourceManager,
+        feldera_types::deployment::Transition,
+        feldera_types::deployment::HostStatus,
+        feldera_types::deployment::HostCompute,
+        feldera_types::deployment::ProcessTermination,
+        feldera_types::deployment::ComputeResources,
+        feldera_types::deployment::HostStorage,
+        feldera_types::deployment::StorageResources,
         feldera_types::runtime_status::RuntimeDesiredStatus,
         feldera_types::runtime_status::BootstrapPolicy,
         feldera_types::runtime_status::RuntimeStatusDetails,
@@ -321,6 +336,8 @@ It contains the following fields:
         crate::api::endpoints::pipeline_management::PostStopPipelineParameters,
         crate::api::endpoints::pipeline_management::PipelineDiffRequest,
         crate::api::endpoints::pipeline_management::ValidateProgramRequest,
+        crate::db::types::deployment::DynamicConfig,
+        crate::db::types::deployment::DynamicResources,
         crate::compiler::ValidateProgramResponse,
         crate::db::types::monitor::PipelineMonitorEventId,
         crate::api::endpoints::pipeline_management::pipeline_events::PipelineMonitorEventSelectedInfo,
@@ -338,6 +355,7 @@ It contains the following fields:
         feldera_ir::Op,
         feldera_ir::Condition,
         feldera_types::config::ProgramIr,
+        feldera_types::config::UdfLibrary,
 
         // Storage
         crate::db::types::storage::StorageStatus,
@@ -348,6 +366,7 @@ It contains the following fields:
         // Program
         crate::db::types::program::CompilationProfile,
         crate::db::types::program::SqlCompilerMessage,
+        crate::db::types::program::RustCompilerMessage,
         crate::db::types::program::ProgramStatus,
         crate::db::types::program::ProgramError,
         crate::db::types::program::SqlCompilationInfo,
@@ -423,6 +442,7 @@ It contains the following fields:
         feldera_types::config::dev_tweaks::BufferCacheStrategy,
         feldera_types::config::dev_tweaks::BufferCacheAllocationStrategy,
         feldera_types::config::dev_tweaks::MergerType,
+        feldera_types::config::dev_tweaks::ViewIntegralsLayout,
         feldera_types::transport::adhoc::AdHocInputConfig,
         feldera_types::transport::clock::ClockConfig,
         feldera_types::transport::file::FileInputConfig,
@@ -446,10 +466,16 @@ It contains the following fields:
         feldera_types::transport::nats::Credentials,
         feldera_types::transport::nats::DeliverPolicy,
         feldera_types::transport::nats::NatsInputConfig,
+        feldera_types::transport::nats::NatsHeader,
+        feldera_types::transport::nats::NatsMessageId,
+        feldera_types::transport::nats::NatsOutputConfig,
         feldera_types::transport::nats::ReplayPolicy,
         feldera_types::transport::nats::Tls,
         feldera_types::transport::nats::UserAndPassword,
         feldera_types::transport::pubsub::PubSubInputConfig,
+        feldera_types::transport::s2::S2InputConfig,
+        feldera_types::transport::s2::S2OutputConfig,
+        feldera_types::transport::s2::S2StartFrom,
         feldera_types::transport::s3::S3InputConfig,
         feldera_types::transport::datagen::DatagenStrategy,
         feldera_types::transport::datagen::RngFieldSettings,
@@ -463,11 +489,14 @@ It contains the following fields:
         feldera_types::transport::delta_table::DeltaTableTransactionMode,
         feldera_types::transport::delta_table::DeltaTableWriteMode,
         feldera_types::transport::delta_table::DeltaVariantEncoding,
+        feldera_types::transport::delta_table::DeltaTableUpdateMode,
         feldera_types::transport::delta_table::DeltaTableReaderConfig,
         feldera_types::transport::delta_table::DeltaTableWriterConfig,
         feldera_types::transport::dynamodb::DynamoDBWriteMode,
         feldera_types::transport::dynamodb::DynamoDBWriterConfig,
         feldera_types::transport::iceberg::IcebergReaderConfig,
+        feldera_types::transport::iceberg::IcebergWriterConfig,
+        feldera_types::transport::iceberg::IcebergWriteMode,
         feldera_types::transport::iceberg::IcebergIngestMode,
         feldera_types::transport::iceberg::IcebergCatalogType,
         feldera_types::transport::iceberg::RestCatalogConfig,
@@ -476,6 +505,8 @@ It contains the following fields:
         feldera_types::transport::iceberg::IcebergTransactionMode,
         feldera_types::transport::postgres::PostgresReaderConfig,
         feldera_types::transport::postgres::PostgresCdcReaderConfig,
+        feldera_types::transport::postgres::PostgresCdcBatchConfig,
+        feldera_types::transport::postgres::PostgresCdcMemoryBackpressureConfig,
         feldera_types::transport::postgres::PostgresWriterConfig,
         feldera_types::transport::postgres::PostgresWriteMode,
         feldera_types::transport::postgres::PostgresTlsConfig,
@@ -528,6 +559,7 @@ It contains the following fields:
         feldera_types::adapter_stats::ExternalControllerStatus,
         feldera_types::memory_pressure::MemoryPressure,
         feldera_types::adapter_stats::ExternalGlobalControllerMetrics,
+        feldera_types::adapter_stats::HostMetrics,
         feldera_types::adapter_stats::ConnectorError,
         feldera_types::adapter_stats::ConnectorHealth,
         feldera_types::adapter_stats::ConnectorHealthStatus,
@@ -536,6 +568,7 @@ It contains the following fields:
         feldera_types::adapter_stats::ExternalOutputEndpointStatus,
         feldera_types::adapter_stats::ExternalOutputEndpointMetrics,
         feldera_types::adapter_stats::CompletedWatermark,
+        feldera_types::adapter_stats::CircuitInputWatermark,
         feldera_types::adapter_stats::ExternalTransactionInitiators,
         feldera_types::adapter_stats::ExternalTransactionPhase,
         feldera_types::adapter_stats::ExternalConnectorTransactionPhase,
@@ -560,7 +593,7 @@ pub struct ApiDoc;
 #[cfg(test)]
 mod api_doc_tests {
     //! Invariants the generated OpenAPI document must satisfy for the Rust
-    //! client to build.
+    //! and TypeScript clients to build.
 
     use super::ApiDoc;
     use utoipa::OpenApi;
@@ -574,6 +607,39 @@ mod api_doc_tests {
         "text/plain",
         "text/x-markdown",
     ];
+
+    /// Utoipa requires referenced schemas to be registered explicitly. Missing
+    /// S2 schemas leave dangling references in the generated API clients.
+    #[test]
+    fn s2_transport_schema_references_resolve() {
+        let document = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &document["components"]["schemas"];
+        let transports = schemas["TransportConfig"]["oneOf"].as_array().unwrap();
+
+        for (transport, config) in [
+            ("s2_input", "S2InputConfig"),
+            ("s2_output", "S2OutputConfig"),
+        ] {
+            let variant = transports
+                .iter()
+                .find(|variant| variant["properties"]["name"]["enum"][0] == transport)
+                .unwrap_or_else(|| panic!("missing transport variant: {transport}"));
+            assert_eq!(
+                variant["properties"]["config"]["$ref"],
+                format!("#/components/schemas/{config}")
+            );
+            assert!(schemas[config].is_object(), "unregistered schema: {config}");
+        }
+
+        assert_eq!(
+            schemas["S2InputConfig"]["properties"]["start_from"]["$ref"],
+            "#/components/schemas/S2StartFrom"
+        );
+        assert!(
+            schemas["S2StartFrom"].is_object(),
+            "unregistered schema: S2StartFrom"
+        );
+    }
 
     /// Checks that every request body in `ApiDoc`'s OpenAPI document offers
     /// exactly one media type, and that the media type is in
@@ -761,6 +827,22 @@ async fn add_cache_headers(
     Ok(res)
 }
 
+/// JSON body settings of the API. A body over `limit` bytes gets 413, and the response names the
+/// setting that raises the limit.
+fn json_config(limit: usize) -> web::JsonConfig {
+    web::JsonConfig::default()
+        .limit(limit)
+        .error_handler(|err, _req| match err {
+            JsonPayloadError::OverflowKnownLength { .. } | JsonPayloadError::Overflow { .. } => {
+                ApiError::JsonBodyTooLarge {
+                    error: err.to_string(),
+                }
+                .into()
+            }
+            err => err.into(),
+        })
+}
+
 /// Build the App that `run()` serves. Extracted as a free function so tests
 /// can drive the exact same wrap/service composition that ships in production
 /// rather than a hand-rolled stand-in. The caller chains `.app_data(...)` for
@@ -793,6 +875,7 @@ fn build_app(
         // because the consumers sit behind `HttpAuthentication`, which hands
         // its validator nothing but the request.
         .app_data(BasePath(base_path.clone()))
+        .app_data(json_config(api_config.max_json_body_bytes))
         .wrap_fn(|req, srv| {
             let log_level = if req.method() == Method::GET && req.path() == "/healthz" {
                 Level::TRACE
@@ -908,6 +991,7 @@ fn api_scope(base_path: &str) -> Scope {
         .service(endpoints::pipeline_management::post_pipeline_dismiss_error)
         .service(endpoints::pipeline_management::post_pipeline_clear)
         .service(endpoints::pipeline_management::get_pipeline_logs)
+        .service(endpoints::pipeline_management::get_pipeline_deployment)
         .service(endpoints::pipeline_management::pipeline_events::list_pipeline_events)
         .service(endpoints::pipeline_management::pipeline_events::get_pipeline_event)
         // Pipeline interaction endpoints
@@ -934,7 +1018,6 @@ fn api_scope(base_path: &str) -> Scope {
         .service(endpoints::pipeline_interaction::get_pipeline_metrics)
         .service(endpoints::pipeline_interaction::get_pipeline_time_series)
         .service(endpoints::pipeline_interaction::get_pipeline_time_series_stream)
-        .service(endpoints::pipeline_interaction::get_pipeline_circuit_profile)
         .service(endpoints::pipeline_interaction::get_pipeline_circuit_json_profile)
         .service(endpoints::pipeline_interaction::get_pipeline_dataflow_graph)
         .service(endpoints::pipeline_interaction::get_pipeline_heap_profile)
@@ -1056,7 +1139,6 @@ pub(crate) struct ServerState {
     pub runner: RunnerInteraction,
     pub common_config: CommonConfig,
     pub config: ApiServerConfig,
-    pub jwk_cache: Arc<Mutex<JwkCache>>,
     pub issuer_jwk_cache: Arc<Mutex<IssuerJwkCache>>,
     /// Which logins have had their profile read from the identity provider
     /// recently, and where each issuer's UserInfo endpoint lives.
@@ -1082,14 +1164,18 @@ impl ServerState {
     ) -> AnyResult<Self> {
         let runner = RunnerInteraction::new(common_config.clone(), db.clone());
         let db_copy = db.clone();
-        let demos = read_demos_from_directories(&config.demos_dir);
+        let all_demos = read_demos_from_directories(&config.demos_dir);
+        let demos = if common_config.allow_rust_udfs {
+            all_demos
+        } else {
+            demos_without_rust_udfs(all_demos)
+        };
         let oidc_root_certs = common_config.configured_root_certificates().await?;
         Ok(Self {
             db,
             runner,
             common_config,
             config,
-            jwk_cache: Arc::new(Mutex::new(JwkCache::new())),
             issuer_jwk_cache: Arc::new(Mutex::new(IssuerJwkCache::new())),
             user_profiles: Arc::new(Mutex::new(UserProfileCache::new())),
             oidc_clients: OidcClients::new(&oidc_root_certs)?,
@@ -1197,6 +1283,10 @@ pub async fn run(
             .app_data(state_cloned.clone())
             .app_data(client)
     })
+    // Close the connection when the client closes it. Otherwise a streaming response that
+    // writes nothing, such as the logs of a quiet pipeline, leaks its connection until a
+    // write fails.
+    .h1_allow_half_closed(false)
     .workers(common_config.http_workers)
     .worker_max_blocking_threads(std::cmp::max(512 / common_config.http_workers, 1));
 
@@ -1235,17 +1325,7 @@ pub async fn run(
     // The base path is part of the reachable URL: with `--http-base-path` set,
     // the console lives at `<origin><base>/` and the API at `<origin><base>/v0`,
     // so a bare origin printed here would send the reader to a 404.
-    let url = format!(
-        "{}://{}:{}{}",
-        if common_config.enable_https {
-            "https"
-        } else {
-            "http"
-        },
-        addr,
-        common_config.api_port,
-        base_path
-    );
+    let url = common_config.api_base_url(&addr, &base_path);
 
     // Lock both out streams so that the banner is printed in one go
     // and not interrupted by log messages from other threads.
@@ -1264,11 +1344,7 @@ Version: {} v{}{}
 ",
             url,
             url,
-            if cfg!(feature = "feldera-enterprise") {
-                "Enterprise"
-            } else {
-                "Open source"
-            },
+            crate::edition(),
             env!("CARGO_PKG_VERSION"),
             if env!("FELDERA_PLATFORM_VERSION_SUFFIX").is_empty() {
                 "".to_string()
@@ -1543,10 +1619,10 @@ mod tests {
     /// `actix-cors` again, this test fails.
     #[actix_web::test]
     async fn static_immutable_has_no_credentialed_cors_headers() {
-        // test_config() leaves dev_mode=false, so .cors() returns the
-        // credentialed variant — exactly the variant that *would* poison
-        // Firefox caching if applied to /_app/immutable/.
-        let cfg = ApiServerConfig::test_config();
+        // With explicit allowed origins, `.cors()` adds the credentialed CORS
+        // headers that this test checks for.
+        let mut cfg = ApiServerConfig::test_config();
+        cfg.allowed_origins = Some(vec!["http://example.com".to_string()]);
         let app = test::init_service(build_app(&cfg, &None)).await;
 
         let req = test::TestRequest::get()
@@ -1579,10 +1655,12 @@ mod tests {
 
     /// `/config/authentication` is the one unauthenticated endpoint
     /// that must be reachable cross-origin (before any OIDC token is issued).
-    /// Verifies CORS preflight succeeds with credentialed CORS.
+    /// Verifies that CORS preflight from an allowed origin succeeds with
+    /// credentialed CORS.
     #[actix_web::test]
     async fn config_authentication_preflight_returns_credentialed_cors() {
-        let cfg = ApiServerConfig::test_config();
+        let mut cfg = ApiServerConfig::test_config();
+        cfg.allowed_origins = Some(vec!["http://example.com".to_string()]);
         let app = test::init_service(build_app(&cfg, &None)).await;
 
         let req = test::TestRequest::default()
@@ -1614,11 +1692,12 @@ mod tests {
     }
 
     /// `/v0/*` is the auth-bearing API surface consumed by external SDKs in
-    /// browsers. CORS preflight must succeed with credentialed CORS or those
-    /// clients break.
+    /// browsers. CORS preflight from an allowed origin must succeed with
+    /// credentialed CORS or those clients break.
     #[actix_web::test]
     async fn v0_preflight_returns_credentialed_cors() {
-        let cfg = ApiServerConfig::test_config();
+        let mut cfg = ApiServerConfig::test_config();
+        cfg.allowed_origins = Some(vec!["http://example.com".to_string()]);
         let app = test::init_service(build_app(&cfg, &None)).await;
 
         let req = test::TestRequest::default()
@@ -1648,6 +1727,35 @@ mod tests {
                 .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .map(|h| h.to_str().unwrap_or("")),
             Some("http://example.com"),
+        );
+    }
+
+    /// Without explicit allowed origins, the API accepts any origin but does
+    /// not allow credentials, so a page on another site cannot send the
+    /// browser's cookies or HTTP auth.
+    #[actix_web::test]
+    async fn v0_preflight_from_any_origin_is_not_credentialed() {
+        let cfg = ApiServerConfig::test_config();
+        let app = test::init_service(build_app(&cfg, &None)).await;
+
+        let req = test::TestRequest::default()
+            .method(Method::OPTIONS)
+            .uri("/v0/pipelines")
+            .insert_header((header::ORIGIN, "http://example.com"))
+            .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "GET"))
+            .to_request();
+        let res = test::call_service(&app, req).await;
+
+        assert!(
+            res.status().is_success(),
+            "preflight returned {}",
+            res.status()
+        );
+        assert!(
+            res.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .is_none(),
+            "any-origin CORS allows credentials",
         );
     }
 
@@ -1916,5 +2024,194 @@ mod tests {
             StatusCode::FORBIDDEN,
             "RBAC denied a base-path API request; the route table matches root-relative paths",
         );
+    }
+
+    /// `--max-json-body-bytes` sets the largest pipeline that `PUT /v0/pipelines/{name}`
+    /// accepts, and the 413 response names the setting.
+    #[actix_web::test]
+    async fn max_json_body_bytes_limits_pipeline_put() {
+        use crate::db::test::setup_pg;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        /// How the test sends the body.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Sent {
+            /// With `Content-Length`.
+            Sized,
+            /// Without `Content-Length`: the limit is found while the body streams in.
+            Streamed,
+            /// Gzip-compressed and small on the wire: the limit applies after decompression.
+            Gzip,
+        }
+
+        crate::ensure_default_crypto_provider();
+        let (db, _temp) = setup_pg().await;
+        let db = Arc::new(Mutex::new(db));
+        // A 3 MiB program: over a 2 MiB limit (the actix-web default), under the default limit.
+        let body = serde_json::json!({"name": "p", "program_code": "x".repeat(3 * 1024 * 1024)});
+        let json = serde_json::to_vec(&body).unwrap();
+        let cases = [
+            (Some(2 * 1024 * 1024), Sent::Sized, 413),
+            (Some(2 * 1024 * 1024), Sent::Streamed, 413),
+            (Some(2 * 1024 * 1024), Sent::Gzip, 413),
+            (None, Sent::Sized, 201),
+        ];
+        for (limit, sent, expected_status) in cases {
+            let mut cfg = ApiServerConfig::test_config();
+            if let Some(limit) = limit {
+                cfg.max_json_body_bytes = limit;
+            }
+            let state = WebData::new(ServerState::test_state(db.clone()).await);
+            let app = test::init_service(build_app(&cfg, &None).app_data(state)).await;
+            let payload = if sent == Sent::Gzip {
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                encoder.write_all(&json).unwrap();
+                encoder.finish().unwrap()
+            } else {
+                json.clone()
+            };
+            let mut req = test::TestRequest::put()
+                .uri("/v0/pipelines/p")
+                .insert_header(header::ContentType::json())
+                .set_payload(payload);
+            if sent == Sent::Gzip {
+                req = req.insert_header((header::CONTENT_ENCODING, "gzip"));
+            }
+            let mut req = req.to_request();
+            if sent == Sent::Streamed {
+                req.headers_mut().remove(header::CONTENT_LENGTH);
+            }
+            let resp = test::call_service(&app, req).await;
+            let status = resp.status();
+            let text = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
+            assert_eq!(
+                status, expected_status,
+                "limit {limit:?}, sent {sent:?}: {text}"
+            );
+            if expected_status == 413 {
+                // The body is the `ErrorResponse` JSON that the clients read.
+                let error: serde_json::Value = serde_json::from_str(&text).expect(&text);
+                assert_eq!(error["error_code"], "JsonBodyTooLarge", "{text}");
+                let message = error["message"].as_str().unwrap();
+                assert!(message.contains("FELDERA_MAX_JSON_BODY_BYTES"), "{text}");
+            }
+        }
+    }
+
+    /// A gzip body that expands to 256 MiB is rejected before it is fully decompressed
+    /// (GHSA-qph8-7859-gq2f, fixed in actix-web 4.18.2). Older versions decompress the
+    /// whole chunk first, and only then compare its size with the JSON limit.
+    #[actix_web::test]
+    async fn gzip_bomb_is_not_decompressed_past_the_json_limit() {
+        use crate::db::test::setup_pg;
+        use crate::test_alloc::peak_growth;
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        const MIB: usize = 1024 * 1024;
+
+        crate::ensure_default_crypto_provider();
+        let (db, _temp) = setup_pg().await;
+        let state = WebData::new(ServerState::test_state(Arc::new(Mutex::new(db))).await);
+        let mut cfg = ApiServerConfig::test_config();
+        cfg.max_json_body_bytes = 2 * MIB;
+        let app = test::init_service(build_app(&cfg, &None).app_data(state)).await;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        let zeros = vec![0u8; MIB];
+        for _ in 0..256 {
+            encoder.write_all(&zeros).unwrap();
+        }
+        let bomb = encoder.finish().unwrap();
+        drop(zeros);
+        // Under the limit on the wire, else `Content-Length` rejects it before decompression.
+        assert!(bomb.len() < MIB, "gzip bomb is {} bytes", bomb.len());
+
+        let req = test::TestRequest::put()
+            .uri("/v0/pipelines/p")
+            .insert_header(header::ContentType::json())
+            .insert_header((header::CONTENT_ENCODING, "gzip"))
+            .set_payload(bomb)
+            .to_request();
+        let (status, growth) =
+            peak_growth(async { test::call_service(&app, req).await.status() }).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        // The limit is 2 MiB; the margin absorbs allocations of tests that run in parallel.
+        assert!(
+            growth < 64 * MIB,
+            "the request used {} MiB of heap to reject a gzip bomb",
+            growth / MIB
+        );
+    }
+
+    /// The `Compress` middleware answers in each encoding that a client asks for, and the
+    /// body decodes back to the original. The decoders are not the ones actix-http encodes
+    /// with, so a broken encoder after an actix-http upgrade fails this test.
+    #[actix_web::test]
+    async fn responses_round_trip_through_each_compression() {
+        use crate::db::test::setup_pg;
+        use std::io::Read;
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        crate::ensure_default_crypto_provider();
+        let (db, _temp) = setup_pg().await;
+        let state = WebData::new(ServerState::test_state(Arc::new(Mutex::new(db))).await);
+        let cfg = ApiServerConfig::test_config();
+        let app = test::init_service(build_app(&cfg, &None).app_data(state)).await;
+
+        let program_code = "x".repeat(64 * 1024);
+        let req = test::TestRequest::put()
+            .uri("/v0/pipelines/p")
+            .set_json(serde_json::json!({"name": "p", "program_code": program_code}))
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, req).await.status(),
+            StatusCode::CREATED
+        );
+
+        type Decode = fn(&[u8]) -> Vec<u8>;
+        let decoders: [(&str, Decode); 3] = [
+            ("gzip", |b| {
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(b)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            }),
+            ("br", |b| {
+                let mut out = Vec::new();
+                brotli_decompressor::Decompressor::new(b, 4096)
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            }),
+            ("zstd", |b| zstd::decode_all(b).unwrap()),
+        ];
+        for (encoding, decode) in decoders {
+            let req = test::TestRequest::get()
+                .uri("/v0/pipelines/p")
+                .insert_header((header::ACCEPT_ENCODING, encoding))
+                .to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{encoding}");
+            assert_eq!(
+                resp.headers().get(header::CONTENT_ENCODING).unwrap(),
+                encoding
+            );
+            let body = test::read_body(resp).await;
+            assert!(
+                body.len() < program_code.len(),
+                "{encoding} did not compress"
+            );
+            let pipeline: serde_json::Value = serde_json::from_slice(&decode(&body)).unwrap();
+            assert_eq!(pipeline["program_code"], program_code, "{encoding}");
+        }
     }
 }

@@ -1,11 +1,13 @@
 use crate::api::error::ApiError;
-use crate::api::util::parse_url_parameter;
 use crate::config::CommonConfig;
 use crate::db::listen_table::{Operation, PIPELINE_NOTIFY_CHANNEL_CAPACITY};
 use crate::db::probe::DbProbe;
 use crate::db::storage::Storage;
 use crate::db::storage_postgres::StoragePostgres;
 use crate::db::types::pipeline::PipelineId;
+use crate::db::types::resources_status::ResourcesDesiredStatus;
+use crate::db::types::storage::StorageStatus;
+use crate::db::types::tenant::TenantId;
 use crate::error::ManagerError;
 use crate::runner::error::RunnerError;
 use crate::runner::pipeline_automata::PipelineAutomaton;
@@ -17,8 +19,15 @@ use crate::runner::pipeline_logs::{
 use actix_web::HttpResponse;
 use actix_web::HttpResponseBuilder;
 use actix_web::Responder;
-use actix_web::{HttpRequest, HttpServer, get, web};
+use actix_web::body::MessageBody;
+use actix_web::dev::{ServiceRequest, ServiceResponse};
+use actix_web::http::Method;
+use actix_web::middleware::{Condition, Next, from_fn};
+use actix_web::{HttpServer, get, web};
 use async_stream::try_stream;
+use feldera_mtls::{Caller, authorize};
+use feldera_types::deployment::DeploymentState;
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::str::FromStr;
@@ -56,6 +65,20 @@ type PipelinesState = BTreeMap<PipelineId, (JoinHandle<()>, Arc<Notify>, Sender<
 /// position. Set below `RunnerInteraction::RUNNER_HTTP_REQUEST_TIMEOUT` so the API server
 /// receives a response head rather than a timeout.
 const RESUME_POSITION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Decides whether `caller` may send a `method` request for `path` to the runner server:
+/// the control plane may use every route, everyone else only `/healthz`.
+fn is_runner_request_allowed(caller: &Caller, method: &Method, path: &str) -> bool {
+    *caller == Caller::ControlPlane || (method == Method::GET && path == "/healthz")
+}
+
+/// Refuses the runner server requests that [`is_runner_request_allowed`] does not allow.
+async fn authorize_runner_caller(
+    req: ServiceRequest,
+    next: Next<impl MessageBody>,
+) -> Result<ServiceResponse<impl MessageBody>, actix_web::Error> {
+    authorize("runner", is_runner_request_allowed, req, next).await
+}
 
 /// Returns whether the runner is healthy.
 /// The health check consults the continuous probe of database reachability.
@@ -169,10 +192,10 @@ fn apply_resume_position(
 async fn get_logs(
     data: web::Data<Arc<Mutex<PipelinesState>>>,
     query: web::Query<LogsQuery>,
-    req: HttpRequest,
+    path: web::Path<String>,
 ) -> Result<impl Responder, ManagerError> {
     // Parse pipeline identifier
-    let pipeline_id = parse_url_parameter(&req, "pipeline_id")?;
+    let pipeline_id = path.into_inner();
     let pipeline_id = PipelineId(Uuid::from_str(&pipeline_id).map_err(|e| {
         ManagerError::from(ApiError::InvalidUuidParam {
             value: pipeline_id.clone(),
@@ -189,10 +212,11 @@ async fn get_logs(
             error: e,
         })
     })?;
+    // A snapshot ends by design, so it gets no "Logs have ended" notice.
     let emit_end_notice = matches!(mode, FollowMode::Full);
     // A resuming follower is answered with its position, which the logs thread sends ahead
     // of every line and which has to be in hand before the response head goes out.
-    let resolves_position = !emit_end_notice;
+    let resolves_position = matches!(mode, FollowMode::Resume(_));
 
     // Take a handle to the logs thread and release the pipelines lock before waiting on it.
     // The reconciliation loop takes the same lock, so holding it across the wait below would
@@ -239,6 +263,62 @@ async fn get_logs(
     }
 }
 
+/// Query of the runner's `/deployment` route.
+#[derive(Deserialize)]
+pub(crate) struct DeploymentQuery {
+    pub tenant_id: Uuid,
+}
+
+/// The kstatus states compute and storage are expected to reach, from the pipeline lifecycle.
+fn expected_states(
+    resources: ResourcesDesiredStatus,
+    storage: StorageStatus,
+) -> (DeploymentState, DeploymentState) {
+    let compute = match resources {
+        ResourcesDesiredStatus::Provisioned => DeploymentState::Current,
+        ResourcesDesiredStatus::Stopped => DeploymentState::NotFound,
+    };
+    let storage = match storage {
+        StorageStatus::InUse => DeploymentState::Current,
+        StorageStatus::Cleared | StorageStatus::Clearing => DeploymentState::NotFound,
+    };
+    (compute, storage)
+}
+
+/// Observes what exists for a pipeline, as reported by the pipeline executor.
+async fn get_deployment<E: PipelineExecutor + 'static>(
+    db: web::Data<Arc<Mutex<StoragePostgres>>>,
+    config: web::Data<E::Config>,
+    query: web::Query<DeploymentQuery>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, ManagerError> {
+    let pipeline_id = path.into_inner();
+    let pipeline_id = PipelineId(Uuid::from_str(&pipeline_id).map_err(|e| {
+        ManagerError::from(ApiError::InvalidUuidParam {
+            value: pipeline_id.clone(),
+            error: e.to_string(),
+        })
+    })?);
+    let pipeline = db
+        .lock()
+        .await
+        .get_pipeline_by_id_for_monitoring(TenantId(query.tenant_id), pipeline_id)
+        .await?;
+    let (compute_expected, storage_expected) = expected_states(
+        pipeline.deployment_resources_desired_status,
+        pipeline.storage_status,
+    );
+    let deployment = E::observe_deployment(
+        &config,
+        pipeline_id,
+        pipeline.deployment_config.as_ref(),
+        compute_expected,
+        storage_expected,
+    )
+    .await?;
+    Ok(HttpResponse::Ok().json(deployment))
+}
+
 /// Main to start the runner, which consists of starting an HTTP(S) server and
 /// a reconciliation loop which matches pipelines with runner automatons.
 pub async fn runner_main<E: PipelineExecutor + 'static>(
@@ -257,13 +337,31 @@ pub async fn runner_main<E: PipelineExecutor + 'static>(
     // Setup HTTP(S) server
     let data_healthz = web::Data::new(DbProbe::new(db.clone()).await);
     let data_logs = web::Data::new(pipelines.clone());
+    let require_client_certificates = common_config.require_client_certificates;
+    let data_db = web::Data::new(db.clone());
+    let data_config = web::Data::new(config.clone());
     let server = HttpServer::new(move || {
         actix_web::App::new()
+            .wrap(Condition::new(
+                require_client_certificates,
+                from_fn(authorize_runner_caller),
+            ))
             .app_data(data_healthz.clone())
             .app_data(data_logs.clone())
+            .app_data(data_db.clone())
+            .app_data(data_config.clone())
             .service(get_healthz)
             .service(get_logs)
+            .route(
+                "/deployment/{pipeline_id}",
+                web::get().to(get_deployment::<E>),
+            )
     })
+    .on_connect(Caller::record)
+    // Close the connection when the client closes it. Otherwise a streaming response that
+    // writes nothing, such as the logs of a quiet pipeline, leaks its connection until a
+    // write fails.
+    .h1_allow_half_closed(false)
     .workers(common_config.http_workers)
     .worker_max_blocking_threads(std::cmp::max(512 / common_config.http_workers, 1));
     let listener = TcpListener::bind((
@@ -277,7 +375,7 @@ pub async fn runner_main<E: PipelineExecutor + 'static>(
         )
     });
     spawn(
-        if let Some(server_config) = common_config.https_server_config() {
+        if let Some(server_config) = common_config.internal_https_server_config() {
             server
                 .listen_rustls_0_23(listener, server_config)
                 .expect("runner HTTPS server unable to listen")
@@ -290,7 +388,7 @@ pub async fn runner_main<E: PipelineExecutor + 'static>(
         },
     );
     info!(
-        "Runner {} server: ready on port {} ({} workers)",
+        "Runner {} server: ready on port {} ({} workers, client certificates {})",
         if common_config.enable_https {
             "HTTPS"
         } else {
@@ -298,6 +396,11 @@ pub async fn runner_main<E: PipelineExecutor + 'static>(
         },
         common_config.runner_port,
         common_config.http_workers,
+        if require_client_certificates {
+            "required"
+        } else {
+            "not required"
+        },
     );
 
     // Reused HTTP(S) client
@@ -469,12 +572,17 @@ mod test {
     use super::{
         FollowMode, FollowRequest, FollowerMessage, LOGS_EPOCH_HEADER, LOGS_GAP_HEADER,
         LOGS_SEQ_HEADER, LogMessage, PipelineId, PipelinesState, RESUME_POSITION_TIMEOUT,
-        ResumePosition, apply_resume_position, get_logs, logs_stream, resume_position,
+        ResumePosition, apply_resume_position, expected_states, get_logs,
+        is_runner_request_allowed, logs_stream, resume_position,
     };
+    use crate::db::types::resources_status::ResourcesDesiredStatus;
+    use crate::db::types::storage::StorageStatus;
     use crate::runner::pipeline_logs::start_thread_pipeline_logs;
-    use actix_web::http::StatusCode;
+    use actix_web::http::{Method, StatusCode};
     use actix_web::{App, test as actix_test, web};
     use actix_web::{HttpResponse, HttpResponseBuilder, ResponseError};
+    use feldera_mtls::Caller;
+    use feldera_types::deployment::DeploymentState::{Current, NotFound};
     use futures_util::StreamExt;
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -483,6 +591,37 @@ mod test {
     use tokio::sync::mpsc::{Receiver, Sender, channel};
     use tokio::sync::{Mutex, Notify, oneshot};
     use uuid::Uuid;
+
+    /// The runner admits only the control plane, apart from `/healthz`.
+    #[test]
+    fn runner_route_table() {
+        use Caller::{Anonymous, ControlPlane, External, Pipeline};
+        let pipeline_a = Uuid::from_u128(0xa);
+        let logs = format!("/logs/{pipeline_a}");
+        let callers = [
+            ControlPlane,
+            Pipeline(pipeline_a),
+            External("urn:example:sidecar".to_string()),
+            Anonymous,
+        ];
+        #[rustfmt::skip]
+        let table: Vec<(Method, &str, [bool; 4])> = vec![
+            //                         control plane, pipeline A, external, anonymous
+            (Method::GET, &logs,          [true, false, false, false]),
+            (Method::GET, "/healthz",     [true, true,  true,  true]),
+            (Method::GET, "/health%7Az",  [true, false, false, false]),
+            (Method::GET, "/unknown",     [true, false, false, false]),
+        ];
+        for (method, path, expected) in table {
+            for (caller, allowed) in callers.iter().zip(expected) {
+                assert_eq!(
+                    is_runner_request_allowed(caller, &method, path),
+                    allowed,
+                    "{caller:?} {method} {path}"
+                );
+            }
+        }
+    }
 
     /// Drains a logs stream fed by `lines`, returning the body it produced.
     async fn body_of(lines: &[&str], emit_end_notice: bool) -> String {
@@ -763,6 +902,49 @@ mod test {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// `follow=false` ends the body after the buffer, with no closing notice.
+    #[tokio::test]
+    async fn get_logs_without_follow_ends_after_the_buffer() {
+        let fixture = logs_fixture(&["one", "two"]).await;
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(fixture.pipelines.clone()))
+                .service(get_logs),
+        )
+        .await;
+        let uri = format!("/logs/{}?follow=false", fixture.pipeline_id);
+        let response =
+            actix_test::call_service(&app, actix_test::TestRequest::get().uri(&uri).to_request())
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The fixture stays open, so only the snapshot itself can end this body.
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            actix_test::read_body(response),
+        )
+        .await
+        .expect("the body did not end after the buffer");
+        let body = std::str::from_utf8(&body).expect("body is not UTF-8");
+        let lines: Vec<&str> = body.lines().collect();
+        assert!(
+            lines[0].contains("Fresh start of pipeline logs"),
+            "unexpected opening line: {}",
+            lines[0]
+        );
+        assert_eq!(&lines[1..], ["one", "two"]);
+        fixture.close();
+    }
+
+    /// A snapshot has no position, so `cursor` with `follow=false` is refused.
+    #[tokio::test]
+    async fn get_logs_rejects_a_cursor_without_follow() {
+        let fixture = logs_fixture(&[]).await;
+        let uri = format!("/logs/{}?cursor=&follow=false", fixture.pipeline_id);
+        let (status, _, _) = response_at(fixture, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
     /// A logs thread that never reports a position costs the caller a retry. An unbounded
     /// wait would hold the request until the API server's proxy timeout reported the runner
     /// as unreachable.
@@ -893,5 +1075,25 @@ mod test {
         let body = actix_test::read_body(response).await;
         assert_eq!(std::str::from_utf8(&body).expect("body is not UTF-8"), "");
         drop_follower.await.expect("follower was never taken");
+    }
+
+    /// Compute exists only while provisioned; storage exists until it is cleared.
+    #[test]
+    fn expected_states_follow_the_lifecycle() {
+        use ResourcesDesiredStatus::{Provisioned, Stopped};
+        use StorageStatus::{Cleared, Clearing, InUse};
+        for (resources, storage, expected) in [
+            (Provisioned, InUse, (Current, Current)),
+            (Stopped, InUse, (NotFound, Current)),
+            (Stopped, Clearing, (NotFound, NotFound)),
+            (Stopped, Cleared, (NotFound, NotFound)),
+            (Provisioned, Cleared, (Current, NotFound)),
+        ] {
+            assert_eq!(
+                expected_states(resources, storage),
+                expected,
+                "{resources:?} {storage:?}"
+            );
+        }
     }
 }

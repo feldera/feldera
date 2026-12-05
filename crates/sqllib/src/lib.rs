@@ -25,7 +25,7 @@ pub mod float;
 pub use float::*;
 pub(crate) mod hash_repr;
 #[doc(hidden)]
-pub use dbsp::dynamic as __hash_repr;
+pub use dbsp::dynamic::HashRepr as __HashRepr;
 
 #[doc(hidden)]
 pub mod geopoint;
@@ -58,9 +58,16 @@ pub mod flat_variant;
 
 /// VARIANT in the Parquet variant binary encoding.
 mod variant_binary;
+/// Conversions between `VariantValue` and the `VARIANT` representations of this crate.
+mod variant_value;
 pub use flat_variant::casts::*;
 pub use flat_variant::functions::*;
-pub use flat_variant::{FlatVariant, variant_to_fv, variant_to_fvN};
+pub use flat_variant::{FlatVariant, SqlVariant};
+// Re-export the engine-neutral VARIANT value that connector metadata carries, so UDFs and
+// preprocessors can use it without importing the feldera-types crate.
+pub use feldera_types::variant::{
+    VariantDecimal4, VariantDecimal8, VariantDecimal16, VariantDecimalError, VariantValue,
+};
 #[doc(hidden)]
 pub mod rfc3339;
 #[doc(hidden)]
@@ -69,14 +76,11 @@ pub use regex::Regex;
 #[doc(hidden)]
 pub use source::{SourcePosition, SourcePositionRange};
 
-mod string_interner;
-pub use string_interner::{build_string_interner, intern_string, unintern_string};
-
 // Re-export these types, so they can be used in UDFs without having to import the dbsp crate directly.
 // Perhaps they should be defined in sqllib in the first place?
 pub use dbsp::algebra::{F32, F64};
 use dbsp::{
-    DBData, MapHandle, OrdIndexedZSet, OrdZSet, OutputHandle, ZSetHandle, ZWeight,
+    DBData, LazyMapHandle, MapHandle, OrdIndexedZSet, OrdZSet, OutputHandle, ZSetHandle, ZWeight,
     algebra::{
         AddByRef, HasOne, HasZero, NegByRef, OrdIndexedZSetFactories, OrdZSetFactories, Semigroup,
         SemigroupValue, ZRingValue,
@@ -130,6 +134,18 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abs() {
+        assert_eq!(abs_i32(-5), 5);
+        assert_eq!(abs_i64N(Some(i64::MIN + 1)), Some(i64::MAX));
+    }
+
+    #[test]
+    #[should_panic(expected = "'ABS(-2147483648)' causes overflow for type INTEGER")]
+    fn abs_of_min_overflows() {
+        abs_i32(i32::MIN);
+    }
 
     // -----------------------------
     // divisor = 1000
@@ -738,9 +754,9 @@ macro_rules! some_nullable_function4 {
 /// optimized for the implementation of arithmetic operators.
 /// Assuming there exists a function is f__(x: T, y: T) -> U, this creates
 /// three functions:
-/// - f_tN_t(x: T, y: Option<T>) -> Option<U>
-/// - f_t_tN(x: Option<T>, y: T) -> Option<U>
-/// - f_tN_tN(x: Option<T>, y: Option<T>) -> Option<U>
+/// - `f_tN_t(x: T, y: Option<T>) -> Option<U>`
+/// - `f_t_tN(x: Option<T>, y: T) -> Option<U>`
+/// - `f_tN_tN(x: Option<T>, y: Option<T>) -> Option<U>`
 ///
 /// The resulting functions return Some only if all arguments are 'Some'.
 macro_rules! some_existing_operator {
@@ -777,10 +793,10 @@ pub(crate) use some_existing_operator;
 /// optimized for the implementation of arithmetic operators.
 /// Assuming there exists a function is f(x: T, y: T) -> U, this creates
 /// four functions:
-/// - f_t_t(x: T, y: T) -> U
-/// - f_tN_t(x: T, y: Option<T>) -> Option<U>
-/// - f_t_tN(x: Option<T>, y: T) -> Option<U>
-/// - f_tN_tN(x: Option<T>, y: Option<T>) -> Option<U>
+/// - `f_t_t(x: T, y: T) -> U`
+/// - `f_tN_t(x: T, y: Option<T>) -> Option<U>`
+/// - `f_t_tN(x: Option<T>, y: T) -> Option<U>`
+/// - `f_tN_tN(x: Option<T>, y: Option<T>) -> Option<U>`
 ///
 /// The resulting functions return Some only if all arguments are 'Some'.
 ///
@@ -837,34 +853,43 @@ where
 
 //////////////////////////////////////////
 
+/// Panic for an `ABS(value)` that overflows.
+#[cold]
+fn abs_failed<T: std::fmt::Display>(value: T) -> ! {
+    panic!(
+        "'ABS({value})' causes overflow for type {}",
+        type_name(std::any::type_name::<T>())
+    )
+}
+
 #[doc(hidden)]
 #[inline(always)]
 pub fn abs_i8(left: i8) -> i8 {
-    left.abs()
+    left.checked_abs().unwrap_or_else(|| abs_failed(left))
 }
 
 #[doc(hidden)]
 #[inline(always)]
 pub fn abs_i16(left: i16) -> i16 {
-    left.abs()
+    left.checked_abs().unwrap_or_else(|| abs_failed(left))
 }
 
 #[doc(hidden)]
 #[inline(always)]
 pub fn abs_i32(left: i32) -> i32 {
-    left.abs()
+    left.checked_abs().unwrap_or_else(|| abs_failed(left))
 }
 
 #[doc(hidden)]
 #[inline(always)]
 pub fn abs_i64(left: i64) -> i64 {
-    left.abs()
+    left.checked_abs().unwrap_or_else(|| abs_failed(left))
 }
 
 #[doc(hidden)]
 #[inline(always)]
 pub fn abs_i128(left: i128) -> i128 {
-    left.abs()
+    left.checked_abs().unwrap_or_else(|| abs_failed(left))
 }
 
 #[doc(hidden)]
@@ -1058,29 +1083,6 @@ some_polymorphic_function2!(power, i32, i32, i32, i32, F64);
 
 ////////////////////////////////////////////////
 
-// Functions called by 'writelog'
-#[doc(hidden)]
-pub fn dump<T>(prefix: SqlString, data: &T) -> T
-where
-    T: Debug + Clone,
-{
-    println!("{}: {:?}", prefix.str(), data);
-    data.clone()
-}
-
-#[doc(hidden)]
-pub fn print(str: SqlString) {
-    print!("{}", str.str())
-}
-
-#[doc(hidden)]
-pub fn print_opt(str: Option<SqlString>) {
-    match str {
-        None => print!("NULL"),
-        Some(x) => print!("{}", x.str()),
-    }
-}
-
 #[doc(hidden)]
 pub fn zset_map<D, T, F>(data: &WSet<D>, mapper: F) -> WSet<T>
 where
@@ -1114,7 +1116,8 @@ where
 {
     let factories = OrdZSetFactories::new::<D, (), ZWeight>();
 
-    let mut builder = OrdWSetBuilder::with_capacity(&factories, data.len(), data.len());
+    let mut builder =
+        OrdWSetBuilder::with_capacity(&factories, data.len_upper_bound(), data.len_upper_bound());
 
     let mut cursor = data.cursor();
     while cursor.key_valid() {
@@ -1144,8 +1147,11 @@ where
     F: Fn((&K, &D), &T) -> bool,
 {
     let factories = OrdIndexedZSetFactories::new::<K, D, ZWeight>();
-    let mut builder =
-        OrdIndexedWSetBuilder::with_capacity(&factories, data.key_count(), data.len());
+    let mut builder = OrdIndexedWSetBuilder::with_capacity(
+        &factories,
+        data.key_count_upper_bound(),
+        data.len_upper_bound(),
+    );
 
     let mut cursor = data.cursor();
     while cursor.key_valid() {
@@ -1192,6 +1198,31 @@ pub fn append_to_map_handle<K, V, U>(
         } else {
             let key = unsafe { cursor.key().downcast::<V>() };
             handle.push(key_f(&key.clone()), Update::Insert(key.clone()));
+        }
+        cursor.step_key();
+    }
+}
+
+#[doc(hidden)]
+pub fn append_to_lazy_map_handle<K, V>(
+    data: &WSet<V>,
+    handle: &LazyMapHandle<K, V>,
+    key_f: fn(&V) -> K,
+) where
+    K: DBData,
+    V: DBData,
+{
+    let mut cursor = data.cursor();
+    while cursor.key_valid() {
+        let w = *cursor.weight().deref();
+        if !w.is_zero() {
+            // The lazy map takes whole records and deletes rather than
+            // upserts: a delete names its key alone, and a write carries the
+            // record that replaces whatever the key held.
+            // SAFETY: `data` is a `WSet<V>`, so every key is a `V`.
+            let record = unsafe { cursor.key().downcast::<V>() };
+            let value = if w.ge0() { Some(record.clone()) } else { None };
+            handle.push(key_f(record), value);
         }
         cursor.step_key();
     }

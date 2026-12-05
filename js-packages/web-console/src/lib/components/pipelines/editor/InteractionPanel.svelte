@@ -1,12 +1,12 @@
 <script lang="ts">
   import { TabsPanel } from 'common-ui'
-  import PanelAdHocQuery from '$lib/components/pipelines/editor/TabAdHocQuery.svelte'
-  import * as TabSamplyProfile from '$lib/components/pipelines/editor/TabSamplyProfile.svelte'
-  import { useLayoutSettings } from '$lib/compositions/layout/useLayoutSettings.svelte'
-  import { useLocalStorage } from '$lib/compositions/localStore.svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
-  import type { PipelineMetrics } from '$lib/functions/pipelineMetrics'
-  import type { ExtendedPipeline } from '$lib/services/pipelineManager'
+  import PanelAdHocQuery from '#lib/components/pipelines/editor/TabAdHocQuery.svelte'
+  import * as TabSamplyProfile from '#lib/components/pipelines/editor/TabSamplyProfile.svelte'
+  import { useLayoutSettings } from '#lib/compositions/layout/useLayoutSettings.svelte.ts'
+  import { useLocalStorage } from '#lib/compositions/localStore.svelte.js'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import type { PipelineMetrics } from '#lib/functions/pipelineMetrics.ts'
+  import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
 
   let {
     pipeline,
@@ -18,7 +18,7 @@
     deleted?: boolean
     currentTab: string | null
   } = $props()
-  const pipelineName = $derived(pipeline.current.name)
+  const pipelineId = $derived(pipeline.current.id)
 
   const { showInteractionPanel } = useLayoutSettings()
 
@@ -47,7 +47,7 @@
 
   const currentTab = $derived(
     useLocalStorage<(typeof tabs)[number]['id']>(
-      'pipelines/' + pipelineName + '/currentInteractionTab',
+      `pipelines/${pipelineId}/currentInteractionTab`,
       tabs[0].id
     )
   )
@@ -75,7 +75,7 @@
 
 {#snippet TabBarEndClose()}
   <button
-    class="fd fd-x ml-auto btn-icon text-[24px]"
+    class="fd fd-x ml-auto btn-icon btn-icon-sm text-[16px] text-surface-700-300"
     onclick={() => {
       _currentTab = null
       showInteractionPanel.value = false
@@ -84,4 +84,11 @@
   ></button>
 {/snippet}
 
-<TabsPanel {tabs} bind:currentTab={currentTab.value} tabProps={{ pipeline, deleted }} />
+<!-- A 40px tab row, like the file tabs and the pipelines list beside it, so all three line up. -->
+<TabsPanel
+  {tabs}
+  bind:currentTab={currentTab.value}
+  tabProps={{ pipeline, deleted }}
+  tabLabelVariant="underline"
+  headerClass="[&>[role=tab]]:mt-2! [&>button:not([role=tab])]:my-2!"
+/>

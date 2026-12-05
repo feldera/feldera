@@ -1,5 +1,5 @@
 /**
- * Home page scroll layout.
+ * Home page scroll layout, and the order of the header's controls.
  *
  * The page is the only scroll container. The pipelines table is laid out at full
  * height, and `PinnedSections` holds the sections below it at the bottom of the screen
@@ -10,9 +10,10 @@
  * browser's scrollbar metrics are.
  */
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
-import type { Demo, PipelineThumb } from '$lib/services/pipelineManager'
+import type { Demo, PipelineThumb } from '#lib/services/pipelineManager.ts'
 
 const { PLATFORM_VERSION } = vi.hoisted(() => ({ PLATFORM_VERSION: '1.0.0' }))
 
@@ -33,17 +34,6 @@ const thumb = (name: string): PipelineThumb =>
     deploymentRuntimeStatusDetails: { connector_stats: { num_errors: 0 } },
     connectors: { numErrors: 0 }
   }) as unknown as PipelineThumb
-
-// The page reads `pipelines` on every reactive pass. Returning the same array for the
-// same names keeps the table from rebuilding its rows on each read, which leaves fewer
-// of `TableHandler`'s deferred scroll writes pending at teardown.
-let cachedThumbs: { names: string[]; thumbs: PipelineThumb[] } | undefined
-const thumbsFor = (names: string[]) => {
-  if (cachedThumbs?.names !== names) {
-    cachedThumbs = { names, thumbs: names.map(thumb) }
-  }
-  return cachedThumbs.thumbs
-}
 
 // The mocked composition below reads `list.names`. A test sets it before rendering to
 // control how tall the table is.
@@ -83,22 +73,22 @@ vi.mock('$app/state', () => ({
 }))
 vi.mock('$app/navigation', () => ({
   goto: vi.fn(),
-  invalidateAll: vi.fn(),
+  refreshAll: vi.fn(),
   preloadCode: vi.fn(() => Promise.resolve())
 }))
-vi.mock('$lib/services/redirectTarget', () => ({
+vi.mock('#lib/services/redirectTarget.ts', () => ({
   takeRedirectTarget: vi.fn(),
   stashRedirectTarget: vi.fn()
 }))
 // Dialog bodies the profile menu can open. Each one fetches on import, and no test
 // opens them.
-vi.mock('$lib/components/other/ApiKeyMenu.svelte', () => ({ default: () => {} }))
-vi.mock('$lib/components/other/OidcTrustMenu.svelte', () => ({ default: () => {} }))
+vi.mock('#lib/components/other/ApiKeyMenu.svelte', () => ({ default: () => {} }))
+vi.mock('#lib/components/other/OidcTrustMenu.svelte', () => ({ default: () => {} }))
 // The page and the demo tiles read this list. Nothing here polls the API.
-vi.mock('$lib/compositions/pipelines/usePipelineList.svelte', () => ({
+vi.mock('#lib/compositions/pipelines/usePipelineList.svelte.ts', () => ({
   usePipelineList: () => ({
     get pipelines() {
-      return thumbsFor(list.names)
+      return list.names.map(thumb)
     }
   }),
   useUpdatePipelineList: () => ({
@@ -107,7 +97,7 @@ vi.mock('$lib/compositions/pipelines/usePipelineList.svelte', () => ({
     discardPendingListRefresh: vi.fn()
   })
 }))
-vi.mock('$lib/compositions/useDemos.svelte', () => ({
+vi.mock('#lib/compositions/useDemos.svelte.ts', () => ({
   useDemos: () => ({
     get current() {
       return demos as unknown as Demo[]
@@ -117,7 +107,9 @@ vi.mock('$lib/compositions/useDemos.svelte', () => ({
 }))
 
 // Imported AFTER vi.mock so the mocks take effect.
-import { pinnedPeekHeightPixels } from '$lib/components/layout/PinnedSections.svelte'
+import GlobalModal from '#lib/components/dialogs/GlobalModal.svelte'
+import { pinnedPeekHeightPixels } from '#lib/components/layout/PinnedSections.svelte'
+import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
 import HomePage from './+page.svelte'
 
 const SCROLL_AREA_HEIGHT = 800
@@ -323,13 +315,82 @@ describe('/ (home) scroll layout', () => {
     const visible = scrollArea.getBoundingClientRect()
 
     click(demosHeader(section))
+    // The section scrolls into view: its top reaches the upper half of the scroll area. A
+    // section taller than the lower half scrolls its top all the way up instead.
     await expect
-      .poll(() => section.getBoundingClientRect().bottom)
-      .toBeLessThanOrEqual(visible.bottom + 1)
+      .poll(() => section.getBoundingClientRect().top - visible.top)
+      .toBeLessThanOrEqual(SCROLL_AREA_HEIGHT / 2)
 
-    // All of the section shows now, so this click reaches the collapse toggle.
+    // The section is in view now, so this click reaches the collapse toggle.
     click(demosHeader(section))
 
     await expect.poll(() => section.textContent).not.toContain('Demo 0')
+  })
+})
+
+describe('/ (home) header', () => {
+  // Below 1280px the header collapses into a single drawer button, and the test iframe
+  // is narrower than that by default. These tests widen the iframe and restore it for
+  // whatever runs next.
+  const narrow = { width: window.innerWidth, height: window.innerHeight }
+  beforeEach(() => page.viewport(1400, 900))
+  afterEach(() => page.viewport(narrow.width, narrow.height))
+
+  it('offers the support bundle dialog between the community menu and Book a demo', async () => {
+    const { container } = await renderHome()
+
+    // The button is a direct child of the header row, so its parent is the header.
+    const bundles = container.querySelector<HTMLElement>('[data-testid=btn-open-support-bundle]')!
+    const header = bundles.parentElement!
+    const labelled = (text: string) =>
+      [...header.querySelectorAll<HTMLElement>('a, button')]
+        .find((control) => control.textContent?.includes(text))!
+        .getBoundingClientRect()
+    expect(labelled('Community').right).toBeLessThanOrEqual(
+      bundles.getBoundingClientRect().left + 1
+    )
+    expect(bundles.getBoundingClientRect().right).toBeLessThanOrEqual(
+      labelled('Book a demo').left + 1
+    )
+  })
+  it('leaves New Pipeline to the pipeline table, out of the header', async () => {
+    const { container } = await renderHome()
+    const bundles = container.querySelector<HTMLElement>('[data-testid=btn-open-support-bundle]')!
+    const header = bundles.parentElement!
+
+    expect(header.textContent).not.toContain('New Pipeline')
+  })
+  it('spaces the header controls 8px apart', async () => {
+    const { container } = await renderHome()
+    const bundles = container.querySelector<HTMLElement>('[data-testid=btn-open-support-bundle]')!
+
+    expect(getComputedStyle(bundles.parentElement!).columnGap).toBe('8px')
+  })
+  it('opens the support bundle dialog from an icon button with a title', async () => {
+    const { container } = await renderHome()
+    const bundles = container.querySelector<HTMLElement>('[data-testid=btn-open-support-bundle]')!
+
+    // The icon carries no text, so the title is what names the button.
+    expect(bundles.title).toBe('Open support bundle')
+    expect(bundles.textContent!.trim()).toBe('')
+
+    bundles.click()
+
+    const target = document.createElement('div')
+    document.body.appendChild(target)
+    const modal = render(GlobalModal, { target, props: { dialog: useGlobalDialog().dialog } })
+    expect(target.querySelector('[data-testid=box-all-bundles]')).toBeTruthy()
+    await modal.unmount()
+    useGlobalDialog().dialog = null
+  })
+})
+
+describe('/ (home) title', () => {
+  it('replaces a stale tab title with the product name', async () => {
+    document.title = 'nb-unihost-2 | Feldera'
+
+    render(HomePage)
+
+    await expect.poll(() => document.title).toBe('Feldera')
   })
 })

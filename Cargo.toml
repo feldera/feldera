@@ -1,6 +1,6 @@
 [workspace.package]
 authors = ["Feldera Team <dev@feldera.com>"]
-version = "0.356.0"
+version = "0.395.0"
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/feldera/feldera"
 repository = "https://github.com/feldera/feldera"
@@ -13,10 +13,12 @@ edition = "2021"
 [workspace]
 members = [
   "crates/adapterlib",
-  "crates/adapters",
+  "crates/connectors",
+  "crates/static-connectors",
   "crates/dbsp",
   "crates/feldera-macros",
   "crates/feldera-observability",
+  "crates/feldera-mtls",
   "crates/fda",
   "crates/nexmark",
   "crates/feldera-types",
@@ -45,30 +47,34 @@ resolver = "2"
 actix = "0.13.1"
 actix-codec = "0.5.0"
 actix-cors = "0.7.1"
-actix-files = "0.6.10"
-actix-http = "3.12.1"
+actix-files = "0.7.3"
+# 3.20.1 adds the decoder limit for CVE-2026-128242; actix-web below applies it.
+actix-http = "3.20.1"
+actix-tls = { version = "3.4.0", default-features = false, features = ["accept", "rustls-0_23"] }
 actix-test = "0.1.1"
-actix-web = "4.11.0"
+# 4.18.2 bounds decompressed request bodies by the extractor limits (CVE-2026-128242).
+# Test: `gzip_bomb_is_not_decompressed_past_the_json_limit`.
+actix-web = "4.18.2"
 actix-web-httpauth = "0.8.0"
 actix-web-static-files = "4.0.1"
 actix-ws = "0.3.0"
-ahash = "0.8"
 anyhow = "1.0.91"
 apache-avro = "0.18.0"
 arc-swap = "1.5.1"
 arcstr = "1.2.0"
-arrow = "58"
-arrow-json = "58"
-arrow-schema = "58"
+arrow = "59"
+arrow-json = "59"
+arrow-schema = "59"
 ascii_table = "=4.0.2"
 async-channel = "2.3.1"
 # Its default feature set selects ring; aws-lc-rs is the same choice made
 # elsewhere in this workspace. The rest of the list restates the defaults, so
 # revisit it when upgrading.
-async-nats = { version = "0.47.0", default-features = false, features = [
+async-nats = { version = "0.51.0", default-features = false, features = [
     "server_2_10",
     "server_2_11",
     "server_2_12",
+    "server_2_14",
     "service",
     "aws-lc-rs",
     "jetstream",
@@ -97,16 +103,27 @@ aws-sdk-s3 = { version = "1.122.0", default-features = false, features = [
   "behavior-version-latest"
 ] }
 aws-types = "1.1.7"
+# The DynamoDB sink classifies and describes SDK errors with these.
+aws-credential-types = "1.2.14"
+aws-runtime = "1.7.2"
+aws-smithy-runtime-api = "1.12.3"
+aws-smithy-types = "1.5.0"
 backoff = "0.4.0"
 aws-lc-rs = "1.18.0"
 rsa = { version = "0.9.10", features = ["std"] }
 rcgen = { version = "0.14.8", default-features = false, features = ["pem", "aws_lc_rs"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["aws-lc-rs"] }
+# Pulled in by async-nats for ws:// server URLs. Its default hashes the
+# websocket handshake with sha1_smol; the feature keeps it on aws-lc-rs.
+# Keep the version in sync with the one async-nats depends on, or the
+# lockfile ends up with two copies and only async-nats's one is used.
+tokio-websockets = { version = "0.13.3", default-features = false, features = ["aws_lc_rs"] }
 base64 = "0.22.1"
 base58 = "0.2.0"
-binrw = "0.13.3"
+binrw = "0.15.2"
 blake3 = "1.8.2"
 bstr = "0.2.1"
+brotli-decompressor = "5.0.0"
 bytemuck = { version = "1.16.3", features = ["derive"] }
 bytes = "1.11.1"
 bytestring = "1.4.0"
@@ -122,6 +139,7 @@ comfy-table = "7.1.3"
 compare = "0.1.0"
 core_affinity = "0.8.1"
 crc32c = "0.6.4"
+crc32fast = "1.5.2"
 criterion = "0.5.1"
 crossbeam = "0.8.4"
 crossbeam-utils = "0.8.6"
@@ -129,52 +147,39 @@ csv = "1.2.2"
 csv-core = "0.1.10"
 data-encoding = "2.9.0"
 dashmap = "6.1.0"
-datafusion = "53.1"
-dbsp = { path = "crates/dbsp", version = "0.356.0" }
+# TODO: un-ignore `a_spilling_aggregation_does_not_deadlock` once a release
+# carries apache/datafusion#24891.
+datafusion = "55"
+dbsp = { path = "crates/dbsp", version = "0.395.0" }
 # JSON functions applied to strings.
-datafusion-functions-json = "0.53.1"
+datafusion-functions-json = "0.55.4"
 dbsp_nexmark = { path = "crates/nexmark" }
 deadpool-postgres = "0.14.1"
-# Feldera fork of delta-rs: upstream tag `rust-v0.32.3` + 6 patches, on branch
-# `dv-scan-order-backport-0.32.3`. When bumping the pinned revision, preserve
-# these patches:
-#   - 7f8bb445 "Disable unsupported feature check." — relax the writer-side
-#     protocol-feature gate so we can write tables produced by newer clients.
-#   - 297f2dd1 "delta-rs: resolve column-mapped Uniform/Iceberg columns by
-#     Parquet field id." — fixes `col-<id> is missing from the physical schema`
-#     when reading UC-Uniform-over-Iceberg tables (columnMapping.mode=id). #6557.
-#   - 4913d02f "catalog-unity: refresh Unity Catalog S3 credentials before they
-#     expire" — the vended temporary credentials last an hour, so a long-running
-#     `uc://` pipeline failed with `ExpiredToken` without this.
-#   - 943cf48b "delta-rs: load deletion vectors without the blocking pool":
-#     planning a scan spawned one blocking task per deletion-vector file, and
-#     each waited on a hand-off that needed a second thread from the same pool,
-#     so a table with enough vectors deadlocked Tokio's pool for good. Reported
-#     upstream with a standalone reproduction:
-#     https://github.com/ryzhyk/delta-rs-dv-deadlock
-#   - 78a5d066 "delta-rs: regression test for the deletion-vector blocking-pool
-#     deadlock": eight vectors against four blocking threads, which wedges
-#     without the patch above.
-#   - 9c858990 "delta-rs: backport delta-io/delta-rs#4692 onto 0.32.3" — the
-#     deletion-vector keep mask is consumed in physical row order, so a scan
-#     that splits, filters or reorders a file underneath it returns the right
-#     number of rows made of the wrong records. Onto 0.32.3 rather than a
-#     rebase, because #4692 targets DataFusion 54/55 and our iceberg fork pins
-#     53; one part of it needs `FileScanConfigBuilder::with_output_partitioning`,
-#     which 53 lacks, and is done with a file-source wrapper instead. The commit
-#     message lists what was and was not ported.
-#
-# Reverted along the way, do not reinstate without reading #4692:
-#   - 5b35c098 "round-robin pre-split unpartitioned scans into target_partitions
-#     FileGroups" — incompatible with #4692, which requires a single input
-#     partition wherever masks are applied. DataFusion's own
-#     repartition_file_scans covers the same ground.
-# Diff vs. upstream:
-#   https://github.com/delta-io/delta-rs/compare/rust-v0.32.3...feldera:delta-rs:dv-scan-order-backport-0.32.3
-deltalake = { git = "https://github.com/feldera/delta-rs.git", rev = "9c85899091c75f5f3283e9628157f7b739807002" }
-deltalake-catalog-unity = { git = "https://github.com/feldera/delta-rs.git", rev = "9c85899091c75f5f3283e9628157f7b739807002" }
+# Feldera fork of delta-rs: upstream `main` + 8 commits on branch
+# `main-feldera`. Keep them when bumping the rev:
+#   - "Disable unsupported feature check.": read tables with reader features
+#     delta-rs does not list. Five upstream tests fail by design.
+#     Test: `delta_table_snapshot_unlisted_reader_feature_test`.
+#   - "catalog-unity: refresh Unity Catalog S3 credentials before they expire":
+#     long `uc://` pipelines failed with `ExpiredToken` (upstream #4628).
+#   - "resolve column-mapped Uniform/Iceberg columns by Parquet field id":
+#     `mode = 'id'` reads (#6557, #7279).
+#   - "load deletion vectors without the blocking pool" and its regression
+#     test: a table with many vectors deadlocked Tokio (upstream #4657).
+#     Test: `delta_table_deletion_vector_scan_without_blocking_pool_test`.
+#   - "round-robin pre-split unpartitioned scans": reads a many-file table in
+#     parallel (#2042). `DELTA_SCAN_ROUND_ROBIN=false` turns it off.
+#   - "catalog-unity: add Databricks workload identity federation": `uc://`
+#     reads exchange a Kubernetes service account token for a Databricks token
+#     (`unity_federated_token_file`), with no long-lived secret.
+#   - "public file_skipping_predicate for listing the files a scan reads": a
+#     distributed Delta input lists the files that a single-host scan reads
+#     (#8064).  Test: `test_file_skipping_predicate`.
+# Upstream now, do not reapply: the delta-io/delta-rs#4692 backport.
+deltalake = { git = "https://github.com/feldera/delta-rs.git", rev = "a6c23bab1147cf819daa4497fd65538dca912044" }
+deltalake-catalog-unity = { git = "https://github.com/feldera/delta-rs.git", rev = "a6c23bab1147cf819daa4497fd65538dca912044" }
 
-delta_kernel = { package = "buoyant_kernel", version = "0.22" }
+delta_kernel = { package = "buoyant_kernel", version = "0.28" }
 derive_more = { version = "1.0.0" }
 directories = "6.0"
 dirs = "5.0"
@@ -184,21 +189,22 @@ erased-serde = "0.3.31"
 fake = "2.10"
 fastbloom = "0.14.0"
 fdlimit = "0.3.0"
-feldera-buffer-cache = { version = "0.356.0", path = "crates/buffer-cache" }
-feldera-cloud1-client = "0.1.3"
+feldera-buffer-cache = { version = "0.395.0", path = "crates/buffer-cache" }
+feldera-cloud1-client = "0.3.0"
 feldera-datagen = { path = "crates/datagen" }
-feldera-fxp = { version = "0.356.0", path = "crates/fxp", features = ["dbsp"] }
+feldera-fxp = { version = "0.395.0", path = "crates/fxp" }
 feldera-iceberg = { path = "crates/iceberg" }
-feldera-observability = { version = "0.356.0", path = "crates/feldera-observability" }
-feldera-macros = { version = "0.356.0", path = "crates/feldera-macros" }
-feldera-modular-bloom = { version = "0.356.0", path = "crates/modular-bloom" }
-feldera-sqllib = { version = "0.356.0", path = "crates/sqllib" }
-feldera-storage = { version = "0.356.0", path = "crates/storage" }
-feldera-types = { version = "0.356.0", path = "crates/feldera-types" }
-feldera-rest-api = { version = "0.356.0", path = "crates/rest-api" }
-feldera-ir = { version = "0.356.0", path = "crates/ir" }
-feldera-adapterlib = { version = "0.356.0", path = "crates/adapterlib" }
-feldera-samply = { version = "0.356.0", path = "crates/samply" }
+feldera-observability = { version = "0.395.0", path = "crates/feldera-observability" }
+feldera-mtls = { version = "0.395.0", path = "crates/feldera-mtls" }
+feldera-macros = { version = "0.395.0", path = "crates/feldera-macros" }
+feldera-modular-bloom = { version = "0.395.0", path = "crates/modular-bloom" }
+feldera-sqllib = { version = "0.395.0", path = "crates/sqllib" }
+feldera-storage = { version = "0.395.0", path = "crates/storage" }
+feldera-types = { version = "0.395.0", path = "crates/feldera-types" }
+feldera-rest-api = { version = "0.395.0", path = "crates/rest-api" }
+feldera-ir = { version = "0.395.0", path = "crates/ir" }
+feldera-adapterlib = { version = "0.395.0", path = "crates/adapterlib" }
+feldera-samply = { version = "0.395.0", path = "crates/samply" }
 flate2 = "1.1.0"
 form_urlencoded = "1.2.0"
 fs_extra = "1.3.0"
@@ -222,13 +228,18 @@ hdrhist = "0.5"
 hex = "0.4.3"
 home = "=0.5.9"
 http = "1.3.1"
-# TODO: Use iceberg v0.10.0 when released
-iceberg = { git = "https://github.com/feldera/iceberg-rust.git", rev = "c954c5fd852c19588c44b568fdb64dded30bc9b1" }
-iceberg-catalog-glue = { git = "https://github.com/feldera/iceberg-rust.git", rev = "c954c5fd852c19588c44b568fdb64dded30bc9b1" }
-iceberg-catalog-rest = { git = "https://github.com/feldera/iceberg-rust.git", rev = "c954c5fd852c19588c44b568fdb64dded30bc9b1" }
-iceberg-catalog-s3tables = { git = "https://github.com/feldera/iceberg-rust.git", rev = "c954c5fd852c19588c44b568fdb64dded30bc9b1" }
-iceberg-datafusion = { git = "https://github.com/feldera/iceberg-rust.git", rev = "c954c5fd852c19588c44b568fdb64dded30bc9b1" }
-iceberg-storage-opendal = { git = "https://github.com/feldera/iceberg-rust.git", rev = "c954c5fd852c19588c44b568fdb64dded30bc9b1", features = ["opendal-s3", "opendal-gcs", "opendal-fs", "opendal-memory"] }
+# Feldera fork of iceberg-rust, at upstream `main` with no patches. Main,
+# because delta-rs needs DataFusion 55 and the 0.10 releases use DataFusion 53.
+iceberg = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287" }
+iceberg-catalog-glue = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287" }
+iceberg-catalog-rest = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287" }
+iceberg-catalog-s3tables = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287" }
+iceberg-storage-opendal = { git = "https://github.com/feldera/iceberg-rust", rev = "4dd8c946432f5e56a3ccc88e5b438a356ba28287", features = ["opendal-s3", "opendal-gcs", "opendal-fs", "opendal-memory"] }
+# Fork that pins `iceberg` to the rev above, or its `Table` is a different
+# type from ours. A `[patch]` cannot do this: generated pipeline workspaces do
+# not apply it. TODO: drop it when `iceberg` and `iceberg-datafusion` 0.12 both
+# come from crates.io.
+iceberg-datafusion = { git = "https://github.com/feldera/datafusion-iceberg.git", rev = "6b8cc8e589ce316b07e7183d08fbac37b260999d" }
 impl-trait-for-tuples = "0.2"
 indexmap = "2.7.1"
 indicatif = "0.17.0-rc.11"
@@ -236,10 +247,11 @@ indoc = "2.0.5"
 inventory = "0.3"
 itertools = "0.14.0"
 jemalloc_pprof = "0.7.0"
-json_to_table = "0.9.0"
+json_to_table = "0.14.0"
 jsonwebtoken = { version = "10.4.0", features = ["aws_lc_rs"] }
 lexical-core = "1.0.5"
 libc = "0.2.153"
+libtest-mimic = "0.8.2"
 like = "0.3.1"
 log = "0.4.20"
 md-5 = "0.10.6"
@@ -248,7 +260,6 @@ mach2 = "0.6.0"
 metrics = "0.23.0"
 metrics-exporter-prometheus = "0.15.3"
 metrics-util = "0.17.0"
-mimalloc-rust-sys = "1.7.2"
 mime = "0.3.16"
 mockall = "0.12.1"
 nix = "0.29.0"
@@ -262,21 +273,33 @@ num-traits = "0.2.19"
 # 0.14 selects aws-lc-rs for request signing where 0.12 used ring.
 object_store = "0.14.1"
 once_cell = "1.20.2"
+# Read errors are classified by their OpenDAL kind; iceberg-rust pins 0.58.
+opendal = { version = "0.58", default-features = false }
 ordered-float = { version = "4.2.0", features = ["serde"] }
 ouroboros = "0.18.4"
-parquet = "58"
+# Applying a Delta deletion vector to a file that Databricks Photon wrote
+# skips rows inside 256-value `DELTA_BINARY_PACKED` miniblocks, which parquet
+# supports from 59.3.2 on.
+# Tests: `masked_reader_skips_rows_inside_wide_miniblocks` and
+# `masked_reader_skips_rows_inside_bit_packed_wide_miniblocks`.
+# 59.3.3 fixes CVE-2026-125651.
+parquet = "59.3.3"
 # The Parquet variant binary encoding, used to read and write Delta and
 # Iceberg VARIANT columns. Released from arrow-rs alongside `parquet`, and
 # sharing `arrow` with it, so keep the three on one point release.
-parquet-variant = "58"
-parquet-variant-compute = "58"
+parquet-variant = "59"
+parquet-variant-compute = "59"
+parquet-variant-json = "59"
 paste = "1.0.12"
 petgraph = "0.6.0"
 pg-client-config = "0.1.2"
 pin-project-lite = "0.2.16"
 postgres = "0.19.10"
-# rustls rather than the default native-tls, which pulls the OpenSSL crate.
-postgresql_embedded = { version = "0.20.0", default-features = false, features = ["bundled", "rustls", "theseus"] }
+# rustls on aws-lc-rs rather than the default native-tls, which pulls the
+# OpenSSL crate. The `bundled` build script downloads PostgreSQL from GitHub;
+# 0.22 finds an exact POSTGRESQL_VERSION with one request, where 0.20 paged
+# through every release and failed CI when a page came back truncated.
+postgresql_embedded = { version = "0.22.0", default-features = false, features = ["bundled", "tls-rustls-aws-lc-rs", "theseus"] }
 pprof = "0.15.0"
 pretty_assertions = "1.4.0"
 prettyplease = "0.2.22"
@@ -300,6 +323,7 @@ range-set = "0.0.11"
 rdkafka = { version = "0.39.0", default-features = false }
 redis = "0.28.2"
 refinery = { version = "0.9.2", default-features = false }
+aho-corasick = "1.1.3"
 regex = "1.10.2"
 # default-features off drops default-tls, which pulls native-tls and with it the
 # OpenSSL crate; every consumer here uses rustls instead.
@@ -315,10 +339,12 @@ rmpv = "1.3.0"
 # Rust and may start requiring newer compiler features in patch releases.
 roaring = "=0.11.4"
 rstest = "0.15"
+s2-sdk = "0.31.10"
 # Make sure this is the same rustls version used by the `tonic` crate.
 # See the `ensure_default_crypto_provider` function.
 rustls = "0.23.12"
 rustls-pemfile = "2.2.0"
+rustls-webpki = { version = "0.103.15", default-features = false }
 rustls-native-certs = "0.7.3"
 rustversion = "1.0"
 rustyline = "15.0"
@@ -327,15 +353,7 @@ schema_registry_converter = { version = "4.2.0", default-features = false }
 semver = "1.0.27"
 serde = "1.0.213"
 serde_dynamo = { version = "4.3.0", features = ["aws-sdk-dynamodb+1"] }
-# serde_arrow fork that recognizes the "+00:00" timezone Iceberg uses for
-# `timestamptz` columns (upstream 0.14.2 accepts only the name "UTC").
-# Remove the git source when https://github.com/chmp/serde_arrow/pull/320
-# is released. `version` keeps the crates that depend on serde_arrow
-# publishable to crates.io; cargo drops the git source when publishing.
-# The git source goes on the dependency rather than in a `[patch]` section
-# because patches do not apply to generated SQL pipeline workspaces, which
-# import this dependency through `crates/adapters`.
-serde_arrow = { version = "0.14.2", git = "https://github.com/ryzhyk/serde_arrow.git", rev = "9555b34fb85d4323e4381ad5a09872c1696a0d34", features = ["arrow-58"] }
+serde_arrow = { version = "0.15.0", features = ["arrow-59"] }
 serde_bytes = "0.11.15"
 serde_json = { version = "1.0.132", features = ["arbitrary_precision"] }
 serde_json_path_to_error = "0.1.5"
@@ -345,6 +363,7 @@ serde_with = "3.0.0"
 serde_yaml = "0.9.34"
 serial_test = "3"
 sha2 = "0.10.8"
+signal-hook = "0.3.18"
 size-of = { version = "0.1.7", features = [
     "time-std",
     "ordered-float",
@@ -357,8 +376,8 @@ lz4_flex = { version = "0.13.1", default-features = false, features = ["std", "s
 static-files = "0.2.3"
 static_assertions = "1.1.0"
 syn = "2.0.77"
-sysinfo = "0.38.4"
-tabled = "0.17"
+sysinfo = "0.39.6"
+tabled = "0.22"
 tar = "0.4.46"
 tarpc = "0.38.0"
 tempfile = "3.21"
@@ -372,12 +391,16 @@ tikv-jemallocator = "0.6.0"
 time = { version = "0.3.47", features = ["serde", "serde-well-known"] }
 tokio = "1.50.0"
 tokio-postgres = "0.7"
+# The rustls crypto provider comes from the `rustls` dependency.
+tokio-rustls = { version = "0.26.2", default-features = false }
 tokio-stream = "0.1.18"
 tokio-util = "0.7.11"
 tracing = "0.1.40"
 tracing-subscriber = "0.3.20"
 tracing-log = "0.2.0"
+toml = "1.1"
 typedmap = "0.3.0"
+typeid = "1.0.3"
 url = { version = "2.5.0", features = ["serde"] }
 urlencoding = "2.1.3"
 utoipa = { version = "4.2", features = ["uuid", "chrono"] }
@@ -385,18 +408,21 @@ uuid = { version = "1.17.0", features = ["serde"] }
 vergen-gitcl = "1.0.0"
 wiremock = "0.6"
 xxhash-rust = "0.8.6"
-zip = "6.0.0"
+z85 = "3.0.6"
+zip = "9.5.1"
 zstd = "0.12.0"
 backtrace = "0.3.75"
 parking_lot = "0.12.4"
-# The feldera/etl fork tracks upstream supabase/etl by hand; the pinned
-# revision is an upstream commit synced into the fork's main branch.
+# feldera/etl mirrors upstream supabase/etl: its main is the upstream commit
+# pinned here, with no patches of its own since the fork's only one became
+# `PipelineConfig::drain_on_shutdown` upstream. The mirror keeps the commit
+# reachable under our control, whatever happens to upstream's history.
 # Upstream defaults to the `ring` rustls backend. Feldera's TLS goes through
 # aws-lc, so select that backend for etl's sqlx connection. Feature unification
 # makes `cargo tree -i ring` list etl anyway, through the shared rustls node;
-# the check that holds is `cargo tree -p dbsp_adapters -e features -i rustls`,
+# the check that holds is `cargo tree -p dbsp_connectors -e features -i rustls`,
 # where etl must appear only under `rustls feature "aws-lc-rs"`.
-etl = { git = "https://github.com/feldera/etl", rev = "248fa4077c5b0f3e7bc2918a9709be2a03efea73", default-features = false, features = [
+etl = { git = "https://github.com/feldera/etl", rev = "dbb7c00bf536b04108f399bb1fe56636d044d22a", default-features = false, features = [
     "tls-rustls-aws-lc-rs",
 ] }
 

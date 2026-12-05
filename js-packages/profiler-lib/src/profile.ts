@@ -3,7 +3,6 @@
 import { fail, enforceNumber, Option, OMap, type Comparable, assert, NumericRange, tuple } from "./util.js";
 import { type MirNode, SourcePositionRanges, SourcePositionRange, Sources, type Dataflow } from "./dataflow.js";
 
-type JsonMeasurement = Array<any>;
 export type NodeId = string;
 
 export type CircuitMetricCategory = string;
@@ -11,7 +10,6 @@ export type CircuitMetricCategory = string;
 export interface ProfileMetricDescription {
     readonly name: string;
     readonly category: CircuitMetricCategory;
-    readonly advanced: boolean;
     readonly description: string;
 }
 
@@ -133,19 +131,10 @@ type JsonMetricValue =
 // Serialized representation of the measurements for a node.
 type JsonProfileEntries = Array<JsonMetricBase>
 
-interface LegacyJsonProfileEntries {
-    entries: Array<JsonMeasurement>;
-}
-
 // Serialized representation of a single profile.
 interface JsonWorkerProfile {
     // Map node name to measurements.
     readonly metadata: Record<NodeId, JsonProfileEntries>;
-}
-
-interface LegacyJsonWorkerProfile {
-    // Map node name to measurements.
-    readonly metadata: Record<NodeId, LegacyJsonProfileEntries>;
 }
 
 // Serialized representation of a simple circuit node.
@@ -183,33 +172,31 @@ interface JsonGraph {
     readonly edges: Array<JsonCircuitEdge>;
 }
 
+// Serialized representation of the host (pod) that ran a range of workers.
+// Values that the host does not know are absent.
+export interface JsonHostProfile {
+    readonly ordinal: number;
+    // Global worker numbers `start` to `end - 1`.
+    readonly workers: { readonly start: number; readonly end: number };
+    readonly pod_name?: string;
+    readonly node_name?: string;
+    readonly cpu_limit_cores?: number;
+    readonly memory_limit_bytes?: number;
+    readonly memory_used_bytes?: number;
+}
+
 // Serialized JSON representation for the
 // profiles received from the Feldera pipeline manager.
 export type JsonProfiles = {
-    // The "metrics" property only exists in new profiles
-    readonly metrics: Array<ProfileMetricDescription>;
+    // Some profiles do not have the metric descriptions
+    readonly metrics?: Array<ProfileMetricDescription>;
     readonly worker_profiles: Array<JsonWorkerProfile>;
-    readonly graph: JsonGraph;
-} | {
-    readonly worker_profiles: Array<LegacyJsonWorkerProfile>;
+    // Absent in profiles from older pipelines
+    readonly hosts?: Array<JsonHostProfile>;
     readonly graph: JsonGraph;
 }
 
 ///////////////// Parsing code to decode measurements
-
-function formatValue(val: number, base: number, prefixes: Array<string>): string {
-    let index = 0;
-    while ((Math.abs(val) >= base) && (index < (prefixes.length - 1))) {
-        val = val / base;
-        index++;
-    }
-    // For sub-unit values, `maximumFractionDigits: 2` rounds non-zero numbers down to "0".
-    // Switch to `maximumSignificantDigits: 2` in that range so e.g. 0.004 -> "0.004" instead of "0".
-    const opts: Intl.NumberFormatOptions = (val !== 0 && Math.abs(val) < 1)
-        ? { maximumSignificantDigits: 2 }
-        : { minimumFractionDigits: 0, maximumFractionDigits: 2 };
-    return val.toLocaleString('en-US', opts) + prefixes[index];
-}
 
 /** How multiple metric measurements are combined for a node from the children measurements. */
 export enum AggregationMode {
@@ -232,6 +219,61 @@ export enum AggregationMode {
 /** Base class for (numeric) property values; representation which abstracts away from the
  * JSON Serialization. */
 export abstract class PropertyValue implements Comparable<PropertyValue> {
+    protected static formatValue(val: number, base: number, prefixes: Array<string>): string {
+        let index = 0;
+        while ((Math.abs(val) >= base) && (index < (prefixes.length - 1))) {
+            val = val / base;
+            index++;
+        }
+        // For sub-unit values, `maximumFractionDigits: 2` rounds non-zero numbers down to "0".
+        // Switch to `maximumSignificantDigits: 2` in that range so e.g. 0.004 -> "0.004" instead of "0".
+        const opts: Intl.NumberFormatOptions = (val !== 0 && Math.abs(val) < 1)
+            ? { maximumSignificantDigits: 2 }
+            : { minimumFractionDigits: 0, maximumFractionDigits: 2 };
+        return val.toLocaleString('en-US', opts) + prefixes[index];
+    }
+
+    protected static isFiniteNumber(raw: unknown): raw is number {
+        return typeof raw === "number" && Number.isFinite(raw);
+    }
+
+    /** A total as a percentage of the largest total on display, clamped to [0, 100]: 100 for the
+     * node holding the most, near zero for one holding a negligible share.  Zero when there is
+     * nothing on display to compare against. */
+    static totalShare(total: PropertyValue, largest: number | undefined): number {
+        const value = total.getNumericValue();
+        if (largest === undefined || largest <= 0 || value.isNone()) {
+            return 0;
+        }
+        return Math.max(0, Math.min(100, 100 * value.unwrap() / largest));
+    }
+
+    /** Shares for the totals of the toplevel node, which stands for the whole circuit.  It holds
+     * the largest total of every metric by construction, so `totalShare` would place all of them
+     * at 100.  These place each total against the others of its category -- the group it is
+     * displayed alongside -- on a log scale, since a category's totals routinely span a byte count
+     * in the billions beside a batch count in the hundreds. */
+    static categoryShares(totals: Map<string, PropertyValue>): Map<string, number> {
+        const magnitudes = new Map<string, number>();
+        const largest = new Map<string, number>();
+        for (const [metric, total] of totals) {
+            const value = total.getNumericValue();
+            if (value.isNone()) {
+                continue;
+            }
+            const magnitude = Math.max(0, value.unwrap());
+            magnitudes.set(metric, magnitude);
+            const category = MetricDescriptions.category(metric);
+            largest.set(category, Math.max(largest.get(category) ?? 0, magnitude));
+        }
+        const shares = new Map<string, number>();
+        for (const [metric, magnitude] of magnitudes) {
+            const top = largest.get(MetricDescriptions.category(metric))!;
+            shares.set(metric, top > 0 ? 100 * Math.log1p(magnitude) / Math.log1p(top) : 0);
+        }
+        return shares;
+    }
+
     abstract getNumericValue(): Option<number>;
 
     getStringValue(): string {
@@ -295,7 +337,7 @@ export abstract class PropertyValue implements Comparable<PropertyValue> {
         if (v.isSome()) {
             let value = v.unwrap();
             let prefixes = ["", "K", "M", "B"];
-            return formatValue(value, 1000, prefixes);
+            return PropertyValue.formatValue(value, 1000, prefixes);
         } else {
             return "N/A";
         }
@@ -322,6 +364,13 @@ export abstract class PropertyValue implements Comparable<PropertyValue> {
      *   - missing: delegate to the first non-missing neighbour so the result inherits the
      *     right kind. */
     abstract average(others: PropertyValue[]): PropertyValue;
+}
+
+/** Parses an untyped JSON value into a `PropertyValue`. A `PropertyValue` class implements this
+ * interface with a static `fromJson`, because TypeScript has no abstract static methods. */
+export interface PropertyValueParser {
+    /** Returns `undefined` when `raw` has the wrong JSON type for this parser. */
+    fromJson(raw: unknown): PropertyValue | undefined;
 }
 
 /** A property value represented as a numerator and denominator, which are supposed to represent a percentage. */
@@ -432,6 +481,10 @@ export class CountValue extends PropertyValue {
         return new CountValue(value.value);
     }
 
+    static fromJson(raw: unknown): CountValue | undefined {
+        return PropertyValue.isFiniteNumber(raw) ? new CountValue(raw) : undefined;
+    }
+
     getNumericValue(): Option<number> {
         return Option.some(this.value);
     }
@@ -480,6 +533,10 @@ export class BytesValue extends PropertyValue {
         return new BytesValue(value.value);
     }
 
+    static fromJson(raw: unknown): BytesValue | undefined {
+        return PropertyValue.isFiniteNumber(raw) ? new BytesValue(raw) : undefined;
+    }
+
     getNumericValue(): Option<number> {
         return Option.some(this.value);
     }
@@ -513,7 +570,7 @@ export class BytesValue extends PropertyValue {
 
     override toString(): string {
         let prefixes = ["B", "KiB", "MiB", "GiB", "TiB"];
-        return formatValue(this.value, 1024, prefixes);
+        return PropertyValue.formatValue(this.value, 1024, prefixes);
     }
 }
 
@@ -531,6 +588,10 @@ export class BooleanValue extends PropertyValue {
 
     static fromBoolMetric(value: BoolMetricValue): BooleanValue {
         return new BooleanValue(value.value);
+    }
+
+    static fromJson(raw: unknown): BooleanValue | undefined {
+        return typeof raw === "boolean" ? new BooleanValue(raw) : undefined;
     }
 
     override isComparable(): boolean {
@@ -605,6 +666,10 @@ export class StringValue extends PropertyValue {
 
     static fromString(value: string): StringValue {
         return new StringValue(value);
+    }
+
+    static fromJson(raw: unknown): StringValue | undefined {
+        return typeof raw === "string" ? new StringValue(raw) : undefined;
     }
 
     override isComparable(): boolean {
@@ -859,96 +924,23 @@ export class RatioValue extends PropertyValue {
     }
 }
 
-// This function should be deleted, it is here only to temporarily
-// support visualizing profiles generated by old versions of the runtime.
-function legacyMeasurementCategory(prop: string): string {
-    const map: Map<string, Array<string>> = new Map();
-    map.set("CPU", [
-        "time%",
-        "invocations",
-        "steps",
-        "wait_time",
-        "exchange_wait_time",
-        "merge backpressure wait",
-        "time",
-        "total_idle_time",
-        "runtime_elapsed",
-        "total_runtime",
-        "total rebalancing time",
-        "in-progress rebalancing time",
-        "integral records to repartition",
-        "accumulator records to repartition",
-        "local shard size",
-        "rebalancings"]);
-    map.set("storage", [
-        "merge reduction",
-        "output redundancy",
-        "merging batches",
-        "merging size",
-        "input batches/batches",
-        "input batches/min size",
-        "input batches/max size",
-        "input batches/avg size",
-        "input batches/total records",
-        "output batches/batches",
-        "output batches/min size",
-        "output batches/max size",
-        "output batches/avg size",
-        "output batches/total records",
-        "slot 0 loose",
-        "slot 1 loose",
-        "slot 2 loose",
-        "slot 3 loose",
-        "slot 4 loose",
-        "slot 0 completed",
-        "slot 1 completed",
-        "slot 2 completed",
-        "slot 3 completed",
-        "slot 4 completed",
-        "slot 0 merging",
-        "slot 1 merging",
-        "slot 2 merging",
-        "slot 3 merging",
-        "slot 4 merging",
-        "storage size",
-        "batch sizes",
-        "bounds",
-        "Bloom filter size",
-        "Bloom filter bits/key",
-        "Bloom filter hits",
-        "Bloom filter misses",
-        "Bloom filter hit rate"]);
-    map.set("cache", [
-        "background cache hit",
-        "foreground cache hit",
-        "background cache miss",
-        "foreground cache miss",
-        "foreground cache occupancy",
-        "background cache occupancy"]);
-    map.set("memory", [
-        "left inputs",
-        "right inputs",
-        "computed outputs",
-        "inputs",
-        "total size",
-        "allocated bytes",
-        "used bytes",
-        "shared bytes",
-        "batches",
-        "allocations"]);
-    for (const [k, v] of map) {
-        for (const value of v) {
-            if (prop.startsWith(value)) {
-                return k;
-            }
-        }
-    }
-    return "";
-}
-
 export class MetricDescriptions {
     private static KEY_ORDER: Map<string, number> = new Map();
     private static METRIC_DESCRIPTIONS: Map<string, ProfileMetricDescription> = new Map();
+
+    /** Compares the names a reader sees, with digit runs read as numbers so "Slot 2" comes
+     * before "Slot 10", and case ignored. */
+    private static readonly COLLATOR =
+        new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+
+    /** The basic measurements, the only ones shown when advanced metrics are off: operator
+     * runtime, records received, storage size, and memory size. */
+    private static readonly BASIC_MEASUREMENTS: ReadonlySet<string> = new Set([
+        "runtime_seconds",
+        "input_batches_stats.record_count",
+        "spine_storage_size_bytes",
+        "allocated_memory_bytes",
+    ]);
 
     static known(): boolean {
         return MetricDescriptions.METRIC_DESCRIPTIONS.size > 0;
@@ -984,78 +976,92 @@ export class MetricDescriptions {
     static getMetricDescription(metric: string): string | undefined {
         return MetricDescriptions.getMetricInfo(metric)?.description;
     }
-}
 
-function stripSuffix(prop: string): string {
-    let dot = prop.indexOf(".");
-    if (dot >= 0) {
-        // Dot is used when appending measurements for a metric with multiple values
-        prop = prop.substring(0, dot);
-    }
-    return prop;
-}
-
-/** Which category does a measurement belong to? */
-export function measurementCategory(prop: string): string {
-    let info = MetricDescriptions.getMetricInfo(stripSuffix(prop));
-    if (info !== undefined) {
-        return info.category;
-    }
-
-    // If we couldn't find the description, treat as if in an old-style profile
-    return legacyMeasurementCategory(prop);
-}
-
-/** The name of a measurement as shown to a user: the metric id with its separators turned into
- * spaces and the first letter capitalized, so `spine_storage_size_bytes` reads "Spine storage
- * size bytes".  Every place that names a metric on screen uses this, so the metric selector and
- * the tables agree. */
-export function measurementLabel(prop: string): string {
-    const spelled = prop.replace(/[_.]/g, " ").replace(/\s+/g, " ").trim();
-    if (spelled.length === 0) {
+    private static stripSuffix(prop: string): string {
+        let dot = prop.indexOf(".");
+        if (dot >= 0) {
+            // Dot is used when appending measurements for a metric with multiple values
+            prop = prop.substring(0, dot);
+        }
         return prop;
     }
-    return spelled.charAt(0).toUpperCase() + spelled.slice(1);
-}
 
-/** Compares the names a reader sees, with digit runs read as numbers so "Slot 2" comes before
- * "Slot 10", and case ignored. */
-const metricCollator = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
-
-/** Order two metrics the way every list of them is ordered.  The id breaks a tie: two ids can
- * spell one label, since `measurementLabel` turns both `_` and `.` into spaces. */
-export function compareMetrics(
-    a: { id: string, label: string },
-    b: { id: string, label: string }): number {
-    return metricCollator.compare(a.label, b.label) || metricCollator.compare(a.id, b.id);
-}
-
-/** Return a description of the measurement and a boolean indicating whether the measurements is "advanced" */
-export function measurementDescription(prop: string): { description: string, advanced: boolean } {
-    let info = MetricDescriptions.getMetricInfo(stripSuffix(prop));
-    if (info !== undefined) {
-        return { description: info.description, advanced: info.advanced };
+    /** Which category does a measurement belong to?  Empty for a metric without a description. */
+    static category(prop: string): string {
+        let info = MetricDescriptions.getMetricInfo(MetricDescriptions.stripSuffix(prop));
+        if (info !== undefined) {
+            return info.category;
+        }
+        return "";
     }
 
-    return { description: "", advanced: false };
-}
+    /** The name of a measurement as shown to a user: the metric id with its separators turned
+     * into spaces and the first letter capitalized, so `spine_storage_size_bytes` reads "Spine
+     * storage size bytes".  Every place that names a metric on screen uses this, so the metric
+     * selector and the tables agree. */
+    static label(prop: string): string {
+        const spelled = prop.replace(/[_.]/g, " ").replace(/\s+/g, " ").trim();
+        if (spelled.length === 0) {
+            return prop;
+        }
+        return spelled.charAt(0).toUpperCase() + spelled.slice(1);
+    }
 
-/** A parsed legacy value together with the way its metric folds over a region.
- * TODO: remove together with the rest of the legacy parsing path. */
-interface LegacyReading {
-    readonly value: PropertyValue;
-    readonly aggregation: AggregationMode;
+    /** Order two metrics the way every list of them is ordered.  The id breaks a tie: two ids
+     * can spell one label, since `label` turns both `_` and `.` into spaces. */
+    static compare(
+        a: { id: string, label: string },
+        b: { id: string, label: string }): number {
+        return MetricDescriptions.COLLATOR.compare(a.label, b.label)
+            || MetricDescriptions.COLLATOR.compare(a.id, b.id);
+    }
+
+    /** Return a description of the measurement */
+    static describe(prop: string): { description: string } {
+        let info = MetricDescriptions.getMetricInfo(MetricDescriptions.stripSuffix(prop));
+        if (info !== undefined) {
+            return { description: info.description };
+        }
+
+        return { description: "" };
+    }
+
+    /** True when the metric tables show a measurement: always with `showAdvanced`, else only
+     * the basic measurements. */
+    static isShown(prop: string, showAdvanced: boolean): boolean {
+        return showAdvanced || MetricDescriptions.BASIC_MEASUREMENTS.has(prop);
+    }
 }
 
 // Decoded measurement value.
 export class Measurement {
     /** Metric holding a node's part of the circuit's runtime: the profile divides every node's
-     * runtime by the same circuit-wide total.  Named "time%" in legacy profiles. */
+     * runtime by the same circuit-wide total. */
     public static readonly RUNTIME_PERCENT = "runtime_percent";
 
     /** Metric holding the circuit's elapsed wall-clock time, which the profile reports again
-     * for every node and every worker.  Named "runtime_elapsed" in legacy profiles. */
+     * for every node and every worker. */
     public static readonly RUNTIME_ELAPSED = "circuit_runtime_elapsed_seconds";
+
+    /** Metric counting the steps a circuit took.  Every worker takes the same steps, so the
+     * readings repeat rather than add up. */
+    public static readonly STEPS_COUNT = "steps_count";
+
+    /** Metric counting how many times a node ran, once per step of its circuit, so it repeats
+     * across workers like the steps. */
+    public static readonly INVOCATIONS_COUNT = "invocations_count";
+
+    /** True for a part of the statistics of an operator's input batches, such as
+     * `input_batches_stats.record_count`. */
+    static isInputBatchStatistic(metric: string): boolean {
+        return metric.startsWith("input_batches_stats.");
+    }
+
+    /** True for a part of the statistics of an operator's output batches, such as
+     * `output_batches_stats.record_count`. */
+    static isOutputBatchStatistic(metric: string): boolean {
+        return metric.startsWith("output_batches_stats.");
+    }
 
     constructor(
         readonly property: string,
@@ -1063,22 +1069,6 @@ export class Measurement {
         /** How the metric folds over the nodes of a region.  Stated where the measurement is
          * parsed, since that is where the meaning of the metric is known. */
         readonly aggregation: AggregationMode) { };
-
-    public static fromJson(prefix: string, json: JsonMeasurement): Measurement {
-        let name = prefix + (json[0] as string);
-        const reading = Measurement.parseLegacyPropertyValue(name, json.slice(1));
-        return new Measurement(
-            name,
-            reading.map(r => r.value),
-            // A value that did not parse is dropped, so its mode is never used.
-            reading.map(r => r.aggregation).unwrapOr(AggregationMode.Sum)
-        );
-    }
-
-    private static tagged(value: PropertyValue, aggregation: AggregationMode):
-        Option<LegacyReading> {
-        return Option.some({ value, aggregation });
-    }
 
     toString(): string {
         return this.property + ", " + this.value.toString();
@@ -1107,7 +1097,12 @@ export class Measurement {
             case "count": {
                 let m = metric.value as CountMetricValue;
                 let count = CountValue.fromCountMetric(m);
-                return [new Measurement(metric_id, Option.some(count), AggregationMode.Sum)];
+                // Counts add up, except the counts of steps, which every worker repeats.
+                const mode = metric.metric_id === Measurement.STEPS_COUNT
+                    || metric.metric_id === Measurement.INVOCATIONS_COUNT
+                    ? AggregationMode.Max
+                    : AggregationMode.Sum;
+                return [new Measurement(metric_id, Option.some(count), mode)];
             }
             case "hits":
             case "misses": {
@@ -1256,155 +1251,6 @@ export class Measurement {
         }
         return [];
     }
-
-    /** Parse a JSON object with the specified label into zero or more measurements.
-     * TODO: remove this function once legacy representations are no longer supported. */
-    static parseLegacyValues(json: JsonMeasurement): Array<Measurement> {
-        let prefix = json[0] as string;
-        let value = json.slice(1);
-        let result: Array<Measurement> = new Array();
-        switch (prefix) {
-            case "output batches":
-            case "input batches":
-                if (Array.isArray(value[0])) {
-                    // Empty object was serialized as an empty array
-                    break
-                }
-                let entries = value[0].entries;
-                for (const e of entries) {
-                    // A slash, which is how these metrics are spelled in `parseLegacyPropertyValue`
-                    // and in `legacyMeasurementCategory`.  A dot here left every one of them
-                    // unparsed and uncategorized.
-                    result.push(Measurement.fromJson(prefix + "/", e));
-                }
-                break;
-            case "foreground cache misses":
-            case "foreground cache hits":
-            case "background cache misses":
-            case "background cache hits":
-                let count = value[0].count;
-                result.push(new Measurement(prefix + ".count", Option.some(new CountValue(count)), AggregationMode.Sum));
-                let bytes = value[0].bytes;
-                result.push(new Measurement(prefix + ".bytes", Option.some(new CountValue(bytes)), AggregationMode.Sum));
-                let elapsed = value[0].elapsed;
-                result.push(new Measurement(prefix + ".elapsed",
-                    Option.some(TimeValue.fromSecondsNanos(elapsed.secs, elapsed.nanos)), AggregationMode.Sum));
-                break;
-            default:
-                result.push(Measurement.fromJson("", json));
-                break;
-        }
-        return result;
-    }
-
-    static unknownProperties: Set<string> = new Set();
-
-    private static parseLegacyPropertyValue(prop: string, value: Array<any>): Option<LegacyReading> {
-        switch (prop) {
-            case "time%":
-                // Every node divides its own runtime by the same circuit-wide total.
-                return Measurement.tagged(new PercentValue(value[0][0], value[0][1]),
-                    AggregationMode.CommonDenominator);
-            case "merge reduction":
-            case "output redundancy":
-            case "background cache hit rate":
-            case "foreground cache hit rate":
-            case "Bloom filter hit rate":
-                return Measurement.tagged(new PercentValue(value[0][0], value[0][1]),
-                    AggregationMode.WeightedRatio);
-            case "input batches/avg size":
-            case "output batches/avg size":
-                // The legacy format reports the average pre-divided and does not say over how
-                // many batches, so each node counts once: a region reads as the mean of the
-                // averages of the nodes it contains.
-                return Measurement.tagged(new RatioValue(new CountValue(value[0]), 1),
-                    AggregationMode.WeightedRatio);
-            case "input batches/min size":
-            case "output batches/min size":
-                return Measurement.tagged(new CountValue(value[0]), AggregationMode.Min);
-            case "input batches/max size":
-            case "output batches/max size":
-                return Measurement.tagged(new CountValue(value[0]), AggregationMode.Max);
-            case "Bloom filter size":
-            case "Bloom filter bits/key":
-            case "Bloom filter hits":
-            case "Bloom filter misses":
-            case "total size":
-            case "invocations":
-            case "allocated bytes":
-            case "used bytes":
-            case "shared bytes":
-            case "batches":
-            case "storage size":
-            case "merging batches":
-            case "merging size":
-            case "allocations":
-            case "left inputs":
-            case "right inputs":
-            case "computed outputs":
-            case "inputs":
-            case "steps":
-            case "input batches/batches":
-            case "input batches/total records":
-            case "output batches/batches":
-            case "output batches/total records":
-            case "integral records to repartition":
-            case "rebalancings":
-            case "local shard size":
-            case "accumulator records to repartition":
-                return Measurement.tagged(new CountValue(value[0]), AggregationMode.Sum);
-            case "runtime_elapsed":
-                // The legacy name of Measurement.RUNTIME_ELAPSED: one wall clock, repeated.
-                return Measurement.tagged(
-                    TimeValue.fromSecondsNanos(value[0].secs, value[0].nanos),
-                    AggregationMode.Max);
-            case "wait_time":
-            case "exchange_wait_time":
-            case "merge backpressure wait":
-            case "time":
-            case "total_idle_time":
-            case "total_runtime":
-            case "total rebalancing time":
-            case "in-progress rebalancing time":
-                return Measurement.tagged(
-                    TimeValue.fromSecondsNanos(value[0].secs, value[0].nanos), AggregationMode.Sum);
-            case "persistent_id":
-            case "foreground cache occupancy":
-            case "background cache occupancy":
-            case "balancer policy":
-            case "slot 0 loose":
-            case "slot 1 loose":
-            case "slot 2 loose":
-            case "slot 3 loose":
-            case "slot 4 loose":
-            case "slot 0 completed":
-            case "slot 1 completed":
-            case "slot 2 completed":
-            case "slot 3 completed":
-            case "slot 4 completed":
-            case "slot 0 merging":
-            case "slot 1 merging":
-            case "slot 2 merging":
-            case "slot 3 merging":
-            case "slot 4 merging":
-            case "balancer.policy":
-                return Measurement.tagged(new StringValue(value[0]), AggregationMode.CommonValue);
-            case "rebalancing in progress":
-                return Measurement.tagged(new BooleanValue(value[0]), AggregationMode.Or);
-            case "bounds":
-            case "mir_node":
-            case "key distribution":
-                // TODO: currently ignoring some complex properties that we don't know how to convert to scalars
-                return Option.none();
-            default:
-                // We don't know this kind of property, we should probably analyze it.
-                if (!Measurement.unknownProperties.has(prop)) {
-                    console.log("Unknown property " + prop);
-                    Measurement.unknownProperties.add(prop);
-                }
-                return Option.none();
-        }
-    }
 }
 
 /** How one metric's readings are placed on screen. */
@@ -1419,43 +1265,6 @@ export interface MetricScale {
 
 /** The scales the rendering colors against, by metric, over the nodes currently drawn. */
 export type DisplayScales = Map<string, MetricScale>;
-
-/** A total as a percentage of the largest total on display, clamped to [0, 100]: 100 for the
- * node holding the most, near zero for one holding a negligible share.  Zero when there is
- * nothing on display to compare against. */
-export function totalShare(total: PropertyValue, largest: number | undefined): number {
-    const value = total.getNumericValue();
-    if (largest === undefined || largest <= 0 || value.isNone()) {
-        return 0;
-    }
-    return Math.max(0, Math.min(100, 100 * value.unwrap() / largest));
-}
-
-/** Shares for the totals of the toplevel node, which stands for the whole circuit.  It holds the
- * largest total of every metric by construction, so `totalShare` would place all of them at 100.
- * These place each total against the others of its category -- the group it is displayed
- * alongside -- on a log scale, since a category's totals routinely span a byte count in the
- * billions beside a batch count in the hundreds. */
-export function categoryShares(totals: Map<string, PropertyValue>): Map<string, number> {
-    const magnitudes = new Map<string, number>();
-    const largest = new Map<string, number>();
-    for (const [metric, total] of totals) {
-        const value = total.getNumericValue();
-        if (value.isNone()) {
-            continue;
-        }
-        const magnitude = Math.max(0, value.unwrap());
-        magnitudes.set(metric, magnitude);
-        const category = measurementCategory(metric);
-        largest.set(category, Math.max(largest.get(category) ?? 0, magnitude));
-    }
-    const shares = new Map<string, number>();
-    for (const [metric, magnitude] of magnitudes) {
-        const top = largest.get(measurementCategory(metric))!;
-        shares.set(metric, top > 0 ? 100 * Math.log1p(magnitude) / Math.log1p(top) : 0);
-    }
-    return shares;
-}
 
 /** A node, its operation, and the (maximum) value of a metric for that node.  The actual metric
  * represented is not part of this data structure */
@@ -1474,6 +1283,8 @@ class Measurements {
     readonly measurements: OMap<string, Array<PropertyValue>> = new OMap();
     // How each metric folds over the nodes of a region; see `append`.
     private readonly aggregations: OMap<string, AggregationMode> = new OMap();
+    // The result of `getMetrics`. Null when a metric was added after the last call.
+    private sortedMetrics: Array<string> | null = null;
 
     constructor(private worker_count: number) { }
 
@@ -1482,28 +1293,31 @@ class Measurements {
         if (m.property === "persistent_id") {
             return;
         }
-        this.aggregations.set(m.property, m.aggregation);
         let meas = this.measurements.get(m.property);
         let arr: Array<PropertyValue>;
         if (meas.isNone()) {
-            arr = [];
-            for (let i = 0; i < this.worker_count; i++)
-                arr[i] = new MissingValue();
+            // The aggregation mode depends only on the metric, so the first reading sets it.
+            this.aggregations.set(m.property, m.aggregation);
+            arr = new Array(this.worker_count).fill(MissingValue.INSTANCE);
             this.measurements.set(m.property, arr);
+            this.sortedMetrics = null;
         } else {
             arr = meas.unwrap();
         }
         arr[worker] = m.value.unwrap();
     }
 
-    getMetrics(): Iterable<string> {
-        let result = this.measurements.keys();
-        if (MetricDescriptions.known()) {
-            let data = [...result];
-            data.sort((c1, c2) => MetricDescriptions.getMetricIndex(c1) - MetricDescriptions.getMetricIndex(c2));
-            return data;
+    /** The metrics in the order of the metric descriptions, or in insertion order when there are
+     * no descriptions. The descriptions must not change after the first call. */
+    getMetrics(): ReadonlyArray<string> {
+        if (this.sortedMetrics === null) {
+            const metrics = [...this.measurements.keys()];
+            if (MetricDescriptions.known()) {
+                metrics.sort((c1, c2) => MetricDescriptions.getMetricIndex(c1) - MetricDescriptions.getMetricIndex(c2));
+            }
+            this.sortedMetrics = metrics;
         }
-        return result;
+        return this.sortedMetrics;
     }
 
     /** How the metric named `key` is aggregated, if this set holds a reading for it. */
@@ -1520,13 +1334,17 @@ class Measurements {
         return mode.unwrap();
     }
 
-    /** Add all of `other`'s values to this set. */
-    append(other: Measurements) {
+    /** Add `other`'s values of the metrics that `include` accepts to this set. */
+    append(other: Measurements, include: (metric: string) => boolean = () => true) {
         for (const [key, values] of other.measurements.entries()) {
+            if (!include(key)) {
+                continue;
+            }
             let existing = this.measurements.get(key);
             if (existing.isNone()) {
                 this.measurements.set(key, [...values]);
                 this.aggregations.set(key, other.aggregationOf(key));
+                this.sortedMetrics = null;
             } else {
                 let arr = existing.unwrap();
                 assert(arr.length === values.length, "Mismatched measurement lengths");
@@ -1628,18 +1446,30 @@ export class ComplexNode extends SimpleNode {
     /** Label to display when the node is drawn collapsed:
      * the operation plus the names of the tables and views hidden inside. */
     collapsedOperation(): string {
-        if (this.containedNames.length === 0) {
+        // Regions such as `create view v` already carry the name in their label.
+        const label = ` ${this.operation.toLowerCase()} `;
+        // Match the whole name: a quoted SQL name may contain spaces
+        const namesNotInLabel = this.containedNames.filter(name => !label.includes(` ${name.toLowerCase()} `));
+        if (namesNotInLabel.length === 0) {
             return this.operation;
         }
-        return this.operation + " " + this.containedNames.join(", ");
+        // The adapters register a materialized view together with its first index in one
+        // region, so the only other name inside is that index, whatever the user named it.
+        if (ComplexNode.MATERIALIZED_VIEW_REGION.test(this.operation)) {
+            return this.operation + " with index";
+        }
+        return this.operation + " " + namesNotInLabel.join(", ");
     }
+
+    static readonly MATERIALIZED_VIEW_REGION = /\bmaterialized view\b/i;
 
     addChild(node: SimpleNode) {
         this.children.push(node.id);
     }
 
-    appendMeasurements(node: SimpleNode) {
-        this.measurements.append(node.measurements);
+    /** Add `node`'s values of the metrics that `include` accepts to this region's values. */
+    appendMeasurements(node: SimpleNode, include: (metric: string) => boolean = () => true) {
+        this.measurements.append(node.measurements, include);
     }
 
     setDepth(depth: number) {
@@ -1713,6 +1543,9 @@ export class CircuitProfile {
     static readonly Z1_TRACE_OUTPUT = "Z1 (trace) (output)";
     static readonly Z1 = "Z^-1";
     static readonly Z1_OUTPUT = "Z^-1 (output)";
+    // The one waiter of a multihost circuit. The receiver of every sharded accumulator has an edge
+    // into it, and the waiter is in the region of the first sharded accumulator.
+    static readonly REMOTE_WAITER = "ShardedAccumulatorRemoteWaiter";
     // Name of the property that holds the persistent ID.
     // In the profile graph this is represented in all workers (if present)
     public static readonly PERSISTENT_ID = "persistent_id";
@@ -1836,6 +1669,53 @@ export class CircuitProfile {
         }
     }
 
+    /** Gives each region the input batch statistics of the operators inside it that an edge
+     * from outside enters, and the output batch statistics of the operators inside it that an
+     * edge to outside leaves.  A region whose boundary operators report none has none. */
+    private appendBoundaryStatistics() {
+        // Region id -> the operators inside the region that an edge from outside enters.
+        const entries = new Map<NodeId, Set<NodeId>>();
+        // Region id -> the operators inside the region that an edge to outside leaves.
+        const exits = new Map<NodeId, Set<NodeId>>();
+        const add = (boundary: Map<NodeId, Set<NodeId>>, region: NodeId, node: NodeId) => {
+            let nodes = boundary.get(region);
+            if (nodes === undefined) {
+                nodes = new Set();
+                boundary.set(region, nodes);
+            }
+            nodes.add(node);
+        };
+        for (const edge of this.edges) {
+            // `enclosing` lists the node itself first, then the regions around it.
+            const sourceRegions = this.enclosing(edge.source).slice(1);
+            const targetRegions = this.enclosing(edge.target).slice(1);
+            for (const region of targetRegions) {
+                if (!sourceRegions.includes(region)) {
+                    add(entries, region, edge.target);
+                }
+            }
+            for (const region of sourceRegions) {
+                if (!targetRegions.includes(region)) {
+                    add(exits, region, edge.source);
+                }
+            }
+        }
+        const append = (boundary: Map<NodeId, Set<NodeId>>, include: (metric: string) => boolean) => {
+            for (const [regionId, nodes] of boundary) {
+                const region = this.complexNodes.get(regionId).unwrap();
+                for (const nodeId of nodes) {
+                    // An edge can end at a region; only operators report statistics.
+                    const node = this.simpleNodes.get(nodeId);
+                    if (node.isSome()) {
+                        region.appendMeasurements(node.unwrap(), include);
+                    }
+                }
+            }
+        };
+        append(entries, Measurement.isInputBatchStatistic);
+        append(exits, Measurement.isOutputBatchStatistic);
+    }
+
     // Get the topmost parent of a node which is not the toplevel graph node.
     getTopParent(node: NodeId): NodeId {
         while (this.parents.has(node)) {
@@ -1916,6 +1796,10 @@ export class CircuitProfile {
         let to = e.to_node;
         let source = this.getNode(from);
         let target = this.getNode(to);
+        // The edges into the remote waiter connect it to most of the graph, and carry no data.
+        if (target.isSome() && target.unwrap().operation.trim() === CircuitProfile.REMOTE_WAITER) {
+            return;
+        }
         let back = false;
         if (source.isSome() && target.isSome()) {
             let sourceLabel = source.unwrap().label;
@@ -2030,6 +1914,13 @@ export class CircuitProfile {
     private decodeWorkerProfile(json: JsonWorkerProfile['metadata']): Map<NodeId, Array<Measurement>> {
         let metadata = new Map<NodeId, Array<Measurement>>();
         for (const [nodeId, data] of Object.entries(json)) {
+            // Feldera before v0.244 wrote `{ entries: [...] }` for each node
+            if (!Array.isArray(data) && Array.isArray((data as { entries?: unknown }).entries)) {
+                fail("This profile is from a Feldera version older than v0.244 (February 2026). " +
+                    "The profiler cannot read this format. Open the profile with the profiler of " +
+                    "Feldera v0.243 or older, or upgrade Feldera to v0.244 or newer and collect " +
+                    "a new support bundle.");
+            }
             let parsed: Array<Measurement> = [];
             for (const datum of data) {
                 let measurements = Measurement.parseValues(datum);
@@ -2042,36 +1933,9 @@ export class CircuitProfile {
         return metadata;
     }
 
-    // Decoder for legacy profile format, to be removed
-    private decodeLegacyWorkerProfile(json: LegacyJsonWorkerProfile['metadata']): Map<NodeId, Array<Measurement>> {
-        let metadata = new Map<NodeId, Array<Measurement>>();
-        for (const [nodeId, data] of Object.entries(json)) {
-            let parsed: Array<Measurement> = [];
-            for (const datum of data.entries) {
-                let measurements = Measurement.parseLegacyValues(datum);
-                for (const m of measurements) {
-                    parsed.push(m);
-                }
-            }
-            metadata.set(nodeId, parsed);
-        }
-        return metadata;
-    }
-
     /** Create a CircuitProfile from the JSON serialization */
     static fromJson(json: JsonProfiles) {
-        // For some reason, the profiles generated in the new format sometimes do not include `metrics` field.
-        // With this simple heuristic we can detect and still parse those profiles, but we should investigate why this happens and fix it.
-        // Here, we check if the first profile measurement contains a metric_id field, which is a required field in the new format and is absent in the old format.
-        // TODO: remove this block once legacy representations are no longer supported.
-        if (!('metrics' in json) && (Object.values(json.worker_profiles[0]?.metadata ?? {}) as any)?.[0]?.[0]?.['metric_id']) {
-            (json as any).metrics = [];
-        }
-
-        const isNewProfile = 'metrics' in json;
-        if (isNewProfile) {
-            MetricDescriptions.setMetricDescriptions(json.metrics);
-        }
+        MetricDescriptions.setMetricDescriptions(json.metrics ?? []);
 
         let worker_count = json.worker_profiles.length;
         // Decode the graph structure and create the nodes.
@@ -2088,9 +1952,8 @@ export class CircuitProfile {
             result.addEdge(edge);
         }
 
-        const decodedProfiles = isNewProfile ?
-            json.worker_profiles.entries().map(([index, workerProfile]) => tuple(index, result.decodeWorkerProfile(workerProfile.metadata))) :
-            json.worker_profiles.entries().map(([index, workerProfile]) => tuple(index, result.decodeLegacyWorkerProfile(workerProfile.metadata)))
+        const decodedProfiles = json.worker_profiles.entries().map(
+            ([index, workerProfile]) => tuple(index, result.decodeWorkerProfile(workerProfile.metadata)));
 
         // Decode the profile information and attach to the nodes.
         for (const [index, decoded] of decodedProfiles
@@ -2142,19 +2005,24 @@ export class CircuitProfile {
             node.setDepth(result.computeDepth(node.id));
         }
 
-        // Assign to every complex node the "sum" of the children's measurements,
-        // and the number of primitive operators inside it.
+        // Assign to every complex node the number of primitive operators inside it, and the
+        // "sum" of the children's measurements except the input and output batch statistics.
         // `depth` is the height above the leaves, so increasing depth visits a
         // region after its subregions, and their counts are final when it reads them.
+        const notBatchStatistic = (metric: string) =>
+            !Measurement.isInputBatchStatistic(metric)
+            && !Measurement.isOutputBatchStatistic(metric);
         for (const complex of result.getSortedComplexNodes()) {
             let leaves = 0;
             for (const child of complex.children) {
                 const node = result.getNode(child).unwrap();
-                complex.appendMeasurements(node);
+                complex.appendMeasurements(node, notBatchStatistic);
                 leaves += node instanceof ComplexNode ? node.leafCount : 1;
             }
             complex.setLeafCount(leaves);
         }
+        // A region's input and output batch statistics are those of its boundary operators.
+        result.appendBoundaryStatistics();
 
         return {
             profile: result,

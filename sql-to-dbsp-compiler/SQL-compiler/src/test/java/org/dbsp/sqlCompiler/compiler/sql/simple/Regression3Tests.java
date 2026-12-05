@@ -1,8 +1,6 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
-import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapIndexOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPHopOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
@@ -13,6 +11,8 @@ import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.Map;
 
 public class Regression3Tests extends SqlIoTest {
     @Test
@@ -733,6 +733,19 @@ public class Regression3Tests extends SqlIoTest {
                 "Table t: negative weight found");
     }
 
+    /** The Rust code spells the non-ASCII characters of a table name with Rust escapes */
+    @Test
+    public void testEnforcePositiveInputsNonAsciiName() {
+        String sql = """
+                SET ENFORCE_POSITIVE_INPUTS = TRUE;
+                CREATE TABLE "é🐍"(x INT NOT NULL);
+                CREATE VIEW V AS SELECT x FROM "é🐍";""";
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation(sql);
+        this.runtimeFail(compiler, "REMOVE FROM \"é🐍\" VALUES (1);",
+                "Table é🐍: negative weight found");
+    }
+
     @Test
     public void issue6453() {
         var ccs = this.getCCS("""
@@ -1023,11 +1036,474 @@ public class Regression3Tests extends SqlIoTest {
                  2.50""");
     }
 
+    /** The rows of an INSERT differ in nullability; each ROW constructor makes its row a
+     * separate input of a union */
+    @Test
+    public void insertRowsWithDifferentNullability() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(a INT, r ROW(x INT));
+                CREATE VIEW V AS SELECT a, r.x AS x FROM T;""");
+        ccs.stepWeightOne("INSERT INTO T VALUES(NULL, ROW(1)), (2, ROW(2))", """
+                 a | x
+                -------
+                   | 1
+                 2 | 2""");
+    }
+
     /** A NULL ROW constant reaching the monotonicity analysis */
     @Test
     public void nullRowConstantMonotone() {
         this.getCC("""
                 CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, x INT);
                 CREATE VIEW V AS SELECT ts, CAST(NULL AS ROW(a INT)) AS r FROM T;""");
+    }
+
+    /** AND and OR evaluate the right operand only when the left operand does not decide
+     * the result; in the row (0, 0) every right operand would divide by zero. */
+    @Test
+    public void andOrLazy() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(y INT, z INT NOT NULL);
+                CREATE VIEW V AS SELECT
+                  z <> 0 AND 10 / z > 1 AS bb,
+                  z <> 0 AND 10 / y > 1 AS bn,
+                  y <> 0 AND 10 / z > 1 AS nb,
+                  y <> 0 AND 10 / y > 1 AS nn,
+                  z = 0 OR 10 / z > 1 AS o_bb,
+                  z = 0 OR 10 / y > 1 AS o_bn,
+                  y = 0 OR 10 / z > 1 AS o_nb,
+                  y = 0 OR 10 / y > 1 AS o_nn
+                FROM T;""");
+        ccs.stepWeightOne("INSERT INTO T VALUES(0, 0), (NULL, 5), (20, 20);", """
+                 bb    | bn    | nb    | nn    | o_bb  | o_bn  | o_nb  | o_nn
+                ---------------------------------------------------------------
+                 false | false | false | false | true  | true  | true  | true
+                 true  |NULL   |NULL   |NULL   | true  |NULL   | true  |NULL
+                 false | false | false | false | false | false | false | false""");
+    }
+
+    /** COALESCE and IFNULL evaluate an operand only when all operands on its left are NULL;
+     * in the rows with z = 0 the last operand would divide by zero. */
+    @Test
+    public void coalesceLazy() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(y INT, w BIGINT, z INT NOT NULL);
+                CREATE VIEW V AS SELECT
+                  COALESCE(y, w, 10 / z) AS e,
+                  COALESCE(y, w) AS d,
+                  IFNULL(y, IFNULL(w, 10 / z)) AS f
+                FROM T;""");
+        ccs.stepWeightOne("INSERT INTO T VALUES(1, NULL, 0), (NULL, 3, 0), (NULL, NULL, 5);", """
+                 e | d    | f
+                --------------
+                 1 | 1    | 1
+                 3 | 3    | 3
+                 2 |NULL  | 2""");
+    }
+
+    /** COALESCE agrees with the equivalent CASE for operands of different types */
+    @Test
+    public void coalesceTypes() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(y TINYINT, d DECIMAL(10, 2), s VARCHAR, c CHAR(3),
+                               a INT ARRAY, r ROW(x INT), m MAP<INT, INT>);
+                CREATE LOCAL VIEW V AS SELECT
+                  COALESCE(y, d) AS yd,
+                  COALESCE(s, c, 'zz') AS sc,
+                  COALESCE(a, ARRAY[7]) AS aa,
+                  COALESCE(r, ROW(5)) AS rr,
+                  COALESCE(m, MAP[1, 2]) AS mm,
+                  COALESCE(NULL, y, 3) AS ny
+                FROM T;
+                CREATE LOCAL VIEW W AS SELECT
+                  CASE WHEN y IS NULL THEN d ELSE y END AS yd,
+                  CASE WHEN s IS NOT NULL THEN s WHEN c IS NOT NULL THEN c ELSE 'zz' END AS sc,
+                  CASE WHEN a IS NULL THEN ARRAY[7] ELSE a END AS aa,
+                  CASE WHEN r IS NULL THEN ROW(5) ELSE r END AS rr,
+                  CASE WHEN m IS NULL THEN MAP[1, 2] ELSE m END AS mm,
+                  CASE WHEN y IS NULL THEN 3 ELSE y END AS ny
+                FROM T;
+                -- Empty when V and W agree
+                CREATE VIEW D AS (SELECT * FROM V EXCEPT SELECT * FROM W)
+                    UNION ALL (SELECT * FROM W EXCEPT SELECT * FROM V);""");
+        for (String row: new String[] {
+                "(NULL, 1.5, NULL, 'ab', NULL, NULL, NULL)",
+                "(2, NULL, 'q', NULL, ARRAY[1], ROW(1), MAP[3, 4])",
+                "(NULL, NULL, NULL, NULL, NULL, NULL, NULL)" })
+            ccs.stepWeightOne("INSERT INTO T VALUES" + row + ";", """
+                     yd | sc | aa | rr | mm | ny
+                    -----------------------------""");
+    }
+
+    /** NULLIF compares a string with a date or time value after casting the string */
+    @Test
+    public void issue7758() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ts TIMESTAMP NOT NULL, d DATE, t TIME);
+                CREATE VIEW V AS SELECT
+                  NULLIF('2023-10-01 12:00:00', ts) AS sts,
+                  NULLIF(ts, '2023-10-01 12:00:00') AS tss,
+                  NULLIF(CAST('2023-10-01' AS VARCHAR), d) AS sd,
+                  NULLIF(t, '12:00:00') AS ts2
+                FROM T;""").withStringTrim();
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES('2023-10-01 12:00:00', '2023-10-01', '12:00:00'),
+                                    ('2023-10-02 00:00:00', '2023-10-02', '13:00:00'),
+                                    ('2023-10-03 00:00:00', NULL, NULL);""", """
+                 sts                 | tss                 | sd         | ts2
+                ----------------------------------------------------------------
+                NULL                 |NULL                 |NULL        |NULL
+                 2023-10-01 12:00:00 | 2023-10-02 00:00:00 | 2023-10-01 | 13:00:00
+                 2023-10-01 12:00:00 | 2023-10-03 00:00:00 | 2023-10-01 |NULL""");
+    }
+
+    /** Equality between a string and an interval casts the string to the interval type */
+    @Test
+    public void stringIntervalEquality() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(s VARCHAR, i INT);
+                CREATE VIEW V AS SELECT
+                  s = INTERVAL '1' DAY * i AS eq,
+                  s IS DISTINCT FROM INTERVAL '1' DAY * i AS dist,
+                  NULLIF(INTERVAL '1' MONTH * i, s) IS NULL AS n
+                FROM T;""");
+        ccs.stepWeightOne("INSERT INTO T VALUES('2', 2), ('3', 2), (NULL, 2);", """
+                 eq    | dist  | n
+                ----------------------
+                 true  | false | true
+                 false | true  | false
+                NULL   | true  | false""");
+    }
+
+    /** NULLIF compares a string with a value of another type as '=' does */
+    @Test
+    public void nullifStringComparisons() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(si VARCHAR, i INT, sd VARCHAR, d DECIMAL(10, 2),
+                               sb VARCHAR, b BOOLEAN, sz VARCHAR, z TIMESTAMP WITH TIME ZONE);
+                CREATE VIEW V AS SELECT
+                  NULLIF(si, i) AS a,
+                  NULLIF(i, si) AS a2,
+                  NULLIF(sd, d) AS c,
+                  NULLIF(sb, b) AS e,
+                  NULLIF(sz, z) AS f
+                FROM T;""").withStringTrim();
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES
+                ('5', 5, '1.5', 1.50, 'true', true, '2020-06-21 16:23:44 +02:00',
+                 TIMESTAMP WITH TIME ZONE '2020-06-21 14:23:44 +00:00'),
+                ('6', 5, '1.234', 1.23, 'false', true, '2020-06-21 14:23:44 +02:00',
+                 TIMESTAMP WITH TIME ZONE '2020-06-21 14:23:44 +00:00');""", """
+                 a    | a2   | c     | e     | f
+                ------------------------------------------------------
+                NULL  |NULL  |NULL   |NULL   |NULL
+                 6    | 5    | 1.234 | false | 2020-06-21 14:23:44 +02:00""");
+    }
+
+    /** A TIMESTAMP is compared with a TIMESTAMP WITH TIME ZONE as a UTC time */
+    @Test
+    public void timestampTzComparisons() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ts TIMESTAMP, tz TIMESTAMP WITH TIME ZONE);
+                CREATE VIEW V AS SELECT
+                  ts < tz AS lt,
+                  tz = ts AS eq,
+                  NULLIF(tz, ts) AS n1,
+                  NULLIF(ts, tz) AS n2,
+                  TIMESTAMP '2020-01-01 10:00:00' < TIMESTAMP WITH TIME ZONE '2020-01-01 10:00:00 UTC' AS lit
+                FROM T;""");
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES
+                (TIMESTAMP '2020-01-01 10:00:00', TIMESTAMP WITH TIME ZONE '2020-01-01 10:00:00 +00:00'),
+                (TIMESTAMP '2020-01-01 07:00:00', TIMESTAMP WITH TIME ZONE '2020-01-01 10:00:00 +02:00');""", """
+                 lt    | eq    | n1                      | n2                  | lit
+                -------------------------------------------------------------------------
+                 false | true  |NULL                     |NULL                 | false
+                 true  | false | 2020-01-01 08:00:00 UTC | 2020-01-01 07:00:00 | false""");
+    }
+
+    /** IN subqueries in a Filter, inside subqueries in the SELECT list. Validated on Postgres */
+    @Test
+    public void filterSubqueryInProjectSubquery() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s(x INT, ok BOOLEAN);
+                CREATE TABLE t(y INT);
+                CREATE VIEW V AS SELECT x,
+                  EXISTS(SELECT 1 FROM s WHERE x IN (SELECT y FROM t)) AS e,
+                  (SELECT COUNT(*) FROM s WHERE x IN (SELECT y FROM t)) AS c,
+                  EXISTS(SELECT 1 FROM s WHERE x IN (SELECT y FROM t) AND ok) AS eo,
+                  EXISTS(SELECT 1 FROM s JOIN t ON s.x IN (SELECT y FROM t WHERE y > 2)) AS ej,
+                  EXISTS(SELECT 1 FROM s WHERE x IN (SELECT y FROM t WHERE y IN (SELECT x FROM s WHERE ok))) AS e3,
+                  (SELECT COUNT(*) FROM (SELECT x FROM s GROUP BY x HAVING x IN (SELECT y FROM t)) AS g) AS ch
+                FROM s;""");
+        ccs.stepWeightOne("""
+                INSERT INTO s VALUES (1, true), (2, false);
+                INSERT INTO t VALUES (2), (3);""", """
+                 x | e    | c | eo    | ej    | e3    | ch
+                ------------------------------------------------
+                 1 | true | 1 | false | false | false | 1
+                 2 | true | 1 | false | false | false | 1""");
+    }
+
+    /** Subqueries in a Filter, inside correlated subqueries in the SELECT list. Validated on Postgres */
+    @Test
+    public void filterSubqueryInCorrelatedProjectSubquery() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s(x INT);
+                CREATE TABLE t(y INT);
+                CREATE VIEW V AS SELECT x,
+                  EXISTS(SELECT 1 FROM s AS s1 WHERE s1.x = s.x AND s1.x IN (SELECT y FROM t)) AS ec,
+                  EXISTS(SELECT 1 FROM t WHERE t.y = s.x AND EXISTS(SELECT 1 FROM t AS t2 WHERE t2.y = s.x + 1)) AS ec2
+                FROM s;""");
+        ccs.stepWeightOne("""
+                INSERT INTO s VALUES (1), (2), (3);
+                INSERT INTO t VALUES (2), (3);""", """
+                 x | ec    | ec2
+                -------------------
+                 1 | false | false
+                 2 | true  | true
+                 3 | true  | false""");
+    }
+
+    /** An IN subquery on a BOOLEAN column, inside a subquery in the SELECT list. Validated on Postgres */
+    @Test
+    public void issue7918() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s(x BOOLEAN);
+                CREATE TABLE t(y BOOLEAN);
+                CREATE VIEW V AS SELECT x, EXISTS(SELECT 1 FROM s WHERE x IN (SELECT y FROM t)) AS e FROM s;""");
+        ccs.stepWeightOne("""
+                INSERT INTO s VALUES (true);
+                INSERT INTO t VALUES (false);""", """
+                 x    | e
+                -------------
+                 true | false""");
+    }
+
+    /** Filter and Project subqueries, inside subqueries in a join condition. Validated on Postgres */
+    @Test
+    public void subqueriesInJoinConditionSubquery() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s(x INT);
+                CREATE TABLE t(y INT);
+                CREATE VIEW V AS SELECT s.x FROM s JOIN t ON s.x = t.y
+                  AND EXISTS(SELECT 1 FROM s WHERE x IN (SELECT y FROM t))
+                  AND 2 IN (SELECT (SELECT COUNT(*) FROM t) FROM s);""");
+        ccs.stepWeightOne("""
+                INSERT INTO s VALUES (1), (2);
+                INSERT INTO t VALUES (2), (3);""", """
+                 x
+                ---
+                 2""");
+    }
+
+    /** An IN subquery in a Filter, inside an EXISTS subquery in a WHERE clause. Validated on Postgres */
+    @Test
+    public void filterSubqueryInFilterSubquery() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s(x INT);
+                CREATE TABLE t(y INT);
+                CREATE VIEW V AS SELECT x FROM s WHERE EXISTS(SELECT 1 FROM s WHERE x IN (SELECT y FROM t));""");
+        ccs.stepWeightOne("""
+                INSERT INTO s VALUES (1), (2);
+                INSERT INTO t VALUES (2), (3);""", """
+                 x
+                ---
+                 1
+                 2""");
+    }
+
+    /** Uncorrelated EXISTS next to and inside a correlated EXISTS. Validated on Postgres */
+    @Test
+    public void calcite7929() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s(x INT);
+                CREATE TABLE t(y INT);
+                CREATE VIEW V AS SELECT x,
+                  EXISTS(SELECT 1 FROM t WHERE y > 10) AS e,
+                  EXISTS(SELECT 1 FROM t WHERE t.y = s.x) AS ec,
+                  EXISTS(SELECT 1 FROM t WHERE t.y = s.x AND EXISTS(SELECT 1 FROM t WHERE y > 10)) AS en
+                FROM s;""");
+        ccs.stepWeightOne("""
+                INSERT INTO s VALUES (1), (2);
+                INSERT INTO t VALUES (2), (3);""", """
+                 x | e     | ec    | en
+                ---------------------------
+                 1 | false | false | false
+                 2 | false | true  | false""");
+    }
+
+    @Test
+    public void issue7925() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(a BOOLEAN, b BOOLEAN, c BOOLEAN NOT NULL, i INT NOT NULL,
+                               d DECIMAL(10, 2) NOT NULL, e DECIMAL(5, 1) NOT NULL, arr INT ARRAY NOT NULL);
+                CREATE VIEW V AS SELECT
+                  CASE WHEN CARDINALITY(arr) > 0 THEN a
+                       ELSE CASE WHEN CARDINALITY(arr) > 0 THEN a ELSE b END
+                  END AS x,
+                  CASE WHEN CARDINALITY(arr) > 0 THEN a
+                       ELSE CASE WHEN CARDINALITY(arr) > 0 THEN b ELSE a END
+                  END AS y,
+                  CASE WHEN CARDINALITY(arr) > 0 THEN a
+                       ELSE CASE WHEN CARDINALITY(arr) > 0 THEN a ELSE c END
+                  END AS z,
+                  CASE WHEN CARDINALITY(arr) > 0
+                       THEN (CASE WHEN CARDINALITY(arr) > 0 THEN 1 ELSE NULL END) * i
+                       ELSE 0
+                  END AS m,
+                  CASE WHEN CARDINALITY(arr) > 0
+                       THEN (CASE WHEN CARDINALITY(arr) > 0 THEN 0 ELSE NULL END) + i
+                       ELSE 0
+                  END AS s,
+                  CASE WHEN CARDINALITY(arr) > 0
+                       THEN (CASE WHEN CARDINALITY(arr) > 0 THEN NULL ELSE d END) * e
+                       ELSE 0
+                  END AS dm,
+                  CASE WHEN CARDINALITY(arr) > 0
+                       THEN (CASE WHEN CARDINALITY(arr) > 0 THEN NULL ELSE d END) + e
+                       ELSE 0
+                  END AS da
+                FROM T;""");
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES
+                (TRUE, FALSE, FALSE, 7, 1.5, 2.5, ARRAY[1]),
+                (TRUE, NULL, TRUE, 7, 1.5, 2.5, ARRAY()),
+                (NULL, FALSE, FALSE, 7, 1.5, 2.5, ARRAY());""", """
+                 x     | y     | z     | m | s | dm   | da
+                ------------------------------------------
+                 true  | true  | true  | 7 | 7 |NULL  |NULL
+                NULL   | true  | true  | 0 | 0 | 0    | 0
+                 false |NULL   | false | 0 | 0 | 0    | 0""");
+    }
+
+    /** Nested EXISTS over an empty relation: the decorrelated plan has a LEFT correlate
+     * whose right input is empty */
+    @Test
+    public void existsOverEmptyRelation() {
+        // Validated on Postgres, with ARRAY_CONTAINS(b.arr, e.x) written as e.x = ANY(b.arr)
+        var ccs = this.getCCS("""
+                CREATE TABLE a(id BIGINT);
+                CREATE TABLE b(id BIGINT, arr BIGINT ARRAY);
+                CREATE VIEW v AS
+                SELECT a.id, EXISTS(
+                    SELECT 1 FROM (
+                        SELECT b.id, EXISTS(
+                            SELECT 1 FROM (SELECT CAST(NULL AS BIGINT) AS x FROM (VALUES (1)) AS one(c) WHERE FALSE) AS e
+                            WHERE COALESCE(ARRAY_CONTAINS(b.arr, e.x), FALSE)) AS ok
+                        FROM b) AS r
+                    WHERE r.id = a.id AND r.ok) AS out0
+                FROM a;""");
+        ccs.stepWeightOne("""
+                INSERT INTO a VALUES (1), (2);
+                INSERT INTO b VALUES (1, ARRAY[5]);""", """
+                 id | out0
+                -----------
+                 1  | false
+                 2  | false""");
+    }
+
+    /** A window read by two filters. Validated on Postgres */
+    @Test
+    public void issue7987() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT, kind VARCHAR, ts VARCHAR);
+                CREATE MATERIALIZED VIEW v AS
+                WITH a AS (
+                    SELECT id, kind, ts,
+                           CASE WHEN lead(ts) OVER (PARTITION BY id ORDER BY ts) IS NULL THEN TRUE ELSE FALSE END AS cur
+                    FROM t),
+                n  AS (SELECT * FROM a WHERE kind = 'NEW'),
+                nn AS (SELECT a.id, a.kind, a.ts, a.cur FROM a JOIN n ON a.id = n.id WHERE a.kind <> 'NEW')
+                SELECT id, kind, ts, cur FROM n
+                UNION ALL
+                SELECT id, kind, ts, cur FROM nn;""").withStringTrim();
+        ccs.stepWeightOne("""
+                INSERT INTO t VALUES
+                (1, 'NEW', '2007-01-01'),
+                (1, 'UPD', '2007-02-01'),
+                (1, 'UPD', '2007-03-01'),
+                (2, 'NEW', '2007-01-05'),
+                (3, 'NEW', '2007-01-09'),
+                (3, 'CLOSE', '2007-02-09');""", """
+                 id | kind  | ts         | cur
+                ----------------------------------
+                 1  | NEW   | 2007-01-01 | false
+                 1  | UPD   | 2007-02-01 | false
+                 1  | UPD   | 2007-03-01 | true
+                 2  | NEW   | 2007-01-05 | true
+                 3  | NEW   | 2007-01-09 | false
+                 3  | CLOSE | 2007-02-09 | true""");
+    }
+
+    /** A ROW_NUMBER window read by two TopK filters and by a filter that is not a TopK.
+     * Validated on Postgres */
+    @Test
+    public void sharedTopKWindow() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(id INT, ts INT);
+                CREATE VIEW v AS
+                WITH r AS (SELECT id, ts, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts) AS rn FROM t)
+                SELECT id, ts, rn FROM r WHERE rn <= 1
+                UNION ALL
+                SELECT id, ts, rn FROM r WHERE rn <= 2 AND ts > 10
+                UNION ALL
+                SELECT id, ts, rn FROM r WHERE rn > 2;""");
+        ccs.stepWeightOne("""
+                INSERT INTO t VALUES (1, 5), (1, 15), (1, 25), (2, 20);""", """
+                 id | ts | rn
+                --------------
+                 1  | 5  | 1
+                 1  | 15 | 2
+                 1  | 25 | 3
+                 2  | 20 | 1
+                 2  | 20 | 1""");
+    }
+
+    /** A LEFT correlate that is not over UNNEST is reported as a decorrelation failure */
+    @Test
+    public void leftCorrelateWithoutUnnest() {
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t(id BIGINT, arr BIGINT ARRAY);
+                CREATE VIEW v AS SELECT t.id, (SELECT EXISTS(
+                    SELECT 1 FROM (SELECT CAST(NULL AS BIGINT) AS x FROM (VALUES (1)) AS one(c) WHERE FALSE) AS e
+                    WHERE COALESCE(ARRAY_CONTAINS(t.arr, e.x), FALSE))) AS b
+                FROM t;""",
+                "Not yet implemented: It looks like the compiler could not decorrelate this query.");
+    }
+
+    /** Set operations over a nullable ROW column whose fields are NOT NULL.
+     * Validated on Postgres */
+    @Test
+    public void issue8128() {
+        var ccs = this.getCCS("""
+                CREATE TABLE r(id INT, p ROW(x INT, y VARCHAR));
+                CREATE TABLE s(id INT, p ROW(x INT, y VARCHAR));
+                CREATE VIEW v AS SELECT p FROM r UNION ALL SELECT p FROM s;
+                CREATE VIEW w AS SELECT p FROM r EXCEPT SELECT p FROM s;
+                CREATE VIEW z AS SELECT p FROM r INTERSECT SELECT p FROM s;""");
+        ccs.stepMultiView("""
+                INSERT INTO r VALUES (1, ROW(1, 'a')), (2, ROW(3, 'b')), (3, NULL);
+                INSERT INTO s VALUES (1, ROW(1, 'a')), (2, ROW(5, 'c'));""", Map.of(
+                "v", """
+                 p      | weight
+                -----------------
+                 {1, a} | 2
+                 {3, b} | 1
+                 {5, c} | 1
+                NULL    | 1""",
+                "w", """
+                 p      | weight
+                -----------------
+                 {3, b} | 1
+                NULL    | 1""",
+                "z", """
+                 p      | weight
+                -----------------
+                 {1, a} | 1"""));
+        // A NOT NULL ROW field inside the nullable ROW
+        this.getCCS("""
+                CREATE TABLE r(p ROW(x INT, q ROW(a VARCHAR, b INT NULL)));
+                CREATE VIEW v AS SELECT p FROM r UNION ALL SELECT p FROM r;""");
     }
 }

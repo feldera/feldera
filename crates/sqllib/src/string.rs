@@ -5,10 +5,12 @@
 // The module contains various string operations.
 
 #![allow(non_snake_case)]
+#[allow(deprecated)]
+use crate::Variant;
+use crate::variant::LegacyVariant;
 use crate::{
-    Variant, array::Array, some_function1, some_function2, some_function3, some_function4,
+    array::Array, some_function1, some_function2, some_function3, some_function4,
     some_polymorphic_function1, some_polymorphic_function2, some_polymorphic_null_function1,
-    string_interner::*,
 };
 
 use arcstr::ArcStr;
@@ -35,7 +37,6 @@ use tracing::warn;
 use xxhash_rust::xxh64::xxh64;
 
 type StringRef = ArcStr;
-pub type InternedString = InternedStringId;
 
 /// An immutable reference counted string.
 #[derive(
@@ -51,7 +52,7 @@ impl SqlString {
     }
 
     pub fn from_ref(value: &str) -> Self {
-        SqlString(StringRef::from(value.to_string()))
+        SqlString(StringRef::from(value))
     }
 
     /// Constructs a `SqlString` that contains `value`.
@@ -62,7 +63,7 @@ impl SqlString {
         if value.as_ptr() == candidate.str().as_ptr() && value.len() == candidate.len() {
             candidate.clone()
         } else {
-            SqlString(StringRef::from(value.to_string()))
+            SqlString(StringRef::from(value))
         }
     }
 
@@ -200,6 +201,15 @@ where
     #[inline]
     fn deserialize(&self, _: &mut D) -> Result<SqlString, D::Error> {
         Ok(SqlString::from_ref(self.as_str()))
+    }
+}
+
+/// `SqlString` orders as its text does, so the archived form compares its
+/// bytes with the text directly.
+impl dbsp::dynamic::OrdRepr<SqlString> for ArchivedString {
+    #[inline]
+    fn ord_cmp(&self, other: &SqlString) -> std::cmp::Ordering {
+        self.as_str().cmp(other.str())
     }
 }
 
@@ -372,6 +382,20 @@ pub fn position__(needle: SqlString, haystack: SqlString) -> i32 {
 some_function2!(position, SqlString, SqlString, i32);
 
 #[doc(hidden)]
+pub fn starts_with__(value: SqlString, prefix: SqlString) -> bool {
+    value.str().starts_with(prefix.str())
+}
+
+some_function2!(starts_with, SqlString, SqlString, bool);
+
+#[doc(hidden)]
+pub fn ends_with__(value: SqlString, suffix: SqlString) -> bool {
+    value.str().ends_with(suffix.str())
+}
+
+some_function2!(ends_with, SqlString, SqlString, bool);
+
+#[doc(hidden)]
 pub fn char_length_(value: SqlString) -> i32 {
     value.str().chars().count() as i32
 }
@@ -523,6 +547,10 @@ some_function1!(initcap_spaces, SqlString, SqlString);
 
 #[doc(hidden)]
 pub fn replace___(haystack: SqlString, needle: SqlString, replacement: SqlString) -> SqlString {
+    // An empty needle leaves the haystack unchanged
+    if needle.str().is_empty() {
+        return haystack;
+    }
     SqlString::from(haystack.str().replace(needle.str(), replacement.str()))
 }
 
@@ -560,6 +588,47 @@ pub fn right_s_i32(value: SqlString, n_chars: i32) -> SqlString {
 }
 
 some_polymorphic_function2!(right, s, SqlString, i32, i32, SqlString);
+
+/// `value` truncated to its first `length` characters, or padded to `length` characters with
+/// copies of `fill`, on the left if `left` is true.  An empty `fill` adds no padding.
+fn pad(value: SqlString, length: i32, fill: SqlString, left: bool) -> SqlString {
+    if length <= 0 {
+        return SqlString::new();
+    }
+    let chars = char_length_ref(value.str());
+    if chars >= length {
+        return left_s_i32(value, length);
+    }
+    if fill.str().is_empty() {
+        return value;
+    }
+    let padding: String = fill
+        .str()
+        .chars()
+        .cycle()
+        .take((length - chars) as usize)
+        .collect();
+    let parts = if left {
+        [padding.as_str(), value.str()]
+    } else {
+        [value.str(), padding.as_str()]
+    };
+    SqlString::from_concat_iterator(parts)
+}
+
+#[doc(hidden)]
+pub fn lpad___(value: SqlString, length: i32, fill: SqlString) -> SqlString {
+    pad(value, length, fill, true)
+}
+
+some_function3!(lpad, SqlString, i32, SqlString, SqlString);
+
+#[doc(hidden)]
+pub fn rpad___(value: SqlString, length: i32, fill: SqlString) -> SqlString {
+    pad(value, length, fill, false)
+}
+
+some_function3!(rpad, SqlString, i32, SqlString, SqlString);
 
 #[doc(hidden)]
 pub fn split2__(source: SqlString, separators: SqlString) -> Array<SqlString> {
@@ -675,31 +744,43 @@ some_function3!(
     SqlString
 );
 
+/// Panics on invalid JSON.
 #[doc(hidden)]
-pub fn writelog<T: std::fmt::Display>(format: SqlString, argument: T) -> T {
-    let format_arg = format!("{}", argument);
-    let formatted = format.str().replace("%%", &format_arg);
-    print!("{}", formatted);
-    argument
-}
-
-#[doc(hidden)]
+#[allow(deprecated)]
 pub fn parse_json_s(value: SqlString) -> Variant {
-    let var = serde_json::from_str::<Variant>(value.str());
-    match var {
-        Ok(v) => v,
-        Err(_) => Variant::SqlNull,
-    }
+    serde_json::from_str::<Variant>(value.str()).unwrap_or_else(|e| {
+        panic!(
+            "PARSE_JSON: invalid JSON '{}': {e}; use TRY_PARSE_JSON to return NULL for invalid input",
+            value.str()
+        )
+    })
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn parse_json_nullN(_value: Option<()>) -> Option<Variant> {
     None
 }
 
-some_polymorphic_function1!(parse_json, s, SqlString, Variant);
+some_polymorphic_function1!(parse_json, s, SqlString, LegacyVariant);
+
+/// Returns None on invalid JSON.
+#[doc(hidden)]
+#[allow(deprecated)]
+pub fn try_parse_json_s(value: SqlString) -> Option<Variant> {
+    serde_json::from_str::<Variant>(value.str()).ok()
+}
 
 #[doc(hidden)]
+#[allow(deprecated)]
+pub fn try_parse_json_nullN(_value: Option<()>) -> Option<Variant> {
+    None
+}
+
+some_polymorphic_null_function1!(try_parse_json, s, SqlString, LegacyVariant);
+
+#[doc(hidden)]
+#[allow(deprecated)]
 pub fn to_json_V(value: Variant) -> Option<SqlString> {
     match value.to_json_string() {
         Ok(s) => Some(SqlString::from(s)),
@@ -707,7 +788,7 @@ pub fn to_json_V(value: Variant) -> Option<SqlString> {
     }
 }
 
-some_polymorphic_null_function1!(to_json, V, Variant, SqlString);
+some_polymorphic_null_function1!(to_json, V, LegacyVariant, SqlString);
 
 #[doc(hidden)]
 pub fn to_json_nullN(_value: Option<()>) -> Option<SqlString> {
@@ -998,22 +1079,6 @@ pub fn xxhash_s_i64(source: SqlString, seed: i64) -> i64 {
 
 some_polymorphic_function2!(xxhash, s, SqlString, i64, i64, i64);
 
-#[doc(hidden)]
-pub fn intern(s: Option<SqlString>) -> Option<InternedString> {
-    s.map(|s| intern_string(&s))
-}
-
-#[doc(hidden)]
-pub fn unintern(id: Option<InternedString>) -> Option<SqlString> {
-    match id {
-        None => None,
-        Some(id) => match unintern_string(&id) {
-            Some(s) => Some(s),
-            None => panic!("Interning library has not returned a string for id='{id}'"),
-        },
-    }
-}
-
 #[cfg(test)]
 mod test {
     use crate::SqlString;
@@ -1037,7 +1102,7 @@ mod test {
 
 /// A `SqlString` archives to `ArchivedString`, whose hash already matches the
 /// decoded one, so only the decoded side needs saying.
-impl crate::__hash_repr::HashRepr for SqlString {
+impl crate::__HashRepr for SqlString {
     const FAITHFUL: bool = true;
 
     #[inline]

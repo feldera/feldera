@@ -1,40 +1,53 @@
 <script lang="ts">
-  import FelderaModernLogoColorDark from '$assets/images/feldera-modern/Feldera Logo Color Dark.svg?component'
-  import FelderaModernLogoColorLight from '$assets/images/feldera-modern/Feldera Logo Color Light.svg?component'
-  import FelderaModernLogomarkColorDark from '$assets/images/feldera-modern/Feldera Logomark Color Dark.svg?component'
-  import FelderaModernLogomarkColorLight from '$assets/images/feldera-modern/Feldera Logomark Color Light.svg?component'
-  import ProfileButton from '$lib/components/auth/ProfileButton.svelte'
-  import { useClusterHealth } from '$lib/compositions/health/useClusterHealth.svelte'
-  import { useDarkMode } from '$lib/compositions/useDarkMode.svelte'
-  import { resolve } from '$lib/functions/svelte'
-  import type { Snippet } from '$lib/types/svelte'
+  import FelderaModernLogoBlack from '#assets/images/feldera-modern/Feldera Logo Black Solid.svg?component'
+  import FelderaModernLogoWhite from '#assets/images/feldera-modern/Feldera Logo White Solid.svg?component'
+  import FelderaModernLogomarkBlack from '#assets/images/feldera-modern/Feldera Logomark Black.svg?component'
+  import FelderaModernLogomarkWhite from '#assets/images/feldera-modern/Feldera Logomark White.svg?component'
+  import ProfileButton from '#lib/components/auth/ProfileButton.svelte'
+  import { useClusterHealth } from '#lib/compositions/health/useClusterHealth.svelte.ts'
+  import { useDarkMode } from '#lib/compositions/useDarkMode.svelte.ts'
+  import { resolve } from '#lib/functions/svelte.ts'
+  import type { Snippet } from '#lib/types/svelte.ts'
 
-  const { afterStart, beforeEnd }: { afterStart?: Snippet; beforeEnd?: Snippet } = $props()
+  const {
+    afterStart,
+    beforeEnd,
+    class: class_ = 'px-2 md:px-8'
+  }: {
+    afterStart?: Snippet
+    beforeEnd?: Snippet
+    class?: string
+  } = $props()
   const darkMode = useDarkMode()
+  // Next to breadcrumbs the bird alone is enough; the full logo would crowd them.
+  const birdOnly = $derived(!!afterStart)
 
   const healthStatus = useClusterHealth()
 </script>
 
-<div class="flex flex-row items-center justify-between gap-4 px-2 py-2 md:px-8">
-  <a class="py-3 lg:pt-2 lg:pr-6 lg:pb-4" href={resolve('/')}>
-    <span class="hidden lg:block">
+<div class="flex flex-row items-center justify-between gap-2 border-b border-line py-1 {class_}">
+  <a
+    class="flex h-12 items-center {birdOnly ? 'pr-1' : 'lg:items-start lg:pr-2.5'}"
+    href={resolve('/')}
+  >
+    <span class="relative top-1.5 hidden {birdOnly ? '' : 'lg:flex'}">
       {#if darkMode.current === 'dark'}
-        <FelderaModernLogoColorLight class="h-8"></FelderaModernLogoColorLight>
+        <FelderaModernLogoWhite class="h-[30px]"></FelderaModernLogoWhite>
       {:else}
-        <FelderaModernLogoColorDark class="h-8"></FelderaModernLogoColorDark>
+        <FelderaModernLogoBlack class="h-[30px] fill-logo"></FelderaModernLogoBlack>
       {/if}
     </span>
-    <span class="inline lg:hidden">
+    <span class="flex {birdOnly ? '' : 'lg:hidden'}">
       {#if darkMode.current === 'dark'}
-        <FelderaModernLogomarkColorLight class="h-8"></FelderaModernLogomarkColorLight>
+        <FelderaModernLogomarkWhite class="h-7"></FelderaModernLogomarkWhite>
       {:else}
-        <FelderaModernLogomarkColorDark class="h-8"></FelderaModernLogomarkColorDark>
+        <FelderaModernLogomarkBlack class="h-7 fill-logo"></FelderaModernLogomarkBlack>
       {/if}
     </span>
   </a>
   {@render afterStart?.()}
   <!-- <div class="flex flex-1"></div> -->
-  <div class="-mr-4 ml-auto"></div>
+  <div class="-mr-2 ml-auto"></div>
   {@render beforeEnd?.()}
   <ProfileButton compactBreakpoint="xl:" healthStatus={healthStatus.current}></ProfileButton>
 </div>

@@ -1,7 +1,8 @@
 /**
  * Tests for the pipelines `Table`: the left-to-right column order, mouse
- * interaction with column sorting, the sort affordances each header paints, and
- * the borders that close off the last row.
+ * interaction with column sorting, the sort affordances each header paints, the
+ * borders that close off the last row, the sticky header, the search, column resizing,
+ * and a clean teardown.
  *
  * The real pipelines `Table` is mounted with a handful of pipeline thumbs whose name order
  * and "status changed" order deliberately disagree, so every assertion about row
@@ -11,10 +12,10 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { page } from 'vitest/browser'
+import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
-import { useLayoutSettings } from '$lib/compositions/layout/useLayoutSettings.svelte'
-import type { PipelineThumb } from '$lib/services/pipelineManager'
+import { useLayoutSettings } from '#lib/compositions/layout/useLayoutSettings.svelte.ts'
+import type { PipelineThumb } from '#lib/services/pipelineManager.ts'
 
 const SORT_KEY = 'layout/pipelines/table/sort'
 
@@ -40,7 +41,8 @@ const lastChange: Record<string, string> = {
   alpha: '2024-01-04T00:00:00Z',
   bravo: '2024-01-01T00:00:00Z',
   charlie: '2024-01-03T00:00:00Z',
-  delta: '2024-01-02T00:00:00Z'
+  delta: '2024-01-02T00:00:00Z',
+  echo: '2024-01-05T00:00:00Z'
 }
 
 // Only the fields the Table template reads are populated; the rest of
@@ -99,7 +101,8 @@ const columnHeaders = () =>
 
 const persistedSort = () => JSON.parse(localStorage.getItem(SORT_KEY)!)
 
-const mountTable = () => render(Table, { props: { pipelines, selectedPipelines: [] } } as any)
+const mountTable = (rows = pipelines) =>
+  render(Table, { props: { pipelines: rows, selectedPipelines: [] } } as any)
 
 describe('Table — column sorting', () => {
   beforeEach(() => {
@@ -110,14 +113,7 @@ describe('Table — column sorting', () => {
     useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
   })
 
-  afterEach(async () => {
-    // @vincjo/datatables' setRows() defers a scroll-position restore via
-    // setTimeout(..., 2) that dereferences table.element. On unmount Svelte nulls
-    // that binding, so a timer still in flight throws "Cannot set properties of
-    // null (setting 'scrollTop')". vitest-browser-svelte unmounts after afterEach
-    // runs, so waiting out the 2 ms window here lets the timer fire while the
-    // component — and its element — is still alive.
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  afterEach(() => {
     localStorage.clear()
   })
 
@@ -182,19 +178,14 @@ describe('Table — column order', () => {
     useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
   })
 
-  afterEach(async () => {
-    // See the sorting suite's afterEach: wait out @vincjo/datatables' 2 ms
-    // scroll-restore timer so it fires while the component is still mounted.
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  afterEach(() => {
     localStorage.clear()
   })
 
   it('renders the columns left to right in the expected order', async () => {
     mountTable()
 
-    // The leading cell is the select-all checkbox and carries no label. "Runtime
-    // errors" holds both the short ("Errors") and long ("Runtime errors") span,
-    // so its collapsed text is the concatenation of the two.
+    // The leading cell is the select-all checkbox and carries no label.
     await expect
       .poll(columnHeaders)
       .toEqual([
@@ -204,8 +195,8 @@ describe('Table — column order', () => {
         'Status',
         'Message',
         'Tags',
-        'Runtime version',
-        'Errors Runtime errors',
+        'Runtime',
+        'Errors',
         'Status changed',
         'Deployed on'
       ])
@@ -218,43 +209,36 @@ describe('Table — row borders', () => {
     useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
   })
 
-  afterEach(async () => {
-    // See the sorting suite's afterEach: wait out @vincjo/datatables' 2 ms
-    // scroll-restore timer so it fires while the component is still mounted.
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  afterEach(() => {
     localStorage.clear()
   })
 
-  // Every cell draws a top border; only the last row draws a bottom one, so the
-  // widths below are read off the rendered CSS rather than off the class strings.
+  // Every cell draws the line above it, and the table's own border closes off the last
+  // row, so no row draws a bottom border. Widths are read off the rendered CSS.
   const bottomBorderWidths = () =>
-    Array.from(document.querySelectorAll('tbody tr[data-testid^="box-row-"]')).map((tr) =>
+    Array.from(document.querySelectorAll('tbody tr')).flatMap((tr) =>
       Array.from(tr.querySelectorAll('td')).map((td) => getComputedStyle(td).borderBottomWidth)
     )
 
-  it('closes off the table with a bottom border on the last row only', async () => {
+  it('closes off the table with its own border rather than a last-row border', async () => {
     mountTable()
     await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
 
-    const widths = bottomBorderWidths()
+    expect(bottomBorderWidths().every((width) => parseFloat(width) === 0)).toBe(true)
     expect(
-      widths
-        .slice(0, -1)
-        .flat()
-        .every((width) => parseFloat(width) === 0)
-    ).toBe(true)
-    expect(widths.at(-1)!.every((width) => parseFloat(width) > 0)).toBe(true)
+      parseFloat(getComputedStyle(document.querySelector('table')!).borderBottomWidth)
+    ).toBeGreaterThan(0)
   })
 
-  // The placeholder row is no `group`, so the `group-last:` variant that closes
-  // off a populated table cannot reach it and Table spells its border out.
-  it('closes off the placeholder row with a bottom border', async () => {
+  it('closes off the placeholder row the same way', async () => {
     render(Table, { props: { pipelines: [], selectedPipelines: [] } } as any)
     await expect.element(page.getByText('No pipelines found')).toBeVisible()
 
-    const cells = Array.from(document.querySelectorAll('tbody tr td'))
-    expect(cells.length).toBeGreaterThan(0)
-    expect(cells.every((td) => parseFloat(getComputedStyle(td).borderBottomWidth) > 0)).toBe(true)
+    expect(bottomBorderWidths().length).toBeGreaterThan(0)
+    expect(bottomBorderWidths().every((width) => parseFloat(width) === 0)).toBe(true)
+    expect(
+      parseFloat(getComputedStyle(document.querySelector('table')!).borderBottomWidth)
+    ).toBeGreaterThan(0)
   })
 })
 
@@ -264,10 +248,7 @@ describe('Table — sort affordances', () => {
     useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
   })
 
-  afterEach(async () => {
-    // See the sorting suite's afterEach: wait out @vincjo/datatables' 2 ms
-    // scroll-restore timer so it fires while the component is still mounted.
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  afterEach(() => {
     localStorage.clear()
   })
 
@@ -288,12 +269,12 @@ describe('Table — sort affordances', () => {
     expect(painted(sortPill('Deployed on'))).toBe(true)
   })
 
-  it('shows the arrow and the pill on the sorted column without a hover', async () => {
+  it('shows only the arrow on the sorted column without a hover', async () => {
     mountTable()
     await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
 
     expect(showsSortArrow('Pipeline name')).toBe(true)
-    expect(painted(sortPill('Pipeline name'))).toBe(true)
+    expect(painted(sortPill('Pipeline name'))).toBe(false)
   })
 
   it('points the arrow the way the column is sorted', async () => {
@@ -317,10 +298,7 @@ describe('Table — header alignment', () => {
     useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
   })
 
-  afterEach(async () => {
-    // See the sorting suite's afterEach: wait out @vincjo/datatables' 2 ms
-    // scroll-restore timer so it fires while the component is still mounted.
-    await new Promise((resolve) => setTimeout(resolve, 10))
+  afterEach(() => {
     localStorage.clear()
   })
 
@@ -338,8 +316,428 @@ describe('Table — header alignment', () => {
     mountTable()
     await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
 
-    expect(justifyOf('Status')).toBe('center')
-    expect(justifyOf('Errors Runtime errors')).toBe('flex-end')
+    // Status and Errors are left-aligned so their values line up with the labels above them.
+    expect(justifyOf('Status')).toBe('normal')
+    expect(justifyOf('Errors')).toBe('normal')
     expect(justifyOf('Pipeline name')).toBe('normal')
+  })
+})
+
+describe('Table — sticky header', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('keeps the column headers on screen after scrolling down', async () => {
+    const manyPipelines = Array.from({ length: 60 }, (_, i) => ({
+      ...thumb('alpha'),
+      name: `pipeline-${String(i).padStart(2, '0')}`
+    }))
+    const { container } = render(Table, {
+      props: { pipelines: manyPipelines, selectedPipelines: [] }
+    } as any)
+    // The container stands in for the page: the one scroll container above the table.
+    container.style.height = '400px'
+    container.style.overflowY = 'auto'
+    await expect.poll(rowOrder).toHaveLength(manyPipelines.length)
+    expect(container.scrollHeight).toBeGreaterThan(container.clientHeight)
+
+    container.scrollTop = container.scrollHeight
+    await new Promise((painted) => requestAnimationFrame(() => requestAnimationFrame(painted)))
+
+    const viewport = container.getBoundingClientRect()
+    const firstRow = document.querySelector('tbody tr')!.getBoundingClientRect()
+    // The first row has scrolled out of view, so the headers are not simply where
+    // they started.
+    expect(firstRow.bottom).toBeLessThan(viewport.top)
+    // Visible means the header, not a row scrolled underneath it, is the topmost
+    // element at its position.
+    const nameHeader = headerCell('Pipeline name')
+    const box = nameHeader.getBoundingClientRect()
+    expect(box.top).toBeGreaterThanOrEqual(viewport.top)
+    expect(box.bottom).toBeLessThanOrEqual(viewport.bottom)
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+    expect(nameHeader.contains(hit)).toBe(true)
+  })
+})
+
+describe('Table — status filter', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  // Each option's name ends with its count, e.g. "Running 2".
+  const statusOption = (status: string) => ({ name: new RegExp(`^${status} \\d+$`) })
+
+  // Real pointer clicks, which fail if the option is covered or closes under the pointer.
+  const pickStatus = async (status: string) => {
+    await userEvent.click(page.getByTestId('select-pipeline-status'))
+    await userEvent.click(page.getByRole('option', statusOption(status)))
+  }
+
+  it('shows the total and the number of rows matching the filters', async () => {
+    mountTable()
+    const count = () => page.getByTestId('box-pipeline-count').element().textContent?.trim()
+
+    await expect.poll(count).toBe('4')
+
+    await page.getByTestId('input-pipeline-search').fill('alp')
+    await expect.poll(count).toBe('1 of 4')
+
+    await pickStatus('Running')
+    await expect.poll(count).toBe('0 of 4')
+  })
+
+  it('counts status options before applying the selected status to search results', async () => {
+    mountTable([
+      { ...thumb('alpha'), status: 'Running', tags: ['prod'] },
+      { ...thumb('bravo'), status: 'Running' },
+      { ...thumb('charlie'), status: { CompilingSql: { cause: 'compile' } }, tags: ['prod'] },
+      { ...thumb('delta'), status: { CompilingRust: { cause: 'compile' } }, tags: ['prod'] },
+      // Stopping has no status option but still counts toward All Pipelines.
+      { ...thumb('echo'), status: 'Stopping', tags: ['prod'] }
+    ])
+
+    await pickStatus('Running')
+    await page.getByTestId('input-pipeline-search').fill('prod')
+    await expect.poll(rowOrder).toEqual(['alpha'])
+
+    await userEvent.click(page.getByTestId('select-pipeline-status'))
+    const menu = page.getByRole('listbox', { name: 'Filter by status' })
+    await expect
+      .poll(() =>
+        menu
+          .getByRole('option')
+          .elements()
+          .map((option) => option.textContent?.replace(/\s+/g, ' ').trim())
+      )
+      .toEqual([
+        'All Pipelines 4',
+        'Running 1',
+        'Paused 0',
+        'Ready To Start 0',
+        'Compiling 2',
+        'Failed 0',
+        'Unavailable 0'
+      ])
+
+    await userEvent.click(menu.getByRole('option', statusOption('All Pipelines')))
+    await expect.poll(rowOrder).toEqual(['alpha', 'charlie', 'delta', 'echo'])
+  })
+
+  it('stays open when picked from a second time', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+
+    await pickStatus('Ready To Start')
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+
+    await pickStatus('Running')
+    await expect.poll(rowOrder).toEqual([])
+  })
+})
+
+describe('Table — teardown', () => {
+  it('leaves no timer that writes to the table after unmount', async () => {
+    const errors: string[] = []
+    const recordError = (event: ErrorEvent) => errors.push(event.message)
+    window.addEventListener('error', recordError)
+    try {
+      const { rerender, unmount } = mountTable()
+      await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+
+      // New rows go through `TableHandler.setRows`, and unmounting straight after
+      // leaves any timer it scheduled to fire on a destroyed table.
+      await rerender({ pipelines: [...pipelines, thumb('echo')], selectedPipelines: [] })
+      unmount()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      expect(errors).toEqual([])
+    } finally {
+      window.removeEventListener('error', recordError)
+    }
+  })
+})
+
+describe('Table — column resizing', () => {
+  const WIDTHS_KEY = 'layout/pipelines/table/columnWidths'
+
+  beforeEach(() => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
+    useLayoutSettings().pipelinesTableColumnWidths.value = {}
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableColumnWidths.value = {}
+  })
+
+  const handle = (column: string) =>
+    page.getByRole('separator', { name: `Resize ${column} column` }).element() as HTMLElement
+  const widthOf = (column: string) => headerCell(column).getBoundingClientRect().width
+
+  // A mouse drag of the handle by `dx` px: down, one move, up.
+  const drag = (column: string, dx: number) => {
+    const target = handle(column)
+    const { left } = target.getBoundingClientRect()
+    const pointer = { pointerId: 1, button: 0, bubbles: true }
+    target.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, clientX: left }))
+    target.dispatchEvent(new PointerEvent('pointermove', { ...pointer, clientX: left + dx }))
+    target.dispatchEvent(new PointerEvent('pointerup', { ...pointer, clientX: left + dx }))
+    target.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  }
+
+  it('widens a column by the distance dragged, without sorting it', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const before = widthOf('Status changed')
+
+    drag('Status changed', 60)
+
+    await expect.poll(() => widthOf('Status changed')).toBeCloseTo(before + 60, 0)
+    expect(rowOrder()).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    expect(persistedSort()).toEqual({ column: 'name', direction: 'asc' })
+  })
+
+  it('keeps a resized width across a remount', async () => {
+    const { unmount } = mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const resized = widthOf('Pipeline name') + 40
+    drag('Pipeline name', 40)
+    await expect.poll(() => widthOf('Pipeline name')).toBeCloseTo(resized, 0)
+    expect(JSON.parse(localStorage.getItem(WIDTHS_KEY)!)).toEqual({ name: resized })
+
+    unmount()
+    mountTable()
+    await expect.poll(() => widthOf('Pipeline name')).toBeCloseTo(resized, 0)
+  })
+
+  it('stops at the minimum width', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+
+    drag('Tags', -1000)
+
+    await expect.poll(() => widthOf('Tags')).toBeCloseTo(64, 0)
+  })
+
+  it('returns a column to its default width on double-click', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const initial = widthOf('Runtime')
+    drag('Runtime', 50)
+    await expect.poll(() => widthOf('Runtime')).toBeCloseTo(initial + 50, 0)
+
+    handle('Runtime').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+
+    await expect.poll(() => widthOf('Runtime')).toBeCloseTo(initial, 0)
+    expect(JSON.parse(localStorage.getItem(WIDTHS_KEY)!)).toEqual({})
+  })
+
+  it('gives every column but the checkbox one a resize handle', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+
+    expect(
+      Array.from(document.querySelectorAll('[role="separator"]')).map((el) =>
+        el.getAttribute('aria-label')
+      )
+    ).toEqual(
+      [
+        'Pipeline name',
+        'Storage',
+        'Status',
+        'Message',
+        'Tags',
+        'Runtime',
+        'Errors',
+        'Status changed',
+        'Deployed on'
+      ].map((column) => `Resize ${column} column`)
+    )
+  })
+
+  it('lets Message fill the leftover room until it is resized, then keeps its width', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const table = document.querySelector('table')!
+    const fillingTable = table.getBoundingClientRect().width
+    const filled = widthOf('Message')
+    const others = () =>
+      Array.from(document.querySelectorAll('thead th'))
+        .map((th) => th.getBoundingClientRect().width)
+        .filter((_, i) => i !== 4)
+    const othersBefore = others()
+
+    // Narrower than the "Message" label, which then truncates rather than holding the column open.
+    drag('Message', -50)
+
+    await expect.poll(() => widthOf('Message')).toBeCloseTo(filled - 50, 0)
+    // The other columns keep their widths; the room Message gave up is left empty.
+    expect(others()).toEqual(othersBefore)
+    expect(table.getBoundingClientRect().width).toBeCloseTo(fillingTable - 50, 0)
+
+    handle('Message').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+    await expect.poll(() => widthOf('Message')).toBeCloseTo(filled, 0)
+  })
+
+  it('resizes with the arrow keys', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const initial = widthOf('Errors')
+    const separator = handle('Errors')
+    separator.focus()
+
+    separator.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+    await expect.poll(() => widthOf('Errors')).toBeCloseTo(initial + 16, 0)
+    separator.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+    await expect.poll(() => widthOf('Errors')).toBeCloseTo(initial, 0)
+    expect(separator.getAttribute('aria-valuenow')).toBe(String(initial))
+  })
+})
+
+describe('Table — search', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  const tagged = (name: string, tags: string[]): PipelineThumb =>
+    ({ ...thumb(name), tags }) as PipelineThumb
+
+  const taggedPipelines = [
+    tagged('alpha', ['prod|ef4444', 'team-a|22c55e']),
+    tagged('prod-ingest', []),
+    tagged('beta', ['prod|22c55e', 'team-b|3b82f6']),
+    tagged('gamma', ['team-a|22c55e']),
+    tagged('prod-export', ['team-b|3b82f6'])
+  ]
+
+  const input = () => page.getByTestId('input-pipeline-search')
+  const suggestion = (name: string) => page.getByTestId(`btn-tag-suggestion-${name}`)
+  const removeTag = (name: string) =>
+    // The remove button shows only an icon. Tests load no icon font, so the button has
+    // zero size and a pointer click fails. Click the element directly.
+    (page.getByTestId(`btn-remove-tag-filter-${name}`).element() as HTMLElement).click()
+
+  it('matches names and tags by a part of the text, in any case', async () => {
+    render(Table, { props: { pipelines: taggedPipelines, selectedPipelines: [] } } as any)
+
+    await input().fill('TEAM')
+    await expect.poll(rowOrder).toEqual(['alpha', 'beta', 'gamma', 'prod-export'])
+
+    await input().fill('gam')
+    await expect.poll(rowOrder).toEqual(['gamma'])
+  })
+
+  it('narrows the rows by each picked tag and by the typed text', async () => {
+    const { container } = render(Table, {
+      props: { pipelines: taggedPipelines, selectedPipelines: [] }
+    } as any)
+    // Leave room on screen for the tag list above the input.
+    container.style.paddingTop = '200px'
+    await expect.poll(rowOrder).toEqual(['alpha', 'beta', 'gamma', 'prod-export', 'prod-ingest'])
+
+    await input().fill('prod')
+    // Name matches come first, in the column sort order.
+    await expect.poll(rowOrder).toEqual(['prod-export', 'prod-ingest', 'alpha', 'beta'])
+
+    await suggestion('prod').click()
+    await expect.poll(rowOrder).toEqual(['alpha', 'beta'])
+
+    await userEvent.keyboard('team')
+    await suggestion('team-a').click()
+    await expect.poll(rowOrder).toEqual(['alpha'])
+
+    await userEvent.keyboard('gam')
+    await expect.poll(rowOrder).toEqual([])
+
+    removeTag('prod')
+    await expect.poll(rowOrder).toEqual(['gamma'])
+
+    await input().fill('')
+    await expect.poll(rowOrder).toEqual(['alpha', 'gamma'])
+
+    await userEvent.keyboard('pro')
+    await expect.element(suggestion('prod')).toBeInTheDocument()
+  })
+
+  it('keeps the column sort inside the name matches and inside the tag matches', async () => {
+    useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'desc' }
+    render(Table, { props: { pipelines: taggedPipelines, selectedPipelines: [] } } as any)
+    await expect.poll(rowOrder).toEqual(['prod-ingest', 'prod-export', 'gamma', 'beta', 'alpha'])
+
+    await input().fill('prod')
+    await expect.poll(rowOrder).toEqual(['prod-ingest', 'prod-export', 'beta', 'alpha'])
+  })
+})
+
+describe('Table — row link', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableSort.value = { column: 'name', direction: 'asc' }
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  // Cells of the "alpha" row: 0 is the checkbox, 7 is Errors.
+  const cell = (index: number) =>
+    document.querySelectorAll<HTMLElement>('[data-testid="box-row-alpha"] > td')[index]
+  // Earlier tests can leave the page scrolled sideways, so bring the element on screen first.
+  const boxOf = (el: HTMLElement) => {
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    return el.getBoundingClientRect()
+  }
+  // What a click at that point would land on. Hit-testing avoids navigating the test page.
+  const hitAt = (x: number, y: number) => document.elementFromPoint(x, y) as HTMLElement
+
+  it('links the empty space of a cell to the pipeline', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const box = boxOf(cell(7))
+
+    const hit = hitAt(box.right - 4, box.top + box.height / 2)
+
+    expect(hit.closest('a')?.getAttribute('href')).toMatch(/\/pipelines\/alpha\/$/)
+  })
+
+  it('keeps the cell text above the link, so the text stays selectable', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const text = cell(7).querySelector('div')!
+    const box = boxOf(text)
+
+    const hit = hitAt(box.left + box.width / 2, box.top + box.height / 2)
+
+    expect(hit).toBe(text)
+  })
+
+  it('toggles the selection on the empty space of the checkbox cell, with no link', async () => {
+    mountTable()
+    await expect.poll(rowOrder).toEqual(['alpha', 'bravo', 'charlie', 'delta'])
+    const box = boxOf(cell(0))
+
+    const hit = hitAt(box.left + 2, box.top + 2)
+    expect(hit).toBe(cell(0))
+    hit.click()
+
+    await expect.element(page.getByLabelText('Select alpha')).toBeChecked()
   })
 })

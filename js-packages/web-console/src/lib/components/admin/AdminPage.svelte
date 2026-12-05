@@ -1,13 +1,14 @@
 <script lang="ts">
   import { Listbox, useListCollection } from '@skeletonlabs/skeleton-svelte'
   import { asyncReadable } from '@square/svelte-store'
+  import { fade } from 'svelte/transition'
+  import TenantList from '#lib/components/admin/TenantList.svelte'
+  import UserRoleTable from '#lib/components/admin/UserRoleTable.svelte'
+  import Popup from '#lib/components/common/Popup.svelte'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import { getConfiguredOwners, getTenants, type Tenant } from '#lib/services/pipelineManager.ts'
+  import type { Snippet } from '#lib/types/svelte.ts'
   import { page } from '$app/state'
-  import TenantList from '$lib/components/admin/TenantList.svelte'
-  import UserRoleTable from '$lib/components/admin/UserRoleTable.svelte'
-  import Popup from '$lib/components/common/Popup.svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
-  import { getConfiguredOwners, getTenants, type Tenant } from '$lib/services/pipelineManager'
-  import type { Snippet } from '$lib/types/svelte'
 
   // Tenant management (switch/list/create) is owner-only; gate on the permission
   // rather than the role directly, in line with the rest of the RBAC surface.
@@ -38,13 +39,21 @@
   // Owner comes from deploy-time configuration, so this list is read-only: the
   // way to change it is to change the deployment. Owner-only, like the endpoint
   // behind it.
+  type OwnerTrust = { issuer: string; subject: string; audience?: string | null }
   const configuredOwners = asyncReadable<
     | {
         owners: string[]
-        owner_trusts: { issuer: string; subject: string; audience?: string | null }[]
+        owner_trusts: OwnerTrust[]
       }
     | undefined
   >(undefined, getConfiguredOwners)
+  const trustKey = (trust: OwnerTrust) =>
+    JSON.stringify([trust.issuer, trust.subject, trust.audience ?? null])
+  // The lists come from deploy-time config without a duplicate check. Drop duplicates.
+  const owners = $derived([...new Set($configuredOwners?.owners ?? [])])
+  const ownerTrusts = $derived([
+    ...new Map(($configuredOwners?.owner_trusts ?? []).map((t) => [trustKey(t), t])).values()
+  ])
 </script>
 
 {#snippet section(title: string | Snippet, description: string, body: Snippet)}
@@ -78,14 +87,15 @@
           <button type="button" onclick={toggle} class="group inline-flex items-baseline gap-2">
             <span class="group-hover:underline">{tenantLabel}</span>
 
-            <span class="text-base font-normal text-primary-500 group-hover:underline"
+            <span class="text-base font-normal text-secondary-600-400 group-hover:underline"
               >select a different tenant</span
             >
           </button>
         {/snippet}
         {#snippet content(close)}
           <div
-            class="bg-white-dark absolute top-full -left-5 z-30 mt-1 max-h-64 w-64 overflow-auto rounded-container shadow-md"
+            transition:fade={{ duration: 100 }}
+            class="bg-white-dark absolute top-full -left-5 z-30 mt-1 max-h-64 w-64 overflow-auto rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
           >
             <Listbox
               collection={tenantCollection}
@@ -99,7 +109,7 @@
                 {#each tenantCollection.items as t (t.id)}
                   <Listbox.Item
                     item={t}
-                    class="cursor-pointer px-3 py-1.5 hover:preset-tonal-surface"
+                    class="hover-bg flex h-9 cursor-pointer items-center gap-2 rounded px-3"
                   >
                     <Listbox.ItemText>{t.name}</Listbox.ItemText>
                   </Listbox.Item>
@@ -122,7 +132,7 @@
       <div class="flex flex-col gap-3">
         <div class="flex flex-col gap-1">
           <div class="text-lg font-medium">Users</div>
-          {#each $configuredOwners?.owners ?? [] as owner (owner)}
+          {#each owners as owner (owner)}
             <div class=""><code>{owner}</code></div>
           {:else}
             <div class="">None configured</div>
@@ -130,7 +140,7 @@
         </div>
         <div class="flex flex-col gap-1">
           <div class="text-lg font-medium">Workloads (OIDC trust)</div>
-          {#each $configuredOwners?.owner_trusts ?? [] as trust (trust.issuer + trust.subject)}
+          {#each ownerTrusts as trust (trustKey(trust))}
             <div class="">
               <code>{trust.issuer}</code> · sub=<code>{trust.subject}</code>{#if trust.audience}
                 · aud=<code>{trust.audience}</code>{/if}

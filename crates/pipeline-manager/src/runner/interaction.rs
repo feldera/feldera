@@ -13,6 +13,7 @@ use actix_ws::{CloseCode, CloseReason};
 use awc::error::{ConnectError, SendRequestError};
 use awc::{ClientRequest, ClientResponse};
 use crossbeam::sync::ShardedLock;
+use feldera_types::error::ErrorResponse;
 use feldera_types::query::{MAX_WS_FRAME_SIZE, WS_SUBPROTOCOL};
 use std::fmt::Display;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -84,32 +85,34 @@ pub(crate) struct CachedPipelineDescr {
 
 impl CachedPipelineDescr {
     const CACHE_TTL: Duration = Duration::from_secs(5);
+}
 
+impl ExtendedPipelineDescrMonitoring {
     /// Return the deployment location only if the pipeline is in the correct
     /// status to be interacted with (i.e., running or paused).
-    fn deployment_location_based_on_status(&self) -> Result<String, ManagerError> {
+    pub(crate) fn deployment_location_based_on_status(&self) -> Result<String, ManagerError> {
         // Interaction with the pipeline is only useful to be attempted if the pipeline has its
         // resources provisioned, and the latest runtime status check did not return indicate even
         // the runner can't interact with it.
-        if self.pipeline.deployment_resources_status == ResourcesStatus::Provisioned {
-            if self.pipeline.deployment_runtime_status == Some(RuntimeStatus::Unavailable) {
+        if self.deployment_resources_status == ResourcesStatus::Provisioned {
+            if self.deployment_runtime_status == Some(RuntimeStatus::Unavailable) {
                 return Err(ManagerError::from(RunnerError::PipelineUnavailable {
-                    pipeline_name: self.pipeline.name.clone(),
+                    pipeline_name: self.name.clone(),
                 }));
             }
         } else {
             return Err(ManagerError::from(
                 RunnerError::PipelineInteractionNotDeployed {
-                    pipeline_name: self.pipeline.name.clone(),
-                    status: self.pipeline.deployment_resources_status,
-                    desired_status: self.pipeline.deployment_resources_desired_status,
+                    pipeline_name: self.name.clone(),
+                    status: self.deployment_resources_status,
+                    desired_status: self.deployment_resources_desired_status,
                 },
             ));
         }
 
-        Ok(match &self.pipeline.deployment_location {
+        Ok(match &self.deployment_location {
             None => Err(RunnerError::PipelineMissingDeploymentLocation {
-                pipeline_name: self.pipeline.name.clone(),
+                pipeline_name: self.name.clone(),
             })?,
             Some(location) => location.clone(),
         })
@@ -123,16 +126,6 @@ impl From<ExtendedPipelineDescrMonitoring> for CachedPipelineDescr {
             instantiated: Instant::now(),
         }
     }
-}
-
-/// Formats the URL to reach the pipeline.
-pub fn format_pipeline_url(
-    protocol: &str,
-    location: &str,
-    endpoint: &str,
-    query_string: &str,
-) -> String {
-    format!("{protocol}://{location}/{endpoint}?{query_string}")
 }
 
 /// Formats the error message displayed when a request to a pipeline timed out.
@@ -170,6 +163,44 @@ pub fn format_disconnected_error_message<T: Display>(_error: T) -> String {
     experienced network issues -- retrying might help in the last case. Alternatively, \
     check the pipeline logs."
         .to_string()
+}
+
+/// Converts an error from sending a request to a pipeline into a [`RunnerError`].
+///
+/// A failure to open the connection gets its own error code, because then the
+/// request was not sent and the client can safely retry it.
+fn pipeline_send_error(
+    pipeline_name: &str,
+    request_str: &str,
+    timeout: Duration,
+    e: SendRequestError,
+) -> RunnerError {
+    let pipeline_name = pipeline_name.to_string();
+    let request = request_str.to_string();
+    match e {
+        SendRequestError::Timeout => RunnerError::PipelineInteractionUnreachable {
+            pipeline_name,
+            request,
+            error: format_timeout_error_message(timeout, e),
+        },
+        SendRequestError::Connect(ConnectError::Disconnected) => {
+            RunnerError::PipelineInteractionUnreachable {
+                pipeline_name,
+                request,
+                error: format_disconnected_error_message(e),
+            }
+        }
+        SendRequestError::Connect(_) => RunnerError::PipelineInteractionConnectFailed {
+            pipeline_name,
+            request,
+            error: format!("{e}"),
+        },
+        _ => RunnerError::PipelineInteractionUnreachable {
+            pipeline_name,
+            request,
+            error: format!("{e}"),
+        },
+    }
 }
 
 /// Helper for the API server endpoints to interact through HTTP with a pipeline or a pipeline runner.
@@ -222,7 +253,7 @@ impl RunnerInteraction {
             .filter(|entry| entry.instantiated.elapsed() <= CachedPipelineDescr::CACHE_TTL);
         match entry {
             Some(entry) => {
-                let location = entry.deployment_location_based_on_status()?;
+                let location = entry.pipeline.deployment_location_based_on_status()?;
                 Ok((location, true))
             }
             None => {
@@ -234,7 +265,9 @@ impl RunnerInteraction {
                     .get_pipeline_for_monitoring(tenant_id, pipeline_name)
                     .await?;
                 let cached_descriptor: CachedPipelineDescr = pipeline.into();
-                let deployment_location = cached_descriptor.deployment_location_based_on_status();
+                let deployment_location = cached_descriptor
+                    .pipeline
+                    .deployment_location_based_on_status();
                 let mut cache = self.endpoint_cache.write().unwrap();
                 cache.insert((tenant_id, pipeline_name.to_string()), cached_descriptor);
                 let location = deployment_location?;
@@ -264,16 +297,7 @@ impl RunnerInteraction {
         accept_encoding: Option<&str>,
     ) -> Result<HttpResponse, ManagerError> {
         // Perform request to the pipeline
-        let url = format_pipeline_url(
-            if common_config.enable_https {
-                "https"
-            } else {
-                "http"
-            },
-            location,
-            endpoint,
-            query_string,
-        );
+        let url = common_config.pipeline_url(location, endpoint, query_string);
         let timeout = timeout.unwrap_or(Self::PIPELINE_HTTP_REQUEST_TIMEOUT);
         // `.no_decompress()` also suppresses awc's own `Accept-Encoding` header.
         let mut request = client
@@ -286,25 +310,10 @@ impl RunnerInteraction {
         }
         let request_str = Self::format_request(&request);
 
-        let mut original_response = request.send().await.map_err(|e| match e {
-            SendRequestError::Timeout => RunnerError::PipelineInteractionUnreachable {
-                pipeline_name: pipeline_name.to_string(),
-                request: request_str.clone(),
-                error: format_timeout_error_message(timeout, e),
-            },
-            SendRequestError::Connect(ConnectError::Disconnected) => {
-                RunnerError::PipelineInteractionUnreachable {
-                    pipeline_name: pipeline_name.to_string(),
-                    request: request_str.clone(),
-                    error: format_disconnected_error_message(e),
-                }
-            }
-            _ => RunnerError::PipelineInteractionUnreachable {
-                pipeline_name: pipeline_name.to_string(),
-                request: request_str.clone(),
-                error: format!("{e}"),
-            },
-        })?;
+        let mut original_response = request
+            .send()
+            .await
+            .map_err(|e| pipeline_send_error(pipeline_name, &request_str, timeout, e))?;
         let status = original_response.status();
 
         if !status.is_success() {
@@ -474,16 +483,9 @@ impl RunnerInteraction {
         let mut client_rx = client_rx.max_frame_size(MAX_WS_FRAME_SIZE);
 
         // Connect to the pipeline
-        let server_url = format_pipeline_url(
-            if self.common_config.enable_https {
-                "wss"
-            } else {
-                "ws"
-            },
-            &location,
-            endpoint,
-            client_request.query_string(),
-        );
+        let server_url =
+            self.common_config
+                .pipeline_ws_url(&location, endpoint, client_request.query_string());
         let (_response, pipeline_conn) = awc_client
             .ws(server_url)
             .max_frame_size(MAX_WS_FRAME_SIZE)
@@ -585,16 +587,9 @@ impl RunnerInteraction {
         timeout: Option<Duration>, // If no timeout is specified, a default timeout is used
     ) -> Result<HttpResponse, ManagerError> {
         let (location, _cache_hit) = self.check_pipeline(tenant_id, pipeline_name).await?;
-        let url = format_pipeline_url(
-            if self.common_config.enable_https {
-                "https"
-            } else {
-                "http"
-            },
-            &location,
-            endpoint,
-            request.query_string(),
-        );
+        let url = self
+            .common_config
+            .pipeline_url(&location, endpoint, request.query_string());
         let timeout = timeout.unwrap_or(Self::PIPELINE_HTTP_REQUEST_TIMEOUT);
         streaming_proxy(client, &url, pipeline_name, &request, body, timeout).await
     }
@@ -618,18 +613,7 @@ impl RunnerInteraction {
         // rather than forwarded verbatim, so the URL is well-formed whatever the caller
         // sent. `Full` renders empty, leaving the URL as it is without a cursor.
         let query = mode.to_query_string();
-        let separator = if query.is_empty() { "" } else { "?" };
-        let url = format!(
-            "{}://{}:{}/logs/{}{separator}{query}",
-            if self.common_config.enable_https {
-                "https"
-            } else {
-                "http"
-            },
-            self.common_config.runner_host,
-            self.common_config.runner_port,
-            pipeline.id,
-        );
+        let url = self.common_config.runner_logs_url(pipeline.id, &query);
 
         // Perform request to the runner
         let response = client
@@ -678,6 +662,35 @@ impl RunnerInteraction {
         Ok(builder.streaming(response))
     }
 
+    /// Retrieves through the runner the desired and current CPU, memory, and storage of each
+    /// host of the pipeline.
+    pub(crate) async fn get_deployment_from_pipeline(
+        &self,
+        client: &awc::Client,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+    ) -> Result<HttpResponse, ManagerError> {
+        let pipeline = self
+            .db
+            .lock()
+            .await
+            .get_pipeline_for_monitoring(tenant_id, pipeline_name)
+            .await?;
+        let url = format!(
+            "{}://{}:{}/deployment/{}?tenant_id={}",
+            if self.common_config.enable_https {
+                "https"
+            } else {
+                "http"
+            },
+            self.common_config.runner_host,
+            self.common_config.runner_port,
+            pipeline.id,
+            tenant_id.0,
+        );
+        deployment_proxy(client, &url, Self::RUNNER_HTTP_REQUEST_TIMEOUT).await
+    }
+
     /// Format HTTP request for logging.
     pub(crate) fn format_request(request: &ClientRequest) -> String {
         format!(
@@ -687,6 +700,50 @@ impl RunnerInteraction {
             request.get_uri()
         )
     }
+}
+
+/// Forwards `GET /deployment` to the runner at `url` and passes its status, content type, and
+/// body through, apart from a missing route.
+async fn deployment_proxy(
+    client: &awc::Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<HttpResponse, ManagerError> {
+    let unreachable = |error: String| RunnerError::RunnerInteractionUnreachable { error };
+    let mut response = client
+        .request(Method::GET, url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| match e {
+            SendRequestError::Timeout => {
+                unreachable(format_runner_timeout_error_message(timeout, e))
+            }
+            _ => unreachable(e.to_string()),
+        })?;
+    let body = response
+        .body()
+        .await
+        .map_err(|e| unreachable(format!("unable to read the runner response: {e}")))?;
+    if is_missing_route(response.status(), &body) {
+        return Err(unreachable(
+            "the runner does not serve /deployment: upgrade it to the version of the API server"
+                .to_string(),
+        )
+        .into());
+    }
+    let mut builder = HttpResponseBuilder::new(response.status());
+    if let Some(content_type) = response.headers().get(header::CONTENT_TYPE) {
+        builder.insert_header((header::CONTENT_TYPE, content_type.clone()));
+    }
+    Ok(builder.body(body))
+}
+
+/// True for a 404 without an error body: the route does not exist, as on a runner older than the
+/// API server. A 404 for an unknown pipeline has an [`ErrorResponse`] body.
+fn is_missing_route(status: actix_web::http::StatusCode, body: &[u8]) -> bool {
+    status == actix_web::http::StatusCode::NOT_FOUND
+        && serde_json::from_slice::<ErrorResponse>(body).is_err()
 }
 
 /// Core streaming proxy: forwards `request` + `body` to `url` and streams
@@ -726,25 +783,10 @@ pub(crate) async fn streaming_proxy(
     let request_str = RunnerInteraction::format_request(&new_request);
 
     // Perform request to the pipeline
-    let response = new_request.send_stream(body).await.map_err(|e| match e {
-        SendRequestError::Timeout => RunnerError::PipelineInteractionUnreachable {
-            pipeline_name: pipeline_name.to_string(),
-            request: request_str.to_string(),
-            error: format_timeout_error_message(timeout, e),
-        },
-        SendRequestError::Connect(ConnectError::Disconnected) => {
-            RunnerError::PipelineInteractionUnreachable {
-                pipeline_name: pipeline_name.to_string(),
-                request: request_str.to_string(),
-                error: format_disconnected_error_message(e),
-            }
-        }
-        _ => RunnerError::PipelineInteractionUnreachable {
-            pipeline_name: pipeline_name.to_string(),
-            request: request_str.to_string(),
-            error: format!("{e}"),
-        },
-    })?;
+    let response = new_request
+        .send_stream(body)
+        .await
+        .map_err(|e| pipeline_send_error(pipeline_name, &request_str, timeout, e))?;
 
     let status = response.status();
 
@@ -756,9 +798,15 @@ pub(crate) async fn streaming_proxy(
         );
     }
 
-    // Build the new HTTP response with the same status, headers and streaming body
+    // Build the new HTTP response with the same status, headers and streaming body.
+    // Do not copy `Content-Length`: from actix-web 4.12, `streaming()` then sends a
+    // sized body instead of a chunked stream.
     let mut builder = HttpResponseBuilder::new(status);
-    for header in response.headers().into_iter() {
+    for header in response
+        .headers()
+        .into_iter()
+        .filter(|(name, _)| **name != header::CONTENT_LENGTH)
+    {
         builder.append_header(header);
     }
     // An explicit `Content-Encoding` keeps the `Compress` middleware on the manager's
@@ -775,11 +823,150 @@ mod tests {
     use super::*;
     use actix_web::body::to_bytes;
     use actix_web::test::TestRequest;
+    use feldera_types::error::DetailedError;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// Only a failure to open the connection gets the retryable error code.
+    #[test]
+    fn send_error_connect_failure_is_distinct() {
+        let code = |e| {
+            pipeline_send_error("p", "POST /ingress/t0", Duration::from_secs(5), e)
+                .error_code()
+                .into_owned()
+        };
+        assert_eq!(
+            code(SendRequestError::Connect(ConnectError::Timeout)),
+            "PipelineInteractionConnectFailed"
+        );
+        assert_eq!(
+            code(SendRequestError::Connect(ConnectError::Disconnected)),
+            "PipelineInteractionUnreachable"
+        );
+        assert_eq!(
+            code(SendRequestError::Timeout),
+            "PipelineInteractionUnreachable"
+        );
+    }
+
     fn setup() {
         crate::ensure_default_crypto_provider();
+    }
+
+    /// A refused connection reaches the client as the retryable code.
+    #[actix_web::test]
+    async fn test_streaming_proxy_connection_refused_is_connect_failed() {
+        setup();
+        // Bind and drop a listener to get a port with nothing listening on it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/ingress/t0");
+        let (req, payload) = test_get_request(&[]);
+        let err = streaming_proxy(
+            &awc::Client::default(),
+            &url,
+            "test-pipeline",
+            &req,
+            payload,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.error_code(), "PipelineInteractionConnectFailed");
+    }
+
+    /// A pipeline that accepts the request and then closes the connection may
+    /// have applied it, so the client must not get the retryable code.
+    #[actix_web::test]
+    async fn test_streaming_proxy_close_after_accept_is_unreachable() {
+        setup();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 1024]);
+            // Dropping the stream closes the connection without a response.
+        });
+        let url = format!("http://127.0.0.1:{port}/ingress/t0");
+        let (req, payload) = test_get_request(&[]);
+        let err = streaming_proxy(
+            &awc::Client::default(),
+            &url,
+            "test-pipeline",
+            &req,
+            payload,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.error_code(), "PipelineInteractionUnreachable");
+    }
+
+    /// An old runner's bare 404 must not read as an unknown pipeline.
+    #[test]
+    fn a_404_without_an_error_body_is_a_missing_route() {
+        use actix_web::http::StatusCode;
+        assert!(is_missing_route(StatusCode::NOT_FOUND, b""));
+        assert!(is_missing_route(StatusCode::NOT_FOUND, b"<html>"));
+        let unknown_pipeline = serde_json::to_vec(&serde_json::json!({
+            "message": "Unknown pipeline id",
+            "error_code": "UnknownPipeline",
+            "details": {}
+        }))
+        .unwrap();
+        assert!(!is_missing_route(StatusCode::NOT_FOUND, &unknown_pipeline));
+        assert!(!is_missing_route(StatusCode::OK, b"{}"));
+    }
+
+    /// The runner's status, content type, and body reach the client, apart from a missing route.
+    #[actix_web::test]
+    async fn deployment_proxy_passes_the_runner_response_through() {
+        use actix_web::http::StatusCode;
+        setup();
+        let error =
+            br#"{"message":"Unknown pipeline id","error_code":"UnknownPipeline","details":{}}"#;
+        for (status, body, content_type) in [
+            (200, &br#"{"spec":{}}"#[..], "application/json"),
+            (404, &error[..], "application/json"),
+            (500, &b"oops"[..], "text/plain"),
+        ] {
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/deployment/p"))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_raw(body.to_vec(), content_type),
+                )
+                .expect(1)
+                .mount(&mock_server)
+                .await;
+            let url = format!("{}/deployment/p", mock_server.uri());
+            let resp = deployment_proxy(&awc::Client::default(), &url, Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::from_u16(status).unwrap());
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                content_type
+            );
+            assert_eq!(read_body(resp).await, body);
+        }
+
+        // An old runner without the route.
+        let mock_server = MockServer::start().await;
+        let url = format!("{}/deployment/p", mock_server.uri());
+        let error = deployment_proxy(&awc::Client::default(), &url, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            actix_web::ResponseError::status_code(&error),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(error.to_string().contains("upgrade"), "{error}");
     }
 
     /// Build `(HttpRequest, web::Payload)` for a GET with optional headers.
@@ -881,6 +1068,47 @@ mod tests {
         assert_eq!(resp.status(), 200);
         assert_eq!(resp.headers().get("content-encoding").unwrap(), "gzip");
         assert_eq!(read_body(resp).await, compressed);
+    }
+
+    /// An upstream `Content-Length` does not reach the client, so the response
+    /// stays a chunked stream, as the buffered proxy path also drops it.
+    #[actix_web::test]
+    async fn test_streaming_proxy_drops_upstream_content_length() {
+        use actix_web::body::MessageBody as _;
+
+        setup();
+        let mock_server = MockServer::start().await;
+
+        let zip = b"PK not really a zip, but the proxy must not care".to_vec();
+        Mock::given(method("GET"))
+            .and(path("/dump_profile"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(zip.clone())
+                    .insert_header("content-type", "application/zip"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let url = format!("{}/dump_profile", mock_server.uri());
+        let client = awc::Client::default();
+        let (req, payload) = test_get_request(&[]);
+        let resp = streaming_proxy(
+            &client,
+            &url,
+            "test-pipeline",
+            &req,
+            payload,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+        assert_eq!(resp.body().size(), actix_web::body::BodySize::Stream);
+        assert_eq!(read_body(resp).await, zip);
     }
 
     fn selected_protocol(subprotocols: Option<&str>) -> Option<String> {

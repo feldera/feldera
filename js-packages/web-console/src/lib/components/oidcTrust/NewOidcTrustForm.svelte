@@ -27,12 +27,13 @@
 </script>
 
 <script lang="ts">
+  import { errorTextClass } from 'common-ui/statusTone'
   import { Select } from 'common-ui'
   import { Control, Field, FieldErrors, Label } from 'formsnap'
   import { superForm } from 'sveltekit-superforms'
   import { valibot } from 'sveltekit-superforms/adapters'
 
-  import { type MemberRole, postOidcTrust } from '$lib/services/pipelineManager'
+  import { type MemberRole, postOidcTrust } from '#lib/services/pipelineManager.ts'
 
   const {
     onSubmit,
@@ -98,7 +99,7 @@
   <FieldErrors>
     {#snippet children({ errors, errorProps })}
       {#each errors as error}
-        <span class="text-error-500" {...errorProps}>{error}</span>
+        <span class={errorTextClass} {...errorProps}>{error}</span>
       {/each}
     {/snippet}
   </FieldErrors>
@@ -194,7 +195,7 @@
     <Control>
       {#snippet children(attrs)}
         <Label>Role</Label>
-        <Select class="h-9 text-base!" {...attrs} bind:value={$formData.role}>
+        <Select {...attrs} bind:value={$formData.role}>
           <option value="read">read</option>
           <option value="write">write</option>
           <option value="admin">admin</option>

@@ -56,6 +56,7 @@ public class RustSqlRuntimeLibrary {
         this.universalFunctions.put(DBSPOpcode.LTE, "lte");
         this.universalFunctions.put(DBSPOpcode.GTE, "gte");
         this.universalFunctions.put(DBSPOpcode.IS_DISTINCT, DBSPOpcode.IS_DISTINCT.toString());
+        this.universalFunctions.put(DBSPOpcode.COALESCE, DBSPOpcode.COALESCE.toString());
         this.universalFunctions.put(DBSPOpcode.MIN, DBSPOpcode.MIN.toString());
         this.universalFunctions.put(DBSPOpcode.MAX, DBSPOpcode.MAX.toString());
         this.universalFunctions.put(DBSPOpcode.MIN_IGNORE_NULLS, DBSPOpcode.MIN_IGNORE_NULLS.toString());
@@ -75,11 +76,16 @@ public class RustSqlRuntimeLibrary {
         this.arithmeticFunctions.put(DBSPOpcode.MOD, "modulo");
         this.arithmeticFunctions.put(DBSPOpcode.MUL, "times");
         this.arithmeticFunctions.put(DBSPOpcode.DIV, "div");
+        this.arithmeticFunctions.put(DBSPOpcode.NEG, "neg");
         this.arithmeticFunctions.put(DBSPOpcode.BW_AND, "band");
         this.arithmeticFunctions.put(DBSPOpcode.BW_OR, "bor");
         this.arithmeticFunctions.put(DBSPOpcode.XOR, "bxor");
         this.arithmeticFunctions.put(DBSPOpcode.MUL_WEIGHT, "mul_by_ref");
         this.arithmeticFunctions.put(DBSPOpcode.DIV_NULL, DBSPOpcode.DIV_NULL.toString());
+        this.arithmeticFunctions.put(DBSPOpcode.ADD_SATURATING, DBSPOpcode.ADD_SATURATING.toString());
+        this.arithmeticFunctions.put(DBSPOpcode.SUB_SATURATING, DBSPOpcode.SUB_SATURATING.toString());
+        this.arithmeticFunctions.put(DBSPOpcode.MUL_SATURATING, DBSPOpcode.MUL_SATURATING.toString());
+        this.arithmeticFunctions.put(DBSPOpcode.DIV_SATURATING, DBSPOpcode.DIV_SATURATING.toString());
         this.arithmeticFunctions.put(DBSPOpcode.AGG_ADD, DBSPOpcode.AGG_ADD.toString());
         this.arithmeticFunctions.put(DBSPOpcode.AGG_ADD_NON_NULL, DBSPOpcode.AGG_ADD_NON_NULL.toString());
         this.arithmeticFunctions.put(DBSPOpcode.AGG_AND, DBSPOpcode.AGG_AND.toString());
@@ -88,8 +94,11 @@ public class RustSqlRuntimeLibrary {
         this.arithmeticFunctions.put(DBSPOpcode.CONTROLLED_FILTER_GTE, DBSPOpcode.CONTROLLED_FILTER_GTE.toString());
 
         this.dateFunctions.put(DBSPOpcode.MUL_INTERVAL, "times");
+        this.dateFunctions.put(DBSPOpcode.NEG, "neg");
         this.dateFunctions.put(DBSPOpcode.DIV_INTERVAL, "div");
         this.dateFunctions.put(DBSPOpcode.DIV_INTERVAL_NULL, "div_null");
+        this.dateFunctions.put(DBSPOpcode.MUL_INTERVAL_SATURATING, DBSPOpcode.MUL_INTERVAL_SATURATING.toString());
+        this.dateFunctions.put(DBSPOpcode.DIV_INTERVAL_SATURATING, DBSPOpcode.DIV_INTERVAL_SATURATING.toString());
         this.dateFunctions.put(DBSPOpcode.CONTROLLED_FILTER_GTE, DBSPOpcode.CONTROLLED_FILTER_GTE.toString());
 
         this.stringFunctions.put(DBSPOpcode.CONCAT, "concat");

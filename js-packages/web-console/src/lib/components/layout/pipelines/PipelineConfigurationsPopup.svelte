@@ -1,15 +1,20 @@
 <script lang="ts">
+  import { errorTextClass } from 'common-ui/statusTone'
   import { toast } from 'svelte-french-toast'
   import JSONbig from 'true-json-bigint'
-  import IconLoader from '$assets/icons/generic/loader-alt.svg?component'
-  import GenericDialog from '$lib/components/dialogs/GenericDialog.svelte'
-  import MultiJSONDialog from '$lib/components/dialogs/MultiJSONDialog.svelte'
-  import { useGlobalDialog } from '$lib/compositions/layout/useGlobalDialog.svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
-  import { getPipelineAction } from '$lib/compositions/usePipelineAction.svelte'
-  import { useToast } from '$lib/compositions/useToastNotification'
-  import type { WritablePipeline } from '$lib/compositions/useWritablePipeline.svelte'
-  import { deletePipeline as _deletePipeline, type Pipeline } from '$lib/services/pipelineManager'
+  import IconLoader from '#assets/icons/generic/loader-alt.svg?component'
+  import GenericDialog from '#lib/components/dialogs/GenericDialog.svelte'
+  import MultiJSONDialog from '#lib/components/dialogs/MultiJSONDialog.svelte'
+  import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import { getPipelineAction } from '#lib/compositions/usePipelineAction.svelte.ts'
+  import { useToast } from '#lib/compositions/useToastNotification.ts'
+  import type { WritablePipeline } from '#lib/compositions/useWritablePipeline.svelte.ts'
+  import { editSettingsDisabledReason } from '#lib/functions/pipelines/status.ts'
+  import {
+    deletePipeline as _deletePipeline,
+    type Pipeline
+  } from '#lib/services/pipelineManager.ts'
 
   const {
     pipeline,
@@ -24,12 +29,14 @@
   const { postPipelineAction } = getPipelineAction()
 
   // Read-only callers may still open the dialog to view the config, but the
-  // editors stay read-only and Apply is hidden (no `onApply`). Editing needs
+  // editors stay read-only and Save is hidden (no `onSave`). Editing needs
   // write:pipeline_config. When the caller can edit but the pipeline is busy,
-  // Apply shows disabled with the stop-the-pipeline hint.
+  // Save shows disabled with the stop-the-pipeline hint.
   const canEditConfig = usePermission('write:pipeline_config')
   const configDisabledMessage = $derived(
-    canEditConfig.allowed ? 'Stop the pipeline to edit settings' : 'You have read-only access'
+    canEditConfig.allowed
+      ? editSettingsDisabledReason(pipeline.current.status)
+      : 'You have read-only access'
   )
 
   const isStorageNotClearedError = (e: unknown): boolean =>
@@ -40,6 +47,11 @@
   let clearStorageError = $state('')
   let pendingPatch: Partial<Pipeline> | null = $state(null)
   let pendingJsonValues: Record<string, string> | null = $state(null)
+
+  const savedJsonValues = $derived({
+    runtimeConfig: JSONbig.stringify(pipeline.current.runtimeConfig, undefined, '  '),
+    programConfig: JSONbig.stringify(pipeline.current.programConfig, undefined, '  ')
+  })
 
   const goBackToConfig = () => {
     globalDialog.dialog = pipelineConfigurationsDialog
@@ -76,18 +88,17 @@
     }
   }
 
-  const applyConfig = async (json: Record<string, string>) => {
+  const saveConfig = async (json: Record<string, string>) => {
     let patch: Partial<Pipeline> = {}
     try {
       patch.runtimeConfig = JSONbig.parse(json.runtimeConfig)
       patch.programConfig = JSONbig.parse(json.programConfig)
     } catch (e) {
-      toastError('Applying pipeline config')(e as any)
+      toastError('Saving pipeline config')(e as any)
       throw e
     }
     try {
       await pipeline.patch(patch)
-      globalDialog.dialog = null
     } catch (e) {
       if (isStorageNotClearedError(e)) {
         toast.dismiss()
@@ -100,7 +111,7 @@
 </script>
 
 <button
-  class="fd fd-settings btn-icon preset-tonal-surface text-[20px]"
+  class="fd fd-settings btn-icon btn-icon-sm preset-outlined-surface-200-800 text-[16px]"
   onclick={() => {
     pendingJsonValues = null
     globalDialog.dialog = pipelineConfigurationsDialog
@@ -140,25 +151,23 @@
     disabledMessage={configDisabledMessage}
     title={`Configure ${pipeline.current.name} pipeline`}
     refreshOnChange={!pendingJsonValues}
-    values={pendingJsonValues ?? {
-      runtimeConfig: JSONbig.stringify(pipeline.current.runtimeConfig, undefined, '  '),
-      programConfig: JSONbig.stringify(pipeline.current.programConfig, undefined, '  ')
-    }}
+    values={pendingJsonValues ?? savedJsonValues}
+    savedValues={savedJsonValues}
     metadata={{
       runtimeConfig: {
         title: `Runtime configuration`,
         editorClass: 'h-[40vh]',
-        filePath: `file://pipelines/${pipeline.current.name}/RuntimeConfig.json`,
+        filePath: `file://pipelines/${pipeline.current.id}/RuntimeConfig.json`,
         readOnlyMessage: configDisabledMessage
       },
       programConfig: {
         title: `Compilation configuration`,
         editorClass: 'h-24',
-        filePath: `file://pipelines/${pipeline.current.name}/ProgramConfig.json`,
+        filePath: `file://pipelines/${pipeline.current.id}/ProgramConfig.json`,
         readOnlyMessage: configDisabledMessage
       }
     }}
-    onApply={canEditConfig.allowed ? applyConfig : undefined}
+    onSave={canEditConfig.allowed ? saveConfig : undefined}
   ></MultiJSONDialog>
 {/snippet}
 
@@ -223,7 +232,7 @@
         noclose
       >
         <span
-          class="whitespace-pre-wrap text-error-500"
+          class="whitespace-pre-wrap {errorTextClass}"
           data-testid="box-clear-storage-error-message">{clearStorageError}</span
         >
       </GenericDialog>

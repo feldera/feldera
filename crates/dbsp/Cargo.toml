@@ -27,7 +27,15 @@ default = ["backend-mode"]
 # See comments in `mono.rs`
 backend-mode = []
 
+# Lets a benchmark allocate through jemalloc with its heap profiler on and
+# write pprof heap profiles; see `--heap-profile-dir` in `lazy_input_map`.
+heap-profile = ["dep:tikv-jemallocator", "dep:jemalloc_pprof"]
+
+# Test hooks for other crates, such as `DBSPHandle::inject_fatal_error`.
+testing = []
+
 [dependencies]
+atomic = { workspace = true }
 num = { workspace = true }
 anyhow = { workspace = true }
 petgraph = { workspace = true }
@@ -43,11 +51,13 @@ ordered-float = { workspace = true, features = ["rkyv_64"] }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 crossbeam = { workspace = true }
 arc-swap = { workspace = true }
-mimalloc-rust-sys = { workspace = true }
+tikv-jemallocator = { workspace = true, features = ["profiling", "unprefixed_malloc_on_supported_platforms"], optional = true }
+jemalloc_pprof = { workspace = true, features = ["symbolize"], optional = true }
 rand = { workspace = true }
 rkyv = { workspace = true, features = ["std", "size_64", "validation", "uuid"] }
 size-of = { workspace = true, features = [ "hashbrown", "xxhash-xxh3" ] }
 tokio-util = { workspace = true }
+tokio-rustls = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 paste = { workspace = true }
@@ -59,7 +69,6 @@ tempfile = { workspace = true }
 binrw = { workspace = true }
 crc32c = { workspace = true }
 num-derive = { workspace = true }
-num-format = { workspace = true }
 num-traits = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v7", "serde"] }
@@ -71,6 +80,7 @@ serde_json = { workspace = true }
 ptr_meta = { workspace = true }
 feldera-samply = { workspace = true }
 feldera-types = { workspace = true }
+feldera-observability = { workspace = true }
 feldera-macros = { workspace = true }
 libc = { workspace = true }
 zip = { workspace = true }
@@ -97,13 +107,14 @@ smallvec = { workspace = true }
 async-stream = { workspace = true }
 futures-util = { workspace = true }
 feldera-buffer-cache = { workspace = true }
-memory-stats = { workspace = true }
 nix = { workspace = true, features = ["process", "time", "fs", "feature"] }
 pin-project-lite = { workspace = true }
 
 [dev-dependencies]
 # Only the filter_predictor benchmark, which compares against it.
 fastbloom = { workspace = true }
+# Only the lazy_input_map benchmark, which tracks its peak RSS.
+memory-stats = { workspace = true }
 rand = { workspace = true }
 rand_distr = { workspace = true }
 proptest-derive = { workspace = true }
@@ -122,6 +133,9 @@ reqwest = { workspace = true, features = ["blocking"] }
 chrono = { workspace = true, features = ["serde"] }
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
 tarpc = { workspace = true, features = ["full"] }
+rcgen = { workspace = true }
+# Supplies the crypto provider for exchange TLS tests.
+rustls = { workspace = true }
 
 [[bench]]
 name = "galen"
@@ -148,7 +162,31 @@ name = "list_merger"
 harness = false
 
 [[bench]]
+name = "spine_batches"
+harness = false
+
+[[bench]]
+name = "bloom_probe"
+harness = false
+
+[[bench]]
+name = "rolling_aggregate_backfill"
+harness = false
+
+[[bench]]
+name = "window_retractions"
+harness = false
+
+[[bench]]
+name = "join_updates"
+harness = false
+
+[[bench]]
 name = "input_map_ingest"
+harness = false
+
+[[bench]]
+name = "lazy_input_map"
 harness = false
 
 [[bench]]
@@ -161,6 +199,14 @@ harness = false
 
 [[bench]]
 name = "window_min"
+harness = false
+
+[[bench]]
+name = "commit_steps"
+harness = false
+
+[[bench]]
+name = "seek_key_exact"
 harness = false
 
 [[bench]]
@@ -177,6 +223,10 @@ harness = false
 
 [[bench]]
 name = "graph_coloring"
+harness = false
+
+[[bench]]
+name = "storage_writes"
 harness = false
 
 [[example]]

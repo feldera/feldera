@@ -11,26 +11,34 @@
     }
   },
   "scripts": {
-    "build": "tsc",
+    "build": "bun run build:self",
+    "build:self": "tsc",
     "watch": "tsc --watch",
     "clean": "rm -rf dist",
-    "prepare": "bun run clean && bun run build",
-    "check": "tsc --noEmit",
+    "prepare": "bun run clean && tsc --noCheck",
+    "check": "bun run check:self",
+    "check:self": "tsc --noEmit",
     "test": "vitest --run"
   },
   "keywords": ["feldera", "profiler", "visualization", "dbsp"],
   "author": "",
   "license": "MIT",
   "description": "Reusable library for visualizing Feldera DBSP circuit profiles",
+  "dependencies": {
+    "common-lib": "workspace:*"
+  },
   "peerDependencies": {
-    "cytoscape": "^3.33.1",
+    "cytoscape": "^3.35.0",
     "cytoscape-dblclick": "^0.3.1",
     "cytoscape-elk": "^2.3.0",
+    "d3-format": "3.1.2",
+    "dayjs": "1.11.19",
     "elkjs": "^0.11.0"
   },
   "devDependencies": {
-    "@types/cytoscape": "^3.21.9",
+    "d3-format": "3.1.2",
+    "dayjs": "1.11.19",
     "typescript": "^5.9.2",
-    "vitest": "^4.1.8"
+    "vitest": "^4.1.12"
   }
 }

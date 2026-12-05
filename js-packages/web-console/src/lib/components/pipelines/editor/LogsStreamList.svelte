@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { humanSize } from 'common-lib/string'
   import {
     type CopySlice,
     emptySearchState,
@@ -6,8 +7,7 @@
     type SearchState,
     sliceLinesForCopy
   } from 'common-ui'
-  import WarningBanner from '$lib/components/pipelines/editor/WarningBanner.svelte'
-  import { humanSize } from '$lib/functions/common/string'
+  import WarningBanner from '#lib/components/pipelines/editor/WarningBanner.svelte'
 
   const {
     logs,
@@ -42,7 +42,7 @@
   {getCopyContent}
   {onStickToBottomChange}
   {onMatchCountChange}
-  class="bg-white-dark rounded pl-2"
+  class="pl-3 text-md"
 >
   {#snippet header()}
     {#if logs.totalDiscardedLines}

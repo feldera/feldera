@@ -88,6 +88,24 @@ The `completed_frontier` property is currently supported for the following conne
 * [Kafka input connector](/connectors/sources/kafka)
 * [Delta Lake connector](/connectors/sources/delta)
 
+For a [distributed](/connectors#distributed) connector in a multihost
+pipeline, each host reports its own frontier, and `/stats` combines them as
+follows:
+
+| Hosts                                        | Combined frontier                    |
+|----------------------------------------------|--------------------------------------|
+| A host that is still reading has no frontier | None.                                |
+| Otherwise, some hosts are still reading      | The oldest frontier of those hosts.  |
+| Every host is at end of input                | The newest frontier.                 |
+
+Hosts at end of input do not hold back the frontier.  The combined
+frontier's `metadata` describes the whole connector:
+
+| Connector  | Combined `metadata`                                                             |
+|------------|---------------------------------------------------------------------------------|
+| Delta Lake | The `version` of the host whose frontier it is.  Every host reads the same table. |
+| Kafka      | The `partitions` and `offsets` of every host, in partition order.                |
+
 These connectors support the following metadata formats:
 
 <Tabs>
@@ -117,6 +135,16 @@ These connectors support the following metadata formats:
     }
     ```
     where the `offsets` array stores the offset range in the last processed batch per Kafka partition.
+
+    A [distributed](/connectors#distributed) connector also lists the
+    partitions that `offsets` describes, in the same order:
+
+    ```json
+    {
+        "partitions": [0, 1, ...],
+        "offsets": [{"start": START_OFFSET0, "end": END_OFFSET0}, ...]
+    }
+    ```
     </TabItem>
 </Tabs>
 
@@ -163,6 +191,31 @@ which produces output similar to this:
 
 This means that the outputs written by the pipeline to its data sinks reflect the contents of the Delta table
 as of 5 seconds ago.
+
+### Circuit input frontier
+
+The `.inputs[<connector_index>].circuit_input_frontier` field describes the
+latest position in the input stream that the circuit has taken in.  While a
+[transaction](/pipelines/transactions) is open, the circuit keeps taking in
+input, and the commit includes all of it.  This frontier moves during the
+transaction, while the completed frontier waits for the commit.  It does not
+mean that the outputs are computed.
+
+| Stage of an input record                                    | In `circuit_input_frontier` | In `completed_frontier` |
+|-------------------------------------------------------------|-----------------------------|-------------------------|
+| Read by the connector, in its buffer                        | No                          | No                      |
+| Taken into the circuit by a step, also in a transaction     | Yes                         | No                      |
+| Outputs computed and sent to all sinks                      | Yes                         | Yes                     |
+
+The circuit input frontier has the `metadata`, `ingested_at`, and
+`processed_at` fields of the completed frontier.  Its `processed_at` is the
+time when the circuit finished the step that took in the input.  The
+connectors that report a completed frontier also report this one, in the same
+metadata formats, and `/stats` combines the hosts' frontiers of a distributed
+connector in the same way.
+
+See [Commit at known input offsets](/pipelines/transactions#commit-at-known-input-offsets)
+for a use of this frontier.
 
 ## Related topics
 

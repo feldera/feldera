@@ -2,6 +2,7 @@ package org.dbsp.sqlCompiler.circuit.operator;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
+import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
 import org.dbsp.sqlCompiler.compiler.frontend.ExpressionCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
@@ -11,11 +12,11 @@ import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeMonotoneType;
 import org.dbsp.sqlCompiler.compiler.visitors.monotone.PartiallyMonotoneTuple;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
+import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
-import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.util.Utilities;
 
@@ -52,21 +53,19 @@ public final class DBSPIntegrateTraceRetainNValuesOperator
             CalciteRelNode node, DBSPExpression function,
             OutputPort data, OutputPort control, int n, WhichN which) {
         super(node, "accumulate_integrate_trace_retain_values_" + which.which,
-                function, data.outputType(), data.isMultiset(), data, control);
+                function, data.outputType(), data, control);
         Utilities.enforce(n > 0);
         this.n = n;
         this.which = which;
     }
 
+    /** Create an operator that retains the values at or above the control, the values that
+     * satisfy {@code alsoRetain}, and n of the other values.
+     * @param alsoRetain  Predicate on a value; null when no value is retained regardless of the control. */
     public static DBSPIntegrateTraceRetainNValuesOperator create(
-            CalciteRelNode node, OutputPort data, IMaybeMonotoneType dataProjection, OutputPort control,
-            int n, WhichN which) {
+            DBSPCompiler compiler, CalciteRelNode node, OutputPort data, IMaybeMonotoneType dataProjection,
+            OutputPort control, int n, WhichN which, @Nullable DBSPClosureExpression alsoRetain) {
         DBSPType controlType = control.outputType();
-        Utilities.enforce(controlType.is(DBSPTypeTupleBase.class),
-                () -> "Control type is not a tuple: " + controlType);
-        DBSPTypeTupleBase controlTuple = controlType.to(DBSPTypeTupleBase.class);
-        Utilities.enforce(controlTuple.size() == 2);
-
         DBSPVariablePath controlArg = controlType.ref().var();
         Utilities.enforce(data.outputType().is(DBSPTypeIndexedZSet.class),
                 () -> "Data is not indexed: " + data.outputType());
@@ -77,11 +76,13 @@ public final class DBSPIntegrateTraceRetainNValuesOperator
                 .to(PartiallyMonotoneTuple.class)
                 .getFieldType(1)
                 .projectExpression(dataArg.deref());
-        DBSPExpression compare0 = controlArg.deref().field(0).not();
         DBSPExpression compare = DBSPControlledKeyFilterOperator.generateTupleCompare(
-                project, controlArg.deref().field(1), DBSPOpcode.CONTROLLED_FILTER_GTE);
-        compare = ExpressionCompiler.makeBinaryExpression(
-                node, compare.getType(), DBSPOpcode.OR, compare0, compare);
+                project, controlArg.deref(), DBSPOpcode.CONTROLLED_FILTER_GTE);
+        if (alsoRetain != null) {
+            DBSPExpression retained = alsoRetain.call(dataArg.deepCopy()).reduce(compiler);
+            compare = ExpressionCompiler.makeBinaryExpression(
+                    node, compare.getType(), DBSPOpcode.OR, compare, retained);
+        }
         DBSPExpression closure = compare.closure(param, controlArg.asParameter());
         return new DBSPIntegrateTraceRetainNValuesOperator(node, closure, data, control, n, which);
     }
@@ -108,7 +109,13 @@ public final class DBSPIntegrateTraceRetainNValuesOperator
         visitor.pop(this);
     }
 
-    // equivalent inherited from parent
+    @Override
+    public boolean equivalent(DBSPOperator other) {
+        if (!super.equivalent(other))
+            return false;
+        DBSPIntegrateTraceRetainNValuesOperator otherOperator = other.as(DBSPIntegrateTraceRetainNValuesOperator.class);
+        return otherOperator != null && this.n == otherOperator.n && this.which == otherOperator.which;
+    }
 
     @SuppressWarnings("unused")
     public static DBSPIntegrateTraceRetainNValuesOperator fromJson(JsonNode node, JsonDecoder decoder) {
@@ -124,6 +131,11 @@ public final class DBSPIntegrateTraceRetainNValuesOperator
     @Override
     public DBSPSimpleOperator asOperator() {
         return this;
+    }
+
+    @Override
+    public OutputPort data() {
+        return this.left();
     }
 
     /** The data passes through unchanged; the control input carries the bound. */

@@ -9,16 +9,17 @@ import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.core.Join;
+import org.apache.calcite.rel.core.Uncollect;
 import org.apache.calcite.rel.hint.Hintable;
 import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.rules.PruneEmptyRules;
 import org.apache.calcite.rel.rules.SingleValuesOptimizationRules;
+import org.apache.calcite.sql2rel.CorrelateProjectExtractor;
 import org.apache.calcite.sql2rel.RelDecorrelator;
 import org.apache.calcite.tools.RelBuilder;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.IErrorReporter;
-import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.Logger;
@@ -48,6 +49,16 @@ public class CalciteOptimizer implements IWritesLogs {
             return true;
         for (RelNode input : node.getInputs()) {
             if (containsCorrelate(input))
+                return true;
+        }
+        return false;
+    }
+
+    public static boolean containsUncollect(RelNode node) {
+        if (node instanceof Uncollect)
+            return true;
+        for (RelNode input : node.getInputs()) {
+            if (containsUncollect(input))
                 return true;
         }
         return false;
@@ -90,6 +101,11 @@ public class CalciteOptimizer implements IWritesLogs {
         String getName();
         /** Optimize the program for the specified optimization level */
         RelNode optimize(RelNode rel, int level);
+        /** True if an exception thrown by this step aborts the compilation; otherwise the
+         * optimizer skips the step with a warning */
+        default boolean abortOnError() {
+            return false;
+        }
     }
 
     /** Base class for optimizations that use a HEP optimizer */
@@ -101,6 +117,8 @@ public class CalciteOptimizer implements IWritesLogs {
         public RelNode optimize(RelNode rel, int level) {
             HepProgram program = this.getProgram(rel, level);
             HepPlanner planner = new HepPlanner(program);
+            // Without this mode each rule match walks the whole plan
+            planner.setLargePlanMode(true);
             planner.setRoot(rel);
             return planner.findBestExp();
         }
@@ -110,11 +128,23 @@ public class CalciteOptimizer implements IWritesLogs {
         final int level;
         final String name;
         final HepProgramBuilder builder;
+        boolean abortOnError = false;
 
         public BaseOptimizerStep(String name, int level) {
             this.level = level;
             this.name = name;
             this.builder = new HepProgramBuilder();
+        }
+
+        /** Make an exception thrown by this step abort the compilation */
+        BaseOptimizerStep setAbortOnError() {
+            this.abortOnError = true;
+            return this;
+        }
+
+        @Override
+        public boolean abortOnError() {
+            return this.abortOnError;
         }
 
         @Override
@@ -131,16 +161,29 @@ public class CalciteOptimizer implements IWritesLogs {
             return this.builder.build();
         }
 
+        void logRule(RelOptRule rule) {
+            Logger.INSTANCE.belowLevel(CalciteOptimizer.this, 3)
+                    .appendSupplier(this::getName)
+                    .append(" adding rule: ")
+                    .appendSupplier(rule::toString)
+                    .newline();
+        }
+
+        /** Add rules that the planner applies one after the other, each until it no longer matches */
         void addRules(int level, RelOptRule... rules) {
             if (this.level > level) return;
             for (RelOptRule rule: rules) {
-                Logger.INSTANCE.belowLevel(CalciteOptimizer.this, 3)
-                        .appendSupplier(this::getName)
-                        .append(" adding rule: ")
-                        .appendSupplier(rule::toString)
-                        .newline();
+                this.logRule(rule);
                 this.builder.addRuleInstance(rule);
             }
+        }
+
+        /** Add rules that the planner applies together, until none of them matches */
+        void addRuleCollection(int level, RelOptRule... rules) {
+            if (this.level > level) return;
+            for (RelOptRule rule: rules)
+                this.logRule(rule);
+            this.builder.addRuleCollection(List.of(rules));
         }
 
         @Override
@@ -189,10 +232,14 @@ public class CalciteOptimizer implements IWritesLogs {
                     rel = optimized;
                 }
             } catch (Throwable ex) {
-                this.reporter.reportWarning(
-                        SourcePositionRange.INVALID, "Calcite optimizer exception caught",
-                        "Calcite optimizer failed during '" + step.getName() +
-                                "' with exception '" + ex.getMessage() + "'; skipping this optimization step.");
+                if (step.abortOnError())
+                    throw ex;
+                Logger.INSTANCE.belowLevel(CalciteOptimizer.this, 1)
+                        .append("Skipping ")
+                        .appendSupplier(step::getName)
+                        .append(" after exception ")
+                        .appendSupplier(ex::getMessage)
+                        .newline();
             }
         }
         return rel;
@@ -227,6 +274,44 @@ public class CalciteOptimizer implements IWritesLogs {
                 CoreRules.AGGREGATE_MERGE,
                 CoreRules.INTERSECT_MERGE);
 
+        // Must be the first step: with expand=false the converter leaves
+        // RexSubQuery nodes, and every later step expects Correlate/Join nodes.
+        BaseOptimizerStep removeSubqueries = new BaseOptimizerStep("Remove sub-queries", 0);
+        // A collection: removing a subquery can expose a nested subquery that another rule removes
+        removeSubqueries.addRuleCollection(0,
+                // First: the rules below would turn the IN sub-query into a join
+                new InUnnestToInListRule(),
+                CoreRules.FILTER_SUB_QUERY_TO_CORRELATE,
+                CoreRules.PROJECT_SUB_QUERY_TO_CORRELATE,
+                CoreRules.JOIN_SUB_QUERY_TO_CORRELATE);
+        removeSubqueries.addRules(0, CoreRules.AGGREGATE_REMOVE_LITERAL_AGG);
+        this.addStep(removeSubqueries.setAbortOnError());
+        // Must run right after "Remove sub-queries": later steps rewrite the constructs
+        // that RejectUnsupportedPlans checks, such as window frames.
+        this.addStep(new CalciteOptimizerStep() {
+            @Override
+            public String getName() {
+                return "Reject unsupported plans";
+            }
+
+            @Override
+            public RelNode optimize(RelNode rel, int level) {
+                rel.accept(new RejectUnsupportedPlans(CalciteOptimizer.this.reporter));
+                return rel;
+            }
+
+            @Override
+            public boolean abortOnError() {
+                return true;
+            }
+
+            @Override
+            public String toString() {
+                return this.getName();
+            }
+        });
+        this.addStep(new SimpleOptimizerStep("Reduce table function arguments", 0,
+                new TableFunctionReduceExpressionsRule()));
         // Must run before "Expand windows", which converts the RexOver
         // projections this rewrite creates.
         this.addStep(new SimpleOptimizerStep("Rewrite SESSION", 0,
@@ -256,8 +341,37 @@ public class CalciteOptimizer implements IWritesLogs {
                 PruneEmptyRules.AGGREGATE_INSTANCE,
                 PruneEmptyRules.JOIN_LEFT_INSTANCE,
                 PruneEmptyRules.JOIN_RIGHT_INSTANCE,
+                PruneEmptyRules.CORRELATE_LEFT_INSTANCE,
+                PruneEmptyRules.CORRELATE_RIGHT_INSTANCE,
                 PruneEmptyRules.SORT_FETCH_ZERO_INSTANCE
         ));
+        this.addStep(new CalciteOptimizerStep() {
+            final CorrelateProjectExtractor extractor =
+                    new CorrelateProjectExtractor(RelBuilder.proto(CalciteOptimizer.this.builder));
+
+            @Override
+            public String getName() {
+                return "Move Correlate projections";
+            }
+
+            @Override
+            public RelNode optimize(RelNode rel, int level) {
+                return this.extractor.visit(rel);
+            }
+        });
+        var uncollect = new BaseOptimizerStep("Convert UNCOLLECT", 0) {
+            HepProgram getProgram(RelNode node, int level) {
+                if (containsUncollect(node)) {
+                    this.addRules(level,
+                            CoreRules.PROJECT_FILTER_TRANSPOSE,
+                            CoreRules.FILTER_CORRELATE,
+                            CoreRules.PROJECT_REMOVE,
+                            CoreRules.CORRELATE_UNCOLLECT_MERGE);
+                }
+                return this.builder.build();
+            }
+        };
+        this.addStep(uncollect);
         this.addStep(new SimpleOptimizerStep("Convert complex aggregates", 0,
                 // MaxCaseToCountRule must run before AGGREGATE_CASE_TO_FILTER:
                 // both match MAX(CASE WHEN c THEN 1 END), but a COUNT-based
@@ -287,6 +401,8 @@ public class CalciteOptimizer implements IWritesLogs {
                 CoreRules.PROJECT_CORRELATE_TRANSPOSE,
                 CoreRules.FILTER_CORRELATE));
         this.addStep(merge);
+        this.addStep(new SimpleOptimizerStep("Right joins to left joins", 0,
+                CoreRules.JOIN_COMMUTE_RIGHT_TO_LEFT));
 
         var joinOrder = new BaseOptimizerStep("Join order", 2) {
             @Override
@@ -333,6 +449,10 @@ public class CalciteOptimizer implements IWritesLogs {
         };
         this.addStep(joinOrder);
 
+        // Must run right before decorrelation: a simplification would remove the COALESCE
+        // that the rule adds, since the argument of the COALESCE can be NOT NULL
+        this.addStep(new SimpleOptimizerStep("Collect to ARRAY_AGG", 0,
+                new CollectToArrayAggRule()));
         this.addStep(new SimpleOptimizerStep("Decorrelate UNNEST", 2,
                 CoreRules.UNNEST_DECORRELATE,
                 CoreRules.UNNEST_PROJECT_DECORRELATE));
@@ -409,6 +529,9 @@ public class CalciteOptimizer implements IWritesLogs {
                 // Rule is unsound, replaced with UnusedFields done later.
                 //CoreRules.PROJECT_JOIN_TRANSPOSE
         ));
+
+        this.addStep(new SimpleOptimizerStep("Push filters through UNNEST", 0,
+                new FilterUncollectTransposeRule()));
 
         this.addStep(new BaseOptimizerStep("Simple Join conditions", 2) {
             @Override

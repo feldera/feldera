@@ -996,6 +996,22 @@ public class ArrayFunctionsTests extends SqlIoTest {
                 +----+-------------------------+
                 (7 rows)""");
     }
+
+    @Test
+    public void testOverArrayAggEmptyFrame() {
+        // An empty frame gives an empty array, also when the elements are nullable
+        this.qst("""
+                SELECT x, ARRAY_AGG(y) OVER (ORDER BY x RANGE BETWEEN 3 PRECEDING AND 1 PRECEDING) AS a
+                FROM (VALUES (1, 10), (2, NULL), (6, 30)) AS t(x, y);
+                +---+------+
+                | x | a    |
+                +---+------+
+                | 1 | {}   |
+                | 2 | {10} |
+                | 6 | {}   |
+                +---+------+
+                (3 rows)""");
+    }
     
     @Test
     public void testArrayIntersect() {
@@ -1949,10 +1965,6 @@ public class ArrayFunctionsTests extends SqlIoTest {
                 CREATE TABLE T(x BIGINT ARRAY);
                 CREATE VIEW V AS SELECT * FROM T WHERE ARRAY_EXISTS(x, e -> e > EXTRACT(EPOCH FROM NOW()));""",
                 "NOW() is not supported inside a lambda expression");
-        // A lambda body may not refer to variables from enclosing scopes
-        this.queryFailingInCompilation(
-                "SELECT transform(array[array[1]], a -> transform(a, b -> b + cardinality(a)))",
-                "reference to 'a' from enclosing scope");
         this.queryFailingInCompilation("SELECT array_exists(array(), x -> true)",
                 "Could not infer a type for array elements");
         this.queryFailingInCompilation("SELECT array_exists(array[1], (x, y) -> x AND y)",

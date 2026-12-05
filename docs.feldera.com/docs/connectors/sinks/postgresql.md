@@ -1,9 +1,5 @@
 # PostgreSQL output connector
 
-:::caution Experimental feature
-PostgreSQL support is an experimental feature of Feldera.
-:::
-
 Feldera allows you to output data from a SQL view to a PostgreSQL database.
 These outputs are made as a series of transactions.
 
@@ -32,10 +28,11 @@ in the PostgreSQL table.
 | `ssl_client_key_location`        | string  |                | The path to the client certificate key file in PEM format. Takes lower precedence than `ssl_client_key`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `ssl_certificate_chain_location` | string  |                | The path to the certificate chain file. The file must contain a sequence of PEM-formatted certificates, the first being the leaf certificate, and the remainder forming the chain of certificates up to and including the trusted root certificate.                                                                                                                                                                                                                                                                                                                         |
 | `verify_hostname`                | boolean | `true`         | True to enable hostname verification when using TLS. True by default.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `max_records_in_buffer`          | integer |                | The maximum number of records in a single buffer. If not specified, there is no explicit limit on the number of records, but the buffer may still be constrained by `max_buffer_size_bytes`.                                                                                                                                                                                                                                                                                                                                                                                |
-| `max_buffer_size_bytes`          | integer | `1048576`      | The maximum buffer size (in bytes) for a single operation. Buffers for `INSERT`, `UPDATE`, and `DELETE` queries are maintained separately. Default is 1 MiB (`1048576` bytes).                                                                                                                                                                                                                                                                                                                                                                                              |
+| `max_records_in_buffer`          | integer |                | The maximum number of records in a single buffer. If not specified, there is no explicit limit on the number of records, but the buffer may still be constrained by `max_buffer_size`.                                                                                                                                                                                                                                                                                                                                                                                |
+| `max_buffer_size`                | string  | `"1Mi"`        | The maximum buffer size for a single operation, such as `"1Mi"`. `max_buffer_size_bytes`, a number of bytes, is a deprecated alias. Buffers for `INSERT`, `UPDATE`, and `DELETE` queries are maintained separately. Default is 1 MiB (`1048576` bytes).                                                                                                                                                                                                                                                                                                                                                                                              |
 | `on_conflict_do_nothing`         | bool    | `false`        | Specifies how the connector handles conflicts when executing an `INSERT` into a table with a primary key. By default, an existing row with the same key is overwritten. Setting this flag to `true` preserves the existing row and ignores the new insert. <p> This setting does not affect `UPDATE` statements, which always replace the value associated with the key.</p><p>**This setting has no effect when `mode = "cdc"`, since all operations are performed as append-only `INSERT`s into the target table. Any conflict in CDC mode will result in an error.**</p> |
 | `threads`                        | integer | `1`            | Number of parallel worker threads used to write to PostgreSQL. Each worker opens its own connection and handles a disjoint partition of the data. Increasing this value can improve throughput for large batches. Must be at least 1.                                                                                                                                                                                                                                                                                                                                       |
+| `max_retries`                    | integer | no limit       | The number of times a worker thread writes a batch again after a failure that can go away, such as a lost connection or a read-only server. When not set, the connector writes the batch again until it succeeds. When `0`, it drops the batch at the first failure. See [connection loss and connection poolers](#connection-loss-and-connection-poolers).                                                                                                                                                                                                                 |
 | `extra_columns`                  | array of strings |        | The list of PostgreSQL columns that the Feldera view does not write. The connector writes the value last set by the `set_extra_columns` command into each of them; see [Extra columns](#extra-columns).                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 [*]: Required fields
@@ -81,6 +78,18 @@ In materialized mode (`"mode": "materialized"`), the connector performs direct `
 
 - Maintains the target table as a materialized snapshot of the view
 - Updates existing records in-place and removes deleted records
+
+The connector writes an update in one statement: an `UPDATE` of the rows
+that are in the table, and an `INSERT ... ON CONFLICT (key) DO UPDATE` of
+the rows that are not, for example a row that is missing because an earlier
+batch failed to write. This repairs a missing row only when its key gets an
+update: other missing rows stay missing. An update of a row that is there changes only the
+columns of the view: it does not check the other columns and does not use a
+value of a sequence. An update of a missing row is an insert: it fires
+`INSERT` triggers, and fails if the table has a `NOT NULL` column with no
+default that the view does not write. With `on_conflict_do_nothing`, the
+connector writes an update as an `UPDATE` only, which does not change the
+table when the row is not there.
 
 #### CDC mode
 
@@ -132,6 +141,95 @@ CREATE MATERIALIZED VIEW v1 WITH (
 ) AS SELECT * FROM t0;
 CREATE INDEX v1_idx ON v1(id);
 ```
+
+### Connection loss and connection poolers
+
+Each worker thread writes its part of a batch of changes in one transaction.
+If the thread loses the connection to PostgreSQL before the commit, PostgreSQL
+rolls the transaction back. The thread then connects again and writes its part
+of the batch again from the start. The thread does the same when a statement
+fails for a cause that is usually on the server side and not in the statement
+or its rows.
+
+| Event | What the connector does |
+|---|---|
+| The connection drops, or the server restarts or is not reachable. | Connects again. The wait between attempts grows to a maximum of 60 seconds. Then writes the batch again. |
+| A connection pooler, such as PgBouncer, reports an error and ends the session. An example is a pooler that cannot log in to the server. | The same. |
+| The server cannot write through this session. An example is a session that a pooler holds on the old primary after a failover (SQLSTATE `25006`). | Opens a new connection and writes the batch again. From the third attempt, waits before each attempt: 1 second, then 1 second more each time, to a maximum of 60 seconds. |
+| The server cancels a statement, cannot get a lock in time, has a deadlock or a serialization failure, has no disk space or memory, or reports a system error or an internal error (SQLSTATE `55P03` and classes `40`, `53`, `57`, `58`, `XX`). | The same. This also applies when the server answers and does not prepare the statements of the connector after a new connection. |
+| A worker fails to write the same batch in `max_retries` + 1 attempts. | Reports an error and drops the batch. Without `max_retries`, the connector writes the batch again until it succeeds. |
+| The server rejects the login at pipeline start. Examples include invalid credentials, a missing database, or a role without access. | The pipeline fails to start and reports the cause. |
+| The server rejects the login after the pipeline starts. | The connector waits for access and reports itself as unhealthy with the cause. |
+| The server rejects a statement, for example because of a constraint. Or, after a new connection, the server does not prepare the statements of the connector for a cause that cannot go away, for example because the table changed. | Reports an error and drops the batch. A new connection cannot correct this failure. |
+
+The wait for a connection has no limit. A failed login or a failed `BEGIN`
+uses no attempt. After a transaction starts, a temporary failure during a write
+or commit uses one attempt. A temporary prepare error after a reconnect also
+uses one attempt if the server keeps the session open.
+After a long failure, the next attempt can come up to 60 seconds after the
+server is back because the wait between attempts grows to 60 seconds.
+
+If the server rejects a login, restore access for the role on the server. If
+the credentials changed, restart the pipeline. It reads its secrets at startup.
+After a restart, the pipeline writes the rows of the batch in progress again
+only if it resumes from a checkpoint or reads that input again. In `cdc` mode,
+it can then write the same batch twice. If a TLS certificate or key file
+changed or disappeared, restore the file.
+
+While a worker retries a failure, the connector reports itself as unhealthy in
+its [status](/api/get-output-status) and gives the cause. It also reports
+itself as unhealthy when a database call takes 30 seconds without an answer
+or an error. When the call returns, the connector reports itself as healthy
+again if no worker still has a failure or a slow call. When the connector
+drops a batch, the status gives the error. A successful batch clears the error.
+
+A pipeline that starts while the server or the pooler is unavailable fails at
+startup.
+
+Some errors recur on every attempt. A statement can exceed the server's
+statement timeout each time. A role can have read-only access. A trigger or
+an extension can reject one row with an internal error (SQLSTATE `XX000`).
+Without `max_retries`, that batch holds up all later batches until the cause
+clears. Once the output buffer fills, the pipeline stops taking input and its
+other outputs stop too. While the connector cannot write, no checkpoint
+completes and a request to suspend the pipeline waits. A checkpoint needs all
+output from before it to reach the sink. Set `max_retries` to limit the write
+attempts and drop the batch when it reaches the limit.
+
+With more than one thread, a failure drops the part of the batch that the
+failed thread had. The other threads commit their parts.
+
+The connector reports each error that drops a batch in its
+[status](/api/get-output-status). The pipeline log also has the errors that
+the connector recovered from.
+
+A [completion token](/connectors/completion-tokens) is `complete` also when
+the connector dropped a batch. Check the status of the connector to find a
+dropped batch.
+
+The threads of a connector wait for each other at the start and at the end
+of a batch, each with its transaction open. This has two consequences:
+
+- Behind a connection pooler in transaction mode, each open transaction
+  holds a server connection of the pool. If the pool has fewer server
+  connections than the threads that use it, the threads that cannot get one
+  wait until the pooler stops them (in PgBouncer, after `query_wait_timeout`,
+  120 seconds by default), and then write their part again. This occurs on
+  each batch. Make sure that the pool size is at least the sum of `threads` of
+  all the connectors that use the pool.
+- If the table has a constraint other than the key of the view, such as a
+  second unique index, a foreign key, or a trigger, one thread can wait for a
+  row lock that another thread holds, while that thread waits for the end of
+  the batch. PostgreSQL does not detect this as a deadlock. Set
+  `lock_timeout` or `statement_timeout` for the role of the connector to stop
+  such a wait. Then the connector writes the part of the batch again.
+
+In CDC mode, when a commit fails because the connection drops, the connector
+cannot know whether PostgreSQL applied the commit. It writes the batch again,
+so the table can then contain the rows of that batch more than one time. The
+same is possible when PostgreSQL reports a temporary error for a commit that
+it applied in part, for example for a table with partitions on foreign
+servers.
 
 ## Data type mapping
 

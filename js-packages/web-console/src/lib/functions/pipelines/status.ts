@@ -1,6 +1,6 @@
 import { match, P } from 'ts-pattern'
-import type { StorageStatus } from '$lib/services/manager'
-import type { ExtendedPipeline, PipelineStatus } from '$lib/services/pipelineManager'
+import type { StorageStatus } from '#lib/services/manager/index.ts'
+import type { ExtendedPipeline, PipelineStatus } from '#lib/services/pipelineManager.ts'
 
 export const getPipelineStatusLabel = (status: PipelineStatus) => {
   return match(status)
@@ -206,6 +206,18 @@ export const isPipelineShutdown = (status: PipelineStatus) => {
     .exhaustive()
 }
 
+/** True while the pipeline is queued for compilation or compiles. */
+export const isPipelineCompiling = (status: PipelineStatus | undefined) =>
+  match(status)
+    .with(
+      { Queued: P.any },
+      { CompilingSql: P.any },
+      { SqlCompiled: P.any },
+      { CompilingRust: P.any },
+      () => true
+    )
+    .otherwise(() => false)
+
 export const deletePipelineDisabledReason = (
   status: PipelineStatus,
   storageStatus: StorageStatus,
@@ -225,6 +237,17 @@ export const deletePipelineDisabledReason = (
   }
   return undefined
 }
+
+/**
+ * The hint shown when a pipeline's settings can't be edited. If its status
+ * allows editing, the lock comes from a runtime update pending while storage is
+ * in use (see `isUpgradeRequired`), so asking to stop it is not a helpful
+ * suggestion.
+ */
+export const editSettingsDisabledReason = (status: PipelineStatus) =>
+  isPipelineCodeEditable(status)
+    ? 'Update the runtime or clear storage to edit settings'
+    : 'Stop the pipeline to edit settings'
 
 export const isMetricsAvailable = (status: PipelineStatus) => {
   return match(status)

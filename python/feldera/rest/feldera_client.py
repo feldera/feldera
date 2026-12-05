@@ -16,7 +16,11 @@ from feldera.enums import BootstrapPolicy, PipelineFieldSelector, PipelineStatus
 from feldera.rest._helpers import determine_client_version
 from feldera.rest._httprequests import HttpRequests
 from feldera.rest.config import ApiKey, Config  # noqa: F401 — re-exported
-from feldera.rest.errors import FelderaAPIError, FelderaTimeoutError
+from feldera.rest.errors import (
+    TableReloadNotAllowedError,
+    FelderaAPIError,
+    FelderaTimeoutError,
+)
 from feldera.rest.feldera_config import FelderaConfig
 from feldera.rest.logs import LogPosition, LogStream
 from feldera.rest.pipeline import Pipeline
@@ -24,6 +28,50 @@ from feldera.tags import _normalize_tags
 from feldera.rest.retry import RetryConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_reloadable_tables(
+    pipeline_name: str,
+    runtime_status_details: Optional[Mapping[str, Any]],
+    reloadable_tables: List[str],
+) -> None:
+    """Raise `TableReloadNotAllowedError` unless every table that the bootstrap
+    awaiting approval modifies is in `reloadable_tables`.
+
+    Bootstrapping truncates a modified table and resets its input connectors,
+    so the table is reloaded from its connectors.
+
+    Names must match the diff exactly
+    """
+
+    approval_diff = (runtime_status_details or {}).get("approval_diff")
+    if not approval_diff:
+        raise TableReloadNotAllowedError(
+            pipeline_name,
+            "the pipeline did not report the changes awaiting approval",
+            approval_diff,
+        )
+
+    program_diff = approval_diff["program_diff"]
+    if program_diff is None:
+        raise TableReloadNotAllowedError(
+            pipeline_name,
+            "the pipeline could not compute the program diff: "
+            f"{approval_diff['program_diff_error']}",
+            approval_diff,
+        )
+
+    allowed = set(reloadable_tables)
+    blocked = [
+        table for table in program_diff["modified_tables"] if table not in allowed
+    ]
+    if blocked:
+        raise TableReloadNotAllowedError(
+            pipeline_name,
+            f"modified tables not in reloadable_tables: {', '.join(blocked)}",
+            approval_diff,
+            blocked,
+        )
 
 
 def _validate_no_none_keys_in_map(data):
@@ -39,6 +87,40 @@ def _validate_no_none_keys_in_map(data):
         validate_no_none_keys(data)
     else:
         return
+
+
+def _open_api_transaction(global_metrics: Mapping[str, Any]) -> Optional[int]:
+    """Return the ID of the transaction that the API started and did not yet
+    commit, or `None` if there is no such transaction.
+
+    `transaction_id` in `global_metrics` is the transaction that the pipeline
+    runs now.  That can be an earlier transaction that is still committing, so
+    this uses the initiators of the transaction instead.
+    """
+
+    initiators = global_metrics.get("transaction_initiators")
+    if initiators is None:
+        # A pipeline that does not report initiators.
+        return global_metrics["transaction_id"] or None
+    if initiators.get("initiated_by_api") != "Started":
+        return None
+    return initiators.get("transaction_id")
+
+
+def _transaction_pending(
+    global_metrics: Mapping[str, Any], transaction_id: int
+) -> bool:
+    """Return true if transaction `transaction_id` did not yet commit.
+
+    The transaction can be the one that the pipeline runs now, or the next one,
+    which waits for an earlier transaction to commit.
+    """
+
+    initiators = global_metrics.get("transaction_initiators") or {}
+    return transaction_id in (
+        global_metrics["transaction_id"],
+        initiators.get("transaction_id"),
+    )
 
 
 def _prepare_boolean_input(value: bool) -> str:
@@ -228,12 +310,24 @@ class FelderaClient:
                 if expected_program_version is None:
                     return self.get_pipeline(name, PipelineFieldSelector.ALL)
 
+                # Accept a newer version: the compiler also bumps the version
+                # when it adopts a pipeline whose platform version differs
+                # from its own (e.g. during a rolling upgrade).
                 current_version = p.program_version or 0
-                if current_version == expected_program_version:
+                if current_version > expected_program_version:
+                    # Also the result of a concurrent edit by another client.
+                    logger.warning(
+                        "pipeline '%s' compiled program version %d, newer than "
+                        "the expected version %d",
+                        name,
+                        current_version,
+                        expected_program_version,
+                    )
+                if current_version >= expected_program_version:
                     return self.get_pipeline(name, PipelineFieldSelector.ALL)
                 else:
                     raise RuntimeError(
-                        f"program version ({current_version}) != expected program version ({expected_program_version})"
+                        f"program version ({current_version}) < expected program version ({expected_program_version})"
                     )
             elif status not in wait:
                 p = self.get_pipeline(name, PipelineFieldSelector.ALL)
@@ -493,6 +587,17 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             idempotent=True,
         )
 
+    def get_pipeline_deployment(self, name: str) -> dict:
+        """
+        Get the desired and current CPU, memory, and storage of each host of the pipeline
+
+        :param name: The name of the pipeline
+        """
+
+        return self.http.get(
+            path=f"/pipelines/{name}/deployment",
+        )
+
     def get_pipeline_stats(self, name: str) -> dict:
         """
         Get the pipeline metrics and performance counters
@@ -520,16 +625,22 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             params={"format": format},
         )
 
-    def get_pipeline_logs(self, pipeline_name: str) -> Generator[str, None, None]:
+    def get_pipeline_logs(
+        self, pipeline_name: str, follow: bool = True
+    ) -> Generator[str, None, None]:
         """
         Get the pipeline logs
 
         :param name: The name of the pipeline
+        :param follow: Set False to stop after the retained logs instead of
+            waiting for new lines. A server older than this parameter ignores it.
         :return: A generator yielding the logs, one line at a time.
         """
         chunk: bytes
         with self.http.get(
             path=f"/pipelines/{pipeline_name}/logs",
+            # The server parses only lowercase `false`, not Python's `False`.
+            params=None if follow else {"follow": "false"},
             stream=True,
         ) as resp:
             for chunk in resp.iter_lines(chunk_size=50000000):
@@ -600,6 +711,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         wait: bool = True,
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
+        reloadable_tables: Optional[List[str]] = None,
     ) -> Optional[PipelineStatus]:
         """
 
@@ -611,7 +723,20 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             pipeline to start.
         :param dismiss_error: Set True to dismiss any deployment error before starting;
             set False to make it fail in that case. True by default.
+        :param reloadable_tables: Tables that bootstrapping may reload, with
+            `bootstrap_policy=BootstrapPolicy.ALLOW`. See `Pipeline.start`.
         """
+        if reloadable_tables is not None:
+            if bootstrap_policy != BootstrapPolicy.ALLOW:
+                raise ValueError(
+                    "reloadable_tables requires bootstrap_policy=BootstrapPolicy.ALLOW"
+                )
+            if not wait:
+                raise ValueError("reloadable_tables requires wait=True")
+            # With ALLOW the pipeline bootstraps before the SDK sees the diff.
+            # Make it wait, and approve below if the diff permits.
+            bootstrap_policy = BootstrapPolicy.AWAIT_APPROVAL
+
         start_params = {}
 
         # Any error is dismissed separately in order to make sure we only dismiss any error
@@ -644,10 +769,29 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         if not wait:
             return None
 
-        return self.__wait_for_pipeline_state_one_of(
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        status = self.__wait_for_pipeline_state_one_of(
             pipeline_name,
             [initial, "AwaitingApproval"],
             timeout_s,
+        )
+        if reloadable_tables is None or status != PipelineStatus.AWAITINGAPPROVAL:
+            return status
+
+        details = self.get_pipeline(
+            pipeline_name, PipelineFieldSelector.STATUS
+        ).deployment_runtime_status_details
+        _validate_reloadable_tables(pipeline_name, details, reloadable_tables)
+
+        self.approve_pipeline(
+            pipeline_name,
+            silent_bootstrap=silent_bootstrap,
+            concurrent_bootstrap=concurrent_bootstrap,
+        )
+        return self.__wait_for_pipeline_state_one_of(
+            pipeline_name,
+            [initial],
+            None if deadline is None else max(0.0, deadline - time.monotonic()),
         )
 
     def start_pipeline(
@@ -659,6 +803,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         wait: bool = True,
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
+        reloadable_tables: Optional[List[str]] = None,
     ) -> Optional[PipelineStatus]:
         """
 
@@ -669,6 +814,8 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             pipeline to start.
         :param dismiss_error: Set True to dismiss any deployment error before starting;
             set False to make it fail in that case. True by default.
+        :param reloadable_tables: Tables that bootstrapping may reload, with
+            `bootstrap_policy=BootstrapPolicy.ALLOW`. See `Pipeline.start`.
         """
 
         return self._inner_start_pipeline(
@@ -680,6 +827,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             wait,
             timeout_s,
             dismiss_error,
+            reloadable_tables,
         )
 
     def start_pipeline_as_paused(
@@ -691,6 +839,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         wait: bool = True,
         timeout_s: float | None = None,
         dismiss_error: bool = True,
+        reloadable_tables: Optional[List[str]] = None,
     ) -> Optional[PipelineStatus]:
         """
         :param pipeline_name: The name of the pipeline to start as paused.
@@ -700,6 +849,8 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             pipeline to start.
         :param dismiss_error: Set True to dismiss any deployment error before starting;
             set False to make it fail in that case. True by default.
+        :param reloadable_tables: Tables that bootstrapping may reload, with
+            `bootstrap_policy=BootstrapPolicy.ALLOW`. See `Pipeline.start`.
         """
 
         return self._inner_start_pipeline(
@@ -711,6 +862,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             wait,
             timeout_s,
             dismiss_error,
+            reloadable_tables,
         )
 
     def start_pipeline_as_standby(
@@ -722,6 +874,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         wait: bool = True,
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
+        reloadable_tables: Optional[List[str]] = None,
     ):
         """
         :param pipeline_name: The name of the pipeline to start as standby.
@@ -731,6 +884,8 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             pipeline to start.
         :param dismiss_error: Set True to dismiss any deployment error before starting;
             set False to make it fail in that case. True by default.
+        :param reloadable_tables: Tables that bootstrapping may reload, with
+            `bootstrap_policy=BootstrapPolicy.ALLOW`. See `Pipeline.start`.
         """
 
         self._inner_start_pipeline(
@@ -742,6 +897,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             wait,
             timeout_s,
             dismiss_error,
+            reloadable_tables,
         )
 
     def resume_pipeline(
@@ -945,18 +1101,32 @@ Reason: The pipeline is in a STOPPED state due to the following error:
 
     def start_transaction(self, pipeline_name: str) -> int:
         """
-        Start a new transaction.
+        Start a new transaction and return its ID.
 
-            Transaction ID.
+        `start_transaction_response` is a better choice because it also
+        returns the pipeline's `incarnation_uuid`, which lets
+        `commit_transaction` detect a pipeline restart.
 
         :param pipeline_name: The name of the pipeline.
         """
 
-        resp = self.http.post(
+        return int(self.start_transaction_response(pipeline_name)["transaction_id"])
+
+    def start_transaction_response(self, pipeline_name: str) -> dict:
+        """
+        Start a new transaction, returning the full response.
+
+        :param pipeline_name: The name of the pipeline.
+        :return: dict with `transaction_id` and `incarnation_uuid`, the
+            latter identifying the pipeline process instance that started the
+            transaction; pass both to `commit_transaction`.  Transaction IDs
+            start again when the pipeline restarts, so `incarnation_uuid`
+            prevents a commit of another transaction with the same ID.
+        """
+
+        return self.http.post(
             path=f"/pipelines/{pipeline_name}/start_transaction",
         )
-
-        return int(resp.get("transaction_id"))
 
     def advance_clock(
         self,
@@ -1038,6 +1208,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         return self.http.post(
             path=f"/pipelines/{pipeline_name}/diff",
             body=body,
+            idempotent=True,
         )
 
     def validate_program(
@@ -1078,6 +1249,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         return self.http.post(
             path="/validate_program",
             body=body,
+            idempotent=True,
         )
 
     def commit_transaction(
@@ -1087,6 +1259,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         wait: bool = True,
         timeout_s: Optional[float] = None,
         poll_interval_s: float = 0.5,
+        incarnation_uuid: Optional[str] = None,
     ):
         """
         Commits the currently active transaction.
@@ -1105,30 +1278,54 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         :param poll_interval_s: Polling interval at which to check while waiting for the
             transaction to commit (default is every 0.5 seconds). Not used if `wait=False`.
 
-        :raises RuntimeError: If there is currently no transaction in progress.
+        :param incarnation_uuid: The `incarnation_uuid` that `start_transaction_response` returned.
+            If the pipeline restarted since then, the commit fails with `IncarnationUuidMismatch`.
+            If not provided, the function uses the pipeline's incarnation when the call starts.
+
+        :raises RuntimeError: If `transaction_id` is not provided and there is currently no transaction in progress,
+            or if the pipeline restarts while the function waits for the commit.
         :raises ValueError: If the provided `transaction_id` does not match the current transaction.
+            If there is no current transaction, the pipeline checks `transaction_id`: if the last commit
+            request already committed it, the commit succeeds, so it is safe to call this again after a `TimeoutError`.
         :raises TimeoutError: If the transaction does not commit within the specified timeout (when `wait` is True).
         :raises FelderaAPIError: If the pipeline fails to commit a transaction.
         """
 
         # TODO: implement this without using /stats when we have a better pipeline status reporting API.
         stats = self.get_pipeline_stats(pipeline_name)
-        current_transaction_id = stats["global_metrics"]["transaction_id"]
+        metrics = stats["global_metrics"]
+        current_incarnation = metrics.get("incarnation_uuid")
+        if incarnation_uuid is None:
+            incarnation_uuid = current_incarnation
+        current_transaction_id = _open_api_transaction(metrics)
 
-        if current_transaction_id == 0:
-            raise RuntimeError(
-                "Attempting to commit a transaction, but there is no transaction in progress"
-            )
-
-        if transaction_id and current_transaction_id != transaction_id:
+        if incarnation_uuid != current_incarnation:
+            # The pipeline restarted.  Let it report `IncarnationUuidMismatch`.
+            current_transaction_id = transaction_id
+        elif current_transaction_id is None:
+            if not transaction_id:
+                raise RuntimeError(
+                    "Attempting to commit a transaction, but there is no transaction in progress"
+                )
+            # Maybe a retry: the pipeline accepts a commit of the transaction
+            # that the last commit request committed.
+            current_transaction_id = transaction_id
+        elif transaction_id and current_transaction_id != transaction_id:
             raise ValueError(
                 f"Specified transaction id {transaction_id} doesn't match current active transaction id {current_transaction_id}"
             )
 
         transaction_id = current_transaction_id
 
+        # A pipeline that knows `transaction_id` commits only that transaction,
+        # and accepts a retry once the transaction is committing.
         self.http.post(
             path=f"/pipelines/{pipeline_name}/commit_transaction",
+            params={
+                "transaction_id": transaction_id,
+                "incarnation_uuid": incarnation_uuid,
+            },
+            idempotent=True,
         )
 
         start_time = time.monotonic()
@@ -1154,7 +1351,13 @@ Reason: The pipeline is in a STOPPED state due to the following error:
                     raise TimeoutError("Timed out waiting for transaction to commit")
 
             stats = self.get_pipeline_stats(pipeline_name)
-            if stats["global_metrics"]["transaction_id"] != transaction_id:
+            metrics = stats["global_metrics"]
+            if metrics.get("incarnation_uuid") != incarnation_uuid:
+                raise RuntimeError(
+                    f"Pipeline {pipeline_name} restarted while transaction {transaction_id} "
+                    "was committing, so the transaction might not have committed"
+                )
+            if not _transaction_pending(metrics, transaction_id):
                 wait_for_commit.done()
                 return
 
@@ -1271,6 +1474,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         serialize: bool = True,
         wait: bool = True,
         wait_timeout_s: Optional[float] = None,
+        connector_metadata: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """
         Insert data into a pipeline
@@ -1283,7 +1487,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
 
         :param force: If True, the data will be inserted even if the pipeline is paused
         :param update_format: JSON data change event format, used in conjunction with the "json" format,
-            the default value is "insert_delete", other supported formats: "weighted", "debezium", "snowflake", "raw"
+            the default value is "insert_delete", other supported formats: "debezium", "raw"
         :param json_flavor: JSON encoding used for individual table records, the default value is "default", other supported encodings:
             "debezium_mysql", "snowflake", "kafka_connect_json_converter", "pandas"
         :param data: The data to insert
@@ -1291,6 +1495,9 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         :param wait: If True, blocks until this input has been processed by the pipeline
         :param wait_timeout_s: The timeout in seconds to wait for this set of
             inputs to be processed by the pipeline. None by default
+        :param connector_metadata: Connector metadata for every record of this request,
+            as a dict of attribute names to values. ``CONNECTOR_METADATA()`` returns it
+            for the records. None by default.
 
         :returns: The completion token to this input.
         """
@@ -1298,15 +1505,9 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         if format not in ["json", "csv"]:
             raise ValueError("format must be either 'json' or 'csv'")
 
-        if update_format not in [
-            "insert_delete",
-            "weighted",
-            "debezium",
-            "snowflake",
-            "raw",
-        ]:
+        if update_format not in ["insert_delete", "debezium", "raw"]:
             raise ValueError(
-                "update_format must be one of 'insert_delete', 'weighted', 'debezium', 'snowflake', 'raw'"
+                "update_format must be one of 'insert_delete', 'debezium', 'raw'"
             )
 
         if json_flavor is not None and json_flavor not in [
@@ -1318,6 +1519,13 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         ]:
             raise ValueError(
                 "json_flavor must be one of 'default', 'debezium_mysql', 'snowflake', 'kafka_connect_json_converter', 'pandas'"
+            )
+
+        if connector_metadata is not None and not isinstance(
+            connector_metadata, Mapping
+        ):
+            raise ValueError(
+                "connector_metadata must be a dict of attribute names to values"
             )
 
         if update_format == "insert_delete":
@@ -1348,6 +1556,9 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         if json_flavor is not None:
             params["json_flavor"] = json_flavor
 
+        if connector_metadata is not None:
+            params["connector_metadata"] = json.dumps(connector_metadata)
+
         content_type = "application/json"
 
         if format == "csv":
@@ -1373,14 +1584,15 @@ Reason: The pipeline is in a STOPPED state due to the following error:
 
         return token
 
-    def completion_token_processed(self, pipeline_name: str, token: str) -> bool:
+    def completion_status(self, pipeline_name: str, token: str) -> Mapping[str, Any]:
         """
-        Check whether the pipeline has finished processing all inputs received from the connector before
-        the token was generated.
+        Returns the status of a completion token as the pipeline reports it:
+        a mapping with `status`, either `complete` or `inprogress`, and
+        `step`, the number of steps the pipeline completes before the token
+        is complete, or `None` while the token's records wait to be ingested.
 
         :param pipeline_name: The name of the pipeline
         :param token: The token to check for completion
-        :return: True if the pipeline has finished processing all inputs represented by the token, False otherwise
         """
 
         params = {
@@ -1392,14 +1604,25 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             params=params,
         )
 
-        status: Optional[str] = resp.get("status")
-
-        if status is None:
+        if resp.get("status") is None:
             raise FelderaAPIError(
                 f"got empty status when checking for completion status for token: {token}",
                 resp,
             )
 
+        return resp
+
+    def completion_token_processed(self, pipeline_name: str, token: str) -> bool:
+        """
+        Check whether the pipeline has finished processing all inputs received from the connector before
+        the token was generated.
+
+        :param pipeline_name: The name of the pipeline
+        :param token: The token to check for completion
+        :return: True if the pipeline has finished processing all inputs represented by the token, False otherwise
+        """
+
+        status: str = self.completion_status(pipeline_name, token)["status"]
         return status.lower() == "complete"
 
     def wait_for_token(
@@ -1500,6 +1723,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             path=f"/pipelines/{quote(pipeline_name, safe='')}/egress/{quote(table_name, safe='')}",
             params=params,
             stream=True,
+            idempotent=True,
         )
 
         end = time.monotonic() + timeout if timeout else None
@@ -1696,7 +1920,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         Get the status of the specified input connector.
         """
         return self.http.get(
-            path=f"/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/stats"
+            path=f"/pipelines/{quote(pipeline_name, safe='')}/tables/{quote(table_name, safe='')}/connectors/{quote(connector_name, safe='')}/stats"
         )
 
     def output_connector_stats(
@@ -1706,7 +1930,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         Get the status of the specified output connector.
         """
         return self.http.get(
-            path=f"/pipelines/{pipeline_name}/views/{view_name}/connectors/{connector_name}/stats"
+            path=f"/pipelines/{quote(pipeline_name, safe='')}/views/{quote(view_name, safe='')}/connectors/{quote(connector_name, safe='')}/stats"
         )
 
     def pause_input_connector(
@@ -1729,7 +1953,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         """
 
         self.http.post(
-            path=f"/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/pause",
+            path=f"/pipelines/{quote(pipeline_name, safe='')}/tables/{quote(table_name, safe='')}/connectors/{quote(connector_name, safe='')}/pause",
             idempotent=True,
         )
 
@@ -1750,7 +1974,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         """
 
         self.http.post(
-            path=f"/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/start",
+            path=f"/pipelines/{quote(pipeline_name, safe='')}/tables/{quote(table_name, safe='')}/connectors/{quote(connector_name, safe='')}/start",
             idempotent=True,
         )
 
@@ -1807,7 +2031,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         """
 
         self.http.post(
-            path=f"/pipelines/{pipeline_name}/views/{view_name}/connectors/{connector_name}/pause",
+            path=f"/pipelines/{quote(pipeline_name, safe='')}/views/{quote(view_name, safe='')}/connectors/{quote(connector_name, safe='')}/pause",
             idempotent=True,
         )
 
@@ -1831,7 +2055,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         """
 
         self.http.post(
-            path=f"/pipelines/{pipeline_name}/views/{view_name}/connectors/{connector_name}/start",
+            path=f"/pipelines/{quote(pipeline_name, safe='')}/views/{quote(view_name, safe='')}/connectors/{quote(connector_name, safe='')}/start",
             idempotent=True,
         )
 
@@ -1870,6 +2094,40 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             path="/api_keys",
             body={"name": name, "role": role},
         )
+
+    def list_api_keys(self) -> List[dict]:
+        """
+        List the API keys of the current tenant.
+
+        The key itself is only ever returned by :meth:`create_api_key`.
+
+        :returns: A list of dicts with keys `id`, `name` and `role`.
+        """
+        return self.http.get(path="/api_keys")
+
+    def get_api_key(self, name: str) -> dict:
+        """
+        Retrieve the metadata of an API key by name.
+
+        :param name: The API key name.
+        :returns: A dict with keys `id`, `name` and `role`.
+        :raises FelderaAPIError: If there is no API key with this name.
+        """
+        if not name:
+            raise ValueError("API key name must be a non-empty string")
+        # The endpoint answers with a one-element list.
+        return self.http.get(path=f"/api_keys/{quote(name, safe='')}")[0]
+
+    def delete_api_key(self, name: str) -> None:
+        """
+        Delete an API key by name, which revokes it.
+
+        :param name: The API key name.
+        :raises FelderaAPIError: If there is no API key with this name.
+        """
+        if not name:
+            raise ValueError("API key name must be a non-empty string")
+        self.http.delete(path=f"/api_keys/{quote(name, safe='')}")
 
     def list_tenants(self) -> List[dict]:
         """
@@ -1954,6 +2212,71 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         """
         self.http.delete(path=f"/tenants/{quote(tenant_id, safe='')}")
 
+    def list_tenant_members(self) -> List[dict]:
+        """
+        List the members of the current tenant and their roles. Requires the
+        `admin` role.
+
+        :returns: A list of dicts each describing a member (`user_id`,
+                  `provider`, `subject`, `role`, and, when known, `email`,
+                  `email_verified`, `display_name` and `origin`).
+        """
+        return self.http.get(path="/tenant/users")
+
+    def add_tenant_member(
+        self, subject: str, role: str, email: Optional[str] = None
+    ) -> dict:
+        """
+        Add a member to the current tenant by identity, before the user's
+        first login. Requires the `admin` role.
+
+        :param subject: The user's OIDC subject (the `sub` claim of their
+                        tokens).
+        :param role: The role to grant: ``"read"``, ``"write"`` or
+                     ``"admin"``. It may not exceed the caller's own role.
+        :param email: (Optional) Email shown in the member list.
+        :returns: A dict with the new member's `user_id`.
+        """
+        if not subject:
+            raise ValueError("Member subject must be a non-empty string")
+        if role not in ("read", "write", "admin"):
+            raise ValueError("Member role must be 'read', 'write' or 'admin'")
+        body: dict = {"subject": subject, "role": role}
+        if email is not None:
+            body["email"] = email
+        return self.http.post(path="/tenant/users", body=body)
+
+    def set_tenant_member_role(self, user_id: str, role: str) -> None:
+        """
+        Change a member's role in the current tenant. Requires the `admin`
+        role.
+
+        :param user_id: The member's `user_id`, as listed by
+                        :meth:`list_tenant_members`.
+        :param role: The new role: ``"read"``, ``"write"`` or ``"admin"``. It
+                     may not exceed the caller's own role.
+        :raises FelderaAPIError: If the user is not a member of the tenant.
+        """
+        if role not in ("read", "write", "admin"):
+            raise ValueError("Member role must be 'read', 'write' or 'admin'")
+        self.http.put(
+            path=f"/tenant/users/{quote(user_id, safe='')}", body={"role": role}
+        )
+
+    def remove_tenant_member(self, user_id: str) -> None:
+        """
+        Remove a member from the current tenant. Requires the `admin` role.
+
+        This drops their role now, but if the identity provider still grants
+        them the tenant, they are added again on their next login. Revoke
+        access at the provider to lock them out completely.
+
+        :param user_id: The member's `user_id`, as listed by
+                        :meth:`list_tenant_members`.
+        :raises FelderaAPIError: If the user is not a member of the tenant.
+        """
+        self.http.delete(path=f"/tenant/users/{quote(user_id, safe='')}")
+
     def list_oidc_trust(self) -> List[dict]:
         """
         List the OIDC trust relationships configured for the current tenant.
@@ -2028,7 +2351,10 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         self.http.delete(path=f"/oidc_trust/{quote(name, safe='')}")
 
     def get_pipeline_support_bundle(
-        self, pipeline_name: str, params: Optional[Dict[str, Any]] = None
+        self,
+        pipeline_name: str,
+        params: Optional[Dict[str, Any]] = None,
+        retry: bool = False,
     ) -> bytes:
         """
         Generate a support bundle containing diagnostic information from a pipeline.
@@ -2039,6 +2365,10 @@ Reason: The pipeline is in a STOPPED state due to the following error:
 
         :param pipeline_name: The name of the pipeline
         :param params: Optional query parameters to control data collection
+        :param retry: Whether to retry after a failure that can come late,
+            such as a gateway timeout or a dropped connection. A bundle that
+            collects new data is slow and loads the pipeline, so pass True
+            only with `collect=false` in `params`.
         :return: The support bundle as bytes (ZIP file)
         :raises FelderaAPIError: If the pipeline does not exist or if there's an error
         """
@@ -2047,6 +2377,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             path=f"/pipelines/{pipeline_name}/support_bundle",
             params=params,
             stream=True,
+            idempotent=retry,
         )
 
         buffer = bytearray()
@@ -2061,7 +2392,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         Start the profiling this pipeline with samply.
 
         :param pipeline_name: The name of the pipeline
-        :param duration: The duration of the profile in seconds (default: 30)
+        :param duration: The duration of the profile in seconds, from 1 to 300 (default: 30)
         :raises FelderaAPIError: If the pipeline does not exist or if there's an error
         """
 
@@ -2112,7 +2443,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         """
 
         resp = self.http.get(
-            path=f"/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/completion_token",
+            path=f"/pipelines/{quote(pipeline_name, safe='')}/tables/{quote(table_name, safe='')}/connectors/{quote(connector_name, safe='')}/completion_token",
         )
 
         token: str | None = resp.get("token")

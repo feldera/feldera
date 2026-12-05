@@ -1,9 +1,12 @@
 import path from 'node:path'
 import { monaco } from '@feldera/vite-plugin-monaco-editor'
 import svg from '@poppanator/sveltekit-svg'
+import adapter from '@sveltejs/adapter-static'
 import { sveltekit } from '@sveltejs/kit/vite'
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte'
 import tailwindcss from '@tailwindcss/vite'
 import { playwright } from '@vitest/browser-playwright'
+import sbom from 'rollup-plugin-sbom'
 import { type PluginOption } from 'vite'
 import devtoolsJson from 'vite-plugin-devtools-json'
 import virtual from 'vite-plugin-virtual'
@@ -71,7 +74,6 @@ const testOptimizeDepsInclude = [
   'nprogress',
   'posthog-js',
   'strip-ansi',
-  'svelte-attr',
   'svelte-echarts',
   'sveltekit-superforms',
   'sveltekit-superforms/adapters',
@@ -102,7 +104,11 @@ const browserTestProject = ({
     name,
     browser: {
       enabled: true,
-      provider: playwright({ contextOptions: {} }),
+      // The UI scales the tested page down to fit its pane, and the screenshots with it.
+      ui: false,
+      // Without the UI, the tested page is scaled down only when its viewport
+      // (`page.viewport()` in a test) is larger than this browser window.
+      provider: playwright({ contextOptions: { viewport: { width: 1920, height: 1080 } } }),
       instances: [{ browser: 'chromium', headless: true }],
       expect: {
         toMatchScreenshot: {
@@ -118,6 +124,14 @@ const browserTestProject = ({
   }
 })
 
+// A Monaco editor disposed soon after typing leaves async work that Monaco
+// never handles: its word highlighter rejects with `Canceled`, and its JSON
+// completion reads the disposed model.
+const isMonacoDisposeRace = (error: { name?: string; message?: string; stack?: string }) =>
+  (error.name === 'Canceled' && error.message === 'Canceled') ||
+  (error.message === 'TextModelPart is disposed!' &&
+    !!error.stack?.includes('lspLanguageFeatures'))
+
 // Optional injection point for closed-source triage plugins. When set, must be
 // an absolute filesystem path to a module exporting { default, createBundle,
 // TriageResults }. Resolved via a `resolve.alias` entry below so the OSS tree's
@@ -132,7 +146,29 @@ export default defineConfig(async () => {
       // Address vite-pugin-svelte bug; see the implementation for details.
       svelteCssVirtualModuleFallback(),
       tailwindcss(),
-      sveltekit(),
+      sveltekit({
+        // Consult https://kit.svelte.dev/docs/integrations#preprocessors
+        // for more information about preprocessors
+        preprocess: vitePreprocess(),
+
+        adapter: adapter({
+          fallback: 'index.html',
+          pages: process.env.BUILD_DIR || 'build' /* built webapp static files output directory */
+        }),
+
+        // Base path the app is served from. Empty for a root deployment and for
+        // local `bun run dev`. When pipeline-manager builds the embedded bundle it
+        // sets WEBCONSOLE_BASE_PATH to a sentinel, which the manager rewrites at
+        // serve time to the operator-configured prefix
+        // (WEBCONSOLE_BASE_PATH_PLACEHOLDER in crates/pipeline-manager/src/api/main.rs).
+        // The base reaches the built output in three places, all of them literal
+        // text the rewrite reaches: the `__sveltekit_*.base`/`.assets` runtime
+        // globals in index.html, the asset URLs in that same file, and the
+        // fallback base in the bundle's `$app/paths` module. Worker and font URLs
+        // are resolved relative to the bundle, so they need no prefix.
+        paths: { base: (process.env.WEBCONSOLE_BASE_PATH || '') as '' | `/${string}` },
+        output: { bundleStrategy: 'single' }
+      }),
       svg(),
       monaco({
         languages: ['json', 'sql', 'rust', 'graphql'],
@@ -167,7 +203,9 @@ export default defineConfig(async () => {
           ? `export { default, createBundle, TriageResults } from 'feldera-triage-plugins-impl'`
           : `export default []; export async function createBundle() { return {} }; export class TriageResults { constructor() { this.results = [] } }`
       }),
-      devtoolsJson()
+      devtoolsJson(),
+      // Only `build:sbom` sets JS_SBOM, so that the shipped bundle does not contain the SBOM files
+      process.env.JS_SBOM ? sbom({ includeWellKnown: false, detectVendoredPackages: true }) : null
     ] as PluginOption[],
     build: { minify: false },
     optimizeDeps: {
@@ -239,6 +277,7 @@ export default defineConfig(async () => {
       expect: { requireAssertions: true },
       watch: false,
       maxWorkers: testMaxWorkers,
+      onUnhandledError: (error) => !isMonacoDisposeRace(error),
       resolveSnapshotPath(testPath, snapExtension) {
         // Svelte component tests (client project) → playwright-snapshots/component/
         if (/\.svelte\.(test|spec)\.[jt]s$/.test(testPath)) {

@@ -8,6 +8,8 @@ it on as an open-source patch. The e-mail address used to sign must match the e-
 author. If you set your `user.name` and `user.email` git config values, you can sign your commit automatically
 with `git commit -s`.
 
+Please also read our [AI Policy](AI_POLICY.md). It explains when you must file a design first and how to disclose AI use.
+
 ## Dependencies
 
 Our team develops and tests using Linux and MacOS. Windows Subsystem for Linux works fine too.
@@ -219,7 +221,7 @@ For example, the following would be the same as the default with additionally
 backtrace enabled:
 
 ```bash
-RUST_BACKTRACE=1 RUST_LOG=warn,pipeline_manager=info,feldera_types=info,project=info,dbsp=info,dbsp_adapters=info,dbsp_nexmark=info cargo run --package=pipeline-manager --bin pipeline-manager -- --dev-mode
+RUST_BACKTRACE=1 RUST_LOG=warn,pipeline_manager=info,feldera_types=info,project=info,dbsp=info,dbsp_connectors=info,static_connectors=info,dbsp_nexmark=info cargo run --package=pipeline-manager --bin pipeline-manager -- --dev-mode
 ```
 
 ## Release process

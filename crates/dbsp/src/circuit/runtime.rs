@@ -7,23 +7,31 @@ use crate::SchedulerError;
 use crate::circuit::checkpointer::Checkpointer;
 use crate::circuit::dbsp_handle::StepSize;
 use crate::error::Error as DbspError;
-use crate::operator::communication::{Exchange, ExchangeActivity};
+use crate::operator::communication::{Exchange, ExchangeActivity, ExchangeTls};
 use crate::storage::backend::StorageBackend;
+use crate::storage::bloom_filter_manager::{
+    BloomFilterManager, Hold as BloomHold, Memory as BloomMemory, Tick as BloomTick,
+};
 use crate::storage::file::format::Compression;
 use crate::storage::file::writer::Parameters;
-use crate::utils::process_rss_bytes;
+use crate::trace::BatchLayout;
+use crate::utils::{available_memory_bytes, process_rss_bytes};
 use crate::{
     DetailedError,
     storage::{
         backend::StorageError,
         buffer_cache::{BufferCache, build_buffer_caches},
         dirlock::LockedDirectory,
+        page_cache,
     },
 };
+use atomic::Atomic;
 use core_affinity::{CoreId, get_core_ids};
+use crossbeam::channel::{Receiver, Sender, TryRecvError, bounded};
 use crossbeam::sync::{Parker, Unparker};
 use enum_map::{Enum, EnumMap, enum_map};
 use feldera_buffer_cache::ThreadType;
+use feldera_observability::system::Cgroup;
 use feldera_samply::{LongSpanBuilder, Span};
 use feldera_storage::fbuf::FBuf;
 use feldera_storage::fbuf::slab::{FBufSlabs, FBufSlabsStats, set_thread_slab_pool};
@@ -32,18 +40,22 @@ use feldera_types::memory_pressure::{
     CRITICAL_MEMORY_PRESSURE_THRESHOLD, HIGH_MEMORY_PRESSURE_THRESHOLD,
     MODERATE_MEMORY_PRESSURE_THRESHOLD, MemoryPressure,
 };
+use feldera_types::size::ConfigSize;
 use indexmap::IndexSet;
 use once_cell::sync::Lazy;
 use serde::Serialize;
 use std::convert::identity;
 use std::iter::repeat;
+use std::marker::PhantomData;
+use std::mem::{discriminant, replace};
 use std::net::TcpListener;
 use std::ops::{Index, Range};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use std::{
+    any::Any,
     backtrace::Backtrace,
     borrow::Cow,
     cell::{Cell, RefCell},
@@ -62,19 +74,32 @@ use tokio::runtime::Builder as TokioBuilder;
 use tokio::runtime::Runtime as TokioRuntime;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 use typedmap::TypedDashMap;
+use uuid::Uuid;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub enum Error {
     /// Specified persistent id is not found in the circuit.
     UnknownPersistentId(String),
+    /// Two operators in the circuit have the same persistent id.
+    DuplicatePersistentId {
+        persistent_id: String,
+        first: String,
+        second: String,
+    },
+    /// An operator in the circuit has an empty persistent id.
+    EmptyPersistentId {
+        operator: String,
+    },
     /// One of the worker threads terminated unexpectedly.
     WorkerPanic {
         // Detailed panic information from all threads that
         // reported panics.
         panic_info: Vec<(usize, ThreadType, WorkerPanicInfo)>,
     },
+    /// Panic while writing a checkpoint.
+    CheckpointPanic(Option<String>),
     /// The storage directory supplied does not match the runtime circuit.
     IncompatibleStorage,
     /// Error deserializing checkpointed state.
@@ -90,7 +115,10 @@ impl DetailedError for Error {
     fn error_code(&self) -> Cow<'static, str> {
         match self {
             Self::UnknownPersistentId(_) => Cow::from("UnknownPersistentId"),
+            Self::DuplicatePersistentId { .. } => Cow::from("DuplicatePersistentId"),
+            Self::EmptyPersistentId { .. } => Cow::from("EmptyPersistentId"),
             Self::WorkerPanic { .. } => Cow::from("WorkerPanic"),
+            Self::CheckpointPanic(_) => Cow::from("CheckpointPanic"),
             Self::Terminated => Cow::from("Terminated"),
             Self::IncompatibleStorage => Cow::from("IncompatibleStorage"),
             Self::CheckpointParseError(_) => Cow::from("CheckpointParseError"),
@@ -105,12 +133,32 @@ impl Display for Error {
             Self::UnknownPersistentId(persistent_id) => {
                 write!(f, "Unknown persistent node id: {persistent_id}")
             }
+            Self::DuplicatePersistentId {
+                persistent_id,
+                first,
+                second,
+            } => {
+                write!(
+                    f,
+                    "Operators {first} and {second} have the same persistent id {persistent_id}"
+                )
+            }
+            Self::EmptyPersistentId { operator } => {
+                write!(f, "Operator {operator} has an empty persistent id")
+            }
             Self::WorkerPanic { panic_info } => {
                 writeln!(f, "One or more worker threads terminated unexpectedly")?;
 
                 for (worker, thread_type, worker_panic_info) in panic_info.iter() {
                     writeln!(f, "{thread_type} worker thread {worker} panicked")?;
                     writeln!(f, "{worker_panic_info}")?;
+                }
+                Ok(())
+            }
+            Self::CheckpointPanic(message) => {
+                write!(f, "Panic while writing checkpoint")?;
+                if let Some(message) = message {
+                    write!(f, ": {message}")?;
                 }
                 Ok(())
             }
@@ -252,6 +300,27 @@ impl WorkerPanicInfo {
             backtrace,
         }
     }
+
+    /// Describes the panic of a task outside the runtime's threads (see
+    /// [Runtime::report_task_panic]) by its payload alone.  The panic hook has
+    /// already logged the panic's location.
+    ///
+    /// # Arguments
+    ///
+    /// * `task` - what the task was doing.
+    /// * `payload` - the payload of the task's panic.
+    fn from_task_panic(task: &str, payload: &(dyn Any + Send)) -> Self {
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("(none)");
+        Self {
+            message: Some(format!("{task}: {message}")),
+            location: None,
+            backtrace: String::from("unavailable"),
+        }
+    }
 }
 
 #[derive(derive_more::Debug)]
@@ -271,6 +340,53 @@ struct RuntimeStorage {
     locked_directory: LockedDirectory,
 }
 
+/// Returns the circuit's memory limit: the `budget` minus the `reserved_memory`
+/// outside the circuit. The reservation takes at most half of the budget, so
+/// the circuit always keeps a limit.
+fn circuit_max_rss(budget: Option<u64>, reserved_memory: u64) -> Option<u64> {
+    budget.map(|budget| budget - reserved_memory.min(budget / 2))
+}
+
+/// The configured Bloom filter false positive rate: the storage option when it
+/// is set, otherwise the deprecated dev tweak.
+fn configured_bloom_false_positive_rate(
+    storage_options: Option<&StorageOptions>,
+    dev_tweaks: &DevTweaks,
+) -> f64 {
+    storage_options
+        .and_then(|options| options.bloom_false_positive_rate)
+        .unwrap_or_else(|| dev_tweaks.bloom_false_positive_rate())
+}
+
+/// Formats a size in bytes as the settings write it, such as `16G`, or
+/// `510027367B` when no unit divides it.
+fn format_size(bytes: Option<u64>) -> String {
+    bytes.map_or("none".to_string(), |bytes| {
+        let size = ConfigSize::from_bytes(bytes).to_string();
+        if size.bytes().all(|b| b.is_ascii_digit()) {
+            format!("{size}B")
+        } else {
+            size
+        }
+    })
+}
+
+/// The memory budget and the circuit's memory limit, in bytes.
+struct MemoryLimit {
+    /// The process memory budget from the config, if any: the circuit config
+    /// at startup, then each resize through [`Runtime::set_memory_limit`].
+    configured: Option<u64>,
+
+    /// The circuit's memory limit, if any: `configured` capped by the memory
+    /// available to the process, minus the reserved memory. It changes when
+    /// either of them changes. See [`circuit_max_rss`].
+    limit: Option<u64>,
+
+    /// The container memory limit that a resize waits for. See
+    /// [`Runtime::set_memory_limit`].
+    page_cache: Option<page_cache::Target>,
+}
+
 struct RuntimeInner {
     layout: Layout,
     mode: Mode,
@@ -278,21 +394,29 @@ struct RuntimeInner {
     allow_input_during_commit: bool,
     dev_tweaks: DevTweaks,
 
-    /// User-configured process memory limit.
-    max_rss: Option<u64>,
+    /// The RSS monitor refreshes the limit every second, so it picks up
+    /// changes to the container's memory limit.
+    memory_limit: Mutex<MemoryLimit>,
+
+    /// Part of the budget used outside the circuit.
+    reserved_memory: u64,
 
     /// Current process RSS.
     process_rss: AtomicU64,
 
     /// Current memory pressure updated every second as a function of process_rss, max_rss,
     /// and previous memory pressure.
-    memory_pressure: AtomicU8,
+    memory_pressure: Atomic<MemoryPressure>,
 
     /// Monotonic counter incremented whenever memory pressure transitions to high/critical.
     memory_pressure_epoch: AtomicU64,
 
     /// Used to notify merger threads when memory pressure changes.
     memory_pressure_notify: Arc<Notify>,
+
+    /// Evicts Bloom filter modules under memory pressure, when the
+    /// `adaptive_bloom_filter` dev tweak enables it.
+    bloom_filter_manager: BloomFilterManager,
 
     storage: Option<RuntimeStorage>,
     store: LocalStore,
@@ -309,7 +433,7 @@ struct RuntimeInner {
     worker_sequence_numbers: Vec<AtomicUsize>,
     /// Panic info collected from failed worker threads.
     panic_info: Vec<EnumMap<ThreadType, RwLock<Option<WorkerPanicInfo>>>>,
-    panicked: AtomicBool,
+    panic_signal: PanicSignal,
 
     /// Tokio runtime that runs async merger tasks (see `AsyncMerger`).
     tokio_merger_runtime: Mutex<Option<TokioRuntime>>,
@@ -323,6 +447,12 @@ struct RuntimeInner {
     /// hosts before we start the circuit, so without this feature we couldn't
     /// be sure that we'd have a set of available ports.
     exchange_listener: Mutex<Option<TcpListener>>,
+
+    /// TLS for exchange, if any.
+    exchange_tls: Option<ExchangeTls>,
+
+    /// See [CircuitConfig::exchange_uuid].
+    exchange_uuid: Uuid,
 }
 
 impl Drop for RuntimeInner {
@@ -420,8 +550,8 @@ fn map_pin_cpus(config: &CircuitConfig) -> (Vec<CoreId>, Vec<CoreId>) {
 /// [CancellationToken::is_cancelled] locks a mutex and every operator polls
 /// this flag.
 ///
-/// If https://github.com/tokio-rs/tokio/issues/7775 is ever fixed (e.g. by
-/// https://github.com/martin-augment/tokio/pull/59), then this can be replaced
+/// If <https://github.com/tokio-rs/tokio/issues/7775> is ever fixed (e.g. by
+/// <https://github.com/martin-augment/tokio/pull/59>), then this can be replaced
 /// by a plain [CancellationToken].
 #[derive(Debug, Default)]
 struct KillSignal {
@@ -445,6 +575,52 @@ impl KillSignal {
     /// rather than polling it.
     fn token(&self) -> CancellationToken {
         self.token.clone()
+    }
+}
+
+/// The runtime's "a thread panicked" latch.
+///
+/// Unlike a flag, it can be waited on in a crossbeam [Select] next to the
+/// workers' reply channels.  A panic on a thread that is not a worker, e.g. a
+/// merger that a worker is blocked on, then still wakes the waiter.
+///
+/// Nothing is ever sent on the channel: raising the signal drops the only
+/// sender, and a disconnected channel stays ready for every receiver.
+///
+/// [Select]: crossbeam::channel::Select
+#[derive(Debug)]
+struct PanicSignal {
+    sender: Mutex<Option<Sender<()>>>,
+    receiver: Receiver<()>,
+}
+
+impl PanicSignal {
+    fn new() -> Self {
+        let (sender, receiver) = bounded(0);
+        Self {
+            sender: Mutex::new(Some(sender)),
+            receiver,
+        }
+    }
+
+    /// Raises the signal.  Idempotent, and never lowered again.
+    ///
+    /// Runs in the panic hook, so it must not panic itself.
+    fn raise(&self) {
+        self.sender
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    /// Whether the signal is raised.
+    fn is_raised(&self) -> bool {
+        matches!(self.receiver.try_recv(), Err(TryRecvError::Disconnected))
+    }
+
+    /// A receiver that is ready once the signal is raised.
+    fn receiver(&self) -> Receiver<()> {
+        self.receiver.clone()
     }
 }
 
@@ -478,10 +654,7 @@ impl RuntimeInner {
         let buffer_cache_allocation_strategy = config
             .dev_tweaks
             .effective_buffer_cache_allocation_strategy();
-        let fbuf_slab_bytes_per_class = config
-            .dev_tweaks
-            .fbuf_slab_bytes_per_class
-            .unwrap_or(FBufSlabs::DEFAULT_BYTES_PER_CLASS);
+        let fbuf_slab_bytes_per_class = config.dev_tweaks.fbuf_slab_bytes_per_class();
         let storage = if let Some(storage) = config.storage.clone() {
             let locked_directory =
                 LockedDirectory::new_blocking(storage.config.path(), Duration::from_secs(60))?;
@@ -507,8 +680,8 @@ impl RuntimeInner {
         };
 
         let total_cache_bytes = if let Some(storage) = &storage {
-            match storage.options.cache_mib {
-                Some(cache_mib) => cache_mib.saturating_mul(1024 * 1024),
+            match storage.options.cache_size {
+                Some(cache_size) => cache_size.as_usize(),
                 None => 256usize
                     .saturating_mul(1024 * 1024)
                     .saturating_mul(nworkers)
@@ -551,11 +724,30 @@ impl RuntimeInner {
             );
         }
 
+        let bloom_filter_manager = BloomFilterManager::new(
+            config.dev_tweaks.adaptive_bloom_filter(),
+            configured_bloom_false_positive_rate(
+                storage.as_ref().map(|storage| &storage.options),
+                &config.dev_tweaks,
+            ),
+        );
+        if config.dev_tweaks.adaptive_bloom_filter() {
+            info!("dev_tweaks.adaptive_bloom_filter enabled (experimental)");
+        }
+
         if config.dev_tweaks.streaming_exchange() {
             info!("dev_tweaks.streaming_exchange enabled");
         } else {
             info!("dev_tweaks.streaming_exchange disabled");
         }
+
+        let exchange_tls = config.exchange_tls.filter(|_| {
+            let enabled = config.dev_tweaks.tls_exchange();
+            if !enabled {
+                info!("dev_tweaks.tls_exchange disabled: exchanging data in plaintext");
+            }
+            enabled
+        });
 
         Ok(Self {
             pin_cpus_fg,
@@ -565,11 +757,17 @@ impl RuntimeInner {
             step_size: config.step_size,
             allow_input_during_commit: config.allow_input_during_commit,
             dev_tweaks: config.dev_tweaks,
-            max_rss: config.max_rss_bytes,
+            memory_limit: Mutex::new(MemoryLimit {
+                configured: config.max_rss_bytes,
+                limit: circuit_max_rss(config.max_rss_bytes, config.reserved_memory_bytes),
+                page_cache: None,
+            }),
+            reserved_memory: config.reserved_memory_bytes,
             process_rss: AtomicU64::new(process_rss_bytes().unwrap_or_default()),
-            memory_pressure: AtomicU8::new(MemoryPressure::Low as u8),
+            memory_pressure: Atomic::new(MemoryPressure::Low),
             memory_pressure_epoch: AtomicU64::new(0),
             memory_pressure_notify: Arc::new(Notify::new()),
+            bloom_filter_manager,
             storage,
             store: TypedDashMap::new(),
             kill_signal: KillSignal::default(),
@@ -580,9 +778,11 @@ impl RuntimeInner {
             panic_info: (0..nworkers)
                 .map(|_| EnumMap::from_fn(|_| RwLock::new(None)))
                 .collect(),
-            panicked: AtomicBool::new(false),
+            panic_signal: PanicSignal::new(),
             tokio_merger_runtime: Mutex::new(None),
             exchange_listener: Mutex::new(config.exchange_listener),
+            exchange_tls,
+            exchange_uuid: config.exchange_uuid,
         })
     }
 
@@ -619,7 +819,94 @@ impl RuntimeInner {
     }
 
     fn memory_pressure(&self) -> MemoryPressure {
-        MemoryPressure::try_from(self.memory_pressure.load(Ordering::Relaxed)).unwrap()
+        self.memory_pressure.load(Ordering::Relaxed)
+    }
+
+    fn memory_limit(&self) -> MutexGuard<'_, MemoryLimit> {
+        self.memory_limit
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn max_rss(&self) -> Option<u64> {
+        self.memory_limit().limit
+    }
+
+    /// Lets the Bloom filter manager react to `pressure`, and logs a change
+    /// of the module limit. Logs a hold only when its reason differs from
+    /// `last_hold`, not on every tick.
+    fn tick_bloom_filters(
+        &self,
+        pressure: MemoryPressure,
+        process_rss: u64,
+        last_hold: &mut Option<BloomHold>,
+    ) {
+        let memory = self.max_rss().map(|max_rss| BloomMemory {
+            rss: process_rss as usize,
+            max_rss: max_rss as usize,
+        });
+        let tick = self
+            .bloom_filter_manager
+            .tick(pressure, memory, Instant::now());
+        *last_hold = match tick {
+            BloomTick::Idle => None,
+            BloomTick::Step { from, to } => {
+                info!(
+                    "Resizing Bloom filters from {from} to {to} modules at {pressure} memory pressure"
+                );
+                None
+            }
+            BloomTick::Held(hold) => {
+                if last_hold.map(|last| discriminant(&last)) != Some(discriminant(&hold)) {
+                    debug!(
+                        "Bloom filters keep at most {} modules at {pressure} memory pressure: {hold:?}",
+                        self.bloom_filter_manager.max_modules().unwrap_or(0)
+                    );
+                }
+                Some(hold)
+            }
+        };
+    }
+
+    /// Drops page cache of the files under `dir` if a resize waits for a lower
+    /// memory limit in `cgroup`.
+    fn check_page_cache(&self, cgroup: &Cgroup, dir: &Path) {
+        page_cache::check(
+            &self.memory_limit,
+            |memory_limit| &mut memory_limit.page_cache,
+            cgroup,
+            dir,
+        );
+    }
+
+    /// Recomputes the circuit's memory limit from `available_memory`, and
+    /// logs the new limit if it changed.
+    fn update_max_rss(&self, available_memory: Option<u64>) {
+        let mut memory_limit = self.memory_limit();
+        // The memory available to the process caps the configured budget.
+        let budget = memory_limit
+            .configured
+            .into_iter()
+            .chain(available_memory)
+            .min();
+        let limit = circuit_max_rss(budget, self.reserved_memory);
+        if replace(&mut memory_limit.limit, limit) == limit {
+            return;
+        }
+        info!(
+            "process memory limit set to {} (configured: {}, available: {}, reserved: {})",
+            format_size(limit),
+            format_size(memory_limit.configured),
+            format_size(available_memory),
+            format_size(Some(self.reserved_memory))
+        );
+        if budget.is_some_and(|budget| self.reserved_memory > budget / 2) {
+            warn!(
+                "reserved memory ({}) exceeds half of the memory budget ({}); reserving only half",
+                format_size(Some(self.reserved_memory)),
+                format_size(budget)
+            );
+        }
     }
 
     /// Compute memory pressure based on the current process RSS.
@@ -628,7 +915,7 @@ impl RuntimeInner {
     fn raw_memory_pressure(&self, process_rss: u64) -> MemoryPressure {
         let process_rss = process_rss as f64;
 
-        let Some(max_rss) = self.max_rss else {
+        let Some(max_rss) = self.max_rss() else {
             return MemoryPressure::Low;
         };
 
@@ -657,17 +944,19 @@ impl RuntimeInner {
 // correctly for threads from different DBSP runtimes or for threads
 // that don't belong to any DBSP runtime since it uses `RUNTIME`
 // thread-local variable to detect a DBSP runtime.
-fn panic_hook(panic_info: &PanicHookInfo<'_>, default_panic_hook: &dyn Fn(&PanicHookInfo<'_>)) {
-    // Call the default panic hook first.
-    default_panic_hook(panic_info);
+fn panic_hook(panic_info: &PanicHookInfo<'_>, previous_panic_hook: &dyn Fn(&PanicHookInfo<'_>)) {
+    // Call the previous panic hook first.
+    previous_panic_hook(panic_info);
 
-    RUNTIME.with(|runtime| {
+    // A thread-local destructor can panic after `RUNTIME` is gone.  Panicking
+    // again here would turn a panic that the caller catches into an abort.
+    let _ = RUNTIME.try_with(|runtime| {
         if let Ok(runtime) = runtime.try_borrow()
             && let Some(runtime) = runtime.as_ref()
         {
             runtime.panic(panic_info);
         }
-    })
+    });
 }
 
 /// A multithreaded runtime that hosts `N` circuits running in parallel worker
@@ -688,19 +977,22 @@ impl WeakRuntime {
     }
 }
 
-/// Stores the default Rust panic hook, so we can invoke it as part of
-/// the DBSP custom hook.
+/// Stores the panic hook that was installed before the first DBSP runtime
+/// started, so that the DBSP custom hook can call it.
+///
+/// This is the default Rust panic hook, unless the process installed its own,
+/// such as the pipeline server's hook that counts panics for the
+/// `process_panics_total` metric.  It must not be dropped, or such a hook
+/// silently stops working.  It is taken only once, before DBSP installs its
+/// own hook, so the DBSP hook never calls itself.
 #[allow(clippy::type_complexity)]
-static DEFAULT_PANIC_HOOK: Lazy<Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>> =
-    Lazy::new(|| {
-        // Clear any hooks installed by other libraries.
-        let _ = panic::take_hook();
-        panic::take_hook()
-    });
+static PREVIOUS_PANIC_HOOK: Lazy<Box<dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send>> =
+    Lazy::new(panic::take_hook);
 
-/// Returns the default Rust panic hook.
-fn default_panic_hook() -> &'static (dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send) {
-    &*DEFAULT_PANIC_HOOK
+/// Returns the panic hook that was installed before the first DBSP runtime
+/// started.
+fn previous_panic_hook() -> &'static (dyn Fn(&PanicHookInfo<'_>) + 'static + Sync + Send) {
+    &*PREVIOUS_PANIC_HOOK
 }
 
 impl Runtime {
@@ -757,9 +1049,9 @@ impl Runtime {
         let runtime = Self(Arc::new(RuntimeInner::new(config)?));
 
         // Install custom panic hook.
-        let default_hook = default_panic_hook();
+        let previous_hook = previous_panic_hook();
         panic::set_hook(Box::new(move |panic_info| {
-            panic_hook(panic_info, default_hook)
+            panic_hook(panic_info, previous_hook)
         }));
 
         // Create a tokio runtime for async merger tasks.
@@ -792,12 +1084,19 @@ impl Runtime {
             .unwrap()
             .replace(tokio_merger_runtime);
 
-        // Monitor process RSS and update memory pressure.
-        runtime.spawn_aux_thread("rss-monitor", Parker::new(), |parker| {
+        // Monitor process RSS and update memory pressure. Also drop page cache
+        // when a resize waits for a lower container memory limit.
+        let storage_cgroup = runtime
+            .storage_path()
+            .map(Path::to_path_buf)
+            .zip(Cgroup::own());
+        let rss_monitor = runtime.spawn_aux_thread("rss-monitor", Parker::new(), move |parker| {
             let runtime = Runtime::runtime().unwrap();
 
             let mut pressure_span = None;
+            let mut bloom_hold = None;
             while !Runtime::kill_in_progress() {
+                runtime.inner().update_max_rss(available_memory_bytes());
                 let process_rss = process_rss_bytes().unwrap_or_default();
                 runtime
                     .inner()
@@ -842,7 +1141,7 @@ impl Runtime {
                 runtime
                     .inner()
                     .memory_pressure
-                    .store(new_memory_pressure as u8, Ordering::Relaxed);
+                    .store(new_memory_pressure, Ordering::Relaxed);
 
                 // At high and critical levels, wakeup merger threads to push all in-memory batches to disk.
                 if previous_pressure < MemoryPressure::High
@@ -854,10 +1153,19 @@ impl Runtime {
                         .fetch_add(1, Ordering::Relaxed);
                     runtime.inner().memory_pressure_notify.notify_waiters();
                 }
+                runtime.inner().tick_bloom_filters(
+                    new_memory_pressure,
+                    process_rss,
+                    &mut bloom_hold,
+                );
+                if let Some((dir, cgroup)) = &storage_cgroup {
+                    runtime.inner().check_page_cache(cgroup, dir);
+                }
                 parker.park_timeout(Duration::from_secs(1));
             }
             drop(pressure_span);
         });
+        rss_monitor.expect("nothing can kill the runtime before its workers start");
 
         let workers = workers
             .map(|worker_index| {
@@ -942,16 +1250,28 @@ impl Runtime {
     /// - If the thread is a background thread, but no buffer cache is set, this
     ///   ordinarily indicates a bug.  However, this can happen when a
     ///   background task is dropped, because it's normal for task-local
-    ///   variables to be unavailable in `Drop` during task shutdown.  The
-    ///   function returns `None` in this case (and only in this case).
+    ///   variables to be unavailable in `Drop` during task shutdown.
+    ///
+    /// The function returns `None` in that case, and when a thread-local
+    /// destructor calls it after this thread's buffer cache or runtime is gone
+    /// (for example while the thread calls `std::process::exit`).  There is
+    /// no cache to use in either case.
     pub fn buffer_cache() -> Option<Arc<BufferCache>> {
-        if let Some(buffer_cache) = BUFFER_CACHE.with(|bc| bc.borrow().clone()) {
+        // A thread-local destructor can drop a file-backed batch after this
+        // thread's buffer cache, or its runtime, is gone, for example while a
+        // thread calls `std::process::exit`.  There is nothing to evict from
+        // then, and panicking in a thread-local destructor aborts the process.
+        let Ok(buffer_cache) = BUFFER_CACHE.try_with(|bc| bc.borrow().clone()) else {
+            return None;
+        };
+        if let Some(buffer_cache) = buffer_cache {
             // Fast path common case for foreground threads.
             Some(buffer_cache)
         } else if let Ok(buffer_cache) = TOKIO_BUFFER_CACHE.try_get() {
             // Background tasks case.
             Some(buffer_cache)
-        } else if let Some(rt) = Runtime::runtime()
+        } else if let Ok(runtime) = RUNTIME.try_with(|rt| rt.borrow().clone())
+            && let Some(rt) = runtime
             && let Some(thread_type) = current_thread_type()
         {
             // Slow path for threads running in a [Runtime].
@@ -966,27 +1286,14 @@ impl Runtime {
                     // We are in a background thread in a Tokio runtime but no
                     // buffer cache is set in [TOKIO_BUFFER_CACHE].  This is
                     // probably a bug, but it can happen when a background task
-                    // is canceled.  It is the reason that this function returns
-                    // an `Option`.
+                    // is canceled.  It is one of the two reasons that this
+                    // function returns an `Option`; the other is thread-local
+                    // teardown, above.
                     None
                 }
             }
         } else {
             // Fallback path for threads outside a [Runtime].
-            //
-            // This cache is shared by all auxiliary threads in the runtime.  In
-            // particular, output connector threads use it to maintain their
-            // output buffers.
-            //
-            // FIXME: We may need a tunable strategy for aux threads. We cannot
-            // simply give each of them the same cache as DBSP worker threads,
-            // as there can be dozens of aux threads (currently one per output
-            // connector), which do not necessarily need a large cache. OTOH,
-            // sharing the same cache across all of them may potentially cause
-            // performance issues.
-            static AUXILIARY_CACHE: LazyLock<Arc<BufferCache>> =
-                LazyLock::new(|| Arc::new(BufferCache::new(1024 * 1024 * 256)));
-
             let buffer_cache = AUXILIARY_CACHE.clone();
             BUFFER_CACHE.set(Some(buffer_cache.clone()));
             Some(buffer_cache)
@@ -995,9 +1302,15 @@ impl Runtime {
 
     /// Spawn an auxiliary thread inside the runtime.
     ///
-    /// The auxiliary thread will have access to the runtime's resources, including the
-    /// storage backend. The current use case for this is to be able to use spines outside
-    /// of the DBSP worker threads, e.g., to maintain output buffers.
+    /// The auxiliary thread will have access to the runtime's resources,
+    /// including the storage backend. The current use case for this is to be
+    /// able to use spines outside of the DBSP worker threads, e.g., to maintain
+    /// output buffers.
+    ///
+    /// This doesn't give the thread a worker index or a [ThreadType], so it
+    /// won't have access to a particular worker's storage cache.  Instead, it
+    /// will use the small global storage cache, which is probably sufficient
+    /// for simple purposes like output buffers or writing checkpoints.
     ///
     /// `f` must return once [Runtime::kill_in_progress] holds, because
     /// [RuntimeHandle::join] joins the aux threads. An aux thread that waits
@@ -1014,25 +1327,62 @@ impl Runtime {
     /// * `parker` - The thread will use this parker when waiting for work. The runtime
     ///   unparks the thread through it when terminating.
     /// * `f` - The function to execute in the thread.
-    pub fn spawn_aux_thread<F>(&self, thread_name: &str, parker: Parker, f: F)
+    ///
+    /// Returns [SchedulerError::Killed], and does not run `f`, if the runtime
+    /// has been killed.
+    pub fn spawn_aux_thread<F>(
+        &self,
+        thread_name: &str,
+        parker: Parker,
+        f: F,
+    ) -> Result<(), SchedulerError>
     where
         F: FnOnce(Parker) + Send + 'static,
     {
+        // [RuntimeHandle::join] raises the kill before it unparks and drains
+        // `aux_threads` under this lock, so a thread added here is always
+        // unparked and joined.
+        let mut aux_threads = self.inner().aux_threads.lock().unwrap();
+        if self.inner().kill_signal.is_raised() {
+            return Err(SchedulerError::Killed);
+        }
+
         let runtime = self.clone();
         let unparker = parker.unparker().clone();
         let handle = Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                RUNTIME.with(|rt| *rt.borrow_mut() = Some(runtime));
+                let _guard = runtime.enter();
                 f(parker)
             })
             .expect("failed to spawn auxiliary thread");
+        aux_threads.push((handle, unparker));
+        Ok(())
+    }
 
-        self.inner()
-            .aux_threads
-            .lock()
-            .unwrap()
-            .push((handle, unparker))
+    /// Makes the current thread run in this runtime.  [Runtime::runtime] will
+    /// return this runtime and [Runtime::storage_backend] will return its
+    /// storage backend.  Returns a guard that, when dropped, will take this
+    /// thread out of the runtime.
+    ///
+    /// This doesn't give the thread a worker index or a [ThreadType], so it
+    /// won't have access to a particular worker's storage cache.  Instead, it
+    /// will use the small global storage cache, which is probably sufficient
+    /// for simple purposes like output buffers or writing checkpoints.
+    ///
+    /// This must not be called from a thread that is already running in a
+    /// thread associated with a runtime.
+    ///
+    /// This is meant for short-lived uses of the runtime that will complete on
+    /// their own.  For daemon threads, [Runtime::spawn_aux_thread] is a better
+    /// choice.
+    pub fn enter(&self) -> RuntimeGuard {
+        RUNTIME.with(|rt| {
+            let mut runtime = rt.borrow_mut();
+            assert!(runtime.is_none());
+            *runtime = Some(self.clone());
+        });
+        RuntimeGuard::new()
     }
 
     /// Returns this runtime's buffer-cache handle for thread type `thread_type`
@@ -1137,8 +1487,12 @@ impl Runtime {
         F: Fn(&DevTweaks) -> T,
     {
         static DEFAULT: Lazy<DevTweaks> = Lazy::new(DevTweaks::default);
+        // Evicting a file that a thread-local destructor drops gets here, so
+        // use the defaults if the runtime thread-local is gone.
         RUNTIME
-            .with(|rt| Some(f(&rt.borrow().as_ref()?.inner().dev_tweaks)))
+            .try_with(|rt| Some(f(&rt.borrow().as_ref()?.inner().dev_tweaks)))
+            .ok()
+            .flatten()
             .unwrap_or_else(|| f(&DEFAULT))
     }
 
@@ -1147,16 +1501,16 @@ impl Runtime {
     /// Prefers `storage.bloom_false_positive_rate` when set; falls back to
     /// the deprecated `dev_tweaks.bloom_false_positive_rate`.
     pub fn bloom_false_positive_rate() -> f64 {
-        let from_storage: Option<f64> = RUNTIME.with(|rt| {
-            rt.borrow()
-                .as_ref()?
-                .inner()
-                .storage
-                .as_ref()?
-                .options
-                .bloom_false_positive_rate
-        });
-        from_storage.unwrap_or_else(|| Self::with_dev_tweaks(|dt| dt.bloom_false_positive_rate()))
+        RUNTIME
+            .with(|rt| {
+                let rt = rt.borrow();
+                let inner = rt.as_ref()?.inner();
+                Some(configured_bloom_false_positive_rate(
+                    inner.storage.as_ref().map(|storage| &storage.options),
+                    &inner.dev_tweaks,
+                ))
+            })
+            .unwrap_or_else(|| Self::with_dev_tweaks(|dt| dt.bloom_false_positive_rate()))
     }
 
     pub fn get_mode(&self) -> Mode {
@@ -1207,12 +1561,58 @@ impl Runtime {
         self.inner().memory_pressure()
     }
 
+    /// Returns the circuit's memory limit, which is the smaller of the
+    /// configured budget and the memory available to the process, minus the
+    /// memory reserved outside the circuit.
     pub fn max_rss_bytes(&self) -> Option<u64> {
-        self.inner().max_rss
+        self.inner().max_rss()
+    }
+
+    /// Changes the memory budget to `max_rss` while the circuit runs. The limit
+    /// changes at once; the memory pressure follows on the RSS monitor's next
+    /// tick.
+    ///
+    /// With `container_limit`, also drops storage files from the page cache
+    /// until the container's memory limit is at most `container_limit`.
+    /// Kubernetes lowers a running container's limit only when its memory use,
+    /// page cache included, is below the new limit.
+    pub fn set_memory_limit(&self, max_rss: Option<u64>, container_limit: Option<u64>) {
+        let inner = self.inner();
+        let mut memory_limit = inner.memory_limit();
+        memory_limit.configured = max_rss;
+        if let Some(bytes) = container_limit {
+            memory_limit.page_cache = Some(page_cache::Target::new(bytes));
+        }
+        drop(memory_limit);
+        inner.update_max_rss(available_memory_bytes());
     }
 
     pub fn memory_pressure_epoch(&self) -> u64 {
         self.inner().memory_pressure_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Max number of Bloom filter modules a large filter may keep now, or
+    /// `None` when the `adaptive_bloom_filter` dev tweak is off.
+    pub fn bloom_filter_max_modules(&self) -> Option<u32> {
+        self.inner().bloom_filter_manager.max_modules()
+    }
+
+    /// Bytes of the Bloom filter modules held in memory, for all filters in
+    /// the process. Modules that open cursors still hold after an eviction
+    /// are not counted (see the Bloom filter manager's pinned bytes).
+    pub fn bloom_filter_memory_bytes(&self) -> usize {
+        crate::storage::tracking_bloom_filter::BLOOM_FILTER_BYTES.memory()
+    }
+
+    /// Bytes of the Bloom filters in files on storage, with every module, for
+    /// all filters that batches in the process hold open. Evictions and
+    /// restores do not change this value.
+    pub fn bloom_filter_storage_bytes(&self) -> usize {
+        crate::storage::tracking_bloom_filter::BLOOM_FILTER_BYTES.storage()
+    }
+
+    pub(crate) fn bloom_filter_manager(&self) -> &BloomFilterManager {
+        &self.inner().bloom_filter_manager
     }
 
     pub(crate) fn memory_pressure_notify(&self) -> Arc<Notify> {
@@ -1221,8 +1621,8 @@ impl Runtime {
 
     /// Returns the minimum number of bytes in a batch produced by a merge operator to spill it to storage.
     ///
-    /// The output is determined by the current memory pressure level and the user-configured `min_storage_bytes` option.
-    /// When memory pressure is low, the output is `min_storage_bytes`; when memory pressure is moderate, high or critical,
+    /// The output is determined by the current memory pressure level and the user-configured `min_spill_size` option.
+    /// When memory pressure is low, the output is `min_spill_size`; when memory pressure is moderate, high or critical,
     /// the output is `0`, meaning all batches are spilled to storage.
     ///
     /// # Returns
@@ -1239,55 +1639,56 @@ impl Runtime {
             if inner.memory_pressure() >= MemoryPressure::Moderate {
                 Some(0)
             } else {
-                Some(storage.options.min_storage_bytes.unwrap_or({
-                    // This reduces the files stored on disk to a reasonable number.
-
-                    10 * 1024 * 1024
-                }))
+                Some(
+                    storage
+                        .options
+                        .min_spill_size
+                        .map(ConfigSize::as_usize)
+                        // This reduces the files stored on disk to a reasonable number.
+                        .unwrap_or(10 * 1024 * 1024),
+                )
             }
         })
     }
 
     /// Returns the minimum number of bytes in a batch inserted into a spine by a foreground worker to spill it to storage.
     ///
-    /// The output is determined by the current memory pressure level and the user-configured `min_storage_bytes` option.
-    /// When memory pressure is low the output is `usize::MAX`, when memory pressure is moderate, the output is `min_storage_bytes`,
+    /// The output is determined by the current memory pressure level and the user-configured `min_spill_size` option.
+    /// When memory pressure is low the output is `usize::MAX`, when memory pressure is moderate, the output is `min_spill_size`,
     /// when memory pressure is high or critical, the output is `0`, meaning all batches are spilled to storage.
     ///
     /// # Returns
     ///
-    /// - `None` - if this thread doesn't have a Runtime or if it doesn't have storage configured.
+    /// - `None` - if this `Runtime` doesn't have storage configured.
     /// - `Some(0)` - spill all batches to storage.
     /// - `Some(N)` - spill batches with size >= N to storage.
-    pub fn min_insert_storage_bytes() -> Option<usize> {
-        RUNTIME.with(|rt| {
-            let rt = rt.borrow();
-            let inner = rt.as_ref()?.inner();
-            let storage = inner.storage.as_ref()?;
+    pub fn min_insert_storage_bytes(&self) -> Option<usize> {
+        let inner = &self.0;
+        let storage = inner.storage.as_ref()?;
 
-            if inner.memory_pressure() >= MemoryPressure::High {
-                Some(0)
-            } else if inner.memory_pressure() >= MemoryPressure::Moderate {
-                // Moderate pressure: spill large batches to storage in the foreground; the merger will take care of the rest.
-                Some(
-                    storage
-                        .options
-                        .min_storage_bytes
-                        .unwrap_or(10 * 1024 * 1024),
-                )
-            } else {
-                // When there is no memory pressure, we leave it to the merger to write the batches to storage
-                // eventually.
-                Some(usize::MAX)
-            }
-        })
+        if inner.memory_pressure() >= MemoryPressure::High {
+            Some(0)
+        } else if inner.memory_pressure() >= MemoryPressure::Moderate {
+            // Moderate pressure: spill large batches to storage in the foreground; the merger will take care of the rest.
+            Some(
+                storage
+                    .options
+                    .min_spill_size
+                    .map(ConfigSize::as_usize)
+                    .unwrap_or(10 * 1024 * 1024),
+            )
+        } else {
+            // When there is no memory pressure, we leave it to the merger to write the batches to storage
+            // eventually.
+            Some(usize::MAX)
+        }
     }
 
     /// Returns the minimum number of bytes in a transient batch exchanged between DBSP operators during a step of the
     /// circuit to spill it to storage.
     ///
-    /// The output is determined by the current memory pressure level and the user-configured `min_step_storage_bytes` option.
-    /// When memory pressure is below critical, the output is `min_step_storage_bytes`, when memory pressure is critical,
+    /// The output is determined by the current memory pressure level and the user-configured `min_step_spill_size` option.
+    /// When memory pressure is below critical, the output is `min_step_spill_size`, when memory pressure is critical,
     /// the output is `0`, meaning every batch that holds anything is spilled to storage.
     ///
     /// # Returns
@@ -1304,7 +1705,13 @@ impl Runtime {
             if inner.memory_pressure() >= MemoryPressure::Critical {
                 Some(0)
             } else {
-                Some(storage.options.min_step_storage_bytes.unwrap_or(usize::MAX))
+                Some(
+                    storage
+                        .options
+                        .min_step_spill_size
+                        .map(ConfigSize::as_usize)
+                        .unwrap_or(usize::MAX),
+                )
             }
         })
     }
@@ -1318,16 +1725,38 @@ impl Runtime {
             .unwrap()
             .options
             .clone();
-        let compression = options.compression;
-        let compression = match compression {
-            StorageCompression::Default | StorageCompression::Snappy => Some(Compression::Snappy),
-            StorageCompression::None => None,
-            StorageCompression::Lz4 => Some(Compression::Lz4),
-            StorageCompression::Zstd => Some(Compression::Zstd),
-        };
         Parameters::default()
-            .with_compression(compression)
+            .with_compression(Self::file_compression(options.compression))
             .with_compression_level(options.compression_level)
+    }
+
+    /// The parameters a layer file writer takes for a batch laid out as
+    /// `layout` asks.
+    ///
+    /// # Arguments
+    ///
+    /// * `layout` - what the batch being written asks of its file.
+    ///
+    /// # Returns
+    ///
+    /// The writer's defaults with `layout` applied, which for a batch that asks nothing
+    /// are the defaults themselves.
+    pub fn file_writer_parameters_for(layout: BatchLayout) -> Parameters {
+        let parameters = Self::file_writer_parameters();
+        match layout.key_block_bytes {
+            Some(bytes) => parameters.with_min_key_data_block(bytes),
+            None => parameters,
+        }
+    }
+
+    /// Maps the configured storage compression to the file-format algorithm.
+    fn file_compression(compression: StorageCompression) -> Option<Compression> {
+        match compression {
+            StorageCompression::Snappy => Some(Compression::Snappy),
+            StorageCompression::None => None,
+            StorageCompression::Default | StorageCompression::Lz4 => Some(Compression::Lz4),
+            StorageCompression::Zstd => Some(Compression::Zstd),
+        }
     }
 
     fn inner(&self) -> &RuntimeInner {
@@ -1343,6 +1772,29 @@ impl Runtime {
             rt.borrow()
                 .as_ref()
                 .map_or(1, |runtime| runtime.layout().n_workers())
+        })
+    }
+
+    /// Returns the number of hosts in the runtime's [`Layout`].
+    ///
+    /// If this thread is not in a [Runtime], returns 1.
+    pub fn num_hosts() -> usize {
+        RUNTIME.with(|rt| {
+            rt.borrow()
+                .as_ref()
+                .map_or(1, |runtime| runtime.layout().n_hosts())
+        })
+    }
+
+    /// Returns the 0-based index of this thread's host in the runtime's
+    /// [`Layout`].
+    ///
+    /// If this thread is not in a [Runtime], returns 0.
+    pub fn host_index() -> usize {
+        RUNTIME.with(|rt| {
+            rt.borrow()
+                .as_ref()
+                .map_or(0, |runtime| runtime.layout().local_host_idx())
         })
     }
 
@@ -1428,16 +1880,39 @@ impl Runtime {
     fn panic(&self, panic_info: &PanicHookInfo) {
         let local_worker_offset = Self::local_worker_offset();
         let Some(thread_type) = current_thread_type() else {
-            // We only install panic hooks on foreground and background threads,
-            // so this shouldn't happen, but we cannot panic here.
-            error!("panic hook called outside of a runtime or on an aux thread");
+            // The panic hook is process-wide, so it also runs on aux and helper
+            // threads, which have `RUNTIME` but no worker slot.  Their owners
+            // report the panic through the thread's `JoinHandle`.
+            debug!("panic on a runtime thread that is not a worker");
             return;
         };
         let panic_info = WorkerPanicInfo::new(panic_info);
         let _ = self.inner().panic_info[local_worker_offset][thread_type]
             .write()
             .map(|mut guard| *guard = Some(panic_info));
-        self.inner().panicked.store(true, Ordering::Release);
+        self.inner().panic_signal.raise();
+    }
+
+    /// Records the panic of a task that works for this runtime outside its
+    /// threads, and raises the panic signal, so that the runtime's handle
+    /// fails instead of waiting for work that the task left undone.
+    ///
+    /// The panic hook records only panics on the runtime's own threads, so a
+    /// task on a shared Tokio runtime, such as one that receives exchange
+    /// messages from another host, must catch its panic and report it here.
+    /// The panic counts as one of the first local worker's background thread,
+    /// unless that thread has already panicked.
+    ///
+    /// # Arguments
+    ///
+    /// * `task` - what the task was doing, for the panic message.
+    /// * `payload` - the payload of the task's panic.
+    pub(crate) fn report_task_panic(&self, task: &str, payload: &(dyn Any + Send)) {
+        let panic_info = WorkerPanicInfo::from_task_panic(task, payload);
+        if let Ok(mut guard) = self.inner().panic_info[0][ThreadType::Background].write() {
+            guard.get_or_insert(panic_info);
+        }
+        self.inner().panic_signal.raise();
     }
 
     /// Handle to the tokio merger runtime associated with this DBSP runtime.
@@ -1463,11 +1938,82 @@ impl Runtime {
         self.inner().exchange_listener.lock().unwrap().take()
     }
 
+    /// Returns the exchange TLS configuration from [CircuitConfig], if any.
+    ///
+    /// [CircuitConfig]: crate::circuit::dbsp_handle::CircuitConfig
+    pub(crate) fn exchange_tls(&self) -> Option<ExchangeTls> {
+        self.inner().exchange_tls.clone()
+    }
+
+    /// Returns the UUID that identifies this run of a multihost circuit to its
+    /// hosts (see [CircuitConfig::exchange_uuid]).
+    pub fn exchange_uuid(&self) -> Uuid {
+        self.inner().exchange_uuid
+    }
+
     /// Returns [DevTweaks] for this `Runtime`.
     ///
     /// Use [Runtime::with_dev_tweaks] if there's not a `Runtime` handy already.
     pub fn dev_tweaks(&self) -> &DevTweaks {
         &self.inner().dev_tweaks
+    }
+}
+
+/// Buffer cache for threads that have no worker's cache.
+///
+/// This cache is shared by all auxiliary threads in the runtime.  In
+/// particular, output connector threads use it to maintain their output
+/// buffers.
+///
+/// FIXME: We may need a tunable strategy for aux threads. We cannot simply give
+/// each of them the same cache as DBSP worker threads, as there can be dozens
+/// of aux threads (currently one per output connector), which do not
+/// necessarily need a large cache. OTOH, sharing the same cache across all of
+/// them may potentially cause performance issues.
+pub(crate) static AUXILIARY_CACHE: LazyLock<Arc<BufferCache>> =
+    LazyLock::new(|| Arc::new(BufferCache::new(1024 * 1024 * 256)));
+
+/// A guard returned by [Runtime::enter].
+///
+/// Dropping the guard takes the thread out of the runtime, so it must be kept
+/// for as long as the thread uses the runtime.
+#[must_use = "the thread leaves the runtime as soon as the guard is dropped"]
+pub struct RuntimeGuard {
+    /// Set to true if `with_private_cache` was used.
+    has_private_cache: bool,
+    /// Make this type `!Send` and `!Sync`.
+    _phantom: PhantomData<*const ()>,
+}
+
+impl RuntimeGuard {
+    fn new() -> Self {
+        Self {
+            has_private_cache: false,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Installs a thread-local buffer cache of `max_cost` size.  The buffer
+    /// cache will be uninstalled when the guard is dropped.
+    pub fn with_private_cache(mut self, max_cost: usize) -> Self {
+        assert!(!self.has_private_cache);
+        BUFFER_CACHE.set(Some(Arc::new(BufferCache::new(max_cost))));
+        self.has_private_cache = true;
+        self
+    }
+}
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        RUNTIME.with(|rt| {
+            let mut runtime = rt.borrow_mut();
+            debug_assert!(runtime.is_some());
+            *runtime = None;
+        });
+
+        if self.has_private_cache {
+            BUFFER_CACHE.set(None);
+        }
     }
 }
 
@@ -1703,7 +2249,13 @@ impl RuntimeHandle {
 
     /// Returns true if any worker has panicked.
     pub fn panicked(&self) -> bool {
-        self.runtime.inner().panicked.load(Ordering::Acquire)
+        self.runtime.inner().panic_signal.is_raised()
+    }
+
+    /// Returns a receiver that becomes ready, as disconnected, once any
+    /// runtime thread has panicked.
+    pub(crate) fn panic_receiver(&self) -> Receiver<()> {
+        self.runtime.inner().panic_signal.receiver()
     }
 }
 
@@ -1812,6 +2364,7 @@ pub(crate) mod tests {
         dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy},
     };
     use feldera_types::memory_pressure::MemoryPressure;
+    use feldera_types::size::ConfigSize;
     use std::{
         cell::RefCell,
         rc::Rc,
@@ -1822,6 +2375,26 @@ pub(crate) mod tests {
         thread::sleep,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn file_compression_mapping() {
+        use crate::storage::file::format::Compression;
+        use feldera_types::config::StorageCompression;
+
+        for (configured, expected) in [
+            (StorageCompression::Default, Some(Compression::Lz4)),
+            (StorageCompression::None, None),
+            (StorageCompression::Snappy, Some(Compression::Snappy)),
+            (StorageCompression::Lz4, Some(Compression::Lz4)),
+            (StorageCompression::Zstd, Some(Compression::Zstd)),
+        ] {
+            assert_eq!(
+                Runtime::file_compression(configured),
+                expected,
+                "{configured:?}"
+            );
+        }
+    }
 
     struct TestCacheEntry(usize);
 
@@ -1834,10 +2407,22 @@ pub(crate) mod tests {
     // Serialize all tests that use MOCK_PROCESS_RSS_BYTES so they don't race with each other.
     static MOCK_RSS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-    fn set_mock_process_rss_bytes(bytes: u64) {
+    /// Changes the pinned process size. Call it only inside
+    /// [`with_mock_process_rss`], which holds the lock and clears it after.
+    pub(crate) fn set_mock_process_rss_bytes(bytes: u64) {
         // Safety: We assume that only DBSP code accesses the environment variables.
         unsafe {
             std::env::set_var("MOCK_PROCESS_RSS_BYTES", bytes.to_string());
+        }
+    }
+
+    fn set_mock_available_memory_bytes(bytes: Option<u64>) {
+        // Safety: We assume that only DBSP code accesses the environment variables.
+        unsafe {
+            match bytes {
+                Some(bytes) => std::env::set_var("MOCK_AVAILABLE_MEMORY_BYTES", bytes.to_string()),
+                None => std::env::remove_var("MOCK_AVAILABLE_MEMORY_BYTES"),
+            }
         }
     }
 
@@ -1848,6 +2433,7 @@ pub(crate) mod tests {
             // Safety: We assume that only DBSP code accesses the environment variables.
             unsafe {
                 std::env::remove_var("MOCK_PROCESS_RSS_BYTES");
+                std::env::remove_var("MOCK_AVAILABLE_MEMORY_BYTES");
             }
         }
     }
@@ -1863,18 +2449,24 @@ pub(crate) mod tests {
 
     fn query_runtime_memory_state(runtime: &Runtime) -> (MemoryPressure, usize, usize, usize) {
         let (sender, receiver) = std::sync::mpsc::channel();
-        runtime.spawn_aux_thread(
-            "memory-pressure-test-query",
-            super::Parker::new(),
-            move |_parker| {
-                let _ = sender.send((
-                    Runtime::memory_pressure().expect("query thread should run inside runtime"),
-                    Runtime::min_merge_storage_bytes().expect("runtime has storage configured"),
-                    Runtime::min_insert_storage_bytes().expect("runtime has storage configured"),
-                    Runtime::min_step_storage_bytes().expect("runtime has storage configured"),
-                ));
-            },
-        );
+        runtime
+            .spawn_aux_thread(
+                "memory-pressure-test-query",
+                super::Parker::new(),
+                move |_parker| {
+                    let runtime =
+                        Runtime::runtime().expect("query thread should run inside runtime");
+                    let _ = sender.send((
+                        Runtime::memory_pressure().expect("query thread should run inside runtime"),
+                        Runtime::min_merge_storage_bytes().expect("runtime has storage configured"),
+                        runtime
+                            .min_insert_storage_bytes()
+                            .expect("runtime has storage configured"),
+                        Runtime::min_step_storage_bytes().expect("runtime has storage configured"),
+                    ));
+                },
+            )
+            .unwrap();
         receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("failed to query memory state from runtime thread")
@@ -2107,7 +2699,7 @@ pub(crate) mod tests {
                 cache: StorageCacheConfig::default(),
             },
             StorageOptions {
-                cache_mib: Some(8),
+                cache_size: Some(ConfigSize::from_mib(8)),
                 ..StorageOptions::default()
             },
         )
@@ -2141,7 +2733,7 @@ pub(crate) mod tests {
                 cache: StorageCacheConfig::default(),
             },
             StorageOptions {
-                cache_mib: Some(8),
+                cache_size: Some(ConfigSize::from_mib(8)),
                 ..StorageOptions::default()
             },
         )
@@ -2298,9 +2890,11 @@ pub(crate) mod tests {
 
         // Blocks for the helper's answer, the way an output endpoint blocks
         // for its connector's worker threads.
-        runtime.spawn_aux_thread("waits-on-helper", Parker::new(), move |_parker| {
-            let _ = helper_finished.recv();
-        });
+        runtime
+            .spawn_aux_thread("waits-on-helper", Parker::new(), move |_parker| {
+                let _ = helper_finished.recv();
+            })
+            .unwrap();
 
         // Kill from a thread of its own, so that a regression fails this test
         // rather than hanging the whole run.
@@ -2359,7 +2953,182 @@ pub(crate) mod tests {
         hruntime.kill().unwrap();
     }
 
-    // Test the memory pressure thresholds and how merger threads behave under different memory pressure levels.
+    /// Waits for the runtime's memory limit and memory pressure to reach the
+    /// expected values.
+    fn wait_for_max_rss(runtime: &Runtime, max_rss: Option<u64>, pressure: MemoryPressure) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runtime.max_rss_bytes() != max_rss || runtime.current_memory_pressure() != pressure {
+            assert!(
+                Instant::now() < deadline,
+                "expected memory limit {max_rss:?} and pressure {pressure:?}, got {:?} and {:?}",
+                runtime.max_rss_bytes(),
+                runtime.current_memory_pressure()
+            );
+            sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The memory limit tracks the memory available to the process, for
+    /// example when the container's memory limit changes at runtime.
+    #[test]
+    fn max_rss_follows_available_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
+        let _clear_mock_rss = MockRssVarGuard;
+        set_mock_process_rss_bytes(4 * GIB);
+
+        let config = CircuitConfig::with_workers(1).with_max_rss_bytes(Some(10 * GIB));
+        let (circuit, _input_handle) =
+            Runtime::init_circuit(config, |circuit| Ok(circuit.add_input_zset::<u64>().1)).unwrap();
+        let runtime = circuit.runtime();
+        wait_for_max_rss(runtime, Some(10 * GIB), MemoryPressure::Low);
+
+        // Available memory drops below the configured limit and becomes the
+        // new limit. Using 4 GiB out of 4.3 GiB is high pressure.
+        set_mock_available_memory_bytes(Some(43 * GIB / 10));
+        wait_for_max_rss(runtime, Some(43 * GIB / 10), MemoryPressure::High);
+
+        // Available memory rises above the configured limit, so the
+        // configured limit applies again.
+        set_mock_available_memory_bytes(Some(20 * GIB));
+        wait_for_max_rss(runtime, Some(10 * GIB), MemoryPressure::Low);
+    }
+
+    /// With no configured limit, the memory available to the process becomes
+    /// the limit.
+    #[test]
+    fn max_rss_defaults_to_available_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
+        let _clear_mock_rss = MockRssVarGuard;
+        set_mock_process_rss_bytes(4 * GIB);
+
+        let config = CircuitConfig::with_workers(1);
+        let (circuit, _input_handle) =
+            Runtime::init_circuit(config, |circuit| Ok(circuit.add_input_zset::<u64>().1)).unwrap();
+        let runtime = circuit.runtime();
+        wait_for_max_rss(runtime, None, MemoryPressure::Low);
+
+        set_mock_available_memory_bytes(Some(43 * GIB / 10));
+        wait_for_max_rss(runtime, Some(43 * GIB / 10), MemoryPressure::High);
+    }
+
+    /// Memory reserved outside the circuit comes out of the budget, whether the
+    /// budget is the configured limit or the available memory.
+    #[test]
+    fn max_rss_excludes_reserved_memory() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
+        let _clear_mock_rss = MockRssVarGuard;
+        set_mock_process_rss_bytes(GIB / 10);
+        set_mock_available_memory_bytes(Some(20 * GIB));
+
+        // A 10 GiB budget with 2 GiB reserved leaves 8 GiB for the circuit.
+        let config = CircuitConfig::with_workers(1)
+            .with_max_rss_bytes(Some(10 * GIB))
+            .with_reserved_memory_bytes(2 * GIB);
+        let (circuit, _input_handle) =
+            Runtime::init_circuit(config, |circuit| Ok(circuit.add_input_zset::<u64>().1)).unwrap();
+        let runtime = circuit.runtime();
+        wait_for_max_rss(runtime, Some(8 * GIB), MemoryPressure::Low);
+
+        // The container shrinks to 6 GiB, and the 2 GiB stay reserved.
+        set_mock_available_memory_bytes(Some(6 * GIB));
+        wait_for_max_rss(runtime, Some(4 * GIB), MemoryPressure::Low);
+
+        // The container shrinks below the reservation. The reservation takes
+        // at most half, so the circuit keeps a limit and pressure stays low.
+        set_mock_available_memory_bytes(Some(GIB));
+        wait_for_max_rss(runtime, Some(GIB / 2), MemoryPressure::Low);
+
+        // The same holds for a configured budget below the reservation.
+        set_mock_available_memory_bytes(Some(20 * GIB));
+        runtime.set_memory_limit(Some(GIB), None);
+        assert_eq!(runtime.max_rss_bytes(), Some(GIB / 2));
+    }
+
+    /// A budget set while the circuit runs changes the limit at once, but only
+    /// as far as the available memory.
+    #[test]
+    fn max_rss_follows_budget_changes() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
+        let _clear_mock_rss = MockRssVarGuard;
+        set_mock_process_rss_bytes(GIB);
+        set_mock_available_memory_bytes(Some(8 * GIB));
+
+        let config = CircuitConfig::with_workers(1).with_max_rss_bytes(Some(6 * GIB));
+        let (circuit, _input_handle) =
+            Runtime::init_circuit(config, |circuit| Ok(circuit.add_input_zset::<u64>().1)).unwrap();
+        let runtime = circuit.runtime();
+        wait_for_max_rss(runtime, Some(6 * GIB), MemoryPressure::Low);
+
+        // A smaller budget changes the limit before `set_memory_limit`
+        // returns. 1 GiB of 1.1 GiB is high pressure.
+        runtime.set_memory_limit(Some(GIB + GIB / 10), None);
+        assert_eq!(runtime.max_rss_bytes(), Some(GIB + GIB / 10));
+        wait_for_max_rss(runtime, Some(GIB + GIB / 10), MemoryPressure::High);
+
+        // A budget larger than the container waits until the container grows.
+        runtime.set_memory_limit(Some(12 * GIB), None);
+        wait_for_max_rss(runtime, Some(8 * GIB), MemoryPressure::Low);
+        set_mock_available_memory_bytes(Some(16 * GIB));
+        wait_for_max_rss(runtime, Some(12 * GIB), MemoryPressure::Low);
+
+        // Without a budget, the available memory is the limit.
+        runtime.set_memory_limit(None, None);
+        wait_for_max_rss(runtime, Some(16 * GIB), MemoryPressure::Low);
+    }
+
+    /// A container limit given to `set_memory_limit` waits in the RSS monitor's
+    /// page cache check until the cgroup's limit is at most that limit.
+    #[test]
+    fn page_cache_check_waits_for_the_container_limit() {
+        use crate::storage::page_cache::tests::write_cgroup;
+        use feldera_observability::system::Cgroup;
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+
+        let _mock_guard = MOCK_RSS_LOCK.lock().unwrap();
+        let _clear_mock_rss = MockRssVarGuard;
+        set_mock_process_rss_bytes(GIB);
+        set_mock_available_memory_bytes(Some(8 * GIB));
+
+        let (circuit, _input_handle) =
+            Runtime::init_circuit(CircuitConfig::with_workers(1), |circuit| {
+                Ok(circuit.add_input_zset::<u64>().1)
+            })
+            .unwrap();
+        let inner = circuit.runtime().inner();
+        let cgroup_dir = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let cgroup = Cgroup::at(cgroup_dir.path().to_path_buf());
+        let waiting = || inner.memory_limit().page_cache.is_some();
+
+        // A resize down waits while the cgroup keeps the old limit.
+        circuit.runtime().set_memory_limit(None, Some(4 * GIB));
+        write_cgroup(cgroup_dir.path(), 8 * GIB, GIB, 0);
+        inner.check_page_cache(&cgroup, storage.path());
+        assert!(waiting());
+
+        // The kubelet applied the limit.
+        write_cgroup(cgroup_dir.path(), 4 * GIB, GIB, 0);
+        inner.check_page_cache(&cgroup, storage.path());
+        assert!(!waiting());
+
+        // A resize up has nothing to wait for.
+        circuit.runtime().set_memory_limit(None, Some(16 * GIB));
+        assert!(waiting());
+        inner.check_page_cache(&cgroup, storage.path());
+        assert!(!waiting());
+    }
+
+    /// Test the memory pressure thresholds and how merger threads behave
+    /// under different memory pressure levels.
     #[test]
     fn memory_pressure_thresholds_and_spill_behavior() {
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -2395,7 +3164,7 @@ pub(crate) mod tests {
             query_runtime_memory_state(circuit.runtime());
         assert_eq!(pressure, MemoryPressure::Low);
 
-        // Verify the spill thresholds: at low pressure, merge threshold is set to the user-configured `min_storage_bytes`,
+        // Verify the spill thresholds: at low pressure, merge threshold is set to the user-configured `min_spill_size`,
         // insert threshold is set to `usize::MAX`, and step threshold is set to `usize::MAX`.
         assert_eq!(min_merge, TEN_MIB);
         assert_eq!(min_insert, usize::MAX);
@@ -2454,5 +3223,82 @@ pub(crate) mod tests {
         assert_eq!(min_step, 0);
 
         circuit.kill().unwrap();
+    }
+
+    /// A thread-local destructor can drop a file-backed batch after the
+    /// thread's own buffer cache is gone, for example when a thread calls
+    /// `std::process::exit`.  Looking up the buffer cache to evict the file
+    /// must not panic then: a panic in a thread-local destructor aborts the
+    /// process.
+    #[test]
+    fn buffer_cache_during_thread_local_destruction() {
+        struct LooksUpBufferCacheOnDrop;
+        impl Drop for LooksUpBufferCacheOnDrop {
+            fn drop(&mut self) {
+                let _ = Runtime::buffer_cache();
+            }
+        }
+        thread_local! {
+            static LATE: RefCell<Option<LooksUpBufferCacheOnDrop>> = const { RefCell::new(None) };
+        }
+
+        std::thread::spawn(|| {
+            // Thread-local destructors run in the reverse order of first
+            // use, so `LATE`, used first, is destroyed after the buffer cache.
+            LATE.with(|late| *late.borrow_mut() = Some(LooksUpBufferCacheOnDrop));
+            assert!(Runtime::buffer_cache().is_some());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The same holds for a value that blocks on storage while it drops, which
+    /// charges the time to the thread's runtime idle accumulator.
+    #[test]
+    fn blocking_for_during_thread_local_destruction() {
+        use crate::profile::{BlockingFor, ParkReason};
+
+        struct BlocksOnDrop;
+        impl Drop for BlocksOnDrop {
+            fn drop(&mut self) {
+                let _ = Runtime::buffer_cache();
+                let _blocked = BlockingFor::new(ParkReason::StorageMetadata);
+            }
+        }
+        thread_local! {
+            static LATE: RefCell<Option<BlocksOnDrop>> = const { RefCell::new(None) };
+        }
+
+        std::thread::spawn(|| {
+            LATE.with(|late| *late.borrow_mut() = Some(BlocksOnDrop));
+            assert!(Runtime::buffer_cache().is_some());
+            // Any file read on this thread uses the idle accumulator after
+            // `LATE`, so it is destroyed first.
+            let _blocked = BlockingFor::new(ParkReason::StorageRead);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Evicting a dropped file from the buffer cache reads the runtime's dev
+    /// tweaks, which must not panic after the runtime thread-local is gone.
+    #[test]
+    fn dev_tweaks_during_thread_local_destruction() {
+        struct ReadsDevTweaksOnDrop;
+        impl Drop for ReadsDevTweaksOnDrop {
+            fn drop(&mut self) {
+                Runtime::with_dev_tweaks(|_| ());
+            }
+        }
+        thread_local! {
+            static LATE: RefCell<Option<ReadsDevTweaksOnDrop>> = const { RefCell::new(None) };
+        }
+
+        std::thread::spawn(|| {
+            LATE.with(|late| *late.borrow_mut() = Some(ReadsDevTweaksOnDrop));
+            Runtime::with_dev_tweaks(|_| ());
+        })
+        .join()
+        .unwrap();
     }
 }

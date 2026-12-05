@@ -1,7 +1,11 @@
 <script lang="ts">
+  import AppHeader from '#lib/components/layout/AppHeader.svelte'
   import { page } from '$app/state'
-  import AppHeader from '$lib/components/layout/AppHeader.svelte'
 </script>
+
+<svelte:head>
+  <title>Error | Feldera</title>
+</svelte:head>
 
 <AppHeader></AppHeader>
 

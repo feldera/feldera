@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { humanSize } from 'common-lib/string'
+  import { tuple } from 'common-lib/tuple'
+  import { getThemeColor } from 'common-ui'
   import type { EChartsOption } from 'echarts'
   import { LineChart } from 'echarts/charts'
   import {
@@ -11,23 +14,18 @@
   import { CanvasRenderer } from 'echarts/renderers'
   import type { ECMouseEvent } from 'svelte-echarts'
   import { Chart } from 'svelte-echarts'
-  import { ServerDate } from '$lib/compositions/serverTime'
-  import { getThemeColor } from '$lib/functions/common/color'
-  import { humanSize } from '$lib/functions/common/string'
-  import { tuple } from '$lib/functions/common/tuple'
-  import { timeSeriesAxisMax } from '$lib/functions/pipelineMetrics'
-  import type { Pipeline } from '$lib/services/pipelineManager'
-  import type { TimeSeriesEntry } from '$lib/types/pipelineManager'
-  import type { Snippet } from '$lib/types/svelte'
+  import { resourceSizeBytes, timeSeriesAxisMax } from '#lib/functions/pipelineMetrics.ts'
+  import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
+  import type { TimeSeriesEntry } from '#lib/types/pipelineManager.ts'
+  import type { Snippet } from '#lib/types/svelte.ts'
 
   const {
     pipeline,
     metrics,
-    refetchMs,
     keepMs,
     headerAction
   }: {
-    pipeline: { current: Pipeline }
+    pipeline: { current: ExtendedPipeline }
     metrics: TimeSeriesEntry[]
     refetchMs: number
     keepMs: number
@@ -42,7 +40,8 @@
     TooltipComponent
   ])
 
-  const pipelineName = $derived(pipeline.current.name)
+  // Key the chart by id, so a rename does not recreate the chart
+  const pipelineId = $derived(pipeline.current.id)
 
   // Anchor the time axis to the newest sample's timestamp rather than to the
   // client clock.
@@ -52,11 +51,11 @@
   const yMaxStep = $derived(2 ** Math.ceil(Math.log2(valueMax * 1.25)))
   const yMax = $derived(valueMax !== 0 ? yMaxStep : 1024 * 2048)
   const yMin = 0
-  const maxStorageMb = $derived(
-    pipeline.current.runtimeConfig?.resources?.storage_mb_max ?? undefined
+  const maxStorageBytes = $derived(
+    resourceSizeBytes(pipeline.current.runtimeConfig?.resources, 'storage_max', 'storage_mb_max')
   )
 
-  const primaryColor = getThemeColor('--color-primary-500').format('hex')
+  const primaryColor = getThemeColor('--color-chart-line').format('hex')
 
   let ref: EChartsType | undefined = $state()
 
@@ -94,9 +93,9 @@
       series: [
         {
           markline: {
-            data: maxStorageMb
+            data: maxStorageBytes
               ? [
-                  { yAxis: maxStorageMb * 1000 * 1000, lineStyle: { color: 'red', cap: 'square' } } // example 1
+                  { yAxis: maxStorageBytes, lineStyle: { color: 'red', cap: 'square' } } // example 1
                 ]
               : []
           }
@@ -106,23 +105,31 @@
   })
 
   const options: EChartsOption = {
+    // No animation: each new sample redraws the chart in place instead of sliding it.
+    animation: false,
     animationDuration: 0,
     animationDurationUpdate: 0,
     animationEasingUpdate: 'linear' as const,
+    // 8px from the card's edges; the axis labels are fitted inside that box rather than given
+    // fixed gutters, so they sit 8px from the edge too. The title's own 8px sits above.
     grid: {
-      top: 10,
-      left: 64,
-      right: 50,
-      bottom: 48
+      top: 0,
+      left: 8,
+      right: 8,
+      bottom: 8,
+      outerBoundsMode: 'same',
+      outerBoundsContain: 'axisLabel'
     },
     xAxis: {
       animationDuration: 0,
-      animationDurationUpdate: refetchMs,
+      animationDurationUpdate: 0,
       type: 'time' as const,
+      // Start on the same window the updates below use, so the first update has nothing to
+      // animate and the line doesn't slide in when the tab opens.
       // svelte-ignore state_referenced_locally
-      min: ServerDate.now() - keepMs - refetchMs,
+      min: xAxisMax - keepMs,
       // svelte-ignore state_referenced_locally
-      max: ServerDate.now() - refetchMs,
+      max: xAxisMax,
       minInterval: 25000,
       maxInterval: 25000,
       axisLabel: {
@@ -161,7 +168,7 @@
     series: [
       {
         animationDuration: 0,
-        animationDurationUpdate: refetchMs,
+        animationDurationUpdate: 0,
         type: 'line' as const,
         // symbol: 'none',
         itemStyle: {
@@ -183,9 +190,9 @@
           emphasis: { disabled: true },
           symbol: ['none', 'none'],
           // svelte-ignore state_referenced_locally
-          data: maxStorageMb
+          data: maxStorageBytes
             ? [
-                { yAxis: maxStorageMb * 1000 * 1000, lineStyle: { color: 'red', cap: 'square' } } // example 1
+                { yAxis: maxStorageBytes, lineStyle: { color: 'red', cap: 'square' } } // example 1
               ]
             : []
         },
@@ -208,16 +215,19 @@
   })
 </script>
 
-<div class="absolute h-full w-full py-4">
-  <div class="flex flex-nowrap items-center justify-between px-4 pb-2">
-    <span>
+<div class="absolute flex h-full w-full flex-col pt-2">
+  <div class="flex flex-nowrap items-center justify-between px-2 pb-2">
+    <span class="text-sm">
       <span class="hidden sm:inline">Used storage:</span>
       <span class="inline sm:hidden">Storage:</span>
       {humanSize(metrics.at(-1)?.s ?? 0)}
     </span>
     {@render headerAction?.()}
   </div>
-  {#key pipelineName}
-    <Chart init={(dom, theme, opts) => (ref = init(dom, theme, opts))} {options} />
-  {/key}
+  <!-- The chart takes only the height left under the title, so its axis labels stay inside the card. -->
+  <div class="min-h-0 flex-1">
+    {#key pipelineId}
+      <Chart init={(dom, theme, opts) => (ref = init(dom, theme, opts))} {options} />
+    {/key}
+  </div>
 </div>

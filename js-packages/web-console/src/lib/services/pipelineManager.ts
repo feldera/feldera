@@ -1,3 +1,5 @@
+import { singleton } from 'common-lib/array'
+import { tuple } from 'common-lib/tuple'
 import {
   addTenantUser as _addTenantUser,
   type CombinedDesiredStatus as _CombinedDesiredStatus,
@@ -65,7 +67,7 @@ import {
   startSamplyProfile,
   type TenantInfo,
   type TenantMember
-} from '$lib/services/manager'
+} from '#lib/services/manager/index.ts'
 
 export type {
   CheckpointActivity,
@@ -83,21 +85,24 @@ export type {
   OutputEndpointStatus,
   Role,
   RuntimeConfig,
+  RustCompilerMessage,
   SqlCompilerMessage
-} from '$lib/services/manager'
+} from '#lib/services/manager/index.ts'
 
 import { match, P } from 'ts-pattern'
-import type { XgressRecord } from '$lib/types/pipelineManager'
+import type { XgressRecord } from '#lib/types/pipelineManager.ts'
 
-export type { ProgramSchema } from '$lib/services/manager'
+export type { ProgramSchema } from '#lib/services/manager/index.ts'
 export type ProgramStatus = _ProgramStatus
 
 import JSONbig from 'true-json-bigint'
-import { singleton } from '$lib/functions/common/array'
-import { tuple } from '$lib/functions/common/tuple'
-import { felderaEndpoint } from '$lib/functions/configs/felderaEndpoint'
-import { applyAuthToRequest, getAuthorizationHeaders, handleAuthResponse } from '$lib/services/auth'
-import { createClient } from '$lib/services/manager/client'
+import { felderaEndpoint } from '#lib/functions/configs/felderaEndpoint.ts'
+import {
+  applyAuthToRequest,
+  getAuthorizationHeaders,
+  handleAuthResponse
+} from '#lib/services/auth.ts'
+import { createClient } from '#lib/services/manager/client/index.ts'
 
 const unauthenticatedClient = createClient({
   bodySerializer: JSONbig.stringify,
@@ -173,25 +178,14 @@ export const consolidatePipelineStatus = (
   desiredStatus: _CombinedDesiredStatus,
   pipelineError: ErrorResponse | null | undefined
 ) => {
+  // The `cause` tells why a stopped pipeline compiles. The `cause` is `'start'` when a
+  // start is scheduled after the compilation, and `'compile'` otherwise.
+  const cause = desiredStatus === 'Stopped' ? ('compile' as const) : ('start' as const)
   const status = match([deploymentStatus, desiredStatus, programStatus])
-    .with(['Stopped', P.any, 'Pending'], () => ({
-      Queued: { cause: desiredStatus === 'Stopped' ? ('compile' as const) : ('upgrade' as const) }
-    }))
-    .with(['Stopped', P.any, 'CompilingSql'], () => ({
-      CompilingSql: {
-        cause: desiredStatus === 'Stopped' ? ('compile' as const) : ('upgrade' as const)
-      }
-    }))
-    .with(['Stopped', P.any, 'SqlCompiled'], () => ({
-      SqlCompiled: {
-        cause: desiredStatus === 'Stopped' ? ('compile' as const) : ('upgrade' as const)
-      }
-    }))
-    .with(['Stopped', P.any, 'CompilingRust'], () => ({
-      CompilingRust: {
-        cause: desiredStatus === 'Stopped' ? ('compile' as const) : ('upgrade' as const)
-      }
-    }))
+    .with(['Stopped', P.any, 'Pending'], () => ({ Queued: { cause } }))
+    .with(['Stopped', P.any, 'CompilingSql'], () => ({ CompilingSql: { cause } }))
+    .with(['Stopped', P.any, 'SqlCompiled'], () => ({ SqlCompiled: { cause } }))
+    .with(['Stopped', P.any, 'CompilingRust'], () => ({ CompilingRust: { cause } }))
     .with(['Stopped', P.any, 'SqlError'], () => 'SqlError' as const)
     .with(['Stopped', P.any, 'RustError'], () => 'RustError' as const)
     .with(['Stopped', P.any, 'SystemError'], () => 'SystemError' as const)
@@ -267,6 +261,7 @@ export const programStatusOf = (status: PipelineStatus) =>
 const toPipelineThumb = (
   pipeline: Omit<ExtendedPipelineDescr, 'program_code' | 'program_error' | 'udf_rust' | 'udf_toml'>
 ) => ({
+  id: pipeline.id,
   name: pipeline.name,
   description: pipeline.description ?? '',
   tags: pipeline.tags ?? [],
@@ -806,21 +801,25 @@ type BlobDownloadHandle = {
 /**
  * Download samply profile with optional progress tracking.
  * @param pipelineName - Name of the pipeline
- * @param latest - If true and profiling is in progress, returns expectedInSeconds instead of the last profile
+ * @param latest - If true, returns expectedInSeconds while profiling is in progress, and null if there is no profile
  * @param onProgress - Optional callback for download progress (bytesDownloaded, bytesTotal)
- * @returns Object with a promise to profile data blob and filename, or expectedInSeconds if in progress, plus cancel function
+ * @returns Object with a promise to profile data blob and filename plus cancel function, expectedInSeconds if in progress, or null if there is no profile
  */
 export const getSamplyProfile = async (
   pipelineName: string,
   latest: boolean,
   onProgress?: (bytesDownloaded: number, bytesTotal: number) => void
-): Promise<BlobDownloadHandle | { expectedInSeconds: number }> => {
+): Promise<BlobDownloadHandle | { expectedInSeconds: number } | null> => {
   const result = getSamplyProfileStream(pipelineName, latest)
   const response = await result.response
 
-  // Check for 204 No Content (profile collection in progress)
+  // 204 No Content: with Retry-After, a profile is in progress; without it, there is no profile
   if (response.status === 204) {
-    const expectedInSeconds = parseInt(response.headers.get('Retry-After') ?? '')
+    const retryAfter = response.headers.get('Retry-After')
+    if (retryAfter === null) {
+      return null
+    }
+    const expectedInSeconds = parseInt(retryAfter)
     if (isNaN(expectedInSeconds)) {
       throw new Error(`Profile collection is in progress, but estimated time is not known`)
     }
@@ -1077,7 +1076,7 @@ export const relationEgressStream = async (
  * of sending the whole log again. Pass the position from the last response, or an empty
  * string the first time. Either way the response reports where it resumed in its
  * `feldera-logs-*` headers and the body holds nothing but log lines. See
- * `$lib/functions/pipelines/logCursor` for how the position is kept.
+ * `#lib/functions/pipelines/logCursor.ts` for how the position is kept.
  */
 export const pipelineLogsStream = async (
   pipelineName: string,

@@ -9,12 +9,17 @@ use actix_web::dev::ServiceRequest;
 use actix_web::http::header;
 use anyhow::{Context, Error as AnyError, Result as AnyResult};
 use clap::Parser;
+use feldera_types::config::ResourceConfig;
+use feldera_types::size::ConfigSize;
 use reqwest::Certificate;
-use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{ResolvesClientCert, WebPkiServerVerifier};
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::ClientCertVerifier;
+use rustls::sign::CertifiedKey;
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
@@ -38,15 +43,22 @@ use tracing::warn;
 /// - `FELDERA_PLATFORM_VERSION_SUFFIX` set by the custom `build.rs` script,
 ///   which is determined using the similarly named environment variable
 ///
-/// ... and whether the `feldera-enterprise` feature is enabled.
+/// ... and whether the `feldera-enterprise` or `feldera-enterprise-dev` feature is enabled.
 fn default_platform_version() -> String {
     let suffix = env!("FELDERA_PLATFORM_VERSION_SUFFIX").to_string();
     let version = env!("CARGO_PKG_VERSION").to_string();
-    if cfg!(feature = "feldera-enterprise") {
+    let enterprise_build = if cfg!(feature = "feldera-enterprise-dev") {
+        Some("enterprise-dev")
+    } else if cfg!(feature = "feldera-enterprise") {
+        Some("enterprise")
+    } else {
+        None
+    };
+    if let Some(enterprise_build) = enterprise_build {
         if suffix.is_empty() {
-            format!("{version}+enterprise")
+            format!("{version}+{enterprise_build}")
         } else {
-            format!("{version}+enterprise.{suffix}")
+            format!("{version}+{enterprise_build}.{suffix}")
         }
     } else if suffix.is_empty() {
         version
@@ -69,6 +81,10 @@ fn default_pg_embed_working_directory() -> String {
         .into_os_string()
         .into_string()
         .unwrap()
+}
+
+fn default_pg_embed_port() -> u16 {
+    8082
 }
 
 /// Default compiler working directory: ~/.feldera/compiler
@@ -117,6 +133,12 @@ fn default_provision_on_login() -> bool {
 /// Default audience claim value for OIDC authentication.
 fn default_auth_audience() -> String {
     "feldera-api".to_string()
+}
+
+/// Default of [`ApiServerConfig::max_json_body_bytes`]: 64 MiB, large enough for big generated
+/// SQL programs.
+fn default_max_json_body_bytes() -> usize {
+    64 * 1024 * 1024
 }
 
 /// Default role for an authenticated user with no explicit tenant membership.
@@ -183,6 +205,9 @@ fn default_dbsp_override_path() -> String {
 fn default_sql_compiler_path() -> String {
     "sql-to-dbsp-compiler/SQL-compiler/target/sql2dbsp-jar-with-dependencies.jar".to_string()
 }
+
+/// The `feldera-udf` release that Gen2 UDFs build against by default.
+const DEFAULT_GEN2_UDF_SDK_VERSION: &str = "0.0.1";
 
 /// Default location of the Rust compilation `Cargo.lock`.
 fn default_compilation_cargo_lock_path() -> String {
@@ -315,7 +340,7 @@ pub struct CommonConfig {
     /// - `runtime_version`: Allows to override the runtime version of a pipeline on the platform.
     /// - `testing`
     /// - `rust_compiler_full_cleanup`: the Rust compiler fully cleans up the target directory if the
-    ///   disk space usage is approaching its limit.
+    ///   disk space usage is approaching its limit, and the one of the Gen-2 UDF workspace too.
     #[arg(verbatim_doc_comment, long, env = "FELDERA_UNSTABLE_FEATURES")]
     pub unstable_features: Option<String>,
 
@@ -372,6 +397,37 @@ pub struct CommonConfig {
     #[arg(long, env = "FELDERA_CA_CERT_PATH")]
     pub private_ca_cert_path: Option<String>,
 
+    /// Path to the TLS x509 client certificate PEM file that the HTTPS clients present for
+    /// mutual TLS (mTLS) to servers that request one: the compiler and runner servers with
+    /// `--require-client-certificates`, and pipelines. Requires `--enable-https`.
+    ///
+    /// The clients read the file again at most once per minute, so a renewed certificate
+    /// takes effect without a restart.
+    #[arg(
+        long,
+        env = "FELDERA_HTTPS_CLIENT_CERT_PATH",
+        requires = "https_client_key_path"
+    )]
+    pub https_client_cert_path: Option<String>,
+
+    /// Path to the TLS key PEM file of `--https-client-cert-path`.
+    #[arg(
+        long,
+        env = "FELDERA_HTTPS_CLIENT_KEY_PATH",
+        requires = "https_client_cert_path"
+    )]
+    pub https_client_key_path: Option<String>,
+
+    /// Whether the control plane services, except the API server, require callers to present
+    /// a client certificate that the private CA (the first certificate of
+    /// `--private-ca-cert-path`) signed, and admit each caller only to its own routes.
+    #[arg(
+        long,
+        default_value_t = false,
+        env = feldera_mtls::REQUIRE_CLIENT_CERTIFICATES_ENV
+    )]
+    pub require_client_certificates: bool,
+
     /// Number of monitor events that are retained for each pipeline.
     #[arg(long, default_value_t = default_pipeline_monitor_events_retention(), env = "FELDERA_PIPELINE_MONITOR_EVENTS_RETENTION")]
     pub pipeline_monitor_events_retention: u32,
@@ -383,6 +439,12 @@ pub struct CommonConfig {
         env = "FELDERA_DISABLE_CLUSTER_MONITOR_RESOURCES"
     )]
     pub disable_cluster_monitor_resources: bool,
+
+    /// Whether pipelines may have Rust UDFs (`udf_rust` and `udf_toml`).
+    /// Rust UDFs and their dependencies compile to native code, allow them
+    /// only when pipeline authors are trusted.
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = true, env = "FELDERA_ALLOW_RUST_UDFS")]
+    pub allow_rust_udfs: bool,
 }
 
 impl CommonConfig {
@@ -452,6 +514,33 @@ impl CommonConfig {
         if let Some(private_ca_cert_path) = self.private_ca_cert_path {
             self.private_ca_cert_path = Some(help_canonicalize_path(&private_ca_cert_path)?);
         }
+        if self.https_client_cert_path.is_some() && !self.enable_https {
+            return Err(AnyError::msg(
+                "--https-client-cert-path requires --enable-https: client certificates are sent only over HTTPS",
+            ));
+        }
+        if self.require_client_certificates && !self.enable_https {
+            return Err(AnyError::msg(
+                "--require-client-certificates requires --enable-https: client certificates are sent only over HTTPS",
+            ));
+        }
+        if self.require_client_certificates && self.private_ca_cert_path.is_none() {
+            return Err(AnyError::msg(
+                "--require-client-certificates requires --private-ca-cert-path, the CA that signs the client certificates",
+            ));
+        }
+        if let Some(https_client_cert_path) = self.https_client_cert_path {
+            self.https_client_cert_path = Some(help_canonicalize_path(&https_client_cert_path)?);
+        }
+        if let Some(https_client_key_path) = self.https_client_key_path {
+            self.https_client_key_path = Some(help_canonicalize_path(&https_client_key_path)?);
+        }
+        if let (Some(cert_path), Some(key_path)) =
+            (&self.https_client_cert_path, &self.https_client_key_path)
+        {
+            read_certified_key(cert_path, key_path)
+                .context("--https-client-cert-path and --https-client-key-path")?;
+        }
         Ok(self)
     }
 
@@ -481,36 +570,170 @@ impl CommonConfig {
         }
     }
 
+    /// Returns the URL scheme for HTTP requests to the other services:
+    /// `https` if HTTPS is enabled, otherwise `http`.
+    pub fn http_scheme(&self) -> &'static str {
+        if self.enable_https { "https" } else { "http" }
+    }
+
+    /// Returns the URL scheme for websocket connections:
+    /// `wss` if HTTPS is enabled, otherwise `ws`.
+    pub fn ws_scheme(&self) -> &'static str {
+        if self.enable_https { "wss" } else { "ws" }
+    }
+
+    /// Returns the URL of `path` on the server at `host:port`. An empty `path` gives the origin only.
+    fn service_url(&self, host: &str, port: u16, path: &str) -> String {
+        let scheme = self.http_scheme();
+        if path.is_empty() {
+            format!("{scheme}://{host}:{port}")
+        } else {
+            format!("{scheme}://{host}:{port}/{path}")
+        }
+    }
+
+    /// Returns the URL of `path` on the API server.
+    pub fn api_url(&self, path: &str) -> String {
+        self.service_url(&self.api_host, self.api_port, path)
+    }
+
+    /// Returns the base URL of the API server and web console at `host`: the origin plus
+    /// the HTTP base path. `base_path` is empty or starts with `/`.
+    pub fn api_base_url(&self, host: &str, base_path: &str) -> String {
+        self.service_url(host, self.api_port, base_path.trim_start_matches('/'))
+    }
+
+    /// Returns the URL of `path` on the compiler server.
+    pub fn compiler_url(&self, path: &str) -> String {
+        self.service_url(&self.compiler_host, self.compiler_port, path)
+    }
+
+    /// Returns the compiler URL that serves the pipeline binary or UDF library with these checksums.
+    pub fn compiler_binary_url(
+        &self,
+        pipeline_id: PipelineId,
+        program_version: Version,
+        source_checksum: &str,
+        integrity_checksum: &str,
+    ) -> String {
+        self.compiler_url(&format!(
+            "binary/{pipeline_id}/{program_version}/{source_checksum}/{integrity_checksum}"
+        ))
+    }
+
+    /// Returns the compiler URL that serves the program info with these checksums.
+    pub fn compiler_program_info_url(
+        &self,
+        pipeline_id: PipelineId,
+        program_version: Version,
+        source_checksum: &str,
+        integrity_checksum: &str,
+    ) -> String {
+        self.compiler_url(&format!(
+            "program_info/{pipeline_id}/{program_version}/{source_checksum}/{integrity_checksum}"
+        ))
+    }
+
+    /// Returns the compiler URL that checks if the compilation artifacts with these checksums exist.
+    pub fn compiler_artifacts_url(
+        &self,
+        pipeline_id: PipelineId,
+        program_version: Version,
+        source_checksum: &str,
+        binary_integrity_checksum: &str,
+        program_info_integrity_checksum: &str,
+    ) -> String {
+        self.compiler_url(&format!(
+            "artifacts/{pipeline_id}/{program_version}/{source_checksum}/{binary_integrity_checksum}/{program_info_integrity_checksum}"
+        ))
+    }
+
+    /// Returns the URL of `path` on the runner server.
+    pub fn runner_url(&self, path: &str) -> String {
+        self.service_url(&self.runner_host, self.runner_port, path)
+    }
+
+    /// Returns the runner URL of the logs of the pipeline. An empty `query_string` adds no `?`.
+    pub fn runner_logs_url(&self, pipeline_id: PipelineId, query_string: &str) -> String {
+        if query_string.is_empty() {
+            self.runner_url(&format!("logs/{pipeline_id}"))
+        } else {
+            self.runner_url(&format!("logs/{pipeline_id}?{query_string}"))
+        }
+    }
+
+    /// Returns the HTTP URL of `endpoint` on the pipeline at `location`.
+    pub fn pipeline_url(&self, location: &str, endpoint: &str, query_string: &str) -> String {
+        format!(
+            "{}://{location}/{endpoint}?{query_string}",
+            self.http_scheme()
+        )
+    }
+
+    /// Returns the websocket URL of `endpoint` on the pipeline at `location`.
+    pub fn pipeline_ws_url(&self, location: &str, endpoint: &str, query_string: &str) -> String {
+        format!(
+            "{}://{location}/{endpoint}?{query_string}",
+            self.ws_scheme()
+        )
+    }
+
     /// Creates the `ServerConfig` for the HTTP servers of the API server, compiler and runner if
     /// HTTPS is enabled. Otherwise, returns `None`.
     pub fn https_server_config(&self) -> Option<rustls::ServerConfig> {
-        if let Some((https_tls_cert_path, https_tls_key_path)) = self.https_config() {
-            // Load in certificate (public)
-            let cert_chain = CertificateDer::pem_file_iter(https_tls_cert_path)
-                .expect("HTTPS TLS certificate should be read")
-                .flatten()
-                .collect();
+        self.https_server_config_with_client_verifier(WebPkiClientVerifier::no_client_auth())
+    }
 
-            // Load in key (private)
-            let key_der = PrivateKeyDer::from_pem_file(https_tls_key_path)
-                .expect("HTTPS TLS key should be read");
-
-            // Server configuration
-            let server_config = rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(cert_chain, key_der)
-                .expect(
-                    "server configuration should be built using the certificate and private key",
-                );
-            feldera_observability::fips::log_rustls_fips_status(
-                "HTTPS server config",
-                server_config.fips(),
-            );
-
-            Some(server_config)
-        } else {
-            None
+    /// Creates the `ServerConfig` of the compiler and runner servers: like
+    /// [`Self::https_server_config`], and with `--require-client-certificates` it also
+    /// verifies client certificates against the private CA.
+    pub(crate) fn internal_https_server_config(&self) -> Option<rustls::ServerConfig> {
+        if !self.require_client_certificates {
+            return self.https_server_config();
         }
+        assert!(
+            self.enable_https,
+            "--require-client-certificates requires --enable-https"
+        );
+        let ca_path = self.private_ca_cert_path.as_ref().expect(
+            "--require-client-certificates requires --private-ca-cert-path, the CA that signs client certificates",
+        );
+        let ca_chain = read_certificate_chain(ca_path)
+            .unwrap_or_else(|e| panic!("private CA certificate: {e:#}"));
+        let verifier = feldera_mtls::client_certificate_verifier(&ca_chain)
+            .unwrap_or_else(|e| panic!("private CA certificate '{ca_path}': {e}"));
+        self.https_server_config_with_client_verifier(verifier)
+    }
+
+    /// Like [`Self::https_server_config`], with `client_verifier` deciding which client
+    /// certificates the server requests and accepts.
+    fn https_server_config_with_client_verifier(
+        &self,
+        client_verifier: Arc<dyn ClientCertVerifier>,
+    ) -> Option<rustls::ServerConfig> {
+        let (https_tls_cert_path, https_tls_key_path) = self.https_config()?;
+
+        // Load in certificate (public)
+        let cert_chain = CertificateDer::pem_file_iter(https_tls_cert_path)
+            .expect("HTTPS TLS certificate should be read")
+            .flatten()
+            .collect();
+
+        // Load in key (private)
+        let key_der =
+            PrivateKeyDer::from_pem_file(https_tls_key_path).expect("HTTPS TLS key should be read");
+
+        // Server configuration
+        let server_config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(cert_chain, key_der)
+            .expect("server configuration should be built using the certificate and private key");
+        feldera_observability::fips::log_rustls_fips_status(
+            "HTTPS server config",
+            server_config.fips(),
+        );
+
+        Some(server_config)
     }
 
     fn ca_cert_paths(&self) -> Vec<&String> {
@@ -545,6 +768,37 @@ impl CommonConfig {
         Ok(roots)
     }
 
+    /// The TLS configuration of [`Self::awc_client`] and [`Self::reqwest_client`]. It trusts
+    /// only the root (last) certificate of each configured CA bundle, and presents the
+    /// `--https-client-cert-path` certificate to servers that request a client certificate.
+    pub(crate) fn https_client_tls_config(&self) -> ClientConfig {
+        let mut root_cert_store = RootCertStore::empty();
+        for path in self.ca_cert_paths() {
+            let cert_chain: Vec<_> = CertificateDer::pem_file_iter(path)
+                .expect("HTTPS TLS certificate should be read")
+                .flatten()
+                .collect();
+            let root_cert = cert_chain
+                .last()
+                .expect("At least one HTTPS TLS certificate should be present")
+                .clone();
+            root_cert_store
+                .add(root_cert)
+                .expect("Root HTTPS TLS certificate should be parsed");
+        }
+        let builder = ClientConfig::builder().with_root_certificates(root_cert_store);
+        let config = match (&self.https_client_cert_path, &self.https_client_key_path) {
+            // `canonicalize` loaded the files at startup, so only their first load can fail.
+            (Some(cert_path), Some(key_path)) => builder.with_client_cert_resolver(
+                ClientCertificateFiles::shared(cert_path, key_path)
+                    .unwrap_or_else(|error| panic!("HTTPS client certificate: {error:#}")),
+            ),
+            _ => builder.with_no_client_auth(),
+        };
+        feldera_observability::fips::log_rustls_fips_status("HTTPS client config", config.fips());
+        config
+    }
+
     /// Creates `awc` client.
     ///
     /// - If HTTPS is enabled for Feldera HTTP servers, the client will only have our root HTTPS
@@ -573,27 +827,6 @@ impl CommonConfig {
     /// - `reqwest` has an HTTPS-only mode.
     pub fn awc_client(&self) -> awc::Client {
         if self.https_config().is_some() {
-            let mut root_cert_store = RootCertStore::empty();
-            for path in self.ca_cert_paths() {
-                let cert_chain: Vec<_> = CertificateDer::pem_file_iter(path)
-                    .expect("HTTPS TLS certificate should be read")
-                    .flatten()
-                    .collect();
-                let root_cert = cert_chain
-                    .last()
-                    .expect("At least one HTTPS TLS certificate should be present")
-                    .clone();
-                root_cert_store
-                    .add(root_cert)
-                    .expect("Root HTTPS TLS certificate should be parsed");
-            }
-            let config = ClientConfig::builder()
-                .with_root_certificates(root_cert_store)
-                .with_no_client_auth();
-            feldera_observability::fips::log_rustls_fips_status(
-                "HTTPS client config",
-                config.fips(),
-            );
             // In the `awc` implementation, the connection is kept open for endpoints that return a
             // streaming response (e.g., `/logs`) when they are half closed. As a workaround,
             // increase the max connections limit to 25'000. This is also the default maximum number
@@ -601,7 +834,7 @@ impl CommonConfig {
             awc::Client::builder()
                 .connector(
                     awc::Connector::new()
-                        .rustls_0_23(Arc::new(config))
+                        .rustls_0_23(Arc::new(self.https_client_tls_config()))
                         .limit(25000),
                 )
                 .finish()
@@ -627,22 +860,11 @@ impl CommonConfig {
     /// See [Self::awc_client].
     pub async fn reqwest_client(&self) -> reqwest::Client {
         if self.https_config().is_some() {
-            let mut builder = reqwest::ClientBuilder::new()
+            reqwest::ClientBuilder::new()
                 .https_only(true) // Only connect to HTTPS
-                .tls_built_in_root_certs(false); // Other TLS certificates are not used
-            for path in self.ca_cert_paths() {
-                let cert_pem = tokio::fs::read_to_string(path)
-                    .await
-                    .expect("HTTPS TLS certificate should be read");
-                let cert_chain = Certificate::from_pem_bundle(cert_pem.as_bytes())
-                    .expect("HTTPS TLS certificate should be readable");
-                let root_cert = cert_chain
-                    .last()
-                    .expect("At least one HTTPS TLS certificate should be present")
-                    .clone();
-                builder = builder.add_root_certificate(root_cert);
-            }
-            builder.build().expect("HTTPS client should be built")
+                .use_preconfigured_tls(self.https_client_tls_config())
+                .build()
+                .expect("HTTPS client should be built")
         } else {
             reqwest::Client::new()
         }
@@ -666,10 +888,107 @@ impl CommonConfig {
             https_tls_cert_path: None,
             https_tls_key_path: None,
             private_ca_cert_path: None,
+            https_client_cert_path: None,
+            https_client_key_path: None,
+            require_client_certificates: false,
             pipeline_monitor_events_retention: 720,
             disable_cluster_monitor_resources: false,
+            allow_rust_udfs: true,
         }
     }
+}
+
+/// How long a TLS client presents a client certificate before it reads the files again.
+const CLIENT_CERTIFICATE_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A client certificate and key that a TLS client presents. The files are read again
+/// after [`CLIENT_CERTIFICATE_RELOAD_INTERVAL`], so a certificate that cert-manager renews in
+/// a mounted secret takes effect without a restart.
+#[derive(Debug)]
+struct ClientCertificateFiles {
+    cert_path: String,
+    key_path: String,
+    loaded: std::sync::Mutex<(std::time::Instant, Arc<CertifiedKey>)>,
+}
+
+/// The client certificate files of each (certificate, key) path pair. Every HTTPS client of
+/// the process shares them, so a client built per request keeps the last certificate that
+/// loaded instead of reading the files again.
+static SHARED_CLIENT_CERTIFICATE_FILES: std::sync::LazyLock<
+    std::sync::Mutex<ClientCertificateFilesByPaths>,
+> = std::sync::LazyLock::new(Default::default);
+
+type ClientCertificateFilesByPaths =
+    std::collections::HashMap<(String, String), Arc<ClientCertificateFiles>>;
+
+impl ClientCertificateFiles {
+    /// The shared files for these paths, loaded on first use.
+    fn shared(cert_path: &str, key_path: &str) -> AnyResult<Arc<Self>> {
+        let mut shared = SHARED_CLIENT_CERTIFICATE_FILES.lock().unwrap();
+        let paths = (cert_path.to_string(), key_path.to_string());
+        if let Some(files) = shared.get(&paths) {
+            return Ok(files.clone());
+        }
+        let files = Arc::new(Self::load(cert_path, key_path)?);
+        shared.insert(paths, files.clone());
+        Ok(files)
+    }
+
+    fn load(cert_path: &str, key_path: &str) -> AnyResult<Self> {
+        let certified_key = read_certified_key(cert_path, key_path)?;
+        Ok(Self {
+            cert_path: cert_path.to_string(),
+            key_path: key_path.to_string(),
+            loaded: std::sync::Mutex::new((std::time::Instant::now(), certified_key)),
+        })
+    }
+}
+
+impl ResolvesClientCert for ClientCertificateFiles {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        let mut loaded = self.loaded.lock().unwrap();
+        if loaded.0.elapsed() >= CLIENT_CERTIFICATE_RELOAD_INTERVAL {
+            loaded.0 = std::time::Instant::now();
+            match read_certified_key(&self.cert_path, &self.key_path) {
+                Ok(certified_key) => loaded.1 = certified_key,
+                Err(error) => warn!("Keeping the previous HTTPS client certificate: {error:#}"),
+            }
+        }
+        Some(loaded.1.clone())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// Reads the certificates of a PEM file, of which there must be at least one.
+fn read_certificate_chain(path: &str) -> AnyResult<Vec<CertificateDer<'static>>> {
+    let cert_chain = CertificateDer::pem_file_iter(path)
+        .with_context(|| format!("reading certificate '{path}'"))?
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("parsing certificate '{path}'"))?;
+    if cert_chain.is_empty() {
+        return Err(AnyError::msg(format!(
+            "certificate file '{path}' holds no certificate"
+        )));
+    }
+    Ok(cert_chain)
+}
+
+/// Reads a certificate chain and its private key from PEM files, and checks that they match.
+fn read_certified_key(cert_path: &str, key_path: &str) -> AnyResult<Arc<CertifiedKey>> {
+    let cert_chain = read_certificate_chain(cert_path)?;
+    let key_der = PrivateKeyDer::from_pem_file(key_path)
+        .with_context(|| format!("reading private key '{key_path}'"))?;
+    let certified_key =
+        CertifiedKey::from_der(cert_chain, key_der, &feldera_mtls::crypto_provider())
+            .with_context(|| format!("loading certificate '{cert_path}' with key '{key_path}'"))?;
+    Ok(Arc::new(certified_key))
 }
 
 /// Embedded Postgres configuration.
@@ -680,6 +999,11 @@ pub struct PgEmbedConfig {
     #[serde(default = "default_pg_embed_working_directory")]
     #[arg(long, default_value_t = default_pg_embed_working_directory())]
     pub pg_embed_working_directory: String,
+
+    /// Port the embedded Postgres instance listens on.
+    #[serde(default = "default_pg_embed_port")]
+    #[arg(long, default_value_t = default_pg_embed_port(), env = "FELDERA_PG_EMBED_PORT")]
+    pub pg_embed_port: u16,
 }
 
 impl PgEmbedConfig {
@@ -996,6 +1320,16 @@ pub struct ApiServerConfig {
 
     /// Allowed origins for CORS configuration. Cannot be used together with
     /// --dev-mode=true.
+    ///
+    /// The API server allows credentialed CORS requests only from the listed
+    /// origins. Without this option, the API server allows CORS requests from
+    /// any origin, but not credentialed ones.
+    ///
+    /// The API server does not use cookies. The web console and API clients
+    /// authenticate with a token in the `Authorization` header, and work
+    /// without this option. Credentialed requests carry cookies or HTTP Basic
+    /// authentication, which only matter for an authenticating proxy in front
+    /// of the API server.
     #[serde(default)]
     #[arg(long)]
     pub allowed_origins: Option<Vec<String>>,
@@ -1190,6 +1524,68 @@ pub struct ApiServerConfig {
     #[serde(default)]
     #[arg(long, default_value = "", env = "FELDERA_HTTP_BASE_PATH")]
     pub http_base_path: String,
+
+    /// Allow a `PATCH` of `deployment_config` to change a running pipeline's CPU, memory,
+    /// storage, and volume attributes class in place, without a restart. Enable only when the
+    /// runner supports it.
+    #[serde(default)]
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = false, env = "FELDERA_ENABLE_PIPELINE_RESIZE")]
+    pub enable_pipeline_resize: bool,
+
+    /// Allow only the storage classes in `--storage-classes` in `resources.storage_class`.
+    /// Set it the same as the runner.
+    #[serde(default)]
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = false, env = "FELDERA_ENABLE_STORAGE_CLASSES_ALLOWLIST")]
+    pub enable_storage_classes_allowlist: bool,
+
+    /// Storage classes allowed when `--enable-storage-classes-allowlist` is set.
+    #[serde(default)]
+    #[arg(long, value_delimiter = ',', env = "FELDERA_STORAGE_CLASSES")]
+    pub storage_classes: Vec<String>,
+
+    /// Allow only the volume attributes classes in `--volume-attributes-classes` in
+    /// `resources.volume_attributes_class`. Set it the same as the runner.
+    #[serde(default)]
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = false, env = "FELDERA_ENABLE_VOLUME_ATTRIBUTES_CLASSES_ALLOWLIST")]
+    pub enable_volume_attributes_classes_allowlist: bool,
+
+    /// Volume attributes classes allowed when `--enable-volume-attributes-classes-allowlist` is
+    /// set.
+    #[serde(default)]
+    #[arg(long, value_delimiter = ',', env = "FELDERA_VOLUME_ATTRIBUTES_CLASSES")]
+    pub volume_attributes_classes: Vec<String>,
+
+    /// Maximum `resources.storage_min` and `resources.storage_max`, in megabytes (M). Unset is
+    /// no maximum. Set it the same as the runner.
+    #[serde(default)]
+    #[arg(long, env = "FELDERA_UPPER_LIMIT_STORAGE_MEGABYTE")]
+    pub upper_limit_storage_megabyte: Option<f64>,
+
+    /// Maximum `resources.memory_min` and `resources.memory_max`, in megabytes (M). Unset is no
+    /// maximum. Set it the same as the runner.
+    #[serde(default)]
+    #[arg(long, env = "FELDERA_UPPER_LIMIT_MEMORY_MEGABYTE")]
+    pub upper_limit_memory_megabyte: Option<f64>,
+
+    /// Whether a pipeline can set both `resources.storage_min` and `resources.storage_max`, which
+    /// turns on storage autoscaling. Unset is not checked. Set it the same as the runner.
+    #[serde(default)]
+    #[arg(long, action = clap::ArgAction::Set, env = "FELDERA_ENABLE_STORAGE_AUTOSCALING")]
+    pub enable_storage_autoscaling: Option<bool>,
+
+    /// Largest JSON request body that the API accepts, in bytes, counted after decompression. It
+    /// applies to every endpoint that takes a JSON body. A larger request gets 413.
+    ///
+    /// The largest bodies are pipelines. In `POST`, `PUT` and `PATCH` of `/v0/pipelines`, the
+    /// body holds the pipeline's name, description, tags, SQL program (`program_code`), Rust
+    /// UDF code (`udf_rust` and `udf_toml`), and runtime, program and deployment configuration.
+    /// `POST /v0/pipelines/{name}/diff` and `POST /v0/validate_program` also send a SQL program.
+    ///
+    /// The API server holds each request body in memory while it reads and parses it, so this
+    /// limit also caps the memory that one request can use.
+    #[serde(default = "default_max_json_body_bytes")]
+    #[arg(long, default_value_t = default_max_json_body_bytes(), env = "FELDERA_MAX_JSON_BODY_BYTES")]
+    pub max_json_body_bytes: usize,
 }
 
 /// A trust relationship granting the platform-wide `owner` role, declared at
@@ -1286,6 +1682,95 @@ impl ApiServerConfig {
         Ok(())
     }
 
+    /// Refuses the storage in `resources` that the runner refuses at start.
+    pub(crate) fn check_storage(&self, resources: &ResourceConfig) -> Result<(), String> {
+        if let (Some(min), Some(max)) = (resources.storage_min, resources.storage_max)
+            && min > max
+        {
+            return Err(format!(
+                "resources.storage_min ({min}) is more than resources.storage_max ({max}). Lower storage_min or raise storage_max."
+            ));
+        }
+        let field = if resources.storage_max.is_some() {
+            "storage_max"
+        } else {
+            "storage_min"
+        };
+        if let Some(upper_limit) = self.upper_limit_storage_megabyte
+            && let Some(amount) = resources.storage_max.or(resources.storage_min)
+            && amount > ConfigSize::from_mb(upper_limit as u64)
+        {
+            return Err(format!(
+                "resources.{field} ({amount}) is more than the maximum of {upper_limit}M on this installation. Lower it, or ask an administrator to raise kubernetesRunner.upperLimitStorageMegabyte."
+            ));
+        }
+        if let Some(class) = &resources.storage_class
+            && self.enable_storage_classes_allowlist
+            && !self.storage_classes.contains(class)
+        {
+            return Err(format!(
+                "resources.storage_class '{class}' is not allowed on this installation (allowed: {}). Use an allowed class, remove it to use the default, or ask an administrator to add it to kubernetesRunner.storageClassNamesSupported.",
+                allowed_list(&self.storage_classes)
+            ));
+        }
+        // An empty name counts as unset, as in the runner.
+        if let Some(class) = resources
+            .volume_attributes_class
+            .as_ref()
+            .filter(|class| !class.is_empty())
+            && self.enable_volume_attributes_classes_allowlist
+            && !self.volume_attributes_classes.contains(class)
+        {
+            return Err(format!(
+                "resources.volume_attributes_class '{class}' is not allowed on this installation (allowed: {}). Use an allowed class, remove it to use the default, or ask an administrator to add it to kubernetesRunner.volumeAttributesClassNamesSupported.",
+                allowed_list(&self.volume_attributes_classes)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses the memory in `resources` that the runner refuses at start. The runner raises a
+    /// value below its minimum, so that is not refused.
+    pub(crate) fn check_memory(&self, resources: &ResourceConfig) -> Result<(), String> {
+        if let (Some(min), Some(max)) = (resources.memory_min, resources.memory_max)
+            && min > max
+        {
+            return Err(format!(
+                "resources.memory_min ({min}) is more than resources.memory_max ({max}). Lower memory_min or raise memory_max."
+            ));
+        }
+        if let Some(upper_limit) = self.upper_limit_memory_megabyte {
+            for (field, amount) in [
+                ("memory_min", resources.memory_min),
+                ("memory_max", resources.memory_max),
+            ] {
+                if let Some(amount) = amount
+                    && amount > ConfigSize::from_mb(upper_limit as u64)
+                {
+                    return Err(format!(
+                        "resources.{field} ({amount}) is more than the maximum of {upper_limit}M on this installation. Lower it, or ask an administrator to raise kubernetesRunner.upperLimitMemoryMegabyte."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses storage autoscaling, both `storage_min` and `storage_max`, when the runner does not
+    /// enable it.
+    pub(crate) fn check_storage_autoscaling(
+        &self,
+        resources: &ResourceConfig,
+    ) -> Result<(), String> {
+        if self.enable_storage_autoscaling == Some(false)
+            && resources.storage_min.is_some()
+            && resources.storage_max.is_some()
+        {
+            return Err("resources.storage_min and resources.storage_max are both set, which turns on storage autoscaling, and it is not enabled on this installation. Set only one of them for a fixed size, or ask an administrator to set kubernetesRunner.enableStorageAutoscaling.".to_string());
+        }
+        Ok(())
+    }
+
     /// Where a trust registered through the API may point.
     pub(crate) fn tenant_issuer_policy(&self) -> TenantIssuerPolicy {
         if self.allow_internal_tenant_trust_issuers {
@@ -1303,22 +1788,25 @@ impl ApiServerConfig {
             }
             actix_cors::Cors::permissive()
         } else {
-            let mut cors = actix_cors::Cors::default().block_on_origin_mismatch(true); // Retain default behavior of actix-cors 0.6.x
-            if let Some(ref origins) = self.allowed_origins {
-                for origin in origins {
-                    cors = cors.allowed_origin(origin);
-                }
-            } else {
-                cors = cors.allow_any_origin();
-            }
-            cors.allowed_methods(vec!["GET", "POST", "PATCH", "PUT", "DELETE"])
+            let cors = actix_cors::Cors::default()
+                .block_on_origin_mismatch(true) // Retain default behavior of actix-cors 0.6.x
+                .allowed_methods(vec!["GET", "POST", "PATCH", "PUT", "DELETE"])
                 .allowed_headers(vec![
                     header::AUTHORIZATION,
                     header::ACCEPT,
                     header::CONTENT_TYPE,
                     header::HeaderName::from_static(crate::auth::TENANT_HEADER),
-                ])
-                .supports_credentials()
+                ]);
+            match self.allowed_origins {
+                // Only the listed origins may send credentials (cookies, HTTP auth).
+                Some(ref origins) => origins
+                    .iter()
+                    .fold(cors, |cors, origin| cors.allowed_origin(origin))
+                    .supports_credentials(),
+                // Any origin may call the API, but browsers send no cookies or HTTP auth.
+                // The API needs neither because clients set the `Authorization` header.
+                None => cors.allow_any_origin(),
+            }
         }
     }
 
@@ -1364,7 +1852,29 @@ impl ApiServerConfig {
             first_user_role: Role::Admin,
             provision_on_login: true,
             http_base_path: String::new(),
+            enable_pipeline_resize: false,
+            enable_storage_classes_allowlist: false,
+            storage_classes: vec![],
+            enable_volume_attributes_classes_allowlist: false,
+            volume_attributes_classes: vec![],
+            upper_limit_storage_megabyte: None,
+            upper_limit_memory_megabyte: None,
+            enable_storage_autoscaling: None,
+            max_json_body_bytes: default_max_json_body_bytes(),
         }
+    }
+}
+
+/// Lists `classes` for an error message.
+fn allowed_list(classes: &[String]) -> String {
+    if classes.is_empty() {
+        "none".to_string()
+    } else {
+        classes
+            .iter()
+            .map(|class| format!("'{class}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1499,6 +2009,24 @@ pub struct CompilerConfig {
     #[arg(long, default_value_t = 1000)]
     pub binary_upload_retry_delay_ms: u64,
 
+    /// Directory of a local `feldera-udf` crate, the SDK that the Rust UDFs of Gen2
+    /// programs are written against.
+    ///
+    /// When unset, UDFs build against a crates.io release (`--gen2-udf-sdk-version`).
+    #[serde(default)]
+    #[arg(long, env = "GEN2_UDF_SDK_PATH")]
+    pub gen2_udf_sdk_path: Option<String>,
+
+    /// The crates.io release of `feldera-udf` that the Rust UDFs of Gen2 programs build
+    /// against (default: 0.0.1). Mutually exclusive with `--gen2-udf-sdk-path`.
+    #[serde(default)]
+    #[arg(
+        long,
+        env = "GEN2_UDF_SDK_VERSION",
+        conflicts_with = "gen2_udf_sdk_path"
+    )]
+    pub gen2_udf_sdk_version: Option<String>,
+
     /// Precompile Rust dependencies in the working directory.
     ///
     /// Instructs the manager to download and compile all crates needed by
@@ -1510,9 +2038,34 @@ pub struct CompilerConfig {
     #[serde(skip)]
     #[arg(long)]
     pub precompile: bool,
+
+    /// Directory of pipeline binaries built ahead of time, each named by the
+    /// prebuilt binary key of the program it was built from: a checksum of
+    /// the program that does not depend on the pipeline.
+    ///
+    /// A Rust compilation whose prebuilt binary key names a file in this directory
+    /// delivers that file instead of running `cargo`. Environments that cannot
+    /// compile at runtime (no network, little CPU) can thus still run a fixed
+    /// set of programs.
+    #[serde(default)]
+    #[arg(long)]
+    pub prebuilt_binaries_directory: Option<String>,
+
+    /// SQL program file that `--precompile` also compiles into
+    /// `--prebuilt-binaries-directory`. Can be repeated.
+    #[serde(skip)]
+    #[arg(long, requires_all = ["precompile", "prebuilt_binaries_directory"])]
+    pub prebuild_sql_program: Vec<String>,
 }
 
 impl CompilerConfig {
+    /// The `feldera-udf` release Gen2 UDFs build against when no local SDK is configured.
+    pub(crate) fn gen2_udf_sdk_release(&self) -> &str {
+        self.gen2_udf_sdk_version
+            .as_deref()
+            .unwrap_or(DEFAULT_GEN2_UDF_SDK_VERSION)
+    }
+
     pub(crate) fn working_dir(&self) -> PathBuf {
         Path::new(&self.compiler_working_directory).to_path_buf()
     }
@@ -1525,6 +2078,44 @@ impl CompilerConfig {
         self.compilation_cargo_lock_path =
             help_canonicalize_path(&self.compilation_cargo_lock_path)?;
         self.dbsp_override_path = help_canonicalize_path(&self.dbsp_override_path)?;
+        // Generated UDF crates depend on the SDK by path, which must not be relative to them.
+        self.gen2_udf_sdk_path = self
+            .gen2_udf_sdk_path
+            .as_deref()
+            .map(help_canonicalize_path)
+            .transpose()?;
+        if let Some(sdk_path) = &self.gen2_udf_sdk_path
+            && !Path::new(sdk_path).join("Cargo.toml").is_file()
+        {
+            return Err(AnyError::msg(format!(
+                "the Gen-2 UDF SDK location '{sdk_path}' holds no Cargo.toml: \
+                 '--gen2-udf-sdk-path' must name the directory of the 'feldera-udf' crate"
+            )));
+        }
+        if self.gen2_udf_sdk_path.is_some() && self.gen2_udf_sdk_version.is_some() {
+            return Err(AnyError::msg(
+                "'--gen2-udf-sdk-path' and '--gen2-udf-sdk-version' are mutually exclusive: \
+                 Gen2 UDFs build against either a local SDK or a crates.io release",
+            ));
+        }
+        if let Some(version) = &self.gen2_udf_sdk_version
+            && semver::Version::parse(version).is_err()
+        {
+            return Err(AnyError::msg(format!(
+                "the Gen2 UDF SDK version '{version}' is not a version: \
+                 '--gen2-udf-sdk-version' must name a 'feldera-udf' release, such as '0.0.1'"
+            )));
+        }
+        if let Some(prebuilt_binaries_directory) = &self.prebuilt_binaries_directory {
+            help_create_dir(prebuilt_binaries_directory)?;
+            self.prebuilt_binaries_directory =
+                Some(help_canonicalize_path(prebuilt_binaries_directory)?);
+        }
+        self.prebuild_sql_program = self
+            .prebuild_sql_program
+            .iter()
+            .map(|path| help_canonicalize_path(path))
+            .collect::<AnyResult<_>>()?;
         Ok(self)
     }
 }
@@ -1567,6 +2158,16 @@ impl LocalRunnerConfig {
     pub(crate) fn binary_file_path(&self, pipeline_id: PipelineId, version: Version) -> PathBuf {
         self.pipeline_dir(pipeline_id)
             .join(format!("program_{pipeline_id}_v{version}"))
+    }
+
+    /// Location to write the fetched UDF library of a Gen-2 pipeline to.
+    pub(crate) fn udf_library_file_path(
+        &self,
+        pipeline_id: PipelineId,
+        version: Version,
+    ) -> PathBuf {
+        self.pipeline_dir(pipeline_id)
+            .join(format!("udf_library_{pipeline_id}_v{version}.so"))
     }
 
     /// Location to write the fetched pipeline binary to.
@@ -1772,6 +2373,122 @@ mod tests {
         assert_eq!(config.runner_host, "localhost");
     }
 
+    /// The client presents a renewed certificate after the reload interval, and keeps the
+    /// previous one while the files do not hold a valid certificate.
+    #[test]
+    fn client_certificate_reloads_after_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("tls.crt").to_string_lossy().into_owned();
+        let key_path = dir.path().join("tls.key").to_string_lossy().into_owned();
+        let write_certificate = || {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = rcgen::CertificateParams::default()
+                .self_signed(&key)
+                .unwrap();
+            write(&cert_path, cert.pem()).unwrap();
+            write(&key_path, key.serialize_pem()).unwrap();
+            cert.der().clone()
+        };
+        let presented =
+            |files: &ClientCertificateFiles| files.resolve(&[], &[]).unwrap().cert[0].clone();
+        let expire = |files: &ClientCertificateFiles| {
+            files.loaded.lock().unwrap().0 -= CLIENT_CERTIFICATE_RELOAD_INTERVAL;
+        };
+
+        let original = write_certificate();
+        let files = ClientCertificateFiles::load(&cert_path, &key_path).unwrap();
+        let renewed = write_certificate();
+        assert_eq!(presented(&files), original);
+        expire(&files);
+        assert_eq!(presented(&files), renewed);
+        write(&cert_path, "").unwrap();
+        expire(&files);
+        assert_eq!(presented(&files), renewed);
+    }
+
+    /// HTTPS clients built from the same files share their client certificate, so a client
+    /// built after the files went missing still presents the last one that loaded.
+    #[test]
+    fn https_clients_share_client_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("tls.crt").to_string_lossy().into_owned();
+        let key_path = dir.path().join("tls.key").to_string_lossy().into_owned();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap();
+        write(&cert_path, cert.pem()).unwrap();
+        write(&key_path, key.serialize_pem()).unwrap();
+
+        let first = ClientCertificateFiles::shared(&cert_path, &key_path).unwrap();
+        std::fs::remove_file(&cert_path).unwrap();
+        let second = ClientCertificateFiles::shared(&cert_path, &key_path).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(&second.resolve(&[], &[]).unwrap().cert[0], cert.der());
+    }
+
+    /// `canonicalize` refuses client certificate options that cannot work, before any server
+    /// starts.
+    #[test]
+    fn canonicalize_checks_client_certificate_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_pem = |name: &str, contents: String| {
+            let path = dir.path().join(name).to_string_lossy().into_owned();
+            write(&path, contents).unwrap();
+            path
+        };
+        let server_key = rcgen::KeyPair::generate().unwrap();
+        let server_cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&server_key)
+            .unwrap();
+        let client_key = rcgen::KeyPair::generate().unwrap();
+        let client_cert = rcgen::CertificateParams::default()
+            .self_signed(&client_key)
+            .unwrap();
+        let https = CommonConfig {
+            enable_https: true,
+            https_tls_cert_path: Some(write_pem("server.crt", server_cert.pem())),
+            https_tls_key_path: Some(write_pem("server.key", server_key.serialize_pem())),
+            ..CommonConfig::test_config()
+        };
+        let client_cert_path = write_pem("client.crt", client_cert.pem());
+        let client_key_path = write_pem("client.key", client_key.serialize_pem());
+        let error = |config: CommonConfig| format!("{:#}", config.canonicalize().unwrap_err());
+
+        assert!(
+            error(CommonConfig {
+                require_client_certificates: true,
+                ..CommonConfig::test_config()
+            })
+            .contains("requires --enable-https")
+        );
+        assert!(
+            error(CommonConfig {
+                require_client_certificates: true,
+                ..https.clone()
+            })
+            .contains("requires --private-ca-cert-path")
+        );
+        assert!(
+            error(CommonConfig {
+                https_client_cert_path: Some(client_cert_path.clone()),
+                https_client_key_path: Some(https.https_tls_key_path.clone().unwrap()),
+                ..https.clone()
+            })
+            .contains("--https-client-cert-path and --https-client-key-path")
+        );
+        CommonConfig {
+            require_client_certificates: true,
+            private_ca_cert_path: https.https_tls_cert_path.clone(),
+            https_client_cert_path: Some(client_cert_path),
+            https_client_key_path: Some(client_key_path),
+            ..https
+        }
+        .canonicalize()
+        .unwrap();
+    }
+
     #[test]
     fn test_https_without_testing_mode_requires_cert_and_key() {
         let config = CommonConfig {
@@ -1780,6 +2497,189 @@ mod tests {
             ..CommonConfig::test_config()
         };
         assert!(std::panic::catch_unwind(|| config.https_config()).is_err());
+    }
+
+    #[test]
+    fn url_schemes_follow_enable_https() {
+        let http = CommonConfig::test_config();
+        assert_eq!(http.http_scheme(), "http");
+        assert_eq!(http.ws_scheme(), "ws");
+
+        let https = CommonConfig {
+            enable_https: true,
+            ..CommonConfig::test_config()
+        };
+        assert_eq!(https.http_scheme(), "https");
+        assert_eq!(https.ws_scheme(), "wss");
+    }
+
+    #[test]
+    fn service_urls_follow_hosts_ports_and_scheme() {
+        let http = CommonConfig::test_config();
+        assert_eq!(http.api_url("healthz"), "http://127.0.0.1:8080/healthz");
+        assert_eq!(
+            http.compiler_url("validate_program"),
+            "http://127.0.0.1:8085/validate_program"
+        );
+        assert_eq!(http.runner_url("logs/1"), "http://127.0.0.1:8089/logs/1");
+        assert_eq!(
+            http.pipeline_url("10.0.0.1:8080", "stats", ""),
+            "http://10.0.0.1:8080/stats?"
+        );
+        assert_eq!(
+            http.pipeline_ws_url("10.0.0.1:8080", "query", "a=b"),
+            "ws://10.0.0.1:8080/query?a=b"
+        );
+
+        let https = CommonConfig {
+            enable_https: true,
+            ..CommonConfig::test_config()
+        };
+        assert_eq!(https.api_url("healthz"), "https://127.0.0.1:8080/healthz");
+        assert_eq!(
+            https.compiler_url("validate_program"),
+            "https://127.0.0.1:8085/validate_program"
+        );
+        assert_eq!(https.runner_url("logs/1"), "https://127.0.0.1:8089/logs/1");
+        assert_eq!(
+            https.pipeline_url("10.0.0.1:8080", "stats", ""),
+            "https://10.0.0.1:8080/stats?"
+        );
+        assert_eq!(
+            https.pipeline_ws_url("10.0.0.1:8080", "query", "a=b"),
+            "wss://10.0.0.1:8080/query?a=b"
+        );
+    }
+
+    #[test]
+    fn endpoint_urls_match_the_routes() {
+        let config = CommonConfig::test_config();
+        let id = PipelineId(uuid::Uuid::nil());
+        let version = Version(3);
+        let compiler = "http://127.0.0.1:8085";
+        assert_eq!(
+            config.compiler_binary_url(id, version, "src", "bin"),
+            format!("{compiler}/binary/{id}/3/src/bin")
+        );
+        assert_eq!(
+            config.compiler_program_info_url(id, version, "src", "info"),
+            format!("{compiler}/program_info/{id}/3/src/info")
+        );
+        assert_eq!(
+            config.compiler_artifacts_url(id, version, "src", "bin", "info"),
+            format!("{compiler}/artifacts/{id}/3/src/bin/info")
+        );
+
+        // An empty query string adds no `?`.
+        assert_eq!(
+            config.runner_logs_url(id, ""),
+            format!("http://127.0.0.1:8089/logs/{id}")
+        );
+        assert_eq!(
+            config.runner_logs_url(id, "follow=false"),
+            format!("http://127.0.0.1:8089/logs/{id}?follow=false")
+        );
+
+        // An empty base path gives the origin only, with no trailing `/`.
+        assert_eq!(
+            config.api_base_url("localhost", ""),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            config.api_base_url("localhost", "/feldera"),
+            "http://localhost:8080/feldera"
+        );
+    }
+
+    /// The Gen-2 UDF SDK location is made absolute, and one that is not a crate stops startup.
+    #[test]
+    fn gen2_udf_sdk_path_must_name_a_crate() {
+        let working_dir = tempfile::tempdir().unwrap();
+        let sdk_dir = tempfile::tempdir().unwrap();
+        let existing_path = working_dir.path().to_string_lossy().to_string();
+        let config = |gen2_udf_sdk_path: Option<String>| CompilerConfig {
+            compiler_working_directory: existing_path.clone(),
+            compilation_profile: CompilationProfile::Optimized,
+            sql_compiler_path: existing_path.clone(),
+            sql_compiler_cache_url: String::new(),
+            compilation_cargo_lock_path: existing_path.clone(),
+            dbsp_override_path: existing_path.clone(),
+            binary_upload_endpoint: None,
+            binary_upload_timeout_secs: 600,
+            binary_upload_max_retries: 3,
+            binary_upload_retry_delay_ms: 1000,
+            gen2_udf_sdk_path,
+            gen2_udf_sdk_version: None,
+            precompile: false,
+            prebuilt_binaries_directory: None,
+            prebuild_sql_program: vec![],
+        };
+        let sdk_path = format!("{}/.", sdk_dir.path().display());
+
+        assert_eq!(config(None).canonicalize().unwrap().gen2_udf_sdk_path, None);
+        let error = config(Some(sdk_path.clone())).canonicalize().unwrap_err();
+        assert!(error.to_string().contains("--gen2-udf-sdk-path"), "{error}");
+
+        std::fs::write(sdk_dir.path().join("Cargo.toml"), "").unwrap();
+        let canonical_sdk_path = std::fs::canonicalize(sdk_dir.path()).unwrap();
+        assert_eq!(
+            config(Some(sdk_path))
+                .canonicalize()
+                .unwrap()
+                .gen2_udf_sdk_path,
+            Some(canonical_sdk_path.to_string_lossy().to_string())
+        );
+    }
+
+    /// The Gen2 UDF SDK version must be a version, since it pins the crates.io release, and it
+    /// excludes a local SDK path.
+    #[test]
+    fn gen2_udf_sdk_version_must_be_a_version() {
+        let working_dir = tempfile::tempdir().unwrap();
+        let existing_path = working_dir.path().to_string_lossy().to_string();
+        let config =
+            |gen2_udf_sdk_path: Option<String>, gen2_udf_sdk_version: &str| CompilerConfig {
+                compiler_working_directory: existing_path.clone(),
+                compilation_profile: CompilationProfile::Optimized,
+                sql_compiler_path: existing_path.clone(),
+                sql_compiler_cache_url: String::new(),
+                compilation_cargo_lock_path: existing_path.clone(),
+                dbsp_override_path: existing_path.clone(),
+                binary_upload_endpoint: None,
+                binary_upload_timeout_secs: 600,
+                binary_upload_max_retries: 3,
+                binary_upload_retry_delay_ms: 1000,
+                gen2_udf_sdk_path,
+                gen2_udf_sdk_version: Some(gen2_udf_sdk_version.to_string()),
+                precompile: false,
+                prebuilt_binaries_directory: None,
+                prebuild_sql_program: vec![],
+            };
+
+        for version in ["0.1.0", "1.2.3-rc.1"] {
+            let config = config(None, version).canonicalize().unwrap();
+            assert_eq!(config.gen2_udf_sdk_release(), version);
+        }
+        for not_a_version in ["", "0.1", "latest", "=0.1.0", "0.1.0\"]"] {
+            let error = config(None, not_a_version).canonicalize().unwrap_err();
+            assert!(
+                error.to_string().contains("--gen2-udf-sdk-version"),
+                "{not_a_version}: {error}"
+            );
+        }
+
+        let sdk_dir = tempfile::tempdir().unwrap();
+        std::fs::write(sdk_dir.path().join("Cargo.toml"), "").unwrap();
+        let sdk_path = Some(sdk_dir.path().to_string_lossy().to_string());
+        let error = config(sdk_path, "0.1.0").canonicalize().unwrap_err();
+        assert!(error.to_string().contains("mutually exclusive"), "{error}");
+        let error = CompilerConfig::try_parse_from([
+            "compiler",
+            "--gen2-udf-sdk-path=/opt/sdk",
+            "--gen2-udf-sdk-version=0.1.0",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     /// Provisioning off without a configured owner is a bricked installation,
@@ -1797,5 +2697,183 @@ mod tests {
         config.owners.clear();
         config.auth_provider = AuthProviderType::None;
         assert!(config.validate_authorization().is_ok());
+    }
+
+    /// `check_storage` refuses what the Kubernetes runner refuses at start, and only that.
+    #[test]
+    fn check_storage_refuses_what_the_runner_refuses() {
+        let resources =
+            |value: serde_json::Value| -> ResourceConfig { serde_json::from_value(value).unwrap() };
+        let mut config = ApiServerConfig::test_config();
+
+        // Without limits, only `storage_min` > `storage_max` is refused.
+        for allowed in [
+            serde_json::json!({}),
+            serde_json::json!({"storage_class": "any", "volume_attributes_class": "any"}),
+            serde_json::json!({"storage_min": "1T", "storage_max": "1T"}),
+        ] {
+            assert_eq!(config.check_storage(&resources(allowed)), Ok(()));
+        }
+        let error = config
+            .check_storage(&resources(
+                serde_json::json!({"storage_min": "2G", "storage_max": "1G"}),
+            ))
+            .unwrap_err();
+        assert!(error.contains("resources.storage_min (2G)"), "{error}");
+
+        config.upper_limit_storage_megabyte = Some(1000.0);
+        config.enable_storage_classes_allowlist = true;
+        config.storage_classes = vec!["gp3".to_string()];
+        config.enable_volume_attributes_classes_allowlist = true;
+        config.volume_attributes_classes = vec![];
+        for allowed in [
+            serde_json::json!({}),
+            serde_json::json!({"storage_max": "1G", "storage_class": "gp3"}),
+            serde_json::json!({"storage_min": "500M", "storage_max": "1G"}),
+            // An empty name counts as unset.
+            serde_json::json!({"volume_attributes_class": ""}),
+        ] {
+            assert_eq!(config.check_storage(&resources(allowed)), Ok(()));
+        }
+        for (refused, expected) in [
+            (
+                serde_json::json!({"storage_max": "1001M"}),
+                "resources.storage_max (1001M) is more than the maximum of 1000M",
+            ),
+            (
+                serde_json::json!({"storage_min": "2G"}),
+                "resources.storage_min (2G) is more than the maximum of 1000M",
+            ),
+            (
+                serde_json::json!({"storage_class": "io2"}),
+                "resources.storage_class 'io2' is not allowed on this installation (allowed: 'gp3')",
+            ),
+            (
+                serde_json::json!({"volume_attributes_class": "iops-4000"}),
+                "resources.volume_attributes_class 'iops-4000' is not allowed on this installation (allowed: none)",
+            ),
+        ] {
+            let error = config.check_storage(&resources(refused)).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    /// `check_memory` and `check_storage_autoscaling` refuse what the Kubernetes runner refuses at
+    /// start, and only when the installation says so.
+    #[test]
+    fn memory_and_storage_autoscaling_are_refused_as_the_runner_refuses_them() {
+        let resources =
+            |value: serde_json::Value| -> ResourceConfig { serde_json::from_value(value).unwrap() };
+        let check = |config: &ApiServerConfig, value: serde_json::Value| {
+            let resources = resources(value);
+            config
+                .check_memory(&resources)
+                .and_then(|()| config.check_storage_autoscaling(&resources))
+        };
+        let both = serde_json::json!({
+            "memory_min": "64G", "memory_max": "64G", "storage_min": "1G", "storage_max": "8G",
+        });
+        let mut config = ApiServerConfig::test_config();
+
+        // Unset, nothing but `memory_min` > `memory_max` is refused.
+        assert_eq!(check(&config, both.clone()), Ok(()));
+        let error = check(
+            &config,
+            serde_json::json!({"memory_min": "2G", "memory_max": "1G"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("resources.memory_min (2G)"), "{error}");
+
+        // Allowed, as set by Helm.
+        config.upper_limit_memory_megabyte = Some(64_000.0);
+        config.enable_storage_autoscaling = Some(true);
+        assert_eq!(check(&config, both.clone()), Ok(()));
+
+        config.upper_limit_memory_megabyte = Some(1000.0);
+        for (value, expected) in [
+            (
+                serde_json::json!({"memory_min": "2G"}),
+                "resources.memory_min (2G) is more than the maximum of 1000M",
+            ),
+            (
+                serde_json::json!({"memory_max": "1001M"}),
+                "resources.memory_max (1001M) is more than the maximum of 1000M",
+            ),
+        ] {
+            let error = check(&config, value).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(
+            check(&config, serde_json::json!({"memory_max": "1G"})),
+            Ok(())
+        );
+
+        config.enable_storage_autoscaling = Some(false);
+        let error = check(
+            &config,
+            serde_json::json!({"storage_min": "1G", "storage_max": "8G"}),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("kubernetesRunner.enableStorageAutoscaling"),
+            "{error}"
+        );
+        // A fixed size is not autoscaling.
+        assert_eq!(
+            check(&config, serde_json::json!({"storage_max": "8G"})),
+            Ok(())
+        );
+    }
+
+    /// The limits parse as the Helm chart passes them, and are unset without them.
+    #[test]
+    fn runner_limits_parse_from_helm_arguments() {
+        let unset = ApiServerConfig::try_parse_from(["api-server"]).unwrap();
+        assert_eq!(unset.upper_limit_memory_megabyte, None);
+        assert_eq!(unset.enable_storage_autoscaling, None);
+        let config = ApiServerConfig::try_parse_from([
+            "api-server",
+            "--upper-limit-memory-megabyte=32000",
+            "--enable-storage-autoscaling=false",
+        ])
+        .unwrap();
+        assert_eq!(config.upper_limit_memory_megabyte, Some(32000.0));
+        assert_eq!(config.enable_storage_autoscaling, Some(false));
+    }
+
+    /// `--max-json-body-bytes` defaults to 64 MiB and takes a plain number of bytes.
+    #[test]
+    fn max_json_body_bytes_parses() {
+        let unset = ApiServerConfig::try_parse_from(["api-server"]).unwrap();
+        assert_eq!(unset.max_json_body_bytes, 64 * 1024 * 1024);
+        let config =
+            ApiServerConfig::try_parse_from(["api-server", "--max-json-body-bytes=1048576"])
+                .unwrap();
+        assert_eq!(config.max_json_body_bytes, 1048576);
+        for value in ["64MiB", "-1"] {
+            let arg = format!("--max-json-body-bytes={value}");
+            assert!(ApiServerConfig::try_parse_from(["api-server", &arg]).is_err());
+        }
+    }
+
+    /// The platform version suffix matches the edition of the build.
+    #[test]
+    fn platform_version_matches_edition() {
+        let platform_version = default_platform_version();
+        match crate::edition() {
+            "EnterpriseDev" => assert!(
+                platform_version.contains("+enterprise-dev"),
+                "{platform_version}"
+            ),
+            "Enterprise" => assert!(
+                platform_version.contains("+enterprise") && !platform_version.contains("-dev"),
+                "{platform_version}"
+            ),
+            "Open source" => assert!(
+                !platform_version.contains("enterprise"),
+                "{platform_version}"
+            ),
+            edition => panic!("unexpected edition {edition}"),
+        }
     }
 }

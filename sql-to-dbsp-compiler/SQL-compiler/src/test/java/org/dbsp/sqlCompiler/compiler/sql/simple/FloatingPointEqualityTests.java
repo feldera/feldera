@@ -138,6 +138,18 @@ public class FloatingPointEqualityTests extends BaseSQLTests {
         this.assertNoWarnings("CREATE VIEW V AS SELECT DISTINCT i FROM T;");
     }
 
+    /** DISTINCT ON compares its keys, not the selected columns */
+    @Test
+    public void distinctOn() {
+        this.assertWarnings("CREATE VIEW V AS SELECT DISTINCT ON (x) x, i FROM T ORDER BY x, i;",
+                "3:38: warning: Floating point equality: 'DISTINCT ON' " + DOUBLE);
+        this.assertWarnings("CREATE VIEW V AS SELECT DISTINCT ON (i, x + 1) i FROM T ORDER BY i, x + 1;",
+                "3:41: warning: Floating point equality: 'DISTINCT ON' " + DOUBLE);
+        this.assertWarnings("CREATE VIEW V AS SELECT DISTINCT ON (k) x AS k FROM T ORDER BY k;",
+                "3:38: warning: Floating point equality: 'DISTINCT ON' " + DOUBLE);
+        this.assertNoWarnings("CREATE VIEW V AS SELECT DISTINCT ON (i) x, y FROM T ORDER BY i, x;");
+    }
+
     @Test
     public void aggregates() {
         this.assertWarnings("CREATE VIEW V AS SELECT COUNT(DISTINCT x) FROM T;",
@@ -156,6 +168,33 @@ public class FloatingPointEqualityTests extends BaseSQLTests {
         this.assertWarnings("CREATE VIEW V AS SELECT x FROM T EXCEPT ALL SELECT x FROM S;",
                 "3:18: warning: Floating point equality: 'EXCEPT ALL' compares the floating point values in column 'x' for equality.");
         this.assertNoWarnings("CREATE VIEW V AS SELECT x FROM T UNION ALL SELECT x FROM S;");
+    }
+
+    @Test
+    public void unique() {
+        this.assertWarnings("CREATE VIEW V AS SELECT UNIQUE (SELECT x, z FROM S) AS u;",
+                "3:25: warning: Floating point equality: 'UNIQUE' compares the floating point values in column 'x' for equality.");
+        this.assertNoWarnings("CREATE VIEW V AS SELECT UNIQUE (SELECT z FROM S) AS u;");
+    }
+
+    @Test
+    public void primaryKeys() {
+        this.assertWarnings("CREATE TABLE P(d DOUBLE NOT NULL PRIMARY KEY, v INT);",
+                "3:16: warning: Floating point equality: 'PRIMARY KEY' compares the floating point values in column 'd' for equality.");
+        this.assertWarnings("CREATE TABLE P(i INT NOT NULL, r REAL NOT NULL, d DOUBLE NOT NULL, PRIMARY KEY (i, r, d));",
+                "3:68: warning: Floating point equality: 'PRIMARY KEY' compares the floating point values in columns 'r' and 'd' for equality.");
+        this.assertNoWarnings("CREATE TABLE P(i INT NOT NULL PRIMARY KEY, d DOUBLE);");
+    }
+
+    @Test
+    public void indexes() {
+        this.assertWarnings("""
+                CREATE MATERIALIZED VIEW V AS SELECT x, z FROM S;
+                CREATE INDEX v_index ON V(z, x);""",
+                "4:1: warning: Floating point equality: 'CREATE INDEX' compares the floating point values in column 'x' for equality.");
+        this.assertNoWarnings("""
+                CREATE MATERIALIZED VIEW V AS SELECT x, z FROM S;
+                CREATE INDEX v_index ON V(z);""");
     }
 
     @Test
@@ -321,6 +360,14 @@ public class FloatingPointEqualityTests extends BaseSQLTests {
                           a > 0 AND
                           a = b;
                         CREATE VIEW V AS SELECT eq(x, y) FROM T;"""));
+    }
+
+    /** A column default value is compiled inside a generated program; the warning
+     * must point at the default value in the user's program */
+    @Test
+    public void defaultValue() {
+        this.assertWarnings("CREATE TABLE D(b BOOLEAN DEFAULT CAST(1 AS DOUBLE) = 2e0);",
+                "3:34: warning: Floating point equality: '=' " + DOUBLE);
     }
 
     @Test

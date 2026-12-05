@@ -58,19 +58,9 @@
       ],
       "persistent_id": "5e6c4775639ef50da58436d192195ae13fa8cd9681af464d09f0927ebbd24bbf"
     }, "s1": {
-      "operation": "differentiate",
-      "inputs": [
-        { "node": "s0", "output": 0 }
-      ],
-      "calcite": {
-        "partial": 3
-      },
-      "positions": [],
-      "persistent_id": "75f6aef62d77fe19e76200d21472b7cb2e51629638054899decb829ba3df3859"
-    }, "s2": {
       "operation": "map_index",
       "inputs": [
-        { "node": "s1", "output": 0 }
+        { "node": "s0", "output": 0 }
       ],
       "calcite": {
         "seq": [
@@ -81,9 +71,21 @@
           }]
       },
       "positions": [],
-      "persistent_id": "82bbfee37e33a4b0fedde6bc5e8bb31f17ccce1fd1957ad029e9cba1bc79d2b4"
-    }, "s3": {
+      "persistent_id": "78963a7f7e37827c2a996ae34c9bafafe3d97919ba812162233a51fb09b55baf"
+    }, "s2": {
       "operation": "aggregate_linear_postprocess",
+      "inputs": [
+        { "node": "s1", "output": 0 }
+      ],
+      "calcite": {
+        "partial": 3
+      },
+      "positions": [
+        {"start_line_number":2,"start_column":25,"end_line_number":2,"end_column":33}
+      ],
+      "persistent_id": "86109991ed6361c0e88f683071ad91bf9cccd7cd2b5d3c915fd61f8a4dfeb286"
+    }, "s3": {
+      "operation": "map",
       "inputs": [
         { "node": "s2", "output": 0 }
       ],
@@ -93,81 +95,59 @@
       "positions": [
         {"start_line_number":2,"start_column":25,"end_line_number":2,"end_column":33}
       ],
-      "persistent_id": "134c6466aaa7694ea35a60b8949ec0a4d70a5bf9bdf014d4fb9426d96aa7dbb7"
+      "persistent_id": "7706b468a9815ae464fa7d937e03cd10fd042b24d79ea55ec8e3672307f449ff"
     }, "s4": {
       "operation": "map",
       "inputs": [
-        { "node": "s3", "output": 0 }
+        { "node": "s2", "output": 0 }
       ],
       "calcite": {
         "partial": 3
       },
-      "positions": [],
-      "persistent_id": "bcc438bd472b190d25cfdac257bc4f4263a0003f9f939a63be4497b268ed837f"
+      "positions": [
+        {"start_line_number":2,"start_column":25,"end_line_number":2,"end_column":33}
+      ],
+      "persistent_id": "96a9953e1ac37cab6f362e291cdad38a463335df6646b65e2d641e94fc6b78fc"
     }, "s5": {
-      "operation": "integrate",
+      "operation": "neg",
       "inputs": [
         { "node": "s4", "output": 0 }
       ],
       "calcite": {
         "partial": 3
       },
-      "positions": [],
-      "persistent_id": "7f3b5c52bed875fc3ade540f9bcb1b1fb96f64fca107f34eb8e56469317c7b82"
+      "positions": [
+        {"start_line_number":2,"start_column":25,"end_line_number":2,"end_column":33}
+      ],
+      "persistent_id": "d02fe90a618dbdc136eb40ef800518a5e76f8a8501671376993b84f998cceb50"
     }, "s6": {
-      "operation": "map",
+      "operation": "incremental_constant",
+      "inputs": [],
+      "calcite": {
+        "partial": 3
+      },
+      "positions": [
+        {"start_line_number":2,"start_column":25,"end_line_number":2,"end_column":33}
+      ],
+      "persistent_id": "846f657032b4a8d58432c4914cec8b21e5acac396342f15bde80158d2ef91b4d"
+    }, "s7": {
+      "operation": "atomic_sum",
       "inputs": [
+        { "node": "s6", "output": 0 },
+        { "node": "s5", "output": 0 },
         { "node": "s3", "output": 0 }
       ],
       "calcite": {
         "partial": 3
       },
-      "positions": [],
-      "persistent_id": "dcca7337a79939e7a39d07d740288fc49dea2d5b4e594b1a24f018c7662ab5d3"
-    }, "s7": {
-      "operation": "neg",
-      "inputs": [
-        { "node": "s6", "output": 0 }
+      "positions": [
+        {"start_line_number":2,"start_column":25,"end_line_number":2,"end_column":33}
       ],
-      "calcite": {
-        "partial": 3
-      },
-      "positions": [],
-      "persistent_id": "9bd1251ec7fc9cae72c638cdcb9763dbc2dfee28f4e96a26d1c57179ab227a1f"
+      "persistent_id": "179258bf40fafaebeee5addd1a59a1afbdba805e708f1c35df5a6518a78f125c"
     }, "s8": {
-      "operation": "integrate",
-      "inputs": [
-        { "node": "s7", "output": 0 }
-      ],
-      "calcite": {
-        "partial": 3
-      },
-      "positions": [],
-      "persistent_id": "7bc400efc53be162b85fdaadf583824555a184e370242b950c422e39488bfd4d"
-    }, "s9": {
-      "operation": "constant",
-      "inputs": [],
-      "calcite": {
-        "partial": 3
-      },
-      "positions": [],
-      "persistent_id": "bd39cf1159208fe39f804045bb097cac071084865503769ca862515fd35f1289"
-    }, "s10": {
-      "operation": "atomic_sum",
-      "inputs": [
-        { "node": "s9", "output": 0 },
-        { "node": "s8", "output": 0 },
-        { "node": "s5", "output": 0 }
-      ],
-      "calcite": {
-        "partial": 3
-      },
-      "positions": [],
-      "persistent_id": "8fb479ab08f1915eb684200d6b26ff49a810ccaeb45c6a40b4f0ddebb1ec51a4"
-    }, "s11": {
       "operation": "inspect",
       "inputs": [
-        { "node": "s10", "output": 0 }
+        { "node": "s7", "output": 0 }
       ],
       "view": "v",
       "calcite": {
@@ -176,26 +156,26 @@
       "positions": [
         {"start_line_number":2,"start_column":1,"end_line_number":2,"end_column":40}
       ],
-      "persistent_id": "cf472d4e3713ed0e8c91ebbf46cd813eaff94a440f8779390a9c96b745c19bab"
-    }, "s12": {
-      "operation": "constant",
+      "persistent_id": "1fc18cb208f340bccdf5a06a3bca5c0404aef83fb1bff81674fdae89f4aa8875"
+    }, "s9": {
+      "operation": "incremental_constant",
       "inputs": [],
       "calcite": {
         "partial": 0
       },
       "positions": [],
-      "persistent_id": "dabdc0517fb639de8ebd480cb4350e3b2054b584a8c9c42515f268f99294f72c"
-    }, "s13": {
+      "persistent_id": "f11bcf8ec65979e96fa2b731905e9ce3c0652db849b907c7887295c8241eb2a6"
+    }, "s10": {
       "operation": "inspect",
       "inputs": [
-        { "node": "s12", "output": 0 }
+        { "node": "s9", "output": 0 }
       ],
       "view": "error_view",
       "calcite": {
         "final": 0
       },
       "positions": [],
-      "persistent_id": "42bb786d35654abe048f3d4cedb08308c085b652304d4902765d81d8afda529c"
+      "persistent_id": "f096f7da73c7dd23ed44bfd97579a9aec79ee751ee932a9234af3730f01c9b44"
     }
   },
   "sources": [

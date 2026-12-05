@@ -37,6 +37,11 @@ CREATE VIEW v0 AS SELECT contains_number(CAST('YES: 10 NO:5' AS VARCHAR), 5)
   by returning a `Result::Err()` ([see below](#return-types)). This ensures that errors are
   propagated in a controlled manner and can be handled by the calling code.
 
+* An operator can turn off Rust code in pipelines, which covers UDFs, UDAs, preprocessors and
+  postprocessors, with `--allow-rust-udfs=false` (in the Enterprise Helm chart:
+  `pipeline.allowRustUdfs: false`). The API then refuses pipelines that set `udf_rust` or
+  `udf_toml`, and existing ones fail to compile and to start.
+
 * The compiler assumes that the semantics of a user-defined function does not change between
   pipeline restarts.  Modifying the definition of a UDF before restarting a pipeline may lead to
   incorrect results.  When the semantics of a UDF changes, we also recommend changing the UDF
@@ -283,7 +288,7 @@ crate, which is part of the Feldera SQL runtime.
 | `T ARRAY`                | `feldera_sqllib::Array<T>`              |
 | `MAP<K, V>`              | `feldera_sqllib::Map<K, V>`             |
 | `UUID`                   | `feldera_sqllib::Uuid`                  |
-| `VARIANT`                | `feldera_sqllib::Variant`               |
+| `VARIANT`                | `feldera_sqllib::SqlVariant`            |
 | `ROW`                    | `Tup`N                                  |
 | User-defined struct type | `Tup`N                                  |
 
@@ -301,6 +306,12 @@ Currently `feldera_sqllib::Map` is defined as `type Map =
 Arc<BTreeMap>`, and `feldera_sqllib::Array` is defined as `type Array
 = Arc<Vec>`.  Currently `feldera_sqllib::SqlString` is a thin wrapper
 type around the `ArcStr` type from the `arcstr` crate.
+
+`feldera_sqllib::SqlVariant` is the Rust representation of
+`VARIANT` values.  However, a SQL program compiled with the
+setting [`FELDERA_FLAT_VARIANT`](/sql/grammar/#experimental-options) to `OFF`
+will generate code using `Variant`.  `Variant` will
+be soon removed, and we suggest migrating away from it.
 
 A `ROW` type with N fields is represented by a Rust `Tup`N datatype.  A
 user-defined structure type is also represented by a tuple `Tup`N
@@ -386,19 +397,19 @@ including only wrapper functions that call the API of this crate in
   recommend users to use function names that are unlikely to
   match future additions, e.g., by using an unusual custom prefix.
 
+* The names of user-defined functions, user-defined aggregates, and
+  their parameters can contain only letters, digits, and `_`, and must
+  start with a letter or `_`.  These names cannot be `_` or a
+  [Rust keyword](https://doc.rust-lang.org/reference/keywords.html),
+  such as `type` or `loop`.
+
 * Polymorphic functions are not supported.  For example, in SQL the
   addition operation operates on any numeric types; such an operation
   cannot be implemented as a single user-defined function.
 
 ## User-defined aggregates
 
-:::warning Experimental feature
-
-Rust UDA support is currently experimental and may undergo significant
-changes, including non-backward-compatible modifications, in future
-releases of Feldera.
-
-:::
+<p className="preview-note">Rust user-defined aggregates are in <a href="/feature-maturity">preview</a>.</p>
 
 :::danger
 
@@ -450,8 +461,15 @@ define 3 Rust objects:
     [`MonoidValue`](https://docs.rs/dbsp/latest/dbsp/algebra/trait.MonoidValue.html).
     `DBData` allows accumulators to be stored in relations which may be
     spilled to disk; among other traits, it requires `Ord` and
-    `ArchivedDBData`.  `MonoidValue` essentially requires the traits
-    `Zero`, `HasZero`, `Add` (and variants such as `AddByRef`).
+    `ArchivedDBData`.  The latter requires the type's archived form to
+    implement
+    [`OrdRepr`](https://docs.rs/dbsp/latest/dbsp/dynamic/trait.OrdRepr.html),
+    which orders an archived value against an unarchived one without
+    deserializing it; storage uses this comparison to search data on disk,
+    so it must agree with `Ord`.  A type whose `Ord` is derived can derive
+    it too, with `#[derive(feldera_macros::OrdRepr)]`.  `MonoidValue`
+    essentially requires the traits `Zero`, `HasZero`, `Add` (and variants
+    such as `AddByRef`).
 
   - [`MulByRef`](https://docs.rs/dbsp/latest/dbsp/algebra/trait.MulByRef.html)
     which allows accumulator values to be multiplied by integer
@@ -631,6 +649,12 @@ impl<D: Fallible + ?Sized> rkyv::Deserialize<I256Wrapper, D> for ArchivedI256Wra
     }
 }
 
+impl dbsp::dynamic::OrdRepr<I256Wrapper> for ArchivedI256Wrapper {
+    fn ord_cmp(&self, other: &I256Wrapper) -> std::cmp::Ordering {
+        I256::from_be_bytes(self.bytes).cmp(&other.data)
+    }
+}
+
 pub type i128_sum_accumulator_type = I256Wrapper;
 
 pub fn i128_sum_map(val: ByteArray) -> i128_sum_accumulator_type {
@@ -667,13 +691,6 @@ Currently user-defined non-linear aggregation functions are not
 supported.  These may be added in the future.
 
 ## User-defined preprocessors
-
-:::warning Experimental feature
-
-Preprocessor support is currently experimental and may undergo significant changes, including
-non-backward-compatible modifications, in future releases of Feldera.
-
-:::
 
 :::danger
 
@@ -726,6 +743,9 @@ pub struct PreprocessorConfig {
     pub message_oriented: bool,
     /// Arbitrary additional configuration as a JSON Value.
     pub config: Value,
+    /// Maximum allowed duration of one call to the preprocessor.
+    /// When not set it defaults to 1 second; `null` disables the check.
+    pub max_allowed_call_duration: Option<Option<ConfigDuration>>,
 }
 ```
 
@@ -820,36 +840,35 @@ a decryption key based on the topic a record arrived on.
 
 ```rust
 /// Connector metadata attached to each input record.
-pub struct ConnectorMetadata(BTreeMap<Variant, Variant>);
+pub struct ConnectorMetadata(BTreeMap<String, VariantValue>);
 ```
 
-Attribute names are `Variant::String` keys; values are
-[`Variant`](/sql/json/#the-variant-type)s.
-For example, the Kafka connector may attach an attribute `kafka_timestamp` with a
-type `feldera_sqllib::Timestamp`.
+Attribute names are strings. Values are `feldera_sqllib::VariantValue`s:
+owned [`VARIANT`](/sql/json/#the-variant-type) values with arms such as
+`VariantValue::String`, `VariantValue::Int64`, `VariantValue::Binary`, and
+`VariantValue::Object`.
+For example, the Kafka connector may attach an attribute `kafka_timestamp`
+that holds a `VariantValue::TimestampNtzMicros`, which wraps a
+`chrono::NaiveDateTime`.
 
 If the connector does not provide metadata, its value is `None`.
 
-A preprocessor reads attributes from the `ConnectorMetadata` through two getters:
+A preprocessor reads an attribute from the `ConnectorMetadata` by its name:
 
 ```rust
 impl ConnectorMetadata {
-    /// Returns the attribute stored under `key`, or `None` if absent.
-    pub fn get(&self, key: &Variant) -> Option<&Variant>;
-
-    /// Returns the attribute stored under the string key `name`, or `None`
-    /// if absent.
-    pub fn get_by_name(&self, name: &str) -> Option<&Variant>;
+    /// Returns the attribute stored under `name`, or `None` if absent.
+    pub fn get_by_name(&self, name: &str) -> Option<&VariantValue>;
 }
 ```
 
-Because connectors key their attributes by string, `get_by_name` is the
-common lookup; `get` accepts an arbitrary `Variant` key.  For example, a
-preprocessor can select its behavior based on the Kafka topic a record
-arrived on:
+For example, a preprocessor can select its behavior based on the Kafka
+topic a record arrived on:
 
 ```rust
-if let Some(Variant::String(topic)) = metadata.get_by_name("kafka_topic") {
+use feldera_sqllib::VariantValue;
+
+if let Some(VariantValue::String(topic)) = metadata.get_by_name("kafka_topic") {
     // Choose a transformation based on the topic name.
 }
 ```
@@ -860,7 +879,7 @@ Here is an example extracting a string value:
 // Retrieve the topic name as a string; use "" when the attribute is
 // absent or is not a string.
 let topic: &str = match metadata.get_by_name("kafka_topic") {
-    Some(Variant::String(topic)) => topic.str(),
+    Some(VariantValue::String(topic)) => topic.as_str(),
     _ => "",
 };
 ```
@@ -985,7 +1004,11 @@ Preprocessors are enabled by adding a `preprocessor` field to the connector conf
 Each entry has
 - a string `name` (matching a registered factory)
 - a boolean `message_oriented` property
-- a `config` object, passed verbatim to `PreprocessorFactory::create`.
+- a `config` object, passed verbatim to `PreprocessorFactory::create`
+- an optional `max_allowed_call_duration` string, such as `"10s"` or `"2m"`:
+  the maximum allowed duration of one call to the preprocessor.
+  The default is `"1s"`, and `null` disables the check.  Values less than
+  1 second are raised to 1 second.
 
 ```json
 {
@@ -994,10 +1017,23 @@ Each entry has
   "preprocessor": [{
       "name": "logger",
       "message_oriented": true,
-      "config": { <logger-specific configuration> }
+      "config": { <logger-specific configuration> },
+      "max_allowed_call_duration": "10s"
   }]
 }
 ```
+
+While a call to the preprocessor runs longer than `max_allowed_call_duration`,
+the connector status reports the connector as unhealthy, and the pipeline
+log contains a warning with the name of the preprocessor and the number
+of its instances that have a late call.  As soon as the late calls return,
+the connector status again reports the health that the connector itself
+reports, and the pipeline log contains a message that the calls returned.
+The pipeline checks the calls once per second, so it may not report a call
+that runs only a little longer than `max_allowed_call_duration`.
+
+The pipeline does not interrupt an outstanding call: a preprocessor that
+waits for another service must set its own timeouts.
 
 :::note
 
@@ -1006,13 +1042,6 @@ Currently exactly one preprocessor may be specified per connector.
 :::
 
 ## User-defined postprocessors
-
-:::warning Experimental feature
-
-Postprocessor support is currently experimental and may undergo significant changes, including
-non-backward-compatible modifications, in future releases of Feldera.
-
-:::
 
 :::danger
 

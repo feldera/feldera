@@ -1,7 +1,7 @@
 # See https://pre-commit.com for more information
 # See https://pre-commit.com/hooks.html for more hooks
 default_language_version:
-  rust: 1.96.1
+  rust: 1.99.0
 repos:
   - repo: local
     hooks:
@@ -15,7 +15,7 @@ repos:
       - id: cargo-clippy-check
         name: Clippy Check
         description: Run the Clippy linter on the package.
-        entry: cargo clippy --locked --no-deps -- -D warnings
+        entry: cargo clippy --locked --no-deps --all-targets -- -D warnings
         language: rust
         files: \.rs$
         pass_filenames: false
@@ -80,8 +80,8 @@ repos:
       # generation adds documentation to e.g., the rest-api crate.
       - id: cargo-doc
         name: Cargo Documentation
-        description: Generate documentation with warnings treated as errors
-        entry: bash -c 'RUSTDOCFLAGS="-D warnings" cargo doc --no-deps'
+        description: Generate documentation, including private items, with warnings treated as errors
+        entry: bash -c 'RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items'
         language: rust
         files: \.rs$
         pass_filenames: false

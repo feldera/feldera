@@ -3,25 +3,36 @@
 </script>
 
 <script lang="ts">
-  import PipelineStatus from '$lib/components/pipelines/list/PipelineStatusDot.svelte'
-  import { resolve } from '$lib/functions/svelte'
-  import { matchesSubstring } from '$lib/functions/common/string'
-  import { type PipelineThumb } from '$lib/services/pipelineManager'
+  import PipelineStatus from '#lib/components/pipelines/list/PipelineStatusDot.svelte'
+  import PipelineSearch from '#lib/components/pipelines/PipelineSearch.svelte'
+  import { matchesPipelineSearch, nameMatchesFirst } from '#lib/functions/pipelines/search.ts'
+  import { resolve } from '#lib/functions/svelte.ts'
+  import { type PipelineThumb } from '#lib/services/pipelineManager.ts'
 
   let {
     pipelineName,
     pipelines = $bindable(),
     onclose,
-    onaction
+    onaction,
+    tagsLayout = 'right'
   }: {
     pipelineName: string
     pipelines: PipelineThumb[] | undefined
     onclose?: () => void
     onaction?: () => void
+    /** The place of the tag list. See `tagsLayout` in `PipelineSearch`. */
+    tagsLayout?: 'right' | 'below'
   } = $props()
 
-  let nameSearch = $state('')
-  const visiblePipelines = $derived(pipelines?.filter((p) => matchesSubstring(p.name, nameSearch)))
+  let searchQuery = $state('')
+  let tagFilters = $state<string[]>([])
+  const visiblePipelines = $derived(
+    pipelines &&
+      nameMatchesFirst(
+        pipelines.filter((p) => matchesPipelineSearch(p, searchQuery, tagFilters)),
+        searchQuery
+      )
+  )
   const bindScrollY = (node: HTMLElement, val: { scrollY: number }) => {
     $effect(() => {
       node.scrollTop = scrollY
@@ -37,27 +48,36 @@
 </script>
 
 <div
-  class="relative scrollbar flex flex-col gap-2 pr-2"
+  class="relative scrollbar flex flex-col gap-2 pr-3"
   style="overflow-y: overlay;"
   use:bindScrollY={{ scrollY }}
 >
-  <div class="bg-white-dark sticky top-0 -mr-1 flex items-center gap-2 pb-2 pl-2">
-    <input
-      class="input h-8 min-w-0 flex-1"
-      type="search"
-      placeholder="Search pipelines..."
-      bind:value={nameSearch}
-    />
-    <button onclick={onclose} class="fd fd-x btn-icon text-[24px]" aria-label="Close pipelines list"
-    ></button>
+  <div class="sticky top-0 flex flex-col gap-2 bg-page pb-2">
+    <!-- 40px tall, like the file tab row beside it, so the two line up. -->
+    <div class="flex h-10 items-center justify-between gap-2 pr-1 pl-3">
+      <span class="text-base font-medium text-surface-600-400">Pipelines</span>
+      <button
+        onclick={onclose}
+        class="fd fd-x btn-icon btn-icon-sm text-[16px] text-surface-700-300"
+        aria-label="Close pipelines list"
+      ></button>
+    </div>
+    <PipelineSearch
+      pipelines={pipelines ?? []}
+      bind:query={searchQuery}
+      bind:tagFilters
+      {tagsLayout}
+      inputClass="w-full"
+    ></PipelineSearch>
   </div>
   {#if visiblePipelines}
     {#each visiblePipelines as pipeline}
       <a
-        class="flex h-9 flex-nowrap items-center justify-between gap-2 rounded py-2 pl-4 {pipelineName ===
+        class="flex h-9 flex-nowrap items-center justify-between gap-2 rounded py-2 pr-1 pl-3 {pipelineName ===
         pipeline.name
-          ? 'bg-surface-50-950'
-          : 'hover:bg-surface-50-950'}"
+          ? 'bg-surface-950-50/[0.08] font-medium text-surface-950-50'
+          : 'hover-bg'}"
+        aria-current={pipelineName === pipeline.name ? 'page' : undefined}
         onclick={onaction}
         href={resolve(`/pipelines/${encodeURI(pipeline.name)}/`)}
       >
@@ -73,7 +93,7 @@
 </div>
 
 {#snippet placeholderList()}
-  <div class="flex flex-col gap-2 pt-1 pr-2 pl-3">
+  <div class="flex flex-col gap-2 pt-1 pr-3 pl-3">
     {#each new Array(10).fill(undefined) as _}
       <div class="flex flex-nowrap items-center justify-between gap-6 py-2.5">
         <div class="placeholder max-w-64 grow animate-pulse"></div>

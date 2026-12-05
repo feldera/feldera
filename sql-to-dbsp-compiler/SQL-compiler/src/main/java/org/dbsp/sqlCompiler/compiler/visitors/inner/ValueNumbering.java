@@ -6,8 +6,10 @@ import org.dbsp.sqlCompiler.ir.IDBSPDeclaration;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.*;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
+import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
+import org.dbsp.sqlCompiler.ir.statement.DBSPStatement;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
-import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDecimal;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRef;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.util.IIndentStream;
 import org.dbsp.util.Linq;
@@ -15,20 +17,25 @@ import org.dbsp.util.Logger;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.CheckReturnValue;
+import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /** Find common subexpressions, write them into the 'canonical' map. */
 public class ValueNumbering extends InnerVisitor {
-    record ExpressionUser(DBSPExpression expression, int operand) {
+    /** 'closure' is the innermost closure that contains 'expression' */
+    record ExpressionUser(DBSPExpression expression, int operand, @Nullable DBSPClosureExpression closure) {
         @Override
         public String toString() {
             return "ExpressionUser(" + this.expression.getId() + " " +
-                    this.expression + ", operand=" + this.operand + ")";
+                    this.expression + ", operand=" + this.operand +
+                    ", closure=" + (this.closure == null ? "none" : this.closure.getId()) + ")";
         }
     }
 
@@ -47,8 +54,8 @@ public class ValueNumbering extends InnerVisitor {
             this.dependsOn = dependsOn;
         }
 
-        void use(DBSPExpression user, int operand) {
-            this.users.add(new ExpressionUser(user, operand));
+        void use(DBSPExpression user, int operand, @Nullable DBSPClosureExpression closure) {
+            this.users.add(new ExpressionUser(user, operand, closure));
         }
 
         @Override
@@ -59,25 +66,45 @@ public class ValueNumbering extends InnerVisitor {
                     (this.expensive ? "*" : "");
         }
 
-        /** Check if an expression has multiple users.
+        /** One use of an expression: operand 'operand' of 'user'.  'user' is a canonical expression, or
+         * a user without a value number.  If CSE never shares 'user', 'outer' is a use of 'user'. */
+        record Use(@Nullable Use outer, DBSPExpression user, int operand) {}
+
+        /** The distinct uses of this expression in 'closure'.  CSE never shares a borrow, clone, deref
+         * or tuple, so each use of such a user, combined with the operand, is a use of this expression.
          *
          * @param translation A map from expression to canonical expression.
-         * @return True if there are at least 2 users. */
-        boolean manyUsers(Map<DBSPExpression, CanonicalExpression> translation) {
+         * @param closure     Only the users that are in this closure, and not in a closure nested in it, count. */
+        Set<Use> uses(Map<DBSPExpression, CanonicalExpression> translation, DBSPClosureExpression closure) {
+            Set<Use> result = new HashSet<>();
+            for (ExpressionUser l : this.users) {
+                if (l.closure != closure)
+                    continue;
+                CanonicalExpression user = translation.get(l.expression);
+                if (user == null) {
+                    result.add(new Use(null, l.expression, l.operand));
+                } else if (ExpressionsCSE.neverShared(user.expression)) {
+                    Set<Use> outerUses = user.uses(translation, closure);
+                    if (outerUses.isEmpty())
+                        result.add(new Use(null, user.expression, l.operand));
+                    for (Use outer : outerUses)
+                        result.add(new Use(outer, user.expression, l.operand));
+                } else {
+                    result.add(new Use(null, user.expression, l.operand));
+                }
+            }
+            return result;
+        }
+
+        /** Check if an expression has multiple uses in one closure.
+         *
+         * @param translation A map from expression to canonical expression.
+         * @param closure     Only the users that are in this closure, and not in a closure nested in it, count.
+         * @return True if there are at least 2 uses. */
+        boolean manyUsers(Map<DBSPExpression, CanonicalExpression> translation, DBSPClosureExpression closure) {
             if (this.users.size() < 2)
                 return false;
-            Set<ExpressionUser> canon = new HashSet<>();
-            for (var l: this.users) {
-                if (translation.containsKey(l.expression)) {
-                    DBSPExpression canonical = translation.get(l.expression).expression;
-                    canon.add(new ExpressionUser(canonical, l.operand));
-                } else {
-                    canon.add(new ExpressionUser(this.expression, l.operand));
-                }
-                if (canon.size() > 1)
-                    return true;
-            }
-            return false;
+            return this.uses(translation, closure).size() > 1;
         }
     }
 
@@ -85,9 +112,16 @@ public class ValueNumbering extends InnerVisitor {
     public final Map<DBSPExpression, CanonicalExpression> canonical;
     final Map<String, CanonicalExpression> representation;
     final ResolveReferences resolver;
-    /** If true we cannot CSE safely */
+    /** True if the expression contains an assignment, or a mutable borrow of an expression whose
+     * base is not a variable; CSE is then unsafe */
     public boolean foundAssignment;
-    public final List<Boolean> inClosure;
+    /** The closures that contain the visited node, innermost last */
+    final List<DBSPClosureExpression> closures;
+    /** Declarations of the variables whose value can change while the expression is evaluated:
+     * variables with a mutable reference type, and the base variables of expressions borrowed
+     * with {@code &mut}.
+     * Expressions that read these variables get no value number. */
+    final Set<IDBSPDeclaration> mutable;
 
     public ValueNumbering(DBSPCompiler compiler) {
         super(compiler);
@@ -95,7 +129,8 @@ public class ValueNumbering extends InnerVisitor {
         this.representation = new HashMap<>();
         this.resolver = new ResolveReferences(compiler, false);
         this.foundAssignment = false;
-        this.inClosure = new ArrayList<>();
+        this.closures = new ArrayList<>();
+        this.mutable = new HashSet<>();
     }
 
     @SuppressWarnings("unused")
@@ -117,35 +152,51 @@ public class ValueNumbering extends InnerVisitor {
 
     @Override
     public VisitDecision preorder(DBSPClosureExpression expression) {
-        this.inClosure.add(true);
+        this.closures.add(expression);
         return super.preorder(expression);
     }
 
     @Override
     public void postorder(DBSPClosureExpression expression) {
-        Utilities.removeLast(this.inClosure);
+        Utilities.removeLast(this.closures);
         super.postorder(expression);
+    }
+
+    @Nullable
+    DBSPClosureExpression innermostClosure() {
+        return this.closures.isEmpty() ? null : Utilities.last(this.closures);
     }
 
     @Override
     public void postorder(DBSPLiteral literal) {
+        // All literals are cheap
         Representation repr;
-        boolean expensive = literal.getType().is(DBSPTypeDecimal.class);
         if (literal.isNull()) {
             repr = new Representation("None::" + literal.getType(), false);
         } else {
-            repr = new Representation(literal + ":" + literal.getType(), expensive);
+            repr = new Representation(literal + ":" + literal.getType(), false);
         }
         this.checkRepresentation(literal, repr, false);
     }
 
+    /** Record 'user' as a user of the canonical representative of 'expression'.
+     * Returns the representative, or null if 'expression' has no value number. */
+    @Nullable
+    CanonicalExpression use(DBSPExpression expression, DBSPExpression user, int operand) {
+        CanonicalExpression canon = this.canonical.get(expression);
+        if (canon != null)
+            canon.use(user, operand, this.innermostClosure());
+        return canon;
+    }
+
     Representation getId(DBSPExpression expression, DBSPExpression user, int operand) {
-        if (!this.canonical.containsKey(expression))
+        CanonicalExpression canon = this.use(expression, user, operand);
+        if (canon == null)
             // Invalid representation
             return new Representation("", new HashSet<>(), false, true);
-        CanonicalExpression canon = Utilities.getExists(this.canonical, expression);
-        canon.use(user, operand);
-        return new Representation(Long.toString(canon.expression.getId()), canon.dependsOn, canon.expensive, false);
+        // Delimited with # symbols
+        String id = "#" + canon.expression.getId() + "#";
+        return new Representation(id, canon.dependsOn, canon.expensive, false);
     }
 
     record Representation(String repr, Set<IDBSPDeclaration> dependsOn, boolean expensive, boolean invalid) {
@@ -181,7 +232,8 @@ public class ValueNumbering extends InnerVisitor {
                 .add(this.getId(expression.right, expression, 1));
         boolean expensive = switch (expression.opcode) {
             case MUL, MAP_CONVERT, MUL_INTERVAL, ADD, SUB, DIV, DIV_NULL, MOD, MUL_WEIGHT, CONCAT, IS_DISTINCT, SQL_INDEX,
-                 MAP_INDEX, VARIANT_INDEX, RUST_INDEX, DIV_INTERVAL -> true;
+                 MAP_INDEX, VARIANT_INDEX, RUST_INDEX, DIV_INTERVAL, ADD_SATURATING, SUB_SATURATING,
+                 MUL_SATURATING, DIV_SATURATING, MUL_INTERVAL_SATURATING, DIV_INTERVAL_SATURATING -> true;
             default -> false;
         };
         this.checkRepresentation(expression, repr, expensive);
@@ -212,11 +264,53 @@ public class ValueNumbering extends InnerVisitor {
         this.checkRepresentation(expression, repr, true);
     }
         
+    @Override
+    public void postorder(DBSPBlockExpression expression) {
+        // The block has no value number; it is the user of its let initializers and of its result
+        int operand = 0;
+        for (DBSPStatement stat : expression.contents) {
+            DBSPLetStatement let = stat.as(DBSPLetStatement.class);
+            if (let != null && let.initializer != null)
+                this.use(let.initializer, expression, operand);
+            operand++;
+        }
+        if (expression.lastExpression != null)
+            this.use(expression.lastExpression, expression, operand);
+    }
+
     @Override public void postorder(DBSPAssignmentExpression expression) {
         this.foundAssignment = true;
     }
 
+    /** Find the declaration of the variable at the base of 'expression', e.g., p in (*p).1.
+     * The base is what remains after removing field accesses and dereferences.
+     * Returns null if the base is not a variable. */
+    @Nullable
+    IDBSPDeclaration baseDeclaration(DBSPExpression expression) {
+        while (true) {
+            if (expression.is(DBSPFieldExpression.class))
+                expression = expression.to(DBSPFieldExpression.class).expression;
+            else if (expression.is(DBSPDerefExpression.class))
+                expression = expression.to(DBSPDerefExpression.class).expression;
+            else
+                break;
+        }
+        DBSPVariablePath var = expression.as(DBSPVariablePath.class);
+        if (var == null)
+            return null;
+        return this.resolver.reference.get(var);
+    }
+
     @Override public void postorder(DBSPBorrowExpression expression) {
+        if (expression.mut) {
+            // A mutable borrow gets no value number: each one can change the borrowed value
+            IDBSPDeclaration base = this.baseDeclaration(expression.expression);
+            if (base == null)
+                this.foundAssignment = true;
+            else
+                this.mutable.add(base);
+            return;
+        }
         Representation repr = new Representation("&", false)
                 .add(this.getId(expression.expression, expression, 0));
         this.checkRepresentation(expression, repr, false);
@@ -274,8 +368,9 @@ public class ValueNumbering extends InnerVisitor {
     }
 
     @Override public void postorder(DBSPPathExpression expression) {
+        // toString includes the generic arguments
         this.checkRepresentation(expression,
-                new Representation(expression.path.asString(), false), false);
+                new Representation(expression.path.toString(), false), false);
     }
 
     @Override public void postorder(DBSPRawTupleExpression expression) {
@@ -304,7 +399,8 @@ public class ValueNumbering extends InnerVisitor {
         if (expression.fields == null) {
             repr = repr.add(expression + ":" + expression.type);
         } else {
-            repr = repr.add("Tup(");
+            // The type distinguishes nullable tuples
+            repr = repr.add("(" + expression.type + ")Tup(");
             int operand = 0;
             for (DBSPExpression elem : expression.fields)
                 repr = repr.add(this.getId(elem, expression, operand++)).add(",");
@@ -314,7 +410,8 @@ public class ValueNumbering extends InnerVisitor {
     }
 
     @Override public void postorder(DBSPUnaryExpression expression) {
-        Representation repr = new Representation(expression.opcode.toString(), false)
+        // The type distinguishes conversions such as INTEGER_TO_DECIMAL to different precisions
+        Representation repr = new Representation("(" + expression.type + ")" + expression.opcode, false)
                 .add(this.getId(expression.source, expression, 0));
         boolean expensive = expression.opcode != DBSPOpcode.NOT;
         this.checkRepresentation(expression, repr, expensive);
@@ -323,13 +420,16 @@ public class ValueNumbering extends InnerVisitor {
     @Override public void postorder(DBSPVariablePath var) {
         IDBSPDeclaration decl = this.resolver.reference.get(var);
         Utilities.enforce(decl != null);
+        DBSPTypeRef ref = var.getType().as(DBSPTypeRef.class);
+        if (ref != null && ref.mutable)
+            this.mutable.add(decl);
         Representation repr = new Representation(
                 Long.toString(decl.getId()), Linq.set(decl), false, false);
         this.checkRepresentation(var, repr, false);
     }
 
     void checkRepresentation(DBSPExpression expression, Representation repr, boolean expensive) {
-        if (repr.invalid || this.inClosure.isEmpty())
+        if (repr.invalid || this.closures.isEmpty())
             return;
         if (this.representation.containsKey(repr.repr())) {
             CanonicalExpression expr = Utilities.getExists(this.representation, repr.repr());
@@ -352,10 +452,18 @@ public class ValueNumbering extends InnerVisitor {
         this.representation.clear();
         this.resolver.apply(node);
         this.foundAssignment = false;
+        this.mutable.clear();
     }
 
     @Override
     public void endVisit() {
+        // An expression that reads a mutable variable has no canonical representative
+        Iterator<Map.Entry<DBSPExpression, CanonicalExpression>> entries = this.canonical.entrySet().iterator();
+        while (entries.hasNext()) {
+            CanonicalExpression canon = entries.next().getValue();
+            if (!Collections.disjoint(canon.dependsOn, this.mutable))
+                entries.remove();
+        }
         if (this.getDebugLevel() >= 1) {
             IIndentStream stream = Logger.INSTANCE.belowLevel(this, 1);
             this.dump(stream);

@@ -15,6 +15,7 @@ import {
     formatLeafCount,
     nodeChips
 } from './chips.js'
+import { MAX_ZOOM } from './viewport.js'
 
 const decode = (uri: string): string => decodeURIComponent(uri.replace('data:image/svg+xml;utf8,', ''))
 
@@ -22,6 +23,12 @@ const decode = (uri: string): string => decodeURIComponent(uri.replace('data:ima
  *  its leading whitespace, so `width` does not also match `stroke-width`. */
 const attr = (svg: string, tag: string, name: string): number =>
     Number(new RegExp(`<${tag}[^>]*?\\s${name}="([\\d.]+)"`).exec(svg)![1])
+
+/** Width and height of the image in graph pixels, as its `viewBox` sets them. */
+const viewBox = (svg: string) => {
+    const [, width, height] = /viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(svg)!
+    return { width: Number(width), height: Number(height) }
+}
 
 /** The image without the icon, whose own shapes would otherwise count as the chip's. */
 const withoutIcon = (svg: string): string => svg.replace(/<g[\s\S]*?<\/g>/, '')
@@ -79,7 +86,22 @@ describe('nodeChips', () => {
         // The badge canvas is a fixed size in the stylesheet; a pill wider than the canvas would
         // be clipped, and a taller one would distort.
         const svg = decode(nodeChips(false, 999_999_999, 'light')[1]!)
-        expect(attr(svg, 'rect', 'width')).toBeLessThanOrEqual(attr(svg, 'svg', 'width'))
+        expect(attr(svg, 'rect', 'width')).toBeLessThanOrEqual(viewBox(svg).width)
+    })
+
+    it('rasterizes at the largest node cache scale, so Safari does not upscale the bitmap', () => {
+        // Safari rasterizes an SVG image at its intrinsic size. Cytoscape draws the image into a node
+        // cache at the power-of-two scale at or above zoom * devicePixelRatio (2 on Retina).
+        const RETINA_PIXEL_RATIO = 2
+        const MIN_SCALE = 2 ** Math.ceil(Math.log2(MAX_ZOOM * RETINA_PIXEL_RATIO))
+        for (const svg of nodeChips(true, 12, 'light').map((uri) => decode(uri))) {
+            const box = viewBox(svg)
+            expect(attr(svg, 'svg', 'width')).toBeGreaterThanOrEqual(MIN_SCALE * box.width)
+            expect(attr(svg, 'svg', 'height')).toBeGreaterThanOrEqual(MIN_SCALE * box.height)
+            // Same aspect ratio as the viewBox, so the chip is not distorted.
+            expect(attr(svg, 'svg', 'width') / attr(svg, 'svg', 'height'))
+                .toBeCloseTo(box.width / box.height, 5)
+        }
     })
 
     it('draws both chips at the node font size, the counter the taller of the two', () => {
@@ -87,9 +109,9 @@ describe('nodeChips', () => {
         for (const svg of [code!, badge!]) {
             expect(attr(svg, 'text', 'font-size')).toBe(CHIP_FONT_SIZE)
         }
-        expect(attr(code!, 'svg', 'height')).toBe(CODE_CHIP_HEIGHT)
+        expect(viewBox(code!).height).toBe(CODE_CHIP_HEIGHT)
         // The counter is taller by the padding around its count.
-        expect(attr(badge!, 'svg', 'height')).toBe(BADGE_HEIGHT)
+        expect(viewBox(badge!).height).toBe(BADGE_HEIGHT)
         expect(BADGE_HEIGHT).toBeGreaterThan(CODE_CHIP_HEIGHT)
     })
 
@@ -140,7 +162,7 @@ describe('nodeChips', () => {
             const svg = counter(leafCount)
             const pill = rects(svg)[0]!
             // The rect is inset by half its stroke, so its right edge lands half a pixel inside.
-            expect(pill.x + pill.width, String(leafCount)).toBeCloseTo(attr(svg, 'svg', 'width') - 0.5, 5)
+            expect(pill.x + pill.width, String(leafCount)).toBeCloseTo(viewBox(svg).width - 0.5, 5)
             expect(pill.width + 1).toBeCloseTo(badgePillWidth(formatLeafCount(leafCount)), 5)
         }
     })
@@ -161,8 +183,8 @@ describe('counter controls', () => {
     })
 
     it('centers the control in the pill, the icon giving way to it', () => {
-        // A pill under the pointer is a button about to be pressed, so it carries the one glyph that
-        // says what pressing it does and nothing else.
+        // When the pointer is on the pill, the pill shows only the icon of the action that a click
+        // does.
         for (const glyph of ['expand', 'collapse'] as const) {
             const svg = counter(7, glyph)
             expect(svg, glyph).not.toContain('<g')
@@ -181,12 +203,12 @@ describe('counter controls', () => {
                 .toBe(width(counter(leafCount)))
         }
         // Which is only worth anything if the count's own width varies in the first place.
-        expect(badgePillWidth('7')).toBeLessThan(badgePillWidth('1000M'))
-        expect(badgePillWidth('1000M')).toBe(BADGE_CANVAS_WIDTH)
+        expect(badgePillWidth('7')).toBeLessThan(badgePillWidth('9.9K'))
+        expect(badgePillWidth('9.9K')).toBe(BADGE_CANVAS_WIDTH)
     })
 
     it('leaves an empty counter slot empty, control or not', () => {
-        // A primitive operator counts nothing, so it has no control to press either.
+        // An operator has no counter chip, so it has no expand or collapse icon either.
         expect(nodeChips(true, 0, 'light', 'expand')[1]).toBe(CHIP_NONE)
     })
 
@@ -207,7 +229,7 @@ describe('the code chip label', () => {
         // Three glyphs, not the nine characters of the escaped form: sizing the chip off the escaped
         // text would make it three times too wide.
         expect(attr(code, 'text', 'textLength')).toBeCloseTo(3 * CHIP_FONT_SIZE * 0.6, 5)
-        expect(attr(code, 'svg', 'width')).toBeCloseTo(CODE_CHIP_WIDTH, 5)
+        expect(viewBox(code).width).toBeCloseTo(CODE_CHIP_WIDTH, 5)
     })
 })
 
@@ -222,17 +244,25 @@ describe('formatLeafCount', () => {
         expect(formatLeafCount(1_000)).toBe('1K')
         expect(formatLeafCount(1_540)).toBe('1.5K')
         expect(formatLeafCount(12_345)).toBe('12K')
+        expect(formatLeafCount(123_456)).toBe('123K')
         expect(formatLeafCount(2_400_000)).toBe('2.4M')
+        expect(formatLeafCount(Number.MAX_SAFE_INTEGER)).toBe('9Q')
     })
 
-    it('keeps one decimal below ten of a unit and none above it', () => {
-        // Which is what holds every label to the five characters the canvas is sized for.
+    it('rounds to two significant digits, half up, or three when they fill a group', () => {
+        expect(formatLeafCount(1_049)).toBe('1K')
         expect(formatLeafCount(1_050)).toBe('1.1K')
-        expect(formatLeafCount(9_949)).toBe('9.9K')
         expect(formatLeafCount(9_950)).toBe('10K')
-        expect(formatLeafCount(999_999)).toBe('1000K')
-        for (const count of [0, 999, 1_000, 9_950, 999_999, 999_999_999, Number.MAX_SAFE_INTEGER]) {
-            expect(formatLeafCount(count).length, String(count)).toBeLessThanOrEqual('1000M'.length)
+        expect(formatLeafCount(99_500)).toBe('100K')
+        expect(formatLeafCount(999_499)).toBe('999K')
+        expect(formatLeafCount(999_500)).toBe('1M')
+        expect(formatLeafCount(999_999)).toBe('1M')
+    })
+
+    it('fits every label in the four characters the canvas is sized for', () => {
+        const counts = [0, 999, 1_000, 9_949, 99_499, 999_999, 999_999_999, Number.MAX_SAFE_INTEGER]
+        for (const count of counts) {
+            expect(formatLeafCount(count).length, String(count)).toBeLessThanOrEqual('9.9K'.length)
         }
     })
 })

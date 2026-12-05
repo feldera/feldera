@@ -52,6 +52,11 @@ aggregation functions `BIT_AND`, `BIT_OR`, and `BIT_XOR`.
     <td><code>x'ab' || x'cd'</code> => <code>x'ABCD'</code></td>
   </tr>
   <tr>
+    <td><a id="endswith"></a><code>ENDSWITH</code>(binary, suffix)</td>
+    <td>Returns <code>TRUE</code> if the bytes of <code>binary</code> end with the bytes of <code>suffix</code>.  An empty <code>suffix</code> gives <code>TRUE</code>.  If any argument is <code>NULL</code>, returns <code>NULL</code>.</td>
+    <td><code>ENDSWITH(x'abcdef', x'ef')</code> => <code>TRUE</code></td>
+  </tr>
+  <tr>
     <td><a id="gunzip"></a><code>GUNZIP</code>(binary)</td>
     <td>
         Decompresses a binary string using the GZIP algorithm.
@@ -100,14 +105,20 @@ aggregation functions `BIT_AND`, `BIT_OR`, and `BIT_XOR`.
     <td><code>right(x'abcdef', 2)</code> => <code>cdef</code></td>
   </tr>
   <tr>
+    <td><a id="startswith"></a><code>STARTSWITH</code>(binary, prefix)</td>
+    <td>Returns <code>TRUE</code> if the bytes of <code>binary</code> start with the bytes of <code>prefix</code>.  An empty <code>prefix</code> gives <code>TRUE</code>.  If any argument is <code>NULL</code>, returns <code>NULL</code>.</td>
+    <td><code>STARTSWITH(x'abcdef', x'ab')</code> => <code>TRUE</code></td>
+  </tr>
+  <tr>
     <td><a id="substring"></a><code>SUBSTRING</code>(binary FROM integer)</td>
     <td>Generate a substring of binary starting at the given offset in bytes. The first offset is 1. If the start position integer is less than 1, it is treated as 1</td>
     <td><code>SUBSTRING(x'123456', 3)</code> => <code>x'56'</code></td>
   </tr>
   <tr>
     <td><code>SUBSTRING</code>(binary FROM integer1 FOR integer2)</td>
-    <td>Generate a substring of binary starting at the given offset in bytes with the given length. The first offset is 1. If the start position integer is less than 1, it is treated as 1. Negative lengths or offsets larger than length return an empty result.</td>
-    <td><code>SUBSTRING(x'1234567890' FROM 3 FOR 2)</code> => <code>x'5678'</code></td>
+    <td>Generate a substring of binary starting at the given offset in bytes with the given length. The first offset is 1. If the start position integer1 is less than 1, only <code>max(integer2 + integer1 - 1, 0)</code> bytes are returned, starting with the first byte. Negative lengths or offsets larger than length return an empty result.</td>
+    <td><code>SUBSTRING(x'1234567890' FROM 3 FOR 2)</code> => <code>x'5678'</code><br></br>
+        <code>SUBSTRING(x'1234567890' FROM 0 FOR 2)</code> => <code>x'12'</code></td>
   </tr>
   <tr>
     <td><a id="to_hex"></a><code>TO_HEX</code>(binary)</td>

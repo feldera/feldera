@@ -1,13 +1,8 @@
 <script lang="ts" module>
   import type { NodeAttributes, TooltipRow } from 'profiler-lib'
-  import {
-    measurementCategory,
-    measurementDescription,
-    measurementLabel,
-    shadeOfRed
-  } from 'profiler-lib'
+  import { MetricDescriptions, shadeOfRed } from 'profiler-lib'
   import { SvelteSet } from 'svelte/reactivity'
-  import { groupBy } from '$lib/functions/array'
+  import { groupBy } from '../functions/array'
 
   export type TooltipData =
     | { nodeAttributes: NodeAttributes }
@@ -89,7 +84,7 @@
 
                     <!-- Metric rows grouped by category -->
                     <tbody>
-                        {#each groupBy( nodeAttributes.rows, (row: TooltipRow) => measurementCategory(row.metric), ) as [category, rows]}
+                        {#each groupBy( nodeAttributes.rows, (row: TooltipRow) => MetricDescriptions.category(row.metric), ) as [category, rows]}
                             <!-- Category header row -->
                             <tr
                                 class="category-header"
@@ -102,7 +97,7 @@
                             >
                                 <td
                                     colspan={nodeAttributes.columns.length + 1}
-                                    class="category-header-cell"
+                                    class="category-header-cell hover-bg"
                                 >
                                     <span class="category-icon font-mono"
                                         >{collapsedCategories.has(category)
@@ -115,13 +110,13 @@
                             <!-- Metric rows for this category -->
                             {#if !collapsedCategories.has(category)}
                                 {#each rows as row}
-                                    {#if !measurementDescription(row.metric).advanced || showAdvanced}
+                                    {#if MetricDescriptions.isShown(row.metric, showAdvanced)}
                                         <tr>
                                             <td
                                                 class:current-metric={row.isCurrentMetric}
-                                                title={measurementDescription(
+                                                title={MetricDescriptions.describe(
                                                     row.metric,
-                                                ).description}>{measurementLabel(
+                                                ).description}>{MetricDescriptions.label(
                                                     row.metric,
                                                 )}</td
                                             >
@@ -272,7 +267,7 @@
     }
 
     .profiler-tooltip table td.source-code {
-        font-family: monospace;
+        font-family: var(--font-mono, monospace);
         white-space: pre-wrap;
         text-align: left;
         min-width: 80ch;
@@ -287,12 +282,9 @@
         z-index: 1;
     }
 
-    .profiler-tooltip table tr.category-header:hover {
-        opacity: 0.9;
-    }
-
     .profiler-tooltip table td.category-header-cell {
-        background-color: rgb(102, 126, 234);
+        --hover-base: rgb(102, 126, 234);
+        background-color: var(--hover-base);
     }
 
     .profiler-tooltip table .category-icon {

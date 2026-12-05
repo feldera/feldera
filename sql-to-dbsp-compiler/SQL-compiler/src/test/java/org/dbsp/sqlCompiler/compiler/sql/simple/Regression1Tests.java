@@ -309,7 +309,7 @@ public class Regression1Tests extends SqlIoTest {
                 -- Credit card transactions.
                 CREATE TABLE transaction (
                     -- Lateness annotation: transactions cannot arrive more than 1 day out of order.
-                    ts TIMESTAMP LATENESS INTERVAL 1 DAYS,
+                    ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 DAYS,
                     amt DOUBLE,
                     customer_id BIGINT NOT NULL,
                     state VARCHAR
@@ -547,9 +547,9 @@ public class Regression1Tests extends SqlIoTest {
                 CREATE VIEW V AS SELECT CAST(x AS TIMESTAMP), CAST(10.20 AS TIMESTAMP),
                 CAST(10 AS TIMESTAMP), cast(y AS TIMESTAMP) FROM T;""");
         ccs.stepWeightOne("INSERT INTO T VALUES(10.20, 10)", """
-                 x                   | decimal             | int                 | y
-                -------------------------------------------------------------------
-                 1970-01-01 00:00:00 | 1970-01-01 00:00:00 | 1970-01-01 00:00:00 | 1970-01-01 00:00:00""");
+                 x                        | decimal                  | int                     | y
+                -------------------------------------------------------------------------------------------------
+                 1970-01-01 00:00:00.0102 | 1970-01-01 00:00:00.0102 | 1970-01-01 00:00:00.010 | 1970-01-01 00:00:00.010""");
     }
 
     @Test
@@ -572,14 +572,6 @@ public class Regression1Tests extends SqlIoTest {
                 CREATE VIEW map_arg_max_distinct_gby AS SELECT
                 id, ARG_MAX(DISTINCT c1, c2) AS c1
                 FROM map_tbl GROUP BY id;""");
-    }
-
-    @Test
-    public void testAntiJoinIntern() {
-        this.getCCS("""
-                CREATE TABLE T(x VARCHAR INTERNED, y INT);
-                CREATE TABLE S(x VARCHAR);
-                CREATE VIEW V AS SELECT T.x, y FROM T LEFT JOIN S ON T.x = S.x;""");
     }
 
     @Test
@@ -647,9 +639,9 @@ public class Regression1Tests extends SqlIoTest {
     }
 
     @Test
-    public void variantNullIntern() {
+    public void variantNullLeftJoin() {
         this.getCC("""
-                CREATE TABLE T(X INT, C VARCHAR INTERNED);
+                CREATE TABLE T(X INT, C VARCHAR);
                 CREATE TABLE S(X INT, Z VARIANT);
                 CREATE MATERIALIZED VIEW V AS SELECT T.X, S.Z
                 FROM T LEFT JOIN S ON T.X = S.X;""");
@@ -1159,17 +1151,20 @@ public class Regression1Tests extends SqlIoTest {
 
     @Test
     public void issue4889() {
-        this.getCC("""
+        this.statementsFailingInCompilation("""
                 CREATE TABLE tbl(
                 roww ROW(i1 INT, v1 VARCHAR NULL));
 
                 CREATE MATERIALIZED VIEW v1 AS SELECT
                 GREATEST_IGNORE_NULLS(NULL, roww, ROW(5, NULL)) AS roww
-                FROM tbl;
+                FROM tbl;""", "ROW values cannot be compared using 'GREATEST_IGNORE_NULLS'");
+        this.statementsFailingInCompilation("""
+                CREATE TABLE tbl(
+                roww ROW(i1 INT, v1 VARCHAR NULL));
 
                 CREATE MATERIALIZED VIEW v2 AS SELECT
                 LEAST_IGNORE_NULLS(NULL, roww, ROW(5, NULL)) AS roww
-                FROM tbl;""");
+                FROM tbl;""", "ROW values cannot be compared using 'LEAST_IGNORE_NULLS'");
     }
 
     @Test
@@ -1230,7 +1225,7 @@ public class Regression1Tests extends SqlIoTest {
 
                 CREATE MATERIALIZED VIEW v2 AS SELECT
                 roww IN (ROW(4,'cat')) AS roww
-                FROM tbl;""", "ROW values cannot be compared using '='");
+                FROM tbl;""", "ROW values cannot be compared using 'IN'");
     }
 
     @Test
@@ -1245,7 +1240,7 @@ public class Regression1Tests extends SqlIoTest {
 
                 CREATE MATERIALIZED VIEW v2 AS SELECT
                 roww NOT IN (roww) AS roww
-                FROM tbl;""", "ROW values cannot be compared using '='");
+                FROM tbl;""", "ROW values cannot be compared using 'IN'");
     }
 
     @Test
@@ -1766,37 +1761,6 @@ public class Regression1Tests extends SqlIoTest {
                 CREATE MATERIALIZED VIEW v AS SELECT
                 CAST(mapp1 AS MAP<VARCHAR, INT>) AS to_map
                 FROM tbl;""", "Cast function cannot convert value of type ");
-    }
-
-    @Test
-    public void issue5359() {
-        this.getCCS("""
-                CREATE TABLE source (
-                    id VARCHAR NOT NULL,
-                    key VARCHAR NOT NULL INTERNED,
-                    version BIGINT
-                ) WITH ('append_only' = 'true');
-
-                CREATE TABLE lookup (
-                    key VARCHAR NOT NULL INTERNED PRIMARY KEY,
-                    metadata VARCHAR
-                );
-
-                CREATE LOCAL VIEW v
-                AS
-                SELECT
-                    id,
-                    MAX(key) as key
-                FROM source
-                GROUP BY id;
-
-                CREATE VIEW result
-                AS
-                SELECT
-                    a.key,
-                    l.metadata
-                FROM v a
-                LEFT JOIN lookup l ON a.key = l.key;""");
     }
 
     @Test

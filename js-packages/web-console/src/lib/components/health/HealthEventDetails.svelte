@@ -1,8 +1,8 @@
 <script lang="ts" generics="S extends string, T extends string">
   import { Progress } from '@skeletonlabs/skeleton-svelte'
+  import { formatDateTime, formatDateTimeRange } from 'common-lib/format'
+  import type { HealthEventBucket } from 'common-ui/healthEvents'
   import { untrack } from 'svelte'
-  import { formatDateTime, formatDateTimeRange } from '$lib/functions/format'
-  import type { HealthEventBucket } from '$lib/functions/pipelines/health'
 
   type Bucket = HealthEventBucket<S, T>
   type EventDetail = { timestamp: Date; description: string }
@@ -76,7 +76,7 @@
       {eventParts.title}
     </span>
     <button
-      class="fd fd-x -m-1 ml-auto btn-icon text-[24px]"
+      class="fd fd-x -m-1 ml-auto btn-icon text-[20px]"
       onclick={onClose}
       aria-label="Confirm dangerous action"
     ></button>
@@ -88,14 +88,14 @@
 
   <div class="flex flex-nowrap items-center gap-2">
     <button
-      class="fd fd-chevron-left btn-icon hover:preset-tonal-surface"
+      class="fd fd-chevron-left btn-icon"
       onclick={() => (currentPage = (currentPage - 1 + pageNum) % pageNum)}
       aria-label="Previous event"
     >
     </button>
     {currentPage + 1}/{pageNum}
     <button
-      class="fd fd-chevron-right btn-icon hover:preset-tonal-surface"
+      class="fd fd-chevron-right btn-icon"
       onclick={() => (currentPage = (currentPage + 1) % pageNum)}
       aria-label="Next event"
     >
@@ -109,7 +109,7 @@
   {:else if loadingEvents}
     <Progress class="h-1" value={null}>
       <Progress.Track>
-        <Progress.Range class="bg-primary-500" />
+        <Progress.Range class="bg-secondary-500" />
       </Progress.Track>
     </Progress>
   {/if}

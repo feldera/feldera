@@ -31,6 +31,7 @@ import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitorProfiles;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
 import org.dbsp.sqlCompiler.circuit.operator.*;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.*;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.util.ICastable;
@@ -117,12 +118,16 @@ public abstract class CircuitVisitor
         return Utilities.last(this.context);
     }
 
+    /** Drop the private state of a visitor (unneeded after the visit is complete) */
+    public void drop() {}
+
     /** Returns by default the input circuit unmodified. */
     @Override
     public DBSPCircuit apply(DBSPCircuit node) {
         this.startVisit(node);
         node.accept(this);
         this.endVisit();
+        this.drop();
         return node;
     }
 
@@ -186,19 +191,15 @@ public abstract class CircuitVisitor
         return this.preorder((DBSPUnaryOperator) node);
     }
 
+    public VisitDecision preorder(DBSPLagWithWaterlineOperator node) {
+        return this.preorder((DBSPBinaryOperator) node);
+    }
+
     public VisitDecision preorder(DBSPNoopOperator node) {
         return this.preorder((DBSPUnaryOperator) node);
     }
 
-    public VisitDecision preorder(DBSPInternOperator node) {
-        return this.preorder((DBSPUnaryOperator) node);
-    }
-
     public VisitDecision preorder(DBSPDeltaOperator node) {
-        return this.preorder((DBSPUnaryOperator) node);
-    }
-
-    public VisitDecision preorder(DBSPWeighOperator node) {
         return this.preorder((DBSPUnaryOperator) node);
     }
 
@@ -280,6 +281,38 @@ public abstract class CircuitVisitor
 
     public VisitDecision preorder(DBSPNowOperator node) {
         return this.preorder((DBSPSimpleOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPIncrementalConstantOperator node) {
+        return this.preorder((DBSPSimpleOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPDelayOutputOperator node) {
+        return this.preorder((DBSPSimpleOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPDelayInputOperator node) {
+        return this.preorder((DBSPUnaryOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPIntegralOutputOperator node) {
+        return this.preorder((DBSPSimpleOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPIntegralInputOperator node) {
+        return this.preorder((DBSPUnaryOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPAccumulatorOperator node) {
+        return this.preorder((DBSPOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPChainAggregateKernelOperator node) {
+        return this.preorder((DBSPBinaryOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPJoinKernelOperator node) {
+        return this.preorder((DBSPBinaryOperator) node);
     }
 
     public VisitDecision preorder(DBSPMapOperator node) {
@@ -384,6 +417,10 @@ public abstract class CircuitVisitor
 
     public VisitDecision preorder(DBSPSourceMapOperator node) {
         return this.preorder((DBSPSourceTableOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPSourceLazyMapOperator node) {
+        return this.preorder((DBSPSourceMapOperator) node);
     }
 
     public VisitDecision preorder(DBSPJoinOperator node) {
@@ -521,6 +558,10 @@ public abstract class CircuitVisitor
         this.postorder((DBSPUnaryOperator) node);
     }
 
+    public void postorder(DBSPLagWithWaterlineOperator node) {
+        this.postorder((DBSPBinaryOperator) node);
+    }
+
     public void postorder(DBSPSubtractOperator node) {
         this.postorder((DBSPBinaryOperator) node);
     }
@@ -645,6 +686,38 @@ public abstract class CircuitVisitor
         this.postorder((DBSPSimpleOperator) node);
     }
 
+    public void postorder(DBSPIncrementalConstantOperator node) {
+        this.postorder((DBSPSimpleOperator) node);
+    }
+
+    public void postorder(DBSPDelayOutputOperator node) {
+        this.postorder((DBSPSimpleOperator) node);
+    }
+
+    public void postorder(DBSPDelayInputOperator node) {
+        this.postorder((DBSPUnaryOperator) node);
+    }
+
+    public void postorder(DBSPIntegralOutputOperator node) {
+        this.postorder((DBSPSimpleOperator) node);
+    }
+
+    public void postorder(DBSPIntegralInputOperator node) {
+        this.postorder((DBSPUnaryOperator) node);
+    }
+
+    public void postorder(DBSPAccumulatorOperator node) {
+        this.postorder((DBSPOperator) node);
+    }
+
+    public void postorder(DBSPChainAggregateKernelOperator node) {
+        this.postorder((DBSPBinaryOperator) node);
+    }
+
+    public void postorder(DBSPJoinKernelOperator node) {
+        this.postorder((DBSPBinaryOperator) node);
+    }
+
     public void postorder(DBSPMapOperator node) {
         this.postorder((DBSPUnaryOperator) node);
     }
@@ -665,15 +738,7 @@ public abstract class CircuitVisitor
         this.postorder((DBSPUnaryOperator) node);
     }
 
-    public void postorder(DBSPInternOperator node) {
-        this.postorder((DBSPUnaryOperator) node);
-    }
-
     public void postorder(DBSPDeltaOperator node) {
-        this.postorder((DBSPUnaryOperator) node);
-    }
-
-    public void postorder(DBSPWeighOperator node) {
         this.postorder((DBSPUnaryOperator) node);
     }
 
@@ -769,6 +834,10 @@ public abstract class CircuitVisitor
         this.postorder((DBSPSourceTableOperator) node);
     }
 
+    public void postorder(DBSPSourceLazyMapOperator node) {
+        this.postorder((DBSPSourceMapOperator) node);
+    }
+
     public void postorder(DBSPPrimitiveAggregateOperator node) {
         this.postorder((DBSPBinaryOperator) node);
     }
@@ -816,7 +885,7 @@ public abstract class CircuitVisitor
         return this.id + " " + this.getClass().getSimpleName();
     }
 
-    public String getName() { return this.toString(); }
+    public String getName() { return this.getClass().getSimpleName(); }
 
     @Override
     public long getId() {

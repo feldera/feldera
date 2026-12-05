@@ -1,4 +1,5 @@
 // API to read from tables/views and write into tables using HTTP
+use crate::api::endpoints::metrics;
 use crate::api::error::ApiError;
 use crate::api::examples;
 use crate::api::main::ServerState;
@@ -17,7 +18,8 @@ use actix_web::{
 #[allow(unused_imports)]
 use feldera_types::checkpoint::RemoteCheckpoint;
 use feldera_types::query_params::{
-    ApproveParameters, MetricsParameters, SamplyProfileGetParams, SamplyProfileParams,
+    ApproveParameters, CommitTransactionParams, MetricsFormat, MetricsParameters,
+    SamplyProfileGetParams, SamplyProfileParams, StatsParams,
 };
 use feldera_types::runtime_status::BootstrapConfig;
 use feldera_types::{program_schema::SqlIdentifier, query_params::ActivateParams};
@@ -50,9 +52,10 @@ pub mod support_bundle;
         ("table_name" = String, Path,
             description = "SQL table name. Unquoted SQL names have to be capitalized. Quoted SQL names have to exactly match the case from the SQL program."),
         ("force" = bool, Query, description = "When `true`, push data to the pipeline even if the pipeline is paused. The default value is `false`"),
-        ("format" = String, Query, description = "Input data format, either `csv' or 'json'."),
+        ("format" = String, Query, description = "Input data format: `csv`, `json`, `parquet`, `avro`, or `raw`. The default is `csv`."),
         ("array" = Option<bool>, Query, description = "Set to `true` if updates in this stream are packaged into JSON arrays (used in conjunction with `format=json`). The default values is `false`."),
         ("update_format" = Option<JsonUpdateFormat>, Query, description = "JSON data change event format (used in conjunction with `format=json`).  The default value is 'insert_delete'."),
+        ("connector_metadata" = Option<String>, Query, description = "Connector metadata for every record of this request, as a JSON object.  `CONNECTOR_METADATA()` returns the object for the records, so a column declared with `DEFAULT CAST(CONNECTOR_METADATA()['name'] AS type)` takes its value from the object's `name` attribute.  Works with every input format."),
     ),
     request_body(
         content = String,
@@ -85,6 +88,7 @@ pub mod support_bundle;
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -180,6 +184,7 @@ pub(crate) async fn http_input(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -267,6 +272,7 @@ pub(crate) async fn http_output(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -359,6 +365,7 @@ pub(crate) async fn post_pipeline_input_connector_action(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -433,6 +440,7 @@ pub(crate) async fn get_pipeline_input_connector_status(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -520,6 +528,7 @@ pub(crate) async fn get_pipeline_output_connector_status(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -614,6 +623,7 @@ pub(crate) async fn post_pipeline_output_connector_action(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -658,6 +668,7 @@ pub(crate) async fn post_pipeline_output_connector_command(
     security(("JSON web token (JWT) or API key" = [])),
     params(
         ("pipeline_name" = String, Path, description = "Unique pipeline name"),
+        StatsParams,
     ),
     responses(
         (status = OK
@@ -673,6 +684,7 @@ pub(crate) async fn post_pipeline_output_connector_command(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -706,7 +718,7 @@ pub(crate) async fn get_pipeline_stats(
 
 /// Get Pipeline Metrics
 ///
-/// Retrieve the metrics of a running or paused pipeline.
+/// Retrieve the metrics of a pipeline.
 #[utoipa::path(
     context_path = "/v0",
     security(("JSON web token (JWT) or API key" = [])),
@@ -722,15 +734,6 @@ pub(crate) async fn get_pipeline_stats(
             , description = "Pipeline with that name does not exist"
             , body = ErrorResponse
             , example = json!(examples::error_unknown_pipeline_name())),
-        (status = SERVICE_UNAVAILABLE
-            , body = ErrorResponse
-            , examples(
-                ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
-                ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
-                ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
-                ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
-            )
-        ),
         (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
     ),
     tag = "Metrics & Debugging"
@@ -741,23 +744,45 @@ pub(crate) async fn get_pipeline_metrics(
     client: WebData<awc::Client>,
     tenant_id: ReqData<TenantId>,
     path: web::Path<String>,
-    _query: web::Query<MetricsParameters>,
+    query: web::Query<MetricsParameters>,
     request: HttpRequest,
 ) -> Result<HttpResponse, ManagerError> {
     let pipeline_name = path.into_inner();
-    state
-        .runner
-        .forward_http_request_to_pipeline_by_name(
-            client.as_ref(),
-            *tenant_id,
-            &pipeline_name,
-            Method::GET,
-            "metrics",
-            request.query_string(),
-            None,
-            None,
-        )
+
+    let pipeline = state
+        .db
+        .lock()
         .await
+        .get_pipeline_for_monitoring(*tenant_id, &pipeline_name)
+        .await?;
+    let pipelines = std::slice::from_ref(&pipeline);
+
+    let from_pipeline =
+        metrics::fetch_pipeline_metrics(&state, client.as_ref(), &pipeline, request.query_string())
+            .await;
+
+    match query.format {
+        MetricsFormat::Prometheus => {
+            let mut body = metrics::status_metrics(pipelines).into_bytes();
+            if let Some(bytes) = from_pipeline {
+                body.extend(bytes);
+                body.push(b'\n');
+            }
+            Ok(HttpResponse::Ok().content_type("text/plain").body(body))
+        }
+        MetricsFormat::Json => {
+            let mut families = metrics::status_metrics_json(pipelines);
+            if let Some(bytes) = from_pipeline {
+                match serde_json::from_slice::<Vec<serde_json::Value>>(&bytes) {
+                    Ok(from_pipeline) => families.extend(from_pipeline),
+                    Err(error) => {
+                        debug!("Pipeline {pipeline_name} returned invalid JSON metrics: {error}")
+                    }
+                }
+            }
+            Ok(HttpResponse::Ok().json(families))
+        }
+    }
 }
 
 /// Get Time Series Stats
@@ -783,6 +808,7 @@ pub(crate) async fn get_pipeline_metrics(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -843,6 +869,7 @@ pub(crate) async fn get_pipeline_time_series(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -874,61 +901,6 @@ pub(crate) async fn get_pipeline_time_series_stream(
         .await
 }
 
-/// Get Performance Profile
-///
-/// Retrieve the circuit performance profile of a running or paused pipeline.
-#[utoipa::path(
-    context_path = "/v0",
-    security(("JSON web token (JWT) or API key" = [])),
-    params(
-        ("pipeline_name" = String, Path, description = "Unique pipeline name"),
-    ),
-    responses(
-        (status = OK
-            , description = "Circuit performance profile"
-            , content_type = "application/zip"
-            , body = Object),
-        (status = NOT_FOUND
-            , description = "Pipeline with that name does not exist"
-            , body = ErrorResponse
-            , example = json!(examples::error_unknown_pipeline_name())),
-        (status = SERVICE_UNAVAILABLE
-            , body = ErrorResponse
-            , examples(
-                ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
-                ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
-                ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
-                ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
-            )
-        ),
-        (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
-    ),
-    tag = "Metrics & Debugging"
-)]
-#[get("/pipelines/{pipeline_name}/circuit_profile")]
-pub(crate) async fn get_pipeline_circuit_profile(
-    state: WebData<ServerState>,
-    client: WebData<awc::Client>,
-    tenant_id: ReqData<TenantId>,
-    path: web::Path<String>,
-    request: HttpRequest,
-    body: web::Payload,
-) -> Result<HttpResponse, ManagerError> {
-    let pipeline_name = path.into_inner();
-    state
-        .runner
-        .forward_streaming_http_request_to_pipeline_by_name(
-            client.as_ref(),
-            *tenant_id,
-            &pipeline_name,
-            "dump_profile",
-            request,
-            body,
-            Some(Duration::from_secs(120)),
-        )
-        .await
-}
-
 /// Performance Profile JSON
 ///
 /// Retrieve the circuit performance profile in JSON format of a running or paused pipeline.
@@ -953,6 +925,7 @@ pub(crate) async fn get_pipeline_circuit_profile(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1135,6 +1108,7 @@ pub(crate) async fn post_pipeline_rebalance(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1188,6 +1162,7 @@ pub(crate) async fn post_pipeline_start_compaction(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1257,6 +1232,7 @@ pub(crate) async fn sync_checkpoint(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1331,6 +1307,7 @@ pub(crate) async fn checkpoint_pipeline(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1399,6 +1376,7 @@ pub(crate) async fn get_checkpoint_status(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1461,6 +1439,7 @@ pub(crate) async fn get_checkpoint_sync_status(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1525,6 +1504,7 @@ pub(crate) async fn get_checkpoints(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1568,6 +1548,9 @@ pub(crate) async fn get_remote_checkpoints(
     ),
     responses(
         (status = ACCEPTED, description = "Started profiling the pipeline with the Samply tool"),
+        (status = BAD_REQUEST
+            , description = "`duration_secs` is not from 1 to 300 (error code `InvalidParam`)"
+            , body = ErrorResponse),
         (status = CONFLICT
             , description = "Samply profile collection is already in progress"
             , body = ErrorResponse),
@@ -1581,6 +1564,7 @@ pub(crate) async fn get_remote_checkpoints(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1616,7 +1600,8 @@ pub(crate) async fn start_samply_profile(
 /// Get Samply Profile
 ///
 /// Retrieve the last samply profile of a pipeline, regardless of whether profiling is currently in progress.
-/// If ?latest parameter is specified and Samply profile collection is in progress, returns HTTP 307 with Retry-After header.
+/// If ?latest parameter is specified and Samply profile collection is in progress, returns HTTP 204 with Retry-After header.
+/// If ?latest parameter is specified and no Samply profile was collected, returns HTTP 204 without Retry-After header.
 #[utoipa::path(
     context_path = "/v0",
     security(("JSON web token (JWT) or API key" = [])),
@@ -1625,11 +1610,11 @@ pub(crate) async fn start_samply_profile(
         SamplyProfileGetParams,
     ),
     responses(
-        // Note: This endpoint may also return 204 No Content with Retry-After header
-        // when latest=true and profiling is in progress, but progenitor can only handle
+        // Note: This endpoint may also return 204 No Content when latest=true and
+        // there is no profile to download yet, but progenitor can only handle
         // one success response type, so it's not documented here.
         (status = OK
-            , description = "Samply profile as a gzip containing the profile that can be inspected by the samply tool. Note: may return 204 No Content with Retry-After header if latest=true and profiling is in progress."
+            , description = "Samply profile as a gzip containing the profile that can be inspected by the samply tool. Note: if latest=true, may return 204 No Content: with Retry-After header if profiling is in progress, without it if no profile was collected."
             , content_type = "application/gzip"
             , body = Vec<u8>),
         (status = NOT_FOUND
@@ -1645,6 +1630,7 @@ pub(crate) async fn start_samply_profile(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1703,6 +1689,7 @@ pub(crate) async fn get_pipeline_samply_profile(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1896,6 +1883,7 @@ pub(crate) async fn post_pipeline_resume(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -1990,6 +1978,7 @@ pub(crate) async fn post_pipeline_activate(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -2103,6 +2092,7 @@ fn request_is_websocket(request: &HttpRequest) -> bool {
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -2179,6 +2169,7 @@ pub(crate) async fn pipeline_adhoc_sql(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -2258,6 +2249,7 @@ pub(crate) async fn completion_token(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -2316,6 +2308,7 @@ pub(crate) async fn completion_status(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),
@@ -2359,13 +2352,19 @@ pub(crate) async fn start_transaction(
     security(("JSON web token (JWT) or API key" = [])),
     params(
         ("pipeline_name" = String, Path, description = "Unique pipeline name"),
+        CommitTransactionParams,
     ),
     responses(
         (status = OK
             , description = "Commit operation initiated."
             , content_type = "application/json"),
+        (status = BAD_REQUEST
+            , description = "The given `incarnation_uuid` does not match the pipeline's \
+                              current incarnation (error code `IncarnationUuidMismatch`): \
+                              the pipeline process has restarted since the transaction started"
+            , body = ErrorResponse),
         (status = CONFLICT
-            , description = "Another transaction is already in progress."
+            , description = "Another transaction is already in progress, or `transaction_id` is not the transaction that the API started."
             , body = ErrorResponse),
         (status = SERVICE_UNAVAILABLE
             , body = ErrorResponse
@@ -2373,6 +2372,7 @@ pub(crate) async fn start_transaction(
                 ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
                 ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
                 ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
                 ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
             )
         ),

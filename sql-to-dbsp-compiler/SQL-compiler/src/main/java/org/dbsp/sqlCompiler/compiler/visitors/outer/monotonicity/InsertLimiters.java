@@ -34,17 +34,26 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.JoinDeltaExpansion
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.JoinFilterMapExpansion;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.JoinIndexDeltaExpansion;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.LeftJoinDeltaExpansion;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.LeftJoinFilterMapExpansion;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.OperatorDeltaExpansion;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.ReplacementDeltaExpansion;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.StarJoinDeltaExpansion;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.StarJoinFilterMapDeltaExpansion;
 import org.dbsp.sqlCompiler.circuit.annotation.AlwaysMonotone;
+import org.dbsp.sqlCompiler.circuit.annotation.NullsFirstPreventsGC;
 import org.dbsp.sqlCompiler.circuit.annotation.Waterline;
 import org.dbsp.sqlCompiler.ir.aggregate.DBSPMinMax;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPUnaryExpression;
+import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPFieldComparatorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPBinaryExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPTimeAddSub;
+import org.dbsp.sqlCompiler.ir.expression.DBSPIsNullExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
@@ -58,9 +67,9 @@ import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.IsBoundedType;
+import org.dbsp.sqlCompiler.ir.type.IsTimeRelatedType;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeAny;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBaseType;
-import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeTypedBox;
@@ -78,8 +87,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPDifferentiateOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
 
 /** As a result of the Monotonicity analysis, this pass inserts new operators:
  * - apply operators that compute the bounds that drive the controlled filters
@@ -87,6 +94,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
  * - {@link DBSPWaterlineOperator} operators near sources with lateness information
  * - {@link DBSPIntegrateTraceRetainKeysOperator} to prune data from integral operators
  * - {@link DBSPPartitionedRollingAggregateWithWaterlineOperator} operators
+ * - {@link DBSPLagWithWaterlineOperator} operators
  * - {@link DBSPIntegrateTraceRetainValuesOperator} to prune data from integral operators
  * This also inserts WINDOWS before views that have "emit_final" annotations.
  * It also converts {@link DBSPSourceMultisetOperator} into {@link DBSPInputMapWithWaterlineOperator}
@@ -97,9 +105,30 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
  * the expandedInto map.  Moreover, the current circuit is being rewritten by the
  * visitor while it is being processed.
  *
- * <p>Each apply operator has the signature (bool, arg) -> (bool, result), where the
- * boolean field indicates whether this is the first step.  In the first step the
- * apply operators do not compute, since the inputs may cause exceptions.
+ * <p>A waterline of a stream is a lower bound of the values that the stream can still receive.
+ * Waterlines satisfy these invariants:
+ * <ul>
+ *     <li>Each value that is not NULL and arrives later is at least the waterline.  No rule
+ *     assumes a position of NULL in the order.</li>
+ *     <li>A waterline never decreases; no field of a tuple waterline decreases.</li>
+ *     <li>A waterline is never NULL; its type is the non-nullable type of the values.</li>
+ * </ul>
+ *
+ * <p>Each apply operator that computes a waterline computes w -> f(w).  The domain of f is the
+ * set of arguments for which f does not fail.  Outside the domain the analysis uses the
+ * saturating form of f, which does not fail:
+ * <table>
+ *     <caption>The waterline of f(x) from the waterline w of x</caption>
+ *     <tr><th>Input</th><th>f(w)</th><th>Saturating f(w)</th></tr>
+ *     <tr><td>w in the domain</td><td>f(w)</td><td>f(w)</td></tr>
+ *     <tr><td>w below the domain</td><td>fails</td><td>MIN</td></tr>
+ *     <tr><td>w above the domain</td><td>fails</td><td>MAX</td></tr>
+ *     <tr><td>NULL</td><td colspan="2">does not occur</td></tr>
+ * </table>
+ * MIN bounds every value.  MAX is also a bound: each later x is at least w, so x is also above
+ * the domain, and the data plane fails before f(x) reaches the stream.  Before its sources
+ * receive data a waterline is MIN, the minimum of its type, and f(MIN) is a bound, since every
+ * x is at least MIN.
  **/
 public class InsertLimiters extends CircuitCloneVisitor {
     /** For each operator in the expansion of the operators of this circuit
@@ -156,106 +185,43 @@ public class InsertLimiters extends CircuitCloneVisitor {
         Utilities.putNew(this.bound, operator, bound);
     }
 
-    /** Given a function for an apply operator, synthesizes an operator that performs
-     * the following computation:
-     * <p>
-     * |param| (
-     *    param.0,
-     *    if param.0 {
-     *       function(param.1)
-     *    } else {
-     *       min
-     *    })
-     * where 'min' is the minimum constant value with the appropriate type.
-     * Inserts the operator in the circuit.  'param.0' is true when param.1 is
-     * not the minimum legal value - i.e., the waterline has seen some data.
-     *
-     * @param source   Input operator.
-     * @param function Function to apply to the data.
-     */
+    /** Inserts in the circuit an apply operator that computes {@code function} of the
+     * waterline produced by {@code source}; the class documentation has the invariants. */
     OutputPort createApply(OutputPort source, DBSPClosureExpression function) {
         DBSPVariablePath var = source.outputType().ref().var();
-        DBSPExpression v0 = var.deepCopy().deref().field(0);
-        DBSPExpression v1 = var.deepCopy().deref().field(1);
-        DBSPExpression min = function.getResultType().minimumValue();
-        DBSPExpression call = function.call(v1.borrow()).reduce(this.compiler);
-        DBSPExpression cond = new DBSPTupleExpression(v0,
-                new DBSPIfExpression(source.node().getNode(), v0, call, min));
-        DBSPApplyOperator result = new DBSPApplyOperator(source.node().getRelNode(), cond.closure(var),
+        DBSPExpression call = function.call(var).reduce(this.compiler);
+        DBSPApplyOperator result = new DBSPApplyOperator(source.node().getRelNode(), call.closure(var),
                 source.simpleNode().outputPort(), null);
         this.addOperator(result);
         result.addAnnotation(Waterline.INSTANCE, DBSPApplyOperator.class);
         return result.outputPort();
     }
 
-    /** Given a function for an apply2 operator, synthesizes an operator that performs
-     * the following computation:
-     * <p>
-     * |param0, param1|
-     *    (param0.0 && param1.0,
-     *     if *param0.0 && *param1.0 {
-     *       function(*param0.1, *param1.1)
-     *     } else {
-     *       min
-     *     })
-     * where 'min' is the minimum constant value with the appropriate type.
-     * Inserts the operator in the circuit.  'param0.0' is true when param0.1 is
-     * not the minimum legal value - i.e., the waterline has seen some data
-     *
-     * @param left     Left input operator.
-     * @param right    Right input operator
-     * @param function Function to apply to the data.
-     */
+    /** Inserts in the circuit an apply2 operator that computes {@code function} of the
+     * waterlines produced by {@code left} and {@code right}. */
     OutputPort createApply2(OutputPort left, OutputPort right, DBSPClosureExpression function) {
         DBSPVariablePath leftVar = left.outputType().ref().var();
         DBSPVariablePath rightVar = right.outputType().ref().var();
-        DBSPExpression l0 = leftVar.deref().field(0);
-        DBSPExpression r0 = rightVar.deref().field(0);
-        DBSPExpression l1 = leftVar.deref().field(1);
-        DBSPExpression r1 = rightVar.deref().field(1);
-        DBSPExpression and = ExpressionCompiler.makeBinaryExpression(left.node().getNode(),
-                l0.getType(), DBSPOpcode.AND, l0, r0);
-        DBSPExpression min = function.getResultType().minimumValue();
-        DBSPExpression cond = new DBSPTupleExpression(and,
-                new DBSPIfExpression(left.node().getNode(), and,
-                        function.call(l1.borrow(), r1.borrow()), min).reduce(this.compiler));
+        DBSPExpression call = function.call(leftVar, rightVar).reduce(this.compiler);
         DBSPApply2Operator result = new DBSPApply2Operator(
-                left.node().getRelNode(), cond.closure(leftVar, rightVar), left, right);
+                left.node().getRelNode(), call.closure(leftVar, rightVar), left, right);
         result.addAnnotation(Waterline.INSTANCE, DBSPApply2Operator.class);
         this.addOperator(result);
         return result.outputPort();
     }
 
-    /** Given a function for an applyN operator, synthesizes an operator that performs
-     * the following computation:
-     * <p>
-     * |param0, param1, ..., paramN|
-     *    (*param0.0 && *param1.0 ... & *paramN.0,
-     *     if *param0.0 && *param1.0 ... && *param1.0 {
-     *       function(*param0.1, *param1.1, ..., *param1.1)
-     *     } else {
-     *       min
-     *     })
-     * where 'min' is the minimum constant value with the appropriate type.
-     * 'param0.0' is true when param0.1 is not the minimum legal value - i.e.,
-     * the waterline has seen some data.
-     *
-     * @param function Function to apply to the data.
-     */
+    /** An applyN operator that computes {@code function} of the waterlines produced by
+     * {@code inputs}.  The caller inserts the operator in the circuit. */
     public static OutputPort createApplyN(DBSPCompiler compiler, List<OutputPort> inputs, DBSPClosureExpression function) {
         Utilities.enforce(!inputs.isEmpty());
         OutputPort first = inputs.get(0);
         CalciteRelNode relNode = first.node().getRelNode();
 
         List<DBSPVariablePath> vars = Linq.map(inputs, i -> i.outputType().ref().var());
-        List<DBSPExpression> v0 = Linq.map(vars, v -> v.deref().field(0));
-        List<DBSPExpression> v1 = Linq.map(vars, v -> v.deref().field(1).borrow());
-        DBSPExpression and = ExpressionCompiler.makeBinaryExpressions(relNode, v0.get(0).getType(), DBSPOpcode.AND, v0);
-        DBSPExpression min = function.getResultType().minimumValue();
-        DBSPExpression cond = new DBSPTupleExpression(and,
-                new DBSPIfExpression(relNode, and, function.call(v1), min).reduce(compiler));
+        List<DBSPExpression> arguments = Linq.map(vars, v -> v);
+        DBSPExpression call = function.call(arguments).reduce(compiler);
         DBSPVariablePath[] params = vars.toArray(new DBSPVariablePath[0]);
-        DBSPApplyNOperator result = new DBSPApplyNOperator(relNode, cond.closure(params), inputs);
+        DBSPApplyNOperator result = new DBSPApplyNOperator(relNode, call.closure(params), inputs);
         result.addAnnotation(Waterline.INSTANCE, DBSPApplyNOperator.class);
         return result.outputPort();
     }
@@ -325,7 +291,14 @@ public class InsertLimiters extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPAntiJoinOperator operator) {
-        this.addBoundsForNonExpandedOperator(operator);
+        ReplacementDeltaExpansion expanded = this.getReplacement(operator);
+        OutputPort bound = null;
+        if (expanded != null)
+            bound = this.antiJoinBound(expanded.replacement.to(DBSPAntiJoinOperator.class));
+        if (bound != null)
+            this.markBound(operator.outputPort(), bound);
+        else
+            this.nonMonotone(operator);
         super.postorder(operator);
     }
 
@@ -365,10 +338,97 @@ public class InsertLimiters extends CircuitCloneVisitor {
         super.postorder(operator);
     }
 
+    /** The bounds of a window, computed by a closure with parameter {@code parameter}
+     * applied to the stream {@code input}. */
+    record WindowEdges(OutputPort input, DBSPParameter[] parameter, DBSPExpression lower, DBSPExpression upper) {}
+
+    @Nullable
+    static DBSPExpression unbox(DBSPExpression expression) {
+        DBSPUnaryExpression unary = expression.as(DBSPUnaryExpression.class);
+        if (unary == null || unary.opcode != DBSPOpcode.TYPEDBOX)
+            return null;
+        return unary.source;
+    }
+
+    /** The bounds of a window, which RewriteNow computes with an Apply operator
+     * that boxes them into TypedBox values. */
+    WindowEdges windowEdges(DBSPWindowOperator operator) {
+        DBSPApplyOperator apply = operator.right().node().as(DBSPApplyOperator.class);
+        Utilities.enforce(apply != null,
+                () -> "Bounds of " + operator + " are not computed by an Apply operator");
+        DBSPClosureExpression function = apply.getClosureFunction();
+        DBSPRawTupleExpression body = function.body.as(DBSPRawTupleExpression.class);
+        Utilities.enforce(body != null && body.fields != null && body.fields.length == 2,
+                () -> "Bounds of " + operator + " are not a pair: " + function);
+        DBSPExpression lower = unbox(body.fields[0]);
+        DBSPExpression upper = unbox(body.fields[1]);
+        Utilities.enforce(lower != null && upper != null,
+                () -> "Bounds of " + operator + " are not boxed: " + function);
+        return new WindowEdges(this.mapped(apply.input()), function.parameters, lower, upper);
+    }
+
+    /** Adds the operators that compute the bound of a window's output.
+     * Returns the stream of bounds, or null if the window has no bound. */
+    @Nullable
+    OutputPort windowBound(DBSPWindowOperator operator) {
+        ReplacementDeltaExpansion expanded = this.getReplacement(operator);
+        if (expanded == null)
+            return null;
+        DBSPSimpleOperator replacement = expanded.replacement.to(DBSPSimpleOperator.class);
+        MonotoneExpression monotone = this.expansionMonotoneValues.get(replacement);
+        if (monotone == null)
+            return null;
+        WindowEdges edges = this.windowEdges(operator);
+        IMaybeMonotoneType output = Monotonicity.getBodyType(monotone);
+        // A bound holds only the monotone columns: the key, and the value when it is
+        // an empty tuple, which counts as monotone.
+        boolean valueInBound = output.to(PartiallyMonotoneTuple.class).getFieldType(1).mayBeMonotone();
+
+        // WL(x) is the waterline of x; window.lower and window.upper are the current window bounds.
+        OutputPort bound;
+        if (operator.lowerUnbounded) {
+            // WL(output[key]) = min(WL(input[key]), window.upper).
+            // Rows enter the window as new input rows, with key >= WL(input[key]),
+            // or through the upper bound, with key >= window.upper.  No row leaves the
+            // window, since window.upper never decreases: it is a monotone function of
+            // a nondecreasing input, such as NOW() + 1 HOUR.
+            OutputPort inputBound = this.boundOf(replacement, replacement.inputs.get(0));
+            DBSPApplyOperator upper = new DBSPApplyOperator(
+                    operator.getRelNode(), edges.upper().deepCopy().closure(edges.parameter()), edges.input(), null);
+            this.addOperator(upper);
+            // The key is the first monotone field of the input's bound
+            DBSPVariablePath inputVar = inputBound.outputType().ref().var();
+            DBSPVariablePath upperVar = edges.upper().getType().ref().var();
+            DBSPExpression keyBound = min(
+                    inputVar.deref().field(0).applyCloneIfNeeded(),
+                    upperVar.deref().applyCloneIfNeeded());
+            DBSPExpression boundValue = valueInBound ?
+                    new DBSPRawTupleExpression(keyBound, new DBSPTupleExpression()) :
+                    new DBSPRawTupleExpression(keyBound);
+            bound = this.createApply2(inputBound, upper.outputPort(), boundValue.closure(inputVar, upperVar));
+        } else {
+            // WL(output[key]) = window.lower.
+            // Every later change, including new input rows, has key >= window.lower, since
+            // window.lower never decreases.  WL(input[key]) is ignored if it exists: rows that leave
+            // the window can have key < WL(input[key]).
+            DBSPExpression keyBound = edges.lower().deepCopy();
+            DBSPExpression boundValue = valueInBound ?
+                    new DBSPRawTupleExpression(keyBound, new DBSPTupleExpression()) :
+                    new DBSPRawTupleExpression(keyBound);
+            DBSPApplyOperator apply = new DBSPApplyOperator(
+                    operator.getRelNode(), boundValue.closure(edges.parameter()), edges.input(), null);
+            this.addOperator(apply);
+            bound = apply.outputPort();
+        }
+        this.markBound(replacement.outputPort(), bound);
+        this.markBound(operator.outputPort(), bound);
+        return bound;
+    }
+
     @Override
     public void postorder(DBSPWindowOperator operator) {
-        // Treat as an identity function for the left input
-        this.addBoundsForNonExpandedOperator(operator);
+        if (this.windowBound(operator) == null)
+            this.nonMonotone(operator);
         super.postorder(operator);
     }
 
@@ -424,9 +484,12 @@ public class InsertLimiters extends CircuitCloneVisitor {
             DBSPTypeTuple tuple = deindex.getOutputZSetElementType().to(DBSPTypeTuple.class);
             DBSPVariablePath t = tuple.ref().var();
 
-            final DBSPTupleExpression minValue = new DBSPTupleExpression(
-                    Linq.map(tuple.tupFields, type -> type.to(IsBoundedType.class).getMinValue(), DBSPExpression.class));
-            DBSPExpression timestampTuple = ExpressionCompiler.expandTuple(aggregator.getNode(), t.deref());
+            final DBSPTupleExpression minValue = new DBSPTupleExpression(Linq.map(tuple.tupFields,
+                    type -> type.withMayBeNull(false).to(IsBoundedType.class).getMinValue(), DBSPExpression.class));
+            DBSPExpression[] fields = new DBSPExpression[tuple.size()];
+            for (int i = 0; i < tuple.size(); i++)
+                fields[i] = waterlineValue(aggregator.getNode(), t.deref().field(i).applyCloneIfNeeded());
+            DBSPExpression timestampTuple = new DBSPTupleExpression(fields);
             DBSPClosureExpression max = InsertLimiters.timestampMax(aggregator.getNode(), minValue.getTypeAsTupleBase());
             DBSPWaterlineOperator waterline = new DBSPWaterlineOperator(
                     aggregator.getRelNode(), minValue.closure(),
@@ -434,17 +497,12 @@ public class InsertLimiters extends CircuitCloneVisitor {
                     max, deindex.outputPort());
             this.addOperator(waterline);
 
-            // An apply operator to add a Boolean bit to the waterline.
-            // This bit is 'true' when the waterline produces a value
-            // that is not 'minimum'.
-            DBSPVariablePath var = t.getType().var();
-            DBSPExpression eq = eq(minValue, var.deref());
+            // An apply operator that gives the waterline the shape of the indexed output
+            DBSPVariablePath var = minValue.getType().ref().var();
             DBSPSimpleOperator extend = new DBSPApplyOperator(aggregator.getRelNode(),
-                    new DBSPTupleExpression(
-                            eq.not(),
-                            new DBSPRawTupleExpression(
-                                    new DBSPTupleExpression(),
-                                    var.deref().applyClone())).closure(var),
+                    new DBSPRawTupleExpression(
+                            new DBSPTupleExpression(),
+                            var.deref().applyClone()).closure(var),
                     waterline.outputPort(), null);
             extend.addAnnotation(Waterline.INSTANCE, DBSPSimpleOperator.class);
             this.addOperator(extend);
@@ -526,11 +584,29 @@ public class InsertLimiters extends CircuitCloneVisitor {
         this.map(aggregator, filteredAggregator, false);
     }
 
+    /** A delay of {@code source}, whose first output is the minimum of its type.  The type of a
+     * delay must implement Checkpoint, which the Tup types do, so a value of another type, such
+     * as a raw tuple or a u128, goes through the delay in a Tup1. */
     OutputPort createDelay(OutputPort source) {
-        DBSPExpression initial = source.outputType().minimumValue();
-        DBSPDelayOperator result = new DBSPDelayOperator(source.node().getRelNode(), initial, source);
-        this.addOperator(result);
-        return result.outputPort();
+        CalciteRelNode node = source.node().getRelNode();
+        DBSPType type = source.outputType();
+        if (type.is(DBSPTypeTuple.class)) {
+            DBSPDelayOperator result = new DBSPDelayOperator(node, type.minimumValue(), source);
+            this.addOperator(result);
+            return result.outputPort();
+        }
+        DBSPVariablePath var = type.ref().var();
+        DBSPApplyOperator wrap = new DBSPApplyOperator(node,
+                new DBSPTupleExpression(var.deref().applyCloneIfNeeded()).closure(var), source, null);
+        this.addOperator(wrap);
+        DBSPExpression initial = new DBSPTupleExpression(type.minimumValue());
+        DBSPDelayOperator delay = new DBSPDelayOperator(node, initial, wrap.outputPort());
+        this.addOperator(delay);
+        DBSPVariablePath wrapped = wrap.outputType().ref().var();
+        DBSPApplyOperator unwrap = new DBSPApplyOperator(node,
+                wrapped.deref().field(0).applyCloneIfNeeded().closure(wrapped), delay.outputPort(), null);
+        this.addOperator(unwrap);
+        return unwrap.outputPort();
     }
 
     @Override
@@ -566,6 +642,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
                     projection = new PartiallyMonotoneTuple(Linq.list(keyPart, value), tuple.raw, tuple.mayBeNull);
                     final int limit;
                     DBSPIntegrateTraceRetainNValuesOperator.WhichN which;
+                    @Nullable DBSPClosureExpression alsoRetain = null;
                     if (aggregator.function != null &&
                             aggregator.getFunction().is(DBSPMinMax.class)) {
                         DBSPMinMax mm = aggregator.getFunction().to(DBSPMinMax.class);
@@ -580,9 +657,23 @@ public class InsertLimiters extends CircuitCloneVisitor {
                                 limit = 1;
                                 yield DBSPIntegrateTraceRetainNValuesOperator.WhichN.TopN;
                             }
-                            case ArgMinSome, MinSome1 -> {
-                                // The limit is 1 because the NULL is actually ignored by MinSome1
+                            case MinSome1 -> {
+                                // The NULLs are a single value, which takes one of the slots
                                 limit = 2;
+                                yield DBSPIntegrateTraceRetainNValuesOperator.WhichN.BottomN;
+                            }
+                            case ArgMinSome -> {
+                                // The value is Tup1<(compared, payload)>
+                                DBSPVariablePath v = source.getOutputIndexedZSetType().elementType.ref().var();
+                                // Rows with a NULL 'compared' sort first, so they are all retained,
+                                // for all possible values of 'payload'.
+                                // Once a non-NULL value is below the waterline the NULL rows can no longer
+                                // be the result, but the predicate sees one row at a time and keeps them:
+                                // a group that keeps receiving NULL values grows without bound.
+                                alsoRetain = new DBSPIsNullExpression(aggregator.getNode(),
+                                        v.deref().field(0).field(0)).closure(v);
+                                // The one slot keeps the smallest non-NULL compared value
+                                limit = 1;
                                 yield DBSPIntegrateTraceRetainNValuesOperator.WhichN.BottomN;
                             }
                         };
@@ -596,8 +687,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
                         OutputPort extractRight = this.createApply(limiter, func.closure(var));
 
                         DBSPSimpleOperator retainRight = DBSPIntegrateTraceRetainNValuesOperator.create(
-                                aggregator.getRelNode(), source, projection, this.createDelay(extractRight),
-                                limit, which);
+                                this.compiler, aggregator.getRelNode(), source, projection,
+                                this.createDelay(extractRight), limit, which, alsoRetain);
                         this.addOperator(retainRight);
                     }
                 }
@@ -624,55 +715,83 @@ public class InsertLimiters extends CircuitCloneVisitor {
         this.map(aggregator, filteredAggregator, false);
     }
 
+    /** Replace a LAG operator with a {@link DBSPLagWithWaterlineOperator} when the waterline of
+     * its input bounds its state. */
     @Override
-    public void postorder(DBSPLagOperator aggregator) {
-        OutputPort source = this.mapped(aggregator.input());
-        OperatorDeltaExpansion expanded = this.expandedInto.get(aggregator);
-        if (expanded == null) {
-            this.nonMonotone(aggregator);
-            super.postorder(aggregator);
-            return;
-        }
-
-        OutputPort limiter = this.bound.get(aggregator.input());
-        if (limiter == null) {
-            super.postorder(aggregator);
-            this.nonMonotone(aggregator);
+    public void postorder(DBSPLagOperator lag) {
+        OperatorDeltaExpansion expanded = this.expandedInto.get(lag);
+        OutputPort limiter = this.bound.get(lag.input());
+        if (expanded == null || limiter == null) {
+            this.nonMonotone(lag);
+            super.postorder(lag);
             return;
         }
 
         ReplacementDeltaExpansion ae = expanded.to(ReplacementDeltaExpansion.class);
-        OutputPort expandedSource = ae.replacement.inputs.get(0);
-        MonotoneExpression inputValue = this.expansionMonotoneValues.get(expandedSource);
+        MonotoneExpression inputValue = this.expansionMonotoneValues.get(ae.replacement.inputs.get(0));
         if (inputValue == null) {
-            super.postorder(aggregator);
-            this.nonMonotone(aggregator);
+            this.nonMonotone(lag);
+            super.postorder(lag);
             return;
         }
 
-        IMaybeMonotoneType projection = Monotonicity.getBodyType(inputValue);
-        MonotoneExpression monotoneValue2 = this.expansionMonotoneValues.get(ae.replacement);
-        if (monotoneValue2 == null) {
-            super.postorder(aggregator);
-            this.nonMonotone(aggregator);
+        // The bound of the output, for the operators that read it
+        if (this.addBounds(lag, ae.replacement, 0) == null)
+            this.nonMonotone(lag);
+
+        PartiallyMonotoneTuple projection =
+                Monotonicity.getBodyType(inputValue).to(PartiallyMonotoneTuple.class);
+        DBSPLagWithWaterlineOperator replacement = this.lagWithWaterline(lag, projection, limiter);
+        if (replacement == null) {
+            super.postorder(lag);
             return;
         }
+        this.map(lag, replacement);
+    }
 
-        this.createRetainKeys(aggregator.getRelNode(), source, projection, limiter);
-        IMaybeMonotoneType projection2 = Monotonicity.getBodyType(Objects.requireNonNull(monotoneValue2));
-        OutputPort aggLimiter = this.addBounds(aggregator, ae.replacement, 0);
-        if (aggLimiter == null) {
-            super.postorder(aggregator);
-            this.nonMonotone(aggregator);
-            return;
+    /** Given a LAG operator, the monotone fields of its input, and the bound of its input, return
+     * the {@link DBSPLagWithWaterlineOperator} that replaces it, or null when the rows that can
+     * still change do not come last in each partition of the sort order.  When only the NULL
+     * order of the first column of the sort order prevents the replacement, annotate
+     * {@code lag} with {@link NullsFirstPreventsGC}. */
+    @Nullable
+    DBSPLagWithWaterlineOperator lagWithWaterline(
+            DBSPLagOperator lag, PartiallyMonotoneTuple projection, OutputPort limiter) {
+        // The waterline of the first column C of the sort order bounds the rows that can change:
+        // every later change has C at or above it.  These rows come last in each partition when
+        // C is ascending and its NULL values, which are never late, sort last.
+        DBSPFieldComparatorExpression first = lag.firstComparedField();
+        if (first == null || !first.ascending)
+            return null;
+        final int column = first.fieldNo;
+        IMaybeMonotoneType value = projection.getFieldType(1);
+        if (!value.mayBeMonotone() ||
+                !value.to(PartiallyMonotoneTuple.class).getFieldType(column).mayBeMonotone())
+            return null;
+        DBSPTypeTupleBase rowType = lag.input().getOutputIndexedZSetType()
+                .elementType.to(DBSPTypeTupleBase.class);
+        if (rowType.getFieldType(column).mayBeNull && first.nullsFirst) {
+            lag.addAnnotation(NullsFirstPreventsGC.INSTANCE, DBSPLagOperator.class);
+            return null;
         }
 
-        DBSPSimpleOperator filteredAggregator = aggregator
-                .withInputs(Linq.list(source), false)
-                .to(DBSPSimpleOperator.class);
-        this.addOperator(filteredAggregator);
-        this.createRetainKeys(aggregator.getRelNode(), filteredAggregator.outputPort(), projection2, aggLimiter);
-        this.map(aggregator, filteredAggregator, false);
+        OutputPort columnBound = this.createDelay(this.extractTimestamp(projection, column, limiter));
+        // The operator reads its waterline in a TypedBox.  A delay cannot have a type
+        // that includes a TypedBox, so the box is added after the delay.
+        DBSPVariablePath bound = columnBound.outputType().ref().var();
+        DBSPClosureExpression box = DBSPTypeTypedBox.wrapTypedBox(
+                bound.deref().applyCloneIfNeeded(), false).closure(bound);
+        DBSPApplyOperator boxApply = new DBSPApplyOperator(lag.getRelNode(), box, columnBound, null);
+        this.addOperator(boxApply);
+
+        DBSPVariablePath row = rowType.ref().var();
+        DBSPVariablePath waterline = columnBound.outputType().ref().var();
+        DBSPClosureExpression aboveWaterline = DBSPControlledKeyFilterOperator.generateTupleCompare(
+                row.deref().field(column), waterline.deref(), DBSPOpcode.CONTROLLED_FILTER_GTE)
+                .closure(row, waterline);
+        return new DBSPLagWithWaterlineOperator(lag.getRelNode(), lag.offset, lag.projection,
+                lag.getFunction(), lag.comparator, aboveWaterline,
+                lag.getOutputIndexedZSetType(), this.mapped(lag.input()), boxApply.outputPort());
     }
 
     @Override
@@ -717,7 +836,6 @@ public class InsertLimiters extends CircuitCloneVisitor {
         varType = new DBSPTypeRawTuple(varType.tupFields[0].ref(), varType.tupFields[1].ref());
         final DBSPVariablePath var = varType.var();
         DBSPExpression body = var.field(0).deref();
-        body = DBSPTypeTypedBox.wrapTypedBox(body, true);
         DBSPClosureExpression closure = body.closure(var);
         MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
                 this.compiler(), operator, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
@@ -731,48 +849,49 @@ public class InsertLimiters extends CircuitCloneVisitor {
                 .appendSupplier(function::toString)
                 .newline();
 
-        // The bound for the output is different from the waterline
-        DBSPExpression body0;
-        DBSPType keyType = operator.getOutputIndexedZSetType().keyType;
-        if (keyType.is(DBSPTypeTupleBase.class) && keyType.to(DBSPTypeTupleBase.class).size() == 0) {
-            // Special case when the key of the operator is an empty tuple.
-            // The Tup0 tuple is always monotone, so we have to include it in the output of the bound.
-            body0 = new DBSPRawTupleExpression(
-                    new DBSPTupleExpression(),
-                    new DBSPTupleExpression(var.field(0).deref()));
-        } else {
-            body0 = new DBSPRawTupleExpression(new DBSPTupleExpression(var.field(0).deref()));
+        if (!operator.upper.isFollowing()) {
+            // A new row at t changes only the outputs of the rows at t or later
+            DBSPExpression body0;
+            DBSPType keyType = operator.getOutputIndexedZSetType().keyType;
+            if (keyType.is(DBSPTypeTupleBase.class) && keyType.to(DBSPTypeTupleBase.class).size() == 0) {
+                // Special case when the key of the operator is an empty tuple.
+                // The Tup0 tuple is always monotone, so we have to include it in the output of the bound.
+                body0 = new DBSPRawTupleExpression(
+                        new DBSPTupleExpression(),
+                        new DBSPTupleExpression(var.field(0).deref()));
+            } else {
+                body0 = new DBSPRawTupleExpression(new DBSPTupleExpression(var.field(0).deref()));
+            }
+            DBSPClosureExpression closure0 = body0.closure(var);
+            analyzer = new MonotoneTransferFunctions(
+                    this.compiler(), operator, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
+            MonotoneExpression monotone0 = analyzer.applyAnalysis(closure0);
+            Objects.requireNonNull(monotone0);
+
+            DBSPClosureExpression function0 = monotone0.getReducedExpression().to(DBSPClosureExpression.class);
+            Logger.INSTANCE.belowLevel(this, 2)
+                    .append("BOUND FUNCTION: ")
+                    .appendSupplier(function0::toString)
+                    .newline();
+
+            OutputPort bound = this.createApply(boundSource, function0);
+            this.markBound(expanded.replacement.outputPort(), bound);
         }
-        DBSPClosureExpression closure0 = body0.closure(var);
-        analyzer = new MonotoneTransferFunctions(
-                this.compiler(), operator, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
-        MonotoneExpression monotone0 = analyzer.applyAnalysis(closure0);
-        Objects.requireNonNull(monotone0);
 
-        DBSPClosureExpression function0 = monotone0.getReducedExpression().to(DBSPClosureExpression.class);
-        Logger.INSTANCE.belowLevel(this, 2)
-                .append("BOUND FUNCTION: ")
-                .appendSupplier(function0::toString)
-                .newline();
-
-        OutputPort bound = this.createApply(boundSource, function0);
-        this.markBound(expanded.replacement.outputPort(), bound);
-
-        // Drop the boolean flag from the waterline
+        // The rolling aggregate reads its waterline in a TypedBox.  A delay cannot have a type
+        // that includes a TypedBox, so the box is added after the delay.
         DBSPVariablePath tmp = waterline.outputType().ref().var();
-        DBSPClosureExpression drop = tmp.deref().field(1).applyCloneIfNeeded().closure(tmp);
-        // Must insert the delay on the waterline, if we try to insert the delay
-        // on the output of the dropApply Rust will be upset, since Delays
-        // cannot have types that include TypedBox.
-        DBSPApplyOperator dropApply = new DBSPApplyOperator(
-                operator.getRelNode(), drop, this.createDelay(waterline), null);
-        this.addOperator(dropApply);
+        DBSPClosureExpression box = DBSPTypeTypedBox.wrapTypedBox(
+                tmp.deref().applyCloneIfNeeded(), true).closure(tmp);
+        DBSPApplyOperator boxApply = new DBSPApplyOperator(
+                operator.getRelNode(), box, this.createDelay(waterline), null);
+        this.addOperator(boxApply);
 
         DBSPPartitionedRollingAggregateWithWaterlineOperator replacement =
                 new DBSPPartitionedRollingAggregateWithWaterlineOperator(operator.getRelNode(),
                         operator.partitioningFunction, operator.function, operator.aggregateList,
                         operator.lower, operator.upper, operator.getOutputIndexedZSetType(),
-                        this.mapped(operator.input()), dropApply.outputPort());
+                        this.mapped(operator.input()), boxApply.outputPort());
         this.map(operator, replacement);
     }
 
@@ -839,6 +958,44 @@ public class InsertLimiters extends CircuitCloneVisitor {
         }
     }
 
+    /** Add the bound min(WL(left[key]), WL(right[key])) to an antijoin.
+     * @param antiJoin  Antijoin from the expanded circuit. */
+    @Nullable
+    OutputPort antiJoinBound(DBSPAntiJoinOperator antiJoin) {
+        MonotoneExpression monotone = this.expansionMonotoneValues.get(antiJoin);
+        if (monotone == null)
+            return null;
+        IMaybeMonotoneType output = Monotonicity.getBodyType(monotone);
+        List<OutputPort> keyBounds = new ArrayList<>();
+        for (OutputPort input: antiJoin.inputs) {
+            IMaybeMonotoneType inputProjection = Monotonicity.getBodyType(
+                    Objects.requireNonNull(this.expansionMonotoneValues.get(input)));
+            keyBounds.add(this.project(this.boundOf(antiJoin, input), inputProjection, output));
+        }
+        OutputPort bound = createMinBound(this.compiler, keyBounds);
+        this.addOperator(bound.node());
+        this.markBound(antiJoin.outputPort(), bound);
+        return bound;
+    }
+
+    /** Retain the right input of a left join.  The right trace is read with the keys of left
+     * changes, and, to add or retract the (l, NULL) rows, with the keys of the antijoin changes;
+     * so a right key may be GCed only when it is below WL(antijoin[key]).
+     * @param antiJoinBound  Bound of the antijoin of the expansion. */
+    void retainLeftJoinRight(DBSPJoinBaseOperator join, LeftJoinDeltaExpansion expansion,
+                             OutputPort antiJoinBound) {
+        DBSPAntiJoinOperator antiJoin = expansion.antiJoin;
+        IMaybeMonotoneType antiJoinProjection = Monotonicity.getBodyType(
+                Objects.requireNonNull(this.expansionMonotoneValues.get(antiJoin)));
+        IMaybeMonotoneType leftProjection = Monotonicity.getBodyType(
+                Objects.requireNonNull(this.expansionMonotoneValues.get(antiJoin.left())));
+        IMaybeMonotoneType rightProjection = Monotonicity.getBodyType(
+                Objects.requireNonNull(this.expansionMonotoneValues.get(antiJoin.right())));
+        PartiallyMonotoneTuple rightTarget = Monotonicity.commonKey(rightProjection, leftProjection);
+        OutputPort bound = this.project(antiJoinBound, antiJoinProjection, rightTarget);
+        this.createRetainKeys(join.getRelNode(), this.mapped(join.right()), rightTarget, bound);
+    }
+
     @Nullable
     DBSPSimpleOperator gcJoin(DBSPJoinBaseOperator join, CommonJoinDeltaExpansion expansion) {
         OutputPort leftLimiter = this.bound.get(join.left());
@@ -851,7 +1008,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OutputPort right = this.mapped(join.right());
         DBSPJoinBaseOperator result = join.withInputs(Linq.list(left, right), false)
                 .to(DBSPJoinBaseOperator.class);
-        if (leftLimiter != null) {
+        // A left join retains its right input with the bound of its antijoin
+        if (leftLimiter != null && !(expansion instanceof LeftJoinDeltaExpansion)) {
             MonotoneExpression leftMonotone = this.expansionMonotoneValues.get(
                     expansion.getLeftIntegrator().input());
             // Yes, the limit of the left input is applied to the right one.
@@ -877,9 +1035,25 @@ public class InsertLimiters extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPLeftJoinOperator join) {
+        this.limitLeftJoin(join);
+    }
+
+    @Override
+    public void postorder(DBSPLeftJoinIndexOperator join) {
+        this.limitLeftJoin(join);
+    }
+
+    @Override
+    public void postorder(DBSPLeftJoinFilterMapOperator join) {
+        this.limitLeftJoin(join);
+    }
+
+    /** Retain the inputs of a left join, plain, indexing its output, or fused with a filter,
+     * and bound its output. */
+    void limitLeftJoin(DBSPJoinBaseOperator join) {
         OperatorDeltaExpansion expanded = this.expandedInto.get(join);
         if (expanded == null) {
-            super.postorder(join);
+            this.replace(join);
             this.nonMonotone(join);
             return;
         }
@@ -887,7 +1061,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         LeftJoinDeltaExpansion expansion = expanded.to(LeftJoinDeltaExpansion.class);
         DBSPSimpleOperator result = this.gcJoin(join, expansion);
         if (result == null) {
-            super.postorder(join);
+            this.replace(join);
             this.nonMonotone(join);
             return;
         }
@@ -897,8 +1071,16 @@ public class InsertLimiters extends CircuitCloneVisitor {
         this.processJoin(expansion.leftDelta);
         this.processJoin(expansion.rightDelta);
         this.processJoin(expansion.join);
-        this.addBounds(null, expansion.antiJoin, 0);
+        OutputPort antiJoinBound = this.antiJoinBound(expansion.antiJoin);
+        if (antiJoinBound != null)
+            this.retainLeftJoinRight(join, expansion, antiJoinBound);
         this.addBounds(null, expansion.map, 0);
+        if (expansion instanceof LeftJoinFilterMapExpansion filterMap) {
+            this.processFilter(filterMap.leftFilter);
+            this.processFilter(filterMap.rightFilter);
+            this.processFilter(filterMap.filter);
+            this.processFilter(filterMap.mapFilter);
+        }
         OutputPort limiter = this.processSumOrDiff(expansion.sum);
         if (limiter != null)
             this.markBound(join.outputPort(), limiter);
@@ -933,6 +1115,47 @@ public class InsertLimiters extends CircuitCloneVisitor {
         this.map(join, result, true);
     }
 
+    /** Retain the inputs of a star join.  The trace of an input is read with the keys of the
+     * changes of the other inputs, so a key of input i may be GCed only when it is below
+     * WL(input j[key]) for each other input j.  Input i gets no GC operator when another input
+     * has no bound, or when the other inputs have no monotone key field in common.
+     * @param integrators  The delayed integrals of the inputs, from the expansion of {@code join}. */
+    void retainStarJoinInputs(DBSPStarJoinBaseOperator join, List<DBSPDelayedIntegralOperator> integrators) {
+        int size = join.inputs.size();
+        // The monotone type of each input that has a bound; null for an input without a bound
+        List<IMaybeMonotoneType> projections = new ArrayList<>(size);
+        for (int i = 0; i < size; i++) {
+            MonotoneExpression monotone = this.expansionMonotoneValues.get(integrators.get(i).input());
+            boolean bounded = monotone != null && this.bound.get(join.inputs.get(i)) != null;
+            projections.add(bounded ? Monotonicity.getBodyType(monotone) : null);
+        }
+        for (int i = 0; i < size; i++) {
+            List<Integer> others = new ArrayList<>();
+            for (int j = 0; j < size; j++)
+                if (j != i)
+                    others.add(j);
+            if (Linq.any(others, j -> projections.get(j) == null))
+                continue;
+            // The key fields that are monotone in each other input
+            PartiallyMonotoneTuple commonKey = null;
+            for (int j : others) {
+                IMaybeMonotoneType other = projections.get(j);
+                commonKey = Monotonicity.commonKey(commonKey == null ? other : commonKey, other);
+            }
+            if (commonKey == null || !commonKey.getFieldType(0).mayBeMonotone())
+                continue;
+            PartiallyMonotoneTuple target = commonKey;
+            List<OutputPort> keyBounds = Linq.map(others,
+                    j -> this.project(this.bound.get(join.inputs.get(j)), projections.get(j), target));
+            OutputPort bound = keyBounds.get(0);
+            if (keyBounds.size() > 1) {
+                bound = createMinBound(this.compiler, keyBounds);
+                this.addOperator(bound.node());
+            }
+            this.createRetainKeys(join.getRelNode(), this.mapped(join.inputs.get(i)), target, bound);
+        }
+    }
+
     public boolean processStarJoin(DBSPStarJoinBaseOperator join) {
         OperatorDeltaExpansion expanded = this.expandedInto.get(join);
         if (expanded == null)
@@ -949,6 +1172,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         StarJoinDeltaExpansion expansion = expanded.to(StarJoinDeltaExpansion.class);
         for (var integral: expansion.integrators)
             this.processIntegral(integral);
+        this.retainStarJoinInputs(join, expansion.integrators);
         for (var star: expansion.joins) {
             for (var op : star.joins)
                 this.processJoin(op);
@@ -999,6 +1223,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         StarJoinFilterMapDeltaExpansion expansion = expanded.to(StarJoinFilterMapDeltaExpansion.class);
         for (var integral: expansion.integrators)
             this.processIntegral(integral);
+        this.retainStarJoinInputs(join, expansion.integrators);
         for (var star: expansion.joins) {
             for (var op : star.joins)
                 this.processJoin(op);
@@ -1088,61 +1313,23 @@ public class InsertLimiters extends CircuitCloneVisitor {
         }
         ReplacementDeltaExpansion repl = expansion.to(ReplacementDeltaExpansion.class);
         DBSPAsofJoinOperator expanded = repl.replacement.to(DBSPAsofJoinOperator.class);
+        // The retention below needs a left row to match the latest right row preceding its timestamp
+        if (!join.isLeftAfterRight()) {
+            super.postorder(join);
+            this.nonMonotone(join);
+            return;
+        }
         this.processJoin(expanded);
 
-        OutputPort leftLimiter = this.bound.get(join.left());
-        OutputPort rightLimiter = this.bound.get(join.right());
-        if (leftLimiter == null || rightLimiter == null) {
+        // A left row l with l.ts < WL(right) has a final match: every later right change r has
+        // r.ts >= WL(right) > l.ts, and a later delete of l finds its match in the right trace.
+        // WL(right) therefore bounds the left trace.
+        OutputPort rightTS = this.asofTimestampBound(join.right(), expanded.right(), join.rightTimestampIndex);
+        if (rightTS == null) {
             super.postorder(join);
             this.nonMonotone(join);
             return;
         }
-
-        PartiallyMonotoneTuple leftMono = null;
-        MonotoneExpression lm = this.expansionMonotoneValues.get(expanded.left());
-        if (lm != null) {
-            leftMono = Monotonicity.getBodyType(lm).to(PartiallyMonotoneTuple.class);
-        }
-        PartiallyMonotoneTuple rightMono = null;
-        MonotoneExpression rm = this.expansionMonotoneValues.get(expanded.right());
-        if (rm != null) {
-            rightMono = Monotonicity.getBodyType(rm).to(PartiallyMonotoneTuple.class);
-        }
-
-        if (leftMono == null || rightMono == null) {
-            super.postorder(join);
-            this.nonMonotone(join);
-            return;
-        }
-
-        // Extract the value part from the key-value tuple
-        IMaybeMonotoneType leftValue = leftMono.getFieldType(1);
-        IMaybeMonotoneType rightValue = rightMono.getFieldType(1);
-        if (!leftValue.mayBeMonotone() || !rightValue.mayBeMonotone()) {
-            super.postorder(join);
-            this.nonMonotone(join);
-            return;
-        }
-
-        PartiallyMonotoneTuple leftValueTuple = leftValue.to(PartiallyMonotoneTuple.class);
-        PartiallyMonotoneTuple rightValueTuple = rightValue.to(PartiallyMonotoneTuple.class);
-        IMaybeMonotoneType leftTS = leftValueTuple.getFieldType(join.leftTimestampIndex);
-        IMaybeMonotoneType rightTS = rightValueTuple.getFieldType(join.rightTimestampIndex);
-        if (!leftTS.mayBeMonotone() || !rightTS.mayBeMonotone()) {
-            super.postorder(join);
-            this.nonMonotone(join);
-            return;
-        }
-
-        // Extract the timestamps from the limiters
-        OutputPort extractLeftTS = this.extractTimestamp(leftMono, join.leftTimestampIndex, leftLimiter);
-        OutputPort extractRightTS = this.extractTimestamp(rightMono, join.rightTimestampIndex, rightLimiter);
-
-        // Compute the min of the timestamps
-        DBSPVariablePath leftVar = this.getLimiterDataOutputType(extractLeftTS).ref().var();
-        DBSPVariablePath rightVar = this.getLimiterDataOutputType(extractRightTS).ref().var();
-        DBSPExpression minValue = new DBSPTupleExpression(min(leftVar.deref(), rightVar.deref()));
-        OutputPort minOperator = this.createApply2(extractLeftTS, extractRightTS, minValue.closure(leftVar, rightVar));
 
         DBSPTypeTuple keyType = join.getKeyType().to(DBSPTypeTuple.class);
         PartiallyMonotoneTuple keyPart = PartiallyMonotoneTuple.noMonotoneFields(keyType);
@@ -1179,19 +1366,55 @@ public class InsertLimiters extends CircuitCloneVisitor {
         PartiallyMonotoneTuple rightDataProjection = new PartiallyMonotoneTuple(
                 Linq.list(keyPart, rightValuePart), true, false);
 
-
         if (INSERT_RETAIN_VALUES) {
+            // The bound is a tuple, like the projection of the trace
+            DBSPVariablePath boundVar = this.getLimiterDataOutputType(rightTS).ref().var();
+            OutputPort leftBound = this.createApply(rightTS,
+                    new DBSPTupleExpression(boundVar.deref()).closure(boundVar));
             DBSPSimpleOperator retainLeft = DBSPIntegrateTraceRetainValuesOperator.create(
-                    join.getRelNode(), this.mapped(join.left()), leftDataProjection, this.createDelay(minOperator));
+                    join.getRelNode(), this.mapped(join.left()), leftDataProjection, this.createDelay(leftBound));
             this.addOperator(retainLeft);
-
-            DBSPSimpleOperator retainRight = DBSPIntegrateTraceRetainNValuesOperator.create(
-                    join.getRelNode(), this.mapped(join.right()), rightDataProjection, this.createDelay(minOperator),
-                    1, DBSPIntegrateTraceRetainNValuesOperator.WhichN.LastN);
-            this.addOperator(retainRight);
         }
 
+        // The retention of the right trace uses WL(left) and WL(right).  A later left row l has
+        // l.ts >= WL(left); its match, the latest right row r with r.ts <= l.ts, has
+        // r.ts >= WL(left) or is the latest right row below WL(left).  A later delete of a right
+        // row d has d.ts >= WL(right); the left rows that matched d now matches the latest right
+        // row before d, which has r.ts >= WL(right) or is the latest right row below WL(right).
+        OutputPort leftTS = this.asofTimestampBound(join.left(), expanded.left(), join.leftTimestampIndex);
+        if (leftTS != null && INSERT_RETAIN_VALUES) {
+            DBSPVariablePath leftVar = this.getLimiterDataOutputType(leftTS).ref().var();
+            DBSPVariablePath rightVar = this.getLimiterDataOutputType(rightTS).ref().var();
+            // Keep the rows r with r.ts >= min(WL(left), WL(right)), plus the latest row below
+            DBSPExpression minValue = new DBSPTupleExpression(min(leftVar.deref(), rightVar.deref()));
+            OutputPort minOperator = this.createApply2(leftTS, rightTS, minValue.closure(leftVar, rightVar));
+            DBSPSimpleOperator retainRight = DBSPIntegrateTraceRetainNValuesOperator.create(
+                    this.compiler, join.getRelNode(), this.mapped(join.right()), rightDataProjection,
+                    this.createDelay(minOperator), 1, DBSPIntegrateTraceRetainNValuesOperator.WhichN.LastN, null);
+            this.addOperator(retainRight);
+        }
         super.postorder(join);
+    }
+
+    /** The bound of the timestamp of an input of an ASOF join, or null if the timestamp has none.
+     * @param input           The input of the join.
+     * @param expandedInput   The same input of the expanded join.
+     * @param timestampIndex  Index of the timestamp in the value of the input. */
+    @Nullable
+    OutputPort asofTimestampBound(OutputPort input, OutputPort expandedInput, int timestampIndex) {
+        OutputPort limiter = this.bound.get(input);
+        MonotoneExpression monotone = this.expansionMonotoneValues.get(expandedInput);
+        if (limiter == null || monotone == null)
+            return null;
+        PartiallyMonotoneTuple mono = Monotonicity.getBodyType(monotone).to(PartiallyMonotoneTuple.class);
+        // The value part of the key-value tuple
+        IMaybeMonotoneType value = mono.getFieldType(1);
+        if (!value.mayBeMonotone())
+            return null;
+        IMaybeMonotoneType timestamp = value.to(PartiallyMonotoneTuple.class).getFieldType(timestampIndex);
+        if (!timestamp.mayBeMonotone())
+            return null;
+        return this.extractTimestamp(mono, timestampIndex, limiter);
     }
 
     /** Value retention for one join input trace.
@@ -1255,7 +1478,6 @@ public class InsertLimiters extends CircuitCloneVisitor {
             return;
         }
 
-        DBSPSimpleOperator resultJoin = result;
         this.processIntegral(expansion.leftIntegrator);
         this.processIntegral(expansion.rightIntegrator);
         this.processJoin(expansion.leftDelta);
@@ -1330,31 +1552,19 @@ public class InsertLimiters extends CircuitCloneVisitor {
                 if (retention != null && INSERT_RETAIN_VALUES) {
                     final OutputPort extractRight = this.createApply(
                             leftDeltaLimiter, retention.extract());
-                    // If the two join inputs are the same operator and the left one already got a
-                    // retain, separate them with a noop so the two retains apply to different traces.
-                    // TODO: it may be possible to actually combine the two retain values operators instead,
-                    // see issue 7130
-                    OutputPort left = this.mapped(join.left());
                     OutputPort right = this.mapped(join.right());
-                    if (retainedLeftInput && left.equals(right)) {
-                        var noop = new DBSPNoopOperator(right.operator.getRelNode(), right);
-                        this.addOperator(noop);
-                        right = noop.getOutput(0);
-                    }
-
+                    // SeparateIntegrators gives each input of a self-join its own noop
+                    Utilities.enforce(!retainedLeftInput || !this.mapped(join.left()).equals(right),
+                            () -> "Both inputs of the self-join " + join + " read " + right);
                     DBSPSimpleOperator r = DBSPIntegrateTraceRetainValuesOperator.create(
                             join.getRelNode(), right, retention.projection(),
                             this.createDelay(extractRight));
                     this.addOperator(r);
-
-                    resultJoin = resultJoin.withInputs(Linq.list(resultJoin.inputs.get(0), right), true)
-                            .copyAnnotations(resultJoin)
-                            .to(DBSPSimpleOperator.class);
                 }
             }
         }
 
-        this.map(join, resultJoin, true);
+        this.map(join, result, true);
     }
 
     /** Given two expressions with the same type, compute the MAX expression pointwise,
@@ -1412,12 +1622,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
     /** Utility function for Apply operators that are introduced by the {@link InsertLimiters}
      * pass, converting their output type into a tuple.
      * This tuple always has a boolean on the first position. */
-    DBSPTypeTupleBase getLimiterOutputType(OutputPort operator) {
-        return operator.outputType().to(DBSPTypeTupleBase.class);
-    }
-
     DBSPType getLimiterDataOutputType(OutputPort operator) {
-        return this.getLimiterOutputType(operator).tupFields[1];
+        return operator.outputType();
     }
 
     void processJoin(@Nullable DBSPJoinBaseOperator expanded) {
@@ -1435,7 +1641,6 @@ public class InsertLimiters extends CircuitCloneVisitor {
             return;
         }
 
-        boolean rightMayBeNull = expanded.getClosureFunction().parameters[2].getType().deref().mayBeNull;
         PartiallyMonotoneTuple out = Monotonicity.getBodyType(monotoneValue).to(PartiallyMonotoneTuple.class);
         DBSPType outputType = out.getProjectedType();
         Utilities.enforce(outputType != null);
@@ -1471,25 +1676,25 @@ public class InsertLimiters extends CircuitCloneVisitor {
                             leftMono.getFieldType(0),
                             rightMono.getFieldType(0));
                 } else {
-                    fields[0] = l.deref().field(0);
+                    fields[0] = l.deref().field(0).applyCloneIfNeeded();
                 }
             } else {
                 if (rightMono.getFieldType(0).mayBeMonotone()) {
                     rightIndex++;
-                    fields[0] = r.deref().field(0);
+                    fields[0] = r.deref().field(0).applyCloneIfNeeded();
                 } else {
                     fields[0] = new DBSPTupleExpression();
                 }
             }
 
             if (leftMono.getFieldType(1).mayBeMonotone())
-                fields[1] = l.deref().field(leftIndex);
+                fields[1] = l.deref().field(leftIndex).applyCloneIfNeeded();
             else
                 fields[1] = new DBSPTupleExpression();
             if (rightMono.getFieldType(1).mayBeMonotone())
-                fields[2] = r.deref().field(rightIndex);
+                fields[2] = r.deref().field(rightIndex).applyCloneIfNeeded();
             else
-                fields[2] = new DBSPTupleExpression(rightMayBeNull);
+                fields[2] = new DBSPTupleExpression();
 
             DBSPClosureExpression closure =
                     new DBSPRawTupleExpression(fields)
@@ -1502,16 +1707,16 @@ public class InsertLimiters extends CircuitCloneVisitor {
             DBSPExpression k = new DBSPTupleExpression();
             int currentField = 0;
             if (leftMono.getFieldType(0).mayBeMonotone()) {
-                k = var.deref().field(currentField++);
+                k = var.deref().field(currentField++).applyCloneIfNeeded();
             }
             DBSPExpression l = new DBSPTupleExpression();
             if (leftMono.getFieldType(1).mayBeMonotone())
-                l = var.deref().field(currentField);
+                l = var.deref().field(currentField).applyCloneIfNeeded();
             DBSPClosureExpression closure =
                     new DBSPRawTupleExpression(
                             k,
                             l,
-                            new DBSPTupleExpression(rightMayBeNull))
+                            new DBSPTupleExpression())
                             .closure(var);
             merger = this.createApply(leftLimiter, closure);
         } else {
@@ -1519,13 +1724,13 @@ public class InsertLimiters extends CircuitCloneVisitor {
             Utilities.enforce(rightMono != null);
             DBSPVariablePath var = new DBSPVariablePath(this.getLimiterDataOutputType(rightLimiter).ref());
             DBSPExpression k = new DBSPTupleExpression();
-            DBSPExpression r = new DBSPTupleExpression(rightMayBeNull);
+            DBSPExpression r = new DBSPTupleExpression();
             int currentField = 0;
             if (rightMono.getFieldType(0).mayBeMonotone()) {
-                k = var.deref().field(currentField++);
+                k = var.deref().field(currentField++).applyCloneIfNeeded();
             }
             if (rightMono.getFieldType(1).mayBeMonotone())
-                r = var.deref().field(currentField);
+                r = var.deref().field(currentField).applyCloneIfNeeded();
             DBSPClosureExpression closure =
                     new DBSPRawTupleExpression(
                             k,
@@ -1540,30 +1745,93 @@ public class InsertLimiters extends CircuitCloneVisitor {
         this.markBound(expanded.outputPort(), limiter);
     }
 
+    /** {@code value}, or the minimum of its type for a NULL: the contribution of a value to a
+     * waterline, which is never NULL. */
+    static DBSPExpression waterlineValue(CalciteObject node, DBSPExpression value) {
+        DBSPType type = value.getType();
+        if (!type.mayBeNull)
+            return value;
+        return new DBSPIfExpression(node, value.is_null(), type.withMayBeNull(false).minimumValue(),
+                value.deepCopy().neverFailsUnwrap(node));
+    }
+
+    /** {@code value} minus {@code lateness}, saturating at the minimum of the type of
+     * {@code value}. */
+    static DBSPExpression subtractLateness(CalciteObject node, DBSPExpression value, DBSPExpression lateness) {
+        DBSPType type = value.getType();
+        if (type.is(IsTimeRelatedType.class))
+            return new DBSPTimeAddSub(node, type, DBSPOpcode.SUB_SATURATING, value, lateness);
+        DBSPExpression amount = lateness.getType().sameType(type) ? lateness :
+                lateness.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
+        return new DBSPBinaryExpression(node, type, DBSPOpcode.SUB_SATURATING, value, amount);
+    }
+
     public static DBSPClosureExpression timestampMax(CalciteObject node, DBSPTypeTupleBase type) {
         return type.pairwiseOperation(node, DBSPOpcode.AGG_MAX);
     }
 
-    /** Generate an expression that compares two other expressions for equality */
-    DBSPExpression eq(DBSPExpression left, DBSPExpression right) {
-        DBSPType type = left.getType();
-        if (type.is(DBSPTypeBaseType.class)) {
-            boolean mayBeNull = type.mayBeNull || right.getType().mayBeNull;
-            DBSPExpression compare = ExpressionCompiler.makeBinaryExpression(left.getNode(),
-                    DBSPTypeBool.create(mayBeNull), DBSPOpcode.EQ, left, right);
-            return compare.wrapBoolIfNeeded();
-        } else if (type.is(DBSPTypeTupleBase.class)) {
-            DBSPTypeTupleBase tuple = type.to(DBSPTypeTupleBase.class);
-            DBSPExpression result = new DBSPBoolLiteral(true);
-            for (int i = 0; i < tuple.size(); i++) {
-                DBSPExpression compare = eq(left.field(i), right.field(i));
-                result = ExpressionCompiler.makeBinaryExpression(left.getNode(),
-                        DBSPTypeBool.create(false), DBSPOpcode.AND, result, compare);
-            }
-            return result;
-        } else {
-            throw new InternalCompilerError("Not handled equality of type " + type.asSqlString(), type);
+    /** The primary key columns of a table that have a LATENESS.
+     * @param keyProjection   The key columns; monotone if the column has a LATENESS.
+     * @param waterlineFields For each key column with a LATENESS, its field in the waterline. */
+    record KeyLateness(PartiallyMonotoneTuple keyProjection, List<Integer> waterlineFields) {
+        /** The fields of the waterline 'w' that belong to key columns. */
+        DBSPTupleExpression keyWaterline(DBSPVariablePath w) {
+            return new DBSPTupleExpression(
+                    Linq.map(this.waterlineFields, f -> w.deepCopy().deref().field(f)), false);
         }
+    }
+
+    static KeyLateness keyLateness(DBSPSourceMultisetOperator input) {
+        List<IMaybeMonotoneType> keyFields = new ArrayList<>();
+        List<Integer> waterlineFields = new ArrayList<>();
+        int latenessIndex = 0;
+        for (IColumnMetadata column: input.to(IHasColumnsMetadata.class).getColumnsMetadata()) {
+            boolean hasLateness = column.getLateness() != null;
+            if (column.isPrimaryKey()) {
+                if (hasLateness) {
+                    keyFields.add(new MonotoneType(column.getType()));
+                    waterlineFields.add(latenessIndex);
+                } else {
+                    keyFields.add(NonMonotoneType.nonMonotone(column.getType()));
+                }
+            }
+            if (hasLateness)
+                latenessIndex++;
+        }
+        return new KeyLateness(new PartiallyMonotoneTuple(keyFields, false, false), waterlineFields);
+    }
+
+    /** The closure (waterline, key) -> bool of an input with a primary key;
+     * false for a key with a LATENESS column below the waterline. */
+    static DBSPClosureExpression keyFilter(KeyLateness keyLateness, DBSPType waterlineType, DBSPType keyType) {
+        DBSPVariablePath w = waterlineType.ref().var();
+        DBSPVariablePath k = keyType.ref().var();
+        if (keyLateness.waterlineFields().isEmpty())
+            return new DBSPBoolLiteral(true).closure(w, k);
+        DBSPExpression keyColumns = keyLateness.keyProjection().projectExpression(k.deref());
+        DBSPExpression compare = DBSPControlledKeyFilterOperator.generateTupleCompare(
+                keyColumns, keyLateness.keyWaterline(w), DBSPOpcode.CONTROLLED_FILTER_GTE);
+        return compare.closure(w, k);
+    }
+
+    /** The ERROR_VIEW row for late data: table or view, message, and 'data' formatted with Debug. */
+    static DBSPTupleExpression lateError(ProgramIdentifier tableOrViewName, DBSPExpression data) {
+        return new DBSPTupleExpression(
+                new DBSPStringLiteral(tableOrViewName.toString()),
+                new DBSPStringLiteral(DBSPControlledKeyFilterOperator.LATE_ERROR),
+                new DBSPApplyExpression("format!",
+                        DBSPTypeAny.INSTANCE,
+                        new DBSPStrLiteral("{:?}"),
+                        data).applyMethod("into", DBSPTypeString.varchar(false)));
+    }
+
+    /** The closure (waterline, key, weight) -> error for a rejected deletion
+     * or partial update of a late key. */
+    static DBSPClosureExpression keyError(ProgramIdentifier tableName, DBSPType waterlineType, DBSPType keyType) {
+        DBSPVariablePath w = waterlineType.ref().var();
+        DBSPVariablePath k = keyType.ref().var();
+        DBSPVariablePath weight = DBSPTypeWeight.INSTANCE.var();
+        return lateError(tableName, k).closure(w, k, weight);
     }
 
     /** Process LATENESS annotations.
@@ -1607,10 +1875,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
             DBSPType columnType = rowType.getFieldType(index);
             DBSPExpression lateness = column.getLateness();
             if (lateness != null) {
-                DBSPExpression field = t.deref().field(index);
-                field = ExpressionCompiler.makeBinaryExpression(operator.getRelNode(), columnType,
-                        DBSPOpcode.SUB, field, lateness);
-                timestamps.add(field);
+                DBSPExpression field = waterlineValue(operator.getNode(), t.deref().field(index));
+                timestamps.add(subtractLateness(operator.getNode(), field, lateness));
                 declaredFields.add(new MonotoneType(columnType));
             } else {
                 declaredFields.add(NonMonotoneType.nonMonotone(columnType));
@@ -1625,9 +1891,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
 
         boolean replaceIndexedInput = indexedOutputType != null;
 
-        // The waterline operator will compute the *minimum legal value* of all the
-        // inputs that have a lateness attached.  The output signature contains only
-        // the columns that have lateness.
+        // The waterline operator computes, for each column with a LATENESS, the smallest
+        // value that a new row can have without being late.  The output signature contains
+        // only the columns that have lateness.
         DBSPTupleExpression timestamp = new DBSPTupleExpression(timestamps, false);
         DBSPExpression minValue = timestamp.getType().minimumValue();
         DBSPClosureExpression max = timestampMax(operator.getRelNode(), minValue.getType().to(DBSPTypeTupleBase.class));
@@ -1648,10 +1914,14 @@ public class InsertLimiters extends CircuitCloneVisitor {
             Utilities.enforce(lateness.error().parameters.length == 4);
             DBSPClosureExpression error = lateness.error().body.closure(
                     lateness.error().parameters[0], k.asParameter(), lateness.error().parameters[1], lateness.error().parameters[3]);
+            DBSPType keyType = indexedOutputType.keyType;
+            DBSPClosureExpression keyFilter = keyFilter(keyLateness(multisetInput), minValue.getType(), keyType);
+            DBSPClosureExpression keyError = keyError(viewOrTable, minValue.getType(), keyType);
             newSource = new DBSPInputMapWithWaterlineOperator(
                     multisetInput.getRelNode(), multisetInput.sourceName, keyFields,
                     indexedOutputType, multisetInput.originalRowType, multisetInput.metadata, multisetInput.tableName,
-                    multisetInput.kind, minValue.closure(), timestamp.closure(k, t), max, ff, error);
+                    multisetInput.kind, minValue.closure(), timestamp.closure(k, t), max,
+                    ff, keyFilter, error, keyError);
             this.errorStreams.add(newSource.getOutput(1));
             waterlineOutputPort = newSource.getOutput(2);
             this.addOperator(newSource);
@@ -1685,18 +1955,12 @@ public class InsertLimiters extends CircuitCloneVisitor {
             result = filter;
         }
 
-        // An apply operator to add a Boolean bit to the waterline.
-        // This bit is 'true' when the waterline produces a value
-        // that is not 'minimum'.
+        // An apply operator that removes the TypedBox of the waterline of an indexed input
         DBSPVariablePath var = waterlineOutputPort.outputType().ref().var();
         // If the v is &TypedBox<T>, v.deref().deref() has type T
         DBSPExpression unwrapped = replaceIndexedInput ? var.deepCopy().deref().deref() : var.deepCopy().deref();
-        DBSPExpression eq = eq(minValue, unwrapped);
         DBSPSimpleOperator extend = new DBSPApplyOperator(operator.getRelNode(),
-                new DBSPTupleExpression(
-                        eq.not(),
-                        unwrapped.applyClone()).closure(var),
-                waterlineOutputPort, null);
+                unwrapped.applyClone().closure(var), waterlineOutputPort, null);
         extend.addAnnotation(Waterline.INSTANCE, DBSPSimpleOperator.class);
         this.addOperator(extend);
         OutputPort merged = extend.outputPort();
@@ -1711,9 +1975,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
                 !multisetInput.getMetadata().materialized) {
             // The trace of an input with a primary key resolves upserts and deletions,
             // so it can be garbage-collected only by key, and only using LATENESS
-            // columns that belong to the key: a key pruned this way can never be
-            // legally referenced again, because any subsequent update or deletion
-            // carries the same key and is rejected as late.
+            // columns that belong to the key: the key filter of the input operator
+            // rejects every update or deletion of a key pruned this way, without
+            // reading the trace.
             // A LATENESS column outside the key permits no garbage collection at all:
             // - a live row (timestamp at or above the waterline) must be retained
             //   to produce the retraction when its key is updated or deleted;
@@ -1722,33 +1986,14 @@ public class InsertLimiters extends CircuitCloneVisitor {
             //   its key as late; if the row is dropped, the next insert on that key
             //   is accepted as a brand-new key without a retraction, so the output
             //   would depend on when compaction runs.
-            List<IMaybeMonotoneType> keyFieldsMonotone = new ArrayList<>();
-            List<Integer> keyWaterlineFields = new ArrayList<>();
-            int latenessIndex = 0;
-            for (IColumnMetadata column: multisetInput.to(IHasColumnsMetadata.class).getColumnsMetadata()) {
-                boolean hasLateness = column.getLateness() != null;
-                if (column.isPrimaryKey()) {
-                    if (hasLateness) {
-                        keyFieldsMonotone.add(new MonotoneType(column.getType()));
-                        keyWaterlineFields.add(latenessIndex);
-                    } else {
-                        keyFieldsMonotone.add(NonMonotoneType.nonMonotone(column.getType()));
-                    }
-                }
-                if (hasLateness)
-                    latenessIndex++;
-            }
-            if (!keyWaterlineFields.isEmpty()) {
-                PartiallyMonotoneTuple keyProjection = new PartiallyMonotoneTuple(keyFieldsMonotone, false, false);
+            KeyLateness keyLateness = keyLateness(multisetInput);
+            if (!keyLateness.waterlineFields().isEmpty()) {
                 IMaybeMonotoneType projection = new PartiallyMonotoneTuple(
-                        List.of(keyProjection, NonMonotoneType.nonMonotone(indexedOutputType.elementType)),
+                        List.of(keyLateness.keyProjection(), NonMonotoneType.nonMonotone(indexedOutputType.elementType)),
                         true, false);
                 // Project the waterline to the components that correspond to key columns
                 DBSPVariablePath w = timestamp.getType().ref().var();
-                DBSPExpression keyWaterline = new DBSPRawTupleExpression(
-                        new DBSPTupleExpression(
-                                Linq.map(keyWaterlineFields, f -> w.deepCopy().deref().field(f)),
-                                false));
+                DBSPExpression keyWaterline = new DBSPRawTupleExpression(keyLateness.keyWaterline(w));
                 OutputPort control = this.createApply(extend.outputPort(), keyWaterline.closure(w));
                 DBSPSimpleOperator retain = DBSPIntegrateTraceRetainKeysOperator.create(
                         operator.getRelNode(), newSource.getOutput(0),
@@ -1835,13 +2080,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPVariablePath dataVar0 = dataVar.getType().var();
         DBSPVariablePath valArg = DBSPTypeRawTuple.EMPTY.ref().var();
         DBSPVariablePath weightArg = DBSPTypeWeight.INSTANCE.var();
-        DBSPClosureExpression error = new DBSPTupleExpression(
-                new DBSPStringLiteral(tableOrViewName.toString()),
-                new DBSPStringLiteral(DBSPControlledKeyFilterOperator.LATE_ERROR),
-                new DBSPApplyExpression("format!",
-                        DBSPTypeAny.INSTANCE,
-                        new DBSPStrLiteral("{:?}"),
-                        dataVar0).applyMethod("into", DBSPTypeString.varchar(false)))
+        DBSPClosureExpression error = lateError(tableOrViewName, dataVar0)
                 .closure(controlArg, dataVar0, valArg, weightArg);
         return new LatenessFilter(function, error);
     }
@@ -1926,12 +2165,16 @@ public class InsertLimiters extends CircuitCloneVisitor {
             List<DBSPExpression> fields = new ArrayList<>();
             int currentIndex = 0;
             for (int i = 0; i < dest.size(); i++) {
-                if (dest.getFieldType(i).mayBeMonotone()) {
+                IMaybeMonotoneType destField = dest.getFieldType(i);
+                if (destField.mayBeMonotone() && !src.getFieldType(i).mayBeMonotone() && isEmptyTuple(destField)) {
+                    // The bound of an empty tuple is the empty tuple
+                    fields.add(destField.getType().to(DBSPTypeTupleBase.class).makeTuple());
+                } else if (destField.mayBeMonotone()) {
                     final int field = i;
                     Utilities.enforce(src.getFieldType(i).mayBeMonotone(),
                             () -> "Destination field " + field + " is monotone but source field is not: " +
                                     sourceProjection + " -> " + destinationProjection);
-                    fields.add(this.project(source.field(currentIndex), src.getFieldType(i), dest.getFieldType(i)));
+                    fields.add(this.project(source.field(currentIndex), src.getFieldType(i), destField));
                 }
                 if (src.getFieldType(i).mayBeMonotone()) {
                     currentIndex++;
@@ -1976,6 +2219,23 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPVariablePath var = this.getLimiterDataOutputType(limit).ref().var();
         DBSPExpression proj = this.project(var.deref(), source, destination);
         return this.createApply(limit, proj.closure(var));
+    }
+
+    /** True if {@code type} describes an empty tuple. */
+    static boolean isEmptyTuple(IMaybeMonotoneType type) {
+        return type.is(PartiallyMonotoneTuple.class) && type.to(PartiallyMonotoneTuple.class).size() == 0;
+    }
+
+    /** Create an operator computing the pointwise minimum of bounds that have the same type.
+     * The operator is not inserted in the circuit.
+     * @param bounds  Bounds to combine. */
+    public static OutputPort createMinBound(DBSPCompiler compiler, List<OutputPort> bounds) {
+        DBSPType type = bounds.get(0).outputType();
+        List<DBSPVariablePath> variables = Linq.map(bounds, b -> type.ref().var());
+        List<DBSPExpression> values = Linq.map(variables, DBSPExpression::deref);
+        DBSPVariablePath[] vars = variables.toArray(new DBSPVariablePath[0]);
+        DBSPClosureExpression min = combineMin(values).closure(vars);
+        return createApplyN(compiler, bounds, min);
     }
 
     /** Given a list of expressions, combine them by applying this.min() to them pairwise */
@@ -2024,18 +2284,10 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPType outputType = out.getProjectedType();
         Utilities.enforce(outputType != null);
 
-        List<DBSPVariablePath> variables = new ArrayList<>();
         List<OutputPort> projected = new ArrayList<>();
-        for (int i = 0; i < expanded.inputs.size(); i++) {
-            variables.add(outputType.ref().var());
+        for (int i = 0; i < expanded.inputs.size(); i++)
             projected.add(this.project(limiters.get(i), mono.get(i), out));
-        }
-
-        List<DBSPExpression> inputs = Linq.map(variables, DBSPExpression::deref);
-        DBSPVariablePath[] vars = variables.toArray(new DBSPVariablePath[0]);
-        DBSPClosureExpression min = combineMin(inputs).closure(vars);
-
-        OutputPort apply = createApplyN(compiler, projected, min);
+        OutputPort apply = createMinBound(this.compiler, projected);
         this.addOperator(apply.node());
         this.markBound(expanded.outputPort(), apply);
         return apply;
@@ -2049,8 +2301,10 @@ public class InsertLimiters extends CircuitCloneVisitor {
             // computed from this one come later; a stream added after this point is never summed.
             OutputPort collected;
             if (this.errorStreams.isEmpty()) {
-                DBSPSimpleOperator c = new DBSPConstantOperator(operator.getRelNode(),
-                        DBSPZSetExpression.emptyWithElementType(operator.getOutputZSetElementType()), false);
+                DBSPExpression empty = DBSPZSetExpression.emptyWithElementType(operator.getOutputZSetElementType());
+                DBSPSimpleOperator c = operator.input().kind() == StreamKind.DELTA ?
+                        new DBSPIncrementalConstantOperator(operator.getRelNode(), empty) :
+                        new DBSPConstantOperator(operator.getRelNode(), empty);
                 this.addOperator(c);
                 collected = c.outputPort();
             } else if (this.errorStreams.size() > 1) {
@@ -2134,15 +2388,32 @@ public class InsertLimiters extends CircuitCloneVisitor {
                     DBSPType tsType = dataType.getFieldType(monotoneFieldIndex);
                     DBSPExpression minimum = tsType.to(IsBoundedType.class).getMinValue();
 
-                    // boundSource has a type (boolean, TupN), extract the corresponding
-                    // value in the second tuple
+                    // boundSource has a type TupN; extract the field of the column
                     DBSPVariablePath var = boundSource.outputType().ref().var();
+                    DBSPExpression upper = var.deref().field(controlFieldIndex);
+                    // The bounds have the type of the keys; a waterline is never NULL
+                    if (tsType.mayBeNull)
+                        upper = upper.some();
                     DBSPExpression makePair = new DBSPRawTupleExpression(
                             DBSPTypeTypedBox.wrapTypedBox(minimum, false),
-                            DBSPTypeTypedBox.wrapTypedBox(var.deref().field(1).field(controlFieldIndex), false));
+                            DBSPTypeTypedBox.wrapTypedBox(upper, false));
                     DBSPApplyOperator apply = new DBSPApplyOperator(
                             operator.getRelNode(), makePair.closure(var.asParameter()), boundSource,null);
                     this.addOperator(apply);
+
+                    OutputPort data = this.mapped(operator.input());
+                    if (tsType.mayBeNull) {
+                        // A row with a NULL value is never late, so it is never final and never
+                        // emitted; the window does not need to store it.  The GC for the window
+                        // would never remove it, so the state of the window could grow unbounded.
+                        DBSPVariablePath row = dataType.ref().var();
+                        DBSPExpression notNull = new DBSPIsNullExpression(operator.getNode(),
+                                row.deref().field(monotoneFieldIndex)).not();
+                        DBSPFilterOperator filter = new DBSPFilterOperator(
+                                operator.getRelNode(), notNull.closure(row), data);
+                        this.addOperator(filter);
+                        data = filter.outputPort();
+                    }
 
                     // Window requires data to be indexed
                     DBSPExpression field = t.deref().field(monotoneFieldIndex);
@@ -2151,8 +2422,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
                                     field.applyCloneIfNeeded(),
                                     t.deref().applyCloneIfNeeded()).closure(t.asParameter()),
                             new DBSPTypeIndexedZSet(operator.getRelNode(),
-                                    field.getType(), dataType), true,
-                            this.mapped(operator.input()));
+                                    field.getType(), dataType),
+                            data);
                     this.addOperator(ix);
                     // The upper bound must be exclusive; -infinity lower bound.
                     // The 'emit_final' annotation is the only source code behind this window,
@@ -2174,15 +2445,11 @@ public class InsertLimiters extends CircuitCloneVisitor {
                             Linq.list(new MonotoneType(tsType)), false, false);
 
                     // The boundSource may have more than 1 monotone field, keep only the one we care about.
-                    DBSPTypeTuple monotoneFields = boundSource.outputType()
-                            .to(DBSPTypeTuple.class)
-                            .getFieldType(1)
-                            .to(DBSPTypeTuple.class);
+                    DBSPTypeTuple monotoneFields = boundSource.outputType().to(DBSPTypeTuple.class);
                     if (monotoneFields.size() > 1) {
                         DBSPVariablePath v = boundSource.outputType().ref().var();
                         DBSPExpression dropFields = new DBSPTupleExpression(
-                                v.deref().field(0),
-                                new DBSPTupleExpression(v.deref().field(1).field(controlFieldIndex)));
+                                v.deref().field(controlFieldIndex).applyCloneIfNeeded());
                         DBSPApplyOperator dropOp = new DBSPApplyOperator(
                                 operator.getRelNode(), dropFields.closure(v.asParameter()), boundSource, "");
                         this.addOperator(dropOp);

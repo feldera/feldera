@@ -23,7 +23,6 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeUSize;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
-import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -36,7 +35,7 @@ import java.util.Objects;
  * This always sorts the elements of each group.
  * To sort the entire collection just group by (). */
 public final class DBSPIndexedTopKOperator extends DBSPUnaryOperator
-    implements IHasInputIntegrator, IHasPostIntegrator, IIncremental {
+    implements IHasPostIntegrator, IIncremental {
     /** These values correspond to the SQL keywords
      * ROW, RANK, and DENSE RANK. */
     public enum Numbering {
@@ -79,20 +78,15 @@ public final class DBSPIndexedTopKOperator extends DBSPUnaryOperator
      * @param limit           Max number of records output in each group.
      * @param equalityComparator Another representation of the comparator; see above.
      * @param outputProducer  Optional function with signature (rank, tuple) which produces the output.
-     * @param isMultiset      True if the output may contain a value more than once within a group.
-     *                        A set requires {@link #emitsDistinctRows}.
      * @param source          Input operator.
      */
     public DBSPIndexedTopKOperator(CalciteRelNode node, Numbering numbering,
                                    DBSPExpression comparator, DBSPExpression limit,
                                    DBSPEqualityComparatorExpression equalityComparator,
-                                   DBSPClosureExpression outputProducer, boolean isMultiset,
+                                   DBSPClosureExpression outputProducer,
                                    OutputPort source) {
         super(node, "topK", comparator,
-                outputType(source.getOutputIndexedZSetType(), outputProducer),
-                isMultiset, source);
-        Utilities.enforce(isMultiset || emitsDistinctRows(numbering, limit, outputProducer),
-                () -> "TopK declared to produce a set, but its rows may repeat: " + outputProducer);
+                outputType(source.getOutputIndexedZSetType(), outputProducer), source);
         Utilities.enforce(comparator.is(DBSPComparatorExpression.class) ||
                 comparator.is(DBSPPathExpression.class));
         this.limit = limit;
@@ -104,29 +98,30 @@ public final class DBSPIndexedTopKOperator extends DBSPUnaryOperator
                 () -> "Expected the input to be an IndexedZSet type" + source.outputType());
     }
 
-    /** Create a TopK operator that is a set exactly when {@link #emitsDistinctRows}. */
-    public DBSPIndexedTopKOperator(CalciteRelNode node, Numbering numbering,
-                                   DBSPExpression comparator, DBSPExpression limit,
-                                   DBSPEqualityComparatorExpression equalityComparator,
-                                   DBSPClosureExpression outputProducer, OutputPort source) {
-        this(node, numbering, comparator, limit, equalityComparator, outputProducer,
-                !emitsDistinctRows(numbering, limit, outputProducer), source);
+    /** The index of the first field of the output producer's tuple that is the rank parameter;
+     * -1 if no field is the rank parameter. */
+    public static int rankField(DBSPClosureExpression outputProducer) {
+        DBSPTupleExpression produced = outputProducer.body.as(DBSPTupleExpression.class);
+        if (produced == null || produced.fields == null)
+            return -1;
+        String rank = outputProducer.parameters[0].name;
+        for (int i = 0; i < produced.fields.length; i++) {
+            DBSPExpression field = produced.fields[i];
+            if (field.is(DBSPVariablePath.class) && field.to(DBSPVariablePath.class).variable.equals(rank))
+                return i;
+        }
+        return -1;
     }
 
     /** True if the output producer emits the rank parameter as one of its fields. */
     public static boolean emitsRank(DBSPClosureExpression outputProducer) {
-        DBSPTupleExpression produced = outputProducer.body.as(DBSPTupleExpression.class);
-        if (produced == null || produced.fields == null)
-            return false;
-        String rank = outputProducer.parameters[0].name;
-        return Linq.any(List.of(produced.fields), field ->
-                field.is(DBSPVariablePath.class) && field.to(DBSPVariablePath.class).variable.equals(rank));
+        return rankField(outputProducer) >= 0;
     }
 
     /** True if the limit is the constant 1.  ORDER BY ... LIMIT wraps the literal,
      * whatever numeric type Calcite gave it, in a cast to USIZE; a limit computed
      * from an OFFSET is no literal. */
-    static boolean isLimitOne(DBSPExpression limit) {
+    public static boolean isLimitOne(DBSPExpression limit) {
         while (limit.is(DBSPCastExpression.class))
             limit = limit.to(DBSPCastExpression.class).source;
         if (limit.is(DBSPUSizeLiteral.class))
@@ -179,7 +174,7 @@ public final class DBSPIndexedTopKOperator extends DBSPUnaryOperator
         if (this.mustReplace(force, function, newInputs, outputType)) {
             return new DBSPIndexedTopKOperator(this.getRelNode(), this.numbering,
                     Objects.requireNonNull(function).to(DBSPComparatorExpression.class),
-                    this.limit, this.equalityComparator, this.outputProducer, this.isMultiset,
+                    this.limit, this.equalityComparator, this.outputProducer,
                     newInputs.get(0)).copyAnnotations(this);
         }
         return this;
@@ -204,7 +199,7 @@ public final class DBSPIndexedTopKOperator extends DBSPUnaryOperator
                 fromJsonInner(node, "equalityComparator", decoder, DBSPEqualityComparatorExpression.class);
         return new DBSPIndexedTopKOperator(CalciteEmptyRel.INSTANCE, numbering,
                 info.getFunction(),
-                limit, equalityComparator, outputProducer, info.isMultiset(), info.getInput(0))
+                limit, equalityComparator, outputProducer, info.getInput(0))
                 .addAnnotations(info.annotations(), DBSPIndexedTopKOperator.class);
     }
 }

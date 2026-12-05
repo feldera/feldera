@@ -41,6 +41,7 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeAny;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeUSize;
@@ -57,8 +58,27 @@ import java.util.List;
 /** Lowers a circuit's representation; most changes are about
  * generating compilable Rust for operator functions. */
 public class LowerCircuitVisitor extends CircuitCloneVisitor {
+    /** True if the aggregate operators keep their aggregate lists instead of a single {@link DBSPFold}. */
+    final boolean keepAggregateLists;
+
     public LowerCircuitVisitor(DBSPCompiler compiler) {
         super(compiler, false);
+        this.keepAggregateLists = compiler.options.ioOptions.gen2;
+    }
+
+    /** The row that an outer flatmap produces for an empty collection:
+     * the passthrough fields, and NULL for every element column and the ordinality.
+     * @param flatmap          Outer flatmap.
+     * @param passthroughVars  Variables holding the passthrough fields. */
+    private static DBSPTupleExpression nullRow(DBSPFlatmap flatmap, List<DBSPVariablePath> passthroughVars) {
+        Utilities.enforce(flatmap.postProcess == null);
+        List<DBSPExpression> columns = new ArrayList<>();
+        for (DBSPVariablePath var: passthroughVars)
+            columns.add(var.applyCloneIfNeeded());
+        List<DBSPType> types = flatmap.unshuffledColumnTypes();
+        for (int i = passthroughVars.size(); i < types.size(); i++)
+            columns.add(types.get(i).none());
+        return new DBSPTupleExpression(flatmap.shuffle.shuffle(columns), false);
     }
 
     /** Rewrite a flatmap operation into a Rust method call.
@@ -79,8 +99,9 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
         DBSPType collectionElementType = eType;
         List<DBSPStatement> statements = new ArrayList<>();
         List<DBSPExpression> resultColumns = new ArrayList<>();
-        for (int i = 0; i < flatmap.leftInputIndexes.size(); i++) {
-            int index = flatmap.leftInputIndexes.get(i);
+        List<DBSPVariablePath> passthroughVars = new ArrayList<>();
+        for (int i = 0; i < flatmap.passthroughIndexes.size(); i++) {
+            int index = flatmap.passthroughIndexes.get(i);
             // let x0: Vec<i32> = x.0.clone();
             // let x1: x.1.clone();
             DBSPExpression field = rowVar.deref().field(index).applyCloneIfNeeded();
@@ -89,6 +110,7 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
                 DBSPLetStatement stat = new DBSPLetStatement(fieldClone.variable, field);
                 statements.add(stat);
             }
+            passthroughVars.add(fieldClone);
             resultColumns.add(fieldClone.applyCloneIfNeeded());
         }
 
@@ -109,8 +131,8 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
                     .cast(flatmap.getNode(), flatmap.ordinalityIndexType, DBSPCastExpression.CastType.SqlUnsafe);
         }
 
-        if (flatmap.rightProjections != null) {
-            for (DBSPClosureExpression clo: flatmap.rightProjections) {
+        if (flatmap.postProcess != null) {
+            for (DBSPClosureExpression clo: flatmap.postProcess) {
                 List<DBSPExpression> fields;
                 DBSPExpression base = e;
                 if (flatmap.ordinalityIndexType != null)
@@ -158,6 +180,10 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
             if (flatmap.ordinalityIndexType != null) {
                 resultColumns.add(e0plus1);
             }
+            if (flatmap.isOuter) {
+                for (int i = flatmap.passthroughIndexes.size(); i < resultColumns.size(); i++)
+                    resultColumns.set(i, resultColumns.get(i).someIfNeeded());
+            }
         }
         resultColumns = flatmap.shuffle.shuffle(resultColumns);
 
@@ -198,6 +224,17 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
         }
         statement = new DBSPLetStatement("collection_clone", collectionExpression);
         statements.add(statement);
+        DBSPLetStatement nullRowStatement = null;
+        if (flatmap.isOuter) {
+            // let null_row = if collection_clone.is_empty() { Some(Tup::new(x0.clone(), None, ...)) } else { None };
+            DBSPExpression row = nullRow(flatmap, passthroughVars);
+            DBSPExpression isEmpty = new DBSPApplyMethodExpression(flatmap.getNode(), "is_empty",
+                    DBSPTypeBool.create(false), statement.getVarReference());
+            DBSPExpression someRow = new DBSPIfExpression(flatmap.getNode(), isEmpty,
+                    row.some(), row.getType().withMayBeNull(true).none());
+            nullRowStatement = new DBSPLetStatement("null_row", someRow);
+            statements.add(nullRowStatement);
+        }
 
         // move |e: i32, | -> Tuple3<Vec<i32>, Option<i32>, i32> {
         //   Tuple3::new(x0.clone(), x1.clone(), e)
@@ -214,6 +251,10 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
         DBSPExpression function = new DBSPApplyMethodExpression(flatmap.getNode(),
                 "map", DBSPTypeAny.getDefault(),
                 iter, toTuple);
+        if (nullRowStatement != null)
+            function = new DBSPApplyMethodExpression(flatmap.getNode(),
+                    "chain", DBSPTypeAny.getDefault(),
+                    function, nullRowStatement.getVarReference());
         DBSPExpression block = new DBSPBlockExpression(statements, function);
         return block.closure(rowVar);
     }
@@ -301,8 +342,8 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPStreamAggregateOperator node) {
-        if (node.function != null) {
-            // OrderBy implemented as an aggregate
+        if (node.function != null || this.keepAggregateLists) {
+            // OrderBy implemented as an aggregate, or a Gen-2 circuit
             super.postorder(node);
             return;
         }
@@ -316,8 +357,8 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPAggregateOperator node) {
-        if (node.function != null) {
-            // OrderBy implemented as an aggregate
+        if (node.function != null || this.keepAggregateLists) {
+            // OrderBy implemented as an aggregate, or a Gen-2 circuit
             super.postorder(node);
             return;
         }
@@ -385,8 +426,7 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
         DBSPExpression newFunction = lowerJoinFilterMapFunctions(this.compiler(),
                 node.getClosureFunction(), node.filter, node.map);
         DBSPSimpleOperator result = new DBSPJoinFilterMapOperator(node.getRelNode(), node.getOutputZSetType(),
-                newFunction, null, null, node.isMultiset,
-                this.mapped(node.left()), this.mapped(node.right()), node.balanced)
+                newFunction, null, null, this.mapped(node.left()), this.mapped(node.right()), node.balanced)
                 .copyAnnotations(node);
         this.map(node, result);
     }
@@ -401,8 +441,7 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
         DBSPClosureExpression newFunction = lowerJoinFilterMapFunctions(this.compiler(),
                 node.getClosureFunction(), node.filter, node.map);
         DBSPSimpleOperator result = new DBSPStarJoinFilterMapOperator(node.getRelNode(), node.getOutputZSetType(),
-                newFunction, null, null, node.isMultiset,
-                Linq.map(node.inputs, this::mapped))
+                newFunction, null, null, Linq.map(node.inputs, this::mapped))
                 .copyAnnotations(node);
         this.map(node, result);
     }
@@ -417,8 +456,7 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
         DBSPExpression newFunction = lowerJoinFilterMapFunctions(this.compiler(), node.getClosureFunction(),
                 node.filter, node.map);
         DBSPSimpleOperator result = new DBSPLeftJoinFilterMapOperator(node.getRelNode(), node.getOutputZSetType(),
-                newFunction, null, null, node.isMultiset,
-                this.mapped(node.left()), this.mapped(node.right()), node.balanced)
+                newFunction, null, null, this.mapped(node.left()), this.mapped(node.right()), node.balanced)
                 .copyAnnotations(node);
         this.map(node, result);
     }
@@ -438,7 +476,7 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPPartitionedRollingAggregateOperator node) {
-        if (node.aggregateList == null) {
+        if (node.aggregateList == null || this.keepAggregateLists) {
             super.postorder(node);
             return;
         }
@@ -451,7 +489,7 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPPartitionedRollingAggregateWithWaterlineOperator node) {
-        if (node.aggregateList == null) {
+        if (node.aggregateList == null || this.keepAggregateLists) {
             super.postorder(node);
             return;
         }

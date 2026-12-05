@@ -2,8 +2,8 @@
   export { label as Label }
 
   import { Input } from 'flowbite-svelte'
-  import { usePipelineManager } from '$lib/compositions/usePipelineManager.svelte'
-  import { type ExtendedPipeline, getSamplyProfile } from '$lib/services/pipelineManager'
+  import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
+  import { type ExtendedPipeline, getSamplyProfile } from '#lib/services/pipelineManager.ts'
 
   // Helper to extract ProfilingNotEnabled error message
   export const getProfilingNotEnabledMessage = (error: unknown): string | null => {
@@ -18,16 +18,15 @@
 </script>
 
 <script lang="ts">
-  import { Progress } from '@skeletonlabs/skeleton-svelte'
   import { onDestroy, untrack } from 'svelte'
-  import { isPipelineInteractive } from '$lib/functions/pipelines/status'
-  import WarningBanner from '$lib/components/pipelines/editor/WarningBanner.svelte'
-  import GenericDialog from '$lib/components/dialogs/GenericDialog.svelte'
-  import { useGlobalDialog } from '$lib/compositions/layout/useGlobalDialog.svelte'
-  import { useDownloadProgress } from '$lib/compositions/useDownloadProgress.svelte'
-  import { useToast } from '$lib/compositions/useToastNotification'
-  import { triggerFileDownload } from '$lib/services/browser'
-  import DownloadProgressDisplay from '$lib/components/dialogs/DownloadProgressDisplay.svelte'
+  import { isPipelineInteractive } from '#lib/functions/pipelines/status.ts'
+  import WarningBanner from '#lib/components/pipelines/editor/WarningBanner.svelte'
+  import GenericDialog from '#lib/components/dialogs/GenericDialog.svelte'
+  import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
+  import { useDownloadProgress } from '#lib/compositions/useDownloadProgress.svelte.ts'
+  import { useToast } from '#lib/compositions/useToastNotification.ts'
+  import { triggerFileDownload } from '#lib/services/browser.ts'
+  import DownloadProgressDisplay from '#lib/components/dialogs/DownloadProgressDisplay.svelte'
 
   let {
     pipeline,
@@ -53,7 +52,8 @@
   let hasAvailableProfile = $state(false)
 
   const minDuration = 1
-  const maxDuration = 3600
+  // Keep equal to `SamplyProfileParams::MAX_DURATION_SECS` in `feldera-types`.
+  const maxDuration = 300
 
   let pipelineNotRunning = $derived(!isPipelineInteractive(pipeline.current.status))
   let disabled = $derived(deleted || pipelineNotRunning || profilingNotEnabledMessage !== null)
@@ -88,10 +88,11 @@
     }
   })
 
-  const progressMax = $derived.by(() => {
-    // Max is always the same to maintain consistent scale
-    return Math.log10(maxDuration)
-  })
+  // The small countdown ring: the share of the collection time still to go.
+  const ringLength = 2 * Math.PI * 8
+  const remainingFraction = $derived(
+    duration > 1 ? Math.min(1, Math.max(0, progressValue / Math.log10(duration))) : 0
+  )
 
   const displayTime = $derived.by(() => {
     if (!isCollecting) {
@@ -163,6 +164,12 @@
         latest,
         downloadProgress.onProgress
       )
+      if (result === null) {
+        // There is no profile to download
+        globalDialog.dialog = null
+        hasAvailableProfile = false
+        return
+      }
       if ('expectedInSeconds' in result) {
         // Profile is still being collected, close the dialog and update countdown
         globalDialog.dialog = null
@@ -207,7 +214,10 @@
         undefined // No progress callback for status check
       )
 
-      if ('expectedInSeconds' in result) {
+      if (result === null) {
+        // No profile was collected yet
+        hasAvailableProfile = false
+      } else if ('expectedInSeconds' in result) {
         // Profile is currently being collected - set up countdown
         const now = Date.now()
         expectedCompletion = now + result.expectedInSeconds * 1000
@@ -282,66 +292,95 @@
 {/snippet}
 
 <div class="flex h-full flex-col">
-  {#if profilingNotEnabledMessage}
-    <WarningBanner>{profilingNotEnabledMessage}</WarningBanner>
-  {:else if pipelineNotRunning}
-    <WarningBanner>Start the pipeline to collect the profile</WarningBanner>
-  {/if}
-  <div class="flex flex-nowrap gap-4 p-2">
-    <Progress value={progressValue} class="relative h-fit w-fit items-center" max={progressMax}>
-      <div class="absolute inset-0 flex items-center justify-center">
-        <span>{displayTime}</span>
-      </div>
-      <Progress.Circle>
-        <Progress.CircleTrack />
-        <Progress.CircleRange />
-      </Progress.Circle>
-    </Progress>
-    <div class="grid grid-cols-3 gap-2">
-      <span class="col-span-3">Select Samply profile duration:</span>
-      {#each [30, 60, 120, 300] as time}
-        <button
-          class="btn h-8 py-0! {time === duration
-            ? '-mx-px preset-outlined-primary-500'
-            : 'preset-tonal-surface'}"
-          onclick={() => {
-            duration = time
-          }}
-          disabled={isCollecting}
-        >
-          {formatTime(time)}
-        </button>
-      {/each}
-      <Input
-        type="number"
-        class="col-span-2 input text-base"
-        bind:value={duration}
-        min={minDuration}
-        max={maxDuration}
-        disabled={isCollecting}
-      />
-    </div>
-    <div class="flex flex-col justify-end gap-2">
-      {#if hasAvailableProfile}
-        <button
-          class="btn preset-tonal-surface"
-          {disabled}
-          onclick={() => handleDownloadProfile(!isCollecting)}
-        >
-          {#if isCollecting}
-            Download last profile
-          {:else}
-            Download profile
-          {/if}
-        </button>
+  {#if profilingNotEnabledMessage || pipelineNotRunning}
+    <!-- Inset from the tabs and the panel edges, with all four corners rounded. -->
+    <div class="px-4 pt-4">
+      {#if profilingNotEnabledMessage}
+        <WarningBanner class="rounded!">{profilingNotEnabledMessage}</WarningBanner>
+      {:else}
+        <WarningBanner class="rounded!">Start the pipeline to collect the profile</WarningBanner>
       {/if}
-      <button
-        class="btn preset-tonal-surface"
-        onclick={handleCollectProfile}
-        disabled={disabled || isCollecting}
-      >
-        {isCollecting ? `Collecting (${displayTime})` : 'Collect profile'}
-      </button>
+    </div>
+  {/if}
+  <div class="flex flex-wrap items-center gap-6 px-4 pt-6 pb-4">
+    <div class="flex flex-col gap-3">
+      <span class="text-surface-600-400">Select Samply profile duration</span>
+      <div class="flex flex-wrap items-center gap-2">
+        {#each [30, 60, 120, 300] as time}
+          <button
+            class="btn h-8 min-w-14 px-3 {time === duration
+              ? 'preset-outlined-primary-500'
+              : 'preset-tonal-surface'}"
+            onclick={() => {
+              duration = time
+            }}
+            disabled={isCollecting}
+          >
+            {formatTime(time)}
+          </button>
+        {/each}
+        <label class="flex items-center gap-2">
+          <Input
+            type="number"
+            class="input h-8 w-24 text-base"
+            bind:value={duration}
+            min={minDuration}
+            max={maxDuration}
+            disabled={isCollecting}
+          />
+          <span class="text-surface-600-400">seconds</span>
+        </label>
+      </div>
+      <div class="flex flex-wrap gap-2 pt-1">
+        <button
+          class="btn h-8 preset-filled-primary-500 px-4"
+          onclick={handleCollectProfile}
+          disabled={disabled || isCollecting}
+        >
+          {isCollecting ? `Collecting (${displayTime})` : 'Collect profile'}
+        </button>
+        {#if isCollecting}
+          <!-- A small countdown ring beside the button; it empties as the collection runs. -->
+          <svg
+            class="h-5 w-5 shrink-0 -rotate-90 self-center"
+            viewBox="0 0 20 20"
+            aria-hidden="true"
+          >
+            <circle
+              cx="10"
+              cy="10"
+              r="8"
+              fill="none"
+              stroke-width="2.5"
+              class="stroke-surface-200-800"
+            />
+            <circle
+              cx="10"
+              cy="10"
+              r="8"
+              fill="none"
+              stroke-width="2.5"
+              stroke-linecap="round"
+              class="stroke-surface-950-50 transition-[stroke-dashoffset] duration-1000 ease-linear"
+              stroke-dasharray={ringLength}
+              stroke-dashoffset={ringLength * (1 - remainingFraction)}
+            />
+          </svg>
+        {/if}
+        {#if hasAvailableProfile}
+          <button
+            class="btn h-8 preset-tonal-surface px-4"
+            {disabled}
+            onclick={() => handleDownloadProfile(!isCollecting)}
+          >
+            {#if isCollecting}
+              Download last profile
+            {:else}
+              Download profile
+            {/if}
+          </button>
+        {/if}
+      </div>
     </div>
   </div>
 </div>

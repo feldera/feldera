@@ -1,8 +1,7 @@
 <script lang="ts">
   import {
-    CircuitProfile,
-    type Dataflow,
-    type JsonProfiles,
+    type CircuitProfile,
+    type DiagramTheme,
     type ProfilerCallbacks,
     Visualizer,
     type VisualizerConfig
@@ -10,19 +9,23 @@
   import { onDestroy } from 'svelte'
 
   interface Props {
-    /** Profile data from the pipeline manager */
-    profileData: JsonProfiles
-    /** Dataflow graph data from the SQL compiler */
-    dataflowData: Dataflow | undefined
-    /** Lines of user SQL code */
-    programCode: string[] | undefined
+    /** The circuit profile to draw. It must not be a deep `$state` object, because reads through
+     *  its proxies make the diagram much slower on a large profile. */
+    profile: CircuitProfile
     /** Callbacks the hosting layout listens on */
     callbacks: ProfilerCallbacks
+    /** Palette the diagram is drawn with; follows the application theme */
+    theme?: DiagramTheme
     /** Optional class for styling the container */
     class?: string
   }
 
-  const { profileData, dataflowData, programCode, callbacks, class: className }: Props = $props()
+  const {
+    profile,
+    callbacks,
+    theme = 'light',
+    class: className
+  }: Props = $props()
 
   // DOM element references
   let rootElement: HTMLDivElement | undefined = $state()
@@ -61,7 +64,7 @@
     }
 
     // Wait for data to be available
-    if (!profileData) {
+    if (!profile) {
       return
     }
 
@@ -73,28 +76,32 @@
       }
 
       try {
-        // Parse the profile data
-        const circuit = CircuitProfile.fromJson(profileData)
-        circuit.profile.setDataflow(dataflowData, programCode)
-
         // Create visualizer configuration with callbacks
         const config: VisualizerConfig = {
           graphContainer: graphContainer!,
           navigatorContainer: navigatorContainer!,
-          callbacks
+          callbacks,
+          theme
         }
 
         // Create and render visualizer
         const visualizer = new Visualizer(config)
-        visualizer.render(circuit)
+        visualizer.render({ profile, rootNodeId: profile.rootNodeId })
 
-        instance = { visualizer, profile: circuit.profile }
+        instance = { visualizer, profile }
       } catch (e) {
         const errorMsg = e instanceof Error ? e.message : String(e)
         callbacks.onError(`Failed to initialize visualizer: ${errorMsg}`)
         console.error('Failed to initialize visualizer:', e)
       }
     })
+  })
+
+  // Applied outside the init effect above: that effect disposes and rebuilds the Visualizer,
+  // so tracking `theme` there would reparse the profile and re-run the ELK layout on every
+  // theme toggle. `setTheme` only restyles what is already on screen.
+  $effect(() => {
+    instance?.visualizer.setTheme(theme)
   })
 
   // Public methods that proxy to visualizer-lib
@@ -135,7 +142,12 @@
   })
 </script>
 
-<div bind:this={rootElement} class="visualizer-wrapper {className || ''}" data-testid="visualizer-diagram">
+<div
+  bind:this={rootElement}
+  class="visualizer-wrapper {className || ''}"
+  data-diagram-theme={theme}
+  data-testid="visualizer-diagram"
+>
   <!-- Main graph visualization (full size) -->
   <div bind:this={graphContainer} class="visualizer-graph"></div>
 
@@ -170,10 +182,16 @@
     gap: 0.5rem;
   }
 
+  /* Sized by the minimap inside it, which has the shape of the circuit. */
   .visualizer-navigator {
-    width: 108px;
-    height: 108px;
+    width: fit-content;
+    height: fit-content;
     background-color: rgba(255, 255, 255, 0.95);
-    padding: 2px;
+    padding: 0px;
+  }
+
+  /* The minimap sits on top of the graph, so it needs its own ground in either palette. */
+  .visualizer-wrapper[data-diagram-theme='dark'] .visualizer-navigator {
+    background-color: rgba(34, 38, 43, 0.95);
   }
 </style>

@@ -16,12 +16,17 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPIntLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPNullLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStringLiteral;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVariant;
 import org.dbsp.util.IJson;
+import org.dbsp.util.Linq;
+import org.dbsp.util.Utf8String;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
 import java.math.BigInteger;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.HashSet;
 import java.util.Set;
@@ -34,11 +39,15 @@ public class ProgramMetadata implements IJson {
     final LinkedHashMap<ProgramIdentifier, IHasSchema> outputViews;
     /** The variables created by SET statements with their values. */
     final LinkedHashMap<String, DBSPExpression> variables;
+    /** Maps each variable to the position of the SET statement that gave it its value. */
+    final LinkedHashMap<String, SourcePositionRange> positions;
 
     public ProgramMetadata() {
         this.inputTables = new LinkedHashMap<>();
         this.outputViews = new LinkedHashMap<>();
         this.variables = new LinkedHashMap<>();
+        this.positions = new LinkedHashMap<>();
+        DBSPTypeVariant.useLegacyRepresentation(false);
     }
 
     private static String canonicalVariableName(String variable) {
@@ -48,7 +57,9 @@ public class ProgramMetadata implements IJson {
     static final Set<String> reserved = Set.of(
             DBSPCompiler.WARNINGS_ARE_ERRORS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.AVOID_STAR_JOINS.toLowerCase(Locale.ENGLISH),
+            ProgramMetadata.DISABLE_OPTIMIZATIONS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.ENFORCE_POSITIVE_INPUTS.toLowerCase(Locale.ENGLISH),
+            ProgramMetadata.LAZY_UPSERT.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.USE_FLAT_VARIANT.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.WINDOW_SHARING_THRESHOLD.toLowerCase(Locale.ENGLISH)
     );
@@ -81,17 +92,31 @@ public class ProgramMetadata implements IJson {
                     "Variable " + Utilities.singleQuote(variable) + " must be a positive integer; "
                             + ToSqlVisitor.convert(compiler, value) + " is ignored");
         }
+        if (variable.equals(DISABLE_OPTIMIZATIONS.toLowerCase(Locale.ENGLISH)) &&
+                (!value.is(DBSPStringLiteral.class) || value.to(DBSPStringLiteral.class).value == null)) {
+            compiler.reportWarning(range, "Invalid setting",
+                    "Variable " + Utilities.singleQuote(variable) +
+                            " must be a string with a comma-separated list of optimization names; "
+                            + ToSqlVisitor.convert(compiler, value) + " is ignored");
+        }
         this.variables.put(variable, value);
-        // The variant representation must be fixed before any expression of
-        // the program is compiled to Rust names; SET statements precede other
-        // statements, so updating the global mode here is early enough.
+        this.positions.put(variable, range);
+        // The representation must be fixed before any expression of the program
+        // is compiled to Rust names; SET statements precede other statements,
+        // so updating it here is early enough.
         if (variable.equals(USE_FLAT_VARIANT.toLowerCase(Locale.ENGLISH)))
-            VariantMode.set(!this.isFalsy(variable));
+            DBSPTypeVariant.useLegacyRepresentation(!this.useFlatVariant());
     }
 
     public boolean hasValue(String variable) {
         variable = canonicalVariableName(variable);
         return this.variables.containsKey(variable);
+    }
+
+    /** The position of the SET statement that gave {@code variable} its value.
+     * The variable must have a value. */
+    public SourcePositionRange getPosition(String variable) {
+        return Utilities.getExists(this.positions, canonicalVariableName(variable));
     }
 
     /** Return true if the value of the supplied variable is falsy
@@ -110,8 +135,9 @@ public class ProgramMetadata implements IJson {
         } else if (expression.is(DBSPStringLiteral.class)) {
             // Quoted SET values: 'off', 'false', and '0' disable a feature,
             // matching the unquoted keywords.
-            String value = expression.to(DBSPStringLiteral.class).value;
-            if (value == null) return true;
+            Utf8String text = expression.to(DBSPStringLiteral.class).value;
+            if (text == null) return true;
+            String value = text.toJavaString();
             return value.equalsIgnoreCase("off") || value.equalsIgnoreCase("false")
                     || value.equals("0") || value.isEmpty();
         } else {
@@ -131,14 +157,8 @@ public class ProgramMetadata implements IJson {
             }
         }
         if (expression.is(DBSPStringLiteral.class)) {
-            String value = expression.to(DBSPStringLiteral.class).value;
-            if (value == null)
-                return null;
-            try {
-                return Integer.parseInt(value.trim());
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
+            Utf8String value = expression.to(DBSPStringLiteral.class).value;
+            return value == null ? null : value.asInt();
         }
         return null;
     }
@@ -166,13 +186,18 @@ public class ProgramMetadata implements IJson {
     }
 
     public static final String AVOID_STAR_JOINS = "FELDERA_AVOID_STAR_JOINS";
+    /** A comma-separated list of the optimization passes that the compiler skips. */
+    public static final String DISABLE_OPTIMIZATIONS = "FELDERA_DISABLE_OPTIMIZATIONS";
     /** When set to {@code true}, inserts a weight-validation check after every
      * input table that has no primary key. */
     public static final String ENFORCE_POSITIVE_INPUTS = "ENFORCE_POSITIVE_INPUTS";
-    /** When set to {@code true}, VARIANT columns use the flat-buffer
-     * {@code FlatVariant} runtime type instead of the enum {@code Variant}.
-     * Programs that cast or index VARIANT values cannot enable this yet:
-     * the runtime cast/index function grid still operates on the enum. */
+    /** When set to {@code true}, every table with a primary key and no LATENESS column takes
+     * the lazy input map, which rejects partial updates, instead of the eager input map, which
+     * applies each record as it arrives and accepts partial updates.  Off by default. */
+    public static final String LAZY_UPSERT = "FELDERA_LAZY_UPSERT";
+    /** VARIANT columns use the flat-buffer {@code FlatVariant} runtime type,
+     * which is the default; setting this to {@code false} selects the enum
+     * {@code Variant} instead. */
     public static final String USE_FLAT_VARIANT = "FELDERA_FLAT_VARIANT";
     /** How many temporal filters need to share an input to for sharing an integral. */
     public static final String WINDOW_SHARING_THRESHOLD = "FELDERA_WINDOW_SHARING_THRESHOLD";
@@ -194,22 +219,38 @@ public class ProgramMetadata implements IJson {
         return this.isExplicitlyOn(AVOID_STAR_JOINS);
     }
 
-    /** Returns {@code true} if VARIANT columns should use the flat-buffer
-     * {@code FlatVariant} runtime type.
-     *
-     * Programs opt in with {@code SET feldera_flat_variant = 'on'}. The
-     * {@code FELDERA_FLAT_VARIANT} environment variable sets the default for
-     * every program compiled by this process, so a whole test suite can run
-     * against FlatVariant without editing each test; an explicit SET statement
-     * still wins over the environment. See {@link VariantMode}. */
+    /** The names in the list of {@link #DISABLE_OPTIMIZATIONS}, empty if the program
+     * does not set it to a string. */
+    public List<String> disabledOptimizations() {
+        if (!this.hasValue(DISABLE_OPTIMIZATIONS))
+            return List.of();
+        DBSPExpression expression = Utilities.getExists(this.variables, canonicalVariableName(DISABLE_OPTIMIZATIONS));
+        if (!expression.is(DBSPStringLiteral.class))
+            return List.of();
+        Utf8String value = expression.to(DBSPStringLiteral.class).value;
+        if (value == null)
+            return List.of();
+        List<String> names = Linq.map(Arrays.asList(value.toJavaString().split(",")), String::trim);
+        return Linq.where(names, name -> !name.isEmpty());
+    }
+
+    /** Returns {@code true} if VARIANT values use the flat-buffer
+     * {@code FlatVariant} runtime type, which is the default.  Programs opt
+     * out of it with {@code SET feldera_flat_variant = 'off'}. */
     public boolean useFlatVariant() {
-        return VariantMode.isEnabled();
+        return !this.isExplicitlyOff(USE_FLAT_VARIANT);
     }
 
     /** Returns {@code true} if weight validation should be inserted after
      * inputs without a primary key. */
     public boolean enforcePositiveInputs() {
         return this.isExplicitlyOn(ENFORCE_POSITIVE_INPUTS);
+    }
+
+    /** Returns {@code true} if the program sets {@link #LAZY_UPSERT} to a true value,
+     * which lets tables with a primary key take the lazy input map. */
+    public boolean lazyUpsert() {
+        return this.isExplicitlyOn(LAZY_UPSERT);
     }
 
     /** True if a feature is not set or set to 'false' */
@@ -219,17 +260,21 @@ public class ProgramMetadata implements IJson {
         return this.isFalsy(variable);
     }
 
+    /** The program's schema: its input tables and output views. */
     public ObjectNode asJson() {
         ObjectMapper mapper = Utilities.deterministicObjectMapper();
         ArrayNode inputs = mapper.createArrayNode();
         for (IHasSchema input: this.inputTables.values()) {
             if (input.is(DeclareViewStatement.class))
                 continue;
-            inputs.add(input.asJson(false));
+            // The fields of nested ROW types carry their case sensitivity, as in the catalog
+            // of a compiled program
+            inputs.add(input.asJson(true));
         }
         ArrayNode outputs = mapper.createArrayNode();
+        // The same for the views
         for (IHasSchema output: this.outputViews.values())
-            outputs.add(output.asJson(false));
+            outputs.add(output.asJson(true));
         ObjectNode ios = mapper.createObjectNode();
         ios.set("inputs", inputs);
         ios.set("outputs", outputs);

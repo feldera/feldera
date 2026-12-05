@@ -1,14 +1,11 @@
 import { type BrowserContext, expect, type Page, type Request, test } from '@playwright/test'
-import { putPipeline } from '$lib/services/pipelineManager'
+import { putPipeline } from '#lib/services/pipelineManager.ts'
 import {
   cleanupPipeline,
-  configureTestClient,
   startPipelineAndWaitForRunning,
   TEST_COMPILATION_PROFILE,
   waitForCompilation
-} from '$lib/services/testPipelineHelpers'
-
-configureTestClient()
+} from '#lib/services/testPipelineHelpers.ts'
 
 const PIPELINE_NAME = `test-support-bundle-${Date.now()}`
 
@@ -18,9 +15,10 @@ const PIPELINE_NAME = `test-support-bundle-${Date.now()}`
  * `beforeAll` does the expensive shared setup once: create + compile + start the
  * pipeline, then download its support bundle to disk so the upload-path test can
  * reuse it. Each test then opens the profile viewer through a different entry
- * point — a fresh remote download, or the saved bundle re-uploaded into a new
- * tab via the BroadcastChannel + postMessage handoff — and asserts the loaded
- * viewer renders its core panels (logs, per-node metrics).
+ * point (a fresh remote download, or the saved bundle re-opened from disk into a
+ * new tab) and asserts the loaded viewer renders its core panels (logs, per-node
+ * metrics). The upload path additionally reloads the viewer tab, which is the promise
+ * the bundle history exists to keep.
  *
  * Serial: the tests share the pipeline created in `beforeAll`, and there's no
  * value in running the upload path once the remote path has already proven the
@@ -76,6 +74,15 @@ test.describe('Profile viewer', () => {
   })
 
   test('re-uploaded bundle opens a working viewer', async ({ page, context }) => {
+    // Playwright cannot drive the operating system's file picker, so hide the File
+    // System Access API from the page. The controls then take the file-input fallback,
+    // which is the path Firefox and Safari take and the only one an automated test can
+    // drive. That path also writes to the bundle history, so this test covers the
+    // viewer reading a bundle back out of IndexedDB. The browser tests cover the
+    // handle path.
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'showOpenFilePicker', { value: undefined })
+    })
     await openSupportBundleControls(page)
     await page.getByTestId('input-upload-support-bundle').setInputFiles(bundlePath)
 
@@ -83,7 +90,19 @@ test.describe('Profile viewer', () => {
     const confirmViewProfile = page.getByTestId('btn-confirm-view-profile')
     await expect(confirmViewProfile).toBeVisible({ timeout: 10_000 })
 
-    await withProfileViewer(context, () => confirmViewProfile.click())
+    await withProfileViewer(
+      context,
+      () => confirmViewProfile.click(),
+      async (viewer) => {
+        // The link names the history entry the file input wrote, which is the whole
+        // point of the change: were the archive still handed over as bytes, the URL
+        // would carry a `channel` instead and the reload below would time out waiting
+        // for a tab that has nothing left to send.
+        await expect(viewer).toHaveURL(/[?&]bundle=\d+/)
+        await viewer.reload()
+        await assertLogsPanelPopulates(viewer)
+      }
+    )
   })
 
   test('opens an uploaded bundle with the manager unreachable', async ({ browser }) => {
@@ -96,7 +115,7 @@ test.describe('Profile viewer', () => {
     try {
       // The bare route is the viewer with nothing to load, offering the upload.
       await viewer.goto('/profile-viewer')
-      await expect(viewer.getByText('Upload a support bundle zip')).toBeVisible({ timeout: 30_000 })
+      await expect(viewer.getByText('Open a support bundle')).toBeVisible({ timeout: 30_000 })
       await viewer.locator('input[type="file"]').setInputFiles(bundlePath)
       await assertLogsPanelPopulates(viewer)
       // Error toasts carry role=status.
@@ -110,9 +129,9 @@ test.describe('Profile viewer', () => {
 /**
  * Navigate to the pipeline page and open the support-bundle dropdown.
  *
- * MonitoringPanel defaults to the "Compiler" tab, whose tabBarEnd does NOT
- * include the support-bundle controls. Switching to the "Runtime" tab surfaces
- * TabBarEndPipelineInfo, which renders DownloadSupportBundle.
+ * A running pipeline opens on Runtime. That tab's toolbar renders
+ * DownloadSupportBundle. Select Runtime so the controls are present even
+ * when the pipeline is not running.
  */
 async function openSupportBundleControls(page: Page) {
   await page.goto(`/pipelines/${PIPELINE_NAME}`)
@@ -125,8 +144,15 @@ async function openSupportBundleControls(page: Page) {
  * Run `trigger` (which opens /profile-viewer in a new tab), then verify the
  * loaded viewer's core functionality before closing the tab. The caller's
  * `page` still refers to the originating pipeline page afterwards.
+ *
+ * @param alsoCheck further assertions on the viewer tab, run once the core ones have
+ *   passed. Used by the upload path, whose promise is that its tab survives a reload.
  */
-async function withProfileViewer(context: BrowserContext, trigger: () => Promise<void>) {
+async function withProfileViewer(
+  context: BrowserContext,
+  trigger: () => Promise<void>,
+  alsoCheck?: (viewer: Page) => Promise<void>
+) {
   const viewerPromise = context.waitForEvent('page')
   await trigger()
   const viewer = await viewerPromise
@@ -139,6 +165,8 @@ async function withProfileViewer(context: BrowserContext, trigger: () => Promise
     await assertNodeMetricsShowPersistentId(viewer)
     // The viewer reads a bundle, so nothing on its route may poll the manager.
     expect(requests.paths.filter((path) => !viewerMayRequest(path))).toEqual([])
+
+    await alsoCheck?.(viewer)
   } finally {
     requests.stop()
     await viewer.close()
@@ -168,8 +196,8 @@ function recordManagerRequests(page: Page): { paths: string[]; stop: () => void 
 }
 
 /**
- * Switch to the Logs tab and confirm at least one log line rendered — the signal
- * that `logText` was extracted from the bundle (remote fetch or cross-tab handoff).
+ * Switch to the Logs tab and confirm at least one log line rendered, which shows that
+ * `logText` was extracted from the bundle, however it arrived.
  */
 async function assertLogsPanelPopulates(viewer: Page) {
   // The Logs tab label appears once the bundle finishes loading and the
@@ -181,11 +209,11 @@ async function assertLogsPanelPopulates(viewer: Page) {
 }
 
 /**
- * Switch to the Metrics tab, click a leaf operator in the dataflow diagram, and
- * verify the metrics panel surfaces a `persistent ID` row beside the node title
- * (issue #6409). The diagram is canvas-rendered, so we reach into cytoscape via
- * the container's private `_cyreg.cy` field and emit a synthetic `click` on the
- * first leaf — the same event the user's mouse would fire.
+ * Switch to the Metrics tab, click a leaf operator in the dataflow diagram, turn on
+ * "Show advanced", and verify the metrics panel surfaces a `persistent ID` row beside
+ * the node title (issue #6409). The diagram is canvas-rendered, so we reach into
+ * cytoscape via the container's private `_cyreg.cy` field and emit a synthetic `click`
+ * on the first leaf — the same event the user's mouse would fire.
  */
 async function assertNodeMetricsShowPersistentId(viewer: Page) {
   await viewer.getByText('Metrics', { exact: true }).first().click()
@@ -224,5 +252,7 @@ async function assertNodeMetricsShowPersistentId(viewer: Page) {
     leaf.emit('click')
   })
 
+  // The persistent ID is shown only with the advanced metrics.
+  await viewer.getByText('Show advanced', { exact: true }).click()
   await expect(viewer.getByText(/persistent ID:/i)).toBeVisible({ timeout: 10_000 })
 }

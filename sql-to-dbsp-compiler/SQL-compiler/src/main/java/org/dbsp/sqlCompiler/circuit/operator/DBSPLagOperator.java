@@ -10,6 +10,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPComparatorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPFieldComparatorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPPathExpression;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
@@ -21,7 +22,7 @@ import java.util.List;
 /** Implements the LAG/LEAD operators for an SQL OVER Window.  The LEAD/LAG operator
  * is an interesting WINDOW operator, since it computes the entire content of the window.
  * The output of other window aggregates need to be joined with the data, but this one doesn't. */
-public final class DBSPLagOperator extends DBSPUnaryOperator implements IHasInputIntegrator, IHasPostIntegrator, IIncremental {
+public final class DBSPLagOperator extends DBSPUnaryOperator implements IContainsIntegrator, IIncremental {
     // Usually a DBSPComparatorExpression, replaced with a PathExpression later.
     public final DBSPExpression comparator;
     public final DBSPExpression projection;
@@ -43,7 +44,7 @@ public final class DBSPLagOperator extends DBSPUnaryOperator implements IHasInpu
                            DBSPExpression projection, DBSPExpression function,
                            DBSPExpression comparator,
                            DBSPTypeIndexedZSet outputType, OutputPort source) {
-        super(node, "lag_custom_order", function, outputType, source.isMultiset(), source);
+        super(node, "lag_custom_order", function, outputType, source);
         Utilities.enforce(comparator.is(DBSPComparatorExpression.class) ||
                 comparator.is(DBSPPathExpression.class));
         if (comparator.is(DBSPComparatorExpression.class)) {
@@ -56,6 +57,20 @@ public final class DBSPLagOperator extends DBSPUnaryOperator implements IHasInpu
         this.comparator = comparator;
         this.projection = projection;
         this.offset = offset;
+    }
+
+    /** The comparison of the first column of the sort order, or null if the comparator compares
+     * no column. */
+    @Nullable
+    public DBSPFieldComparatorExpression firstComparedField() {
+        // A comparator compares its source first, so the first column is the innermost one
+        DBSPFieldComparatorExpression first = null;
+        DBSPExpression comparator = this.comparator;
+        while (comparator.is(DBSPFieldComparatorExpression.class)) {
+            first = comparator.to(DBSPFieldComparatorExpression.class);
+            comparator = first.source;
+        }
+        return first;
     }
 
     @Override

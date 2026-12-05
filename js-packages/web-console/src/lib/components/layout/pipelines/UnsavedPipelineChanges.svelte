@@ -1,7 +1,23 @@
+<script module lang="ts">
+  import { goto as gotoUrl } from '$app/navigation'
+
+  let isGuardSkipped = false
+
+  /** Navigates with `goto` and does not show the unsaved changes dialog for this navigation. */
+  export const gotoWithoutUnsavedGuard = async (...args: Parameters<typeof gotoUrl>) => {
+    isGuardSkipped = true
+    try {
+      await gotoUrl(...args)
+    } finally {
+      isGuardSkipped = false
+    }
+  }
+</script>
+
 <script lang="ts">
+  import GenericDialog from '#lib/components/dialogs/GenericDialog.svelte'
+  import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
   import { beforeNavigate, goto } from '$app/navigation'
-  import GenericDialog from '$lib/components/dialogs/GenericDialog.svelte'
-  import { useGlobalDialog } from '$lib/compositions/layout/useGlobalDialog.svelte'
 
   const globalDialog = useGlobalDialog()
   let {
@@ -9,8 +25,8 @@
     save
   }: {
     unsavedChanges: boolean
-    /** Push all dirty files upstream. */
-    save?: () => void
+    /** Saves all unsaved files. Resolves to `false` if the user cancels the save. */
+    save?: () => Promise<boolean>
   } = $props()
 
   type Resolution = 'save' | 'discard' | 'cancel'
@@ -20,7 +36,11 @@
   let suppressNavigationGuard = false
 
   beforeNavigate((navigation) => {
-    if (!unsavedChanges || navigationResolve || suppressNavigationGuard) {
+    // Shallow routing (the former pushState/replaceState) is not a page change.
+    if (navigation.shallow && navigation.type === 'goto') {
+      return
+    }
+    if (!unsavedChanges || navigationResolve || suppressNavigationGuard || isGuardSkipped) {
       return
     }
     const samePage = (() => {
@@ -41,33 +61,41 @@
 
     globalDialog.dialog = unsavedChangesDialog
 
+    const stayOnPage = () =>
+      goto('').then(() => {
+        navigationResolve = null
+        suppressNavigationGuard = false
+      })
+
     new Promise<Resolution>((resolve) => {
       navigationResolve = resolve
-    }).then((resolution) => {
+    }).then(async (resolution) => {
       globalDialog.dialog = null
       if (resolution === 'cancel' || !navigation.to) {
-        goto('').then(() => {
-          navigationResolve = null
-          suppressNavigationGuard = false
-        })
+        stayOnPage()
         return
       }
-      if (resolution === 'save') {
-        save?.()
+      if (resolution === 'save' && save && !(await save())) {
+        stayOnPage()
+        return
       }
       // Disposal of the pipeline's in-memory editor state is handled by the
-      // $effect cleanup in PipelineCodePanel when `pipelineName` changes or
+      // $effect cleanup in PipelineCodePanel when `pipelineId` changes or
       // the component unmounts as a result of the navigation below. Running
       // it synchronously here would race with Svelte's reactive flush: the
-      // push() above mutates pipelineCache, which re-derives `files` with a
+      // save() above mutates pipelineCache, which re-derives `files` with a
       // new identity, and the CodeEditor effects that re-run will crash
       // dereferencing the just-disposed `openFiles[filePath]`.
-      goto(navigation.to.url.pathname + navigation.to.url.search + navigation.to.url.hash).then(
-        () => {
-          navigationResolve = null
-          suppressNavigationGuard = false
-        }
-      )
+      const to = navigation.to.url
+      if (to.origin !== window.location.origin) {
+        // `goto` only reaches routes of this app.
+        window.location.href = to.href
+        return
+      }
+      goto(to.pathname + to.search + to.hash).then(() => {
+        navigationResolve = null
+        suppressNavigationGuard = false
+      })
     })
   })
 

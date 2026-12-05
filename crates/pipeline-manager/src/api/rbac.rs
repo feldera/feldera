@@ -58,12 +58,12 @@ static ROUTE_MIN_ROLE: &[(&str, &str, Role)] = &[
     ("GET", "/v0/pipelines/{pipeline_name}/checkpoints", Role::Read), // get_checkpoints
     ("GET", "/v0/pipelines/{pipeline_name}/checkpoints/remote", Role::Read), // get_remote_checkpoints
     ("GET", "/v0/pipelines/{pipeline_name}/circuit_json_profile", Role::Read), // get_pipeline_circuit_json_profile
-    ("GET", "/v0/pipelines/{pipeline_name}/circuit_profile", Role::Read), // get_pipeline_circuit_profile
     ("POST", "/v0/pipelines/{pipeline_name}/clear", Role::Write), // post_pipeline_clear
     ("POST", "/v0/pipelines/{pipeline_name}/clock/advance", Role::Write), // clock_advance
     ("POST", "/v0/pipelines/{pipeline_name}/commit_transaction", Role::Write), // commit_transaction
     ("GET", "/v0/pipelines/{pipeline_name}/completion_status", Role::Read), // completion_status
     ("GET", "/v0/pipelines/{pipeline_name}/dataflow_graph", Role::Read), // get_pipeline_dataflow_graph
+    ("GET", "/v0/pipelines/{pipeline_name}/deployment", Role::Read), // get_pipeline_deployment
     ("POST", "/v0/pipelines/{pipeline_name}/diff", Role::Write), // post_pipeline_diff (submits a candidate program to the shared compiler)
     ("POST", "/v0/pipelines/{pipeline_name}/dismiss_error", Role::Write), // post_pipeline_dismiss_error
     ("POST", "/v0/pipelines/{pipeline_name}/egress/{table_name}", Role::Write), // http_output
@@ -241,7 +241,8 @@ fn not_found(method: &str, path: &str) -> HttpResponse<BoxBody> {
 
 /// Decide whether the principal may proceed, returning the pattern the request
 /// resolved to for the audit line. `Ok` allows; `Err(resp)` is the response
-/// to return instead of calling the handler.
+/// to return instead of calling the handler, boxed because `HttpResponse` is
+/// large.
 ///
 /// The handler is reachable only through `Ok`, which requires a table entry
 /// for the request and a role that meets it. There is no pass-through: a path
@@ -268,7 +269,7 @@ fn authorize(
     routed: bool,
     path: &str,
     principal: Option<&AuthenticatedPrincipal>,
-) -> Result<&'static str, HttpResponse<BoxBody>> {
+) -> Result<&'static str, Box<HttpResponse<BoxBody>>> {
     let Some((pattern, required)) = classify(method, path) else {
         // No table entry for this method on this path. A path the table
         // describes under other methods is a wrong-method request (`routed` is
@@ -278,23 +279,25 @@ fn authorize(
         // error. Only a path actix would dispatch yet the table classifies
         // under no method is the registered-route bug.
         if !routed || path_matches_any_route(path) {
-            return Err(not_found(method, path));
+            return Err(Box::new(not_found(method, path)));
         }
         error!("RBAC: route {method} {path} has no access-control entry; denying");
-        return Err(forbidden(
+        return Err(Box::new(forbidden(
             "This endpoint has no access-control classification and is denied",
-        ));
+        )));
     };
     match principal {
         Some(p) if p.role.satisfies(required) => Ok(pattern),
-        Some(p) => Err(DBError::InsufficientPermissions {
-            required,
-            actual: p.role,
-        }
-        .error_response()),
+        Some(p) => Err(Box::new(
+            DBError::InsufficientPermissions {
+                required,
+                actual: p.role,
+            }
+            .error_response(),
+        )),
         None => {
             error!("RBAC: no authenticated principal for {method} {pattern}; denying");
-            Err(forbidden("No authenticated principal"))
+            Err(Box::new(forbidden("No authenticated principal")))
         }
     }
 }
@@ -338,7 +341,7 @@ pub(crate) async fn rbac_middleware(
             audit(&method, pattern, principal.as_ref());
             Ok(next.call(req).await?.map_into_boxed_body())
         }
-        Err(resp) => Ok(req.into_response(resp)),
+        Err(resp) => Ok(req.into_response(*resp)),
     }
 }
 

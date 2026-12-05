@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { tick } from 'svelte'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
-import type { GlobalDialogContent } from '$lib/compositions/layout/useGlobalDialog.svelte'
+import type { GlobalDialogContent } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
 import GenericDialog from './GenericDialog.svelte'
 
 function makeContent(overrides?: Partial<GlobalDialogContent>): GlobalDialogContent {
@@ -176,6 +177,66 @@ describe('GenericDialog.svelte', () => {
       )
       ;(page.getByLabelText('Close dialog').element() as HTMLButtonElement).click()
       expect(onCancel).toHaveBeenCalledOnce()
+    })
+  })
+
+  describe('F. Action in progress', () => {
+    const inProgressContent = (inProgress: boolean, callback = vi.fn()) =>
+      makeContent({
+        onSuccess: { name: 'Save', callback, inProgress, 'data-testid': 'btn-dialog-success' }
+      })
+    const successButton = () => page.getByTestId('btn-dialog-success')
+    const hasSpinner = () => !!successButton().element().querySelector('svg')
+
+    // Fakes only the timer of the spinner delay. `expect.element` and the slide
+    // transition keep their real timers and animation frames.
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /** Moves the fake clock, then lets Svelte apply the state changes. */
+    const advanceMs = async (ms: number) => {
+      vi.advanceTimersByTime(ms)
+      await tick()
+    }
+
+    it('ignores clicks while the action is in progress', async () => {
+      const callback = vi.fn()
+      await renderDialog(inProgressContent(true, callback))
+      await expect.element(successButton()).toHaveAttribute('aria-disabled', 'true')
+      clickButton(successButton())
+      expect(callback).not.toHaveBeenCalled()
+    })
+
+    it('shows the spinner only after 500 ms in progress', async () => {
+      await renderDialog(inProgressContent(true))
+      await advanceMs(499)
+      expect(hasSpinner()).toBe(false)
+      await advanceMs(1)
+      expect(hasSpinner()).toBe(true)
+    })
+
+    it('never shows the spinner for an action that ends within 500 ms', async () => {
+      const dialog = await renderDialog(inProgressContent(true))
+      await advanceMs(499)
+      await dialog.rerender({ content: inProgressContent(false) })
+      await tick()
+      // A timer that was not cleared would show the spinner here.
+      await advanceMs(1000)
+      expect(hasSpinner()).toBe(false)
+      await expect.element(successButton()).toHaveAttribute('aria-disabled', 'false')
+    })
+
+    it('removes the spinner when the action ends', async () => {
+      const dialog = await renderDialog(inProgressContent(true))
+      await advanceMs(500)
+      expect(hasSpinner()).toBe(true)
+      await dialog.rerender({ content: inProgressContent(false) })
+      // The slide-out transition removes the spinner on real animation frames.
+      await expect.poll(hasSpinner).toBe(false)
     })
   })
 })

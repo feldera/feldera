@@ -39,39 +39,49 @@ groups related actions into multi-action dropdowns when multiple options are ava
 -->
 
 <script lang="ts">
-  import { Popover, Tooltip } from 'common-ui'
-  import { slide } from 'svelte/transition'
+  import { Popover, Tooltip, useIsTablet } from 'common-ui'
+  import { fade } from 'svelte/transition'
   import { match, P } from 'ts-pattern'
-  import { goto } from '$app/navigation'
-  import IconLoader from '$assets/icons/generic/loader-alt.svg?component'
-  import Popup from '$lib/components/common/Popup.svelte'
-  import DeleteDialog, { deleteDialogProps } from '$lib/components/dialogs/DeleteDialog.svelte'
-  import PipelineConfigurationsPopup from '$lib/components/layout/pipelines/PipelineConfigurationsPopup.svelte'
-  import { duplicatePipeline, duplicatePipelineTooltip } from '$lib/compositions/duplicatePipeline'
-  import { useGlobalDialog } from '$lib/compositions/layout/useGlobalDialog.svelte'
-  import { useIsMobile } from '$lib/compositions/layout/useIsMobile.svelte'
-  import { usePipelineActionCallbacks } from '$lib/compositions/pipelines/usePipelineActionCallbacks.svelte'
+  import IconLoader from '#assets/icons/generic/loader-alt.svg?component'
+  import Popup from '#lib/components/common/Popup.svelte'
+  import SplitButton, {
+    type SplitButtonSize,
+    type SplitButtonVariant
+  } from '#lib/components/common/SplitButton.svelte'
+  import DeleteDialog, { deleteDialogProps } from '#lib/components/dialogs/DeleteDialog.svelte'
+  import PipelineConfigurationsPopup from '#lib/components/layout/pipelines/PipelineConfigurationsPopup.svelte'
+  import {
+    duplicatePipeline,
+    duplicatePipelineTooltip
+  } from '#lib/compositions/duplicatePipeline.ts'
+  import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
+  import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
   import {
     usePipelineList,
     useUpdatePipelineList
-  } from '$lib/compositions/pipelines/usePipelineList.svelte'
-  import { useConceptualHq } from '$lib/compositions/useConceptualHq.svelte'
-  import { useIsEnterprise } from '$lib/compositions/useEdition.svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
-  import { getPipelineAction } from '$lib/compositions/usePipelineAction.svelte'
-  import { usePipelineManager } from '$lib/compositions/usePipelineManager.svelte'
-  import { useToast } from '$lib/compositions/useToastNotification'
-  import type { WritablePipeline } from '$lib/compositions/useWritablePipeline.svelte'
+  } from '#lib/compositions/pipelines/usePipelineList.svelte.ts'
+  import { useConceptualHq } from '#lib/compositions/useConceptualHq.svelte.ts'
+  import { useIsEnterprise } from '#lib/compositions/useEdition.svelte.ts'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import { getPipelineAction } from '#lib/compositions/usePipelineAction.svelte.ts'
+  import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
+  import { useToast } from '#lib/compositions/useToastNotification.ts'
+  import {
+    settlePendingPatches,
+    type WritablePipeline
+  } from '#lib/compositions/useWritablePipeline.svelte.ts'
   import {
     deletePipelineDisabledReason,
+    editSettingsDisabledReason,
     getDeploymentStatusLabel,
     isPipelineShutdown
-  } from '$lib/functions/pipelines/status'
-  import { resolve } from '$lib/functions/svelte'
-  import { captureEvent } from '$lib/services/analytics'
-  import { bookADemoUrl } from '$lib/services/calendly'
-  import type { PipelineAction } from '$lib/services/pipelineManager'
-  import type { Snippet } from '$lib/types/svelte'
+  } from '#lib/functions/pipelines/status.ts'
+  import { resolve } from '#lib/functions/svelte.ts'
+  import { captureEvent } from '#lib/services/analytics.ts'
+  import { bookADemoUrl } from '#lib/services/calendly.ts'
+  import type { PipelineAction } from '#lib/services/pipelineManager.ts'
+  import type { Snippet } from '#lib/types/svelte.ts'
+  import { goto } from '$app/navigation'
 
   let {
     pipeline,
@@ -89,7 +99,8 @@ groups related actions into multi-action dropdowns when multiple options are ava
     deleted?: boolean
     unsavedChanges: boolean
     onActionSuccess?: (pipelineName: string, action: PipelineAction) => void
-    saveFile: () => void
+    /** Saves all unsaved files. Resolves to `false` if the user cancels the save. */
+    saveFile: () => Promise<boolean>
     class?: string
   } = $props()
 
@@ -199,111 +210,112 @@ groups related actions into multi-action dropdowns when multiple options are ava
 
   // Helper function to get raw actions for current pipeline status
   const getRawActions = (status: typeof pipeline.current.status) => {
+    const startable: (keyof typeof actions)[] = [
+      '_start',
+      '_start_paused',
+      '_standby',
+      '_storage_indicator',
+      '_saveFile',
+      '_configurations',
+      '_more'
+    ]
     return filterByPermission(
       match(status)
         .returnType<(keyof typeof actions)[]>()
-        .with('Stopped', () => [
-          '_start',
-          '_start_paused',
-          '_standby',
-          '_saveFile',
-          '_configurations',
-          '_storage_indicator',
-          '_more'
-        ])
+        .with('Stopped', () => startable)
         .with('Preparing', 'Provisioning', 'Initializing', () => [
           '_kill',
           '_spinner',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Pausing', 'Resuming', () => [
           ...stopButtons,
           '_spinner',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Unavailable', () => [
           ...stopButtons,
           '_spacer_long',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Running', 'ConcurrentBootstrapping', () => [
           ...stopButtons,
           '_pause',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Paused', () => [
           ...stopButtons,
           '_resume',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Suspending', () => [
           '_kill',
           '_spinner',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Suspended', () => [
           '_spinner',
           '_kill',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Standby', () => [
           '_kill',
           '_activate',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Bootstrapping', () => [
           '_kill',
           '_spinner',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Replaying', 'Synchronizing', () => [
           '_kill',
           '_spinner',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('AwaitingApproval', () => [
           '_kill',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with('Stopping', () => [
           '_kill',
           '_spinner',
+          '_storage_indicator',
           '_saveFile',
           '_configurations',
-          '_storage_indicator',
           '_more'
         ])
         .with(
@@ -311,22 +323,24 @@ groups related actions into multi-action dropdowns when multiple options are ava
           { CompilingSql: P.any },
           { SqlCompiled: P.any },
           { CompilingRust: P.any },
-          (cause) => [
-            ...(Object.values(cause)[0].cause === 'upgrade' ? ['_unschedule' as const] : []),
-            '_start_pending',
-            '_saveFile',
-            '_configurations',
-            '_storage_indicator',
-            '_more'
-          ]
+          (status) =>
+            Object.values(status)[0].cause === 'start'
+              ? [
+                  '_unschedule',
+                  '_start_pending',
+                  '_storage_indicator',
+                  '_saveFile',
+                  '_configurations',
+                  '_more'
+                ]
+              : startable
         )
-        .with('SqlError', 'RustError', 'SystemError', () => [
-          '_start_error',
-          '_saveFile',
-          '_configurations',
-          '_storage_indicator',
-          '_more'
-        ])
+        // Unsaved changes may fix the error, so Start saves them and schedules a start.
+        .with('SqlError', 'RustError', 'SystemError', () =>
+          unsavedChanges
+            ? startable
+            : ['_start_error', '_storage_indicator', '_saveFile', '_configurations', '_more']
+        )
         .exhaustive()
     )
   }
@@ -394,24 +408,44 @@ groups related actions into multi-action dropdowns when multiple options are ava
     return processedActions
   }
 
-  const isMobile = useIsMobile()
-
   const buttonClass = 'btn'
-  const iconClass = 'text-[20px]'
-  const shortClass = 'w-9'
-  const longClass = 'w-[104px] sm:w-[136px] justify-between pl-2! gap-2 text-sm sm:text-base'
+  const iconClass = 'text-[16px]'
+  const shortClass = 'btn-icon btn-icon-sm'
+  // Every button in the action bar is the 24px size. Labelled ones fit their content; only
+  // the spacer that stands in for a missing action keeps a fixed width.
+  const longClass = 'btn-sm'
+  const longSpacerClass = 'w-[104px] sm:w-[136px]'
   const shortColor = 'preset-tonal-surface'
-  const basicBtnColor = 'preset-filled-surface-100-900'
+  // The secondary actions (pause, stop, force stop, cancel start) are outlined; the start
+  // actions keep the filled primary style.
+  const basicBtnColor = 'preset-outlined-surface-200-800'
   const importantBtnColor = 'preset-filled-primary-500'
+
+  // Below the tablet breakpoint the labelled buttons show only their icon.
+  const isTablet = useIsTablet()
+  const labelledClass = $derived(isTablet.current ? shortClass : longClass)
 
   const { postPipelineAction } = getPipelineAction()
   const pipelineActionCallbacks = usePipelineActionCallbacks()
+
+  // Save the code and wait for its PATCH requests before the start request, because
+  // pipeline-manager rejects code changes after a start request. Resolves to `false`
+  // if the user cancels the save or a PATCH request fails.
+  const saveBeforeStart = async () =>
+    (await saveFile()) &&
+    settlePendingPatches().then(
+      () => true,
+      () => false
+    )
 
   const performStartAction = async (
     action: PipelineAction,
     pipelineName: string
     // nextStatus: PipelineStatus
   ) => {
+    if (!(await saveBeforeStart())) {
+      return
+    }
     const callbacks =
       action === 'start'
         ? {
@@ -433,13 +467,20 @@ groups related actions into multi-action dropdowns when multiple options are ava
   const multiActionConfigs = {
     start: {
       ariaLabel: 'See start options',
-      buttonClass: 'preset-filled-primary-500'
+      buttonClass: 'preset-filled-primary-500',
+      variant: 'filled',
+      size: 'sm'
     },
     stop: {
       ariaLabel: 'See stop options',
-      buttonClass: 'preset-filled-surface-100-900'
+      buttonClass: '',
+      variant: 'outlined',
+      size: 'sm'
     }
-  }
+  } satisfies Record<
+    string,
+    { ariaLabel: string; buttonClass: string; variant: SplitButtonVariant; size: SplitButtonSize }
+  >
 
   // Static button configurations for each action
   const buttonConfigs: Record<
@@ -460,8 +501,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
         const pipelineName = pipeline.current.name
         performStartAction('start', pipelineName)
       },
-      disabled: () => unsavedChanges,
-      disabledText: 'Save First',
+      disabled: () => false,
       standaloneButton: _start
     },
     _start_paused: {
@@ -471,8 +511,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
         const pipelineName = pipeline.current.name
         performStartAction('start_paused', pipelineName)
       },
-      disabled: () => unsavedChanges,
-      disabledText: 'Save First',
+      disabled: () => false,
       standaloneButton: _start_paused
     },
     _resume: {
@@ -482,8 +521,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
         const pipelineName = pipeline.current.name
         performStartAction('resume', pipelineName)
       },
-      disabled: () => unsavedChanges,
-      disabledText: 'Save First',
+      disabled: () => false,
       standaloneButton: _start
     },
     _stop: {
@@ -518,16 +556,11 @@ groups related actions into multi-action dropdowns when multiple options are ava
     _standby: {
       label: 'Start in Standby',
       description: 'Put the pipeline in standby mode',
-      onclick: async () => {
+      onclick: () => {
         const pipelineName = pipeline.current.name
-        const { waitFor } = await postPipelineAction(pipelineName, 'standby')
-        waitFor().then(
-          (shouldContinue) => shouldContinue && onActionSuccess?.(pipelineName, 'standby'),
-          toastError('Waiting for pipeline to standby')
-        )
+        performStartAction('standby', pipelineName)
       },
-      disabled: () => unsavedChanges,
-      disabledText: 'Save First',
+      disabled: () => false,
       standaloneButton: _standby
     },
     _activate: {
@@ -611,7 +644,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
 {/snippet}
 
 {#if !deleted}
-  <div data-testid="box-action-buttons" class={'flex flex-nowrap gap-2 sm:gap-4 ' + _class}>
+  <div data-testid="box-action-buttons" class={'flex flex-nowrap items-center gap-2 ' + _class}>
     {#each active as name}
       {@render actions[name]()}
     {/each}
@@ -624,20 +657,17 @@ groups related actions into multi-action dropdowns when multiple options are ava
   {@const primeButtonName = buttonNames[0]}
   {@const primeButtonConfig = buttonConfigs[primeButtonName]}
 
-  <Popup>
+  <Popup wrapperClass="flex">
     {#snippet trigger(toggle)}
-      <div class="flex flex-nowrap p-0">
-        <div class="w-[58px] sm:w-[140px]">
-          {@render primeButtonConfig?.standaloneButton()}
-        </div>
-        <div class="z-10 -ml-6 h-9 border-l-[2px] border-surface-50-950"></div>
-        <button
-          onclick={toggle}
-          class="fd fd-chevron-down z-10 btn-icon h-5 w-5 !rounded-l-none text-[24px] {config.buttonClass}"
-          aria-label={config.ariaLabel}
-        >
-        </button>
-      </div>
+      <SplitButton
+        ontoggle={toggle}
+        toggleLabel={config.ariaLabel}
+        toggleClass={config.buttonClass}
+        variant={config.variant}
+        size={config.size}
+      >
+        {@render primeButtonConfig?.standaloneButton()}
+      </SplitButton>
     {/snippet}
     {#snippet content(close)}
       {@const buttons = buttonNames.map((buttonName) => {
@@ -652,24 +682,29 @@ groups related actions into multi-action dropdowns when multiple options are ava
         }
       })}
       <div
-        transition:slide={{ duration: 100 }}
-        class="bg-white-dark absolute z-30 mt-2 scrollbar flex max-h-[400px] w-[calc(100vw-36px)] max-w-[300px] -translate-x-4 flex-col justify-stretch rounded shadow-md sm:max-w-[380px] sm:translate-x-0"
+        transition:fade={{ duration: 100 }}
+        class="bg-white-dark absolute top-full right-0 z-30 mt-1 scrollbar flex max-h-[400px] w-[calc(100vw-36px)] max-w-[300px] flex-col justify-stretch rounded p-1 shadow-md sm:max-w-[380px] dark:border dark:border-surface-950-50/10"
       >
         {#each buttons as button}
           <button
-            class="flex flex-col gap-1 px-4 py-3 text-left hover:bg-surface-50-950 {button.disabled
-              ? 'pointer-events-none opacity-80'
+            class="hover-bg flex flex-col gap-0.5 rounded px-3 py-2 text-left {button.disabled
+              ? 'pointer-events-none'
               : ''}"
             onclick={button.onclick}
           >
-            <div class="flex justify-between text-lg">
-              <span class="">{button.label}</span>
+            <!-- A disabled option dims only its text. Its badge stays fully opaque. -->
+            <div class="flex items-center justify-between gap-2">
+              <span class={button.disabled ? 'opacity-70' : ''}>{button.label}</span>
 
               {#if button.disabled}
-                <span class="text-sm">{button.disabledText}</span>
+                <!-- Why the option is unavailable, as a small badge. -->
+                <span
+                  class="inline-flex h-5 shrink-0 items-center rounded bg-surface-950-50/[0.08] px-1.5 text-xs font-medium whitespace-nowrap text-surface-800-200"
+                  >{button.disabledText}</span
+                >
               {/if}
             </div>
-            <div class="text-base text-surface-700-300">
+            <div class="text-sm text-surface-700-300 {button.disabled ? 'opacity-70' : ''}">
               {button.description}
             </div>
           </button>
@@ -713,10 +748,10 @@ groups related actions into multi-action dropdowns when multiple options are ava
 {/snippet} -->
 
 {#snippet _more()}
-  <Popup>
+  <Popup wrapperClass="flex">
     {#snippet trigger(toggle)}
       <button
-        class="{buttonClass} {shortClass} {shortColor} fd fd-more_horiz preset-tonal-surface {iconClass}"
+        class="{buttonClass} {shortClass} {basicBtnColor} fd fd-more_horiz {iconClass}"
         onclick={toggle}
         aria-label="Pipeline options"
       >
@@ -724,18 +759,18 @@ groups related actions into multi-action dropdowns when multiple options are ava
     {/snippet}
     {#snippet content(close)}
       <div
-        transition:slide={{ duration: 100 }}
-        class="bg-white-dark absolute right-0 z-30 mt-2 flex w-44 flex-col justify-stretch rounded shadow-md"
+        transition:fade={{ duration: 100 }}
+        class="bg-white-dark absolute top-full right-0 z-30 mt-1 flex w-44 flex-col justify-stretch rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
       >
         <button
-          class="flex items-center gap-2 px-4 py-3 text-left hover:bg-surface-50-950 disabled:opacity-50"
+          class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left disabled:opacity-50"
           disabled={!pipelineList.pipelines || unsavedChanges}
           onclick={() => {
             close()
             void duplicateCurrentPipeline()
           }}
         >
-          <span class="fd fd-copy-plus text-[20px]"></span>
+          <span class="fd fd-copy-plus text-[16px]"></span>
           Duplicate
         </button>
         <Tooltip placement="top">
@@ -746,14 +781,14 @@ groups related actions into multi-action dropdowns when multiple options are ava
           {/if}
         </Tooltip>
         <button
-          class="flex items-center gap-2 px-4 py-3 text-left hover:bg-surface-50-950 disabled:opacity-50"
+          class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left disabled:opacity-50"
           disabled={!!deleteDisabledReason}
           onclick={() => {
             close()
             globalDialog.dialog = deleteDialog
           }}
         >
-          <span class="fd fd-trash-2 text-[20px]"></span>
+          <span class="fd fd-trash-2 text-[16px]"></span>
           Delete
         </button>
         {#if deleteDisabledReason}
@@ -775,10 +810,9 @@ groups related actions into multi-action dropdowns when multiple options are ava
   <div>
     <button
       aria-label={text}
+      title={isTablet.current ? text : undefined}
       class:disabled
-      class={isMobile.current
-        ? `${buttonClass} ${shortClass} ${importantBtnColor} {iconClass}`
-        : `${buttonClass} ${longClass} ${importantBtnColor}`}
+      class="{buttonClass} {labelledClass} {importantBtnColor}"
       onclick={async () => {
         if (!action) {
           return
@@ -788,61 +822,57 @@ groups related actions into multi-action dropdowns when multiple options are ava
       }}
     >
       <span class="fd fd-play {iconClass}"></span>
-      <span class="hidden sm:inline">
-        {text}
-      </span>
-      <span class="hidden sm:inline"></span>
+      {#if !isTablet.current}
+        <span>{text}</span>
+      {/if}
     </button>
   </div>
 {/snippet}
 {#snippet _start()}
   {@render start({
     text: 'Start',
-    action: 'start',
-    disabled: unsavedChanges
+    action: 'start'
   })}
-  {#if unsavedChanges}
-    <Tooltip placement="top">Save the program before running</Tooltip>
-  {/if}
 {/snippet}
 {#snippet _start_paused()}
   {@render start({
     text: 'Start',
-    action: 'start_paused',
-    disabled: unsavedChanges
+    action: 'start_paused'
   })}
-  {#if unsavedChanges}
-    <Tooltip placement="top">Save the program before running</Tooltip>
-  {/if}
 {/snippet}
 {#snippet _resume()}
   {@render start({
     text: 'Resume',
-    action: 'resume',
-    disabled: unsavedChanges
+    action: 'resume'
   })}
-  {#if unsavedChanges}
-    <Tooltip placement="top">Save the program before running</Tooltip>
-  {/if}
 {/snippet}
 {#snippet _standby()}
   {@render start({
     text: 'Standby',
-    action: 'standby',
-    disabled: unsavedChanges
+    action: 'standby'
   })}
   <Tooltip placement="top">Put the pipeline in standby mode</Tooltip>
 {/snippet}
 {#snippet _activate()}
   {@render start({
     text: 'Activate',
-    action: 'activate',
-    disabled: unsavedChanges
+    action: 'activate'
   })}
   <Tooltip placement="top">Activate the pipeline to start data ingress and processing</Tooltip>
 {/snippet}
+<!-- A split button, so that the disabled Start has the layout of the enabled one. -->
 {#snippet _start_disabled()}
-  {@render start({ text: 'Start', disabled: true })}
+  {@const config = multiActionConfigs.start}
+  <SplitButton
+    ontoggle={() => {}}
+    toggleLabel={config.ariaLabel}
+    toggleClass={config.buttonClass}
+    variant={config.variant}
+    size={config.size}
+    disabled
+  >
+    {@render start({ text: 'Start', disabled: true })}
+  </SplitButton>
 {/snippet}
 {#snippet _start_error()}
   {@render _start_disabled()}
@@ -850,41 +880,36 @@ groups related actions into multi-action dropdowns when multiple options are ava
 {/snippet}
 {#snippet _start_pending()}
   {@render _start_disabled()}
-  <Tooltip placement="top">Wait for compilation to complete</Tooltip>
+  <Tooltip placement="top">The pipeline starts after compilation</Tooltip>
 {/snippet}
 {#snippet _pause()}
   <button
-    class="hidden sm:flex {buttonClass} {longClass} {basicBtnColor}"
+    class="{buttonClass} {labelledClass} {basicBtnColor}"
     onclick={buttonConfigs._pause.onclick}
+    aria-label="Pause"
+    title={isTablet.current ? 'Pause' : undefined}
   >
     <span class="fd fd-pause {iconClass}"></span>
-    Pause
-    <span></span>
-  </button>
-  <button
-    class="flex sm:hidden {buttonClass} {shortClass} {basicBtnColor} {iconClass}"
-    onclick={buttonConfigs._pause.onclick}
-  >
-    <span class="fd fd-pause {iconClass}"></span>
+    {#if !isTablet.current}
+      <span>Pause</span>
+    {/if}
   </button>
 {/snippet}
 {#snippet _stop()}
   <div>
     <button
       disabled={!isEnterprise.value}
-      class="hidden sm:flex {buttonClass} {longClass} {basicBtnColor}"
+      class="{buttonClass} {labelledClass} {basicBtnColor}"
       onclick={() => {
         globalDialog.dialog = stopDialog
       }}
+      aria-label="Stop"
+      title={isTablet.current ? 'Stop' : undefined}
     >
       <span class="fd fd-square {iconClass}"></span>
-      Stop
-      <span></span>
-    </button>
-    <button
-      class="sm:hidden {buttonClass} {shortClass} {basicBtnColor} fd fd-square {iconClass}"
-      onclick={() => (globalDialog.dialog = stopDialog)}
-    >
+      {#if !isTablet.current}
+        <span>Stop</span>
+      {/if}
     </button>
   </div>
   {#if !isEnterprise.value}
@@ -914,24 +939,22 @@ groups related actions into multi-action dropdowns when multiple options are ava
 {/snippet}
 {#snippet _kill()}
   <button
-    class="hidden sm:flex {buttonClass} {longClass} {basicBtnColor}"
+    class="{buttonClass} {labelledClass} {basicBtnColor}"
     onclick={() => (globalDialog.dialog = killDialog)}
+    aria-label="Force Stop"
+    title={isTablet.current ? 'Force Stop' : undefined}
   >
     <span class="fd fd-square-power {iconClass}"></span>
-    Force Stop
-    <span></span>
-  </button>
-  <button
-    class="sm:hidden {buttonClass} {shortClass} {basicBtnColor} fd fd-square-power {iconClass}"
-    onclick={() => (globalDialog.dialog = killDialog)}
-  >
+    {#if !isTablet.current}
+      <span>Force Stop</span>
+    {/if}
   </button>
 {/snippet}
 {#snippet _saveFile()}
   <div class="-mr-2 block sm:hidden"></div>
-  <div class="hidden sm:block">
+  <div class="hidden sm:flex">
     <button
-      class="{buttonClass} {shortClass} {shortColor} fd fd-save {iconClass}"
+      class="{buttonClass} {shortClass} {basicBtnColor} fd fd-save {iconClass}"
       class:disabled={!unsavedChanges}
       onclick={saveFile}
     >
@@ -949,14 +972,18 @@ groups related actions into multi-action dropdowns when multiple options are ava
   <!-- TODO: add support for a short size when in mobile -->
   <button
     class="{buttonClass} {longClass} {basicBtnColor}"
-    onclick={() => {
-      globalDialog.dialog = killDialog
+    onclick={async () => {
+      // The pipeline does not run before the compilation ends, so the kill needs no
+      // confirmation.
+      const pipelineName = pipeline.current.name
+      const { waitFor } = await postPipelineAction(pipelineName, 'kill')
+      waitFor().then(
+        (shouldContinue) => shouldContinue && onActionSuccess?.(pipelineName, 'kill'),
+        toastError('Waiting for the pipeline start to cancel')
+      )
     }}
   >
-    <div></div>
-    <div></div>
     Cancel start
-    <div></div>
   </button>
   <Tooltip class="whitespace-nowrap" placement="top">
     The pipeline is scheduled to start automatically after compilation
@@ -969,7 +996,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
   {#if !canWriteConfig.allowed}
     <Tooltip placement="top">You have read-only access to the configuration</Tooltip>
   {:else if editConfigDisabled}
-    <Tooltip placement="top">Stop the pipeline to edit settings</Tooltip>
+    <Tooltip placement="top">{editSettingsDisabledReason(pipeline.current.status)}</Tooltip>
   {:else}
     <Tooltip placement="top">Compilation and runtime configuration</Tooltip>
   {/if}
@@ -978,7 +1005,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
   <div class={shortClass}></div>
 {/snippet}
 {#snippet _spacer_long()}
-  <div class={longClass}></div>
+  <div class={longSpacerClass}></div>
 {/snippet}
 {#snippet _spinner()}
   <div class="flex sm:hidden">
@@ -990,71 +1017,68 @@ groups related actions into multi-action dropdowns when multiple options are ava
 {/snippet}
 {#snippet _spinner_short()}
   <div class="pointer-events-none {buttonClass} {shortClass} {basicBtnColor}">
-    <IconLoader class="h-5 flex-none  animate-spin fill-surface-950-50"></IconLoader>
+    <IconLoader class="h-4 flex-none animate-spin fill-surface-950-50"></IconLoader>
   </div>
 {/snippet}
 {#snippet _status_spinner()}
   <button class="{buttonClass} {longClass} pointer-events-none {basicBtnColor}">
-    <IconLoader class="h-5 flex-none animate-spin fill-surface-950-50"></IconLoader>
+    <IconLoader class="h-4 flex-none animate-spin fill-surface-950-50"></IconLoader>
     <span>{getDeploymentStatusLabel(pipeline.current.status)}</span>
-    <span></span>
   </button>
 {/snippet}
 {#snippet _storage_indicator()}
+  <!-- The storage status, combined with a clear icon button when the user may clear the storage.
+       Clearing is only possible while the pipeline is stopped; while it runs the button is
+       disabled and its tooltip says why. -->
   {@const storageStatus = pipeline.current.storageStatus}
   {@const isShutdown = isPipelineShutdown(pipeline.current.status)}
   {#if storageStatus === 'Clearing'}
     <div
-      class="flex h-9 w-[120px] items-center gap-2 rounded preset-outlined-primary-500 pl-2 !ring-2"
+      class="flex h-6 items-center gap-1 rounded-sm px-2 text-sm leading-4 text-nowrap {basicBtnColor}"
     >
-      <div class="fd fd-database text-[20px]"></div>
-      <div class="w-10"></div>
-      <div class="rounded bg-primary-500 p-2">
-        <IconLoader class="h-5 flex-none animate-spin fill-surface-50-950"></IconLoader>
-      </div>
+      <IconLoader class="h-4 w-4 flex-none animate-spin fill-current"></IconLoader>
+      Clearing storage…
     </div>
     <Tooltip placement="top">Clearing pipeline storage, including any checkpoints.</Tooltip>
-  {:else}
+  {:else if storageStatus === 'InUse' && canExec.allowed}
     <div
-      class=" rounded-base border-2! {isShutdown && storageStatus === 'InUse'
-        ? 'preset-outlined-primary-500'
-        : 'preset-outlined-surface-200-800'} flex h-9 w-[120px] items-center gap-2 pl-1.5! text-nowrap"
+      class="flex h-6 items-center gap-1 rounded-sm pl-2 text-sm leading-4 text-nowrap text-surface-700-300 {basicBtnColor}"
     >
-      <div
-        class="fd {storageStatus === 'InUse' ? 'fd-database' : 'fd-database-off'}  text-[20px]"
-      ></div>
-      <div class="w-10">
-        {#if storageStatus === 'InUse'}
-          In use
-        {:else}
-          Cleared
-        {/if}
-      </div>
-      {#if storageStatus === 'InUse' && canExec.allowed}
-        <button
-          class="fd fd-eraser btn-icon rounded p-2 text-[20px] {isShutdown &&
-          storageStatus === 'InUse'
-            ? ' preset-filled-primary-500'
-            : ' disabled preset-filled-surface-200-800'}"
-          onclick={() => (globalDialog.dialog = clearDialog)}
-        >
-        </button>
-      {:else}
-        <div class="w-5"></div>
+      <span class="fd fd-database text-[16px]"></span>
+      {#if !isTablet.current}
+        <span>Storage in use</span>
       {/if}
+      <div class="ml-1 flex h-full border-l border-surface-200-800">
+        <button
+          aria-label="Clear storage"
+          class="{buttonClass} {shortClass} fd fd-eraser h-full! rounded-l-none! rounded-r-[2px]! {iconClass}"
+          disabled={!isShutdown}
+          onclick={() => (globalDialog.dialog = clearDialog)}
+        ></button>
+      </div>
     </div>
-    <Tooltip
-      class="z-20 max-w-[calc(100vw-60px)] bg-white text-surface-950-50 dark:bg-black"
-      placement="top-start"
-    >
-      {#if storageStatus === 'Cleared'}
-        There are no checkpoints available.
-      {:else if !canExec.allowed}
-        Pipeline storage is in use.
-      {:else if isShutdown}
+    <Tooltip placement="top">
+      {#if isShutdown}
         Pipeline storage is in use. Click to clear it.
       {:else}
         The storage is used by the running pipeline. Stop the pipeline to clear it.
+      {/if}
+    </Tooltip>
+  {:else}
+    <div
+      class="flex h-6 items-center gap-1 px-2 text-sm leading-4 text-nowrap text-surface-700-300"
+    >
+      <span class="fd {storageStatus === 'InUse' ? 'fd-database' : 'fd-database-off'} text-[16px]"
+      ></span>
+      {#if !isTablet.current}
+        <span>{storageStatus === 'InUse' ? 'Storage in use' : 'Storage cleared'}</span>
+      {/if}
+    </div>
+    <Tooltip placement="top">
+      {#if storageStatus === 'Cleared'}
+        There are no checkpoints available.
+      {:else}
+        Pipeline storage is in use.
       {/if}
     </Tooltip>
   {/if}
@@ -1064,7 +1088,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
   {@const isShutdown = isPipelineShutdown(pipeline.current.status)}
   {#if storageStatus === 'Clearing'}
     <div class="pointer-events-none {buttonClass} {shortClass} {shortColor}">
-      <IconLoader class="h-5 flex-none  animate-spin fill-surface-950-50"></IconLoader>
+      <IconLoader class="h-4 flex-none animate-spin fill-surface-950-50"></IconLoader>
     </div>
     <Tooltip placement="top">
       The pipeline storage is being deleted, and provisioned resources deallocated.

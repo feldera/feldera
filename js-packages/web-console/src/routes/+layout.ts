@@ -3,9 +3,13 @@ import Dayjs from 'dayjs'
 import duration from 'dayjs/plugin/duration'
 import equal from 'fast-deep-equal'
 import posthog from 'posthog-js'
-import { goto, invalidateAll } from '$app/navigation'
-import { fromAxaUserInfo, toAxaOidcConfig } from '$lib/compositions/@axa-fr/auth'
-import { loadAuthConfig } from '$lib/compositions/auth'
+import {
+  authTimeOf,
+  fromAxaUserInfo,
+  toAxaOidcConfig,
+  withoutRevocationRetry
+} from '#lib/compositions/@axa-fr/auth.ts'
+import { loadAuthConfig } from '#lib/compositions/auth.ts'
 import {
   clearConfigCaches,
   configChanged,
@@ -13,27 +17,31 @@ import {
   getCachedConfigsForRender,
   getConfigFromCache,
   getSessionConfigFromCache
-} from '$lib/compositions/configCache'
-import { initSystemMessages, type SystemMessage } from '$lib/compositions/initSystemMessages'
-import { ServerDate } from '$lib/compositions/serverTime'
-import { displayScheduleToDismissable, getLicenseMessage } from '$lib/functions/license'
-import { resolve } from '$lib/functions/svelte'
+} from '#lib/compositions/configCache.ts'
+import { initSystemMessages, type SystemMessage } from '#lib/compositions/initSystemMessages.ts'
+import { ServerDate } from '#lib/compositions/serverTime.ts'
+import { displayScheduleToDismissable, getLicenseMessage } from '#lib/functions/license.ts'
+import { resolve } from '#lib/functions/svelte.ts'
+import { reportLogin } from '#lib/services/analytics.ts'
 import {
   authRequestMiddleware,
   authResponseMiddleware,
   errorResponseMiddleware,
+  isOidcCallbackPage,
+  leaveOidcCallback,
   setSelectedTenantUser,
   triggerOidcLogin
-} from '$lib/services/auth'
-import { initConceptualHq } from '$lib/services/conceptualHq'
-import { setInvalidateAll } from '$lib/services/invalidateAll'
-import type { Configuration, SessionInfo } from '$lib/services/manager'
-import { client } from '$lib/services/manager/client.gen'
-import { initPosthog } from '$lib/services/posthog'
-import { initProductFruits } from '$lib/services/productFruits'
-import { type Permission, permissionsOf, roleOf, type SessionRole } from '$lib/services/rbac'
-import { takeRedirectTarget } from '$lib/services/redirectTarget'
-import type { AuthDetails, TenantMembership } from '$lib/types/auth'
+} from '#lib/services/auth.ts'
+import { initConceptualHq } from '#lib/services/conceptualHq.ts'
+import { client } from '#lib/services/manager/client.gen.ts'
+import type { Configuration, SessionInfo } from '#lib/services/manager/index.ts'
+import { initPosthog } from '#lib/services/posthog.ts'
+import { initProductFruits } from '#lib/services/productFruits.ts'
+import { type Permission, permissionsOf, roleOf, type SessionRole } from '#lib/services/rbac.ts'
+import { takeRedirectTarget } from '#lib/services/redirectTarget.ts'
+import { setRefreshAll } from '#lib/services/refreshAll.ts'
+import type { AuthDetails, TenantMembership } from '#lib/types/auth.ts'
+import { goto, refreshAll } from '$app/navigation'
 import type { LayoutLoad } from './$types'
 
 Dayjs.extend(duration)
@@ -64,7 +72,7 @@ export const trailingSlash = 'always'
  *      background. It fetches `/config` and `/config/session`, syncs server
  *      time, and compares the fresh payload against what was rendered.
  *   4. Configs match (the expected outcome on most visits)  →  the background
- *      fetch silently finishes. No `invalidateAll()`, no re-running of
+ *      fetch silently finishes. No `refreshAll()`, no re-running of
  *      descendant `load` functions, no duplicate page-level fetches.
  *
  * Divergent paths:
@@ -74,7 +82,7 @@ export const trailingSlash = 'always'
  *     the fresh payload. No background update is scheduled because there is
  *     nothing to reconcile.
  *   - Config actually changed server-side: `configChanged()` / `equal()`
- *     detect the diff and `lazyUpdateConfig()` calls `invalidateAll()`. Every
+ *     detect the diff and `lazyUpdateConfig()` calls `refreshAll()`. Every
  *     descendant `load` (including leaf `+page.ts` files) re-runs so views
  *     pick up the new values. The `lazyUpdateScheduled` guard ensures this
  *     does not re-enter `lazyUpdateConfig()`.
@@ -90,7 +98,7 @@ export const trailingSlash = 'always'
  *
  * The warm-cache short-circuit is what keeps repeat visits from
  * double-fetching page-level resources, so be careful when adding new
- * branches that call `invalidateAll()` unconditionally.
+ * branches that call `refreshAll()` unconditionally.
  */
 
 export type LayoutData = {
@@ -175,7 +183,7 @@ const syncServerTimeFromConfig = (config: Configuration) => {
 
 /**
  * Resolves once the SvelteKit client router has initialized (first
- * `afterNavigate` fires from the root layout). Guards `invalidateAll()` in
+ * `afterNavigate` fires from the root layout). Guards `refreshAll()` in
  * `lazyUpdateConfig`, which would otherwise throw when the background fetch
  * resolves before the initial navigation completes.
  */
@@ -191,7 +199,7 @@ let lazyUpdateScheduled = false
  * Delay before the warm-cache reconcile fires. Yields the origin's connection
  * pool and backend capacity to the page's critical path on slow links (e.g.
  * corporate VPN). The reconcile has no UI dependency on the warm-cache path,
- * so landing ~3s later only delays a rarely-needed `invalidateAll()` and re-initialization.
+ * so landing ~3s later only delays a rarely-needed `refreshAll()` and re-initialization.
  */
 const LAZY_UPDATE_DELAY_MS = 2000
 
@@ -207,22 +215,22 @@ const OPTIMISTIC_CONFIG_CACHE = true
 /**
  * Fetch fresh config, update the cache, and sync server time. If the server
  * config actually changed compared to what we rendered from cache, trigger
- * `invalidateAll()` so consumers of `page.data` pick up the new values.
+ * `refreshAll()` so consumers of `page.data` pick up the new values.
  *
  * Server time is always synced — even when config is unchanged — because the
  * cached timestamp is stale by definition and we need a live one.
  *
- * The identity check avoids a needless `invalidateAll()` on every navigation
- * that hits a warm cache: `invalidateAll()` cascades into every descendant
+ * The identity check avoids a needless `refreshAll()` on every navigation
+ * that hits a warm cache: `refreshAll()` cascades into every descendant
  * `load` function (root layout, group layouts, leaf `+page.ts`), so on a
  * page like `/pipelines/[pipelineName]` a blind re-invalidation turns every
  * initial load into a duplicate fetch of the page's resources.
  *
  * The module-level `lazyUpdateScheduled` guard, combined with `initAuth`'s
- * own promise memoization, ensures the `invalidateAll()` re-run (when it
+ * own promise memoization, ensures the `refreshAll()` re-run (when it
  * does fire) does not re-enter this path.
  */
-const lazyUpdateConfig = async () => {
+const lazyUpdateConfig = async (auth: AuthDetails) => {
   // Snapshot cache BEFORE `fetchConfigs` overwrites it, so we can detect no-op
   // refreshes by comparing what we rendered against what the server returned.
   const prevConfig = getConfigFromCache()
@@ -233,23 +241,23 @@ const lazyUpdateConfig = async () => {
     result = await fetchConfigs()
   } catch (e) {
     console.warn('Background config refresh failed:', e)
+    // Without a new session, send `signin` and skip the signup check.
+    trackLogin(auth, undefined)
     return
   }
-  if (result.config) {
-    syncServerTimeFromConfig(result.config)
-  }
+  applyFreshConfigs(auth, result.config, result.sessionConfig)
 
   // `config` may be undefined here: the session stopped resolving an acting
   // tenant mid-session (e.g. this user was removed from the selected tenant).
   // `configChanged` then reports a diff against the rendered cache, and the
-  // `invalidateAll()` re-runs `load()`, which lands in the unresolved-tenant
+  // `refreshAll()` re-runs `load()`, which lands in the unresolved-tenant
   // branch, from where the `(authorized)` gate redirects to `/select-tenant`.
   if (!configChanged(prevConfig, result.config) && equal(prevSessionConfig, result.sessionConfig)) {
     return
   }
 
   await routerReady
-  await invalidateAll()
+  await refreshAll()
 }
 
 type AuthInitResult = { auth: AuthDetails } | { error: Error }
@@ -258,7 +266,7 @@ type AuthInitResult = { auth: AuthDetails } | { error: Error }
  * One-shot OIDC initialization. Kicks off when this module is first imported
  * (in the browser — `ssr = false` means module-level code only runs client-side
  * during route setup). `load()` awaits this promise on every run, so repeated
- * load invocations (e.g. from `invalidateAll()`) reuse the same result instead
+ * load invocations (e.g. from `refreshAll()`) reuse the same result instead
  * of refetching `/auth-config` and re-running the OIDC handshake.
  */
 const initAuth = async (): Promise<AuthInitResult> => {
@@ -277,7 +285,8 @@ const initAuth = async (): Promise<AuthInitResult> => {
       if (!redirectTo) {
         return
       }
-      goto(redirectTo)
+      // SvelteKit 3 rejects a `goto` that matches no route, e.g. a stashed 404 page.
+      goto(redirectTo).catch(() => goto(resolve('/')))
     },
     onBeforeLogout() {
       // Config caches must not survive a logout/login cycle, since a different
@@ -291,7 +300,7 @@ const initAuth = async (): Promise<AuthInitResult> => {
 }
 
 if ('window' in globalThis) {
-  setInvalidateAll(invalidateAll)
+  setRefreshAll(refreshAll)
   // Register the error interceptor on the shared client up-front, independent of
   // the OIDC handshake. It has to be in place before the first SDK call so that
   // network failures and non-2xx responses both land in `errorResponseMiddleware`
@@ -323,7 +332,7 @@ const authInitPromise: Promise<AuthInitResult> = initAuth()
  *         messages), and kick off exactly one
  *         background `lazyUpdateConfig()` per session (guarded by
  *         `lazyUpdateScheduled`). The UI renders immediately with cached
- *         values; the background fetch only triggers an `invalidateAll()`
+ *         values; the background fetch only triggers an `refreshAll()`
  *         if the server's config differs from what we rendered, so repeat
  *         visits do not double-fetch page-level resources.
  *       - **Cold cache (first visit / after logout / after manual clear):**
@@ -367,7 +376,7 @@ export const load: LayoutLoad = async (): Promise<LayoutData> => {
     if (!lazyUpdateScheduled) {
       lazyUpdateScheduled = true
       setTimeout(() => {
-        lazyUpdateConfig()
+        lazyUpdateConfig(auth)
       }, LAZY_UPDATE_DELAY_MS)
     }
     return buildLayoutData(auth, cachedConfig, cachedSessionConfig)
@@ -404,8 +413,7 @@ export const load: LayoutLoad = async (): Promise<LayoutData> => {
     return emptyLayoutData
   }
 
-  syncServerTimeFromConfig(result.config)
-  initializeConfigDependencies(auth, result.config)
+  applyFreshConfigs(auth, result.config, result.sessionConfig)
 
   return buildLayoutData(auth, result.config, result.sessionConfig)
 }
@@ -453,6 +461,34 @@ function buildLayoutData(
 }
 
 /**
+ * Run the side effects of a fetched config, on the cold path and in the
+ * background refresh. `trackLogin` runs last, because the analytics backends
+ * drop `signin` until `initializeConfigDependencies` starts them with the
+ * key from this config.
+ */
+function applyFreshConfigs(
+  auth: AuthDetails,
+  config: Configuration | undefined,
+  sessionConfig: SessionInfo | undefined
+) {
+  if (config) {
+    syncServerTimeFromConfig(config)
+    initializeConfigDependencies(auth, config)
+  }
+  trackLogin(auth, sessionConfig)
+}
+
+/**
+ * Report the login to analytics. Call only with a session from a new fetch,
+ * because the cached session can be from the previous user of this browser.
+ */
+function trackLogin(auth: AuthDetails, sessionConfig: SessionInfo | undefined) {
+  if (typeof auth === 'object' && 'logout' in auth) {
+    reportLogin(auth.profile, auth.authTime, sessionConfig?.user_created_at)
+  }
+}
+
+/**
  * Run side effects derived from `config` that are independent of server-time
  * sync. Safe to call with cached config and safe to re-run: all pushes are
  * deduped by id and `posthog.init` dedupes on its key.
@@ -463,7 +499,10 @@ function buildLayoutData(
  * which only runs against freshly-fetched data.
  */
 function initializeConfigDependencies(auth: AuthDetails, config: Configuration) {
-  if (typeof auth === 'object' && 'logout' in auth) {
+  // Do not start the analytics scripts on the OIDC callback page. Its URL holds
+  // the `code` and `state`, and the scripts send the URL to third parties.
+  // `leaveOidcCallback` goes to the app root, which starts the scripts.
+  if (typeof auth === 'object' && 'logout' in auth && !isOidcCallbackPage()) {
     initPosthog(config, auth.profile)
     initProductFruits(config, auth.profile)
     initConceptualHq(config, auth.profile)
@@ -496,7 +535,7 @@ const axaOidcAuth = async (params: {
   onBeforeLogout?: () => void
 }) => {
   const oidcClient = OidcClient.getOrCreate(
-    () => fetch,
+    () => withoutRevocationRetry(fetch),
     new OidcLocation()
   )({ ...params.oidcConfig, extras: { audience: 'feldera-api' } })
   const href = window.location.href
@@ -504,9 +543,7 @@ const axaOidcAuth = async (params: {
     .tryKeepExistingSessionAsync()
     .then(async () => {
       if (href.includes(params.oidcConfig.redirect_uri)) {
-        oidcClient.loginCallbackAsync().then(() => {
-          window.location.href = resolve(`/`)
-        })
+        oidcClient.loginCallbackAsync().then(leaveOidcCallback)
         // loading...
       }
 
@@ -552,6 +589,7 @@ const axaOidcAuth = async (params: {
           },
           userInfo,
           profile: fromAxaUserInfo(userInfo),
+          authTime: authTimeOf(tokens.idTokenPayload) ?? authTimeOf(tokens.accessTokenPayload),
           accessToken: tokens.accessToken // Only used in HTTP requests that cannot be handled with the global HTTP client instance from @hey-api/client-fetch
         }
       }

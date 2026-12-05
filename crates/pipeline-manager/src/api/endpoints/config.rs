@@ -3,6 +3,7 @@ use actix_web::{
     HttpMessage, HttpRequest, HttpResponse, get,
     web::{Data as WebData, ReqData},
 };
+use chrono::{DateTime, Utc};
 use feldera_cloud1_client::license::DisplaySchedule;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -76,7 +77,7 @@ pub(crate) struct Configuration {
     pub conceptualhq: String,
     /// Product Fruits workspace code for in-app onboarding. Empty when disabled.
     pub product_fruits: String,
-    /// Feldera edition: "Open source" or "Enterprise"
+    /// Feldera edition: "Open source", "Enterprise" or "EnterpriseDev"
     pub edition: String,
     /// The version corresponding to the type of `edition`.
     /// Format is `x.y.z`.
@@ -97,6 +98,8 @@ pub(crate) struct Configuration {
     pub build_info: BuildInformation,
     /// Build source: "ci" for GitHub Actions builds, "source" for local builds
     pub build_source: String,
+    /// Whether pipelines may have Rust UDFs (`udf_rust` and `udf_toml`).
+    pub allow_rust_udfs: bool,
 }
 
 impl Configuration {
@@ -115,12 +118,7 @@ impl Configuration {
             posthog: state.config.telemetry.clone(),
             conceptualhq: state.config.conceptualhq.clone(),
             product_fruits: state.config.product_fruits.clone(),
-            edition: if cfg!(feature = "feldera-enterprise") {
-                "Enterprise"
-            } else {
-                "Open source"
-            }
-            .to_string(),
+            edition: crate::edition().to_string(),
             version: version.clone(),
             revision: revision.to_string(),
             runtime_revision: runtime_revision.to_string(),
@@ -135,6 +133,7 @@ impl Configuration {
             update_info: None,
             build_info: BuildInformation::from_env(),
             build_source: env!("FELDERA_BUILD_ORIGIN").to_string(),
+            allow_rust_udfs: state.common_config.allow_rust_udfs,
         }
     }
 }
@@ -238,6 +237,11 @@ pub(crate) struct SessionInfo {
     /// no-auth mode) and for platform owners without explicit memberships,
     /// who act in any tenant regardless.
     pub memberships: Vec<UserMembership>,
+    /// When the user got the first tenant membership, usually at the first
+    /// login. The web console uses it to report a signup. Is `null` for
+    /// principals that are not human logins, for users without memberships, and
+    /// for users with a membership from before the manager recorded this time.
+    pub user_created_at: Option<DateTime<Utc>>,
 }
 
 impl SessionInfo {
@@ -246,6 +250,7 @@ impl SessionInfo {
         tenant_id: TenantId,
         role: Role,
         memberships: Vec<UserMembership>,
+        user_created_at: Option<DateTime<Utc>>,
     ) -> Result<Self, ManagerError> {
         let tenant_name = state.db.lock().await.get_tenant_name(tenant_id).await?;
         Ok(SessionInfo {
@@ -253,6 +258,7 @@ impl SessionInfo {
             tenant_name: Some(tenant_name),
             role: Some(role),
             memberships,
+            user_created_at,
         })
     }
 }
@@ -287,7 +293,9 @@ pub(crate) async fn get_config_session(
     req: HttpRequest,
 ) -> Result<HttpResponse, ManagerError> {
     let identity = req.extensions().get::<LoginIdentity>().cloned();
-    let memberships = match &identity {
+    // An owner login creates no membership, so an owner has no signup time
+    // until an admin adds the owner to a tenant.
+    let (memberships, user_created_at) = match &identity {
         Some(identity) => {
             state
                 .db
@@ -296,7 +304,7 @@ pub(crate) async fn get_config_session(
                 .list_user_memberships(&identity.provider, &identity.subject)
                 .await?
         }
-        None => vec![],
+        None => (vec![], None),
     };
     let session_info = if req.extensions().get::<UnresolvedActingTenant>().is_some() {
         SessionInfo {
@@ -304,9 +312,17 @@ pub(crate) async fn get_config_session(
             tenant_name: None,
             role: None,
             memberships,
+            user_created_at,
         }
     } else {
-        SessionInfo::gather(&state, *tenant_id, principal.role, memberships).await?
+        SessionInfo::gather(
+            &state,
+            *tenant_id,
+            principal.role,
+            memberships,
+            user_created_at,
+        )
+        .await?
     };
     Ok(HttpResponse::Ok().json(session_info))
 }

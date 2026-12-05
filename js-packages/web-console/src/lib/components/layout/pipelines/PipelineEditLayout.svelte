@@ -1,50 +1,52 @@
 <script lang="ts">
   import { Progress } from '@skeletonlabs/skeleton-svelte'
-  import { Tooltip } from 'common-ui'
+  import { singleton } from 'common-lib/array'
+  import { nonNull } from 'common-lib/function'
+  import { Tooltip, useIsScreenLg, useIsTablet } from 'common-ui'
   import { Pane, type PaneAPI, PaneGroup, PaneResizer } from 'paneforge'
   import { untrack } from 'svelte'
-  import { goto } from '$app/navigation'
-  import { page } from '$app/state'
-  import DoubleClickInput from '$lib/components/input/DoubleClickInput.svelte'
-  import AppHeader from '$lib/components/layout/AppHeader.svelte'
-  import NavigationExtras from '$lib/components/layout/NavigationExtras.svelte'
-  import PipelineBreadcrumbs from '$lib/components/layout/PipelineBreadcrumbs.svelte'
-  import BookADemo from '$lib/components/other/BookADemo.svelte'
-  import CreatePipelineButton from '$lib/components/pipelines/CreatePipelineButton.svelte'
-  import InteractionPanel from '$lib/components/pipelines/editor/InteractionPanel.svelte'
+  import DoubleClickInput from '#lib/components/input/DoubleClickInput.svelte'
+  import AppHeader from '#lib/components/layout/AppHeader.svelte'
+  import NavigationExtras from '#lib/components/layout/NavigationExtras.svelte'
+  import PipelineBreadcrumbs from '#lib/components/layout/PipelineBreadcrumbs.svelte'
+  import { gotoWithoutUnsavedGuard } from '#lib/components/layout/pipelines/UnsavedPipelineChanges.svelte'
+  import BookADemo from '#lib/components/other/BookADemo.svelte'
+  import CreatePipelineButton from '#lib/components/pipelines/CreatePipelineButton.svelte'
+  import InteractionPanel from '#lib/components/pipelines/editor/InteractionPanel.svelte'
   import MonitoringPanel, {
     type MonitoringTabs
-  } from '$lib/components/pipelines/editor/MonitoringPanel.svelte'
-  import PipelineBanner from '$lib/components/pipelines/editor/PipelineBanner.svelte'
-  import PipelineVersion from '$lib/components/pipelines/editor/PipelineVersion.svelte'
-  import ProgramStatus from '$lib/components/pipelines/editor/ProgramStatus.svelte'
-  import ReviewPipelineChanges from '$lib/components/pipelines/editor/ReviewPipelineChangesDialog.svelte'
-  import * as TabPerformance from '$lib/components/pipelines/editor/TabPerformance.svelte'
-  import PipelineList from '$lib/components/pipelines/List.svelte'
-  import PipelineStatus from '$lib/components/pipelines/list/PipelineStatus.svelte'
-  import PipelineTransactionStatus from '$lib/components/pipelines/list/PipelineTransactionStatus.svelte'
-  import { useAdaptiveDrawer } from '$lib/compositions/layout/useAdaptiveDrawer.svelte'
-  import { useContextDrawer } from '$lib/compositions/layout/useContextDrawer.svelte'
-  import { useIsScreenLg, useIsTablet } from '$lib/compositions/layout/useIsMobile.svelte'
-  import { useLayoutSettings } from '$lib/compositions/layout/useLayoutSettings.svelte'
-  import { usePipelineActionCallbacks } from '$lib/compositions/pipelines/usePipelineActionCallbacks.svelte'
-  import { useAggregatePipelineStats } from '$lib/compositions/useAggregatePipelineStats.svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
-  import { getPipelineAction } from '$lib/compositions/usePipelineAction.svelte'
-  import { usePipelineManager } from '$lib/compositions/usePipelineManager.svelte'
-  import { useToast } from '$lib/compositions/useToastNotification'
-  import type { WritablePipeline } from '$lib/compositions/useWritablePipeline.svelte'
-  import { singleton } from '$lib/functions/common/array'
-  import { nonNull } from '$lib/functions/common/function'
-  import type { PipelineMetrics } from '$lib/functions/pipelineMetrics'
-  import { parsePipelineDiff } from '$lib/functions/pipelines/pipelineDiff'
-  import { isPipelineCodeEditable } from '$lib/functions/pipelines/status'
-  import { resolve } from '$lib/functions/svelte'
+  } from '#lib/components/pipelines/editor/MonitoringPanel.svelte'
+  import PipelineBanner from '#lib/components/pipelines/editor/PipelineBanner.svelte'
+  import PipelineVersion from '#lib/components/pipelines/editor/PipelineVersion.svelte'
+  import ProgramStatus from '#lib/components/pipelines/editor/ProgramStatus.svelte'
+  import ReviewPipelineChanges from '#lib/components/pipelines/editor/ReviewPipelineChangesDialog.svelte'
+  import * as TabPerformance from '#lib/components/pipelines/editor/TabPerformance.svelte'
+  import PipelineList from '#lib/components/pipelines/List.svelte'
+  import PipelineStatus from '#lib/components/pipelines/list/PipelineStatus.svelte'
+  import PipelineTransactionStatus from '#lib/components/pipelines/list/PipelineTransactionStatus.svelte'
+  import { useAdaptiveDrawer } from '#lib/compositions/layout/useAdaptiveDrawer.svelte.ts'
+  import { useContextDrawer } from '#lib/compositions/layout/useContextDrawer.svelte.ts'
+  import { useLayoutSettings } from '#lib/compositions/layout/useLayoutSettings.svelte.ts'
+  import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
+  import {
+    PIPELINE_STATS_POLL_MS,
+    useAggregatePipelineStats
+  } from '#lib/compositions/useAggregatePipelineStats.svelte.ts'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import { getPipelineAction } from '#lib/compositions/usePipelineAction.svelte.ts'
+  import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
+  import { useToast } from '#lib/compositions/useToastNotification.ts'
+  import type { WritablePipeline } from '#lib/compositions/useWritablePipeline.svelte.ts'
+  import type { PipelineMetrics } from '#lib/functions/pipelineMetrics.ts'
+  import { parsePipelineDiff } from '#lib/functions/pipelines/pipelineDiff.ts'
+  import { isPipelineCodeEditable } from '#lib/functions/pipelines/status.ts'
+  import { resolve } from '#lib/functions/svelte.ts'
   import {
     type ExtendedPipeline,
     type PipelineThumb,
     programStatusOf
-  } from '$lib/services/pipelineManager'
+  } from '#lib/services/pipelineManager.ts'
+  import { page } from '$app/state'
   import EditorOptionsPopup from './EditorOptionsPopup.svelte'
   import PipelineCodePanel from './PipelineCodePanel.svelte'
 
@@ -78,7 +80,7 @@
   const api = usePipelineManager()
   const pipelineAction = getPipelineAction()
   const pipelineActionCallbacks = usePipelineActionCallbacks()
-  let metrics = useAggregatePipelineStats(pipeline, 2000, 63000, {
+  let metrics = useAggregatePipelineStats(pipeline, PIPELINE_STATS_POLL_MS, 63000, {
     getDeleted: () => deleted
   })
 
@@ -174,6 +176,9 @@
   }
 
   let currentMonitoringTab: MonitoringTabs | null = $state(null)
+  // Reported by the code panel, so the Runtime tab's Start button can refuse to start an
+  // unsaved program, like the toolbar's Start does.
+  let unsavedChanges = $state(false)
   let currentInteractionTab: string | null = $state(null)
 
   const monitoringTabSwitchTo = async () => {
@@ -190,7 +195,6 @@
   })
 
   let layoutControls = $derived([
-    { icon: 'fd fd-panel-left', text: 'Pipelines', value: showPipelinesPanel },
     { icon: 'fd fd-panel-bottom', text: 'Monitoring', value: showMonitoringPanel },
     {
       icon: 'fd fd-panel-right',
@@ -199,6 +203,8 @@
       show: isScreenLg.current
     }
   ])
+
+  const sideGutters = 'px-2 md:px-5'
 </script>
 
 {#snippet reviewPipelineChanges()}
@@ -218,7 +224,7 @@
       >
         {#snippet titleEnd()}
           <button
-            class="fd fd-x btn-icon btn text-[24px]"
+            class="fd fd-x btn-icon btn text-[20px]"
             aria-label="Close"
             onclick={() => (contextDrawer.content = null)}
           ></button>
@@ -229,11 +235,12 @@
 {/snippet}
 
 <div class="flex h-full w-full flex-col">
-  <AppHeader>
+  <AppHeader class={sideGutters}>
     {#snippet afterStart()}
-      <div class="flex min-w-0 flex-1 flex-col gap-x-4 gap-y-1 sm:flex-row sm:items-center">
+      <!-- One row that wraps: the status chip drops under the name only when they don't fit. -->
+      <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
         <PipelineBreadcrumbs
-          class="-ml-3 pb-1 pl-3"
+          class="-ml-3 items-center py-1 pl-3"
           textClass="text-base"
           breadcrumbs={[
             ...(isTablet.current
@@ -254,16 +261,20 @@
                   return
                 }
                 const newUrl = resolve(`/pipelines/${encodeURIComponent(name)}/`)
-                return pipeline.patch({ name }).then(() => {
-                  goto(newUrl, { replaceState: true })
+                // Editor state is keyed by id, so the drafts stay after a rename
+                return pipeline.patch({ name }).then((renamed) => {
+                  // Stay on the pipeline that the user opened before the response arrived
+                  if (renamed) {
+                    gotoWithoutUnsavedGuard(newUrl, { replaceState: true })
+                  }
                 })
               }}
               disabled={editNameDisabled}
               editLabel="Edit pipeline name"
-              class="inline overflow-hidden overflow-ellipsis"
-              inputClass="input flex -ml-1 mr-2 py-0 pl-1 text-base mt-1"
+              class="flex min-w-0 items-center gap-1"
+              inputClass="input flex -ml-1 mr-2 py-0 pl-1 text-base"
             >
-              <span class="text-base">
+              <span class="truncate text-base font-medium">
                 {pipelineName}
               </span>
             </DoubleClickInput>
@@ -283,7 +294,7 @@
         {#if pipelineThumb}
           <PipelineStatus
             data-testid="box-pipeline-status"
-            class="h-6"
+            class="shrink-0"
             status={pipelineThumb.status}
             {deleted}
           ></PipelineStatus>
@@ -302,7 +313,7 @@
       {#if drawer.isMobileDrawer}
         <button
           onclick={() => (drawer.value = !drawer.value)}
-          class="fd fd-book-open btn-icon flex preset-tonal-surface text-[20px]"
+          class="fd fd-book-open btn-icon flex preset-tonal-surface text-[16px]"
           aria-label="Open the right navigation drawer"
         >
         </button>
@@ -318,7 +329,15 @@
       {/if}
     {/snippet}
   </AppHeader>
-  <PaneGroup direction="horizontal" class="!overflow-visible px-2 pb-4 md:pr-8 md:pl-8 xl:pl-4">
+  <!-- The areas sit flush against each other, with no gaps, card corners or card borders:
+       the header's bottom line and the 1px pane dividers are the only separators. `!` beats
+       the `.panel` corners and border, which other pages keep. The tabbed panels drop their
+       side padding so the tab bar runs edge to edge, and pad the tab content instead. In dark mode the dividers between the panels
+       take the panels' own line colour, since the translucent line vanishes between them. -->
+  <PaneGroup
+    direction="horizontal"
+    class="!overflow-visible [&_.panel]:rounded-none! [&_.panel]:border-0! [&_.panel>[role=tablist]]:border-line [&_.panel>[role=tablist]+div]:mx-2 [&_.panel[data-scope=tabs]]:px-0!"
+  >
     <Pane
       defaultSize={15}
       minSize={10}
@@ -339,7 +358,7 @@
         }
       }}
     >
-      <div class="absolute flex h-full w-full flex-col">
+      <div class="absolute flex h-full w-full flex-col pl-2 md:pl-3">
         <PipelineList
           {pipelineName}
           pipelines={pipelineList.pipelines}
@@ -351,7 +370,7 @@
     </Pane>
     {#if !isTablet.current}
       <PaneResizer
-        class="pane-divider-vertical mr-2 ml-1.5"
+        class="pane-divider-vertical w-px! bg-line"
         onDraggingChange={(isDragging: boolean) => {
           isDraggingPipelineListResizer = isDragging
         }}
@@ -365,7 +384,7 @@
         autoSaveId="layout/pipelines/monitoringPanel/size"
       >
         {#if pipelineBannerMessage}
-          <div class="pb-2 md:pb-4">
+          <div class="p-2 md:p-4">
             <PipelineBanner {...pipelineBannerMessage}></PipelineBanner>
           </div>
         {/if}
@@ -383,23 +402,25 @@
                   {deleted}
                   {statusBarCenter}
                   {statusBarEnd}
+                  toolBarStart={pipelinesPanelToggle}
+                  bind:unsavedChanges
                 ></PipelineCodePanel>
               {:else}
                 <div
-                  class="flex h-full flex-col justify-end rounded-container bg-surface-50-950 px-4 py-2"
+                  class="flex h-full flex-col justify-end rounded-lg bg-surface-50-950 px-2 pt-2 pb-0"
                 >
                   <div class="-mx-8 -mt-2 flex flex-1 flex-col items-center gap-4">
                     <Progress class="h-1 w-full px-4" value={null} max={100}>
                       <Progress.Track>
-                        <Progress.Range class="bg-primary-500" />
+                        <Progress.Range class="bg-secondary-500" />
                       </Progress.Track>
                     </Progress>
                     <p class="text-surface-600-400">Loading pipeline...</p>
                   </div>
                   <div
-                    class="bg-white-dark mb-2 flex flex-wrap items-center gap-x-8 rounded-b border-t border-surface-50-950 p-2 pl-4"
+                    class="flex flex-wrap items-center gap-x-8 border-t border-surface-200-800 px-2 py-2 pl-4"
                   >
-                    <div class="flex h-9 flex-nowrap gap-3">
+                    <div class="flex h-6 flex-nowrap gap-3">
                       {@render statusBarCenter()}
                     </div>
                     <div class="ml-auto flex flex-nowrap gap-x-2">
@@ -410,7 +431,7 @@
               {/if}
             </Pane>
             {#if showInteractionPanel.value}
-              <PaneResizer class="pane-divider-vertical mx-2"></PaneResizer>
+              <PaneResizer class="pane-divider-vertical w-px! bg-panel-line"></PaneResizer>
               <Pane defaultSize={40} minSize={20} class="flex flex-col !overflow-visible">
                 {#if pipeline.current && metrics.current}
                   <InteractionPanel
@@ -420,7 +441,7 @@
                     bind:currentTab={currentInteractionTab}
                   ></InteractionPanel>
                 {:else}
-                  <div class="flex flex-1 rounded-container bg-surface-50-950 p-4 pt-3"></div>
+                  <div class="flex flex-1 rounded-lg bg-surface-50-950 px-2 pt-3 pb-2"></div>
                 {/if}
               </Pane>
             {/if}
@@ -428,18 +449,22 @@
         </Pane>
 
         {#if showMonitoringPanel.value}
-          <PaneResizer class="pane-divider-horizontal my-2" />
+          <PaneResizer class="pane-divider-horizontal h-px! bg-panel-line" />
           <Pane minSize={15} class="flex flex-col !overflow-visible">
             {#if pipeline.current && metrics.current}
-              <MonitoringPanel
-                pipeline={pipeline as WritablePipeline<true>}
-                metrics={metrics as { current: PipelineMetrics }}
-                {deleted}
-                hiddenTabs={singleton(currentInteractionTab)}
-                bind:currentTab={currentMonitoringTab}
-              ></MonitoringPanel>
+              <!-- A new pipeline remounts the panel, so it picks its opening tab again. A rename keeps the id, so the panel stays mounted. -->
+              {#key pipeline.current.id}
+                <MonitoringPanel
+                  pipeline={pipeline as WritablePipeline<true>}
+                  metrics={metrics as { current: PipelineMetrics }}
+                  {deleted}
+                  hiddenTabs={singleton(currentInteractionTab)}
+                  bind:currentTab={currentMonitoringTab}
+                  {unsavedChanges}
+                ></MonitoringPanel>
+              {/key}
             {:else}
-              <div class="flex flex-1 rounded-container bg-surface-50-950 p-4 pt-3"></div>
+              <div class="flex flex-1 rounded-lg bg-surface-50-950 px-2 pt-3 pb-2"></div>
             {/if}
           </Pane>
         {/if}
@@ -451,32 +476,47 @@
 {#snippet statusBarCenter()}
   {#if pipelineThumb}
     {@const programStatus = programStatusOf(pipelineThumb.status)}
-    <ProgramStatus {programStatus}></ProgramStatus>
-    <div class="flex items-center gap-2 pl-1">
-      <PipelineVersion
-        {pipelineName}
-        runtimeVersion={pipelineThumb.platformVersion}
-        baseRuntimeVersion={page.data.feldera!.version}
-        configuredRuntimeVersion={pipelineThumb.programConfig?.runtime_version}
-        {programStatus}
-      ></PipelineVersion>
+    <div class="contents text-md text-surface-700-300">
+      <ProgramStatus {programStatus}></ProgramStatus>
+      <div class="flex items-center gap-2 pl-1">
+        <PipelineVersion
+          {pipelineName}
+          runtimeVersion={pipelineThumb.platformVersion}
+          baseRuntimeVersion={page.data.feldera!.version}
+          configuredRuntimeVersion={pipelineThumb.programConfig?.runtime_version}
+        ></PipelineVersion>
+      </div>
     </div>
   {/if}
+{/snippet}
+<!-- Opens and collapses the pipelines list from its own cell at the start of the file tabs. -->
+{#snippet pipelinesPanelToggle()}
+  <div class="flex h-10 w-10 shrink-0 items-center justify-center border-r border-line">
+    <button
+      class="fd fd-panel-left btn-icon btn-icon-sm text-[16px] {showPipelinesPanel.value
+        ? 'text-surface-950-50'
+        : 'text-surface-700-300'}"
+      aria-label={showPipelinesPanel.value ? 'Collapse pipelines' : 'Open pipelines'}
+      aria-pressed={showPipelinesPanel.value}
+      onclick={() => (showPipelinesPanel.value = !showPipelinesPanel.value)}
+    ></button>
+  </div>
 {/snippet}
 {#snippet statusBarEnd()}
   <div class="ml-auto flex flex-nowrap items-center gap-1">
     {#each layoutControls as { icon, text, value, show }}
       {#if show !== false}
         <button
-          class="btn gap-2 p-2 text-surface-700-300 !brightness-100 hover:preset-tonal-surface"
+          class="btn btn-sm text-surface-700-300 hover:text-surface-950-50"
           onclick={() => (value.value = !value.value)}
         >
-          <span class="hidden sm:inline">
+          <span class="hidden text-md sm:inline">
             {text}
           </span>
-          <div class="{icon} text-[20px] {value.value ? 'text-primary-500' : ''}"></div>
+          <div class="{icon} {value.value ? 'text-secondary-500' : ''}"></div>
         </button>
-        <div class="pointer-events-none w-0 -translate-x-0.5">|</div>
+        <!-- A faint 16px rule between the controls. -->
+        <div class="mx-1 h-4 w-px bg-surface-950-50/15" aria-hidden="true"></div>
       {/if}
     {/each}
   </div>

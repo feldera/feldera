@@ -155,6 +155,10 @@ public final class ConnectorValidator {
                 case "json":
                     validateConfig(formatConfig, outerJson, configPointer,
                             outerStart, JsonEncoderConfig.class, reporter);
+                    if (formatConfig.has("tombstones_on_delete") && !connector.has("index"))
+                        warnAt(outerJson, configPointer + "/tombstones_on_delete", outerStart,
+                                reporter, "Invalid configuration",
+                                "\"tombstones_on_delete\" is only valid with \"index\"");
                     break;
                 case "parquet":
                     validateConfig(formatConfig, outerJson, configPointer,
@@ -244,6 +248,10 @@ public final class ConnectorValidator {
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, S3InputConfig.class, reporter);
                     break;
+                case "s2_input":
+                    validateConfig(transportConfig, outerJson, configPointer,
+                            outerStart, S2InputConfig.class, reporter);
+                    break;
                 case "clock":
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, ClockConfig.class, reporter);
@@ -276,6 +284,10 @@ public final class ConnectorValidator {
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, DeltaTableWriterConfig.class, reporter);
                     break;
+                case "iceberg_output":
+                    validateConfig(transportConfig, outerJson, configPointer,
+                            outerStart, IcebergWriterConfig.class, reporter);
+                    break;
                 case "http_output":
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, HttpOutputConfig.class, reporter);
@@ -299,6 +311,10 @@ public final class ConnectorValidator {
                 case "redis_output":
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, RedisOutputConfig.class, reporter);
+                    break;
+                case "s2_output":
+                    validateConfig(transportConfig, outerJson, configPointer,
+                            outerStart, S2OutputConfig.class, reporter);
                     break;
                 case "null":
                     break;

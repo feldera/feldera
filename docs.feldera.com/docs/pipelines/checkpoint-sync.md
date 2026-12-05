@@ -17,7 +17,8 @@ Key capabilities:
 
 Checkpoint sync uses the `file` storage backend with
 [`rclone`](https://rclone.org/) under the hood to interact with S3-compatible
-object stores.
+object stores, Google Cloud Storage, and
+[Azure Blob Storage](#azure-blob-storage).
 
 Here is a minimal configuration to sync checkpoints to S3:
 
@@ -32,7 +33,7 @@ Here is a minimal configuration to sync checkpoints to S3:
         "access_key": "ACCESS_KEY",
         "secret_key": "SECRET_KEY",
         "start_from_checkpoint": "latest",
-        "push_interval": 120
+        "checkpoint_push_interval": "120s"
       }
     }
   }
@@ -42,6 +43,23 @@ Here is a minimal configuration to sync checkpoints to S3:
 This configuration restores from the latest checkpoint on startup (downloading
 from S3 if not available locally) and pushes new checkpoints to S3 every 120
 seconds.
+
+### Configuration checks at start
+
+Feldera checks the `sync` configuration each time the pipeline starts, before
+the first transfer. A pipeline with a configuration that fails a check does not
+start, and the error names the field to change:
+
+| Check                                                     | How to correct the configuration                                      |
+| --------------------------------------------------------- | --------------------------------------------------------------------- |
+| `read_bucket` and `bucket` are the same location          | Point `read_bucket` to a different location, or remove it.            |
+| `read_bucket` and `bucket` are in different object stores | Use the same `gs://` or `az://` prefix on both, or no prefix on both. |
+| An `az://` bucket has no `access_key`                     | Set `access_key` to the name of the storage account.                  |
+| An `az://` bucket has no container name                   | Write the bucket as `az://<container>[/<path>]`.                      |
+| The deprecated `standby` field is `true`                  | Remove the field and start the pipeline with `initial=standby`.       |
+| `gc_files_per_delete` is `0`                              | Set it to 1 or more, or remove it to use the default.                 |
+
+Before, only a start in [standby mode](#standby-mode) did these checks.
 
 ## Bucket ownership
 
@@ -62,12 +80,53 @@ configuration or ownership file is corrected. Pulling checkpoints is less
 strict: if a pipeline pulls from a location owned by another pipeline, Feldera
 logs a warning but does not fail the pull.
 
+### Taking over a checkpoint location
+
+Ownership belongs to the pipeline, identified by its system-generated name,
+not by the name you give it. Stopping and restarting a pipeline, changing its
+program or configuration, or renaming it keeps ownership. Deleting a pipeline
+and creating a new one with the same name does not: the new pipeline is a
+different owner, so its pushes to the old location fail.
+
+To hand a location over to a new pipeline, set `take_bucket_ownership`:
+
+```json
+"sync": {
+  "bucket": "BUCKET_NAME/DIRECTORY_NAME",
+  "provider": "AWS",
+  "access_key": "ACCESS_KEY",
+  "secret_key": "SECRET_KEY",
+  "start_from_checkpoint": "latest",
+  "take_bucket_ownership": true
+}
+```
+
+When the pipeline starts (a standby pipeline, when it is activated), it
+overwrites `owner.json` with its own name and logs a warning that names the
+previous and the new owner. From then on, the previous owner's pushes to the
+location fail.
+
+The takeover happens only at startup. Pushes never take ownership: if another
+pipeline takes the location over while this pipeline is running, this
+pipeline's pushes fail until it is restarted.
+
+- Stop the previous owner before starting the new pipeline. A previous owner
+  that is still running can complete one more push around the takeover.
+- Ownership changes before the new pipeline opens its checkpoint. If the
+  pipeline then fails to start, for example because its program cannot use
+  the checkpoint, it still owns the location and the previous owner's pushes
+  keep failing. To give the location back, start the previous owner with
+  `take_bucket_ownership` set.
+- Set `take_bucket_ownership` on only one of the pipelines that share a
+  location. Two pipelines that both set it take the location from each other
+  whenever one of them restarts.
+
 ## Standby mode
 
 Pipelines can start in **standby** mode by passing `initial=standby` to the
 [start pipeline](/api/start-pipeline) endpoint. A standby
 pipeline does not process data. Instead, it continuously pulls the latest
-checkpoint from object store at the interval specified by `pull_interval`,
+checkpoint from object store at the interval specified by `standby_pull_interval`,
 staying ready for immediate activation.
 
 To activate a standby pipeline:
@@ -136,18 +195,19 @@ On its first start **B** pulls from `bucket-a/pipeline-a` (because
 
 | Field                   | Type            | Default     | Description                                                                                                                                                                                                                                                                                                                                                                         |
 | ----------------------- | --------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `endpoint`              | `string`        |             | The S3-compatible object store endpoint (e.g., `http://localhost:9000` for MinIO). For a `gs://` bucket, the Google Cloud Storage JSON API base URL; a bare host gets `/storage/v1/` appended. Leave empty for the public service.                                                                                                                                                                                                                                                                                                  |
-| `bucket` \*             | `string`        |             | The bucket name and optional prefix to store checkpoints (e.g., `mybucket/checkpoints`). Prefix it with `gs://` to sync to Google Cloud Storage through its native API instead of S3; `provider`, `access_key`, and `secret_key` are then ignored and rclone authenticates with Application Default Credentials (for example a GKE Workload Identity). This is the pipeline's read/write checkpoint location and must be unique to this pipeline. See [Bucket ownership](#bucket-ownership).                                                                                                                                                      |
-| `read_bucket`           | `string`        |             | A read-only fallback bucket used to seed the pipeline when `bucket` has no checkpoint. Uses the same connection settings as `bucket` and, for Google Cloud Storage, the same `gs://` prefix (`provider`, `access_key`, `secret_key`, `endpoint`, `region`). The pipeline **never writes** to `read_bucket`. Must point to a different location than `bucket`. See [Seeding from an existing pipeline](#seeding-from-an-existing-pipeline). |
+| `endpoint`              | `string`        |             | The S3-compatible object store endpoint (e.g., `http://localhost:9000` for MinIO). For a `gs://` bucket, the Google Cloud Storage JSON API base URL; a bare host gets `/storage/v1/` appended. Leave empty for the public service. For an `az://` bucket, the blob service endpoint of the storage account; leave empty for `https://<account>.blob.core.windows.net`.                                                                                                                                                                                                                                                                                                  |
+| `bucket` \*             | `string`        |             | The bucket name and optional prefix to store checkpoints (e.g., `mybucket/checkpoints`). Prefix it with `gs://` to sync to Google Cloud Storage through its native API instead of S3; `provider`, `access_key`, and `secret_key` are then ignored and rclone authenticates with Application Default Credentials (for example a GKE Workload Identity). Prefix it with `az://` to sync to Azure Blob Storage through its native API, as `az://<container>[/<path>]`; see [Azure Blob Storage](#azure-blob-storage). This is the pipeline's read/write checkpoint location and must be unique to this pipeline. See [Bucket ownership](#bucket-ownership).                                                                                                                                                      |
+| `read_bucket`           | `string`        |             | A read-only fallback bucket used to seed the pipeline when `bucket` has no checkpoint. Uses the same connection settings as `bucket` and the same `gs://` or `az://` prefix, if any (`provider`, `access_key`, `secret_key`, `endpoint`, `region`). The pipeline **never writes** to `read_bucket`. Must point to a different location than `bucket`. See [Seeding from an existing pipeline](#seeding-from-an-existing-pipeline). |
+| `take_bucket_ownership` | `boolean`       | `false`     | When `true`, the pipeline takes ownership of `bucket` as it starts, even if another pipeline owns it, and logs a warning that names both owners. Applies only at startup: if another pipeline takes `bucket` over while this pipeline is running, this pipeline's pushes fail. See [Taking over a checkpoint location](#taking-over-a-checkpoint-location). |
 | `region`                | `string`        | `us-east-1` | The region of the bucket. Leave empty for MinIO. If `provider` is AWS, and no region is specified, `us-east-1` is used.                                                                                                                                                                                                                                                             |
-| `provider` \*           | `string`        |             | The S3 provider identifier. Must match [rclone's list](https://rclone.org/s3/#providers). Case-sensitive. Use `"Other"` if unsure. Not required for `gs://` buckets, which ignore it.                                                                                                                                                                                                                                                  |
-| `access_key`            | `string`        |             | S3 access key. Not required if using environment-based auth (e.g., IRSA).                                                                                                                                                                                                                                                                                                           |
-| `secret_key`            | `string`        |             | S3 secret key. Not required if using environment-based auth.                                                                                                                                                                                                                                                                                                                        |
+| `provider` \*           | `string`        |             | The S3 provider identifier. Must match [rclone's list](https://rclone.org/s3/#providers). Case-sensitive. Use `"Other"` if unsure. Not required for `gs://` and `az://` buckets, which ignore it.                                                                                                                                                                                                                                                  |
+| `access_key`            | `string`        |             | S3 access key. Not required if using environment-based auth (e.g., IRSA). For an `az://` bucket, the name of the storage account, which is required.                                                                                                                                                                                                                                                                                                           |
+| `secret_key`            | `string`        |             | S3 secret key. Not required if using environment-based auth. For an `az://` bucket, the shared key of the storage account.                                                                                                                                                                                                                                                                                                                        |
 | `start_from_checkpoint` | `string`        |             | Checkpoint UUID to resume from, or `latest` to restore from the latest checkpoint.                                                                                                                                                                                                                                                                                                  |
 | `fail_if_no_checkpoint` | `boolean`       | `false`     | When `true`, the pipeline fails to start if no checkpoint is found in any source (local storage, `bucket`, or `read_bucket`). When `false`, the pipeline starts from scratch instead.                                                                                                                                                                                               |
 | `standby`               | `boolean`       | `false`     | **Deprecated.** Use `initial=standby` when starting the pipeline instead. See [Standby mode](#standby-mode).                                                                                                                                                                                                                                                                        |
-| `pull_interval`         | `integer(u64)`  | `10`        | Interval (in seconds) between fetch attempts for the latest checkpoint while in standby.                                                                                                                                                                                                                                                                                            |
-| `push_interval`         | `integer(u64)`  |             | Interval (in seconds) between automatic syncs of a local checkpoint to object store, measured from the completion of the previous sync. Disabled by default. See [Automatic checkpoint synchronization](#automatic-checkpoint-synchronization).                                                                                                                                     |
+| `standby_pull_interval` | duration       | `10s`       | Interval between fetch attempts for the latest checkpoint while in standby, for example `10s`. Replaces the deprecated `pull_interval`.                                                                                                                                                                                                                                                                                            |
+| `checkpoint_push_interval` | duration       |             | Interval between automatic syncs of a local checkpoint to object store, measured from the completion of the previous sync, for example `2m`. Disabled by default; `null` disables periodic syncs explicitly. Replaces the deprecated `push_interval`. See [Automatic checkpoint synchronization](#automatic-checkpoint-synchronization).                                                                                                                                     |
 | `transfers`             | `integer (u8)`  | `20`        | Number of concurrent file transfers.                                                                                                                                                                                                                                                                                                                                                |
 | `checkers`              | `integer (u8)`  | `20`        | Number of parallel checkers for verification.                                                                                                                                                                                                                                                                                                                                       |
 | `optimize_download_resources` | `boolean`  | `true`      | When `true`, a checkpoint download scales `transfers` and `checkers` to the number of CPUs and allows the download buffer to use most of the available memory, maximizing throughput at the cost of CPU and memory during the pull. When `false`, the download uses the configured `transfers` and `checkers` and the rclone defaults. |
@@ -155,9 +215,12 @@ On its first start **B** pulls from `bucket-a/pipeline-a` (because
 | `multi_thread_streams`  | `integer (u8)`  | `10`        | Number of streams for multi-threaded downloads.                                                                                                                                                                                                                                                                                                                                     |
 | `multi_thread_cutoff`   | `string`        | `100M`      | File size threshold to enable multi-threaded downloads (e.g., `100M`, `1G`). Supported suffixes: `k`, `M`, `G`, `T`.                                                                                                                                                                                                                                                                |
 | `upload_concurrency`    | `integer (u8)`  | `10`        | Number of concurrent chunks to upload during multipart uploads.                                                                                                                                                                                                                                                                                                                     |
-| `flags`                 | `array[string]` |             | Extra flags to pass to `rclone`. Incorrect or conflicting flags may break behavior. See [rclone flags](https://rclone.org/flags/) and [S3 flags](https://rclone.org/s3/).                                                                                                                                                                                                           |
+| `flags`                 | `array[string]` |             | Extra flags to pass to `rclone`. Incorrect or conflicting flags may break behavior. See [rclone flags](https://rclone.org/flags/), [S3 flags](https://rclone.org/s3/), [Google Cloud Storage flags](https://rclone.org/googlecloudstorage/), and [Azure Blob Storage flags](https://rclone.org/azureblob/).                                                                                                                                                                                                           |
 | `retention_min_count`   | `integer (u32)` | `10`        | The minimum number of checkpoints to retain in object store. No checkpoints will be deleted if the total count is below this threshold.                                                                                                                                                                                                                                             |
-| `retention_min_age`     | `integer (u32)` | `30`        | The minimum age (in days) a checkpoint must reach before it becomes eligible for deletion. All younger checkpoints will be preserved.                                                                                                                                                                                                                                               |
+| `min_retention` | duration   | `30d`       | The minimum age a checkpoint must reach before it becomes eligible for deletion, for example `30d`. All younger checkpoints will be preserved. Replaces the deprecated `retention_min_age`.                                                                                                                                                                                                                                               |
+| `gc_pass_new_files`     | `integer (u64)` | `100000`    | The batch files that one pass of the [garbage collection](#garbage-collection) may take beyond those of the oldest checkpoint that retention no longer keeps. Bounds the memory of a pass. |
+| `gc_files_per_delete`   | `integer (u64)` | `10000`     | The most files that one `rclone delete` run of the [garbage collection](#garbage-collection) removes. At least 1. Bounds the memory of rclone: about 100 MiB for a run of 10,000 files. |
+| `gc_time_budget`        | duration        | `5m`        | The time after which the [garbage collection](#garbage-collection) that follows a push starts no new pass, for example `5m`. `0s` runs one pass per push. |
 
 \*Fields marked with an asterisk are required.
 
@@ -238,6 +301,40 @@ Access checks use bucket-level IAM only (rclone's `--gcs-bucket-policy-only`),
 so buckets with uniform bucket-level access work and no per-object ACL is
 ever set.
 
+## Azure Blob Storage
+
+With an `az://` bucket, checkpoints sync to a container of an Azure storage
+account through the Azure Blob Storage API:
+
+```json
+"sync": {
+  "bucket": "az://CONTAINER_NAME/DIRECTORY_NAME",
+  "access_key": "STORAGE_ACCOUNT_NAME",
+  "secret_key": "STORAGE_ACCOUNT_KEY",
+  "start_from_checkpoint": "latest"
+}
+```
+
+- `access_key` is the name of the storage account. It is required.
+- `secret_key` is a shared key of the storage account. **Omit** it to load
+  credentials from the environment instead:
+  - If the environment of the pipeline has `RCLONE_AZUREBLOB_KEY`, Feldera
+    uses that shared key.
+  - If not, Feldera uses an identity, for example the
+    [Workload Identity](https://learn.microsoft.com/en-us/azure/aks/workload-identity-overview)
+    of the pipeline's Kubernetes service account on AKS, or a managed identity.
+- The container must exist. Feldera does not create it.
+- Do not put a key or a shared access signature (SAS) in `flags`. Feldera does
+  not pass `flags` when it lists the container, so the credential has no
+  effect there.
+- `provider` and `region` are ignored.
+
+An identity from the environment needs these roles:
+
+- `Storage Blob Data Contributor` on the container of `bucket`: checkpoints
+  are listed, read, written, and deleted when retention removes old ones.
+- `Storage Blob Data Reader` on the container of `read_bucket`, if configured.
+
 ## IRSA
 
 To use **IRSA** (IAM Roles for Service Accounts), **omit** the `access_key`
@@ -246,11 +343,11 @@ and `secret_key` fields. This loads credentials from the environment.
 ## Automatic checkpoint synchronization
 
 Feldera can automatically synchronize checkpoints to the configured object store
-at regular intervals by setting the `push_interval` field in the `sync`
+at regular intervals by setting the `checkpoint_push_interval` field in the `sync`
 configuration.
 
 When enabled, Feldera periodically pushes the latest local checkpoint to the
-object store every `push_interval` seconds after the previous sync operation
+object store every `checkpoint_push_interval` after the previous sync operation
 completes.
 
 Automatic sync is **disabled by default**.
@@ -261,8 +358,8 @@ The status of the most recent automatic sync operation can be queried with:
 curl 'http://localhost/v0/pipelines/{PIPELINE_NAME}/checkpoint/sync_status' | jq '.periodic'
 ```
 
-It is recommended to set `push_interval` greater than
-`fault_tolerance.checkpoint_interval_secs` to avoid syncing more frequently
+It is recommended to set `checkpoint_push_interval` greater than
+`fault_tolerance.checkpoint_interval` to avoid syncing more frequently
 than checkpoints are created.
 
 ### Trigger conditions
@@ -270,7 +367,7 @@ than checkpoints are created.
 An automatic checkpoint synchronization is triggered only when all of the
 following conditions are met:
 
-- The configured `push_interval` has elapsed.
+- The configured `checkpoint_push_interval` has elapsed.
 - No checkpoint sync is currently in progress.
 - Checkpoint sync has not been manually requested.
 - A valid checkpoint exists.
@@ -317,13 +414,13 @@ curl 'http://localhost/v0/pipelines/{PIPELINE_NAME}/checkpoint/sync_status'
 | ---------- | ---------------- | ----------------------------------------------------------------------------------------------------------- |
 | `success`  | `uuid \| null`   | UUID of the most recently successful manually triggered checkpoint sync (`POST /checkpoint/sync`).          |
 | `failure`  | `object \| null` | Details of the most recently failed manually triggered checkpoint sync. Contains `uuid` and `error` fields. |
-| `periodic` | `uuid \| null`   | UUID of the most recently successful automatic periodic checkpoint sync (configured via `push_interval`).   |
+| `periodic` | `uuid \| null`   | UUID of the most recently successful automatic periodic checkpoint sync (configured via `checkpoint_push_interval`).   |
 | `running`  | `uuid[]`         | UUIDs of the checkpoint syncs running right now.  Empty when none is in progress.                           |
 
 `success` and `periodic` track different sync mechanisms:
 
 - `success` is updated only by manual syncs triggered via `POST /checkpoint/sync`.
-- `periodic` is updated only by automatic syncs configured via `push_interval`.
+- `periodic` is updated only by automatic syncs configured via `checkpoint_push_interval`.
 
 `success`, `failure` and `periodic` are sticky: each keeps naming the last sync
 to reach that outcome, long after it finished.  `running` is the field that says
@@ -448,6 +545,29 @@ To poll status yourself instead, use `sync_checkpoint_response()`, or
 `checkpoint_response()` for a local checkpoint. Only these return the
 `incarnation_uuid` that the later status check needs; `sync_checkpoint()` and
 `checkpoint()` return just the UUID or sequence number.
+
+## Garbage collection
+
+After each successful push, a single-host pipeline deletes from `bucket` the
+checkpoints that retention no longer keeps: those older than `min_retention`,
+beyond the newest `retention_min_count`. With them go the batch files that no
+remaining checkpoint needs.
+
+The garbage collection works in passes, oldest checkpoint first. A pass takes
+expired checkpoints until their batch files exceed those of its oldest
+checkpoint by `gc_pass_new_files`, keeps every file that another checkpoint in
+the bucket needs, and deletes the rest in `rclone delete` runs of at most
+`gc_files_per_delete` files. No pass starts after `gc_time_budget`. The next
+push waits for the garbage collection, so the garbage collection of many
+expired checkpoints, for example after `min_retention` was lowered, spreads
+over several pushes. The checkpoints that it leaves for a later push can still
+be restored, except one whose list of files the garbage collection cannot
+read: nothing keeps that checkpoint's files. Each push can make another
+checkpoint expire, so with a small `gc_time_budget`, such as `0s`, a backlog
+shrinks only if a pass removes more than one checkpoint.
+
+Multihost pipelines have no garbage collection yet; see
+[Limitations](#limitations).
 
 ## Multihost pipelines
 

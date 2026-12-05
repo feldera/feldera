@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Select } from 'common-ui'
+  import { switchTenant } from '#lib/compositions/switchTenant.ts'
   import { page } from '$app/state'
-  import { switchTenant } from '$lib/compositions/switchTenant'
 
   let { class: className = '' }: { class?: string } = $props()
 
@@ -34,17 +34,13 @@
   <label class="label {className}">
     <span class="text-left">Tenant:</span>
     {#if memberships.length > 1}
-      <Select
-        value={feldera.tenantId}
-        onchange={(e) => switchTenant(e.currentTarget.value)}
-        class="text-base"
-      >
+      <Select value={feldera.tenantId} onchange={(e) => switchTenant(e.currentTarget.value)}>
         {#each memberships as membership (membership.tenantId)}
           <option value={membership.tenantId}>{membership.name}</option>
         {/each}
       </Select>
     {:else}
-      <span class="text-base">{feldera.tenantName}</span>
+      <span>{feldera.tenantName}</span>
     {/if}
   </label>
 {/if}

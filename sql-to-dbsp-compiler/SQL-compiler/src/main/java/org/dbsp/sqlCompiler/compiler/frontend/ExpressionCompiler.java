@@ -35,6 +35,7 @@ import org.apache.calcite.rex.RexLambda;
 import org.apache.calcite.rex.RexLambdaRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexVisitorImpl;
 import org.apache.calcite.sql.SqlKind;
@@ -43,8 +44,8 @@ import org.apache.calcite.util.DateString;
 import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.apache.calcite.util.TimestampWithTimeZoneString;
-import org.dbsp.sqlCompiler.compiler.VariantMode;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.Documentation;
 import org.dbsp.sqlCompiler.compiler.ICompilerComponent;
 import org.dbsp.sqlCompiler.compiler.errors.BaseCompilerException;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
@@ -53,10 +54,12 @@ import org.dbsp.sqlCompiler.compiler.errors.SourcePosition;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
-import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ExternalFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ExternalFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.NonBmpLiterals;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.WarnFloatingPointEquality;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.Scopes;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBaseTupleExpression;
@@ -112,7 +115,6 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDate;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeFP;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeKeyword;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTime;
-import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestampTz;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVariant;
 import org.dbsp.sqlCompiler.ir.type.primitive.IHasPrecision;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeMap;
@@ -137,13 +139,13 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Logger;
+import org.dbsp.util.Utf8String;
 import org.dbsp.util.Utilities;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Point;
 
 import javax.annotation.Nullable;
 import java.math.BigDecimal;
-import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -163,6 +165,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             "CURRENT_DATE", "CAST(NOW() AS DATE)",
             "CURRENT_TIME", "CAST(NOW() AS TIME)",
             "LOCALTIME", "CAST(NOW() AS TIME)");
+    public static final Documentation.Link QUANTIFIED_ARRAY_DOCUMENTATION =
+            new Documentation.Link("sql/unsupported-operations", "quantified-comparisons-with-arrays");
 
     private final TypeCompiler typeCompiler;
     @Nullable
@@ -173,6 +177,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
     /** Context in which the rex nodes are defined */
     @Nullable
     protected final RelNode context;
+    /** Variables of the enclosing lambdas, keyed by the SQL name of the lambda parameter */
+    private final Scopes<String, DBSPVariablePath> lambdaParameters;
 
     public ExpressionCompiler(@Nullable RelNode context,
                               @Nullable DBSPVariablePath inputRow, DBSPCompiler compiler) {
@@ -201,6 +207,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         this.rexBuilder = compiler.sqlToRelCompiler.getRexBuilder();
         this.compiler = compiler;
         this.typeCompiler = compiler.getTypeCompiler();
+        this.lambdaParameters = new Scopes<>();
         if (inputRow != null &&
                 !inputRow.getType().is(DBSPTypeRef.class))
             throw new InternalCompilerError("Expected a reference type for row", inputRow.getNode());
@@ -295,6 +302,13 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         return this.inputRow.deref();
     }
 
+    /** The Calcite optimizer must remove all subqueries */
+    @Override
+    public DBSPExpression visitSubQuery(RexSubQuery subQuery) {
+        CalciteObject node = CalciteObject.create(this.context, subQuery);
+        throw new InternalCompilerError("Subquery was not removed by the optimizer", node);
+    }
+
     @Override
     public DBSPExpression visitLiteral(RexLiteral literal) {
         CalciteObject node = CalciteObject.create(this.context, literal);
@@ -318,10 +332,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 case REAL:
                     return new DBSPRealLiteral(Objects.requireNonNull(literal.getValueAs(Float.class)));
                 case STRING:
-                    String str = literal.getValueAs(String.class);
-                    RelDataType litType = literal.getType();
-                    Charset charset = litType.getCharset();
-                    return new DBSPStringLiteral(Objects.requireNonNull(str), Objects.requireNonNull(charset), type);
+                    String str = Objects.requireNonNull(literal.getValueAs(String.class));
+                    return new DBSPStringLiteral(CalciteObject.EMPTY, type, Utf8String.fromJava(str));
                 case BOOL:
                     return new DBSPBoolLiteral(Objects.requireNonNull(literal.getValueAs(Boolean.class)));
                 case DECIMAL:
@@ -425,9 +437,16 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         if (opcode == DBSPOpcode.CONCAT) return false;
         if (opcode == DBSPOpcode.SUB && left.is(IsDateType.class) && right.is(IsDateType.class))
             return true;
-        if (left.is(DBSPTypeTimestampTz.class) || right.is(DBSPTypeTimestampTz.class))
-            // This is illegal, will report an error later
-            return false;
+        if (opcode.isComparison()) {
+            // A comparison with a date or time value needs a common type
+            if (left.is(IsDateType.class) || right.is(IsDateType.class))
+                return true;
+            // A comparison between a string and an interval needs a common type;
+            // intervals with different units are compared without casts
+            if (left.is(DBSPTypeString.class) && right.is(IsIntervalType.class) ||
+                    left.is(IsIntervalType.class) && right.is(DBSPTypeString.class))
+                return true;
+        }
         // Dates can be mixed with interval types in a binary operation
         if (left.is(IsTimeRelatedType.class)) return false;
         if (right.is(IsTimeRelatedType.class)) return false;
@@ -518,11 +537,11 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 commonBase = typeWithNull;
                 expressionResultType = commonBase;
             }
-            if (opcode.isComparison()) {
-                expressionResultType = DBSPTypeBool.create(anyNull);
-            } else if (opcode == DBSPOpcode.IS_DISTINCT)
+            if (opcode == DBSPOpcode.IS_DISTINCT)
                 // Never null
                 expressionResultType = DBSPTypeBool.create(false);
+            else if (opcode.isComparison())
+                expressionResultType = DBSPTypeBool.create(anyNull);
             if (commonBase.is(DBSPTypeNull.class)) {
                 // Result is always NULL - evaluate to the NULL literal directly
                 return DBSPLiteral.none(type);
@@ -543,12 +562,6 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             if (leftType.is(DBSPTypeNull.class) || rightType.is(DBSPTypeNull.class)) {
                 // Result is always NULL - evaluate to the NULL literal directly
                 return DBSPLiteral.none(type);
-            }
-            if (opcode.isComparison() &&
-                    ((leftType.is(DBSPTypeTimestampTz.class) && !rightType.is(DBSPTypeTimestampTz.class)) ||
-                     (!leftType.is(DBSPTypeTimestampTz.class) && rightType.is(DBSPTypeTimestampTz.class)))) {
-                throw new CompilationError("Operation " + opcode + " between " + leftType.asSqlString() +
-                        " and " + rightType.asSqlString() + " not supported", node);
             }
             if (opcode == DBSPOpcode.MUL || opcode == DBSPOpcode.DIV || opcode == DBSPOpcode.DIV_INTERVAL_NULL) {
                 // Multiplication between an interval and a numeric value.
@@ -586,7 +599,11 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         right = right.cast(node, new DBSPTypeDouble(rightType.getNode(), rightType.mayBeNull),
                                 DBSPCastExpression.CastType.SqlUnsafe);
                     }
-                    return new DBSPBinaryExpression(node, type, opcode, left, right);
+                    // The result has the type of the interval: compute it in the finest type and cast it,
+                    // which truncates it toward zero to the last field of the type
+                    DBSPType finest = type.to(IsIntervalType.class).finestType();
+                    DBSPExpression result = new DBSPBinaryExpression(node, finest, opcode, left, right);
+                    return result.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
                 }
             }
             if (opcode == DBSPOpcode.SUB || opcode == DBSPOpcode.ADD) {
@@ -621,13 +638,11 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             else
                 throw new UnsupportedException("Operation " + opcode + " on " +
                         left.getType().asSqlString() + " and " + right.getType().asSqlString(), node);
-            if (opcode.isComparison()) {
-                expressionResultType = DBSPTypeBool.create(anyNull);
-            }
-            if (opcode == DBSPOpcode.IS_DISTINCT) {
+            if (opcode == DBSPOpcode.IS_DISTINCT)
                 // Never null
                 expressionResultType = DBSPTypeBool.create(false);
-            }
+            else if (opcode.isComparison())
+                expressionResultType = DBSPTypeBool.create(anyNull);
         }
         DBSPExpression call = new DBSPBinaryExpression(node, expressionResultType, opcode, left, right);
         return call.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
@@ -786,13 +801,19 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
      * @param  expectedArgCount A list containing all known possible argument counts.
      */
     static DBSPExpression compileStrictFunction(
-            boolean adjustNullability, RexCall call, CalciteObject node, DBSPType resultType,
+            boolean adjustNullability, String baseName, CalciteObject node, DBSPType resultType,
             List<DBSPExpression> ops, Integer... expectedArgCount) {
         for (DBSPExpression op: ops) {
             if (op.is(DBSPLiteral.class) && op.to(DBSPLiteral.class).isNull())
                 return resultType.none();
         }
-        return compileFunction(adjustNullability, call, node, resultType, ops, expectedArgCount);
+        return compileFunction(adjustNullability, baseName, node, resultType, ops, expectedArgCount);
+    }
+
+    static DBSPExpression compileStrictFunction(
+            boolean adjustNullability, RexCall call, CalciteObject node, DBSPType resultType,
+            List<DBSPExpression> ops, Integer... expectedArgCount) {
+        return compileStrictFunction(adjustNullability, getCallName(call), node, resultType, ops, expectedArgCount);
     }
 
     static DBSPExpression compileStrictFunction(
@@ -865,7 +886,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         if (arg.getType().sameType(DBSPTypeKeyword.INSTANCE))
             return;
         if (arg.is(DBSPStringLiteral.class)) {
-            ops.set(argument, new DBSPKeywordLiteral(node, Objects.requireNonNull(arg.to(DBSPStringLiteral.class).value)));
+            Utf8String keyword = Objects.requireNonNull(arg.to(DBSPStringLiteral.class).value);
+            ops.set(argument, new DBSPKeywordLiteral(node, keyword.toJavaString()));
             return;
         }
         throw new CompilationError("Unknown keyword", node);
@@ -940,11 +962,28 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         operandCount + " arguments is unknown", node);
     }
 
+    /** Warn if {@code arg} is a constant pattern that the Rust regex crate rejects for sure;
+     * the warning points at {@code call}, since literals carry no source position */
+    void checkRegexLiteral(CalciteObject call, DBSPExpression arg) {
+        if (!arg.is(DBSPStringLiteral.class))
+            return;
+        Utf8String value = arg.to(DBSPStringLiteral.class).value;
+        if (value == null)
+            return;
+        String pattern = value.toJavaString();
+        String construct = RustRegexChecker.unsupportedConstruct(pattern);
+        if (construct != null)
+            this.compiler.reportWarning(call.getPositionRange(), RustRegexChecker.WARNING,
+                    RustRegexChecker.message(pattern, construct));
+    }
+
+    /** Parse the regular expression {@code arg} of {@code call} */
     @Nullable
-    DBSPExpression makeRegex(DBSPExpression arg) {
+    DBSPExpression makeRegex(CalciteObject call, DBSPExpression arg) {
+        this.checkRegexLiteral(call, arg);
         DBSPType argType = arg.getType();
         if (!argType.is(DBSPTypeString.class)) {
-            this.compiler.reportWarning(arg.getSourcePosition(),
+            this.compiler.reportWarning(argumentPosition(call, arg),
                     "Suspicious argument",
                     "Regular expression argument expression should have type CHAR, but it has type " + argType.asSqlString());
             arg = arg.cast(arg.getNode(), DBSPTypeString.varchar(arg.getType().mayBeNull),
@@ -957,10 +996,10 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
     }
 
     @Nullable
-    DBSPExpression makeTimezone(DBSPExpression arg) {
+    DBSPExpression makeTimezone(CalciteObject call, DBSPExpression arg) {
         DBSPType argType = arg.getType();
         if (!argType.is(DBSPTypeString.class)) {
-            this.compiler.reportWarning(arg.getSourcePosition(),
+            this.compiler.reportWarning(argumentPosition(call, arg),
                     "Suspicious argument",
                     "Timezone expression should have type CHAR, but it has type " + argType.asSqlString());
             arg = arg.cast(arg.getNode(), DBSPTypeString.varchar(arg.getType().mayBeNull),
@@ -1028,28 +1067,38 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         return false;
     }
 
+    /** The position of an argument of a call, or the position of the whole call
+     * when the argument has none, e.g., a folded constant. */
+    static SourcePositionRange argumentPosition(CalciteObject call, DBSPExpression argument) {
+        SourcePositionRange position = argument.getSourcePosition();
+        if (position.isValid())
+            return position;
+        return call.getPositionRange();
+    }
+
     @SuppressWarnings("SameParameterValue")
-    void checkFormatArg(List<DBSPExpression> args, int formatPosition) {
+    void checkFormatArg(CalciteObject call, List<DBSPExpression> args, int formatPosition) {
         if (formatPosition >= args.size())
             return;
         DBSPExpression formatArg = args.get(formatPosition);
+        SourcePositionRange formatArgPosition = argumentPosition(call, formatArg);
         DBSPType formatArgType = formatArg.getType();
         if (!formatArgType.is(DBSPTypeString.class)) {
-            this.compiler.reportWarning(formatArg.getSourcePosition(),
+            this.compiler.reportWarning(formatArgPosition,
                     "Suspicious argument",
                     "Format argument is expected to be a string, but the type is " + formatArgType.asSqlString());
             return;
         }
         if (formatArg.is(DBSPStringLiteral.class)) {
-            String str = formatArg.to(DBSPStringLiteral.class).value;
+            Utf8String str = formatArg.to(DBSPStringLiteral.class).value;
             if (str == null) {
-                this.compiler.reportWarning(formatArg.getSourcePosition(),
+                this.compiler.reportWarning(formatArgPosition,
                         "Suspicious argument",
                         "Format argument is NULL.");
                 return;
             }
-            if (!str.contains("%")) {
-                this.compiler.reportWarning(formatArg.getSourcePosition(),
+            if (!str.toJavaString().contains("%")) {
+                this.compiler.reportWarning(formatArgPosition,
                         "Suspicious argument",
                         "Format argument does not look like a format string.");
                 return;
@@ -1058,7 +1107,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             // This may be a sign that the format string is
             DBSPCastExpression cast = formatArg.to(DBSPCastExpression.class);
             if (!cast.source.getType().is(DBSPTypeString.class)) {
-                this.compiler.reportWarning(formatArg.getSourcePosition(),
+                this.compiler.reportWarning(formatArgPosition,
                         "Suspicious argument",
                         "Format argument does not look like a format string.");
                 return;
@@ -1067,9 +1116,9 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         if (args.size() == 2) {
             DBSPExpression otherArg = args.get(1 - formatPosition);
             if (otherArg.is(DBSPStringLiteral.class)) {
-                String strData = otherArg.to(DBSPStringLiteral.class).value;
-                if (strData != null && strData.contains("%")) {
-                    this.compiler.reportWarning(otherArg.getSourcePosition(),
+                Utf8String strData = otherArg.to(DBSPStringLiteral.class).value;
+                if (strData != null && strData.toJavaString().contains("%")) {
+                    this.compiler.reportWarning(argumentPosition(call, otherArg),
                             "Suspicious argument",
                             "Are the two arguments swapped?");
                 }
@@ -1092,6 +1141,10 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 .append(" ")
                 .appendSupplier(() -> finalCall.getType().toString());
         List<DBSPExpression> ops = Linq.map(call.operands, e -> e.accept(this));
+        if (call.op == NonBmpLiterals.Wrapper.INSTANCE) {
+            DBSPStringLiteral literal = ops.get(0).to(DBSPStringLiteral.class);
+            return new DBSPStringLiteral(node, type, literal.value);
+        }
         String operationName = call.op.kind.sql;
         switch (call.op.kind) {
             case CHECKED_TIMES:
@@ -1347,7 +1400,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                             return result;
                         return result.castToNullable();
                     }
-                    case "numeric_inc", "sign", "md5": {
+                    case "sign", "md5": {
                         DBSPExpression expr = this.strictnessCheck(ops, type);
                         if (expr != null)
                             return expr;
@@ -1471,6 +1524,17 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         this.ensureInteger(node, ops, 2);
                         return compileFunction(call, node, type, ops, 3);
                     }
+                    case "lpad":
+                    case "rpad": {
+                        validateArgCount(node, opName, ops.size(), 2, 3);
+                        if (ops.size() == 2)
+                            // The default fill is a space
+                            ops.add(new DBSPStringLiteral(" "));
+                        this.ensureString(ops, 0);
+                        this.ensureInteger(node, ops, 1);
+                        this.ensureString(ops, 2);
+                        return compileFunction(call, node, type, ops, 3);
+                    }
                     case "overlay": {
                         validateArgCount(node, opName, ops.size(), 3, 4);
                         String module_prefix = "";
@@ -1522,13 +1586,11 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         else
                             throw new UnimplementedException("Support for operation/function " +
                                     Utilities.singleQuote(opName) + " on type " +
-                                    arg0Type.asSqlString() + " not yet implemented", 1265, node);
+                                    arg0Type.asSqlString() + " not yet implemented", node);
                         if (arg0Type.mayBeNull)
                             name += "N";
                         return new DBSPApplyExpression(node, name, type, op0);
                     }
-                    case "writelog":
-                        return new DBSPApplyExpression(node, opName, type, ops.get(0), ops.get(1));
                     case "repeat": {
                         validateArgCount(node, opName, ops.size(), 2);
                         if (ops.get(0).getType().code == BYTES) {
@@ -1545,7 +1607,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     case "format_date":
                     case "format_timestamp":
                     case "format_time": {
-                        this.checkFormatArg(ops, 0);
+                        this.checkFormatArg(node, ops, 0);
                         return compileFunction(call, node, type, ops, 2);
                     }
                     case "bround": {
@@ -1616,7 +1678,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     }
                     case "variantnull":
                         return compileFunction(
-                                VariantMode.isEnabled() ? "variantnull_fv" : "variantnull",
+                                DBSPTypeVariant.legacyRepresentation() ? "variantnull" : "variantnull_fv",
                                 node, type, ops, 0);
                     case "now":
                     case "connector_metadata":
@@ -1629,19 +1691,19 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     }
                     case "typeof":
                         return compileFunction(
-                                VariantMode.isEnabled() ? "typeof_fv" : "typeof",
+                                DBSPTypeVariant.legacyRepresentation() ? "typeof" : "typeof_fv",
                                 node, type, ops, 1);
                     case "to_int":
                         return compileFunction(call, node, type, ops, 1);
-                    case "parse_json": {
+                    case "parse_json":
+                    case "try_parse_json": {
                         DBSPExpression expr = this.strictnessCheck(ops, type);
                         if (expr != null)
                             return expr;
                         // The argument is a string, so the polymorphic suffix
                         // cannot distinguish the variant representation.
-                        return compilePolymorphicFunction(false,
-                                VariantMode.isEnabled() ? "parse_json_fv" : "parse_json",
-                                node, type, ops, 1);
+                        String baseName = DBSPTypeVariant.legacyRepresentation() ? opName : opName + "_fv";
+                        return compilePolymorphicFunction(false, baseName, node, type, ops, 1);
                     }
                     case "to_json":
                     case "json_each_bigint":
@@ -1681,14 +1743,14 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                             if (i != 1)
                                 this.ensureString(ops, i);
                         }
-                        ops.set(1, this.makeRegex(ops.get(1)));
+                        ops.set(1, this.makeRegex(node, ops.get(1)));
                         return compileStrictFunction(call, node, type, ops, 2, 3);
                     }
                     case "parse_date":
                     case "parse_time":
                     case "parse_timestamp": {
                         validateArgCount(node, operationName, ops.size(), 2);
-                        this.checkFormatArg(ops, 0);
+                        this.checkFormatArg(node, ops, 0);
                         ensureString(ops, 0);
                         ensureString(ops, 1);
                         // Returns NULL for a non-NULL string that does not match the format
@@ -1836,7 +1898,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         // The base name switches with the variant representation,
                         // like typeof.  The result is nullable regardless of the
                         // argument: a dropped non-map variant produces NULL
-                        String method = (VariantMode.isEnabled() ? opName + "_fv" : opName) +
+                        String method = (DBSPTypeVariant.legacyRepresentation() ? opName : opName + "_fv") +
                                 ops.get(0).getType().nullableUnderlineSuffix();
                         return new DBSPApplyExpression(node, method, type, ops.get(0), ops.get(1));
                     }
@@ -1852,14 +1914,14 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                             converted = mapper.body
                                     .cast(node, variant, DBSPCastExpression.CastType.SqlUnsafe)
                                     .closure(mapper.parameters);
-                        String method = (VariantMode.isEnabled() ? opName + "_fv" : opName) +
+                        String method = (DBSPTypeVariant.legacyRepresentation() ? opName : opName + "_fv") +
                                 ops.get(0).getType().nullableUnderlineSuffix();
                         return new DBSPApplyExpression(node, method, type, ops.get(0), converted);
                     }
                     case "convert_timezone": {
                         validateArgCount(node, operationName, ops.size(), 3);
-                        ops.set(0, this.makeTimezone(ops.get(0)));
-                        ops.set(1, this.makeTimezone(ops.get(1)));
+                        ops.set(0, this.makeTimezone(node, ops.get(0)));
+                        ops.set(1, this.makeTimezone(node, ops.get(1)));
                         // Returns NULL for a non-NULL timestamp that is out of range
                         return compileStrictFunction(false, call, node, type, ops, 3);
                     }
@@ -1929,7 +1991,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     case "dayofweek" -> this.handleExtract(call, type, "dow", ops);
                     case "dayofmonth" -> this.handleExtract(call, type, "day", ops);
                     default -> throw new UnimplementedException("Support for operation/function " +
-                            Utilities.singleQuote(opName) + " not yet implemented", 1265, node);
+                            Utilities.singleQuote(opName) + " not yet implemented", node);
                 };
             }
             case EXTRACT: {
@@ -1943,18 +2005,22 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 validateArgCount(node, operationName, ops.size(), 2);
                 // Calcite does not enforce the type of the arguments, why?
                 this.ensureString(ops, 0);
-                ops.set(1, this.makeRegex(ops.get(1)));
+                ops.set(1, this.makeRegex(node, ops.get(1)));
                 return compileFunction(call, node, type, ops, 2);
             }
-            case POSITION: {
+            case POSITION:
+            case STARTS_WITH:
+            case ENDS_WITH: {
+                // Also called for STARTSWITH and ENDSWITH
                 validateArgCount(node, operationName, ops.size(), 2);
                 String module_prefix = "";
-                if (ops.get(0).type.is(DBSPTypeBinary.class)) {
+                if (Linq.any(ops, op -> op.type.is(DBSPTypeBinary.class))) {
                     module_prefix = "binary_";
                 } else {
                     this.ensureString(ops, 0);
+                    this.ensureString(ops, 1);
                 }
-                return compileFunction(module_prefix + getCallName(call), node, type, ops, 2);
+                return compileStrictFunction(true, module_prefix + getCallName(call), node, type, ops, 2);
             }
             case ARRAY_JOIN:
             case ARRAY_TO_STRING: {
@@ -2026,7 +2092,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                             String key = "";
                             if (ki.is(DBSPLiteral.class))
                                 key = ": " + ki.to(DBSPLiteral.class).toSqlString();
-                            this.compiler.reportWarning(ki.getSourcePosition(), "Duplicate MAP key",
+                            this.compiler.reportWarning(argumentPosition(node, ki), "Duplicate MAP key",
                                     "MAP constructor contains two identical keys" + key);
                         }
                     }
@@ -2063,7 +2129,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     Utilities.enforce(index.is(DBSPStringLiteral.class));
                     DBSPStringLiteral lit = index.to(DBSPStringLiteral.class);
                     Utilities.enforce(lit.value != null);
-                    String fieldName = lit.value;
+                    String fieldName = lit.value.toJavaString();
                     Utilities.enforce(tuple.originalStruct != null);
                     DBSPTypeStruct.Field field = tuple.originalStruct.getField(
                             new ProgramIdentifier(fieldName));
@@ -2267,14 +2333,30 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     return this.warnAlwaysNull(node, type);
                 }
 
+                // The key and the map's keys can differ inside, such as an INT ARRAY against
+                // INT NOT NULL ARRAY keys; both are compared in a common type
+                DBSPType argKeyType = arg1.type.withMayBeNull(keyType.mayBeNull);
+                if (!keyType.sameType(argKeyType)) {
+                    keyType = TypeCompiler.reduceType(node, keyType, argKeyType,
+                            "Cannot find common type between key and map", true);
+                    arg0 = arg0.cast(node, new DBSPTypeMap(keyType, map.getValueType(), arg0.type.mayBeNull),
+                            DBSPCastExpression.CastType.SqlUnsafe);
+                    arg1 = arg1.cast(node, keyType.withMayBeNull(arg1.type.mayBeNull),
+                            DBSPCastExpression.CastType.SqlUnsafe);
+                }
+
                 String method = getArrayOrMapCallName(call, arg0, arg1);
+                // Calcite's result is nullable if a ROW key has a nullable field,
+                // but the Rust function returns NULL only for a NULL map or key
+                DBSPType resultType = type.withMayBeNull(arg0.type.mayBeNull || arg1.type.mayBeNull);
                 // the rust code has signature: (Vec<T>, T)
                 // so if elements of the vector are nullable and T is an Option type
                 // therefore we need to wrap arg1 in Some
                 if (keyType.mayBeNull) {
                     arg1 = new DBSPApplyExpression(arg1.getNode(), "Some", arg1.type.withMayBeNull(true), arg1);
                 }
-                return new DBSPApplyExpression(node, method, type, arg0, arg1);
+                DBSPExpression exp = new DBSPApplyExpression(node, method, resultType, arg0, arg1);
+                return exp.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
             }
             case ARRAY_DISTINCT: {
                 DBSPExpression arg0 = ops.get(0);
@@ -2337,6 +2419,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 }
                 return new DBSPTupleExpression(node, tuple, converted);
             }
+            // NVL and its alias IFNULL are COALESCE with two operands
+            case NVL:
             case COALESCE: {
                 if (ops.isEmpty()) {
                     throw new CompilationError(
@@ -2350,25 +2434,27 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                                 "COALESCE of all-NULL values returning non-nullable result", node);
                     return type.none();
                 }
-                DBSPExpression last = ops.get(ops.size() - 1).cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
-                for (int i = 1; i < ops.size(); i++) {
-                    int index = ops.size() - i - 1;
-                    final DBSPExpression op = ops.get(index);
-                    final DBSPExpression castOp;
-                    if (op.getType().sameTypeIgnoringNullability(type) &&
-                            op.getType().mayBeNull && !type.mayBeNull) {
-                        castOp = op.neverFailsUnwrap(node);
-                    } else {
-                        castOp = op.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
-                    }
-                    last = new DBSPIfExpression(node, op.is_null(), last, castOp);
+                // Operands after the first non-nullable operand are never evaluated
+                int last = 0;
+                while (last < ops.size() - 1 && ops.get(last).getType().mayBeNull)
+                    last++;
+                if (last == 0)
+                    return ops.get(0).cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
+                // A chain of binary COALESCE expressions on nullable operands, nested to the right
+                DBSPType nullableType = type.withMayBeNull(true);
+                DBSPExpression result = ops.get(last).cast(node, nullableType, DBSPCastExpression.CastType.SqlUnsafe);
+                for (int i = last - 1; i >= 0; i--) {
+                    DBSPExpression op = ops.get(i).cast(node, nullableType, DBSPCastExpression.CastType.SqlUnsafe);
+                    result = new DBSPBinaryExpression(node, nullableType, DBSPOpcode.COALESCE, op, result);
                 }
-                return last;
+                if (!type.mayBeNull)
+                    result = result.neverFailsUnwrap(node);
+                return result;
             }
             case TIMESTAMP_ADD:
                 throw new UnimplementedException("Function " + Utilities.singleQuote(call.getOperator().toString())
-                        + " not yet implemented", 1265,
-                        "Perhaps you can use DATE_ADD or addition between a date and an interval?", node);
+                        + " not yet implemented" + System.lineSeparator()
+                        + "Perhaps you can use DATE_ADD or addition between a date and an interval?", node);
             case NULLIF: {
                 // The return type is the type of arg0, but the comparison may introduce casts
                 validateArgCount(node, operationName, ops.size(), 2);
@@ -2449,10 +2535,15 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 }
                 return current;
             }
+            case SOME:
+            case ALL:
+                // Sub-query, VALUES, and list operands never get here, so the operand is an array
+                throw new UnsupportedException("Comparisons with SOME, ANY, or ALL over an array are not supported.\n" +
+                        QUANTIFIED_ARRAY_DOCUMENTATION.citation(), node.getPositionRange());
             case DOT:
             default:
                 throw new UnimplementedException("Function " + Utilities.singleQuote(call.getOperator().toString())
-                        + " not yet implemented", 1265, node);
+                        + " not yet implemented", node);
         }
     }
 
@@ -2496,9 +2587,9 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
 
     @Override
     public DBSPExpression visitLambdaRef(RexLambdaRef variable) {
-        CalciteObject node = CalciteObject.create(this.context, variable);
-        DBSPType type = this.typeCompiler.convertType(node.getPositionRange(), variable.getType(), false);
-        return new DBSPVariablePath(variable.getName(), type.ref()).deref().applyCloneIfNeeded();
+        DBSPVariablePath var = this.lambdaParameters.get(variable.getName());
+        Utilities.enforce(var != null, () -> "Unbound lambda parameter " + variable.getName());
+        return var.deref().applyCloneIfNeeded();
     }
 
     @Override
@@ -2507,12 +2598,16 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         var params = lambda.getParameters();
         DBSPParameter[] converted = new DBSPParameter[params.size()];
         int index = 0;
+        // Fresh names: a lambda parameter may have the name of a variable of an enclosing scope
+        this.lambdaParameters.newContext();
         for (var param: params) {
             DBSPType type = this.typeCompiler.convertType(node.getPositionRange(), param.getType(), false);
-            DBSPParameter var = new DBSPParameter(param.getName(), type.ref());
-            converted[index++] = var;
+            DBSPVariablePath var = type.ref().var(node);
+            this.lambdaParameters.substitute(param.getName(), var);
+            converted[index++] = var.asParameter();
         }
         DBSPExpression body = lambda.getExpression().accept(this);
+        this.lambdaParameters.popContext();
         return body.closure(converted);
     }
 

@@ -23,6 +23,31 @@ sample Grafana dashboard for Feldera.
 [Monitoring and Profiling]: /tutorials/monitoring
 [Feldera template dashboard]: https://raw.githubusercontent.com/feldera/feldera/main/deploy/grafana_dashboard.json
 
+# Pipeline Status
+
+This metric reports the status of a pipeline, the same status that `GET
+/v0/pipelines/{name}` reports.  Unlike every other metric here, it is
+reported for pipelines that are not running.
+
+A pipeline reports one series per status, told apart by the `status`
+label: the series for the status the pipeline is currently in has value
+1, and the series for each of the remaining statuses has value 0.  A
+paused pipeline named `sales`, for example, reports:
+
+```
+pipeline_status{pipeline="pipeline-01234567-...",pipeline_name="sales",status="Paused"} 1
+pipeline_status{pipeline="pipeline-01234567-...",pipeline_name="sales",status="Running"} 0
+pipeline_status{pipeline="pipeline-01234567-...",pipeline_name="sales",status="Stopped"} 0
+# ...and 0 for every other status.
+```
+
+To alert on every pipeline that is not running, for example, use
+`pipeline_status{status="Running"} == 0`.
+
+| Name | Type | Description |
+| :--- | :--- | :---------- |
+| <a name='pipeline_status'>`pipeline_status`</a> |gauge | Whether the pipeline is in the status named by the status label: 1 if it is, 0 if it is not. |
+
 # Process Metrics
 
 These metrics report statistics for a running Feldera pipeline
@@ -68,21 +93,26 @@ which Feldera is built.
 
 | Name | Type | Description |
 | :--- | :--- | :---------- |
+| <a name='bloom_filter_memory_bytes'>`bloom_filter_memory_bytes`</a> |gauge | Bytes of Bloom filter modules held in memory, for all filters. This value does not include modules that open cursors still hold after an eviction. |
+| <a name='bloom_filter_storage_bytes'>`bloom_filter_storage_bytes`</a> |gauge | Bytes of Bloom filters in files on storage, with every module, for the batches that the pipeline holds open. Evictions and restores do not change this value. |
 | <a name='compaction_stall_duration_seconds'>`compaction_stall_duration_seconds`</a> |counter | Time in seconds a worker was stalled waiting for more merges to complete. |
 | <a name='dbsp_operator_checkpoint_latency_seconds'>`dbsp_operator_checkpoint_latency_seconds`</a> |histogram | The time that individual operator checkpoint operations delayed the pipeline, in seconds. (Because checkpoints run in parallel across workers, these will add up to more than `feldera_checkpoint_delay_seconds`.) |
 | <a name='dbsp_runtime_elapsed_seconds_total'>`dbsp_runtime_elapsed_seconds_total`</a> |counter | Time elapsed while the pipeline is executing a step, multiplied by the number of foreground and background threads, in seconds. |
 | <a name='dbsp_step_latency_seconds'>`dbsp_step_latency_seconds`</a> |histogram | Latency of DBSP steps over the last 60 seconds or 1000 steps, whichever is less, in seconds |
 | <a name='dbsp_steps_total'>`dbsp_steps_total`</a> |counter | Total number of DBSP steps executed. |
-| <a name='max_rss_bytes'>`max_rss_bytes`</a> |gauge | Configured maximum process RSS in bytes. A value of 0 means no limit is configured. |
+| <a name='max_rss_bytes'>`max_rss_bytes`</a> |gauge | Memory limit in bytes: the configured limit or the memory available to the process, whichever is smaller, minus memory reserved for other components. A value of 0 means there is no limit. |
 | <a name='memory_pressure'>`memory_pressure`</a> |gauge | Current memory pressure level in [0..3]: low=0, moderate=1, high=2, critical=3. |
 | <a name='memory_pressure_epoch'>`memory_pressure_epoch`</a> |gauge | Monotonic counter incremented whenever memory pressure transitions to high/critical. |
-| <a name='output_stall_seconds'>`output_stall_seconds`</a> |gauge | If the pipeline is currently stalled because one or more output connectors' output buffers were full, this is the time in seconds for which it has been stalled.<br/><br/>If the pipeline is not currently stalled, this is zero.<br/><br/>If this is nonzero, then the output connectors causing the stall can be identified by observing which values of `output_connector_queued_records` are greater than or equal to the configured maximum (which defaults to 1,000,000). |
+| <a name='output_stall_seconds'>`output_stall_seconds`</a> |gauge | If the pipeline is currently stalled because one or more output connectors' output buffers were full, this is the time in seconds for which it has been stalled.<br/><br/>If the pipeline is not currently stalled, this is zero.<br/><br/>If this is nonzero, then the output connectors causing the stall are among those whose `output_connector_queued_records` is greater than or equal to the configured maximum (which defaults to 1,000,000).  A connector stalls the pipeline only if these records are in two or more non-empty batches, so a connector over the maximum with one large batch does not cause a stall. |
 | <a name='output_stall_seconds_total'>`output_stall_seconds_total`</a> |counter | Time in seconds that the pipeline was stalled because one or more output connectors' output buffers were full.<br/><br/>This value is greater than or equal to `output_stall_seconds`. |
 
 ## Record Processing
 
 These metrics report overall counts of records as they pass through
-the pipeline.  They accumulate across checkpoint and resume.
+the pipeline.  `records_input_total` and `records_processed_total`
+accumulate across checkpoint and resume.  The other counters here
+start from zero when a pipeline resumes.  See [Statistics after a
+resume](/pipelines/fault-tolerance#statistics-after-a-resume).
 
 | Name | Type | Description |
 | :--- | :--- | :---------- |
@@ -121,8 +151,8 @@ to work with data larger than memory.
 | <a name='storage_read_latency_seconds'>`storage_read_latency_seconds`</a> |histogram | Read latency for storage blocks in seconds |
 | <a name='storage_sync_latency_seconds'>`storage_sync_latency_seconds`</a> |histogram | Latency in seconds of syncing one file to stable storage. |
 | <a name='storage_usage_bytes'>`storage_usage_bytes`</a> |gauge | The number of bytes of storage currently in use |
-| <a name='storage_write_block_bytes'>`storage_write_block_bytes`</a> |histogram | Sizes in bytes of blocks written to storage. |
-| <a name='storage_write_latency_seconds'>`storage_write_latency_seconds`</a> |histogram | Write latency for storage blocks in seconds |
+| <a name='storage_write_block_bytes'>`storage_write_block_bytes`</a> |histogram | Sizes in bytes of writes to storage, each of which carries one or more blocks. |
+| <a name='storage_write_latency_seconds'>`storage_write_latency_seconds`</a> |histogram | Latency in seconds of writes to storage, each of which carries one or more blocks. |
 
 ## Pipeline Status
 
@@ -141,7 +171,13 @@ the SQL program or automatically generated as `unnamed-<number>`,
 where `<number>` counts starting from 1 for the first connector for a
 given table.
 
-These metrics accumulate across checkpoint and resume.
+`input_connector_records_total`, `input_connector_bytes_total`,
+`input_connector_errors_transport_total` and
+`input_connector_errors_parse_total` accumulate across checkpoint and
+resume.
+Other metrics here, including connector-specific counters, start from
+zero when a pipeline resumes.  See [Statistics after a
+resume](/pipelines/fault-tolerance#statistics-after-a-resume).
 
 For byte counters, for some input connectors, such as columnar
 formats, bytes are difficult to attribute accurately to records, so
@@ -159,17 +195,19 @@ invisible to users unless a pause or checkpoint happens mid-batch.
 | <a name='input_connector_bytes_total'>`input_connector_bytes_total`</a> |counter | Total number of bytes received by an input connector. |
 | <a name='input_connector_completion_latency_seconds'>`input_connector_completion_latency_seconds`</a> |histogram | Time between when the connector receives new data and when the pipeline processes this data, computes output updates, and sends these updates to all output connectors, over the last 600 seconds or 10,000 samples. |
 | <a name='input_connector_delta_phase'>`input_connector_delta_phase`</a> |gauge | Current phase: 0=loading_snapshot, 1=follow/streaming, 2=completed. |
-| <a name='input_connector_delta_snapshot_completed_seconds'>`input_connector_delta_snapshot_completed_seconds`</a> |gauge | Unix epoch seconds when the snapshot phase finished (0 if not yet complete). |
-| <a name='input_connector_delta_snapshot_records_total'>`input_connector_delta_snapshot_records_total`</a> |counter | Total records loaded during the snapshot phase. |
+| <a name='input_connector_delta_snapshot_completed_seconds'>`input_connector_delta_snapshot_completed_seconds`</a> |gauge | Unix epoch seconds when this run finished reading the snapshot (0 if it has not, including after a resume past the snapshot). |
+| <a name='input_connector_delta_snapshot_records_total'>`input_connector_delta_snapshot_records_total`</a> |counter | Total records this run loaded from the snapshot (0 after a resume past the snapshot). |
 | <a name='input_connector_end_of_input'>`input_connector_end_of_input`</a> |gauge | Whether the input connector has reached end of input (1 for true, 0 for false). |
 | <a name='input_connector_errors_parse_total'>`input_connector_errors_parse_total`</a> |counter | Total number of errors encountered parsing records received by the input connector. |
 | <a name='input_connector_errors_transport_total'>`input_connector_errors_transport_total`</a> |counter | Total number of errors encountered by the input connector at the transport layer. |
 | <a name='input_connector_extra_memory_bytes'>`input_connector_extra_memory_bytes`</a> |gauge | Additional memory used by an input connector beyond that used for buffered records. |
 | <a name='input_connector_iceberg_last_ingested_sequence_number'>`input_connector_iceberg_last_ingested_sequence_number`</a> |gauge | Sequence number of the Iceberg snapshot ingested by this connector (-1 if none yet). |
-| <a name='input_connector_iceberg_phase'>`input_connector_iceberg_phase`</a> |gauge | Current phase: 0=loading_snapshot, 2=completed (1 reserved for follow mode). |
-| <a name='input_connector_iceberg_snapshot_completed_seconds'>`input_connector_iceberg_snapshot_completed_seconds`</a> |gauge | Unix epoch seconds when the snapshot phase finished (0 if not yet complete). |
-| <a name='input_connector_iceberg_snapshot_records_total'>`input_connector_iceberg_snapshot_records_total`</a> |counter | Total records loaded during the snapshot phase. |
+| <a name='input_connector_iceberg_phase'>`input_connector_iceberg_phase`</a> |gauge | Current phase: 0=loading_snapshot, 1=follow, 2=completed. |
+| <a name='input_connector_iceberg_snapshot_completed_seconds'>`input_connector_iceberg_snapshot_completed_seconds`</a> |gauge | Unix epoch seconds when this run finished reading the snapshot (0 if it has not, including after a resume past the snapshot). |
+| <a name='input_connector_iceberg_snapshot_records_total'>`input_connector_iceberg_snapshot_records_total`</a> |counter | Total records this run loaded from the snapshot (0 after a resume past the snapshot). |
 | <a name='input_connector_iceberg_snapshot_transaction_starts'>`input_connector_iceberg_snapshot_transaction_starts`</a> |counter | Number of Feldera snapshot transactions started by this connector. |
+| <a name='input_connector_latest_batch_bytes'>`input_connector_latest_batch_bytes`</a> |gauge | Number of bytes in the most recent non-empty batch that an input connector gave to the circuit. |
+| <a name='input_connector_latest_batch_records'>`input_connector_latest_batch_records`</a> |gauge | Number of records in the most recent non-empty batch that an input connector gave to the circuit. |
 | <a name='input_connector_processing_latency_seconds'>`input_connector_processing_latency_seconds`</a> |histogram | Time between when the connector receives new data and when the pipeline processes this data and computes output updates, over the last 600 seconds or 10,000 samples. |
 | <a name='input_connector_records_total'>`input_connector_records_total`</a> |counter | Total number of records received by an input connector. |
 | <a name='input_connector_running'>`input_connector_running`</a> |gauge | Whether the input connector is running (1) or paused by the user (0). |
@@ -182,13 +220,52 @@ the SQL program or automatically generated as `unnamed-<number>`,
 where `<number>` counts starting from 1 for the first connector for a
 given view.
 
-These metrics accumulate across checkpoint and resume.
+`output_connector_records_total`, `output_connector_bytes_total`,
+`output_connector_errors_transport_total` and
+`output_connector_errors_encode_total` accumulate across checkpoint and
+resume.
+Other metrics here, including connector-specific counters, start from
+zero when a pipeline resumes.  See [Statistics after a
+resume](/pipelines/fault-tolerance#statistics-after-a-resume).
+
+Some output connectors export metrics of their own in addition to these,
+under the same `endpoint` label, for example the
+[Kafka](/connectors/sinks/kafka#output-metrics) and
+[Delta Lake](/connectors/sinks/delta#metrics) output connectors. Each
+connector page documents them.
 
 | Name | Type | Description |
 | :--- | :--- | :---------- |
 | <a name='output_connector_batch_records_written'>`output_connector_batch_records_written`</a> |gauge | Number of records written so far in the current output batch. Non-zero while a batch write is in progress. Resets to 0 after the batch is committed. |
 | <a name='output_connector_buffered_records'>`output_connector_buffered_records`</a> |gauge | Number of records currently buffered by the output connector. |
 | <a name='output_connector_bytes_total'>`output_connector_bytes_total`</a> |counter | Total number of bytes of records sent by the output connector. |
+| <a name='output_connector_delta_merge_append_microseconds_total'>`output_connector_delta_merge_append_microseconds_total`</a> |counter | Time spent encoding new rows to parquet and streaming them out. |
+| <a name='output_connector_delta_merge_batch_walk_microseconds_total'>`output_connector_delta_merge_batch_walk_microseconds_total`</a> |counter | Time spent walking the batch: serializing each row and encoding each key. The one phase that follows the batch size rather than the table size. |
+| <a name='output_connector_delta_merge_bytes_written_total'>`output_connector_delta_merge_bytes_written_total`</a> |counter | Bytes written to object storage: new data files plus deletion vectors. |
+| <a name='output_connector_delta_merge_commit_microseconds_total'>`output_connector_delta_merge_commit_microseconds_total`</a> |counter | Time spent writing the commit to the Delta log. |
+| <a name='output_connector_delta_merge_compaction_failures_total'>`output_connector_delta_merge_compaction_failures_total`</a> |counter | Maintenance steps that failed. The table is left intact and the next step retries, but nothing was reclaimed by this one. |
+| <a name='output_connector_delta_merge_compaction_wait_microseconds_total'>`output_connector_delta_merge_compaction_wait_microseconds_total`</a> |counter | Time flushes waited for the compaction step that the commit before them started. Not part of the flush latency. |
+| <a name='output_connector_delta_merge_compactions_total'>`output_connector_delta_merge_compactions_total`</a> |counter | Maintenance steps the connector completed, when 'auto_compact' asks it to maintain the table. |
+| <a name='output_connector_delta_merge_deletion_vector_microseconds_total'>`output_connector_delta_merge_deletion_vector_microseconds_total`</a> |counter | Time spent reading, merging and writing deletion vectors. |
+| <a name='output_connector_delta_merge_files_appended_total'>`output_connector_delta_merge_files_appended_total`</a> |counter | Data files added to the target table. |
+| <a name='output_connector_delta_merge_files_dropped_total'>`output_connector_delta_merge_files_dropped_total`</a> |counter | Data files removed outright because every row in them was superseded. |
+| <a name='output_connector_delta_merge_flush_latency_microseconds'>`output_connector_delta_merge_flush_latency_microseconds`</a> |histogram | Wall time of one merge-mode flush: the row lookup, the writes and the commit. The lookup dominates it, so this is where object-store latency shows up; the scanned and pruned counters cannot. |
+| <a name='output_connector_delta_merge_keys_not_found_total'>`output_connector_delta_merge_keys_not_found_total`</a> |counter | Changed keys the lookup did not find in the target table. This includes inserts of new keys, which the connector looks up whenever the table held data when it started, so a nonzero rate is normal. |
+| <a name='output_connector_delta_merge_keys_probed_total'>`output_connector_delta_merge_keys_probed_total`</a> |counter | Changed keys whose row had to be located in the target table. Below the changed-key count by however many inserts skipped the lookup. |
+| <a name='output_connector_delta_merge_log_scan_microseconds_total'>`output_connector_delta_merge_log_scan_microseconds_total`</a> |counter | Time spent walking the Delta log: building the lookup's candidate file list, and counting the table's rows after the commit. Follows the table's file count rather than the batch size. |
+| <a name='output_connector_delta_merge_lookup_passes_total'>`output_connector_delta_merge_lookup_passes_total`</a> |counter | Lookup passes run. Above one per flush only when the key set exceeded `lookup_chunk_size`. |
+| <a name='output_connector_delta_merge_probe_files_pruned_total'>`output_connector_delta_merge_probe_files_pruned_total`</a> |counter | Data files the lookup skipped without opening, on the statistics in the Delta log or on their partition. |
+| <a name='output_connector_delta_merge_probe_files_scanned_total'>`output_connector_delta_merge_probe_files_scanned_total`</a> |counter | Data files whose footer the lookup opened. |
+| <a name='output_connector_delta_merge_probe_key_bytes_read_total'>`output_connector_delta_merge_probe_key_bytes_read_total`</a> |counter | Compressed bytes of key columns the lookup read out of the data files. A lookup that cannot prune reads the key column of the whole table on every flush, so this against 'bytes_written' is the read amplification. |
+| <a name='output_connector_delta_merge_probe_microseconds_total'>`output_connector_delta_merge_probe_microseconds_total`</a> |counter | Time spent locating the rows a flush supersedes. Usually the largest share, and the one 'max_concurrent_probes' moves. |
+| <a name='output_connector_delta_merge_probe_row_groups_pruned_total'>`output_connector_delta_merge_probe_row_groups_pruned_total`</a> |counter | Row groups the lookup skipped on their footer statistics. |
+| <a name='output_connector_delta_merge_probe_row_groups_scanned_total'>`output_connector_delta_merge_probe_row_groups_scanned_total`</a> |counter | Row groups whose key columns the lookup read. |
+| <a name='output_connector_delta_merge_ranges_walked_total'>`output_connector_delta_merge_ranges_walked_total`</a> |counter | Key ranges walked by merge-mode flushes. Above the flush count when `threads` split a batch into ranges written in parallel. |
+| <a name='output_connector_delta_merge_reclaim_incomplete'>`output_connector_delta_merge_reclaim_incomplete`</a> |gauge | 1 when files a step can rewrite are still mostly superseded after the last maintenance step. Sustained, it means reclamation is falling behind the writes. |
+| <a name='output_connector_delta_merge_reclaimed_rows_total'>`output_connector_delta_merge_reclaimed_rows_total`</a> |counter | Superseded rows the connector's own maintenance removed from storage. |
+| <a name='output_connector_delta_merge_rows_appended_total'>`output_connector_delta_merge_rows_appended_total`</a> |counter | Row versions appended to the target Delta table: inserts plus the new side of updates. |
+| <a name='output_connector_delta_merge_rows_superseded_total'>`output_connector_delta_merge_rows_superseded_total`</a> |counter | Rows marked deleted by a deletion vector: deletes plus the old side of updates. |
+| <a name='output_connector_delta_merge_tombstone_ratio_permille'>`output_connector_delta_merge_tombstone_ratio_permille`</a> |gauge | Superseded rows per thousand rows in the target table, as of the last flush. The signal for when to run OPTIMIZE. |
 | <a name='output_connector_errors_encode_total'>`output_connector_errors_encode_total`</a> |counter | Total number of errors encountered encoding records to send. |
 | <a name='output_connector_errors_transport_total'>`output_connector_errors_transport_total`</a> |counter | Total number of errors encountered at the transport layer sending records. |
 | <a name='output_connector_extra_memory_bytes'>`output_connector_extra_memory_bytes`</a> |gauge | Additional memory used by an output connector beyond that used for buffered records. |

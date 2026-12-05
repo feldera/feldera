@@ -13,7 +13,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
 import org.dbsp.sqlCompiler.compiler.TestUtil;
-import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuit;
+import org.dbsp.sqlCompiler.compiler.errors.CompilerMessages;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
@@ -96,7 +96,7 @@ public class Regression2Tests extends SqlIoTest {
                 HashString hash = OperatorHash.getHash(operator, true);
                 Utilities.enforce(hash != null);
                 Utilities.enforce(hash.toString()
-                        .equals("1f3808fdce7cee3559c13945ba24280abf22b777542af1bac25aa7d57cf29892"));
+                        .equals("2fe2fc9849c1570862393e7c86f5d2e4df1842a08c7c074ee0b886854b0fece9"));
             }
 
             @Override
@@ -256,6 +256,17 @@ public class Regression2Tests extends SqlIoTest {
     }
 
     @Test
+    public void constantSimilarTo() {
+        // Calcite can evaluate SIMILAR TO when both operands are constant
+        this.statementsFailingInCompilation(
+                "CREATE VIEW v AS SELECT 'abc' SIMILAR TO 'a%' AS b;",
+                "Function 'SIMILAR TO' not yet implemented");
+        this.statementsFailingInCompilation(
+                "CREATE VIEW v AS SELECT 'abc' NOT SIMILAR TO '(b|c)%' AS b;",
+                "Function 'NOT SIMILAR TO' not yet implemented");
+    }
+
+    @Test
     public void issue5637() {
         this.statementsFailingInCompilation("""
                 CREATE MATERIALIZED VIEW v AS SELECT
@@ -289,6 +300,16 @@ public class Regression2Tests extends SqlIoTest {
                     2|    <blah>
                           ^
                     3|}]');""");
+    }
+
+    @Test
+    public void rejectedJsonTokenIsNotQuoted() {
+        // The token can be an inline credential; only the source excerpt shows it
+        this.statementsFailingInCompilation("""
+                CREATE TABLE T(x INT) WITH ('connectors' = '[{
+                    "password": hunter2
+                }]');
+                """, "'connectors' is not legal JSON: Unrecognized token: was expecting");
     }
 
     @Test
@@ -465,6 +486,22 @@ public class Regression2Tests extends SqlIoTest {
     }
 
     @Test
+    public void nowOverConstant() {
+        // NOW() in a projection and in a filter of a constant: at each clock step the join
+        // with NOW() reads only the rows of the constant
+        DBSPCompiler compiler = this.getCC("""
+                CREATE VIEW years AS
+                SELECT YEAR(NOW()) AS y UNION ALL SELECT YEAR(NOW()) + 1 AS y;
+                CREATE VIEW odd AS
+                SELECT x FROM (VALUES (1), (2)) AS t(x) WHERE x <> SECOND(NOW());""").compiler;
+        StringBuilder inefficient = new StringBuilder();
+        for (CompilerMessages.Message message : compiler.messages.messages)
+            if (message.errorType.equals("Inefficient pattern"))
+                inefficient.append(message);
+        Assert.assertEquals("", inefficient.toString());
+    }
+
+    @Test
     public void issue5541c() {
         DBSPCompiler compiler = this.testCompiler();
         compiler.options.ioOptions.quiet = false;
@@ -501,7 +538,7 @@ public class Regression2Tests extends SqlIoTest {
     @Test
     public void issue2234() {
         var ccs = this.getCCS("""
-                CREATE TABLE transaction_with_customer(id INT, amt INT64, cc_num VARCHAR, unix_time INT64);
+                CREATE TABLE transaction_with_customer(id INT, amt INT64, cc_num VARCHAR, unix_time INT64 NOT NULL);
                 CREATE VIEW FEATURE AS
                 SELECT
                     id,
@@ -1203,10 +1240,11 @@ public class Regression2Tests extends SqlIoTest {
         var ccs = this.getCCS("""
                CREATE TABLE T(x INT);
                CREATE VIEW V AS SELECT DIV_NULL(INTERVAL '+1' HOURS, x) FROM T;""");
+        // The quotient is an INTERVAL HOUR, truncated toward zero to whole hours
         ccs.stepWeightOne("INSERT INTO T VALUES (5);", """
                  r
                 ---
-                 12 mins""");
+                 0 secs""");
         ccs.stepWeightOne("INSERT INTO T VALUES (0);", """
                  r
                 ---
@@ -1215,7 +1253,7 @@ public class Regression2Tests extends SqlIoTest {
                SELECT INTERVAL '+1' HOURS / 5;
                 r
                ---
-                12 mins
+                0 secs
                (1 row)
                
                SELECT DIV_NULL(1, 0);
@@ -1263,7 +1301,7 @@ public class Regression2Tests extends SqlIoTest {
                SELECT DIV_NULL(INTERVAL '1' YEAR, 2.0);
                 r
                ---
-               6 month
+               0 months
                (1 row)
                
                SELECT DIV_NULL(1e0, 0);
@@ -1882,9 +1920,6 @@ public class Regression2Tests extends SqlIoTest {
 
     @Test
     public void testCompareTz() {
-        this.statementsFailingInCompilation(
-                "CREATE VIEW V AS SELECT TIMESTAMP '2020-01-01 10:00:00' < TIMESTAMP WITH TIME ZONE '2020-01-01 10:00:00 UTC'",
-                 "Operation < between TIMESTAMP and TIMESTAMP WITH TIME ZONE not supported");
         this.statementsFailingInCompilation(
                 "CREATE VIEW V AS SELECT TIMESTAMP '2020-01-01 10:00:00' - TIMESTAMP WITH TIME ZONE '2020-01-01 10:00:00 UTC'",
                 "Cannot apply '-' to arguments of type '<TIMESTAMP(0)> - <TIMESTAMP WITH TIME ZONE(0)>'");

@@ -23,8 +23,11 @@
 
 package org.dbsp.sqlCompiler.compiler.visitors.outer;
 
+import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperatorWithError;
+import org.dbsp.sqlCompiler.circuit.operator.IMultiOutput;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
@@ -43,6 +46,14 @@ public class RemoveOperators extends CircuitCloneVisitor {
     }
 
     @Override
+    public void drop() {
+        super.drop();
+        // This visitor is the only reader of 'keep'.  clear() keeps the table, which the
+        // FindDeadCode that owns the set fills again in its next run.
+        this.keep.clear();
+    }
+
+    @Override
     public VisitDecision preorder(DBSPSimpleOperator node) {
         if (this.keep.contains(node)) {
             this.replace(node);
@@ -55,9 +66,9 @@ public class RemoveOperators extends CircuitCloneVisitor {
         return VisitDecision.STOP;
     }
 
-    @Override
-    public VisitDecision preorder(DBSPOperatorWithError node) {
-        if (this.keep.contains(node)) {
+    /** Copies an operator with several outputs if it is kept. */
+    VisitDecision replaceMultiOutputIfKept(IMultiOutput node) {
+        if (this.keep.contains(node.asOperator())) {
             this.replaceMultiOutput(node);
         } else {
             Logger.INSTANCE.belowLevel(this, 2)
@@ -66,6 +77,28 @@ public class RemoveOperators extends CircuitCloneVisitor {
                     .newline();
         }
         return VisitDecision.STOP;
+    }
+
+    /** Removes a nested circuit with no reachable outputs, together with all its operators. */
+    @Override
+    public VisitDecision preorder(DBSPNestedOperator node) {
+        if (this.keep.contains(node))
+            return super.preorder(node);
+        Logger.INSTANCE.belowLevel(this, 2)
+                .append("Removing ")
+                .appendSupplier(node::toString)
+                .newline();
+        return VisitDecision.STOP;
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPOperatorWithError node) {
+        return this.replaceMultiOutputIfKept(node);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPAccumulatorOperator node) {
+        return this.replaceMultiOutputIfKept(node);
     }
 
     @Override

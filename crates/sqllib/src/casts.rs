@@ -20,18 +20,11 @@ use crate::{
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use dbsp::algebra::{F32, F64, HasOne, HasZero};
 use num::{One, Zero};
-use num_traits::{CheckedDiv, cast::NumCast};
+use num_traits::{CheckedDiv, CheckedMul, cast::NumCast};
 use regex::{Captures, Regex};
 use smallstr::SmallString;
 use std::{
-    error::Error,
-    fmt::Display,
-    fmt::Write,
-    iter::once,
-    marker::PhantomData,
-    ops::{Div, Mul},
-    str::FromStr,
-    sync::LazyLock,
+    error::Error, fmt::Display, fmt::Write, iter::once, marker::PhantomData, sync::LazyLock,
 };
 
 trait ToSmallString: Display {
@@ -182,6 +175,12 @@ pub(crate) fn cast_null(t: &str) -> Box<SqlRuntimeError> {
     SqlRuntimeError::from_string(format!("cast of NULL value to non-null type {}", t))
 }
 
+/// Removes the leading and trailing characters with code points up to
+/// U+0020, using the same rules as Java's `String.trim`.
+fn java_trim(value: &str) -> &str {
+    value.trim_matches(|c: char| c <= ' ')
+}
+
 // Creates three cast functions based on an existing one
 // The original function is
 // cast_to_ $result_name _ $type_name( value: $arg_type ) -> SqlResult<$result_type>
@@ -311,7 +310,7 @@ cast_to_b!(u, usize);
 
 #[doc(hidden)]
 pub fn cast_to_b_s(value: SqlString) -> SqlResult<bool> {
-    match value.str().to_lowercase().trim() {
+    match java_trim(&value.str().to_lowercase()) {
         "true" => Ok(true),
         "false" => Ok(false),
         _ => Err(SqlRuntimeError::from_string(format!(
@@ -365,10 +364,13 @@ pub fn cast_to_bN_bN(value: Option<bool>) -> SqlResult<Option<bool>> {
 
 #[doc(hidden)]
 pub fn cast_to_Date_s(value: SqlString) -> SqlResult<Date> {
-    match NaiveDate::parse_from_str(value.str(), "%Y-%m-%d") {
-        Ok(value) => Ok(Date::from_days(
-            (value.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() / 86400) as i32,
-        )),
+    match NaiveDate::parse_from_str(java_trim(value.str()), "%Y-%m-%d") {
+        Ok(date) => Date::legal_from_date(date).ok_or_else(|| {
+            SqlRuntimeError::from_string(format!(
+                "Converting '{value}' to DATE produces a value outside the range \
+                 0001-01-01 to 9999-12-31"
+            ))
+        }),
         Err(e) => Err(SqlRuntimeError::from_string(format!(
             "Error converting {value} to DATE: {}",
             e
@@ -410,7 +412,7 @@ cast_function!(Date, Date, Date, Date);
 
 #[doc(hidden)]
 pub fn cast_to_Time_s(value: SqlString) -> SqlResult<Time> {
-    match NaiveTime::parse_from_str(value.str(), "%H:%M:%S%.f") {
+    match NaiveTime::parse_from_str(java_trim(value.str()), "%H:%M:%S%.f") {
         Err(e) => Err(SqlRuntimeError::from_string(format!(
             "Error converting {value} to TIME: {}",
             e
@@ -555,11 +557,9 @@ pub fn cast_to_SqlDecimal_fN<const P: usize, const S: usize>(
 pub fn cast_to_SqlDecimal_s<const P: usize, const S: usize>(
     value: SqlString,
 ) -> SqlResult<SqlDecimal<P, S>> {
-    let str = value.str().trim();
-    match str.parse() {
-        Err(_) => Err(SqlRuntimeError::from_string(format!(
-            "While converting '{}' to DECIMAL: parse error",
-            value
+    match java_trim(value.str()).parse::<SqlDecimal<P, S>>() {
+        Err(e) => Err(SqlRuntimeError::from_string(format!(
+            "Error converting '{value}' to DECIMAL({P}, {S}): {e}"
         ))),
         Ok(result) => Ok(result),
     }
@@ -570,12 +570,13 @@ pub fn cast_to_SqlDecimal_sN<const P: usize, const S: usize>(
     value: Option<SqlString>,
 ) -> SqlResult<SqlDecimal<P, S>> {
     match value {
-        None => Ok(<SqlDecimal<P, S> as num_traits::Zero>::zero()),
+        None => Err(cast_null("DECIMAL")),
         Some(value) => cast_to_SqlDecimal_s::<P, S>(value),
     }
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_SqlDecimalN_V<const P: usize, const S: usize>(
     value: Variant,
 ) -> SqlResult<Option<SqlDecimal<P, S>>> {
@@ -606,6 +607,7 @@ pub fn cast_to_SqlDecimalN_V<const P: usize, const S: usize>(
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_SqlDecimalN_VN<const P: usize, const S: usize>(
     value: Option<Variant>,
 ) -> SqlResult<Option<SqlDecimal<P, S>>> {
@@ -757,13 +759,7 @@ pub fn cast_to_SqlDecimalN_fN<const P: usize, const S: usize>(
 pub fn cast_to_SqlDecimalN_s<const P: usize, const S: usize>(
     value: SqlString,
 ) -> SqlResult<Option<SqlDecimal<P, S>>> {
-    match SqlDecimal::<P, S>::from_str(value.str()) {
-        Ok(value) => Ok(Some(value)),
-        Err(_) => Err(SqlRuntimeError::from_string(format!(
-            "Cannot parse {} into a DECIMAL({P}, {S})",
-            value.str(),
-        ))),
-    }
+    r2o(cast_to_SqlDecimal_s::<P, S>(value))
 }
 
 #[doc(hidden)]
@@ -869,7 +865,7 @@ cast_function!(d, F64, f, F32);
 
 #[doc(hidden)]
 pub fn cast_to_d_s(value: SqlString) -> SqlResult<F64> {
-    match value.str().trim().parse::<f64>() {
+    match java_trim(value.str()).parse::<f64>() {
         Err(e) => Err(SqlRuntimeError::from_string(format!(
             "Parse error during conversion of '{value}' to DOUBLE: {}",
             e
@@ -943,7 +939,7 @@ cast_function!(f, F32, f, F32);
 
 #[doc(hidden)]
 pub fn cast_to_f_s(value: SqlString) -> SqlResult<F32> {
-    match value.str().trim().parse::<f32>() {
+    match java_trim(value.str()).parse::<f32>() {
         Err(e) => Err(SqlRuntimeError::from_string(format!(
             "Parse error during conversion of '{value}' to REAL: {}",
             e
@@ -1266,19 +1262,24 @@ pub fn cast_to_s_u64(value: u64, size: i32, fixed: bool) -> SqlResult<SqlString>
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_s_V(value: Variant, size: i32, fixed: bool) -> SqlResult<SqlString> {
     // This function should never be called
-    let result: SqlString = value.try_into().unwrap();
+    let result: SqlString = value.try_into()?;
     limit_or_size_string(result.str(), size, fixed)
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_s_VN(value: Option<Variant>, size: i32, fixed: bool) -> SqlResult<SqlString> {
-    // This function should never be called
-    cast_to_s_V(value.unwrap(), size, fixed)
+    match value {
+        None => Err(cast_null("VARCHAR")),
+        Some(value) => cast_to_s_V(value, size, fixed),
+    }
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_sN_V(value: Variant, size: i32, fixed: bool) -> SqlResult<Option<SqlString>> {
     let result: Result<SqlString, _> = value.try_into();
     match result {
@@ -1288,6 +1289,7 @@ pub fn cast_to_sN_V(value: Variant, size: i32, fixed: bool) -> SqlResult<Option<
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_sN_VN(
     value: Option<Variant>,
     size: i32,
@@ -1300,6 +1302,7 @@ pub fn cast_to_sN_VN(
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_bytes_V(value: Variant, size: i32, fixed: bool) -> SqlResult<ByteArray> {
     // Should never be called
     let result: Result<ByteArray, _> = value.try_into();
@@ -1313,6 +1316,7 @@ pub fn cast_to_bytes_V(value: Variant, size: i32, fixed: bool) -> SqlResult<Byte
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_bytes_VN(value: Option<Variant>, size: i32, fixed: bool) -> SqlResult<ByteArray> {
     match value {
         None => Err(cast_null("BINARY")),
@@ -1321,6 +1325,7 @@ pub fn cast_to_bytes_VN(value: Option<Variant>, size: i32, fixed: bool) -> SqlRe
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_bytesN_V(value: Variant, size: i32, fixed: bool) -> SqlResult<Option<ByteArray>> {
     let result: Result<ByteArray, _> = value.try_into();
     match result {
@@ -1330,6 +1335,7 @@ pub fn cast_to_bytesN_V(value: Variant, size: i32, fixed: bool) -> SqlResult<Opt
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_bytesN_VN(
     value: Option<Variant>,
     size: i32,
@@ -1381,14 +1387,20 @@ pub fn cast_to_s_LongInterval_YEARS_TO_MONTHS(
     limit_or_size_string(&result, size, fixed)
 }
 
+pub(crate) const MICROS_PER_SECOND: u64 = 1_000_000;
+pub(crate) const MICROS_PER_MINUTE: u64 = 60 * MICROS_PER_SECOND;
+pub(crate) const MICROS_PER_HOUR: u64 = 60 * MICROS_PER_MINUTE;
+pub(crate) const MICROS_PER_DAY: u64 = 24 * MICROS_PER_HOUR;
+
 impl ShortInterval {
+    /// The sign and the absolute value in microseconds.
     #[doc(hidden)]
-    pub(crate) fn into_sign_and_magnitude(self) -> (&'static str, Self) {
-        if self.microseconds() < 0 {
-            ("-", Self::from_microseconds(-self.microseconds()))
-        } else {
-            ("+", self)
-        }
+    pub(crate) fn into_sign_and_magnitude(self) -> (&'static str, u64) {
+        (
+            sign(self.microseconds() < 0),
+            // The absolute value of `i64::MIN` does not fit in an `i64`
+            self.microseconds().unsigned_abs(),
+        )
     }
 }
 
@@ -1398,8 +1410,8 @@ pub fn cast_to_s_ShortInterval_DAYS(
     size: i32,
     fixed: bool,
 ) -> SqlResult<SqlString> {
-    let (sign, interval) = interval.into_sign_and_magnitude();
-    let days = extract_day_ShortInterval(interval);
+    let (sign, micros) = interval.into_sign_and_magnitude();
+    let days = micros / MICROS_PER_DAY;
     let result = format_args!("{sign}{days}").to_small_string::<32>();
     limit_or_size_string(&result, size, fixed)
 }
@@ -1410,10 +1422,9 @@ pub fn cast_to_s_ShortInterval_HOURS(
     size: i32,
     fixed: bool,
 ) -> SqlResult<SqlString> {
-    let (sign, interval) = interval.into_sign_and_magnitude();
-    let days = extract_day_ShortInterval(interval);
-    let hours = extract_hour_ShortInterval(interval);
-    let result = format_args!("{sign}{}", 24 * days + hours).to_small_string::<32>();
+    let (sign, micros) = interval.into_sign_and_magnitude();
+    let hours = micros / MICROS_PER_HOUR;
+    let result = format_args!("{sign}{hours}").to_small_string::<32>();
     limit_or_size_string(&result, size, fixed)
 }
 
@@ -1423,9 +1434,9 @@ pub fn cast_to_s_ShortInterval_DAYS_TO_HOURS(
     size: i32,
     fixed: bool,
 ) -> SqlResult<SqlString> {
-    let (sign, interval) = interval.into_sign_and_magnitude();
-    let days = extract_day_ShortInterval(interval);
-    let hours = extract_hour_ShortInterval(interval);
+    let (sign, micros) = interval.into_sign_and_magnitude();
+    let days = micros / MICROS_PER_DAY;
+    let hours = (micros / MICROS_PER_HOUR) % 24;
     let result = format_args!("{sign}{} {:02}", days, hours).to_small_string::<32>();
     limit_or_size_string(&result, size, fixed)
 }
@@ -1447,10 +1458,10 @@ pub fn cast_to_s_ShortInterval_DAYS_TO_MINUTES(
     size: i32,
     fixed: bool,
 ) -> SqlResult<SqlString> {
-    let (sign, interval) = interval.into_sign_and_magnitude();
-    let days = extract_day_ShortInterval(interval);
-    let hours = extract_hour_ShortInterval(interval);
-    let minutes = extract_minute_ShortInterval(interval);
+    let (sign, micros) = interval.into_sign_and_magnitude();
+    let days = micros / MICROS_PER_DAY;
+    let hours = (micros / MICROS_PER_HOUR) % 24;
+    let minutes = (micros / MICROS_PER_MINUTE) % 60;
     let result = format_args!("{sign}{} {:02}:{:02}", days, hours, minutes).to_small_string::<32>();
     limit_or_size_string(&result, size, fixed)
 }
@@ -1461,11 +1472,10 @@ pub fn cast_to_s_ShortInterval_HOURS_TO_MINUTES(
     size: i32,
     fixed: bool,
 ) -> SqlResult<SqlString> {
-    let (sign, interval) = interval.into_sign_and_magnitude();
-    let days = extract_day_ShortInterval(interval);
-    let hours = extract_hour_ShortInterval(interval);
-    let minutes = extract_minute_ShortInterval(interval);
-    let result = format_args!("{sign}{}:{:02}", days * 24 + hours, minutes).to_small_string::<32>();
+    let (sign, micros) = interval.into_sign_and_magnitude();
+    let hours = micros / MICROS_PER_HOUR;
+    let minutes = (micros / MICROS_PER_MINUTE) % 60;
+    let result = format_args!("{sign}{}:{:02}", hours, minutes).to_small_string::<32>();
     limit_or_size_string(&result, size, fixed)
 }
 
@@ -1475,10 +1485,10 @@ pub fn cast_to_s_ShortInterval_SECONDS(
     size: i32,
     fixed: bool,
 ) -> SqlResult<SqlString> {
-    let (sign, interval) = interval.into_sign_and_magnitude();
-    let seconds = interval.microseconds() / 1_000_000;
-    let micros = interval.microseconds() % 1_000_000;
-    let result = format_args!("{sign}{seconds}.{:06}", micros).to_small_string::<32>();
+    let (sign, micros) = interval.into_sign_and_magnitude();
+    let seconds = micros / MICROS_PER_SECOND;
+    let fraction = micros % MICROS_PER_SECOND;
+    let result = format_args!("{sign}{seconds}.{:06}", fraction).to_small_string::<32>();
     limit_or_size_string(&result, size, fixed)
 }
 
@@ -1498,18 +1508,14 @@ pub fn cast_to_s_ShortInterval_HOURS_TO_SECONDS(
     size: i32,
     fixed: bool,
 ) -> SqlResult<SqlString> {
-    let (sign, interval) = interval.into_sign_and_magnitude();
-    let days = extract_day_ShortInterval(interval);
-    let hours = extract_hour_ShortInterval(interval);
-    let minutes = extract_minute_ShortInterval(interval);
-    let seconds = extract_second_ShortInterval(interval);
-    let micros = interval.microseconds() % 1_000_000;
+    let (sign, micros) = interval.into_sign_and_magnitude();
+    let hours = micros / MICROS_PER_HOUR;
+    let minutes = (micros / MICROS_PER_MINUTE) % 60;
+    let seconds = (micros / MICROS_PER_SECOND) % 60;
+    let fraction = micros % MICROS_PER_SECOND;
     let result = format_args!(
         "{sign}{}:{:02}:{:02}.{:06}",
-        days * 24 + hours,
-        minutes,
-        seconds,
-        micros
+        hours, minutes, seconds, fraction
     )
     .to_small_string::<32>();
     limit_or_size_string(&result, size, fixed)
@@ -1521,19 +1527,12 @@ pub fn cast_to_s_ShortInterval_MINUTES_TO_SECONDS(
     size: i32,
     fixed: bool,
 ) -> SqlResult<SqlString> {
-    let (sign, interval) = interval.into_sign_and_magnitude();
-    let days = extract_day_ShortInterval(interval);
-    let hours = extract_hour_ShortInterval(interval);
-    let minutes = extract_minute_ShortInterval(interval);
-    let seconds = extract_second_ShortInterval(interval);
-    let micros = interval.microseconds() % 1_000_000;
-    let result = format_args!(
-        "{sign}{:02}:{:02}.{:06}",
-        (days * 24 + hours) * 60 + minutes,
-        seconds,
-        micros
-    )
-    .to_small_string::<32>();
+    let (sign, micros) = interval.into_sign_and_magnitude();
+    let minutes = micros / MICROS_PER_MINUTE;
+    let seconds = (micros / MICROS_PER_SECOND) % 60;
+    let fraction = micros % MICROS_PER_SECOND;
+    let result =
+        format_args!("{sign}{:02}:{:02}.{:06}", minutes, seconds, fraction).to_small_string::<32>();
     limit_or_size_string(&result, size, fixed)
 }
 
@@ -1713,7 +1712,7 @@ macro_rules! cast_to_i {
 
             #[doc(hidden)]
             pub fn [< cast_to_ $result_type _s >](value: SqlString) -> SqlResult<$result_type> {
-                match value.str().trim().parse::<$result_type>() {
+                match java_trim(value.str()).parse::<$result_type>() {
                     Ok(value) => Ok(value),
                     Err(e) => Err(SqlRuntimeError::from_string(
                         format!("Error converting '{value}' to {}: {}", tn!($result_type), e)
@@ -1752,6 +1751,137 @@ cast_to_i!(u32);
 cast_to_i!(u64);
 cast_to_i!(u128);
 
+// Saturating forms of the casts to integer and DECIMAL types.  A
+// value above the range of the result type converts to its maximum, and a value below the
+// range to its minimum.  NaN, the largest DOUBLE, converts to the maximum.
+
+macro_rules! saturating_cast_to_integer {
+    ($result_type: ident) => {
+        saturating_cast_to_integer!(
+            $result_type,
+            signed: i8, i16, i32, i64, i128;
+            unsigned: u8, u16, u32, u64, u128
+        );
+
+        ::paste::paste! {
+            #[doc(hidden)]
+            pub fn [<cast_to_ $result_type _SqlDecimal_saturating>]<const P: usize, const S: usize>(
+                value: SqlDecimal<P, S>,
+            ) -> $result_type {
+                let bound = if value.is_negative() { $result_type::MIN } else { $result_type::MAX };
+                [<cast_to_ $result_type _SqlDecimal>](value).unwrap_or(bound)
+            }
+
+            #[doc(hidden)]
+            pub fn [<cast_to_ $result_type _d_saturating>](value: F64) -> $result_type {
+                let bound = if value.into_inner() < 0.0 { $result_type::MIN } else { $result_type::MAX };
+                [<cast_to_ $result_type _d>](value).unwrap_or(bound)
+            }
+
+            #[doc(hidden)]
+            pub fn [<cast_to_ $result_type _f_saturating>](value: F32) -> $result_type {
+                let bound = if value.into_inner() < 0.0 { $result_type::MIN } else { $result_type::MAX };
+                [<cast_to_ $result_type _f>](value).unwrap_or(bound)
+            }
+        }
+    };
+    ($result_type: ident, signed: $($signed: ident),*; unsigned: $($unsigned: ident),*) => {
+        ::paste::paste! {
+            $(
+                #[doc(hidden)]
+                pub fn [<cast_to_ $result_type _ $signed _saturating>](value: $signed) -> $result_type {
+                    let bound = if value < 0 { $result_type::MIN } else { $result_type::MAX };
+                    [<cast_to_ $result_type _ $signed>](value).unwrap_or(bound)
+                }
+            )*
+            $(
+                #[doc(hidden)]
+                pub fn [<cast_to_ $result_type _ $unsigned _saturating>](value: $unsigned) -> $result_type {
+                    [<cast_to_ $result_type _ $unsigned>](value).unwrap_or($result_type::MAX)
+                }
+            )*
+        }
+    };
+}
+
+saturating_cast_to_integer!(i8);
+saturating_cast_to_integer!(i16);
+saturating_cast_to_integer!(i32);
+saturating_cast_to_integer!(i64);
+saturating_cast_to_integer!(i128);
+saturating_cast_to_integer!(u8);
+saturating_cast_to_integer!(u16);
+saturating_cast_to_integer!(u32);
+saturating_cast_to_integer!(u64);
+saturating_cast_to_integer!(u128);
+
+/// MAX of the DECIMAL type if `positive`, MIN otherwise.
+fn saturated_decimal<const P: usize, const S: usize>(positive: bool) -> SqlDecimal<P, S> {
+    if positive {
+        SqlDecimal::<P, S>::MAX
+    } else {
+        SqlDecimal::<P, S>::MIN
+    }
+}
+
+macro_rules! saturating_cast_to_decimal {
+    (signed: $($signed: ident),*; unsigned: $($unsigned: ident),*) => {
+        ::paste::paste! {
+            $(
+                #[doc(hidden)]
+                pub fn [<cast_to_SqlDecimal_ $signed _saturating>]<const P: usize, const S: usize>(
+                    value: $signed,
+                ) -> SqlDecimal<P, S> {
+                    [<cast_to_SqlDecimal_ $signed>]::<P, S>(value)
+                        .unwrap_or_else(|_| saturated_decimal(value >= 0))
+                }
+            )*
+            $(
+                #[doc(hidden)]
+                pub fn [<cast_to_SqlDecimal_ $unsigned _saturating>]<const P: usize, const S: usize>(
+                    value: $unsigned,
+                ) -> SqlDecimal<P, S> {
+                    [<cast_to_SqlDecimal_ $unsigned>]::<P, S>(value)
+                        .unwrap_or_else(|_| saturated_decimal(true))
+                }
+            )*
+        }
+    };
+}
+
+saturating_cast_to_decimal!(signed: i8, i16, i32, i64; unsigned: u8, u16, u32, u64);
+
+#[doc(hidden)]
+pub fn cast_to_SqlDecimal_SqlDecimal_saturating<
+    const P0: usize,
+    const S0: usize,
+    const P1: usize,
+    const S1: usize,
+>(
+    value: SqlDecimal<P1, S1>,
+) -> SqlDecimal<P0, S0> {
+    cast_to_SqlDecimal_SqlDecimal::<P0, S0, P1, S1>(value)
+        .unwrap_or_else(|_| saturated_decimal(!value.is_negative()))
+}
+
+#[doc(hidden)]
+pub fn cast_to_SqlDecimal_d_saturating<const P: usize, const S: usize>(
+    value: F64,
+) -> SqlDecimal<P, S> {
+    cast_to_SqlDecimal_d::<P, S>(value).unwrap_or_else(|_| {
+        saturated_decimal(value.into_inner() >= 0.0 || value.into_inner().is_nan())
+    })
+}
+
+#[doc(hidden)]
+pub fn cast_to_SqlDecimal_f_saturating<const P: usize, const S: usize>(
+    value: F32,
+) -> SqlDecimal<P, S> {
+    cast_to_SqlDecimal_f::<P, S>(value).unwrap_or_else(|_| {
+        saturated_decimal(value.into_inner() >= 0.0 || value.into_inner().is_nan())
+    })
+}
+
 #[doc(hidden)]
 #[inline]
 #[allow(clippy::unnecessary_cast)]
@@ -1766,6 +1896,11 @@ macro_rules! cast_interval_to_integer {
             #[doc(hidden)]
             pub fn [<cast_to_ $result_type _ $type_name >](value: $arg_type) -> SqlResult<$result_type> {
                 [< cast_to_ $result_type _ $intermediate_type >]( value. $method() )
+            }
+
+            #[doc(hidden)]
+            pub fn [<cast_to_ $result_type _ $type_name _saturating>](value: $arg_type) -> $result_type {
+                [< cast_to_ $result_type _ $intermediate_type _saturating>]( value. $method() )
             }
 
             cast_function!($result_type, $result_type, $type_name, $arg_type);
@@ -1897,6 +2032,29 @@ cast_function!(SqlDecimal <const P: usize, const S: usize>, SqlDecimal<P, S>, Sh
 cast_function!(SqlDecimal <const P: usize, const S: usize>, SqlDecimal<P, S>, ShortInterval_HOURS, ShortInterval);
 cast_function!(SqlDecimal <const P: usize, const S: usize>, SqlDecimal<P, S>, ShortInterval_DAYS, ShortInterval);
 
+// Saturating forms of the casts from an interval in one unit to DECIMAL: a negative interval
+// outside the range converts to the minimum, and a positive one to the maximum.
+macro_rules! saturating_cast_interval_to_decimal {
+    ($type_name: ident, $arg_type: ty, $method: ident) => {
+        ::paste::paste! {
+            #[doc(hidden)]
+            pub fn [<cast_to_SqlDecimal_ $type_name _saturating>]<const P: usize, const S: usize>(
+                value: $arg_type,
+            ) -> SqlDecimal<P, S> {
+                [<cast_to_SqlDecimal_ $type_name>]::<P, S>(value)
+                    .unwrap_or(saturated_decimal(value.$method() >= 0))
+            }
+        }
+    };
+}
+
+saturating_cast_interval_to_decimal!(LongInterval_YEARS, LongInterval, months);
+saturating_cast_interval_to_decimal!(LongInterval_MONTHS, LongInterval, months);
+saturating_cast_interval_to_decimal!(ShortInterval_SECONDS, ShortInterval, microseconds);
+saturating_cast_interval_to_decimal!(ShortInterval_MINUTES, ShortInterval, microseconds);
+saturating_cast_interval_to_decimal!(ShortInterval_HOURS, ShortInterval, microseconds);
+saturating_cast_interval_to_decimal!(ShortInterval_DAYS, ShortInterval, microseconds);
+
 //////// casts to Short interval
 
 #[doc(hidden)]
@@ -1925,20 +2083,26 @@ pub fn cast_to_ShortInterval_DAYS_i64(value: i64) -> SqlResult<ShortInterval> {
     }
 }
 
+/// Converts `value` units of `multiplier` microseconds to a `ShortInterval`.  A unit other than the
+/// second holds no fraction, so `value` is truncated toward zero first.
 fn convert_to_ShortInterval_SqlDecimal<const P: usize, const S: usize>(
     value: SqlDecimal<P, S>,
     multiplier: i64,
     kind: &'static str,
 ) -> SqlResult<ShortInterval> {
-    let dd = DynamicDecimal::from(value);
+    let units = if multiplier == MICROS_PER_SECOND as i64 {
+        value
+    } else {
+        value.trunc()
+    };
+    let dd = DynamicDecimal::from(units);
     let mul = DynamicDecimal::from(multiplier);
-    let val = dd.mul(mul);
-    i64::try_from(val)
+    dd.checked_mul(&mul)
+        .and_then(|val| i64::try_from(val).ok())
         .map(ShortInterval::from_microseconds)
-        .map_err(|e| {
+        .ok_or_else(|| {
             SqlRuntimeError::from_string(format!(
-                "Overflow during conversion of {value} to INTERVAL {}: {}",
-                kind, e
+                "Overflow during conversion of {value} to INTERVAL {kind}"
             ))
         })
 }
@@ -1970,12 +2134,12 @@ pub fn cast_to_ShortInterval_HOURS_i32(value: i32) -> SqlResult<ShortInterval> {
 
 #[doc(hidden)]
 pub fn cast_to_ShortInterval_HOURS_i64(value: i64) -> SqlResult<ShortInterval> {
-    let val = value.checked_mul(3600 * 1000);
+    let val = value.checked_mul(3600 * 1000 * 1000);
     match val {
         None => Err(SqlRuntimeError::from_string(format!(
             "Overflow during conversion of {value} to INTERVAL HOURS"
         ))),
-        Some(value) => Ok(ShortInterval::from_milliseconds(value)),
+        Some(value) => Ok(ShortInterval::from_microseconds(value)),
     }
 }
 
@@ -1983,7 +2147,7 @@ pub fn cast_to_ShortInterval_HOURS_i64(value: i64) -> SqlResult<ShortInterval> {
 pub fn cast_to_ShortInterval_HOURS_SqlDecimal<const P: usize, const S: usize>(
     value: SqlDecimal<P, S>,
 ) -> SqlResult<ShortInterval> {
-    convert_to_ShortInterval_SqlDecimal::<P, S>(value, 3600i64 * 1000 * 1000, "DAYS")
+    convert_to_ShortInterval_SqlDecimal::<P, S>(value, 3600i64 * 1000 * 1000, "HOURS")
 }
 
 #[doc(hidden)]
@@ -2006,12 +2170,12 @@ pub fn cast_to_ShortInterval_MINUTES_i32(value: i32) -> SqlResult<ShortInterval>
 
 #[doc(hidden)]
 pub fn cast_to_ShortInterval_MINUTES_i64(value: i64) -> SqlResult<ShortInterval> {
-    let val = value.checked_mul(60 * 1000);
+    let val = value.checked_mul(60 * 1000 * 1000);
     match val {
         None => Err(SqlRuntimeError::from_string(format!(
             "Overflow during conversion of {value} to INTERVAL MINUTES"
         ))),
-        Some(value) => Ok(ShortInterval::from_milliseconds(value)),
+        Some(value) => Ok(ShortInterval::from_microseconds(value)),
     }
 }
 
@@ -2042,12 +2206,12 @@ pub fn cast_to_ShortInterval_SECONDS_i32(value: i32) -> SqlResult<ShortInterval>
 
 #[doc(hidden)]
 pub fn cast_to_ShortInterval_SECONDS_i64(value: i64) -> SqlResult<ShortInterval> {
-    let val = value.checked_mul(1000);
+    let val = value.checked_mul(1000 * 1000);
     match val {
         None => Err(SqlRuntimeError::from_string(format!(
             "Overflow during conversion of {value} to INTERVAL SECONDS"
         ))),
-        Some(value) => Ok(ShortInterval::from_milliseconds(value)),
+        Some(value) => Ok(ShortInterval::from_microseconds(value)),
     }
 }
 
@@ -2086,13 +2250,7 @@ pub fn cast_to_ShortInterval_DAYS_u64(value: u64) -> SqlResult<ShortInterval> {
             )));
         }
     };
-    let val = value.checked_mul(86400 * 1000);
-    match val {
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL DAYS"
-        ))),
-        Some(value) => Ok(ShortInterval::from_milliseconds(value)),
-    }
+    cast_to_ShortInterval_DAYS_i64(value)
 }
 
 #[doc(hidden)]
@@ -2123,13 +2281,7 @@ pub fn cast_to_ShortInterval_HOURS_u64(value: u64) -> SqlResult<ShortInterval> {
             )));
         }
     };
-    let val = value.checked_mul(3600 * 1000);
-    match val {
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL HOURS"
-        ))),
-        Some(value) => Ok(ShortInterval::from_milliseconds(value)),
-    }
+    cast_to_ShortInterval_HOURS_i64(value)
 }
 
 #[doc(hidden)]
@@ -2160,13 +2312,7 @@ pub fn cast_to_ShortInterval_MINUTES_u64(value: u64) -> SqlResult<ShortInterval>
             )));
         }
     };
-    let val = value.checked_mul(60 * 1000);
-    match val {
-        Some(value) => Ok(ShortInterval::from_milliseconds(value)),
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL MINUTES"
-        ))),
-    }
+    cast_to_ShortInterval_MINUTES_i64(value)
 }
 
 #[doc(hidden)]
@@ -2197,13 +2343,7 @@ pub fn cast_to_ShortInterval_SECONDS_u64(value: u64) -> SqlResult<ShortInterval>
             )));
         }
     };
-    let val = value.checked_mul(1000);
-    match val {
-        Some(value) => Ok(ShortInterval::from_milliseconds(value)),
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL SECONDS"
-        ))),
-    }
+    cast_to_ShortInterval_SECONDS_i64(value)
 }
 
 cast_function!(ShortInterval_DAYS, ShortInterval, i8, i8);
@@ -2447,12 +2587,13 @@ pub fn cast_to_LongInterval_YEARS_s(value: SqlString) -> SqlResult<LongInterval>
 }
 
 static YEARS_TO_MONTHS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([-+]?\d+)(-(\d+))?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^([-+])?(\d+)(-(\d+))?$").unwrap());
 
 #[doc(hidden)]
 pub fn cast_to_LongInterval_YEARS_TO_MONTHS_s(value: SqlString) -> SqlResult<LongInterval> {
     if let Some(captures) = YEARS_TO_MONTHS.captures(value.str()) {
-        let yearcap = captures.get(1).unwrap().as_str();
+        let negative = negative(&captures);
+        let yearcap = captures.get(2).unwrap().as_str();
         let mut years = match yearcap.parse::<i32>() {
             Err(e) => {
                 return Err(SqlRuntimeError::from_string(format!(
@@ -2463,13 +2604,13 @@ pub fn cast_to_LongInterval_YEARS_TO_MONTHS_s(value: SqlString) -> SqlResult<Lon
             Ok(years) => years,
         };
         let months: i32;
-        match captures.get(2) {
+        match captures.get(3) {
             None => {
                 months = years;
                 years = 0;
             }
             _ => {
-                let monthcap = captures.get(3).unwrap().as_str();
+                let monthcap = captures.get(4).unwrap().as_str();
                 months = match monthcap.parse() {
                     Ok(months) => months,
                     Err(e) => {
@@ -2478,14 +2619,19 @@ pub fn cast_to_LongInterval_YEARS_TO_MONTHS_s(value: SqlString) -> SqlResult<Lon
                             e
                         )));
                     }
-                }
+                };
+                validate_unit(months as i64, "month", 12)?;
             }
         }
-        let months = if years < 0 {
-            12 * years - months
-        } else {
-            12 * years + months
+        let Some(months) = years
+            .checked_mul(12)
+            .and_then(|year_months| year_months.checked_add(months))
+        else {
+            return Err(SqlRuntimeError::from_string(format!(
+                "Interval '{value}' is out of range for INTERVAL YEAR TO MONTH"
+            )));
         };
+        let months = if negative { -months } else { months };
         Ok(LongInterval::from_months(months))
     } else {
         Err(SqlRuntimeError::from_string(format!(
@@ -2509,20 +2655,135 @@ cast_function!(LongInterval_YEARS, LongInterval, s, SqlString);
 cast_function!(LongInterval_YEARS_TO_MONTHS, LongInterval, s, SqlString);
 cast_function!(LongInterval_MONTHS, LongInterval, s, SqlString);
 
+// A cast between interval types truncates the value toward zero to the last field of the
+// target type.
+
 #[doc(hidden)]
 #[inline]
-pub fn cast_to_LongInterval_LongInterval(value: LongInterval) -> SqlResult<LongInterval> {
+pub fn cast_to_LongInterval_YEARS_LongInterval(value: LongInterval) -> SqlResult<LongInterval> {
+    Ok(LongInterval::from_months(value.months() / 12 * 12))
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn cast_to_LongInterval_MONTHS_LongInterval(value: LongInterval) -> SqlResult<LongInterval> {
     Ok(value)
 }
 
 #[doc(hidden)]
 #[inline]
-pub fn cast_to_ShortInterval_ShortInterval(value: ShortInterval) -> SqlResult<ShortInterval> {
+pub fn cast_to_LongInterval_YEARS_TO_MONTHS_LongInterval(
+    value: LongInterval,
+) -> SqlResult<LongInterval> {
     Ok(value)
 }
 
-cast_function!(LongInterval, LongInterval, LongInterval, LongInterval);
-cast_function!(ShortInterval, ShortInterval, ShortInterval, ShortInterval);
+cast_function!(LongInterval_YEARS, LongInterval, LongInterval, LongInterval);
+cast_function!(
+    LongInterval_MONTHS,
+    LongInterval,
+    LongInterval,
+    LongInterval
+);
+cast_function!(
+    LongInterval_YEARS_TO_MONTHS,
+    LongInterval,
+    LongInterval,
+    LongInterval
+);
+
+/// Defines the cast of a short interval to the type with `units`, whose last field is `unit`
+/// microseconds long.
+macro_rules! cast_to_short_interval {
+    ($units: ident, $unit: expr) => {
+        ::paste::paste! {
+            #[doc(hidden)]
+            #[inline]
+            pub fn [<cast_to_ShortInterval_ $units _ShortInterval>](
+                value: ShortInterval,
+            ) -> SqlResult<ShortInterval> {
+                let unit = $unit as i64;
+                Ok(ShortInterval::from_microseconds(value.microseconds() / unit * unit))
+            }
+
+            cast_function!([<ShortInterval_ $units>], ShortInterval, ShortInterval, ShortInterval);
+        }
+    };
+}
+
+cast_to_short_interval!(DAYS, MICROS_PER_DAY);
+cast_to_short_interval!(HOURS, MICROS_PER_HOUR);
+cast_to_short_interval!(DAYS_TO_HOURS, MICROS_PER_HOUR);
+cast_to_short_interval!(MINUTES, MICROS_PER_MINUTE);
+cast_to_short_interval!(HOURS_TO_MINUTES, MICROS_PER_MINUTE);
+cast_to_short_interval!(DAYS_TO_MINUTES, MICROS_PER_MINUTE);
+cast_to_short_interval!(SECONDS, 1);
+cast_to_short_interval!(DAYS_TO_SECONDS, 1);
+cast_to_short_interval!(HOURS_TO_SECONDS, 1);
+cast_to_short_interval!(MINUTES_TO_SECONDS, 1);
+
+// Saturating forms of the casts from numbers to an interval in one unit: a number whose
+// interval is below the range converts to the minimum interval, and one above it to the
+// maximum.
+macro_rules! saturating_cast_to_interval {
+    ($interval: ident, $unit: ident, $minimum: expr, $maximum: expr) => {
+        saturating_cast_to_interval!(
+            $interval, $unit, $minimum, $maximum,
+            signed: i8, i16, i32, i64;
+            unsigned: u8, u16, u32, u64
+        );
+
+        ::paste::paste! {
+            #[doc(hidden)]
+            pub fn [<cast_to_ $interval _ $unit _SqlDecimal_saturating>]<const P: usize, const S: usize>(
+                value: SqlDecimal<P, S>,
+            ) -> $interval {
+                let bound = if value.is_negative() { $minimum } else { $maximum };
+                [<cast_to_ $interval _ $unit _SqlDecimal>](value).unwrap_or(bound)
+            }
+        }
+    };
+    ($interval: ident, $unit: ident, $minimum: expr, $maximum: expr,
+     signed: $($signed: ident),*; unsigned: $($unsigned: ident),*) => {
+        ::paste::paste! {
+            $(
+                #[doc(hidden)]
+                pub fn [<cast_to_ $interval _ $unit _ $signed _saturating>](value: $signed) -> $interval {
+                    let bound = if value < 0 { $minimum } else { $maximum };
+                    [<cast_to_ $interval _ $unit _ $signed>](value).unwrap_or(bound)
+                }
+            )*
+            $(
+                #[doc(hidden)]
+                pub fn [<cast_to_ $interval _ $unit _ $unsigned _saturating>](value: $unsigned) -> $interval {
+                    [<cast_to_ $interval _ $unit _ $unsigned>](value).unwrap_or($maximum)
+                }
+            )*
+        }
+    };
+}
+
+const SHORT_INTERVAL_MIN: ShortInterval = ShortInterval::from_microseconds(i64::MIN);
+const SHORT_INTERVAL_MAX: ShortInterval = ShortInterval::from_microseconds(i64::MAX);
+const LONG_INTERVAL_MIN: LongInterval = LongInterval::from_months(i32::MIN);
+const LONG_INTERVAL_MAX: LongInterval = LongInterval::from_months(i32::MAX);
+
+saturating_cast_to_interval!(
+    ShortInterval,
+    SECONDS,
+    SHORT_INTERVAL_MIN,
+    SHORT_INTERVAL_MAX
+);
+saturating_cast_to_interval!(
+    ShortInterval,
+    MINUTES,
+    SHORT_INTERVAL_MIN,
+    SHORT_INTERVAL_MAX
+);
+saturating_cast_to_interval!(ShortInterval, HOURS, SHORT_INTERVAL_MIN, SHORT_INTERVAL_MAX);
+saturating_cast_to_interval!(ShortInterval, DAYS, SHORT_INTERVAL_MIN, SHORT_INTERVAL_MAX);
+saturating_cast_to_interval!(LongInterval, MONTHS, LONG_INTERVAL_MIN, LONG_INTERVAL_MAX);
+saturating_cast_to_interval!(LongInterval, YEARS, LONG_INTERVAL_MIN, LONG_INTERVAL_MAX);
 
 static DAYS_TO_HOURS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([+-])?(\d+)\s+(\d{1,2})$").unwrap());
@@ -2540,22 +2801,58 @@ static MINUTES_TO_SECONDS: LazyLock<Regex> =
 static SECONDS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([+-])?(\d+)([.](\d{1,6}))?$").unwrap());
 
-fn validate_unit(value: i64, name: &str, max: i64) {
+fn validate_unit(value: i64, name: &str, max: i64) -> SqlResult<()> {
     if num::abs(value) >= max {
-        panic!("{name} '{value}' must be between 0 and {max}");
+        return Err(SqlRuntimeError::from_string(format!(
+            "{name} '{value}' must be between 0 and {}",
+            max - 1
+        )));
     }
+    Ok(())
 }
 
-fn validate_hours(value: i64) {
+fn validate_hours(value: i64) -> SqlResult<()> {
     validate_unit(value, "hour", 24)
 }
 
-fn validate_minutes(value: i64) {
+fn validate_minutes(value: i64) -> SqlResult<()> {
     validate_unit(value, "minute", 60)
 }
 
-fn validate_seconds(value: i64) {
+fn validate_seconds(value: i64) -> SqlResult<()> {
     validate_unit(value, "second", 60)
+}
+
+/// Total microseconds in the fields days, hours, minutes, seconds, and milliseconds;
+/// `None` when the total does not fit in an `i64`.
+fn total_microseconds(fields: [i64; 5]) -> Option<i64> {
+    let [days, hours, minutes, seconds, milliseconds] = fields;
+    let hours = days.checked_mul(24)?.checked_add(hours)?;
+    let minutes = hours.checked_mul(60)?.checked_add(minutes)?;
+    let seconds = minutes.checked_mul(60)?.checked_add(seconds)?;
+    let milliseconds = seconds.checked_mul(1000)?.checked_add(milliseconds)?;
+    milliseconds.checked_mul(1000)
+}
+
+/// Builds the interval of type `type_name` parsed from the string `value`
+/// from its non-negative fields days, hours, minutes, seconds, and milliseconds.
+fn short_interval_from_fields(
+    value: &SqlString,
+    type_name: &str,
+    negative: bool,
+    fields: [i64; 5],
+) -> SqlResult<ShortInterval> {
+    let Some(microseconds) = total_microseconds(fields) else {
+        return Err(SqlRuntimeError::from_string(format!(
+            "Interval '{value}' is out of range for {type_name}"
+        )));
+    };
+    let microseconds = if negative {
+        -microseconds
+    } else {
+        microseconds
+    };
+    Ok(ShortInterval::from_microseconds(microseconds))
 }
 
 #[doc(hidden)]
@@ -2609,13 +2906,13 @@ pub fn cast_to_ShortInterval_DAYS_TO_HOURS_s(value: SqlString) -> SqlResult<Shor
             }
             Ok(hours) => hours,
         };
-        validate_hours(hours);
-        let hours = if negative {
-            -days * 24 - hours
-        } else {
-            days * 24 + hours
-        };
-        Ok(ShortInterval::from_milliseconds(hours * 3600 * 1000))
+        validate_hours(hours)?;
+        short_interval_from_fields(
+            &value,
+            "INTERVAL DAY TO HOUR",
+            negative,
+            [days, hours, 0, 0, 0],
+        )
     } else {
         Err(SqlRuntimeError::from_string(format!(
             "Interval '{value}' does not have format 'days hours'",
@@ -2658,7 +2955,7 @@ pub fn cast_to_ShortInterval_DAYS_TO_MINUTES_s(value: SqlString) -> SqlResult<Sh
             }
             Ok(hours) => hours,
         };
-        validate_hours(hours);
+        validate_hours(hours)?;
         let mincap = captures.get(4).unwrap().as_str().trim();
         let minutes = match mincap.parse::<i64>() {
             Err(e) => {
@@ -2669,13 +2966,13 @@ pub fn cast_to_ShortInterval_DAYS_TO_MINUTES_s(value: SqlString) -> SqlResult<Sh
             }
             Ok(minutes) => minutes,
         };
-        validate_minutes(minutes);
-        let minutes = if negative {
-            -(days * 24 + hours) * 60 - minutes
-        } else {
-            (days * 24 + hours) * 60 + minutes
-        };
-        Ok(ShortInterval::from_milliseconds(minutes * 60 * 1000))
+        validate_minutes(minutes)?;
+        short_interval_from_fields(
+            &value,
+            "INTERVAL DAY TO MINUTE",
+            negative,
+            [days, hours, minutes, 0, 0],
+        )
     } else {
         Err(SqlRuntimeError::from_string(format!(
             "Interval '{value}' does not have format 'days hours:minutes'",
@@ -2684,13 +2981,13 @@ pub fn cast_to_ShortInterval_DAYS_TO_MINUTES_s(value: SqlString) -> SqlResult<Sh
 }
 
 #[doc(hidden)]
-pub fn cast_to_GeoPoint_s(value: SqlString) -> SqlResult<GeoPoint> {
+pub fn cast_to_geopoint_s(value: SqlString) -> SqlResult<GeoPoint> {
     Err(SqlRuntimeError::from_string(format!(
         "String '{value}' cannot be cast to ST_POINT"
     )))
 }
 
-cast_function!(GeoPoint, GeoPoint, s, SqlString);
+cast_function!(geopoint, GeoPoint, s, SqlString);
 
 #[doc(hidden)]
 pub fn cast_to_ShortInterval_HOURS_TO_MINUTES_s(value: SqlString) -> SqlResult<ShortInterval> {
@@ -2716,13 +3013,13 @@ pub fn cast_to_ShortInterval_HOURS_TO_MINUTES_s(value: SqlString) -> SqlResult<S
             }
             Ok(minutes) => minutes,
         };
-        validate_minutes(minutes);
-        let minutes = if negative {
-            -hours * 60 - minutes
-        } else {
-            hours * 60 + minutes
-        };
-        Ok(ShortInterval::from_milliseconds(minutes * 60 * 1000))
+        validate_minutes(minutes)?;
+        short_interval_from_fields(
+            &value,
+            "INTERVAL HOUR TO MINUTE",
+            negative,
+            [0, hours, minutes, 0, 0],
+        )
     } else {
         Err(SqlRuntimeError::from_string(format!(
             "Interval '{value}' does not have format 'hours:minutes'",
@@ -2761,12 +3058,7 @@ pub fn cast_to_ShortInterval_SECONDS_s(value: SqlString) -> SqlResult<ShortInter
             }
             Ok(ms) => ms,
         };
-        let ms = if negative {
-            -seconds * 1000 - ms
-        } else {
-            seconds * 1000 + ms
-        };
-        Ok(ShortInterval::from_milliseconds(ms))
+        short_interval_from_fields(&value, "INTERVAL SECOND", negative, [0, 0, 0, seconds, ms])
     } else {
         Err(SqlRuntimeError::from_string(format!(
             "Interval '{value}' does not have format 'seconds.fractions'",
@@ -2798,7 +3090,7 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
             }
             Ok(hours) => hours,
         };
-        validate_hours(hours);
+        validate_hours(hours)?;
         let mincap = captures.get(4).unwrap().as_str().trim();
         let minutes = match mincap.parse::<i64>() {
             Err(_) => {
@@ -2809,7 +3101,7 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
             }
             Ok(minutes) => minutes,
         };
-        validate_minutes(minutes);
+        validate_minutes(minutes)?;
         let seccap = captures.get(5).unwrap().as_str().trim();
         let seconds = match seccap.parse::<i64>() {
             Err(e) => {
@@ -2820,7 +3112,7 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
             }
             Ok(seconds) => seconds,
         };
-        validate_seconds(seconds);
+        validate_seconds(seconds)?;
         let ms = match captures.get(6) {
             None => Ok(0i64),
             Some(_) => {
@@ -2838,12 +3130,12 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
             }
             Ok(ms) => ms,
         };
-        let ms = if negative {
-            -((days * 24 + hours) * 60 + minutes) * 60000 - seconds * 1000 - ms
-        } else {
-            ((days * 24 + hours) * 60 + minutes) * 60000 + seconds * 1000 + ms
-        };
-        Ok(ShortInterval::from_milliseconds(ms))
+        short_interval_from_fields(
+            &value,
+            "INTERVAL DAY TO SECOND",
+            negative,
+            [days, hours, minutes, seconds, ms],
+        )
     } else {
         Err(SqlRuntimeError::from_string(format!(
             "Interval '{value}' does not have format 'days hours:minutes:seconds'"
@@ -2875,7 +3167,7 @@ pub fn cast_to_ShortInterval_HOURS_TO_SECONDS_s(value: SqlString) -> SqlResult<S
             }
             Ok(minutes) => minutes,
         };
-        validate_minutes(minutes);
+        validate_minutes(minutes)?;
         let seccap = captures.get(4).unwrap().as_str().trim();
         let seconds = match seccap.parse::<i64>() {
             Err(e) => {
@@ -2886,7 +3178,7 @@ pub fn cast_to_ShortInterval_HOURS_TO_SECONDS_s(value: SqlString) -> SqlResult<S
             }
             Ok(seconds) => seconds,
         };
-        validate_seconds(seconds);
+        validate_seconds(seconds)?;
         let ms = match captures.get(5) {
             None => Ok(0i64),
             Some(_) => {
@@ -2904,12 +3196,12 @@ pub fn cast_to_ShortInterval_HOURS_TO_SECONDS_s(value: SqlString) -> SqlResult<S
             }
             Ok(ms) => ms,
         };
-        let ms = if negative {
-            (-hours * 60 - minutes) * 60000 - seconds * 1000 - ms
-        } else {
-            (hours * 60 + minutes) * 60000 + seconds * 1000 + ms
-        };
-        Ok(ShortInterval::from_milliseconds(ms))
+        short_interval_from_fields(
+            &value,
+            "INTERVAL HOUR TO SECOND",
+            negative,
+            [0, hours, minutes, seconds, ms],
+        )
     } else {
         Err(SqlRuntimeError::from_string(format!(
             "Interval '{value}' does not have format 'hours:minutes:seconds.fractions'"
@@ -2941,7 +3233,7 @@ pub fn cast_to_ShortInterval_MINUTES_TO_SECONDS_s(value: SqlString) -> SqlResult
             }
             Ok(seconds) => seconds,
         };
-        validate_seconds(seconds);
+        validate_seconds(seconds)?;
         let ms = match captures.get(4) {
             None => Ok(0i64),
             Some(_) => {
@@ -2959,12 +3251,12 @@ pub fn cast_to_ShortInterval_MINUTES_TO_SECONDS_s(value: SqlString) -> SqlResult
             }
             Ok(ms) => ms,
         };
-        let ms = if negative {
-            -minutes * 60000 - seconds * 1000 - ms
-        } else {
-            minutes * 60000 + seconds * 1000 + ms
-        };
-        Ok(ShortInterval::from_milliseconds(ms))
+        short_interval_from_fields(
+            &value,
+            "INTERVAL MINUTE TO SECOND",
+            negative,
+            [0, 0, minutes, seconds, ms],
+        )
     } else {
         Err(SqlRuntimeError::from_string(format!(
             "Interval '{value}' does not have format 'minutes:seconds.fractions'"
@@ -2992,20 +3284,22 @@ cast_function!(
 
 #[doc(hidden)]
 pub fn cast_to_Timestamp_s(value: SqlString) -> SqlResult<Timestamp> {
-    if let Ok(v) = NaiveDateTime::parse_from_str(value.str(), "%Y-%m-%d %H:%M:%S%.f") {
+    let trimmed = java_trim(value.str());
+    if let Ok(v) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f") {
         //println!("Parsed successfully {} using {} into {:?} ({})",
         //         value, "%Y-%m-%d %H:%M:%S%.f", result, result.microseconds());
-        return Ok(Timestamp::from_naiveDateTime(v));
+        return Timestamp::legal_from_naiveDateTime(crate::timestamp::without_leap_second(v))
+            .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"));
     }
 
     // Try just a date.
     // parse_from_str fails to parse a datetime if there is no time in the format!
-    if let Ok(v) = NaiveDate::parse_from_str(value.str(), "%Y-%m-%d") {
+    if let Ok(v) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
         let dt = v.and_hms_opt(0, 0, 0).unwrap();
-        let result = Timestamp::from_microseconds(dt.and_utc().timestamp_micros());
         //println!("Parsed successfully {} using {} into {:?} ({})",
         //         value, "%Y-%m-%d", result, result.microseconds());
-        return Ok(result);
+        return Timestamp::legal_from_naiveDateTime(dt)
+            .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"));
     }
 
     Err(SqlRuntimeError::from_string(format!(
@@ -3057,8 +3351,16 @@ cast_function!(Timestamp, Timestamp, TimestampTz, TimestampTz);
 
 #[doc(hidden)]
 pub fn cast_to_Timestamp_i64(value: i64) -> SqlResult<Timestamp> {
-    // Calcite ignores sub-second units
-    Ok(Timestamp::from_milliseconds((value / 1000) * 1000))
+    Timestamp::legal_from_milliseconds(value)
+        .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"))
+}
+
+/// The error for a value whose conversion to `type_name` is not a legal timestamp.
+fn timestamp_out_of_range(value: &dyn Display, type_name: &str) -> Box<SqlRuntimeError> {
+    SqlRuntimeError::from_string(format!(
+        "Converting '{value}' to {type_name} produces a value outside the range \
+         0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999"
+    ))
 }
 
 cast_function!(Timestamp, Timestamp, i64, i64);
@@ -3067,15 +3369,43 @@ cast_function!(Timestamp, Timestamp, i64, i64);
 pub fn cast_to_Timestamp_SqlDecimal<const P: usize, const S: usize>(
     value: SqlDecimal<P, S>,
 ) -> SqlResult<Timestamp> {
-    match TryInto::<i64>::try_into(value) {
-        // Calcite ignores sub-second units
-        Ok(value) => Ok(Timestamp::from_milliseconds((value / 1000) * 1000)),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to TIMESTAMP: {}",
-            e
-        ))),
-    }
+    // The value is a number of milliseconds; round it to the nearest microsecond
+    let thousand = SqlDecimal::<4, 0>::new(1000, 0).unwrap();
+    let micros = value
+        .convert_round_even::<38, 3>()
+        .and_then(|millis| millis.checked_mul_generic::<4, 0, 38, 0>(thousand))
+        .and_then(|micros| i64::try_from(<i128 as From<SqlDecimal<38, 0>>>::from(micros)).ok());
+    micros
+        .and_then(Timestamp::legal_from_microseconds)
+        .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"))
 }
+
+/// The TIMESTAMP `millis` milliseconds after the Unix epoch, rounded to the
+/// nearest microsecond, or `None` if it is outside the legal range.
+fn timestamp_from_float_millis(millis: f64) -> Option<Timestamp> {
+    let micros = (millis * 1000.0).round_ties_even();
+    // NaN and infinities are outside this range
+    if !(i64::MIN as f64..=i64::MAX as f64).contains(&micros) {
+        return None;
+    }
+    Timestamp::legal_from_microseconds(micros as i64)
+}
+
+#[doc(hidden)]
+pub fn cast_to_Timestamp_d(value: F64) -> SqlResult<Timestamp> {
+    timestamp_from_float_millis(value.into_inner())
+        .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"))
+}
+
+cast_function!(Timestamp, Timestamp, d, F64);
+
+#[doc(hidden)]
+pub fn cast_to_Timestamp_f(value: F32) -> SqlResult<Timestamp> {
+    timestamp_from_float_millis(value.into_inner() as f64)
+        .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"))
+}
+
+cast_function!(Timestamp, Timestamp, f, F32);
 
 cast_function!(Timestamp <const P: usize, const S: usize>, Timestamp, SqlDecimal, SqlDecimal<P, S>);
 
@@ -3087,11 +3417,61 @@ pub fn cast_to_Timestamp_u64(value: u64) -> SqlResult<Timestamp> {
             "Error converting {value} to TIMESTAMP: {}",
             e
         ))),
-        Ok(result) => Ok(Timestamp::from_milliseconds(result)),
+        Ok(result) => cast_to_Timestamp_i64(result),
     }
 }
 
 cast_function!(Timestamp, Timestamp, u64, u64);
+
+// Saturating forms of the casts between numbers and TIMESTAMP.  A number below the legal range
+// converts to the first legal TIMESTAMP, and a number above it, or NaN, to the last.  A
+// TIMESTAMP converts through its number of milliseconds.
+
+/// The first legal TIMESTAMP if `negative`, the last otherwise.
+fn saturated_timestamp(negative: bool) -> Timestamp {
+    if negative {
+        Timestamp::FIRST_LEGAL
+    } else {
+        Timestamp::LAST_LEGAL
+    }
+}
+
+#[doc(hidden)]
+pub fn cast_to_Timestamp_i64_saturating(value: i64) -> Timestamp {
+    cast_to_Timestamp_i64(value).unwrap_or(saturated_timestamp(value < 0))
+}
+
+#[doc(hidden)]
+pub fn cast_to_Timestamp_u64_saturating(value: u64) -> Timestamp {
+    cast_to_Timestamp_u64(value).unwrap_or(Timestamp::LAST_LEGAL)
+}
+
+#[doc(hidden)]
+pub fn cast_to_Timestamp_d_saturating(value: F64) -> Timestamp {
+    cast_to_Timestamp_d(value).unwrap_or(saturated_timestamp(value.into_inner() < 0.0))
+}
+
+#[doc(hidden)]
+pub fn cast_to_Timestamp_f_saturating(value: F32) -> Timestamp {
+    cast_to_Timestamp_f(value).unwrap_or(saturated_timestamp(value.into_inner() < 0.0))
+}
+
+#[doc(hidden)]
+pub fn cast_to_Timestamp_SqlDecimal_saturating<const P: usize, const S: usize>(
+    value: SqlDecimal<P, S>,
+) -> Timestamp {
+    cast_to_Timestamp_SqlDecimal(value).unwrap_or(saturated_timestamp(value.is_negative()))
+}
+
+#[doc(hidden)]
+pub fn cast_to_i64_Timestamp_saturating(value: Timestamp) -> i64 {
+    value.milliseconds()
+}
+
+#[doc(hidden)]
+pub fn cast_to_u64_Timestamp_saturating(value: Timestamp) -> u64 {
+    cast_to_u64_i64_saturating(value.milliseconds())
+}
 
 #[doc(hidden)]
 #[inline]
@@ -3120,8 +3500,20 @@ cast_function!(u64, u64, Timestamp, Timestamp);
 pub fn cast_to_SqlDecimal_Timestamp<const P: usize, const S: usize>(
     value: Timestamp,
 ) -> SqlResult<SqlDecimal<P, S>> {
-    cast_to_SqlDecimal_i64::<P, S>(value.microseconds())
-        .map(|x| x.div(SqlDecimal::<P, S>::for_i32(1000)))
+    // The number of milliseconds, rounded toward zero to the scale of the result
+    SqlDecimal::<P, S>::new(value.microseconds() as i128, 3).ok_or_else(|| {
+        SqlRuntimeError::from_string(format!(
+            "Cannot represent {value} as DECIMAL({P}, {S}): precision of DECIMAL type too small to represent value"
+        ))
+    })
+}
+
+#[doc(hidden)]
+pub fn cast_to_SqlDecimal_Timestamp_saturating<const P: usize, const S: usize>(
+    value: Timestamp,
+) -> SqlDecimal<P, S> {
+    cast_to_SqlDecimal_Timestamp::<P, S>(value)
+        .unwrap_or(saturated_decimal(value.microseconds() >= 0))
 }
 
 #[doc(hidden)]
@@ -3166,7 +3558,25 @@ macro_rules! cast_ts {
             }
 
             cast_function!(Timestamp, Timestamp, $type_name, $arg_type);
+            cast_from_ts!($type_name, $arg_type);
 
+            #[doc(hidden)]
+            pub fn [<cast_to_Timestamp_ $type_name _saturating>](value: $arg_type) -> Timestamp {
+                cast_to_Timestamp_i64_saturating(value as i64)
+            }
+
+            #[doc(hidden)]
+            pub fn [<cast_to_ $type_name _Timestamp_saturating>](value: Timestamp) -> $arg_type {
+                [<cast_to_ $type_name _i64_saturating>](value.milliseconds())
+            }
+        }
+    };
+}
+
+/// Casts from TIMESTAMP, through the number of milliseconds since the epoch.
+macro_rules! cast_from_ts {
+    ($type_name: ident, $arg_type: ty) => {
+        ::paste::paste! {
             #[doc(hidden)]
                         pub fn [<cast_to_ $type_name _Timestamp>](value: Timestamp) -> SqlResult<$arg_type> {
                 match cast_to_i64_Timestamp(value) {
@@ -3190,14 +3600,15 @@ cast_ts!(i8, i8);
 cast_ts!(u32, u32);
 cast_ts!(u16, u16);
 cast_ts!(u8, u8);
-cast_ts!(f, F32);
-cast_ts!(d, F64);
+// The casts from floating point to TIMESTAMP are defined separately
+cast_from_ts!(f, F32);
+cast_from_ts!(d, F64);
 
 //////// casts to TimestampTz
 
 #[doc(hidden)]
 pub fn cast_to_TimestampTz_s(value: SqlString) -> SqlResult<TimestampTz> {
-    parse_timestamp_tz(value.str())
+    parse_timestamp_tz(java_trim(value.str()))
 }
 
 cast_function!(TimestampTz, TimestampTz, s, SqlString);
@@ -3239,13 +3650,6 @@ pub fn cast_to_TimestampTz_Timestamp(value: Timestamp) -> SqlResult<TimestampTz>
 cast_function!(TimestampTz, TimestampTz, Timestamp, Timestamp);
 
 #[doc(hidden)]
-pub fn cast_to_TimestampTz_i64(value: i64) -> SqlResult<TimestampTz> {
-    cast_to_Timestamp_i64(value).map(|x| x.into())
-}
-
-cast_function!(TimestampTz, TimestampTz, i64, i64);
-
-#[doc(hidden)]
 pub fn cast_to_TimestampTz_SqlDecimal<const P: usize, const S: usize>(
     value: SqlDecimal<P, S>,
 ) -> SqlResult<TimestampTz> {
@@ -3255,39 +3659,17 @@ pub fn cast_to_TimestampTz_SqlDecimal<const P: usize, const S: usize>(
 cast_function!(TimestampTz <const P: usize, const S: usize>, TimestampTz, SqlDecimal, SqlDecimal<P, S>);
 
 #[doc(hidden)]
-pub fn cast_to_TimestampTz_u64(value: u64) -> SqlResult<TimestampTz> {
-    let result: Result<i64, _> = value.try_into();
-    match result {
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to TIMESTAMP WITH TIME ZONE: {}",
-            e
-        ))),
-        Ok(result) => Ok(TimestampTz::from_milliseconds(result)),
-    }
-}
-
-cast_function!(TimestampTz, TimestampTz, u64, u64);
-
-#[doc(hidden)]
-#[inline]
-pub fn cast_to_i64_TimestampTz(value: TimestampTz) -> SqlResult<i64> {
-    Ok(value.milliseconds())
-}
-
-cast_function!(i64, i64, TimestampTz, TimestampTz);
-
-#[doc(hidden)]
-pub fn cast_to_u64_TimestampTz(value: TimestampTz) -> SqlResult<u64> {
-    cast_to_u64_Timestamp(value.into())
-}
-
-cast_function!(u64, u64, TimestampTz, TimestampTz);
-
-#[doc(hidden)]
 pub fn cast_to_SqlDecimal_TimestampTz<const P: usize, const S: usize>(
     value: TimestampTz,
 ) -> SqlResult<SqlDecimal<P, S>> {
     cast_to_SqlDecimal_Timestamp(value.into())
+}
+
+#[doc(hidden)]
+pub fn cast_to_SqlDecimal_TimestampTz_saturating<const P: usize, const S: usize>(
+    value: TimestampTz,
+) -> SqlDecimal<P, S> {
+    cast_to_SqlDecimal_Timestamp_saturating(value.into())
 }
 
 #[doc(hidden)]
@@ -3317,31 +3699,21 @@ pub fn cast_to_SqlDecimalN_TimestampTzN<const P: usize, const S: usize>(
     }
 }
 
+/// Casts between a number and TIMESTAMP WITH TIME ZONE, through the casts between
+/// the number and TIMESTAMP.
 macro_rules! cast_ts_tz {
     ($type_name: ident, $arg_type: ty) => {
         ::paste::paste! {
             #[doc(hidden)]
-                        pub fn [<cast_to_TimestampTz_ $type_name>](value: $arg_type) -> SqlResult<TimestampTz> {
-                match [< cast_to_i64_ $type_name >](value) {
-                    Ok(value) => cast_to_TimestampTz_i64(value),
-                    Err(e) => Err(SqlRuntimeError::from_string(format!(
-                        "Error converting {value} to TIMESTAMP WITH TIME ZONE: {}",
-                        e
-                    ))),
-                }
+            pub fn [<cast_to_TimestampTz_ $type_name>](value: $arg_type) -> SqlResult<TimestampTz> {
+                [<cast_to_Timestamp_ $type_name>](value).map(|x| x.into())
             }
 
             cast_function!(TimestampTz, TimestampTz, $type_name, $arg_type);
 
             #[doc(hidden)]
-                        pub fn [<cast_to_ $type_name _TimestampTz>](value: TimestampTz) -> SqlResult<$arg_type> {
-                match cast_to_i64_TimestampTz(value) {
-                    Ok(value) => [< cast_to_ $type_name _i64 >] (value),
-                    Err(e) => Err(SqlRuntimeError::from_string(format!(
-                        "Error converting {value} to TIMESTAMP WITH TIME ZONE: {}",
-                        e
-                    ))),
-                }
+            pub fn [<cast_to_ $type_name _TimestampTz>](value: TimestampTz) -> SqlResult<$arg_type> {
+                [<cast_to_ $type_name _Timestamp>](value.into())
             }
 
             cast_function!($type_name, $arg_type, TimestampTz, TimestampTz);
@@ -3349,7 +3721,8 @@ macro_rules! cast_ts_tz {
     };
 }
 
-// the 64-bit variants are defined separately
+cast_ts_tz!(i64, i64);
+cast_ts_tz!(u64, u64);
 cast_ts_tz!(i32, i32);
 cast_ts_tz!(i16, i16);
 cast_ts_tz!(i8, i8);
@@ -3358,6 +3731,47 @@ cast_ts_tz!(u16, u16);
 cast_ts_tz!(u8, u8);
 cast_ts_tz!(f, F32);
 cast_ts_tz!(d, F64);
+
+/// Saturating casts from a number to TIMESTAMP WITH TIME ZONE, and from TIMESTAMP WITH TIME ZONE
+/// to an integer, through the saturating casts with TIMESTAMP.
+macro_rules! saturating_cast_ts_tz {
+    ($type_name: ident, $arg_type: ty) => {
+        ::paste::paste! {
+            #[doc(hidden)]
+            pub fn [<cast_to_TimestampTz_ $type_name _saturating>](value: $arg_type) -> TimestampTz {
+                [<cast_to_Timestamp_ $type_name _saturating>](value).into()
+            }
+        }
+    };
+    ($type_name: ident, $arg_type: ty, integer) => {
+        saturating_cast_ts_tz!($type_name, $arg_type);
+
+        ::paste::paste! {
+            #[doc(hidden)]
+            pub fn [<cast_to_ $type_name _TimestampTz_saturating>](value: TimestampTz) -> $arg_type {
+                [<cast_to_ $type_name _Timestamp_saturating>](value.into())
+            }
+        }
+    };
+}
+
+saturating_cast_ts_tz!(i64, i64, integer);
+saturating_cast_ts_tz!(u64, u64, integer);
+saturating_cast_ts_tz!(i32, i32, integer);
+saturating_cast_ts_tz!(i16, i16, integer);
+saturating_cast_ts_tz!(i8, i8, integer);
+saturating_cast_ts_tz!(u32, u32, integer);
+saturating_cast_ts_tz!(u16, u16, integer);
+saturating_cast_ts_tz!(u8, u8, integer);
+saturating_cast_ts_tz!(f, F32);
+saturating_cast_ts_tz!(d, F64);
+
+#[doc(hidden)]
+pub fn cast_to_TimestampTz_SqlDecimal_saturating<const P: usize, const S: usize>(
+    value: SqlDecimal<P, S>,
+) -> TimestampTz {
+    cast_to_Timestamp_SqlDecimal_saturating(value).into()
+}
 
 //////////////////// Other casts
 
@@ -3489,7 +3903,10 @@ pub fn cast_to_bytes_sN(
     precision: i32,
     fixed: bool,
 ) -> SqlResult<ByteArray> {
-    cast_to_bytes_s(value.unwrap(), precision, fixed)
+    match value {
+        None => Err(cast_null("BINARY")),
+        Some(value) => cast_to_bytes_s(value, precision, fixed),
+    }
 }
 
 #[doc(hidden)]
@@ -3566,11 +3983,10 @@ pub fn cast_to_bytes_UuidN(
     precision: i32,
     fixed: bool,
 ) -> SqlResult<ByteArray> {
-    Ok(ByteArray::with_size(
-        value.unwrap().to_bytes(),
-        precision,
-        fixed,
-    ))
+    match value {
+        None => Err(cast_null("BINARY")),
+        Some(value) => cast_to_bytes_Uuid(value, precision, fixed),
+    }
 }
 
 #[doc(hidden)]
@@ -3646,18 +4062,21 @@ macro_rules! cast_to_variant {
             // cast_to_V_i32
             #[doc(hidden)]
             #[inline]
+            #[allow(deprecated)]
             pub fn [<cast_to_ V_ $result_name >] $(< $( const $var : $ty),* >)? ( value: $result_type ) -> SqlResult<Variant> {
                 Ok(Variant::from(value))
             }
 
             // cast_to_VN_i32
             #[doc(hidden)]
+            #[allow(deprecated)]
             pub fn [<cast_to_ VN_ $result_name >] $(< $( const $var : $ty),* >)? ( value: $result_type ) -> SqlResult<Option<Variant>> {
                 Ok(Some(Variant::from(value)))
             }
 
             // cast_to_V_i32N
             #[doc(hidden)]
+            #[allow(deprecated)]
             pub fn [<cast_to_ V_ $result_name N>] $(< $( const $var : $ty),* >)? ( value: Option<$result_type> ) -> SqlResult<Variant> {
                 match value {
                     None => Ok(Variant::SqlNull),
@@ -3667,6 +4086,7 @@ macro_rules! cast_to_variant {
 
             // cast_to_VN_i32N
             #[doc(hidden)]
+            #[allow(deprecated)]
             pub fn [<cast_to_ VN_ $result_name N>] $(< $( const $var : $ty),* >)? ( value: Option<$result_type> ) -> SqlResult<Option<Variant>> {
                 r2o([ <cast_to_ V_ $result_name N >] $(:: < $($var),* >)? (value))
             }
@@ -3682,6 +4102,7 @@ macro_rules! cast_from_variant {
         ::paste::paste! {
             // cast_to_i32N_V
             #[doc(hidden)]
+            #[allow(deprecated)]
             pub fn [< cast_to_ $result_name N _V >](value: Variant) -> SqlResult<Option<$result_type>> {
                 match value {
                     Variant::String(x) => r2o([< cast_to_ $result_name _s>](x)),
@@ -3692,6 +4113,7 @@ macro_rules! cast_from_variant {
 
             // cast_to_i32N_VN
             #[doc(hidden)]
+            #[allow(deprecated)]
             pub fn [<cast_to_ $result_name N_ VN >]( value: Option<Variant> ) -> SqlResult<Option<$result_type>> {
                 match value {
                     None => Ok(None),
@@ -3714,6 +4136,7 @@ macro_rules! cast_from_variant_numeric {
         ::paste::paste! {
             // e.g., cast_to_i32N_V
             #[doc(hidden)]
+            #[allow(deprecated)]
             pub fn [< cast_to_ $result_name N _V >](value: Variant) -> SqlResult<Option<$result_type>> {
                 match value {
                     Variant::String(x) => r2o([< cast_to_ $result_name _s>](x)),
@@ -3744,6 +4167,7 @@ macro_rules! cast_from_variant_numeric {
 
             // e.g., cast_to_i32N_VN
             #[doc(hidden)]
+            #[allow(deprecated)]
             pub fn [<cast_to_ $result_name N_ VN >]( value: Option<Variant> ) -> SqlResult<Option<$result_type>> {
                 match value {
                     None => Ok(None),
@@ -3754,6 +4178,7 @@ macro_rules! cast_from_variant_numeric {
     };
 }
 
+#[allow(deprecated)]
 macro_rules! cast_variant_numeric {
     ($result_name: ident, $result_type: ty, $enum: ident) => {
         cast_to_variant!($result_name, $result_type, $enum);
@@ -3797,9 +4222,10 @@ cast_variant!(
 cast_variant!(LongInterval_YEARS_TO_MONTHS, LongInterval, LongInterval);
 cast_variant!(LongInterval_MONTHS, LongInterval, LongInterval);
 cast_variant!(LongInterval_YEARS, LongInterval, LongInterval);
-cast_variant!(GeoPoint, GeoPoint, Geometry);
+cast_variant!(geopoint, GeoPoint, Geometry);
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_V_vec<T>(vec: Array<T>) -> SqlResult<Variant>
 where
     Variant: From<T>,
@@ -3809,6 +4235,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_VN_vec<T>(vec: Array<T>) -> SqlResult<Option<Variant>>
 where
     Variant: From<T>,
@@ -3818,6 +4245,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_V_vecN<T>(vec: Option<Array<T>>) -> SqlResult<Variant>
 where
     Variant: From<T>,
@@ -3830,6 +4258,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_VN_vecN<T>(vec: Option<Array<T>>) -> SqlResult<Option<Variant>>
 where
     Variant: From<T>,
@@ -3839,6 +4268,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_vec_V<T>(value: Variant) -> SqlResult<Array<T>>
 where
     Array<T>: TryFrom<Variant, Error = Box<dyn Error>>,
@@ -3853,6 +4283,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_vec_VN<T>(value: Option<Variant>) -> SqlResult<Option<Array<T>>>
 where
     Array<T>: TryFrom<Variant, Error = Box<dyn Error>>,
@@ -3865,6 +4296,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_vecN_V<T>(value: Variant) -> SqlResult<Option<Array<T>>>
 where
     Array<T>: TryFrom<Variant, Error = Box<dyn Error>>,
@@ -3878,6 +4310,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_vecN_VN<T>(value: Option<Variant>) -> SqlResult<Option<Array<T>>>
 where
     Array<T>: TryFrom<Variant, Error = Box<dyn Error>>,
@@ -3890,6 +4323,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_V_VN(value: Option<Variant>) -> SqlResult<Variant> {
     match value {
         None => Ok(Variant::SqlNull),
@@ -3900,6 +4334,7 @@ pub fn cast_to_V_VN(value: Option<Variant>) -> SqlResult<Variant> {
 /////// cast variant to map
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_V_map<K, V>(map: Map<K, V>) -> SqlResult<Variant>
 where
     Variant: From<K> + From<V>,
@@ -3910,6 +4345,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_VN_map<K, V>(map: Map<K, V>) -> SqlResult<Option<Variant>>
 where
     Variant: From<K> + From<V>,
@@ -3919,6 +4355,7 @@ where
     r2o(cast_to_V_map(map))
 }
 
+#[allow(deprecated)]
 pub fn cast_to_V_mapN<K, V>(map: Option<Map<K, V>>) -> SqlResult<Variant>
 where
     Variant: From<K> + From<V>,
@@ -3932,6 +4369,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_VN_mapN<K, V>(map: Option<Map<K, V>>) -> SqlResult<Option<Variant>>
 where
     Variant: From<K> + From<V>,
@@ -3941,6 +4379,7 @@ where
     r2o(cast_to_V_mapN(map))
 }
 
+#[allow(deprecated)]
 pub fn cast_to_map_V<K, V>(value: Variant) -> SqlResult<Map<K, V>>
 where
     Map<K, V>: TryFrom<Variant, Error = Box<dyn Error>>,
@@ -3955,6 +4394,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_map_VN<K, V>(value: Option<Variant>) -> SqlResult<Option<Map<K, V>>>
 where
     Map<K, V>: TryFrom<Variant, Error = Box<dyn Error>>,
@@ -3966,6 +4406,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_mapN_V<K, V>(value: Variant) -> SqlResult<Option<Map<K, V>>>
 where
     Map<K, V>: TryFrom<Variant, Error = Box<dyn Error>>,
@@ -3977,6 +4418,7 @@ where
 }
 
 #[doc(hidden)]
+#[allow(deprecated)]
 pub fn cast_to_mapN_VN<K, V>(value: Option<Variant>) -> SqlResult<Option<Map<K, V>>>
 where
     Map<K, V>: TryFrom<Variant, Error = Box<dyn Error>>,
@@ -4033,6 +4475,183 @@ mod tests {
         interval::{LongInterval, ShortInterval},
         limit_or_size_string,
     };
+
+    #[test]
+    fn interval_casts_truncate() {
+        use crate::{
+            cast_to_LongInterval_MONTHS_LongInterval, cast_to_LongInterval_YEARS_LongInterval,
+            cast_to_ShortInterval_DAYS_ShortInterval,
+            cast_to_ShortInterval_HOURS_TO_MINUTES_ShortInterval,
+            cast_to_ShortInterval_SECONDS_ShortInterval,
+        };
+
+        let months = LongInterval::from_months;
+        assert_eq!(
+            cast_to_LongInterval_YEARS_LongInterval(months(19)).unwrap(),
+            months(12)
+        );
+        assert_eq!(
+            cast_to_LongInterval_YEARS_LongInterval(months(-19)).unwrap(),
+            months(-12)
+        );
+        assert_eq!(
+            cast_to_LongInterval_YEARS_LongInterval(months(i32::MIN)).unwrap(),
+            months(-178956970 * 12)
+        );
+        assert_eq!(
+            cast_to_LongInterval_MONTHS_LongInterval(months(19)).unwrap(),
+            months(19)
+        );
+
+        let hours = |h: i64| ShortInterval::from_microseconds(h * 3_600_000_000);
+        let micros = ShortInterval::from_microseconds;
+        assert_eq!(
+            cast_to_ShortInterval_DAYS_ShortInterval(hours(-25)).unwrap(),
+            hours(-24)
+        );
+        assert_eq!(
+            cast_to_ShortInterval_HOURS_TO_MINUTES_ShortInterval(micros(90_500_000)).unwrap(),
+            micros(60_000_000)
+        );
+        assert_eq!(
+            cast_to_ShortInterval_SECONDS_ShortInterval(micros(1_500_001)).unwrap(),
+            micros(1_500_001)
+        );
+    }
+
+    #[test]
+    fn decimal_to_short_interval_truncates() {
+        use crate::{
+            cast_to_ShortInterval_DAYS_SqlDecimal, cast_to_ShortInterval_SECONDS_SqlDecimal,
+        };
+
+        let value = SqlDecimal::<5, 2>::new(-150, 2).unwrap();
+        // A day holds no fraction; a second does
+        assert_eq!(
+            cast_to_ShortInterval_DAYS_SqlDecimal(value).unwrap(),
+            ShortInterval::from_microseconds(-86_400_000_000)
+        );
+        assert_eq!(
+            cast_to_ShortInterval_SECONDS_SqlDecimal(value).unwrap(),
+            ShortInterval::from_microseconds(-1_500_000)
+        );
+    }
+
+    #[test]
+    fn date_casts_out_of_range() {
+        // An out-of-range result is an error, not a panic, so SAFE_CAST produces NULL
+        use crate::cast_to_Date_s;
+
+        let s = SqlString::from_ref;
+        assert!(cast_to_Date_s(s("0000-01-01")).is_err());
+        assert!(cast_to_Date_s(s("-0001-01-01")).is_err());
+        assert!(cast_to_Date_s(s("+10000-01-01")).is_err());
+        assert!(cast_to_Date_s(s("0001-01-01")).is_ok());
+    }
+
+    #[test]
+    fn timestamp_casts_out_of_range() {
+        // An out-of-range result is an error, not a panic, so SAFE_CAST produces NULL
+        use crate::{
+            cast_to_Timestamp_i64, cast_to_Timestamp_s, cast_to_Timestamp_u64,
+            cast_to_TimestampTz_s, cast_to_TimestampTz_u64,
+        };
+
+        let millis = |text: &str| {
+            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis()
+        };
+        let year_10000 = millis("+10000-01-01");
+        assert!(cast_to_Timestamp_i64(year_10000).is_err());
+        assert!(cast_to_Timestamp_i64(year_10000 - 1000).is_ok());
+        assert!(cast_to_Timestamp_i64(i64::MAX).is_err());
+        assert!(cast_to_Timestamp_u64(year_10000 as u64).is_err());
+        assert!(cast_to_TimestampTz_u64(year_10000 as u64).is_err());
+
+        let s = SqlString::from_ref;
+        assert!(cast_to_Timestamp_s(s("0000-06-01 00:00:00")).is_err());
+        assert!(cast_to_Timestamp_s(s("+10000-01-01")).is_err());
+        assert!(cast_to_Timestamp_s(s("9999-12-31 23:59:59.999999")).is_ok());
+        assert!(cast_to_TimestampTz_s(s("0001-01-01 00:00:00 +05:00")).is_err());
+        assert!(cast_to_TimestampTz_s(s("0001-01-01 05:00:00 +05:00")).is_ok());
+    }
+
+    #[test]
+    fn leap_second_casts() {
+        use crate::{Time, cast_to_Time_s, cast_to_Timestamp_s, cast_to_TimestampTz_s};
+
+        // A leap second is the last instant of the second before it
+        let s = SqlString::from_ref;
+        assert_eq!(
+            cast_to_Time_s(s("12:30:60")).unwrap(),
+            cast_to_Time_s(s("12:30:59.999999999")).unwrap()
+        );
+        assert_eq!(
+            cast_to_Time_s(s("23:59:60")).unwrap(),
+            Time::from_nanoseconds(Time::ONE_DAY.nanoseconds() - 1)
+        );
+        assert_eq!(
+            cast_to_Timestamp_s(s("2024-12-31 23:59:60")).unwrap(),
+            cast_to_Timestamp_s(s("2024-12-31 23:59:59.999999")).unwrap()
+        );
+        assert_eq!(
+            cast_to_TimestampTz_s(s("2024-12-31 23:59:60 +00:00")).unwrap(),
+            cast_to_TimestampTz_s(s("2024-12-31 23:59:59.999999 +00:00")).unwrap()
+        );
+    }
+
+    #[test]
+    fn integer_casts_to_timestamp_keep_milliseconds() {
+        // Signed and unsigned integers give the same timestamp
+        use crate::{
+            cast_to_Timestamp_i64, cast_to_Timestamp_u64, cast_to_TimestampTz_i64,
+            cast_to_TimestampTz_u64,
+        };
+
+        let unsigned = cast_to_Timestamp_u64(1500).unwrap();
+        assert_eq!(unsigned, cast_to_Timestamp_i64(1500).unwrap());
+        assert_eq!(unsigned.microseconds(), 1_500_000);
+        assert_eq!(
+            cast_to_Timestamp_i64(-1500).unwrap().microseconds(),
+            -1_500_000
+        );
+        let unsigned = cast_to_TimestampTz_u64(1500).unwrap();
+        assert_eq!(unsigned, cast_to_TimestampTz_i64(1500).unwrap());
+    }
+
+    #[test]
+    fn fractional_milliseconds_to_timestamp() {
+        // A fraction of a millisecond is rounded to the nearest microsecond, ties to even
+        use crate::{
+            SqlResult, Timestamp, cast_to_Timestamp_SqlDecimal, cast_to_Timestamp_d,
+            cast_to_Timestamp_f,
+        };
+        use dbsp::algebra::{F32, F64};
+
+        let micros = |ts: SqlResult<Timestamp>| ts.unwrap().microseconds();
+        let decimal = |value: i128| SqlDecimal::<10, 4>::new(value, 4).unwrap();
+        assert_eq!(
+            micros(cast_to_Timestamp_SqlDecimal(decimal(102_000))),
+            10_200
+        );
+        assert_eq!(
+            micros(cast_to_Timestamp_SqlDecimal(decimal(-15_000))),
+            -1_500
+        );
+        assert_eq!(micros(cast_to_Timestamp_SqlDecimal(decimal(10_005))), 1_000);
+        assert_eq!(micros(cast_to_Timestamp_SqlDecimal(decimal(10_015))), 1_002);
+        // 4.35 * 1000 is 4349.999... in binary floating point
+        assert_eq!(micros(cast_to_Timestamp_d(F64::new(4.35))), 4_350);
+        assert_eq!(micros(cast_to_Timestamp_d(F64::new(-1.5))), -1_500);
+        assert_eq!(micros(cast_to_Timestamp_f(F32::new(1.5))), 1_500);
+        assert!(cast_to_Timestamp_d(F64::new(f64::NAN)).is_err());
+        assert!(cast_to_Timestamp_d(F64::new(f64::INFINITY)).is_err());
+        assert!(cast_to_Timestamp_d(F64::new(1e300)).is_err());
+    }
 
     #[test]
     fn binary_to_uuid() {
@@ -4306,6 +4925,36 @@ mod tests {
     }
 
     #[test]
+    fn most_negative_short_interval_to_string() {
+        type Cast = fn(ShortInterval, i32, bool) -> crate::SqlResult<SqlString>;
+        let cases: [(Cast, &str); 10] = [
+            (cast_to_s_ShortInterval_DAYS, "-106751991"),
+            (cast_to_s_ShortInterval_HOURS, "-2562047788"),
+            (cast_to_s_ShortInterval_DAYS_TO_HOURS, "-106751991 04"),
+            (cast_to_s_ShortInterval_MINUTES, "-153722867280"),
+            (cast_to_s_ShortInterval_DAYS_TO_MINUTES, "-106751991 04:00"),
+            (cast_to_s_ShortInterval_HOURS_TO_MINUTES, "-2562047788:00"),
+            (cast_to_s_ShortInterval_SECONDS, "-9223372036854.775808"),
+            (
+                cast_to_s_ShortInterval_DAYS_TO_SECONDS,
+                "-106751991 04:00:54.775808",
+            ),
+            (
+                cast_to_s_ShortInterval_HOURS_TO_SECONDS,
+                "-2562047788:00:54.775808",
+            ),
+            (
+                cast_to_s_ShortInterval_MINUTES_TO_SECONDS,
+                "-153722867280:54.775808",
+            ),
+        ];
+        let min = ShortInterval::from_microseconds(i64::MIN);
+        for (cast, expected) in cases {
+            assert_eq!(cast(min, -1, false).unwrap(), SqlString::from_ref(expected));
+        }
+    }
+
+    #[test]
     fn bool_to_string() {
         assert_eq!(
             cast_to_s_b(true, -1, false).unwrap(),
@@ -4415,5 +5064,402 @@ mod tests {
                 SqlString::from_ref(expected)
             );
         }
+    }
+
+    #[test]
+    fn string_casts_trim_like_java() {
+        use crate::{
+            F32, F64, cast_to_Date_s, cast_to_SqlDecimal_s, cast_to_SqlDecimalN_s,
+            cast_to_SqlDecimalN_sN, cast_to_Time_s, cast_to_Timestamp_s, cast_to_TimestampTz_s,
+            cast_to_b_s, cast_to_d_s, cast_to_f_s, cast_to_i32_s,
+        };
+
+        // Java's String.trim removes all characters up to U+0020, but not U+00A0
+        let padded = |s: &str| SqlString::from_ref(&format!("\u{1} \t{s}\n"));
+        let decimal = SqlDecimal::<10, 2>::new(150, 2).unwrap();
+        assert_eq!(
+            cast_to_SqlDecimal_s::<10, 2>(padded("1.5")).unwrap(),
+            decimal
+        );
+        assert_eq!(
+            cast_to_SqlDecimalN_s::<10, 2>(padded("1.5")).unwrap(),
+            Some(decimal)
+        );
+        assert_eq!(
+            cast_to_SqlDecimalN_sN::<10, 2>(Some(padded("1.5"))).unwrap(),
+            Some(decimal)
+        );
+        assert_eq!(cast_to_i32_s(padded("7")).unwrap(), 7);
+        assert_eq!(cast_to_d_s(padded("1.5")).unwrap(), F64::from(1.5f64));
+        assert_eq!(cast_to_f_s(padded("1.5")).unwrap(), F32::from(1.5f32));
+        assert!(cast_to_b_s(padded("TRUE")).unwrap());
+
+        let date = "2020-01-02";
+        let time = "10:11:12.5";
+        let timestamp = "2020-01-02 10:11:12.5";
+        let timestamp_tz = "2020-01-02 10:11:12.5 +02:00";
+        let plain = SqlString::from_ref;
+        assert_eq!(
+            cast_to_Date_s(padded(date)).unwrap(),
+            cast_to_Date_s(plain(date)).unwrap()
+        );
+        assert_eq!(
+            cast_to_Time_s(padded(time)).unwrap(),
+            cast_to_Time_s(plain(time)).unwrap()
+        );
+        assert_eq!(
+            cast_to_Timestamp_s(padded(timestamp)).unwrap(),
+            cast_to_Timestamp_s(plain(timestamp)).unwrap()
+        );
+        assert_eq!(
+            cast_to_Timestamp_s(padded(date)).unwrap(),
+            cast_to_Timestamp_s(plain(date)).unwrap()
+        );
+        assert_eq!(
+            cast_to_TimestampTz_s(padded(timestamp_tz)).unwrap(),
+            cast_to_TimestampTz_s(plain(timestamp_tz)).unwrap()
+        );
+
+        let nbsp = SqlString::from_ref("\u{a0}7");
+        assert!(cast_to_i32_s(nbsp.clone()).is_err());
+        assert!(cast_to_SqlDecimal_s::<10, 2>(nbsp).is_err());
+    }
+
+    #[test]
+    fn string_to_decimal_errors() {
+        use crate::{cast_to_SqlDecimal_s, cast_to_SqlDecimal_sN};
+
+        assert_eq!(
+            cast_to_SqlDecimal_sN::<10, 2>(None)
+                .unwrap_err()
+                .to_string(),
+            "cast of NULL value to non-null type DECIMAL"
+        );
+
+        for (input, reason) in [
+            ("1.5x", "Syntax error in numeric value"),
+            ("123456789", "Value out of range"),
+        ] {
+            assert_eq!(
+                cast_to_SqlDecimal_s::<10, 2>(SqlString::from_ref(input))
+                    .unwrap_err()
+                    .to_string(),
+                format!("Error converting '{input}' to DECIMAL(10, 2): {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn string_to_short_interval_field_out_of_range() {
+        use crate::{
+            cast_to_ShortInterval_DAYS_TO_HOURS_s, cast_to_ShortInterval_DAYS_TO_MINUTES_s,
+            cast_to_ShortInterval_DAYS_TO_SECONDS_s, cast_to_ShortInterval_HOURS_TO_MINUTES_s,
+            cast_to_ShortInterval_HOURS_TO_SECONDS_s, cast_to_ShortInterval_MINUTES_TO_SECONDS_s,
+        };
+
+        let s = SqlString::from_ref;
+        for (result, message) in [
+            (
+                cast_to_ShortInterval_DAYS_TO_HOURS_s(s("1 24")),
+                "hour '24' must be between 0 and 23",
+            ),
+            (
+                cast_to_ShortInterval_DAYS_TO_MINUTES_s(s("1 23:60")),
+                "minute '60' must be between 0 and 59",
+            ),
+            (
+                cast_to_ShortInterval_DAYS_TO_SECONDS_s(s("1 23:59:60")),
+                "second '60' must be between 0 and 59",
+            ),
+            (
+                cast_to_ShortInterval_HOURS_TO_MINUTES_s(s("10:99")),
+                "minute '99' must be between 0 and 59",
+            ),
+            (
+                cast_to_ShortInterval_HOURS_TO_SECONDS_s(s("10:59:60")),
+                "second '60' must be between 0 and 59",
+            ),
+            (
+                cast_to_ShortInterval_MINUTES_TO_SECONDS_s(s("10:60")),
+                "second '60' must be between 0 and 59",
+            ),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), message);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn string_to_interval_overflow() {
+        use crate::{
+            SqlResult, cast_to_LongInterval_YEARS_TO_MONTHS_s,
+            cast_to_ShortInterval_DAYS_TO_HOURS_s, cast_to_ShortInterval_DAYS_TO_MINUTES_s,
+            cast_to_ShortInterval_DAYS_TO_SECONDS_s, cast_to_ShortInterval_HOURS_TO_MINUTES_s,
+            cast_to_ShortInterval_HOURS_TO_SECONDS_s, cast_to_ShortInterval_MINUTES_TO_SECONDS_s,
+            cast_to_ShortInterval_SECONDS_s,
+        };
+
+        let s = SqlString::from_ref;
+        // 100000000 days fit in microseconds; 200000000 days fit only in milliseconds
+        assert_eq!(
+            cast_to_ShortInterval_DAYS_TO_HOURS_s(s("-100000000 0")).unwrap(),
+            ShortInterval::from_microseconds(-100_000_000 * 86_400_000_000)
+        );
+        assert_eq!(
+            cast_to_ShortInterval_DAYS_TO_SECONDS_s(s("-1 10:10:10.123")).unwrap(),
+            ShortInterval::from_microseconds(-123_010_123_000)
+        );
+        let cases: [(fn(SqlString) -> SqlResult<ShortInterval>, &str, &str); 7] = [
+            (
+                cast_to_ShortInterval_DAYS_TO_HOURS_s,
+                "200000000 0",
+                "INTERVAL DAY TO HOUR",
+            ),
+            (
+                cast_to_ShortInterval_DAYS_TO_MINUTES_s,
+                "-200000000 0:0",
+                "INTERVAL DAY TO MINUTE",
+            ),
+            (
+                cast_to_ShortInterval_DAYS_TO_SECONDS_s,
+                "9223372036854775807 0:0:0",
+                "INTERVAL DAY TO SECOND",
+            ),
+            (
+                cast_to_ShortInterval_HOURS_TO_MINUTES_s,
+                "9223372036854775807:0",
+                "INTERVAL HOUR TO MINUTE",
+            ),
+            (
+                cast_to_ShortInterval_HOURS_TO_SECONDS_s,
+                "9223372036854775807:0:0",
+                "INTERVAL HOUR TO SECOND",
+            ),
+            (
+                cast_to_ShortInterval_MINUTES_TO_SECONDS_s,
+                "9223372036854775807:0",
+                "INTERVAL MINUTE TO SECOND",
+            ),
+            (
+                cast_to_ShortInterval_SECONDS_s,
+                "9223372036854775807",
+                "INTERVAL SECOND",
+            ),
+        ];
+        for (cast, input, type_name) in cases {
+            assert_eq!(
+                cast(s(input)).unwrap_err().to_string(),
+                format!("Interval '{input}' is out of range for {type_name}")
+            );
+        }
+        assert_eq!(
+            cast_to_LongInterval_YEARS_TO_MONTHS_s(s("200000000-0"))
+                .unwrap_err()
+                .to_string(),
+            "Interval '200000000-0' is out of range for INTERVAL YEAR TO MONTH"
+        );
+    }
+
+    #[test]
+    fn string_to_year_month_interval() {
+        use crate::cast_to_LongInterval_YEARS_TO_MONTHS_s;
+
+        let cast = |input: &str| cast_to_LongInterval_YEARS_TO_MONTHS_s(SqlString::from_ref(input));
+        for (input, months) in [
+            ("-0-5", -5),
+            ("-1-1", -13),
+            ("+1-11", 23),
+            ("15", 15),
+            ("-15", -15),
+        ] {
+            assert_eq!(cast(input).unwrap(), LongInterval::from_months(months));
+        }
+        assert_eq!(
+            cast("1-12").unwrap_err().to_string(),
+            "month '12' must be between 0 and 11"
+        );
+    }
+
+    #[test]
+    fn number_to_interval_overflow() {
+        use crate::{
+            cast_to_ShortInterval_HOURS_i64, cast_to_ShortInterval_MINUTES_u64,
+            cast_to_ShortInterval_SECONDS_i64,
+        };
+
+        // Each value fits in milliseconds, but not in microseconds
+        assert!(cast_to_ShortInterval_HOURS_i64(2_000_000_000_000).is_err());
+        assert!(cast_to_ShortInterval_MINUTES_u64(200_000_000_000_000).is_err());
+        assert!(cast_to_ShortInterval_SECONDS_i64(10_000_000_000_000_000).is_err());
+    }
+
+    #[test]
+    fn timestamp_to_decimal() {
+        use crate::{SqlDecimal, Timestamp, cast_to_SqlDecimal_Timestamp};
+
+        // 2024-01-01 00:00:00: the milliseconds have 13 digits, the microseconds 16
+        let timestamp = Timestamp::from_milliseconds(1_704_067_200_000);
+        let result = cast_to_SqlDecimal_Timestamp::<15, 0>(timestamp).unwrap();
+        assert_eq!(
+            result,
+            SqlDecimal::<15, 0>::new(1_704_067_200_000, 0).unwrap()
+        );
+        assert!(cast_to_SqlDecimal_Timestamp::<12, 0>(timestamp).is_err());
+        // A DECIMAL with fewer than 10 integer digits
+        let second = Timestamp::from_milliseconds(1000);
+        let result = cast_to_SqlDecimal_Timestamp::<9, 0>(second).unwrap();
+        assert_eq!(result, SqlDecimal::<9, 0>::new(1000, 0).unwrap());
+        // The microseconds are the fraction, rounded toward zero
+        let before = Timestamp::from_microseconds(-1500);
+        let result = cast_to_SqlDecimal_Timestamp::<10, 0>(before).unwrap();
+        assert_eq!(result, SqlDecimal::<10, 0>::new(-1, 0).unwrap());
+        let result = cast_to_SqlDecimal_Timestamp::<10, 3>(before).unwrap();
+        assert_eq!(result, SqlDecimal::<10, 3>::new(-1500, 3).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod saturating_test {
+    use crate::{
+        LongInterval, ShortInterval, SqlDecimal, cast_to_SqlDecimal_LongInterval_MONTHS_saturating,
+        cast_to_SqlDecimal_ShortInterval_SECONDS_saturating,
+        cast_to_SqlDecimal_SqlDecimal_saturating, cast_to_SqlDecimal_d_saturating,
+        cast_to_SqlDecimal_i32_saturating, cast_to_SqlDecimal_u64_saturating,
+        cast_to_i8_LongInterval_YEARS_saturating, cast_to_i8_i32_saturating,
+        cast_to_i32_ShortInterval_MINUTES_saturating, cast_to_i32_SqlDecimal_saturating,
+        cast_to_i32_d_saturating, cast_to_i32_u64_saturating, cast_to_u32_i64_saturating,
+        cast_to_u64_ShortInterval_SECONDS_saturating,
+    };
+    use dbsp::algebra::F64;
+
+    type D3 = SqlDecimal<3, 1>;
+
+    #[test]
+    fn saturating_casts_of_intervals() {
+        let minimum = ShortInterval::from_microseconds(i64::MIN);
+        assert_eq!(
+            cast_to_i32_ShortInterval_MINUTES_saturating(minimum),
+            i32::MIN
+        );
+        let hour = ShortInterval::from_seconds(3600);
+        assert_eq!(cast_to_i32_ShortInterval_MINUTES_saturating(hour), 60);
+        assert_eq!(cast_to_u64_ShortInterval_SECONDS_saturating(-hour), 0);
+        let centuries = LongInterval::from_months(12 * 300);
+        assert_eq!(cast_to_i8_LongInterval_YEARS_saturating(centuries), i8::MAX);
+        let result: D3 = cast_to_SqlDecimal_ShortInterval_SECONDS_saturating(-hour);
+        assert_eq!(result, D3::MIN);
+        let result: D3 = cast_to_SqlDecimal_LongInterval_MONTHS_saturating(centuries);
+        assert_eq!(result, D3::MAX);
+    }
+
+    #[test]
+    fn saturating_casts_to_intervals() {
+        use crate::{
+            cast_to_LongInterval_YEARS_SqlDecimal_saturating,
+            cast_to_LongInterval_YEARS_u64_saturating, cast_to_ShortInterval_DAYS_i64_saturating,
+            cast_to_ShortInterval_HOURS_i8_saturating,
+        };
+
+        assert_eq!(
+            cast_to_ShortInterval_DAYS_i64_saturating(i64::MIN),
+            ShortInterval::from_microseconds(i64::MIN)
+        );
+        assert_eq!(
+            cast_to_ShortInterval_HOURS_i8_saturating(-2),
+            ShortInterval::from_seconds(-7200)
+        );
+        assert_eq!(
+            cast_to_LongInterval_YEARS_u64_saturating(u64::MAX),
+            LongInterval::from_months(i32::MAX)
+        );
+        let large = SqlDecimal::<12, 0>::new(-100_000_000_000, 0).unwrap();
+        assert_eq!(
+            cast_to_LongInterval_YEARS_SqlDecimal_saturating(large),
+            LongInterval::from_months(i32::MIN)
+        );
+    }
+
+    #[test]
+    fn saturating_casts_with_timestamps() {
+        use crate::{
+            Timestamp, TimestampTz, cast_to_SqlDecimal_Timestamp_saturating,
+            cast_to_SqlDecimal_TimestampTz_saturating, cast_to_Timestamp_SqlDecimal_saturating,
+            cast_to_Timestamp_d_saturating, cast_to_Timestamp_i64_saturating,
+            cast_to_Timestamp_u64_saturating, cast_to_TimestampTz_i32_saturating,
+            cast_to_i8_Timestamp_saturating, cast_to_u16_TimestampTz_saturating,
+            cast_to_u64_Timestamp_saturating,
+        };
+
+        assert_eq!(
+            cast_to_Timestamp_i64_saturating(i64::MIN),
+            Timestamp::FIRST_LEGAL
+        );
+        assert_eq!(
+            cast_to_Timestamp_i64_saturating(1000),
+            Timestamp::from_milliseconds(1000)
+        );
+        assert_eq!(
+            cast_to_Timestamp_u64_saturating(u64::MAX),
+            Timestamp::LAST_LEGAL
+        );
+        assert_eq!(
+            cast_to_Timestamp_d_saturating(F64::new(f64::NAN)),
+            Timestamp::LAST_LEGAL
+        );
+        let large = SqlDecimal::<38, 0>::new(-100_000_000_000_000_000, 0).unwrap();
+        assert_eq!(
+            cast_to_Timestamp_SqlDecimal_saturating(large),
+            Timestamp::FIRST_LEGAL
+        );
+        let minute: TimestampTz = Timestamp::from_milliseconds(-60_000).into();
+        assert_eq!(cast_to_TimestampTz_i32_saturating(-60_000), minute);
+        assert_eq!(
+            cast_to_i8_Timestamp_saturating(Timestamp::LAST_LEGAL),
+            i8::MAX
+        );
+        assert_eq!(cast_to_u64_Timestamp_saturating(Timestamp::FIRST_LEGAL), 0);
+        assert_eq!(cast_to_u16_TimestampTz_saturating(minute), 0);
+        let result: D3 = cast_to_SqlDecimal_Timestamp_saturating(Timestamp::LAST_LEGAL);
+        assert_eq!(result, D3::MAX);
+        let result: D3 = cast_to_SqlDecimal_TimestampTz_saturating(minute);
+        assert_eq!(result, D3::MIN);
+    }
+
+    #[test]
+    fn saturating_casts_to_integers() {
+        assert_eq!(cast_to_i8_i32_saturating(300), i8::MAX);
+        assert_eq!(cast_to_i8_i32_saturating(-300), i8::MIN);
+        assert_eq!(cast_to_i8_i32_saturating(-3), -3);
+        assert_eq!(cast_to_u32_i64_saturating(-5), 0);
+        assert_eq!(cast_to_i32_u64_saturating(u64::MAX), i32::MAX);
+        assert_eq!(cast_to_i32_d_saturating(F64::new(f64::NAN)), i32::MAX);
+        assert_eq!(
+            cast_to_i32_d_saturating(F64::new(f64::NEG_INFINITY)),
+            i32::MIN
+        );
+        assert_eq!(cast_to_i32_d_saturating(F64::new(1e20)), i32::MAX);
+        assert_eq!(cast_to_i32_d_saturating(F64::new(-3.7)), -3);
+        let large = SqlDecimal::<12, 0>::new(-100_000_000_000, 0).unwrap();
+        assert_eq!(cast_to_i32_SqlDecimal_saturating(large), i32::MIN);
+    }
+
+    #[test]
+    fn saturating_casts_to_decimals() {
+        let result: D3 = cast_to_SqlDecimal_i32_saturating(1000);
+        assert_eq!(result, D3::MAX);
+        let result: D3 = cast_to_SqlDecimal_i32_saturating(-1000);
+        assert_eq!(result, D3::MIN);
+        let result: D3 = cast_to_SqlDecimal_u64_saturating(u64::MAX);
+        assert_eq!(result, D3::MAX);
+        let result: D3 = cast_to_SqlDecimal_d_saturating(F64::new(f64::NAN));
+        assert_eq!(result, D3::MAX);
+        let result: D3 = cast_to_SqlDecimal_d_saturating(F64::new(-1e10));
+        assert_eq!(result, D3::MIN);
+        let wide = SqlDecimal::<5, 1>::new(-12345, 1).unwrap();
+        let result: D3 = cast_to_SqlDecimal_SqlDecimal_saturating(wide);
+        assert_eq!(result, D3::MIN);
+        let fits = SqlDecimal::<5, 1>::new(-123, 1).unwrap();
+        let result: D3 = cast_to_SqlDecimal_SqlDecimal_saturating(fits);
+        assert_eq!(result, D3::new(-123, 1).unwrap());
     }
 }

@@ -37,8 +37,9 @@ jobs:
   # The trust gate of a public repository. Nothing PR-authored runs here:
   # main-branch scripts and API calls. The observe job starts only when a
   # watched test job failed, the PR is still open, its branch lives in this
-  # repo and its author is a feldera org member. A fork's test output is
-  # untrusted text and never reaches a job holding a write token.
+  # repo and its author is a feldera org member or one of fred's apps. A
+  # fork's test output is untrusted text and never reaches a job holding a
+  # write token.
   triage:
     name: Triage the failed run
     # Merge-queue runs only: a workflow_dispatch of ci.yml has no PR to
@@ -105,6 +106,9 @@ jobs:
           ORG_TOKEN: ${{ steps.app-token-org.outputs.token }}
           ORG: ${{ github.repository_owner }}
           PR_NUMBER: ${{ steps.capture.outputs.pr_number }}
+          TRUSTED_BOT_AUTHORS: |
+            app/mythical-fred-oss
+            app/mythical-fred-ops
         run: |
           pr=$(gh pr view "$PR_NUMBER" --json author,headRefName,isCrossRepository,state)
           author=$(jq -r .author.login <<<"$pr")
@@ -119,6 +123,14 @@ jobs:
           if [ "$(jq -r .state <<<"$pr")" != "OPEN" ]; then
             echo "PR #$PR_NUMBER is no longer open; no observation"
             echo "trusted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # fred's own GitHub Apps open PRs too and are not org members; gh
+          # shows an app author as app/<slug>, a name no user account can take
+          if [ "$(jq -r .author.is_bot <<<"$pr")" = "true" ] &&
+             grep -qxF "$author" <<<"$TRUSTED_BOT_AUTHORS"; then
+            echo "$author is a trusted feldera app"
+            echo "trusted=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # 204 for a member, public or private; 404 otherwise. An API failure
@@ -138,7 +150,7 @@ jobs:
     runs-on: k8s-dev-amd64
     timeout-minutes: 90
     container:
-      image: ghcr.io/feldera/feldera-dev:sha-6f8e388fcd3b56c72a9305f108ae43dd07e3897e
+      image: ghcr.io/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
     permissions:
       # for the Anthropic WIF token exchange
       id-token: write
@@ -215,7 +227,7 @@ jobs:
       # behind the triage gate)
       - name: Debug the failure and report it
         timeout-minutes: 75
-        uses: anthropics/claude-code-action@239e3a730883eeb5c53db12b0fc9573b3024b126 # v1
+        uses: anthropics/claude-code-action@8cf3482550831fb35a4fc3fbf7ca139cf8028b4c # v1.0.233
         with:
           settings: ${{ vars.CLAUDE_SETTINGS_JSON }}
           anthropic_federation_rule_id: fdrl_012Ldki1r2iLWz2gPUGJScLL
@@ -236,8 +248,9 @@ jobs:
 
             ${{ vars.FRED_OBSERVE_PROMPT }}
 
+          # an unset FRED_OBSERVE_MODEL falls back to the org-wide FRED_BASE_MODEL
           claude_args: |
-            --model ${{ vars.FRED_OBSERVE_MODEL || 'claude-sonnet-5' }}
+            --model ${{ vars.FRED_OBSERVE_MODEL || vars.FRED_BASE_MODEL }}
             --allowedTools "Bash,Read,Glob,Grep,Edit,Write"
             --disallowedTools "Bash(git push --force:*),Bash(git push -f:*),Bash(gh pr create:*),Bash(gh pr edit:*),Bash(gh pr merge:*),Bash(gh pr close:*),Bash(gh pr review:*),Bash(gh issue close:*),Bash(gh run rerun:*),Bash(gh run cancel:*),Bash(gh workflow:*),Bash(cargo build --release:*),Bash(docker:*)"
             --max-turns 250

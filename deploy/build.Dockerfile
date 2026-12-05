@@ -60,7 +60,7 @@ RUN curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main
 # Install docker cli tool
 RUN  curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" \
-        | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null \
+    | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null \
     && apt-get update \
     && apt-get install -y docker-ce-cli
 
@@ -117,6 +117,13 @@ RUN arch=`dpkg --print-architecture`; \
     && mv dnscontrol /usr/local/bin/ \
     && rm dnscontrol_4.46.0_linux_$arch.tar.gz
 
+# syft generates SBOMs of the source tree and the release images
+RUN arch=`dpkg --print-architecture`; \
+    curl -LO https://github.com/anchore/syft/releases/download/v1.55.0/syft_1.55.0_linux_$arch.tar.gz \
+    && tar -xzf syft_1.55.0_linux_$arch.tar.gz syft \
+    && mv syft /usr/local/bin/ \
+    && rm syft_1.55.0_linux_$arch.tar.gz
+
 FROM install-pkgs AS base
 
 # Modify ubuntu user UID/GID to 1001 and create docker group with GID 123
@@ -133,6 +140,22 @@ RUN arch=`dpkg --print-architecture`; \
     && unzip rpk-linux-$arch.zip -d /bin/ \
     && rpk version \
     && rm rpk-linux-$arch.zip
+
+# Install rclone for cloud's sync-checkpoint crate. Its tests run rclone and
+# `rclone serve s3`, which needs rclone 1.65 or later.
+# Not RCLONE_VERSION: rclone reads RCLONE_* variables as flags (here --version).
+ARG VERSION_RCLONE=1.75.2
+RUN ARCH=`dpkg --print-architecture`; \
+    case $ARCH in \
+      amd64) SHA256=efbfe852181f7191eb3c9043ed1ab49c9b2d0ba045c61c926a5da111c939ec5c ;; \
+      arm64) SHA256=b8ba161d5c837206fad79ff1aabf0a81aa02a5fb164cdbc0ff5db4160aecd278 ;; \
+      *) echo "error: no rclone checksum for $ARCH" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/rclone.deb https://downloads.rclone.org/v$VERSION_RCLONE/rclone-v$VERSION_RCLONE-linux-$ARCH.deb \
+    && echo "$SHA256  /tmp/rclone.deb" | sha256sum -c - \
+    && dpkg -i /tmp/rclone.deb \
+    && rm /tmp/rclone.deb \
+    && rclone version
 
 # Install aws cli
 RUN cd /home/ubuntu && curl -sSL "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m).zip" -o "awscliv2.zip" \
@@ -159,8 +182,10 @@ ENV PATH="/home/ubuntu/.local/bin:/home/ubuntu/.bun/bin:/home/ubuntu/.cargo/bin:
 # Install rust
 ENV RUSTUP_HOME=/home/ubuntu/.rustup
 ENV CARGO_HOME=/home/ubuntu/.cargo
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default --default-toolchain 1.96.1
-RUN cargo install --locked cargo-machete@0.9.2 cargo-edit@0.13.13 just@1.58.0
+COPY rust-toolchain.toml /tmp/rust-toolchain.toml
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile default --default-toolchain $(sed -n 's/^channel *= *"\(.*\)"/\1/p' /tmp/rust-toolchain.toml)
+# cargo-auditable embeds the dependency list in release binaries for SBOMs
+RUN cargo install --locked cargo-machete@0.9.2 cargo-edit@0.13.13 just@1.58.0 cargo-auditable@0.7.7
 
 # Install uv
 RUN curl -LsSf https://astral.sh/uv/0.12.5/install.sh | sh
@@ -185,10 +210,11 @@ RUN arch=`dpkg --print-architecture | sed "s/arm64/aarch64/g" | sed "s/amd64/x86
 
 # Install sccache
 RUN  arch=`dpkg --print-architecture | sed "s/arm64/aarch64/g" | sed "s/amd64/x86_64/g"`; \
-    cd /home/ubuntu && curl -LO https://github.com/mozilla/sccache/releases/download/v0.17.0/sccache-v0.17.0-$arch-unknown-linux-musl.tar.gz \
-    && tar zxvf sccache-v0.17.0-$arch-unknown-linux-musl.tar.gz \
-    && cp sccache-v0.17.0-$arch-unknown-linux-musl/sccache /home/ubuntu/.cargo/bin \
-    && chmod +x /home/ubuntu/.cargo/bin/sccache
+    cd /home/ubuntu && curl -LO https://github.com/mozilla/sccache/releases/download/v0.18.0/sccache-v0.18.0-$arch-unknown-linux-musl.tar.gz \
+    && tar zxvf sccache-v0.18.0-$arch-unknown-linux-musl.tar.gz \
+    && cp sccache-v0.18.0-$arch-unknown-linux-musl/sccache /home/ubuntu/.cargo/bin \
+    && chmod +x /home/ubuntu/.cargo/bin/sccache \
+    && rm -rf sccache-v0.18.0-$arch-unknown-linux-musl.tar.gz sccache-v0.18.0-$arch-unknown-linux-musl
 
 ENV RUSTFLAGS="-C link-arg=-fuse-ld=mold -C link-arg=-Wl,--compress-debug-sections=zlib"
 

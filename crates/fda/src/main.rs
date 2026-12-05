@@ -1,13 +1,15 @@
 //! A CLI App for the Feldera REST API.
 
 use chrono::Utc;
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, ValueEnum};
 use clap_complete::CompleteEnv;
 use feldera_rest_api::types::*;
 use feldera_rest_api::*;
 use feldera_types::checkpoint::CheckpointResponse;
 use feldera_types::config::{FtModel, RuntimeConfig, StorageOptions};
+use feldera_types::duration::ConfigDuration;
 use feldera_types::error::ErrorResponse;
+use feldera_types::size::ConfigSize;
 use feldera_types::transport::clock::ClockAdvanceRequest;
 use futures_util::StreamExt;
 use json_to_table::json_to_table;
@@ -17,10 +19,12 @@ use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderValue, InvalidHeaderValue};
 use serde_json::json;
 use std::convert::Infallible;
+use std::fmt::Display;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write, stdout};
 use std::path::PathBuf;
+use std::str::FromStr;
 use tabled::builder::Builder;
 use tabled::settings::Style;
 use tempfile::tempfile;
@@ -282,6 +286,7 @@ impl CacheDisabler {
                 udf_toml: None,
                 program_config: Some(pc),
                 runtime_config: None,
+                deployment_config: None,
             })
             .send()
             .await
@@ -977,17 +982,58 @@ async fn pipelines(format: OutputFormat, client: Client) {
     }
 }
 
+/// The spelling of `key` that the user types on the command line.
+fn key_name(key: RuntimeConfigKey) -> String {
+    key.to_possible_value()
+        .map(|value| value.get_name().to_string())
+        .unwrap_or_else(|| format!("{key:?}"))
+}
+
+/// Parses `value` for `key`, keeping the reason a rejection happened.
+///
+/// The caller prints that reason, so a bad duration says which unit it wanted
+/// rather than only that the value was refused.
+fn parse_value<T>(key: RuntimeConfigKey, value: &str) -> Result<T, String>
+where
+    T: FromStr,
+    T::Err: Display,
+{
+    value.parse::<T>().map_err(|error| {
+        format!(
+            "`{value}` is not a valid value for `{}`: {error}",
+            key_name(key)
+        )
+    })
+}
+
+/// Parses a size for a key that once counted megabytes, refusing a bare
+/// number: `16000` meant sixteen gigabytes under the deprecated key, and as a
+/// size it would mean sixteen kilobytes, so the value must say its unit.
+fn parse_size_with_unit(key: RuntimeConfigKey, value: &str) -> Result<ConfigSize, String> {
+    match ConfigSize::from_str_with_unit(value) {
+        Ok((size, true)) => Ok(size),
+        Ok((_, false)) => Err(format!(
+            "`{value}` is not a valid value for `{}`: write a size with a unit, such as `{value}M`",
+            key_name(key)
+        )),
+        Err(error) => Err(format!(
+            "`{value}` is not a valid value for `{}`: {error}",
+            key_name(key)
+        )),
+    }
+}
+
 fn patch_runtime_config(
     rc: &mut RuntimeConfig,
     key: RuntimeConfigKey,
     value: &str,
-) -> Result<(), ()> {
+) -> Result<(), String> {
     match key {
         RuntimeConfigKey::Workers => {
-            rc.workers = value.parse().map_err(|_| ())?;
+            rc.workers = parse_value(key, value)?;
         }
         RuntimeConfigKey::Storage => {
-            let enable: bool = value.parse().map_err(|_| ())?;
+            let enable: bool = parse_value(key, value)?;
             if enable != rc.storage.is_some() {
                 rc.storage = enable.then(StorageOptions::default);
             }
@@ -996,67 +1042,136 @@ fn patch_runtime_config(
             rc.fault_tolerance.model = match value {
                 "false" | "none" => None,
                 "true" => Some(FtModel::default()),
-                _ => Some(value.parse().map_err(|_| ())?),
+                _ => Some(parse_value(key, value)?),
             }
         }
         RuntimeConfigKey::CheckpointInterval => {
-            rc.fault_tolerance.checkpoint_interval_secs = match value.parse().map_err(|_| ())? {
-                0 => None,
-                interval => Some(interval),
-            };
+            // The value of `--key checkpoint_interval` is text, so one key
+            // takes both a duration such as `5m` and the bare number of
+            // seconds the setting took before. `none` sends the explicit
+            // null that turns periodic checkpointing off.
+            rc.fault_tolerance.checkpoint_interval = Some(match value {
+                "none" | "null" => None,
+                _ => match value.parse::<u64>() {
+                    // A bare 0 disabled periodic checkpoints; `0s` would mean
+                    // the shortest interval instead, so tell the user to
+                    // write `none`.
+                    Ok(0) => {
+                        eprintln!(
+                            "a bare 0 is deprecated; write `none` to disable periodic checkpoints"
+                        );
+                        None
+                    }
+                    Ok(secs) => {
+                        eprintln!(
+                            "a bare number of seconds is deprecated; write `{secs}s`, \
+                             or `none` to disable periodic checkpoints"
+                        );
+                        Some(ConfigDuration::from_secs(secs))
+                    }
+                    Err(_) => Some(parse_value(key, value)?),
+                },
+            });
         }
         RuntimeConfigKey::CpuProfiler => {
-            rc.cpu_profiler = value.parse().map_err(|_| ())?;
+            rc.cpu_profiler = parse_value(key, value)?;
         }
         RuntimeConfigKey::Tracing => {
-            rc.tracing = value.parse().map_err(|_| ())?;
+            rc.tracing = parse_value(key, value)?;
         }
         RuntimeConfigKey::TracingEndpointJaeger => {
-            rc.tracing_endpoint_jaeger = value.parse().map_err(|_| ())?;
+            rc.tracing_endpoint_jaeger = parse_value(key, value)?;
         }
         RuntimeConfigKey::MinBatchSizeRecords => {
-            rc.min_batch_size_records = value.parse().map_err(|_| ())?;
+            rc.min_batch_size_records = parse_value(key, value)?;
         }
         RuntimeConfigKey::MaxBufferingDelayUsecs => {
-            rc.max_buffering_delay_usecs = value.parse().map_err(|_| ())?;
+            let legacy = parse_value(key, value)?;
+            eprintln!(
+                "`max_buffering_delay_usecs` is deprecated; use `max_buffering_delay` instead"
+            );
+            rc.max_buffering_delay = Some(ConfigDuration::from_micros(legacy));
+        }
+        RuntimeConfigKey::MaxBufferingDelay => {
+            rc.max_buffering_delay = Some(parse_value(key, value)?);
         }
         RuntimeConfigKey::CpuCoresMin => {
-            rc.resources.cpu_cores_min = Some(value.parse().map_err(|_| ())?);
+            rc.resources.cpu_cores_min = Some(parse_value(key, value)?);
         }
         RuntimeConfigKey::CpuCoresMax => {
-            rc.resources.cpu_cores_max = Some(value.parse().map_err(|_| ())?);
+            rc.resources.cpu_cores_max = Some(parse_value(key, value)?);
         }
         RuntimeConfigKey::MemoryMbMin => {
-            rc.resources.memory_mb_min = Some(value.parse().map_err(|_| ())?);
+            eprintln!("`memory_mb_min` is deprecated; use `memory_min` instead");
+            rc.resources.memory_min = Some(ConfigSize::from_mb(parse_value(key, value)?));
         }
         RuntimeConfigKey::MemoryMbMax => {
-            rc.resources.memory_mb_max = Some(value.parse().map_err(|_| ())?);
+            eprintln!("`memory_mb_max` is deprecated; use `memory_max` instead");
+            rc.resources.memory_max = Some(ConfigSize::from_mb(parse_value(key, value)?));
+        }
+        RuntimeConfigKey::MemoryMin => {
+            rc.resources.memory_min = Some(parse_size_with_unit(key, value)?);
+        }
+        RuntimeConfigKey::MemoryMax => {
+            rc.resources.memory_max = Some(parse_size_with_unit(key, value)?);
         }
         RuntimeConfigKey::StorageMbMax => {
-            rc.resources.storage_mb_max = Some(value.parse().map_err(|_| ())?);
+            eprintln!("`storage_mb_max` is deprecated; use `storage_max` instead");
+            rc.resources.storage_max = Some(ConfigSize::from_mb(parse_value(key, value)?));
+        }
+        RuntimeConfigKey::StorageMin => {
+            rc.resources.storage_min = Some(parse_size_with_unit(key, value)?);
+        }
+        RuntimeConfigKey::StorageMax => {
+            rc.resources.storage_max = Some(parse_size_with_unit(key, value)?);
+        }
+        RuntimeConfigKey::MaxRss => {
+            rc.max_rss = Some(parse_size_with_unit(key, value)?);
+        }
+        RuntimeConfigKey::DatafusionMemory => {
+            rc.datafusion_memory = Some(parse_size_with_unit(key, value)?);
         }
         RuntimeConfigKey::StorageClass => {
-            rc.resources.storage_class = Some(value.parse().map_err(|_| ())?);
+            rc.resources.storage_class = Some(parse_value(key, value)?);
+        }
+        RuntimeConfigKey::VolumeAttributesClass => {
+            rc.resources.volume_attributes_class = Some(parse_value(key, value)?);
         }
         RuntimeConfigKey::MinStorageBytes => {
+            eprintln!("`min_storage_bytes` is deprecated; use `min_spill_size` instead");
             if let Some(storage) = rc.storage.as_mut() {
-                storage.min_storage_bytes = Some(value.parse().map_err(|_| ())?);
+                storage.min_spill_size = Some(ConfigSize::from_bytes(parse_value(key, value)?));
+            }
+        }
+        RuntimeConfigKey::MinSpillSize => {
+            if let Some(storage) = rc.storage.as_mut() {
+                storage.min_spill_size = Some(parse_value(key, value)?);
             }
         }
         RuntimeConfigKey::ClockResolutionUsecs => {
-            rc.clock_resolution_usecs = Some(value.parse().map_err(|_| ())?);
+            let legacy = parse_value(key, value)?;
+            eprintln!("`clock_resolution_usecs` is deprecated; use `clock_resolution` instead");
+            rc.clock_resolution = Some(ConfigDuration::from_micros(legacy));
+        }
+        RuntimeConfigKey::ClockResolution => {
+            rc.clock_resolution = Some(parse_value(key, value)?);
         }
         RuntimeConfigKey::Logging => {
-            rc.logging = Some(value.parse().map_err(|_| ())?);
+            rc.logging = Some(parse_value(key, value)?);
         }
         RuntimeConfigKey::HttpWorkers => {
-            rc.http_workers = Some(value.parse().map_err(|_| ())?);
+            rc.http_workers = Some(parse_value(key, value)?);
         }
         RuntimeConfigKey::IoWorkers => {
-            rc.io_workers = Some(value.parse().map_err(|_| ())?);
+            rc.io_workers = Some(parse_value(key, value)?);
         }
         RuntimeConfigKey::DevTweaks => {
-            rc.dev_tweaks = serde_json::from_str(value).map_err(|_| ())?;
+            rc.dev_tweaks = serde_json::from_str(value).map_err(|error| {
+                format!(
+                    "`{value}` is not valid JSON for `{}`: {error}",
+                    key_name(key)
+                )
+            })?;
         }
     };
 
@@ -1373,6 +1488,7 @@ async fn set_pipeline_tags(client: &Client, name: &str, tags: Vec<String>) -> Ve
             udf_toml: None,
             program_config: None,
             runtime_config: None,
+            deployment_config: None,
         })
         .send()
         .await
@@ -1454,6 +1570,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                             use_platform_compiler,
                         }),
                         runtime_config: None,
+                        deployment_config: None,
                     })
                     .send()
                     .await
@@ -1535,6 +1652,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                     udf_toml: source_pipeline.udf_toml,
                     program_config: Some(program_config),
                     runtime_config: Some(runtime_config),
+                    deployment_config: None,
                 })
                 .send()
                 .await
@@ -1631,6 +1749,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                         udf_toml: None,
                         program_config: None,
                         runtime_config: None,
+                        deployment_config: None,
                     })
                     .send()
                     .await
@@ -2019,6 +2138,42 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                 }
             }
         }
+        PipelineAction::Deployment { name } => {
+            let response = client
+                .get_pipeline_deployment()
+                .pipeline_name(name)
+                .send()
+                .await
+                .map_err(handle_errors_fatal(
+                    client.baseurl().to_string(),
+                    "Failed to get pipeline deployment",
+                    1,
+                ))
+                .unwrap();
+
+            match format {
+                OutputFormat::Text => {
+                    let value = serde_json::to_value(response.as_ref())
+                        .expect("Failed to serialize pipeline deployment");
+                    let table = json_to_table(&value)
+                        .collapse()
+                        .into_pool_table()
+                        .to_string();
+                    println!("{}", table);
+                }
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(response.as_ref())
+                            .expect("Failed to serialize pipeline deployment")
+                    );
+                }
+                _ => {
+                    eprintln!("Unsupported output format: {}", format);
+                    std::process::exit(1);
+                }
+            }
+        }
         PipelineAction::Metrics { name } => {
             let format = match format {
                 OutputFormat::Json => MetricsFormat::Json,
@@ -2061,17 +2216,22 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
             }
         }
         PipelineAction::Logs { name, watch } => {
-            // The log endpoint is a stream that never ends. However, we want to be able for
-            // fda to exit after a certain amount of time without any new logs to emulate
-            // a log snapshot functionality.
+            // Without `--watch`, `follow=false` ends the stream after the retained logs.
+            // A server older than `follow=false` streams forever, so a pause still ends it.
+            // The pause is long enough that a slow link does not cut a newer server's
+            // snapshot short.
             let mut first_line = true;
             let next_line_timeout = if !watch {
-                Duration::from_millis(250)
+                Duration::from_secs(2)
             } else {
                 Duration::MAX
             };
 
-            let response = client.get_pipeline_logs().pipeline_name(name).send().await;
+            let mut request = client.get_pipeline_logs().pipeline_name(name);
+            if !watch {
+                request = request.follow(false);
+            }
+            let response = request.send().await;
             match response {
                 Ok(response) => {
                     let mut byte_stream = response.into_inner();
@@ -2220,11 +2380,8 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                 .unwrap()
                 .unwrap();
 
-            if patch_runtime_config(&mut rc, key, value.as_str()).is_err() {
-                eprintln!(
-                    "Failed to parse value '{}' for updating key {:?}",
-                    value, key
-                );
+            if let Err(error) = patch_runtime_config(&mut rc, key, value.as_str()) {
+                eprintln!("{error}");
                 std::process::exit(1);
             }
 
@@ -2240,6 +2397,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                     udf_toml: None,
                     program_config: None,
                     runtime_config: Some(rc),
+                    deployment_config: None,
                 })
                 .send()
                 .await
@@ -2383,56 +2541,6 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                 }
             }
         }
-        PipelineAction::CircuitProfile { name, output } => {
-            let response = client
-                .get_pipeline_circuit_profile()
-                .pipeline_name(&name)
-                .send()
-                .await
-                .map_err(handle_errors_fatal(
-                    client.baseurl().to_string(),
-                    "Failed to obtain circuit profile",
-                    1,
-                ))
-                .unwrap();
-            let mut byte_stream = response.into_inner();
-            let mut buffer = Vec::new();
-            while let Some(chunk) = byte_stream.next().await {
-                match chunk {
-                    Ok(chunk) => buffer.extend_from_slice(&chunk),
-                    Err(e) => {
-                        eprintln!("ERROR: Unable to read server response: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-            }
-
-            match output {
-                None => {
-                    let (path, mut file) =
-                        unique_file(format!("{name}-circuit-profile").as_str(), "zip")
-                            .unwrap_or_else(|e| {
-                                eprintln!("ERROR: Failed to create circuit profile file: {e}");
-                                std::process::exit(1);
-                            });
-
-                    file.write_all(&buffer).unwrap_or_else(|e| {
-                        eprintln!("ERROR: Failed to create temporary file: {e}");
-                        std::process::exit(1);
-                    });
-                    println!("Circuit profile written to {}", path.display());
-                }
-                Some(filename) => {
-                    tokio::fs::write(&filename, buffer)
-                        .await
-                        .unwrap_or_else(|e| {
-                            eprintln!("ERROR: Failed to write {}: {e}", filename.display());
-                            std::process::exit(1);
-                        });
-                    println!("Circuit profile written to {}", filename.display());
-                }
-            }
-        }
         PipelineAction::SupportBundle {
             name,
             output,
@@ -2444,6 +2552,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
             no_logs,
             no_stats,
             no_pipeline_config,
+            no_source_code,
             no_system_config,
             no_dataflow_graph,
             no_pipeline_events,
@@ -2474,6 +2583,9 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
             }
             if no_pipeline_config {
                 request = request.pipeline_config(false);
+            }
+            if no_source_code {
+                request = request.source_code(false);
             }
             if no_system_config {
                 request = request.system_config(false);
@@ -2654,10 +2766,14 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
 
             match format {
                 OutputFormat::Text => {
+                    let response = response.into_inner();
                     println!(
                         "Transaction started successfully with ID: {}",
-                        response.into_inner().transaction_id
+                        response.transaction_id
                     );
+                    if let Some(incarnation_uuid) = response.incarnation_uuid {
+                        println!("Pipeline incarnation UUID: {incarnation_uuid}");
+                    }
                 }
                 OutputFormat::Json => {
                     println!(
@@ -2682,6 +2798,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
         PipelineAction::CommitTransaction {
             name,
             transaction_id,
+            incarnation_uuid,
             no_wait,
         } => {
             // First, get the current transaction ID from stats
@@ -2696,32 +2813,33 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                     1,
                 ))
                 .unwrap();
-            let current_transaction_id = stats.into_inner().global_metrics.transaction_id;
-
-            // Check if there's no transaction in progress
-            if current_transaction_id == 0 {
+            let metrics = stats.into_inner().global_metrics;
+            // Transaction IDs start again when the pipeline restarts, so the
+            // commit and the wait below must stay in this incarnation.
+            let incarnation_uuid = incarnation_uuid.unwrap_or(metrics.incarnation_uuid);
+            if incarnation_uuid != metrics.incarnation_uuid {
                 eprintln!(
-                    "Attempting to commit a transaction, but there is no transaction in progress"
+                    "Pipeline restarted since the transaction started (incarnation {incarnation_uuid}, now {}), so the transaction status was lost",
+                    metrics.incarnation_uuid
                 );
                 std::process::exit(1);
             }
-
-            // Verify transaction ID if provided
-            if let Some(expected_transaction_id) = transaction_id
-                && current_transaction_id != expected_transaction_id as i64
-            {
-                eprintln!(
-                    "Specified transaction {} doesn't match current active transaction {}",
-                    expected_transaction_id, current_transaction_id
-                );
+            let current_transaction_id = transaction_to_commit(
+                &metrics.transaction_initiators,
+                transaction_id.map(|id| id as i64),
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("{error}");
                 std::process::exit(1);
-            }
+            });
 
             let actual_transaction_id = current_transaction_id;
 
             let response = client
                 .commit_transaction()
                 .pipeline_name(name.clone())
+                .transaction_id(current_transaction_id)
+                .incarnation_uuid(incarnation_uuid)
                 .send()
                 .await
                 .map_err(handle_errors_fatal(
@@ -2746,10 +2864,18 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                         ))
                         .unwrap();
 
-                    let current_transaction_id = stats.into_inner().global_metrics.transaction_id;
-
-                    // If transaction_id is 0, it means the transaction has been committed
-                    if current_transaction_id != actual_transaction_id {
+                    let metrics = stats.into_inner().global_metrics;
+                    if metrics.incarnation_uuid != incarnation_uuid {
+                        eprintln!(
+                            "Pipeline restarted while transaction {actual_transaction_id} was committing, so the transaction might not have committed"
+                        );
+                        std::process::exit(1);
+                    }
+                    if !transaction_pending(
+                        metrics.transaction_id,
+                        &metrics.transaction_initiators,
+                        actual_transaction_id,
+                    ) {
                         break;
                     }
 
@@ -3340,7 +3466,7 @@ fn format_program_errors(program_error: &ProgramError) -> String {
 
     if let Some(sql) = &program_error.sql_compilation {
         has_output = true;
-        output.push_str(&format!("SQL compiler exit code: {}\n", sql.exit_code));
+        let _ = writeln!(output, "SQL compiler exit code: {}", sql.exit_code);
 
         if sql.messages.is_empty() {
             output.push_str("No SQL compiler messages.\n");
@@ -3375,7 +3501,7 @@ fn format_program_errors(program_error: &ProgramError) -> String {
             output.push('\n');
         }
         has_output = true;
-        output.push_str(&format!("Rust compiler exit code: {}\n", rust.exit_code));
+        let _ = writeln!(output, "Rust compiler exit code: {}", rust.exit_code);
 
         if !rust.stdout.is_empty() {
             output.push_str("\nstdout:\n");
@@ -3511,6 +3637,7 @@ async fn program(format: OutputFormat, action: ProgramAction, client: Client) {
                     use_platform_compiler,
                 }),
                 runtime_config: None,
+                deployment_config: None,
             };
             let response = client
                 .patch_pipeline()
@@ -3639,6 +3766,7 @@ async fn program(format: OutputFormat, action: ProgramAction, client: Client) {
                     udf_toml,
                     program_config: None,
                     runtime_config: None,
+                    deployment_config: None,
                 };
                 let response = client
                     .patch_pipeline()
@@ -4005,6 +4133,56 @@ fn main() {
         })
 }
 
+/// Returns the ID of the transaction that the API started and did not yet
+/// commit, or `None` if there is no such transaction.
+///
+/// The global metric `transaction_id` is the transaction that the pipeline runs
+/// now.  That can be an earlier transaction that is still committing, so this
+/// uses `initiators`, the initiators of the transaction, instead.
+fn open_api_transaction(initiators: &TransactionInitiators) -> Option<i64> {
+    if initiators.initiated_by_api == Some(TransactionPhase::Started) {
+        initiators.transaction_id
+    } else {
+        None
+    }
+}
+
+/// Returns the transaction that `commit-transaction` commits, given the
+/// transaction `requested` on the command line, if any.
+///
+/// If no API transaction is open, this returns `requested`, because a retry
+/// can name the transaction that an earlier `commit-transaction` committed.
+/// The pipeline checks it.
+fn transaction_to_commit(
+    initiators: &TransactionInitiators,
+    requested: Option<i64>,
+) -> Result<i64, String> {
+    match (open_api_transaction(initiators), requested) {
+        (Some(open), Some(requested)) if open != requested => Err(format!(
+            "Specified transaction {requested} doesn't match current active transaction {open}"
+        )),
+        (Some(open), _) => Ok(open),
+        (None, Some(requested)) => Ok(requested),
+        (None, None) => Err(
+            "Attempting to commit a transaction, but there is no transaction in progress"
+                .to_string(),
+        ),
+    }
+}
+
+/// Returns true if transaction `transaction_id` did not yet commit, given the
+/// global metrics `current_transaction_id` and `initiators`.
+///
+/// The transaction can be the one that the pipeline runs now, or the next one,
+/// which waits for an earlier transaction to commit.
+fn transaction_pending(
+    current_transaction_id: i64,
+    initiators: &TransactionInitiators,
+    transaction_id: i64,
+) -> bool {
+    current_transaction_id == transaction_id || initiators.transaction_id == Some(transaction_id)
+}
+
 fn init_logging(default_level: &str) {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
@@ -4023,13 +4201,221 @@ fn init_logging(default_level: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Client, ClientInfo, ClientOpts, format_program_errors, install_crypto_provider,
-        make_client, read_oidc_token_file,
+        Client, ClientInfo, ClientOpts, RuntimeConfig, RuntimeConfigKey, format_program_errors,
+        install_crypto_provider, make_client, open_api_transaction, patch_runtime_config,
+        read_oidc_token_file, transaction_pending, transaction_to_commit,
     };
     use feldera_rest_api::types::{
         ProgramError, RustCompilationInfo, SqlCompilationInfo, SqlCompilerMessage,
+        TransactionInitiators,
     };
+    use feldera_types::duration::ConfigDuration;
+    use feldera_types::size::ConfigSize;
+    use serde_json::json;
     use std::io::Write;
+
+    fn initiators(id: Option<i64>, api: Option<&str>) -> TransactionInitiators {
+        serde_json::from_value(json!({
+            "transaction_id": id,
+            "initiated_by_api": api,
+            "initiated_by_connectors": {},
+        }))
+        .unwrap()
+    }
+
+    /// After `start_transaction`, the pipeline can still be committing an
+    /// earlier transaction 4.  `commit-transaction` must commit the API's
+    /// transaction 5 and wait until 5, not 4, commits.
+    #[test]
+    fn commit_waits_for_api_transaction_behind_earlier_commit() {
+        assert_eq!(
+            open_api_transaction(&initiators(Some(5), Some("Started"))),
+            Some(5)
+        );
+        for (current, next) in [
+            (4, initiators(Some(5), Some("Committed"))),
+            (5, initiators(Some(5), Some("Committed"))),
+            (5, initiators(None, None)),
+        ] {
+            assert!(transaction_pending(current, &next, 5), "{current} {next:?}");
+        }
+        for current in [0, 6] {
+            assert!(!transaction_pending(current, &initiators(None, None), 5));
+        }
+    }
+
+    /// There is nothing to commit if the API has no transaction, or if it
+    /// already asked to commit it.
+    #[test]
+    fn commit_needs_open_api_transaction() {
+        assert_eq!(open_api_transaction(&initiators(None, None)), None);
+        assert_eq!(
+            open_api_transaction(&initiators(Some(5), Some("Committed"))),
+            None
+        );
+    }
+
+    /// A retry of `commit-transaction 5`, for example after a timeout, sends
+    /// the commit of 5 again while 5 commits or after it committed.  A
+    /// different open transaction is still an error.
+    #[test]
+    fn retried_commit_names_requested_transaction() {
+        assert_eq!(
+            transaction_to_commit(&initiators(Some(5), Some("Started")), None),
+            Ok(5)
+        );
+        assert_eq!(
+            transaction_to_commit(&initiators(Some(5), Some("Started")), Some(5)),
+            Ok(5)
+        );
+        assert!(transaction_to_commit(&initiators(Some(6), Some("Started")), Some(5)).is_err());
+        assert!(transaction_to_commit(&initiators(None, None), None).is_err());
+        for retry in [
+            initiators(Some(5), Some("Committed")),
+            initiators(None, None),
+        ] {
+            assert_eq!(transaction_to_commit(&retry, Some(5)), Ok(5), "{retry:?}");
+        }
+    }
+    use std::time::Duration;
+
+    /// A duration key stores what the user typed as a duration. One field
+    /// holds the setting, so nothing is left behind under an older spelling.
+    #[test]
+    fn setting_a_duration_key_stores_a_duration() {
+        let mut config = RuntimeConfig::default();
+
+        patch_runtime_config(&mut config, RuntimeConfigKey::MaxBufferingDelay, "10ms").unwrap();
+        patch_runtime_config(&mut config, RuntimeConfigKey::ClockResolution, "2s").unwrap();
+
+        assert_eq!(
+            config.max_buffering_delay,
+            Some(ConfigDuration::from_millis(10))
+        );
+        assert_eq!(config.clock_resolution, Some(ConfigDuration::from_secs(2)));
+    }
+
+    /// A size key stores what the user typed as a size, and the deprecated
+    /// megabyte and byte keys reach the same field.
+    #[test]
+    fn setting_a_size_key_stores_a_size() {
+        let mut config = RuntimeConfig::default();
+
+        patch_runtime_config(&mut config, RuntimeConfigKey::MemoryMax, "16Gi").unwrap();
+        patch_runtime_config(&mut config, RuntimeConfigKey::MemoryMbMin, "4000").unwrap();
+        patch_runtime_config(&mut config, RuntimeConfigKey::StorageMax, "400G").unwrap();
+        patch_runtime_config(&mut config, RuntimeConfigKey::MaxRss, "12G").unwrap();
+        patch_runtime_config(&mut config, RuntimeConfigKey::Storage, "true").unwrap();
+        patch_runtime_config(&mut config, RuntimeConfigKey::MinSpillSize, "10Mi").unwrap();
+
+        assert_eq!(config.resources.memory_max, Some(ConfigSize::from_gib(16)));
+        assert_eq!(config.resources.memory_min, Some(ConfigSize::from_mb(4000)));
+        assert_eq!(
+            config.resources.storage_max,
+            Some(ConfigSize::from_mb(400_000))
+        );
+        assert_eq!(config.max_rss, Some(ConfigSize::from_mb(12_000)));
+        assert_eq!(
+            config.storage.as_ref().unwrap().min_spill_size,
+            Some(ConfigSize::from_mib(10))
+        );
+
+        let error =
+            patch_runtime_config(&mut config, RuntimeConfigKey::MemoryMax, "16 GB").unwrap_err();
+        assert!(
+            error.contains("memory_max") && error.contains("unknown unit"),
+            "{error}"
+        );
+
+        // A bare number meant megabytes under the deprecated key and would mean
+        // bytes as a size, so a megabyte key asks for the unit; a byte key reads it.
+        let error =
+            patch_runtime_config(&mut config, RuntimeConfigKey::MemoryMax, "16000").unwrap_err();
+        assert!(error.contains("`16000M`"), "{error}");
+        patch_runtime_config(&mut config, RuntimeConfigKey::MinSpillSize, "4096").unwrap();
+        assert_eq!(
+            config.storage.as_ref().unwrap().min_spill_size,
+            Some(ConfigSize::from_bytes(4096))
+        );
+    }
+
+    /// `none` turns periodic checkpointing off. The bare number of seconds
+    /// expressed that by accepting 0, which a duration cannot mean.
+    #[test]
+    fn checkpoint_interval_can_disable_checkpointing() {
+        let mut config = RuntimeConfig::default();
+
+        patch_runtime_config(&mut config, RuntimeConfigKey::CheckpointInterval, "30s").unwrap();
+        assert_eq!(
+            config.fault_tolerance.checkpoint_interval,
+            Some(Some(ConfigDuration::from_secs(30)))
+        );
+
+        for disable in ["none", "null"] {
+            patch_runtime_config(&mut config, RuntimeConfigKey::CheckpointInterval, disable)
+                .unwrap();
+            assert_eq!(
+                config.fault_tolerance.checkpoint_interval,
+                Some(None),
+                "`{disable}` should disable periodic checkpoints"
+            );
+        }
+    }
+
+    /// One `checkpoint_interval` key serves both spellings: the command line
+    /// carries everything as text, so a bare number of seconds keeps working
+    /// where the field it writes now holds a duration.
+    #[test]
+    fn checkpoint_interval_still_accepts_a_bare_number_of_seconds() {
+        let mut config = RuntimeConfig::default();
+
+        patch_runtime_config(&mut config, RuntimeConfigKey::CheckpointInterval, "90").unwrap();
+        assert_eq!(
+            config.fault_tolerance.checkpoint_interval,
+            Some(Some(ConfigDuration::from_secs(90)))
+        );
+
+        // Zero was how the bare-number spelling turned checkpointing off.
+        patch_runtime_config(&mut config, RuntimeConfigKey::CheckpointInterval, "0").unwrap();
+        assert_eq!(config.fault_tolerance.checkpoint_interval, Some(None));
+
+        // A duration of zero is a length of time, not a disable token.
+        patch_runtime_config(&mut config, RuntimeConfigKey::CheckpointInterval, "0s").unwrap();
+        assert_eq!(
+            config.fault_tolerance.checkpoint_interval,
+            Some(Some(ConfigDuration::ZERO))
+        );
+    }
+
+    /// A rejected value reports what was wrong with it and names the key in the
+    /// spelling the user typed, not in Rust's debug spelling.
+    #[test]
+    fn a_rejected_value_explains_itself() {
+        let mut config = RuntimeConfig::default();
+
+        let error =
+            patch_runtime_config(&mut config, RuntimeConfigKey::MaxBufferingDelay, "10 sec")
+                .unwrap_err();
+        assert!(
+            error.contains("max_buffering_delay"),
+            "should name the key as typed, got: {error}"
+        );
+        assert!(
+            error.contains("10 sec"),
+            "should quote the offending value, got: {error}"
+        );
+        assert!(
+            error.contains("unit"),
+            "should say a unit was the problem, got: {error}"
+        );
+
+        let error =
+            patch_runtime_config(&mut config, RuntimeConfigKey::Workers, "many").unwrap_err();
+        assert!(
+            error.contains("workers") && error.contains("many"),
+            "should name the key and the value, got: {error}"
+        );
+    }
 
     // A single self-signed PEM-encoded certificate used only as test data. It
     // is never trusted by the system and never presented as a server
@@ -4246,6 +4632,7 @@ aC3Oy4iVrYGOq9v6uP9iblE=\n\
             sql_compilation: None,
             rust_compilation: Some(RustCompilationInfo {
                 exit_code: 101,
+                messages: Vec::new(),
                 stdout: "checking pipeline\n".to_string(),
                 stderr: "error: failed to compile".to_string(),
             }),
@@ -4340,7 +4727,7 @@ error: failed to compile\n"
             .await
             .expect("the test server answers with an empty list");
         recorded
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(10))
             .expect("the server recorded the request")
             .to_lowercase()
     }
@@ -4416,7 +4803,7 @@ error: failed to compile\n"
             .send()
             .await;
         let head = recorded
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(10))
             .expect("the server recorded the upgrade request")
             .to_lowercase();
         assert!(head.contains("upgrade: websocket"), "{head}");

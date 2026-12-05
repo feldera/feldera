@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIncrementalConstantOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.ExpressionsCSE;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.IRTransform;
@@ -10,20 +11,24 @@ import org.dbsp.sqlCompiler.compiler.visitors.inner.ValueNumbering;
 import org.dbsp.sqlCompiler.ir.DBSPFunction;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.statement.DBSPFunctionItem;
 import org.dbsp.util.Logger;
 
 /** Perform common-subexpression elimination on the inner IR */
 public class InnerCSE implements IRTransform {
+    final DBSPCompiler compiler;
     final ValueNumbering numbering;
     final ExpressionsCSE cse;
 
     /** Return 'true' for operators where we want to apply CSE */
     public static boolean process(DBSPOperator operator) {
-        return !operator.is(DBSPConstantOperator.class);
+        return !operator.is(DBSPConstantOperator.class)
+                && !operator.is(DBSPIncrementalConstantOperator.class);
     }
 
-    InnerCSE(DBSPCompiler compiler) {
+    public InnerCSE(DBSPCompiler compiler) {
+        this.compiler = compiler;
         this.numbering = new ValueNumbering(compiler);
         this.cse = new ExpressionsCSE(compiler, this.numbering.canonical);
     }
@@ -43,9 +48,12 @@ public class InnerCSE implements IRTransform {
         }
         if (!node.isExpression())
             return node;
-        this.numbering.apply(node);
+        // ExpressionsCSE translates each node once, but a subtree shared by two closures
+        // needs a separate translation in each closure.
+        DBSPExpression tree = node.to(DBSPExpression.class).ensureTree(this.compiler);
+        this.numbering.apply(tree);
         if (!this.numbering.foundAssignment) {
-            return this.cse.apply(node);
+            return this.cse.apply(tree);
         } else {
             Logger.INSTANCE.belowLevel(ExpressionsCSE.class, 1)
                     .append("Skipping ")
@@ -69,5 +77,11 @@ public class InnerCSE implements IRTransform {
     public void setOperatorContext(DBSPOperator operator) {
         this.numbering.setOperatorContext(operator);
         this.cse.setOperatorContext(operator);
+    }
+
+    @Override
+    public void drop() {
+        this.numbering.drop();
+        this.cse.drop();
     }
 }

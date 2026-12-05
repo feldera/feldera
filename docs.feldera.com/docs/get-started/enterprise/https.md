@@ -24,8 +24,10 @@ external software.
 
 :::note
 
-Feldera does not support mTLS authentication.  The API server supports
-[API authentication](authentication/index.mdx).
+The API server does not accept client certificates; it supports
+[API authentication](authentication/index.mdx).  The compiler and runner
+servers can require [client certificates](#client-certificates)
+from the other Feldera components.
 
 :::
 
@@ -232,3 +234,88 @@ section below describes one way to generate these files.
    "localhost sent an invalid response" (Chrome) or
    "Received HTTP/0.9 when not allowed" (curl).
    Use `https://` as the protocol.
+
+## Client certificates
+
+With the Helm value `mtls.enabled: true`, the compiler, runner, pipeline and
+coordinator servers require a client certificate that the private CA signed,
+and admit each caller only to its own routes:
+
+| Caller | Certificate | Compiler | Runner | Pipeline `<p>` and its coordinator |
+|---|---|---|---|---|
+| API server, runner, compiler replicas | control-plane certificate (URI SAN `urn:feldera:control-plane`), issued by cert-manager from the private CA | all routes | all routes | all routes except `/coordination/*` |
+| Pipeline `<id>` | pipeline certificate (URI SAN `urn:feldera:pipeline:<id>`), issued by the runner from the private CA | download its own binary and program info, `/healthz` | `/healthz` | all routes if `<id>` is `<p>` (the coordinator and the hosts of a multihost pipeline), else none |
+| External client, such as a sidecar | certificate with one URI SAN listed in `mtls.extraClientUris`, issued from the private CA | `/healthz` | `/healthz` | all routes except `/coordination/*` |
+| No certificate | none | `/healthz` | `/healthz` | none |
+
+Clients that reach a pipeline directly, instead of through the API server,
+are refused, except [external clients](#external-clients).  Only the
+coordinator and the hosts of a multihost pipeline use the `/coordination/*`
+routes, so the pipeline admits only its own certificate to them.  A pipeline
+without a coordinator refuses them with 400 Bad Request and error code
+`NoCoordinator`, also without client certificates.  Pipelines on an older runtime version (`runtime_version`) do
+not check client certificates.
+
+The hosts of a multihost pipeline also use TLS to exchange data with each
+other.  Each host presents its pipeline certificate and admits only a host
+whose certificate names the same pipeline.  To exchange data in plaintext,
+set `dev_tweaks.tls_exchange` to `false` in the pipeline's runtime
+configuration.
+
+The servers trust only the private CA, the first certificate in `tls.crt` of
+the `caSecretRef` secret.  They refuse certificates from the root or from other
+CAs under the same root, so the root may also sign certificates for other uses.
+
+Requirements:
+
+- `httpsSecretRef` and `caSecretRef` are set.
+- [cert-manager](https://cert-manager.io) runs in the cluster.  The chart
+  creates an `Issuer` for the private CA and a `Certificate` for the control
+  plane.  The components read a renewed certificate without a restart.
+
+```
+httpsSecretRef: "feldera-https-config"
+caSecretRef: "feldera-ca-config"
+mtls:
+  enabled: true
+```
+
+Pipelines get their certificate when they start, so restart pipelines that
+were running before you set `mtls.enabled`.  Otherwise a pipeline pod that
+Kubernetes moves to another node cannot download its binary.
+
+### External clients
+
+To let a client in the cluster, such as a sidecar, call pipelines directly,
+list the URI SAN of its certificate in `mtls.extraClientUris`, and issue the
+certificate from the private CA, for example with the chart's
+`<release>-private-ca` Issuer:
+
+```
+mtls:
+  enabled: true
+  extraClientUris:
+    - "urn:example:sidecar"
+```
+
+```
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: sidecar-client
+spec:
+  secretName: sidecar-client
+  uris:
+    - urn:example:sidecar
+  usages:
+    - digital signature
+    - client auth
+  issuerRef:
+    kind: Issuer
+    name: <release>-private-ca
+```
+
+A listed client reaches every pipeline, like the control plane.  The URI must
+match exactly, and the certificate must have no other URI SAN.  URIs under
+`urn:feldera:` are refused, because Feldera issues those to its own
+components.

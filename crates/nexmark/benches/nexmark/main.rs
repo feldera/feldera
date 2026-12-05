@@ -10,10 +10,7 @@ use dbsp::circuit::{
 };
 use dbsp::storage::backend::tempdir_for_thread;
 use dbsp::utils::Tup2;
-use dbsp::{
-    DBSPHandle, RootCircuit, Runtime, ZSetHandle, ZWeight,
-    mimalloc::{AllocStats, MiMalloc},
-};
+use dbsp::{DBSPHandle, RootCircuit, Runtime, ZSetHandle, ZWeight, process_stats::ProcessStats};
 use dbsp_nexmark::{
     NexmarkSource,
     config::Config as NexmarkConfig,
@@ -35,9 +32,6 @@ use std::{
 use tracing_log::LogTracer;
 use tracing_subscriber::EnvFilter;
 
-#[global_allocator]
-static ALLOC: MiMalloc = MiMalloc;
-
 /// Currently just the elapsed time, but later add CPU and Mem.
 #[serde_as]
 #[derive(Default, Serialize)]
@@ -47,8 +41,8 @@ struct NexmarkResult {
     num_events: u64,
     #[serde_as(as = "DurationSecondsWithFrac<String>")]
     elapsed: Duration,
-    before_stats: AllocStats,
-    after_stats: AllocStats,
+    before_stats: ProcessStats,
+    after_stats: ProcessStats,
 }
 
 struct InputStats {
@@ -56,28 +50,16 @@ struct InputStats {
 }
 
 fn spawn_dbsp_consumer(
-    query: &str,
-    profile_path: Option<&str>,
     mut dbsp: DBSPHandle,
     step_do_rx: mpsc::Receiver<()>,
     step_done_tx: mpsc::SyncSender<()>,
 ) -> JoinHandle<()> {
-    let query = query.to_string();
-    let profile_path = profile_path.map(ToString::to_string);
-
     thread::Builder::new()
         .name("benchmark_consumer".into())
         .spawn(move || {
-            if profile_path.is_some() {
-                dbsp.enable_cpu_profiler().unwrap();
-            }
             while let Ok(()) = step_do_rx.recv() {
                 dbsp.transaction().unwrap();
                 step_done_tx.send(()).unwrap();
-            }
-            if let Some(profile_path) = profile_path {
-                dbsp.dump_profile(<String as AsRef<Path>>::as_ref(&profile_path).join(query))
-                    .unwrap();
             }
         })
         .unwrap()
@@ -275,13 +257,7 @@ fn run_query(config: &NexmarkConfig, query: Query) -> NexmarkResult {
     // so. The DBSP processing happens in its own thread where the resource usage
     // calculation can also happen.
     let (dbsp_step_tx, dbsp_step_rx) = mpsc::sync_channel(1);
-    let dbsp_join_handle = spawn_dbsp_consumer(
-        &name,
-        config.profile_path.as_deref(),
-        dbsp,
-        dbsp_step_rx,
-        dbsp_step_done_tx,
-    );
+    let dbsp_join_handle = spawn_dbsp_consumer(dbsp, dbsp_step_rx, dbsp_step_done_tx);
 
     // Start the generator inputting the specified number of batches to the circuit
     // whenever it receives a message.
@@ -296,8 +272,7 @@ fn run_query(config: &NexmarkConfig, query: Query) -> NexmarkResult {
         source_exhausted_tx,
     );
 
-    ALLOC.reset_stats();
-    let before_stats = ALLOC.stats();
+    let before_stats = ProcessStats::current();
     let start = Instant::now();
 
     let input_stats = coordinate_input_and_steps(
@@ -313,7 +288,7 @@ fn run_query(config: &NexmarkConfig, query: Query) -> NexmarkResult {
     .unwrap();
 
     let elapsed = start.elapsed();
-    let after_stats = ALLOC.stats();
+    let after_stats = ProcessStats::current();
 
     // Return the user/system CPU overhead from the generator/input thread.
     NexmarkResult {
@@ -353,7 +328,7 @@ fn main() -> Result<()> {
 
         let row = vec![
             result.name.clone(),
-            format!("{}", result.num_events.to_formatted_string(&Locale::en)),
+            result.num_events.to_formatted_string(&Locale::en),
             format!("{cpu_cores}"),
             format!("{:#.3?}", result.elapsed),
             format!("{:#.3?}", result.elapsed * cpu_cores as u32),
@@ -363,11 +338,11 @@ fn main() -> Result<()> {
             ),
             format!(
                 "{:#.3?}",
-                Duration::from_millis((after.user_ms - before.user_ms) as u64),
+                Duration::from_millis(after.user_ms - before.user_ms),
             ),
             format!(
                 "{:#.3?}",
-                Duration::from_millis((after.system_ms - before.system_ms) as u64),
+                Duration::from_millis(after.system_ms - before.system_ms),
             ),
             format!("{}", HumanBytes::from(after.peak_rss)),
             format!("{}", after.page_faults - before.page_faults),
@@ -392,21 +367,13 @@ fn main() -> Result<()> {
                 "num_cores",
                 "num_events",
                 "elapsed",
-                "allocstats_before_elapsed_ms",
                 "allocstats_before_user_ms",
                 "allocstats_before_system_ms",
-                "allocstats_before_current_rss",
                 "allocstats_before_peak_rss",
-                "allocstats_before_current_commit",
-                "allocstats_before_peak_commit",
                 "allocstats_before_page_faults",
-                "allocstats_after_elapsed_ms",
                 "allocstats_after_user_ms",
                 "allocstats_after_system_ms",
-                "allocstats_after_current_rss",
                 "allocstats_after_peak_rss",
-                "allocstats_after_current_commit",
-                "allocstats_after_peak_commit",
                 "allocstats_after_page_faults",
             ])?;
         }

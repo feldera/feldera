@@ -1,33 +1,28 @@
 /**
  * Unit tests for the pipeline health classifier and incident grouper that
  * back the Health tab. These are pure functions over
- * `PipelineMonitorEventSelectedInfo`, so the tests construct minimal events
+ * `PipelineMonitorEvent`, so the tests construct minimal events
  * inline rather than mocking the API.
  */
-import { describe, expect, it } from 'vitest'
-import { partition } from '$lib/functions/common/array'
-import type {
-  PipelineMonitorEventSelectedInfo,
-  ProgramStatus,
-  ResourcesStatus
-} from '$lib/services/manager'
+
+import { partition } from 'common-lib/array'
 import {
   type CategorizedPipelineEvent,
   categorizePipelineEvent,
   categorizePipelineEvents,
   formatPipelineEventDescription,
   groupPipelineEvents,
-  type IncidentKey
-} from './pipelineHealth'
+  type IncidentKey,
+  type PipelineMonitorEvent
+} from 'common-ui/pipelineHealth'
+import { describe, expect, it } from 'vitest'
 
 // --- Factories ---
 
 let nextId = 1
 const freshId = () => `e${nextId++}`
 
-function makeEvent(
-  overrides: Partial<PipelineMonitorEventSelectedInfo> = {}
-): PipelineMonitorEventSelectedInfo {
+function makeEvent(overrides: Partial<PipelineMonitorEvent> = {}): PipelineMonitorEvent {
   // Spread overrides last so explicit `null`/`false` overrides are honored.
   return {
     event_id: freshId(),
@@ -71,7 +66,7 @@ describe('categorizePipelineEvent', () => {
       })
     })
 
-    it.each<ProgramStatus>([
+    it.each<string>([
       'SystemError',
       'SqlError',
       'RustError'
@@ -81,7 +76,7 @@ describe('categorizePipelineEvent', () => {
       expect(r.incident.programError).toBe(true)
     })
 
-    it.each<ResourcesStatus>([
+    it.each<string>([
       'Provisioning',
       'Stopping'
     ])('returns transitioning for resources_status=%s (overrides runtime status)', (status) => {
@@ -421,7 +416,7 @@ describe('formatPipelineEventDescription', () => {
 
 describe('TabHealth split: same-timestamp events fold into one active incident', () => {
   // Paste the output of pipeline/events?selector=status here.
-  const rawEvents: PipelineMonitorEventSelectedInfo[] = [
+  const rawEvents: PipelineMonitorEvent[] = [
     {
       event_id: '019df87b-e784-7af0-865e-fd7918e895e3',
       recorded_at: '2026-05-05T14:12:43.009099Z',

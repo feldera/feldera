@@ -4,10 +4,17 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.junit.Assert;
 import org.junit.Test;
+
+import javax.annotation.Nullable;
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 
 public class TopKTests extends SqlIoTest {
     @Override
@@ -334,6 +341,57 @@ public class TopKTests extends SqlIoTest {
                 WHERE rn <= 1;""", 1, 5);
     }
 
+    /** A rank compared for equality with 1 is a TopK whichever operand comes first;
+     * the comparison fixes the rank, so the value does not hold it */
+    @Test
+    public void topKEqualsOne() {
+        String query = """
+                SELECT ID, DocumentId, Status, DateCreated, rn FROM (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY ID ORDER BY DateCreated) AS rn
+                    FROM DocumentStatusLog)
+                WHERE ?;""";
+        this.checkTopKShape(query.replace("?", "rn = 1"), 1, 3);
+        this.checkTopKShape(query.replace("?", "1 = rn"), 1, 3);
+    }
+
+    /** Compile a query and check that it has one TopK operator with the given limit,
+     * or no TopK operator when the limit is null. */
+    void checkTopKLimit(String query, @Nullable Integer limit) {
+        var cc = this.getCC("CREATE VIEW V AS " + query);
+        List<BigInteger> limits = new ArrayList<>();
+        cc.visit(new CircuitVisitor(cc.compiler) {
+            @Override
+            public void postorder(DBSPIndexedTopKOperator node) {
+                limits.add(node.limit.to(DBSPUSizeLiteral.class).value);
+            }
+        });
+        List<BigInteger> expected = limit == null ? List.of() : List.of(BigInteger.valueOf(limit));
+        Assert.assertEquals(expected, limits);
+    }
+
+    /** A comparison of the rank with a DECIMAL literal casts the rank to DECIMAL.
+     * The rank is an integer, so the limit is the largest integer that satisfies the comparison. */
+    @Test
+    public void topKDecimalLimit() {
+        String query = """
+                SELECT ID, DocumentId, Status, DateCreated FROM (
+                    SELECT *, ROW_NUMBER() OVER (PARTITION BY DocumentId ORDER BY DateCreated) AS rn
+                    FROM DocumentStatusLog)
+                WHERE ?;""";
+        this.checkTopKLimit(query.replace("?", "rn = 1.0"), 1);
+        this.checkTopKLimit(query.replace("?", "1.0 = rn"), 1);
+        this.checkTopKLimit(query.replace("?", "rn <= 2.0"), 2);
+        this.checkTopKLimit(query.replace("?", "rn < 3.00"), 2);
+        this.checkTopKLimit(query.replace("?", "rn < 1.5"), 1);
+        this.checkTopKLimit(query.replace("?", "rn <= 1.5"), 1);
+        this.checkTopKLimit(query.replace("?", "2.5 > rn"), 2);
+        // rn = 1.5 never holds
+        this.checkTopKLimit(query.replace("?", "rn = 1.5"), null);
+        // A value that does not fit in an int is not a limit
+        this.checkTopKLimit(query.replace("?", "rn <= 5000000000"), null);
+        this.checkTopKLimit(query.replace("?", "rn <= -5000000000"), null);
+    }
+
     /** NULL partition keys form one partition and come back as NULL once the fields are reassembled. */
     @Test
     public void nullPartitionKey() {
@@ -389,5 +447,110 @@ public class TopKTests extends SqlIoTest {
             // No ties within any partition, so the three functions agree
             this.qst(paramQuery.replace("?", function));
         }
+    }
+
+    /** DISTINCT ON at the top level, in a CTE whose ORDER BY columns are not selected,
+     * and with an OFFSET and a LIMIT that depend on the ORDER BY */
+    @Test
+    public void distinctOn() {
+        // Validated on Postgres
+        this.qst("""
+                SELECT DISTINCT ON (DocumentId) DocumentId, Status, DateCreated
+                FROM DocumentStatusLog
+                ORDER BY DocumentId, DateCreated DESC;
+                 DocumentId | Status | DateCreated
+                -----------------------------------
+                 1          | S1     | 2011-09-02
+                 2          | S3     | 2011-08-01
+                 3          | S1     | 2011-08-02
+                (3 rows)
+
+                WITH latest AS (
+                    SELECT DISTINCT ON (DocumentId) Status
+                    FROM DocumentStatusLog
+                    ORDER BY DocumentId, DateCreated DESC)
+                SELECT Status, COUNT(*) AS c FROM latest GROUP BY Status;
+                 Status | c
+                ------------
+                 S1     | 2
+                 S3     | 1
+                (2 rows)
+
+                SELECT DISTINCT ON (DocumentId) DocumentId, Status, DateCreated
+                FROM DocumentStatusLog
+                ORDER BY DocumentId DESC, DateCreated
+                LIMIT 1 OFFSET 1;
+                 DocumentId | Status | DateCreated
+                -----------------------------------
+                 2          | S1     | 2011-07-28
+                (1 row)""");
+    }
+
+    /** NULL values sort first in ascending order and last in descending order, and their
+     * position decides which row DISTINCT ON keeps; NULL keys form one group */
+    @Test
+    public void distinctOnNulls() {
+        var ccs = this.getCCS("""
+                CREATE TABLE raw(id INT, ver INT, v INT);
+                CREATE VIEW asc_ver AS SELECT DISTINCT ON (id) id, ver, v FROM raw ORDER BY id, ver;
+                CREATE VIEW desc_ver AS SELECT DISTINCT ON (id) id, ver, v FROM raw ORDER BY id, ver DESC;
+                CREATE VIEW desc_nulls_first AS
+                SELECT DISTINCT ON (id) id, ver, v FROM raw ORDER BY id, ver DESC NULLS FIRST;""");
+        // Validated on Postgres, with the NULL placement written explicitly
+        ccs.stepMultiView("""
+                INSERT INTO raw VALUES (1, NULL, 10), (1, 2, 20), (2, 1, 30), (2, 3, 40), (3, NULL, 70),
+                (NULL, 1, 50), (NULL, 2, 60);""", Map.of(
+                "asc_ver", """
+                 id | ver | v  | weight
+                -----------------------
+                 1  |     | 10 | 1
+                 2  | 1   | 30 | 1
+                 3  |     | 70 | 1
+                    | 1   | 50 | 1""",
+                "desc_ver", """
+                 id | ver | v  | weight
+                -----------------------
+                 1  | 2   | 20 | 1
+                 2  | 3   | 40 | 1
+                 3  |     | 70 | 1
+                    | 2   | 60 | 1""",
+                "desc_nulls_first", """
+                 id | ver | v  | weight
+                -----------------------
+                 1  |     | 10 | 1
+                 2  | 3   | 40 | 1
+                 3  |     | 70 | 1
+                    | 2   | 60 | 1"""));
+    }
+
+    /** A TopK in the same window as SUM, which Calcite computes with two aggregates, COUNT and $SUM0 */
+    @Test
+    public void topKWithSum() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(id INT, ts INT, x INT);
+                CREATE VIEW rn_first AS
+                SELECT * FROM (
+                    SELECT id, ts, x,
+                           ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts) AS rn,
+                           SUM(x) OVER (PARTITION BY id ORDER BY ts) AS s
+                    FROM t)
+                WHERE rn <= 2;
+                CREATE VIEW sum_first AS
+                SELECT id, ts, x, rn, s FROM (
+                    SELECT id, ts, x,
+                           SUM(x) OVER (PARTITION BY id ORDER BY ts) AS s,
+                           ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts) AS rn
+                    FROM t)
+                WHERE rn <= 2;""");
+        String expected = """
+                 id | ts | x  | rn | s  | weight
+                --------------------------------
+                 1  | 1  | 10 | 1  | 10 | 1
+                 1  | 2  | 20 | 2  | 30 | 1
+                 2  | 5  |    | 1  |    | 1
+                 2  | 6  | 7  | 2  | 7  | 1""";
+        // Validated on Postgres
+        ccs.stepMultiView("INSERT INTO t VALUES (1, 1, 10), (1, 2, 20), (1, 3, 30), (2, 5, NULL), (2, 6, 7);",
+                Map.of("rn_first", expected, "sum_first", expected));
     }
 }

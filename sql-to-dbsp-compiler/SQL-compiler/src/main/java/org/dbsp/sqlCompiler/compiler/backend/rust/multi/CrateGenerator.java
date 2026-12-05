@@ -8,6 +8,7 @@ import org.dbsp.util.IndentStreamBuilder;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -40,6 +41,8 @@ public final class CrateGenerator {
 
     public CrateGenerator(File baseDirectory, String directory, String crateName, ICodeGenerator codeGenerator,
                           boolean enterprise, boolean lib, boolean testing) {
+        // The compiler and the pipeline manager make the crate names; Cargo.toml files hold them unescaped
+        Utilities.enforce(crateName.matches("[A-Za-z0-9_-]+"), () -> "Invalid crate name " + crateName);
         this.crateName = crateName;
         this.directory = directory;
         this.baseDirectory = baseDirectory;
@@ -117,7 +120,7 @@ public final class CrateGenerator {
                 paste = { workspace = true }
                 derive_more = { workspace = true }
                 dbsp = { workspace = true }
-                dbsp_adapters = { workspace = true }
+                static-connectors = { workspace = true }
                 feldera-macros = { workspace = true }
                 feldera-adapterlib = { workspace = true }
                 feldera-types = { workspace = true }
@@ -163,7 +166,7 @@ public final class CrateGenerator {
                 throw new RuntimeException("Could not create directory " + Utilities.singleQuote(crateRoot.getPath()));
         }
         File cargo = new File(crateRoot, CARGO);
-        PrintStream cargoStream = new PrintStream(Files.newOutputStream(cargo.toPath()));
+        PrintStream cargoStream = new PrintStream(new BufferedOutputStream(Files.newOutputStream(cargo.toPath())));
         this.generateCargo(cargoStream);
         cargoStream.close();
 
@@ -178,7 +181,7 @@ public final class CrateGenerator {
             lib = new File(src, LIB);
         else
             lib = new File(src, MAIN);
-        PrintStream rustStream = new PrintStream(Files.newOutputStream(lib.toPath()));
+        PrintStream rustStream = new PrintStream(new BufferedOutputStream(Files.newOutputStream(lib.toPath())));
         this.codeGenerator.setOutputBuilder(new IndentStream(rustStream));
         this.codeGenerator.write(compiler);
         rustStream.close();

@@ -54,11 +54,36 @@ the following methods:
 * the web-console has a button to download the bundle for a pipeline
 * or the `support_bundle` [endpoint in the REST API](/api/download-support-bundle).
 
+A downloaded bundle can be read back in the web console: press the "Open support bundle"
+button on the home page to upload and vie the bundle in the profile viewer, which shows the
+pipeline's logs, metrics and circuit profile. The same button lists the bundles opened
+before, so that a bundle can be reopened without picking the file again.
+
+:::warning
+A support bundle includes the SQL code and the connector settings as
+supplied. A credential written inline in a connector configuration is
+therefore in the bundle. Use [secret references](/connectors/secret-references)
+for credentials, and check a bundle before you share it.
+:::
+
 The support bundle has the following content:
 
 1. **Pipeline Logs**: for warnings and errors from the [logs](/api/stream-pipeline-logs) endpoint.
 
 2. **Pipeline Configuration**: the [pipeline configuration](/api/get-pipeline), including the SQL code and connector settings.
+   The SQL code and connector settings are included as supplied, including inline credentials.
+   A URL password or a `password=` value in the error fields of the record is
+   replaced with `[REDACTED]`. Where the end of a credential cannot be
+   established, the diagnostic is cut off at the credential. Retained
+   collections pass through the current sanitization policy when their
+   recorded policy is older.
+   These rules also apply to collection failure reasons in the bundle metadata.
+   To remove the source code from it, use `fda support-bundle --no-source-code`,
+   `source_code=False` in the Python SDK, `source_code=false` in the REST API, or
+   clear **Source code** in the web console. The configuration then has no SQL
+   program, UDF code, generated Rust code, or code excerpts in compiler
+   messages. The dataflow graph is a separate item of the bundle: to leave it
+   out, use `fda support-bundle --no-dataflow-graph` or `dataflow_graph=false`.
 
 3. **Pipeline Metrics**: from the [pipeline metrics](/api/get-pipeline-metrics) endpoint.
 
@@ -71,9 +96,15 @@ The support bundle has the following content:
    The selector is intended for the bundle collector; regular callers
    polling `/stats` keep getting a lightweight, count-only response.
 
-5. **Circuit Profile**: from the [circuit profile](/api/get-performance-profile) endpoint.
+5. **Circuit Profile**: from the [circuit profile](/api/performance-profile-json) endpoint.
 
 6. **Heap Profile**: from [heap usage](/api/get-heap-profile) endpoint.
+
+7. **Collection Log**: `collection_log.txt`, in a bundle that collects new
+   data. It has a line when the collection starts, a line every 10 seconds
+   while it runs, and a line with the time it took. The download starts
+   before the collection, and these lines keep it from being idle for long,
+   so a proxy does not close it during a slow collection.
 
 ## Common Error Messages
 
@@ -115,7 +146,7 @@ explicitly request larger volumes for each pipeline:
 
    ```json
    "resources": {
-       "storage_mb_max": 128000
+       "storage_max": "128G"
    }
    ```
 
@@ -174,7 +205,7 @@ making them eviction candidates. To raise their priority:
    ```json
    "resources": {
        "cpu_cores_min": 16,
-       "memory_mb_min": 32000,
+       "memory_min": "32G",
    }
    ```
 
@@ -184,8 +215,8 @@ making them eviction candidates. To raise their priority:
    "resources": {
        "cpu_cores_min": 16,
        "cpu_cores_max": 16,
-       "memory_mb_min": 32000,
-       "memory_mb_max": 32000,
+       "memory_min": "32G",
+       "memory_max": "32G",
    }
    ```
 
@@ -194,6 +225,12 @@ making them eviction candidates. To raise their priority:
 **Error**: `No space left on device` during Rust compilation
 
 **Solution**: Ensure the compiler-server has sufficient disk space (20Gib by default, configured via the `compilerPvcStorageSize` value in the Helm chart).
+
+### Request Body Too Large
+
+**Error**: `413 Payload Too Large` when you create or update a pipeline, with `JSON payload (... bytes) is larger than allowed (limit: ... bytes)`
+
+**Solution**: The API server accepts JSON request bodies of up to 64 MiB by default. The body of a pipeline holds its SQL program, Rust UDF code, configuration, name, description and tags. Raise the limit with `--max-json-body-bytes` or the `FELDERA_MAX_JSON_BODY_BYTES` environment variable. In the Helm chart, set it through `controlPlane.env`. An ingress or proxy in front of the API server can apply its own limit, so raise that one too.
 
 ## Uncommon Problems
 
@@ -249,14 +286,14 @@ written with only single-host pipelines in mind.
 
 Choosing a larger storage without preserving existing state can be done
 by clearing the storage, followed by increasing the runtime configuration's
-`resources.storage_mb_max`. However, this field cannot be edited with uncleared
+`resources.storage_max`. However, this field cannot be edited with uncleared
 storage (i.e., while preserving existing state). Currently, Feldera does not
 have the feature to expand existing storage. It is however possible to do it
 out-of-band by directly interacting with the underlying Kubernetes PVC.
 This is only possible if its storage class allows volume expansion.
 
 This out-of-band action will result in a discrepancy between what the runtime
-configuration `resources.storage_mb_max` states and the actual size of the
+configuration `resources.storage_max` states and the actual size of the
 storage. Be aware that clearing storage afterward will delete the PVC that
 was changed out-of-band, thereby undoing the storage expansion.
 
@@ -277,7 +314,7 @@ was changed out-of-band, thereby undoing the storage expansion.
    kubectl get pvc -n $NAMESPACE $PIPELINE_PVC
    ```
 
-   ... which for example outputs (`resources.storage_mb_max` is set to 25000 in this example):
+   ... which for example outputs (`resources.storage_max` is set to `"25G"` in this example):
    ```
    NAME            STATUS   VOLUME    CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
    pipeline-....   Bound    pvc-...   24Gi       RWO            gp3            <unset>                 21s

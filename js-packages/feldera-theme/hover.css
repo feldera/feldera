@@ -1,0 +1,261 @@
+/* ── Hover and press ─────────────────────────────────────────────────────────
+   These styles give every hovered or pressed element the same perceived change of brightness,
+   whatever the colour of the element and of the background behind it. Simpler solutions are
+   ineffective or cumbersome: fixed overlay opacity changes dark and light colours
+   by different perceived amounts, and a hand-made hover colour for each fill
+   needs a separate pair for the light and the dark theme.
+
+   A hovered element takes the colour of the surface under it, `--hover-base`, made lighter
+   on a dark surface and darker on a light surface.
+
+   Model. The perceived brightness is P = ln(Y + Y0). Y is the linear luminance of the
+   surface. Y0 is the adaptation of the eye to the page, plus flare. A hover multiplies Y + Y0
+   by a step K, so the hover luminance is T = (Y + Y0) * K - Y0. Each hover thus changes P by
+   the same amount ln(K), and all hovers look equally strong.
+
+   | Theme | k (--hover-k) | Y0 (--hover-y0) | K, lighter | K, darker | Example of a hover |
+   |-------|---------------|-----------------|------------|-----------|--------------------|
+   | light | 1.077         | 0.8             | k          | 1 / k     | #ffffff to #f0f0f0 |
+   | dark  | 1.45          | 0.05            | k          | 1 / k     | #181818 to #353535 |
+
+   A press uses K to the power 1.7.
+
+   How to tune:
+   - `--hover-k` is the strength of the theme. Move it away from 1 for stronger hovers, and
+     nearer to 1 for weaker hovers. Lighter and darker hovers and the press follow it.
+   - Do not change Y0 or the press power to tune the strength. Their values give the
+     example hovers in this comment:
+     - Dark Y0 is 0.05, the flare of the WCAG contrast ratio. Thus dark k is the contrast
+       ratio of each lighter hover against its base.
+     - Light Y0 is large because the page is bright. Thus a dark button changes much more
+       than a white button for the same step K, for example #050505 to #474747.
+     - In the dark theme a darker hover occurs only on the bright filled presets, for example
+       #fafafa to #d2d2d2. Its contrast ratio is also k, so it looks as strong as the lighter
+       hovers next to it.
+
+   Rules:
+   - A lighter hover adds T - Y to each linear channel, so black also gets lighter. A darker
+     hover multiplies each channel by T / Y, which keeps the hue. Both give the luminance T,
+     unless a channel reaches 1. The base is light, and thus gets darker, if Y > 0.125
+     (OKLab L > 0.5).
+   - Firefox does not calculate pow() or log() of a channel keyword in a relative colour, so
+     the per-element calculation uses only arithmetic in linear sRGB. The pow() of K is on
+     registered number properties, which do not contain channel keywords.
+   - `--hover-base` inherits. Each surface and each filled or tonal preset sets it to its own
+     fill, so a transparent element calculates its hover colour from the surface behind it.
+     An element on a fill that is not in the theme sets `--hover-base` itself.
+   - An element with a translucent fill sets `--hover-tint` to the opaque colour and the
+     opacity of its fill, for example `#0077ff 23%`. The hover colour then starts from the
+     tint over `--hover-base`, which is the colour that shows. `--hover-tint` does not
+     inherit.
+   - `.hover-bg` gives the hover to a clickable element that is not a `.btn`.
+     `.hover-bg-row` on a table row gives it to the cells of the row.
+   - A `.btn` reacts only when it is interactive or inside an interactive element. Thus, a
+     `.btn` that only shows text keeps its look. A disabled element and all elements in it do
+     not react.
+   - This file is outside any CSS layer, so its rules override Tailwind utilities. To change
+     the hover of one element, set `--hover-base`, not a `hover:bg-*` utility. */
+@property --hover-tint {
+  syntax: "*";
+  inherits: false;
+}
+/* Registered, so that each value is a number on the element that sets it. */
+@property --hover-up {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+@property --hover-down {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+:root {
+  --hover-base: var(--color-page);
+  --hover-k: 1.077;
+  --hover-y0: 0.8;
+}
+.dark {
+  --hover-k: 1.45;
+  --hover-y0: 0.05;
+}
+.bg-page {
+  --hover-base: var(--color-page);
+}
+.bg-toolbar {
+  --hover-base: var(--color-toolbar);
+}
+.bg-panel {
+  --hover-base: var(--color-panel);
+}
+.bg-inset {
+  --hover-base: var(--color-inset);
+}
+.bg-surface-50-950 {
+  --hover-base: var(--color-surface-50-950);
+}
+.bg-surface-100-900 {
+  --hover-base: var(--color-surface-100-900);
+}
+.preset-filled-primary-500 {
+  --hover-base: var(--color-primary-500);
+}
+.preset-filled-secondary-500 {
+  --hover-base: var(--color-secondary-500);
+}
+.preset-filled-error-500 {
+  --hover-base: var(--color-error-500);
+}
+.preset-filled-surface-100-900 {
+  --hover-base: var(--color-surface-100-900);
+}
+.preset-tonal-surface {
+  --hover-base: var(--color-surface-50-950);
+}
+.preset-tonal-tertiary {
+  --hover-base: var(--color-tertiary-50-950);
+}
+.preset-tonal-warning {
+  --hover-base: var(--color-warning-50-950);
+}
+.preset-tonal-error {
+  --hover-base: var(--color-error-50-950);
+}
+.bg-status-neutral-subtle {
+  --hover-tint: var(--status-neutral-tint);
+}
+.bg-status-blue-subtle {
+  --hover-tint: var(--status-blue-tint);
+}
+.bg-status-jade-subtle {
+  --hover-tint: var(--status-jade-tint);
+}
+.bg-status-warning-subtle {
+  --hover-tint: var(--status-warning-tint);
+}
+.bg-status-error-subtle {
+  --hover-tint: var(--status-error-tint);
+}
+/* A browser without relative colours or pow() keeps the Skeleton hover. Without this
+   check, `--hover-fill` is invalid there, and a filled button loses its fill on hover. */
+@supports (color: color(from red srgb-linear calc(r * 1) g b)) and
+  (width: calc(pow(2, 1) * 1px)) {
+  :is(
+    .btn,
+    .btn-icon,
+    .select,
+    .tab,
+    [data-scope="tabs"][data-part="trigger"],
+    .hover-bg,
+    .hover-bg-row
+  ) {
+    /* The :active rule below sets 1.7. */
+    --hover-power: 1;
+    --hover-up: pow(var(--hover-k), var(--hover-power));
+    --hover-down: pow(var(--hover-k), calc(-1 * var(--hover-power)));
+    /* The luminance Y of the base and the hover luminance T, in terms of the channels of the
+       relative colour. K is --hover-down on a light base (Y > 0.125), else --hover-up. */
+    --hover-y: calc(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    --hover-t: calc(
+      (var(--hover-y) + var(--hover-y0)) *
+        (
+          var(--hover-up) + clamp(0, (var(--hover-y) - 0.125) * 1000, 1) *
+            (var(--hover-down) - var(--hover-up))
+        ) -
+        var(--hover-y0)
+    );
+    /* Lighter: scale 1, add T - Y. Darker: scale T / Y, add 0. */
+    --hover-scale: min(1, var(--hover-t) / max(var(--hover-y), 0.001));
+    --hover-add: max(0, var(--hover-t) - var(--hover-y));
+    --hover-fill: color(
+      from
+        color-mix(in srgb, var(--hover-tint, transparent 0%), var(--hover-base))
+        srgb-linear min(1, r * var(--hover-scale) + var(--hover-add))
+        min(1, g * var(--hover-scale) + var(--hover-add))
+        min(1, b * var(--hover-scale) + var(--hover-add))
+    );
+
+    /* Skeleton's brightness filter leaves black unchanged and clips white. */
+    &:hover {
+      filter: none;
+    }
+  }
+
+  :is(
+    :is(.btn, .btn-icon, .select):is(
+      a[href],
+      button,
+      label,
+      select,
+      [role="button"],
+      :is(a[href], button, label, [role="button"]) *
+    ),
+    .tab:not([data-selected], .tab-active),
+    [data-scope="tabs"][data-part="trigger"]:not([data-selected]),
+    .hover-bg
+  ):not(
+    :disabled,
+    .disabled,
+    [data-disabled],
+    [aria-disabled="true"],
+    :is(:disabled, .disabled, [data-disabled], [aria-disabled="true"]) *
+  ) {
+    &:hover {
+      background-color: var(--hover-fill);
+    }
+    &:active {
+      --hover-power: 1.7;
+      background-color: var(--hover-fill);
+    }
+  }
+
+  /* The cells of a hovered row set `--hover-base` to the row hover colour, so the buttons in
+     the cells calculate their hover from it. The cells inherit `--hover-fill` from the row,
+     so `--hover-base` and `--hover-fill` do not form a cycle. */
+  .hover-bg-row:hover > td {
+    --hover-base: var(--hover-fill);
+    background-color: var(--hover-fill);
+  }
+}
+
+/* Without relative colours or pow(), a hover lays the text colour over the element at a fixed
+   opacity, as a background image, so that the element keeps its own fill under it. */
+@supports not (
+  (color: color(from red srgb-linear calc(r * 1) g b)) and
+    (width: calc(pow(2, 1) * 1px))
+) {
+  :root {
+    --hover-mix: 6%;
+  }
+  .dark {
+    --hover-mix: 12%;
+  }
+  :is(
+    .btn,
+    .btn-icon,
+    .tab,
+    [data-scope="tabs"][data-part="trigger"],
+    .hover-bg,
+    .hover-bg-row
+  ) {
+    --hover-fill: color-mix(
+      in srgb,
+      currentColor var(--hover-mix),
+      transparent
+    );
+  }
+  :is(
+      .btn,
+      .btn-icon,
+      .tab:not([data-selected], .tab-active),
+      [data-scope="tabs"][data-part="trigger"]:not([data-selected]),
+      .hover-bg
+    ):not(:disabled, .disabled, [data-disabled], [aria-disabled="true"]):hover,
+  .hover-bg-row:hover > td {
+    filter: none;
+    background-image: linear-gradient(var(--hover-fill), var(--hover-fill));
+  }
+  :is(.btn, .btn-icon):is(:disabled, .disabled):hover {
+    filter: none;
+  }
+}

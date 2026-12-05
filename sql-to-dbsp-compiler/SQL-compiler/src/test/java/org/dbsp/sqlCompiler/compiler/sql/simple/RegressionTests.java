@@ -21,7 +21,6 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
 import org.junit.Assert;
-import org.junit.Ignore;
 import org.junit.Test;
 
 public class RegressionTests extends SqlIoTest {
@@ -33,7 +32,7 @@ public class RegressionTests extends SqlIoTest {
     @Test
     public void issue3653() {
         this.statementsFailingInCompilation("CREATE TYPE t AS (related t ARRAY);",
-                "error: Compilation error: At line 1, column 27: Unknown identifier 't'");
+                "1:27: error: Compilation error: Unknown identifier 't'");
     }
 
     @Test
@@ -187,6 +186,19 @@ public class RegressionTests extends SqlIoTest {
                 DECLARE RECURSIVE VIEW e(id TEXT, y VARCHAR(2) NOT NULL);
                 CREATE VIEW e AS
                 SELECT * FROM U;""");
+    }
+
+    /** Two views read a local view whose row contains a ROW value built with casts.  The
+     * compiler does not fold these casts, so CSE cannot compare the two copies of the constant,
+     * which have the same persistent id. */
+    @Test
+    public void duplicateConstants() {
+        this.getCC("""
+                CREATE LOCAL VIEW T AS SELECT CAST(ROW(1, 'string') AS ROW(lf INTEGER, rf VARCHAR)) AS r,
+                    CAST(1 AS VARIANT) AS v,
+                    CAST(UUID '123e4567-e89b-12d3-a456-426655440000' AS UUID) AS u;
+                CREATE VIEW V1 AS SELECT CAST(r AS ROW(lf INTEGER, rf VARCHAR)), CAST(u AS UUID) FROM T;
+                CREATE VIEW V2 AS SELECT CAST(CAST(u AS UUID) AS VARIANT) FROM T;""");
     }
 
     @Test
@@ -501,7 +513,7 @@ public class RegressionTests extends SqlIoTest {
     @Test
     public void issue3041() {
         this.statementsFailingInCompilation("CREATE MATERIALIZED VIEW v199 AS SELECT TRIM();",
-                "Error parsing SQL: Encountered \")\" at line 1");
+                "Error parsing SQL: Encountered \")\".\n");
     }
 
     @Test
@@ -733,6 +745,97 @@ public class RegressionTests extends SqlIoTest {
     }
 
     @Test
+    public void fullJoinWithFiltersOnBothInputs() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, x INT);
+                CREATE TABLE r(k INT, tag INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.x, r.k AS rk, r.tag, r.y
+                FROM l FULL JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 1), (1, -1);
+                INSERT INTO r VALUES (1, 10, 1), (1, 20, -1);""", """
+                 lk | x  | rk | tag | y
+                ------------------------
+                 1  |  1 | 1  |  10 |  1
+                 1  | -1 |    |     |
+                    |    | 1  |  20 | -1""");
+    }
+
+    @Test
+    public void fullJoinWithFiltersOnBothInputsLeftWider() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, tag INT, x INT);
+                CREATE TABLE r(k INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.tag, l.x, r.k AS rk, r.y
+                FROM l FULL JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 10, 1), (1, 20, -1);
+                INSERT INTO r VALUES (1, 1), (1, -1);""", """
+                 lk | tag | x  | rk | y
+                ------------------------
+                 1  |  10 |  1 | 1  |  1
+                 1  |  20 | -1 |    |
+                    |     |    | 1  | -1""");
+    }
+
+    @Test
+    public void fullJoinWithFiltersOnBothInputsAndResidual() {
+        // Validated on Postgres
+        // The condition l.x < r.tag reads both inputs, so it stays in the join.
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, x INT);
+                CREATE TABLE r(k INT, tag INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.x, r.k AS rk, r.tag, r.y
+                FROM l FULL JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0 AND l.x < r.tag;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 1), (1, -1), (2, 50);
+                INSERT INTO r VALUES (1, 10, 1), (1, 20, -1), (2, 5, 1);""", """
+                 lk | x  | rk | tag | y
+                ------------------------
+                 1  |  1 | 1  |  10 |  1
+                 1  | -1 |    |     |
+                 2  | 50 |    |     |
+                    |    | 1  |  20 | -1
+                    |    | 2  |   5 |  1""");
+    }
+
+    @Test
+    public void leftJoinWithFiltersOnBothInputs() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, x INT);
+                CREATE TABLE r(k INT, tag INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.x, r.k AS rk, r.tag, r.y
+                FROM l LEFT JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 1), (1, -1);
+                INSERT INTO r VALUES (1, 10, 1), (1, 20, -1);""", """
+                 lk | x  | rk | tag | y
+                ------------------------
+                 1  |  1 | 1  |  10 |  1
+                 1  | -1 |    |     |""");
+    }
+
+    @Test
+    public void rightJoinWithFiltersOnBothInputs() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE l(k INT, x INT);
+                CREATE TABLE r(k INT, tag INT, y INT);
+                CREATE VIEW v AS SELECT l.k AS lk, l.x, r.k AS rk, r.tag, r.y
+                FROM l RIGHT JOIN r ON l.k = r.k AND l.x > 0 AND r.y > 0;""");
+        ccs.stepWeightOne("""
+                INSERT INTO l VALUES (1, 1), (1, -1);
+                INSERT INTO r VALUES (1, 10, 1), (1, 20, -1);""", """
+                 lk | x  | rk | tag | y
+                ------------------------
+                 1  |  1 | 1  |  10 |  1
+                    |    | 1  |  20 | -1""");
+    }
+
+    @Test
     public void testOuterDuplicate() {
         // Validated on Postgres
         String sql = """
@@ -770,6 +873,28 @@ public class RegressionTests extends SqlIoTest {
                 RETURNS VARCHAR NOT NULL AS CAST('foo' as VARCHAR);""";
         this.statementsFailingInCompilation(sql,
                 "A function named 'regexp_replace' is already predefined");
+    }
+
+    @Test
+    public void illegalUserDefinedNames() {
+        // Names that would inject Rust code into the generated program
+        final String rule = " can contain only letters, digits, and '_', and must start with a letter or '_'";
+        this.statementsFailingInCompilation("""
+                CREATE FUNCTION "f() -> i32 { 0 } pub fn g"(x INT) RETURNS INT AS x + 1;""",
+                "Function name 'f() -> i32 { 0 } pub fn g'" + rule);
+        this.statementsFailingInCompilation("""
+                CREATE FUNCTION h("y: i32) { std::process::abort() } pub fn h2(x" INT) RETURNS INT AS 1;""",
+                "Parameter name 'y: i32) { std::process::abort() } pub fn h2(x'" + rule);
+        this.statementsFailingInCompilation("""
+                CREATE LINEAR AGGREGATE "a() {} pub fn b"(x INT) RETURNS INT;""",
+                "Aggregate name 'a() {} pub fn b'" + rule);
+        this.statementsFailingInCompilation("""
+                CREATE LINEAR AGGREGATE c("x: i32) {} pub fn d(y" INT) RETURNS INT;""",
+                "Parameter name 'x: i32) {} pub fn d(y'" + rule);
+        // A Rust keyword makes the generated Rust code fail to compile
+        this.statementsFailingInCompilation("""
+                CREATE FUNCTION f(type VARCHAR) RETURNS VARCHAR AS type;""",
+                "Parameter name 'type' is reserved in Rust");
     }
 
     @Test
@@ -1559,7 +1684,7 @@ public class RegressionTests extends SqlIoTest {
                 CREATE TABLE T (
                    id INT,
                    amt INT,
-                   ts TIMESTAMP
+                   ts TIMESTAMP NOT NULL
                 );
 
                 CREATE VIEW V AS SELECT
@@ -1735,7 +1860,7 @@ public class RegressionTests extends SqlIoTest {
             (1 row)""");
     }
 
-    @Test @Ignore("Calcite decorrelator fails")
+    @Test
     public void issue1956() {
         String sql = """
                 CREATE TABLE auctions (
@@ -2020,7 +2145,8 @@ public class RegressionTests extends SqlIoTest {
 
     @Test
     public void issue2736b() {
-        this.statementsFailingInCompilation("""
+        // Validated on Postgres
+        var ccs = this.getCCS("""
                 create table latest_cells(
                   id integer,
                   mentioned_cell_ids integer array
@@ -2042,8 +2168,14 @@ public class RegressionTests extends SqlIoTest {
                     latest_cells s
                 join unnest(s.mentioned_cell_ids) as m(mentioned_id) on true;
                 
-                create view e as (SELECT * FROM l) EXCEPT (SELECT * FROM l1);""",
-                "Not yet implemented: LEFT JOIN UNNEST");
+                create view e as (SELECT * FROM l) EXCEPT (SELECT * FROM l1);""");
+        // The rows of l that l1 lacks: the NULL and the empty arrays
+        ccs.stepWeightOne("""
+                INSERT INTO latest_cells VALUES (1, ARRAY[1, 2]), (2, ARRAY()), (3, NULL), (4, ARRAY[NULL]);""", """
+                 id | mentioned_id
+                -------------------
+                 2  |NULL
+                 3  |NULL""");
     }
 
     @Test
@@ -2151,8 +2283,8 @@ public class RegressionTests extends SqlIoTest {
                 "CREATE VIEW baz AS select DATEADD(DAY, -360, DATE '2020-01-01')",
                 """
                 Not yet implemented: Function 'DATEADD' not yet implemented
-                This is tracked by issue https://github.com/feldera/feldera/issues/1265
                 Perhaps you can use DATE_ADD or addition between a date and an interval?
+                You can suggest support for this feature by filing an issue at https://github.com/feldera/feldera/issues
                     1|CREATE VIEW baz AS select DATEADD(DAY, -360, DATE '2020-01-01')
                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^""");
     }
@@ -2291,5 +2423,48 @@ public class RegressionTests extends SqlIoTest {
     public void issue4937() {
         this.qf("SELECT PARSE_TIMESTAMP('%Y-%m-%d', '2020-01-01')",
                 "Invalid format in PARSE_TIMESTAMP: '%Y-%m-%d'");
+    }
+
+    @Test
+    public void filterBelowUnnestPassthrough() {
+        // The WHERE clause drops every row, so PARSE_JSON must not see 'not-json'
+        var ccs = this.getCCS("""
+                CREATE TABLE cfs (id INT, def_id INT, value VARCHAR);
+                CREATE TABLE defs (id INT, data_type INT);
+                CREATE VIEW v AS
+                SELECT cfs.id, CAST(elem AS VARCHAR) AS e
+                FROM cfs JOIN defs ON defs.id = cfs.def_id,
+                UNNEST(CAST(PARSE_JSON(cfs.value) AS VARIANT ARRAY)) AS elem
+                WHERE defs.data_type IN (4, 9);""");
+        ccs.step("""
+                INSERT INTO cfs VALUES (1, 10, 'not-json');
+                INSERT INTO defs VALUES (10, 1);""", """
+                 id | e
+                --------""");
+    }
+
+    @Test
+    public void unsafeFilterStaysAboveUnnest() {
+        // The arrays are empty or NULL, so the WHERE clause never runs and 10 / 0 must not fail
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT, d INT, arr INT ARRAY);
+                CREATE VIEW v AS
+                SELECT t.id, x FROM t, UNNEST(t.arr) AS x
+                WHERE 10 / t.d > 1;""");
+        ccs.step("INSERT INTO t VALUES (1, 0, ARRAY()), (2, 0, NULL);", """
+                 id | x
+                --------""");
+    }
+
+    @Test
+    public void mergedFiltersKeepOrder() {
+        // The inner WHERE drops the row because k is NULL, so 10 / 0 must not run
+        var ccs = this.getCCS("""
+                CREATE TABLE a (id INT, x INT, k INT);
+                CREATE VIEW v AS
+                SELECT * FROM (SELECT * FROM a WHERE k <> 0) s WHERE 10 / s.x > 1;""");
+        ccs.step("INSERT INTO a VALUES (1, 0, NULL);", """
+                 id | x | k
+                ------------""");
     }
 }

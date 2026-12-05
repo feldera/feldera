@@ -25,9 +25,8 @@ public abstract class DBSPAggregateOperatorBase
                                         DBSPTypeIndexedZSet outputType,
                                         @Nullable DBSPAggregator function,
                                         @Nullable DBSPAggregateList aggregateList,
-                                        boolean multiset,
                                         OutputPort source) {
-        super(node, operation, function, outputType, multiset, source);
+        super(node, operation, function, outputType, source);
         this.aggregateList = aggregateList;
         // There are really two different representations of an aggregate operator,
         // which reuse the same classes: a high-level one, which contains an Aggregate,
@@ -65,7 +64,7 @@ public abstract class DBSPAggregateOperatorBase
     public boolean equivalent(DBSPOperator other) {
         if (!super.equivalent(other))
             return false;
-        DBSPPartitionedRollingAggregateOperator otherOperator = other.as(DBSPPartitionedRollingAggregateOperator.class);
+        DBSPAggregateOperatorBase otherOperator = other.as(DBSPAggregateOperatorBase.class);
         if (otherOperator == null)
             return false;
         return EquivalenceContext.equiv(this.aggregateList, otherOperator.aggregateList);

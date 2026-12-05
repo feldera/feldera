@@ -3,7 +3,6 @@ mod sample;
 //pub(crate) mod tests;
 pub(crate) mod binary_heap;
 mod consolidation;
-mod graph;
 mod is_none;
 mod sort;
 mod supports_roaring;
@@ -17,7 +16,6 @@ pub(crate) mod test;
 
 mod dot;
 
-use memory_stats::memory_stats;
 use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::{fmt::Display, hint::unreachable_unchecked};
@@ -29,7 +27,6 @@ pub use consolidation::{
     ConsolidatePairedSlices, consolidate, consolidate_from, consolidate_paired_slices,
     consolidate_payload_from, consolidate_slice,
 };
-pub use graph::components;
 
 pub use is_none::IsNone;
 pub use supports_roaring::SupportsRoaring;
@@ -115,7 +112,20 @@ pub fn process_rss_bytes() -> Option<u64> {
         return Some(mock_rss_bytes);
     }
 
-    memory_stats().map(|usage| usage.physical_mem as u64)
+    feldera_observability::system::process_rss_bytes()
+}
+
+/// Returns how much memory this process can use, in bytes. This is the host's
+/// memory, or the container's cgroup limit if that is lower.
+pub fn available_memory_bytes() -> Option<u64> {
+    // Tests read a mocked value so they don't depend on the machine running them.
+    #[cfg(test)]
+    return std::env::var("MOCK_AVAILABLE_MEMORY_BYTES")
+        .ok()
+        .and_then(|bytes| bytes.parse::<u64>().ok());
+
+    #[cfg(not(test))]
+    feldera_observability::system::total_memory_bytes()
 }
 
 /// Results of capturing [tracing] output.
@@ -144,7 +154,7 @@ impl<T> LogCapture<T> {
 
         #[derive(Debug, Default)]
         struct CaptureBuf(Mutex<Vec<u8>>);
-        impl<'a> Write for &'a CaptureBuf {
+        impl Write for &CaptureBuf {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
                 self.0.lock().unwrap().extend_from_slice(buf);
                 Ok(buf.len())

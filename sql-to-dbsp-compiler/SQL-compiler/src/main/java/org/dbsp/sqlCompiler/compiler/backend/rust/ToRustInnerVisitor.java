@@ -25,7 +25,6 @@ package org.dbsp.sqlCompiler.compiler.backend.rust;
 
 import org.apache.calcite.util.TimeString;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
-import org.dbsp.sqlCompiler.compiler.VariantMode;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.InputColumnMetadata;
@@ -34,7 +33,7 @@ import org.dbsp.sqlCompiler.compiler.backend.rust.multi.CircuitWriter;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
-import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.CustomFunctions;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.EliminateStructs;
@@ -60,7 +59,6 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI64Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI8Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPISizeLiteral;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPInternedStringLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPShortIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLongIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
@@ -104,9 +102,12 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBaseType;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBinary;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDate;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDecimal;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDouble;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeShortInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeLongInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeNull;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeReal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTime;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
@@ -268,7 +269,8 @@ public class ToRustInnerVisitor extends InnerVisitor {
             this.emitCompareField(nullable, collation.leftField(),
                     collation.rightField(), collation.ascending(), collation.nullsFirst());
         }
-        this.builder.append("ord").newline();
+        // Without comparisons all rows are equal
+        this.builder.append(comparator.comparisons.isEmpty() ? "Ordering::Equal" : "ord").newline();
         this.builder.decrease().append("}");
     }
 
@@ -564,16 +566,54 @@ public class ToRustInnerVisitor extends InnerVisitor {
         return VisitDecision.STOP;
     }
 
+    /** Appends the SQL type of an interval literal as a comment, e.g., HOURS_TO_MINUTES is INTERVAL HOUR TO MINUTE.
+     * The persistent ids are hashes of the code, so literals that are not equivalent need different code. */
+    void intervalTypeComment(Enum<?> units) {
+        String sqlUnits = units.toString()
+                .replace("S_TO_", " TO ")
+                .replaceAll("S$", "");
+        this.builder.append("/*INTERVAL ")
+                .append(sqlUnits)
+                .append("*/");
+    }
+
+    /** The largest unit that divides a long interval of {@code months}. */
+    static DBSPTypeLongInterval.Units largestUnit(int months) {
+        if (months % 12 == 0)
+            return DBSPTypeLongInterval.Units.YEARS;
+        return DBSPTypeLongInterval.Units.MONTHS;
+    }
+
+    /** The largest unit that divides a short interval of {@code microseconds}. */
+    static DBSPTypeShortInterval.Units largestUnit(long microseconds) {
+        final long second = 1_000_000L;
+        if (microseconds % (86_400 * second) == 0)
+            return DBSPTypeShortInterval.Units.DAYS;
+        if (microseconds % (3_600 * second) == 0)
+            return DBSPTypeShortInterval.Units.HOURS;
+        if (microseconds % (60 * second) == 0)
+            return DBSPTypeShortInterval.Units.MINUTES;
+        return DBSPTypeShortInterval.Units.SECONDS;
+    }
+
     @Override
     public VisitDecision preorder(DBSPLongIntervalLiteral literal) {
-        if (literal.isNull())
-            return this.doNull(literal);
+        DBSPTypeLongInterval.Units units = literal.getType().to(DBSPTypeLongInterval.class).units;
+        if (literal.isNull()) {
+            this.doNull(literal);
+            this.intervalTypeComment(units);
+            return VisitDecision.STOP;
+        }
         this.push(literal);
         if (literal.mayBeNull())
             this.builder.append("Some(");
+        int value = Objects.requireNonNull(literal.value);
         this.builder.append("LongInterval::from_months(")
-                .append(Integer.toString(Objects.requireNonNull(literal.value)))
+                .append(Integer.toString(value))
                 .append(")");
+        // The largest unit is implied, which keeps the persistent ids of most programs stable across versions
+        if (units != largestUnit(value))
+            this.intervalTypeComment(units);
         if (literal.mayBeNull())
             this.builder.append(")");
         this.pop(literal);
@@ -582,14 +622,22 @@ public class ToRustInnerVisitor extends InnerVisitor {
 
     @Override
     public VisitDecision preorder(DBSPShortIntervalLiteral literal) {
-        if (literal.isNull())
-            return this.doNull(literal);
+        DBSPTypeShortInterval.Units units = literal.getType().to(DBSPTypeShortInterval.class).units;
+        if (literal.isNull()) {
+            this.doNull(literal);
+            this.intervalTypeComment(units);
+            return VisitDecision.STOP;
+        }
         this.push(literal);
         if (literal.mayBeNull())
             this.builder.append("Some(");
+        long value = Objects.requireNonNull(literal.value);
         this.builder.append("ShortInterval::from_microseconds(")
-                .append(Long.toString(Objects.requireNonNull(literal.value)))
+                .append(Long.toString(value))
                 .append(")");
+        // The largest unit is implied, which keeps the persistent ids of most programs stable across versions
+        if (units != largestUnit(value))
+            this.intervalTypeComment(units);
         if (literal.mayBeNull())
             this.builder.append(")");
         this.pop(literal);
@@ -634,18 +682,25 @@ public class ToRustInnerVisitor extends InnerVisitor {
         this.push(expression);
         if (expression.getType().mayBeNull)
             this.builder.append("Some(");
-        this.builder.append("Arc::new(vec!(");
-        if (expression.data.size() > 1)
-            this.builder.increase();
-        for (DBSPExpression exp: expression.data) {
-            exp.accept(this);
-            this.builder.append(",");
+        if (expression.data.isEmpty()) {
+            // Rust cannot always infer the element type of an empty vector
+            this.builder.append("Arc::new(Vec::<");
+            expression.getElementType().accept(this);
+            this.builder.append(">::new())");
+        } else {
+            this.builder.append("Arc::new(vec!(");
             if (expression.data.size() > 1)
-                this.builder.newline();
+                this.builder.increase();
+            for (DBSPExpression exp : expression.data) {
+                exp.accept(this);
+                this.builder.append(",");
+                if (expression.data.size() > 1)
+                    this.builder.newline();
+            }
+            if (expression.data.size() > 1)
+                this.builder.decrease();
+            this.builder.append("))");
         }
-        if (expression.data.size() > 1)
-            this.builder.decrease();
-        this.builder.append("))");
         if (expression.getType().mayBeNull)
             this.builder.append(")");
         this.pop(expression);
@@ -659,20 +714,29 @@ public class ToRustInnerVisitor extends InnerVisitor {
         this.push(expression);
         if (expression.getType().mayBeNull)
             this.builder.append("Some(");
-        this.builder.append("Arc::new(BTreeMap::from([");
         Utilities.enforce(expression.values != null);
-        if (expression.values.size() > 1)
-            this.builder.increase();
-        for (int i = 0; i < Objects.requireNonNull(expression.keys).size(); i++) {
-            this.builder.append("(");
-            expression.keys.get(i).accept(this);
+        if (expression.values.isEmpty()) {
+            // Only the type distinguishes empty maps
+            this.builder.append("Arc::new(BTreeMap::<");
+            expression.getKeyType().accept(this);
             this.builder.append(", ");
-            expression.values.get(i).accept(this);
-            this.builder.append("), ");
+            expression.getValueType().accept(this);
+            this.builder.append(">::new())");
+        } else {
+            this.builder.append("Arc::new(BTreeMap::from([");
+            if (expression.values.size() > 1)
+                this.builder.increase();
+            for (int i = 0; i < Objects.requireNonNull(expression.keys).size(); i++) {
+                this.builder.append("(");
+                expression.keys.get(i).accept(this);
+                this.builder.append(", ");
+                expression.values.get(i).accept(this);
+                this.builder.append("), ");
+            }
+            if (expression.values.size() > 1)
+                this.builder.decrease();
+            this.builder.append("]))");
         }
-        if (expression.values.size() > 1)
-            this.builder.decrease();
-        this.builder.append("]))");
         if (expression.getType().mayBeNull)
             this.builder.append(")");
         this.pop(expression);
@@ -824,11 +888,11 @@ public class ToRustInnerVisitor extends InnerVisitor {
         this.push(expression);
         if (expression.getType().mayBeNull)
             this.builder.append("Some(");
-        boolean fv = VariantMode.isEnabled();
+        boolean enumVariant = DBSPTypeVariant.legacyRepresentation();
         if (expression.isSqlNull) {
-            this.builder.append(fv ? "FlatVariant::sql_null()" : "Variant::SqlNull");
+            this.builder.append(enumVariant ? "Variant::SqlNull" : "SqlVariant::sql_null()");
         } else {
-            this.builder.append(fv ? "FlatVariant::from(" : "Variant::from(");
+            this.builder.append(enumVariant ? "Variant::from(" : "SqlVariant::from(");
             expression.value.accept(this);
             this.builder.append(")");
         }
@@ -843,8 +907,8 @@ public class ToRustInnerVisitor extends InnerVisitor {
         if (literal.mayBeNull())
             this.builder.append("Some(");
         this.push(literal);
-        this.builder.append(VariantMode.isEnabled()
-                ? "FlatVariant::variant_null()" : "Variant::VariantNull");
+        this.builder.append(DBSPTypeVariant.legacyRepresentation()
+                ? "Variant::VariantNull" : "SqlVariant::variant_null()");
         if (literal.mayBeNull())
             this.builder.append(")");
         this.pop(literal);
@@ -855,12 +919,6 @@ public class ToRustInnerVisitor extends InnerVisitor {
     public VisitDecision preorder(DBSPISizeLiteral literal) {
         String val = Long.toString(Objects.requireNonNull(literal.value));
         this.builder.append(literal.wrapSome(val + "isize"));
-        return VisitDecision.STOP;
-    }
-
-    @Override
-    public VisitDecision preorder(DBSPInternedStringLiteral literal) {
-        this.builder.append("None");
         return VisitDecision.STOP;
     }
 
@@ -1106,6 +1164,9 @@ public class ToRustInnerVisitor extends InnerVisitor {
                 new DBSPVariablePath(CustomFunctions.ConnectorMetadataFunction.NAME.toLowerCase(Locale.ENGLISH),
                         DBSPTypeVariant.INSTANCE_NULLABLE.ref());
 
+        /** True once a call to connector_metadata() was replaced. */
+        boolean readsMetadata = false;
+
         public static String variableName() {
             return var.variable;
         }
@@ -1133,6 +1194,7 @@ public class ToRustInnerVisitor extends InnerVisitor {
         public void postorder(DBSPApplyExpression expression) {
             String function = expression.getFunctionName();
             if (function != null && function.equalsIgnoreCase(CustomFunctions.ConnectorMetadataFunction.NAME)) {
+                this.readsMetadata = true;
                 this.map(expression, var.deref().applyClone());
                 return;
             }
@@ -1150,10 +1212,11 @@ public class ToRustInnerVisitor extends InnerVisitor {
         String typeName = type.name.name();
         if (typeName.isEmpty())
             typeName = type.hashName;
+        // Connectors deliver record metadata as a SqlVariant.
         this.builder.append(type.hashName)
                 .append("[")
                 .append(Utilities.doubleQuote(typeName, true))
-                .append(", Variant, ")
+                .append(", SqlVariant, ")
                 .append(type.fields.size())
                 .append("] {")
                 .increase();
@@ -1191,32 +1254,26 @@ public class ToRustInnerVisitor extends InnerVisitor {
                     this.builder.append(")");
             } else {
                 RewriteConnectorMetadata rw = new RewriteConnectorMetadata(this.compiler);
+                final IDBSPInnerNode defaultValue = rw.apply(
+                        CreateRuntimeErrorWrappers.wrapCasts(this.compiler, meta.defaultValue));
+                String variable = RewriteConnectorMetadata.variableName();
                 this.builder.append("|")
-                        .append(RewriteConnectorMetadata.variableName())
-                        .append(": &Option<Variant>| Some(");
-                IDBSPInnerNode defaultValue = CreateRuntimeErrorWrappers.wrapCasts(this.compiler, meta.defaultValue);
-                defaultValue = rw.apply(defaultValue);
-                // Connector metadata is always built by the adapters as the
-                // enum Variant, so the default expression uses the enum
-                // function grid even under FlatVariant. A VARIANT column then
-                // needs one conversion at the column boundary; every other
-                // column type is produced directly by the enum casts.
-                boolean flatVariant = VariantMode.isEnabled();
-                // The field's Rust type may wrap the column type in Option
-                // (nullable column of a nullable type).
-                DBSPType columnType = isOption ? user.typeArgs[0] : field.type;
-                boolean convert = flatVariant && columnType.is(DBSPTypeVariant.class);
-                if (convert)
-                    this.builder.append(columnType.mayBeNull ? "variant_to_fvN(" : "variant_to_fv(");
-                VariantMode.set(false);
-                try {
-                    defaultValue.accept(this);
-                } finally {
-                    VariantMode.set(flatVariant);
-                }
-                if (convert)
-                    this.builder.append(")");
+                        .append(variable)
+                        .append(": &Option<SqlVariant>| ");
+                // A program that sets FELDERA_FLAT_VARIANT=OFF keeps the legacy enum
+                // Variant representation of connector metadata.
+                boolean toEnum = rw.readsMetadata && DBSPTypeVariant.legacyRepresentation();
+                if (toEnum)
+                    this.builder.append("{ let ")
+                            .append(variable)
+                            .append(" = &")
+                            .append(variable)
+                            .append(".as_ref().map(Variant::from); ");
+                this.builder.append("Some(");
+                defaultValue.accept(this);
                 this.builder.append(".into())");
+                if (toEnum)
+                    this.builder.append(" }");
             }
 
             if (isOption && user.typeArgs[0].mayBeNull) {
@@ -1284,6 +1341,8 @@ public class ToRustInnerVisitor extends InnerVisitor {
 
     @Override
     public VisitDecision preorder(DBSPU128Literal literal) {
+        if (literal.isNull())
+            return this.doNull(literal);
         String val = Objects.requireNonNull(literal.value).toString();
         this.push(literal);
         this.builder.append(literal.wrapSome(val + literal.getIntegerType().getRustString()));
@@ -1296,12 +1355,9 @@ public class ToRustInnerVisitor extends InnerVisitor {
         if (literal.isNull())
             return this.doNull(literal);
         this.push(literal);
-        Objects.requireNonNull(literal.value);
-        byte[] bytes = literal.value.getBytes(literal.charset);
-        String decoded = new String(bytes, literal.charset);
-        decoded = Utilities.doubleQuote(decoded, true);
+        String quoted = Utilities.doubleQuote(Objects.requireNonNull(literal.value).toJavaString(), true);
         this.builder.append(literal.wrapSome(
-        DBSPTypeCode.STRING.rustName + "::from(arcstr::literal!(" + decoded + "))"));
+        DBSPTypeCode.STRING.rustName + "::from(arcstr::literal!(" + quoted + "))"));
         this.pop(literal);
         return VisitDecision.STOP;
     }
@@ -1315,8 +1371,7 @@ public class ToRustInnerVisitor extends InnerVisitor {
         this.push(literal);
         Objects.requireNonNull(literal.value);
         if (literal.raw) {
-            String contents = "r#\"" + literal.value + "\"#";
-            this.builder.append(literal.wrapSome(contents));
+            this.builder.append(literal.wrapSome(Utilities.rustRawString(literal.value)));
         } else {
             this.builder.append(literal.wrapSome(Utilities.doubleQuote(literal.value, true)));
         }
@@ -1382,6 +1437,18 @@ public class ToRustInnerVisitor extends InnerVisitor {
                 " not implemented", expression.getNode());
     }
 
+    /** Emits the generic arguments of the cast function from {@code source} to {@code dest},
+     * if it has any. */
+    private void castGenericArguments(DBSPType dest, DBSPType source) {
+        int argCount = source.genericArgumentCount() + dest.genericArgumentCount();
+        if (argCount > 0) {
+            this.builder.append("::<");
+            boolean first = dest.emitGenericArguments(this.builder, true);
+            source.emitGenericArguments(this.builder, first);
+            this.builder.append(">");
+        }
+    }
+
     @Override
     public VisitDecision preorder(DBSPCastExpression expression) {
         /* Default implementation of cast of a source expression to the 'this' type.
@@ -1393,6 +1460,23 @@ public class ToRustInnerVisitor extends InnerVisitor {
             this.builder.append("((")
                     .append(expression.getType())
                     .append(")");
+            expression.source.accept(this);
+            this.builder.append(")");
+            this.pop(expression);
+            return VisitDecision.STOP;
+        }
+        if (expression.safe == DBSPCastExpression.CastType.Saturating) {
+            DBSPType sourceType = expression.source.getType();
+            DBSPType targetType = expression.getType();
+            Utilities.enforce(DBSPCastExpression.hasSaturatingForm(sourceType, targetType),
+                    () -> "No saturating cast from " + sourceType + " to " + targetType);
+            this.builder.append("cast_to_")
+                    .append(destType.baseTypeWithSuffix())
+                    .append("_")
+                    .append(sourceType.baseTypeWithSuffix())
+                    .append("_saturating");
+            this.castGenericArguments(destType, sourceType);
+            this.builder.append("(");
             expression.source.accept(this);
             this.builder.append(")");
             this.pop(expression);
@@ -1494,18 +1578,13 @@ public class ToRustInnerVisitor extends InnerVisitor {
 
         if ((sourceType.is(DBSPTypeLongInterval.class) && code == DBSPTypeCode.INTERVAL_LONG) ||
             (sourceType.is(DBSPTypeShortInterval.class) && code == DBSPTypeCode.INTERVAL_SHORT)) {
+            // The function depends on the units of the destination only
             DBSPTypeBaseType t = destType.to(DBSPTypeBaseType.class);
-            functionName = "cast_to_" + t.shortName() + destType.nullableSuffix() +
+            functionName = "cast_to_" + destType.baseTypeWithSuffix() +
                     "_" + t.shortName() + sourceType.nullableSuffix();
         }
-        int argCount = sourceType.genericArgumentCount() + destType.genericArgumentCount();
         this.builder.append(functionName);
-        if (argCount > 0) {
-            this.builder.append("::<");
-            boolean first = destType.emitGenericArguments(this.builder, true);
-            sourceType.emitGenericArguments(this.builder, first);
-            this.builder.append(">");
-        }
+        this.castGenericArguments(destType, sourceType);
         this.builder.append("(");
         expression.source.accept(this);
         DBSPTypeString str = destType.as(DBSPTypeString.class);
@@ -1616,7 +1695,13 @@ public class ToRustInnerVisitor extends InnerVisitor {
     public VisitDecision preorder(DBSPTimeAddSub expression) {
         this.push(expression);
         this.visitingChild = 0;
-        String functionName = expression.opcode == DBSPOpcode.ADD ? "plus" : "minus";
+        String functionName = switch (expression.opcode) {
+            case ADD -> "plus";
+            case SUB -> "minus";
+            case ADD_SATURATING -> "plus_saturating";
+            case SUB_SATURATING -> "minus_saturating";
+            default -> throw new InternalCompilerError("Unexpected opcode " + expression.opcode, expression);
+        };
         functionName += "_" + typeCode(expression.type) +
                         "_" + typeCode(expression.left.getType()) +
                         "_" + typeCode(expression.right.getType()) +
@@ -1764,7 +1849,7 @@ public class ToRustInnerVisitor extends InnerVisitor {
             }
             case VARIANT_INDEX: {
                 DBSPType indexType = expression.right.getType();
-                this.builder.append(VariantMode.isEnabled() ? "indexFV" : "indexV")
+                this.builder.append(DBSPTypeVariant.legacyRepresentation() ? "indexV" : "indexFV")
                         .append(expression.left.getType().nullableUnderlineSuffix())
                         .append(indexType.nullableUnderlineSuffix())
                         .append("(");
@@ -1809,6 +1894,23 @@ public class ToRustInnerVisitor extends InnerVisitor {
                 this.builder.decrease().append("))");
                 break;
             }
+            case COALESCE: {
+                String function = RustSqlRuntimeLibrary.INSTANCE.getFunctionName(
+                        expression.getNode(),
+                        expression.opcode,
+                        expression.left.getType(),
+                        expression.right.getType());
+                // A macro, lazy in the right argument
+                this.builder.append(function).append("!(").increase();
+                this.visitingChild = 0;
+                expression.left.accept(this);
+                this.builder.append(",")
+                        .newline();
+                this.visitingChild = 1;
+                expression.right.accept(this);
+                this.builder.decrease().append(")");
+                break;
+            }
             default: {
                 if (expression.opcode == DBSPOpcode.ADD && expression.left.getType().is(DBSPTypeTuple.class)) {
                     this.visitingChild = 0;
@@ -1834,7 +1936,11 @@ public class ToRustInnerVisitor extends InnerVisitor {
                                     expression.opcode == DBSPOpcode.MUL ||
                                     expression.opcode == DBSPOpcode.DIV ||
                                     expression.opcode == DBSPOpcode.MOD ||
-                                    expression.opcode == DBSPOpcode.DIV_NULL
+                                    expression.opcode == DBSPOpcode.DIV_NULL ||
+                                    expression.opcode == DBSPOpcode.ADD_SATURATING ||
+                                    expression.opcode == DBSPOpcode.SUB_SATURATING ||
+                                    expression.opcode == DBSPOpcode.MUL_SATURATING ||
+                                    expression.opcode == DBSPOpcode.DIV_SATURATING
                             ;
                     if (genericArgCount > 0 && needsGenericArguments) {
                         this.builder.append("::<");
@@ -1964,6 +2070,15 @@ public class ToRustInnerVisitor extends InnerVisitor {
             this.builder.append(expression.opcode.toString())
                     .append(expression.getType().nullableUnderlineSuffix())
                     .append("(");
+            expression.source.accept(this);
+            this.builder.append(")");
+            this.pop(expression);
+            return VisitDecision.STOP;
+        }
+        if (expression.opcode == DBSPOpcode.NEG) {
+            String function = RustSqlRuntimeLibrary.INSTANCE.getFunctionName(
+                    expression.getNode(), expression.opcode, expression.source.getType(), null);
+            this.builder.append(function).append("(");
             expression.source.accept(this);
             this.builder.append(")");
             this.pop(expression);
@@ -2243,7 +2358,7 @@ public class ToRustInnerVisitor extends InnerVisitor {
     public VisitDecision preorder(DBSPFailExpression expression) {
         this.push(expression);
         this.builder.append("panic!(")
-                .append(Utilities.doubleQuote(expression.message, false))
+                .append(Utilities.doubleQuote(expression.message, true))
                 .append(")");
         this.pop(expression);
         return VisitDecision.STOP;
@@ -2261,7 +2376,7 @@ public class ToRustInnerVisitor extends InnerVisitor {
         this.builder.append("unwrap_value(");
         expression.expression.accept(this);
         this.builder.append(", ")
-                .append(Utilities.doubleQuote(expression.message, false))
+                .append(Utilities.doubleQuote(expression.message, true))
                 .append(")");
         this.builder.append(")");
         this.pop(expression);

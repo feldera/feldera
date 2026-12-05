@@ -48,7 +48,6 @@ import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeMap;
 
 import javax.annotation.Nullable;
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
 public abstract class DBSPLiteral extends DBSPExpression
@@ -82,6 +81,7 @@ public abstract class DBSPLiteral extends DBSPExpression
             case UINT32 -> new DBSPU32Literal();
             case UINT64 -> new DBSPU64Literal();
             case INT128 -> new DBSPI128Literal();
+            case UINT128 -> new DBSPU128Literal(type.getNode(), type, null);
             case BOOL -> new DBSPBoolLiteral();
             case DATE -> new DBSPDateLiteral();
             case DECIMAL -> new DBSPDecimalLiteral(type.getNode(), type, null);
@@ -90,7 +90,7 @@ public abstract class DBSPLiteral extends DBSPExpression
             case GEOPOINT -> new DBSPGeoPointConstructor();
             case INTERVAL_SHORT -> new DBSPShortIntervalLiteral(type.getNode(), type, null);
             case INTERVAL_LONG -> new DBSPLongIntervalLiteral(type.getNode(), type, null);
-            case STRING -> new DBSPStringLiteral(CalciteObject.EMPTY, type, null, StandardCharsets.UTF_8);
+            case STRING -> new DBSPStringLiteral(CalciteObject.EMPTY, type, null);
             case TIME -> new DBSPTimeLiteral();
             case ARRAY -> new DBSPArrayExpression(type.to(DBSPTypeArray.class), true);
             case MAP -> new DBSPMapExpression(type.to(DBSPTypeMap.class), null, null);
@@ -102,7 +102,6 @@ public abstract class DBSPLiteral extends DBSPExpression
             case VARIANT -> new DBSPVariantExpression(null, type);
             case STRUCT -> type.to(DBSPTypeStruct.class).toTuple().none();
             case UUID -> new DBSPUuidLiteral();
-            case INTERNED_STRING -> DBSPInternedStringLiteral.INSTANCE;
             case NULL -> new DBSPNullLiteral();
             case VOID -> new DBSPVoidLiteral();
             default -> throw new InternalCompilerError("Unexpected type for NULL literal " + type, type);
@@ -119,6 +118,8 @@ public abstract class DBSPLiteral extends DBSPExpression
     public boolean equivalent(EquivalenceContext context, DBSPExpression other) {
         DBSPLiteral otherLiteral = other.as(DBSPLiteral.class);
         if (otherLiteral == null)
+            return false;
+        if (!this.getType().sameType(otherLiteral.getType()))
             return false;
         return this.sameValue(otherLiteral);
     }
@@ -142,6 +143,11 @@ public abstract class DBSPLiteral extends DBSPExpression
 
     /** The same literal but with the specified nullability. */
     public abstract DBSPLiteral getWithNullable(boolean mayBeNull);
+
+    /** True if the literal has a form with a nullable type. */
+    public boolean hasNullableForm() {
+        return true;
+    }
 
     @Nullable
     public <T> T checkIfNull(@Nullable T value, boolean mayBeNull) {

@@ -1,20 +1,25 @@
 <script lang="ts">
-  import type { GlobalMetricsTimestamp } from '$lib/types/pipelineManager'
+  import { statusChipClass, statusToneColors } from '#lib/functions/pipelineStatusColor.ts'
+  import type { GlobalMetricsTimestamp } from '#lib/types/pipelineManager.ts'
 
   let {
     globalMetrics,
     onClick: onclick
   }: { globalMetrics: GlobalMetricsTimestamp; onClick?: () => void } = $props()
+
+  // The tones match the transaction row of the performance tab.
+  const chipClass = (tone: keyof typeof statusToneColors) =>
+    `${statusChipClass} ${statusToneColors[tone].chip} h-6 cursor-pointer hover-bg`
 </script>
 
 {#if globalMetrics.transaction_status === 'TransactionInProgress'}
-  <button class="chip h-6 w-36 preset-filled-warning-200-800 px-2 uppercase" {onclick}>
-    <span class="hidden sm:inline">TRANSACTION STARTED</span>
-    <span class="sm:hidden">STARTED</span>
+  <button class={chipClass('blue')} {onclick}>
+    <span class="hidden sm:inline">Transaction Started</span>
+    <span class="sm:hidden">Started</span>
   </button>
 {:else if globalMetrics.transaction_status === 'CommitInProgress'}
-  <button class="chip h-6 w-36 preset-filled-warning-200-800 px-2 uppercase" {onclick}>
-    <span class="hidden sm:inline">COMMIT IN PROGRESS</span>
-    <span class="sm:hidden">COMMITTING</span>
+  <button class={chipClass('warning')} {onclick}>
+    <span class="hidden sm:inline">Commit In Progress</span>
+    <span class="sm:hidden">Committing</span>
   </button>
 {/if}

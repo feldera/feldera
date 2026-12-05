@@ -1,5 +1,11 @@
 import { unzip, type ZipItem } from 'but-unzip'
-import type { Dataflow, JsonProfiles } from 'profiler-lib'
+import {
+  aggregateConnectorMetrics,
+  type ConnectorMetrics,
+  type ConnectorStatus
+} from 'common-ui/connectorMetrics'
+import type { PipelineMonitorEvent } from 'common-ui/pipelineHealth'
+import { CircuitProfile, type Dataflow, type JsonProfiles } from 'profiler-lib'
 import sortOn from 'sort-on'
 import { groupBy } from './array'
 import type { GlobalMetrics } from './globalMetrics'
@@ -11,15 +17,17 @@ const dataflowGraphRegex = /dataflow_graph\.json$/
 const pipelineConfigRegex = /pipeline_config\.json$/
 const logsRegex = /logs\.txt$/
 const statsRegex = /stats\.json$/
+const pipelineEventsRegex = /pipeline_events\.json$/
 
 // Any of these files makes a collection worth opening. A bundle missing the circuit profile
-// still carries program code, config, logs and stats, all of which the viewer can display.
+// still carries program code, config, logs, stats and events, all of which the viewer can display.
 const usefulFileRegexes = [
   circuitProfileRegex,
   dataflowGraphRegex,
   pipelineConfigRegex,
   logsRegex,
-  statsRegex
+  statsRegex,
+  pipelineEventsRegex
 ]
 
 // New bundle layout (since support-bundle metadata_version 1): each collection
@@ -53,18 +61,38 @@ function collectionDate(key: string): Date {
   return new Date(key)
 }
 
+/** A pipeline source file, named as in the web-console editor. */
+export interface SourceFile {
+  name: 'program.sql' | 'udf.rs' | 'udf.toml'
+  /** Monaco language id. Monaco has no TOML grammar, so TOML uses `graphql`, the same as the
+   *  web-console editor. */
+  language: 'sql' | 'rust' | 'graphql'
+  code: string
+}
+
 export interface ProcessedProfile {
-  /** Parsed `circuit_profile.json` */
-  profile?: JsonProfiles
-  dataflow?: Dataflow
-  sources?: string[]
+  /** The model of `circuit_profile.json`, with the source positions from `dataflow_graph.json` */
+  profile?: CircuitProfile
+  /** The reason why `CircuitProfile` could not read `circuit_profile.json`. Set only when `profile` is not set. */
+  profileError?: string
   logText?: string
   pipelineName?: string
   /** Cumulative pipeline-wide metrics from `stats.json`, when the bundle includes them. */
   globalMetrics?: GlobalMetrics
+  /** Input and output connector statistics from `stats.json`, grouped by table and view, when the
+   *  bundle includes them. */
+  connectorMetrics?: ConnectorMetrics
+  /** The `connectorMetrics` source, with the error lists of the connectors. */
+  connectorStatus?: ConnectorStatus
   /** Pipeline runtime configuration (`runtime_config` from `pipeline_config.json`), when the
    *  bundle includes it. */
   runtimeConfig?: unknown
+  /** Pipeline monitor events from `pipeline_events.json`, newest first, when the bundle includes
+   *  them. */
+  pipelineEvents?: PipelineMonitorEvent[]
+  /** The pipeline source files from `pipeline_config.json`, `program.sql` first. A missing
+   *  `program_code` and empty UDF files are left out. */
+  sourceFiles?: SourceFile[]
 }
 
 /**
@@ -121,6 +149,36 @@ async function readZipItem(file: ZipItem): Promise<Uint8Array> {
   return new Uint8Array(await new Response(inflated).arrayBuffer())
 }
 
+/** Builds the model of a parsed circuit profile and adds the source positions to it. */
+export function buildCircuitProfile(
+  json: JsonProfiles,
+  dataflow: Dataflow | undefined,
+  programCode: string[] | undefined
+): CircuitProfile {
+  const { profile } = CircuitProfile.fromJson(json)
+  profile.setDataflow(dataflow, programCode)
+  return profile
+}
+
+/** Reads `circuit_profile.json` into its model. The parsed JSON is local to this function, so the
+ *  garbage collector can free it when the function returns. If the file cannot be unzipped or
+ *  parsed, or `CircuitProfile` cannot read the JSON, the function returns `profileError` and does
+ *  not throw. */
+async function readCircuitProfile(
+  file: ZipItem,
+  dataflow: Dataflow | undefined,
+  programCode: string[] | undefined
+): Promise<{ profile?: CircuitProfile; profileError?: string }> {
+  try {
+    const json = JSON.parse(new TextDecoder().decode(await readZipItem(file))) as JsonProfiles
+    return { profile: buildCircuitProfile(json, dataflow, programCode) }
+  } catch (e) {
+    return {
+      profileError: `Failed to read the circuit profile: ${e instanceof Error ? e.message : String(e)}`
+    }
+  }
+}
+
 /**
  * Process a specific set of profile files (already unzipped) into structured data.
  * Use this with the files from getSuitableProfiles() for efficient processing.
@@ -130,13 +188,6 @@ async function readZipItem(file: ZipItem): Promise<Uint8Array> {
 export async function processProfileFiles(files: ZipItem[]): Promise<ProcessedProfile> {
   const decoder = new TextDecoder()
 
-  // The circuit profile is optional: a bundle without it still yields config, logs and stats.
-  const profileFile = files.find((file) => circuitProfileRegex.test(file.filename))
-  let profile: JsonProfiles | undefined
-  if (profileFile) {
-    profile = JSON.parse(decoder.decode(await readZipItem(profileFile))) as JsonProfiles
-  }
-
   const dataflowFile = files.find((file) => dataflowGraphRegex.test(file.filename))
   let dataflow: Dataflow | undefined
   if (dataflowFile) {
@@ -144,19 +195,39 @@ export async function processProfileFiles(files: ZipItem[]): Promise<ProcessedPr
   }
 
   const configFile = files.find((file) => pipelineConfigRegex.test(file.filename))
-  let sources: string[] | undefined
   let pipelineName: string | undefined
   let runtimeConfig: unknown
+  let sourceFiles: SourceFile[] | undefined
   if (configFile) {
     const pipelineConfig = JSON.parse(decoder.decode(await configFile.read())) as unknown as {
-      program_code: string
+      program_code?: unknown
       name?: string
       runtime_config?: unknown
+      udf_rust?: string
+      udf_toml?: string
     }
-    sources = pipelineConfig.program_code.split('\n')
     pipelineName = pipelineConfig.name || undefined
     runtimeConfig = pipelineConfig.runtime_config ?? undefined
+    const program = pipelineConfig.program_code
+    const programFiles: SourceFile[] =
+      typeof program === 'string' ? [{ name: 'program.sql', language: 'sql', code: program }] : []
+    const udfFiles = (
+      [
+        { name: 'udf.rs', language: 'rust', code: pipelineConfig.udf_rust },
+        { name: 'udf.toml', language: 'graphql', code: pipelineConfig.udf_toml }
+      ] as const
+    ).flatMap(({ code, ...file }) => (typeof code === 'string' && code ? [{ ...file, code }] : []))
+    sourceFiles = [...programFiles, ...udfFiles]
   }
+
+  // The circuit profile is optional. A bundle without it still gives the config, logs and stats.
+  const profileFile = files.find((file) => circuitProfileRegex.test(file.filename))
+  // The model shows the SQL of each circuit node from the lines of `program.sql` when the dataflow
+  // has no `sources`, as in a support bundle.
+  const programCode = sourceFiles?.find((f) => f.name === 'program.sql')?.code.split('\n')
+  const { profile, profileError } = profileFile
+    ? await readCircuitProfile(profileFile, dataflow, programCode)
+    : {}
 
   const logsFile = files.find((file) => logsRegex.test(file.filename))
   let logText: string | undefined
@@ -164,29 +235,93 @@ export async function processProfileFiles(files: ZipItem[]): Promise<ProcessedPr
     logText = decoder.decode(await logsFile.read())
   }
 
-  // `stats.json` is the `/stats` response; the overview tile only needs its `global_metrics`.
-  // A malformed or missing file leaves `globalMetrics` undefined rather than failing the load,
-  // since the stats are supplementary to the profile.
+  // `stats.json` holds the `/stats` response. The overview tile reads its `global_metrics`, and the
+  // Connectors tab reads its `inputs` and `outputs`. A missing file or a file that is not JSON
+  // leaves both undefined and does not fail the load, because the profile does not need the stats.
+  // Connector entries that cannot be aggregated fail the load.
   const statsFile = files.find((file) => statsRegex.test(file.filename))
   let globalMetrics: GlobalMetrics | undefined
+  let connectorMetrics: ConnectorMetrics | undefined
+  let connectorStatus: ConnectorStatus | undefined
   if (statsFile) {
+    let stats: (Partial<ConnectorStatus> & { global_metrics?: GlobalMetrics }) | undefined
     try {
-      const stats = JSON.parse(decoder.decode(await statsFile.read())) as {
-        global_metrics?: GlobalMetrics
-      }
-      globalMetrics = stats.global_metrics
+      stats = JSON.parse(decoder.decode(await statsFile.read()))
     } catch {
-      globalMetrics = undefined
+      stats = undefined
+    }
+    globalMetrics = stats?.global_metrics
+    connectorStatus = parseConnectorStatus(stats)
+    connectorMetrics = connectorStatus && aggregateBundleConnectorMetrics(connectorStatus)
+  }
+
+  // A malformed file leaves the events undefined and does not fail the load.
+  const pipelineEventsFile = files.find((file) => pipelineEventsRegex.test(file.filename))
+  let pipelineEvents: PipelineMonitorEvent[] | undefined
+  if (pipelineEventsFile) {
+    try {
+      const parsed: unknown = JSON.parse(decoder.decode(await pipelineEventsFile.read()))
+      pipelineEvents = Array.isArray(parsed) ? parsed.filter(isPipelineMonitorEvent) : undefined
+    } catch {
+      pipelineEvents = undefined
     }
   }
 
   return {
     profile,
-    dataflow,
-    sources,
+    profileError,
     logText,
     pipelineName,
     globalMetrics,
-    runtimeConfig
+    connectorMetrics,
+    connectorStatus,
+    runtimeConfig,
+    pipelineEvents,
+    sourceFiles
+  }
+}
+
+/** Checks only the fields that identify an event and place it on the timeline. The Health tab
+ *  shows the other fields without a check. */
+function isPipelineMonitorEvent(value: unknown): value is PipelineMonitorEvent {
+  const e = value as Partial<PipelineMonitorEvent> | null
+  return (
+    typeof e === 'object' &&
+    e !== null &&
+    typeof e.event_id === 'string' &&
+    typeof e.recorded_at === 'string'
+  )
+}
+
+/**
+ * Returns the connector statistics of a parsed `stats.json`, or `undefined` when it lists no
+ * input and no output connectors. The entries are not validated.
+ */
+export function parseConnectorStatus(
+  stats: Partial<ConnectorStatus> | null | undefined
+): ConnectorStatus | undefined {
+  const inputs = Array.isArray(stats?.inputs) ? stats.inputs : []
+  const outputs = Array.isArray(stats?.outputs) ? stats.outputs : []
+  if (inputs.length === 0 && outputs.length === 0) {
+    return undefined
+  }
+  return { inputs, outputs, global_metrics: stats?.global_metrics }
+}
+
+/**
+ * Groups the connector statistics of a `stats.json` by table and view.
+ *
+ * @throws Error if a connector entry cannot be aggregated, for example one without
+ *         `config.stream`
+ */
+function aggregateBundleConnectorMetrics(connectorStatus: ConnectorStatus): ConnectorMetrics {
+  // A bundle holds one `/stats` sample, so `io_active` is false for all connectors.
+  try {
+    return aggregateConnectorMetrics(connectorStatus)
+  } catch (e) {
+    throw new Error(
+      `Cannot read the connector statistics in stats.json: ${e instanceof Error ? e.message : String(e)}`,
+      { cause: e }
+    )
   }
 }

@@ -27,11 +27,10 @@ import org.apache.calcite.runtime.SqlFunctions;
 import org.apache.calcite.util.DateString;
 import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
-import org.apache.commons.lang3.StringUtils;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.intern.InternInner;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.IsIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.IsNumericLiteral;
@@ -56,22 +55,14 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPUnwrapExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPDateLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPDecimalLiteral;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI128Literal;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI16Literal;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI64Literal;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI8Literal;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPDoubleLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPISizeLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPIntLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPRealLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStringLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPTimeLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPTimestampLiteral;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPU128Literal;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPU16Literal;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPU32Literal;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPU64Literal;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPU8Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUuidLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPVoidLiteral;
@@ -82,9 +73,11 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeAny;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDate;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDecimal;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDouble;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeFP;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeISize;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeReal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTime;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
@@ -92,6 +85,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeUSize;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeUuid;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
 import org.dbsp.util.Logger;
+import org.dbsp.util.Utf8String;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -167,29 +161,6 @@ public class Simplify extends ExpressionTranslator {
     }
 
     @Override
-    public void postorder(DBSPApplyExpression expression) {
-        String function = expression.getFunctionName();
-        if (function != null &&
-                function.equals(InternInner.uninternFunction) &&
-                expression.arguments.length == 1) {
-            DBSPExpression arg = this.getE(expression.arguments[0]);
-            if (arg.is(DBSPApplyExpression.class)) {
-                DBSPApplyExpression callee = arg.to(DBSPApplyExpression.class);
-                String calleeFunction = callee.getFunctionName();
-                if (calleeFunction != null &&
-                        calleeFunction.equals(InternInner.internFunction) &&
-                        callee.arguments.length == 1) {
-                    DBSPExpression calleeArg = callee.arguments[0];
-                    // unintern(intern(x)) = x
-                    this.map(expression, calleeArg);
-                    return;
-                }
-            }
-        }
-        super.postorder(expression);
-    }
-
-    @Override
     public void postorder(DBSPCloneExpression expression) {
         DBSPExpression source = this.getE(expression.expression);
         DBSPExpression result = source.applyCloneIfNeeded();
@@ -206,6 +177,71 @@ public class Simplify extends ExpressionTranslator {
                     expression.getNode(), expression.getType(), source.to(DBSPFailExpression.class).message);
         }
         this.map(expression, result);
+    }
+
+    /** True if the floating point number {@code fp} is exactly {@code value}. */
+    static boolean isExactly(double fp, BigInteger value) {
+        return Double.isFinite(fp) && new BigDecimal(fp).compareTo(new BigDecimal(value)) == 0;
+    }
+
+    /** The literal that {@code cast} produces from the integer {@code value}, or null if the runtime
+     * cast fails or rounds the value. */
+    @Nullable
+    DBSPLiteral castInteger(DBSPCastExpression cast, BigInteger value) {
+        CalciteObject node = cast.source.getNode();
+        DBSPType type = cast.getType();
+        if (type.is(DBSPTypeInteger.class))
+            return type.to(DBSPTypeInteger.class).getLiteral(node, value);
+        if (type.is(DBSPTypeDecimal.class)) {
+            DBSPTypeDecimal decType = type.to(DBSPTypeDecimal.class);
+            BigDecimal decimal = new BigDecimal(value).setScale(decType.scale);
+            if (decimal.precision() > decType.precision) {
+                // The runtime cast fails; keep the cast so the error surfaces at runtime.
+                // A saturating cast does not fail.
+                if (cast.safe != DBSPCastExpression.CastType.Saturating)
+                    this.compiler.reportWarning(cast.getSourcePosition(), "Invalid DECIMAL",
+                            "cannot represent " + value + " as DECIMAL(" + decType.precision + ", " + decType.scale +
+                                    "): precision of DECIMAL type too small to represent value");
+                return null;
+            }
+            return new DBSPDecimalLiteral(node, type, decimal);
+        }
+        if (type.is(DBSPTypeDouble.class)) {
+            double fp = value.doubleValue();
+            return isExactly(fp, value) ? new DBSPDoubleLiteral(node, type, fp) : null;
+        }
+        if (type.is(DBSPTypeReal.class)) {
+            float fp = value.floatValue();
+            return isExactly(fp, value) ? new DBSPRealLiteral(node, type, fp) : null;
+        }
+        if (type.is(DBSPTypeISize.class))
+            return value.bitLength() < Long.SIZE ? new DBSPISizeLiteral(node, type, value.longValueExact()) : null;
+        if (type.is(DBSPTypeUSize.class))
+            return value.signum() >= 0 && value.bitLength() <= Long.SIZE ? new DBSPUSizeLiteral(node, type, value) : null;
+        return null;
+    }
+
+    /** True if {@code type} is the type of {@code lit} or its nullable version. */
+    static boolean onlyAddsNullability(DBSPLiteral lit, DBSPType type) {
+        DBSPType litType = lit.getType();
+        // Casting to VARCHAR may change a string even if the source is the same type
+        return !litType.mayBeNull && type.sameTypeIgnoringNullability(litType) && !type.is(DBSPTypeString.class);
+    }
+
+    /** Converts {@code result} to {@code type}.  A NULL becomes a NULL literal of
+     * {@code type}, and a result that only becomes nullable is wrapped in Some,
+     * instead of a SQL cast. */
+    static DBSPExpression castResult(CalciteObject node, DBSPExpression result, DBSPType type) {
+        DBSPType resultType = result.getType();
+        if (resultType.sameType(type))
+            return result;
+        if (type.mayBeNull && result.isNone())
+            return DBSPLiteral.none(type);
+        boolean onlyBecomesNullable = type.mayBeNull && !resultType.mayBeNull &&
+                type.sameTypeIgnoringNullability(resultType);
+        if (onlyBecomesNullable)
+            return result.applyCloneIfNeeded().some(node);
+        return result.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
     }
 
     @Override
@@ -229,10 +265,7 @@ public class Simplify extends ExpressionTranslator {
         }
         DBSPLiteral lit = source.as(DBSPLiteral.class);
         if (lit != null) {
-            DBSPType litType = lit.getType();
-            if (type.withMayBeNull(false).sameType(litType) &&
-                    !type.is(DBSPTypeString.class)) {
-                // Casting to VARCHAR may change a string even if the source is the same type
+            if (onlyAddsNullability(lit, type)) {
                 // Cast from type to Option<type>
                 result = lit.getWithNullable(type.mayBeNull);
             } else if (lit.isNull()) {
@@ -245,9 +278,15 @@ public class Simplify extends ExpressionTranslator {
                 // Constant folding string values
                 // This is mostly useful for testing code, to fold various literals.
                 DBSPStringLiteral str = lit.to(DBSPStringLiteral.class);
-                Objects.requireNonNull(str.value);
+                Utf8String utf8 = Objects.requireNonNull(str.value);
+                String text = utf8.toJavaString();
+                // Java parsers accept digits outside ASCII, which the runtime rejects.
+                // Such text becomes empty, which no parser accepts, so the cast stays.
+                String ascii = Objects.requireNonNullElse(utf8.asciiText(), "");
+                // The runtime casts to these types remove the characters that Java's trim removes
+                String trimmed = ascii.trim();
                 if (type.is(DBSPTypeBool.class)) {
-                    String normalized = str.value.trim().toLowerCase(Locale.ENGLISH);
+                    String normalized = trimmed.toLowerCase(Locale.ENGLISH);
                     Boolean value = null;
                     if (normalized.equals("false"))
                         value = false;
@@ -255,52 +294,54 @@ public class Simplify extends ExpressionTranslator {
                         value = true;
                     if (value == null) {
                         this.compiler.reportWarning(expression.getSourcePosition(), "Suspicious argument",
-                                "String " + Utilities.singleQuote(str.value) +
+                                "String " + Utilities.singleQuote(text) +
                                         " cannot be interpreted as a BOOLEAN");
                     } else {
                         result = new DBSPBoolLiteral(lit.getNode(), type, value);
                     }
                 } else if (type.is(DBSPTypeDate.class)) {
-                    // We have to validate the date, it may be invalid, and in this case
-                    // the result is 'null'.  This pattern is hardwired in Calcite.
+                    // LocalDate checks the calendar date. DateString also requires a
+                    // four-digit year from 0001 through 9999.
                     DateTimeFormatter dateFormatter = DateTimeFormatter.ofPattern("uuuu-MM-dd", Locale.US)
                             .withResolverStyle(ResolverStyle.STRICT);
                     try {
-                        LocalDate.parse(str.value, dateFormatter); // executed for exception
-                        result = new DBSPDateLiteral(lit.getNode(), type, new DateString(str.value));
-                    } catch (DateTimeParseException ex) {
+                        LocalDate.parse(trimmed, dateFormatter); // executed for exception
+                        result = new DBSPDateLiteral(lit.getNode(), type, new DateString(trimmed));
+                    } catch (DateTimeParseException | IllegalArgumentException ex) {
                         this.compiler.reportWarning(expression.getSourcePosition(), "Suspicious argument",
-                                "String " + Utilities.singleQuote(str.value) +
+                                "String " + Utilities.singleQuote(text) +
                                         " cannot be interpreted as a DATE");
                     }
                 } else if (type.is(DBSPTypeTime.class)) {
                     try {
-                        TimeString ts = new TimeString(str.value);
+                        TimeString ts = new TimeString(trimmed);
                         result = new DBSPTimeLiteral(lit.getNode(), type, ts);
                     } catch (DateTimeParseException | IllegalArgumentException ex) {
                         this.compiler.reportWarning(expression.getSourcePosition(), "Not a TIME",
-                                " String " + Utilities.singleQuote(str.value) +
+                                " String " + Utilities.singleQuote(text) +
                                         " cannot be interpreted as a time");
                     }
-                } else if (type.is(DBSPTypeTimestamp.class)) {
+                } else if (type.is(DBSPTypeTimestamp.class)
+                        // The literal would truncate the digits after the 6th, which the runtime rounds
+                        && Utilities.fractionalDigits(trimmed) <= 6) {
                     try {
-                        TimestampString ts = new TimestampString(str.value);
+                        TimestampString ts = new TimestampString(trimmed);
                         result = new DBSPTimestampLiteral(lit.getNode(), type, ts);
                     } catch (DateTimeParseException | IllegalArgumentException ex) {
                         this.compiler.reportWarning(expression.getSourcePosition(), "Not a TIMESTAMP",
-                                " String " + Utilities.singleQuote(str.value) +
+                                " String " + Utilities.singleQuote(text) +
                                         " cannot be interpreted as a timestamp");
                     }
                 } else if (type.is(DBSPTypeDecimal.class)) {
                     try {
                         DBSPTypeDecimal decType = type.to(DBSPTypeDecimal.class);
-                        // The runtime trims spaces and rounds excess digits half-to-even
-                        BigDecimal value = new BigDecimal(str.value.trim())
+                        // The runtime rounds excess digits half-to-even
+                        BigDecimal value = new BigDecimal(trimmed)
                                 .setScale(decType.scale, RoundingMode.HALF_EVEN);
                         if (value.precision() > decType.precision) {
                             // The runtime cast fails; keep the cast so the error surfaces at runtime
                             this.compiler.reportWarning(expression.getSourcePosition(), "Invalid DECIMAL",
-                                    "cannot represent " + Utilities.singleQuote(str.value) +
+                                    "cannot represent " + Utilities.singleQuote(text) +
                                             " as DECIMAL(" + decType.precision + ", " + decType.scale +
                                             "): precision of DECIMAL type too small to represent value");
                         } else {
@@ -309,163 +350,67 @@ public class Simplify extends ExpressionTranslator {
                     } catch (NumberFormatException ex) {
                         // Keep the cast; the runtime reports a parse error
                         this.compiler.reportWarning(expression.getSourcePosition(), "Not a number",
-                                " String " + Utilities.singleQuote(str.value) +
+                                " String " + Utilities.singleQuote(text) +
                                         " cannot be interpreted as a DECIMAL");
                     }
                 } else if (type.is(DBSPTypeUuid.class)) {
                     try {
-                        UUID value = SqlFunctions.stringToUuid(str.value);
+                        UUID value = SqlFunctions.stringToUuid(ascii);
                         result = new DBSPUuidLiteral(value, expression.type.mayBeNull);
                     } catch (IllegalArgumentException ex) {
                         // Keep the cast; the runtime reports a parse error
                         this.compiler.reportWarning(expression.getSourcePosition(), "Not a UUID",
-                                " String " + Utilities.singleQuote(str.value) +
+                                " String " + Utilities.singleQuote(text) +
                                         " cannot be interpreted as a UUID");
                     }
                 } else if (type.is(DBSPTypeString.class)) {
                     DBSPTypeString typeString = type.to(DBSPTypeString.class);
                     if (typeString.precision == DBSPTypeString.UNLIMITED_PRECISION) {
-                        result = new DBSPStringLiteral(str.value, str.charset, type);
+                        result = new DBSPStringLiteral(CalciteObject.EMPTY, type, utf8);
                     } else {
-                        String value = str.value;
-                        if (typeString.fixed) {
-                            if (str.value.length() < typeString.precision) {
-                                value = StringUtils.rightPad(str.value, typeString.precision);
-                            } else {
-                                value = str.value.substring(0, typeString.precision);
-                            }
-                        } else {
-                            // Not fixed, but limited precision; truncate if necessary
-                            if (str.value.length() > typeString.precision) {
-                                value = str.value.substring(0, typeString.precision);
-                            }
-                        }
-                        result = new DBSPStringLiteral(expression.getNode(), type, value, str.charset);
+                        Utf8String value = utf8.prefix(typeString.precision);
+                        if (typeString.fixed)
+                            value = value.padRight(typeString.precision);
+                        result = new DBSPStringLiteral(expression.getNode(), type, value);
                     }
                 } else if (type.is(DBSPTypeInteger.class)) {
-                    DBSPTypeInteger ti = type.to(DBSPTypeInteger.class);
-                    switch (ti.getWidth()) {
-                        case 8: {
-                            byte value;
-                            try {
-                                value = Byte.parseByte(str.value);
-                                result = new DBSPI8Literal(lit.getNode(), type, value);
-                            } catch (NumberFormatException ex) {
-                                // Keep the cast; the runtime reports a parse error
-                                this.compiler.reportWarning(expression.getSourcePosition(), "Not a number",
-                                        " String " + Utilities.singleQuote(str.value) +
-                                                " cannot be interpreted as a number");
-                            }
-                            break;
-                        }
-                        case 16: {
-                            short value;
-                            try {
-                                value = Short.parseShort(str.value);
-                                result = new DBSPI16Literal(lit.getNode(), type, value);
-                            } catch (NumberFormatException ex) {
-                                this.compiler.reportWarning(expression.getSourcePosition(), "Not a number",
-                                        " String " + Utilities.singleQuote(str.value) +
-                                                " cannot be interpreted as a number");
-                            }
-                            break;
-                        }
-                        case 32: {
-                            int value;
-                            try {
-                                value = Integer.parseInt(str.value);
-                                result = new DBSPI32Literal(lit.getNode(), type, value);
-                            } catch (NumberFormatException ex) {
-                                this.compiler.reportWarning(expression.getSourcePosition(), "Not a number",
-                                        " String " + Utilities.singleQuote(str.value) +
-                                                " cannot be interpreted as a number");
-                            }
-                            break;
-                        }
-                        case 64: {
-                            long value;
-                            try {
-                                value = Long.parseLong(str.value);
-                                result = new DBSPI64Literal(lit.getNode(), type, value);
-                            } catch (Exception ex) {
-                                this.compiler.reportWarning(expression.getSourcePosition(), "Not a number",
-                                        " String " + Utilities.singleQuote(str.value) +
-                                                " cannot be interpreted as a number");
-                            }
-                            break;
-                        }
-                    }
+                    DBSPTypeInteger integerType = type.to(DBSPTypeInteger.class);
+                    Long value = utf8.asLong();
+                    // The runtime rejects a minus sign for an unsigned type, even in '-0'
+                    if (!integerType.signed && trimmed.startsWith("-"))
+                        value = null;
+                    DBSPLiteral folded = value == null ? null :
+                            integerType.getLiteral(lit.getNode(), BigInteger.valueOf(value));
+                    if (folded != null)
+                        result = folded;
+                    else
+                        // Keep the cast; the runtime reports a parse error
+                        this.compiler.reportWarning(expression.getSourcePosition(), "Not a number",
+                                " String " + Utilities.singleQuote(text) +
+                                        " cannot be interpreted as a number");
                 }
-            } else if (lit.is(DBSPI32Literal.class)) {
-                DBSPI32Literal i = lit.to(DBSPI32Literal.class);
-                Objects.requireNonNull(i.value);
-                if (type.is(DBSPTypeDecimal.class)) {
-                    result = new DBSPDecimalLiteral(source.getNode(), type, new BigDecimal(i.value));
-                } else if (type.is(DBSPTypeInteger.class)) {
-                    switch (type.code) {
-                        case INT8:
-                            if (i.value >= Byte.MIN_VALUE && i.value <= Byte.MAX_VALUE) {
-                                result = new DBSPI8Literal(source.getNode(), type, i.value.byteValue());
-                            }
-                            break;
-                        case INT16:
-                            if (i.value >= Short.MIN_VALUE && i.value <= Short.MAX_VALUE) {
-                                result = new DBSPI16Literal(source.getNode(), type, i.value.shortValue());
-                            }
-                            break;
-                        case INT64:
-                            result = new DBSPI64Literal(source.getNode(), type, i.value.longValue());
-                            break;
-                        case INT128:
-                            result = new DBSPI128Literal(source.getNode(), type, BigInteger.valueOf(i.value));
-                            break;
-                        case UINT8:
-                            if (i.value >= 0 && i.value <= 255) {
-                                result = new DBSPU8Literal(source.getNode(), type, i.value);
-                            }
-                            break;
-                        case UINT16:
-                            if (i.value >= 0 && i.value <= 65535) {
-                                result = new DBSPU16Literal(source.getNode(), type, i.value);
-                            }
-                            break;
-                        case UINT32:
-                            if (i.value >= 0) {
-                                result = new DBSPU32Literal(source.getNode(), type, i.value.longValue());
-                            }
-                            break;
-                        case UINT64:
-                            if (i.value >= 0) {
-                                result = new DBSPU64Literal(source.getNode(), type, BigInteger.valueOf(i.value));
-                            }
-                            break;
-                        case UINT128:
-                            if (i.value >= 0) {
-                                result = new DBSPU128Literal(source.getNode(), type, BigInteger.valueOf(i.value));
-                            }
-                            break;
-                    }
-                } else if (type.is(DBSPTypeISize.class)) {
-                    result = new DBSPISizeLiteral(source.getNode(), type, i.value.longValue());
-                } else if (type.is(DBSPTypeUSize.class)) {
-                    if (i.value >= 0) {
-                        result = new DBSPUSizeLiteral(source.getNode(), type, i.value.longValue());
-                    }
-                }
+            } else if (lit.is(DBSPIntLiteral.class)) {
+                BigInteger value = Objects.requireNonNull(lit.to(DBSPIntLiteral.class).getValue());
+                DBSPLiteral folded = this.castInteger(expression, value);
+                if (folded != null)
+                    result = folded;
             } else if (lit.is(DBSPDecimalLiteral.class)) {
                 DBSPDecimalLiteral dec = lit.to(DBSPDecimalLiteral.class);
                 BigDecimal value = Objects.requireNonNull(dec.value);
+                // TODO: fold casts to DOUBLE and REAL
                 if (type.is(DBSPTypeDecimal.class)) {
                     // must adjust precision and scale; the runtime truncates excess digits
                     DBSPTypeDecimal decType = type.to(DBSPTypeDecimal.class);
                     value = value.setScale(decType.scale, RoundingMode.DOWN);
                     if (value.precision() > decType.precision) {
-                        // The runtime cast fails; keep the cast so the error surfaces at runtime
-                        this.compiler.reportWarning(expression.getSourcePosition(),
-                                "Invalid DECIMAL",
-                                "cannot represent " + lit + " as DECIMAL(" + decType.precision + ", " + decType.scale +
-                                        "): precision of DECIMAL type too small to represent value"
-                        );
+                        // The runtime cast fails; keep the cast so the error surfaces at runtime.
+                        // A saturating cast does not fail.
+                        if (expression.safe != DBSPCastExpression.CastType.Saturating)
+                            this.compiler.reportWarning(expression.getSourcePosition(),
+                                    "Invalid DECIMAL",
+                                    "cannot represent " + lit + " as DECIMAL(" + decType.precision + ", " +
+                                            decType.scale + "): precision of DECIMAL type too small to represent value"
+                            );
                     } else {
                         result = new DBSPDecimalLiteral(source.getNode(), type, value);
                     }
@@ -699,7 +644,7 @@ public class Simplify extends ExpressionTranslator {
                 result = this.pushIntoConditional(source, expression, result);
             }
         }
-        this.map(expression, result.cast(expression.getNode(), expression.getType(), DBSPCastExpression.CastType.SqlUnsafe));
+        this.map(expression, castResult(expression.getNode(), result, expression.getType()));
     }
 
     @Override
@@ -743,14 +688,9 @@ public class Simplify extends ExpressionTranslator {
                             result = right;
                         }
                     }
-                } else if (left instanceof DBSPUnaryExpression unaryLeft &&
-                        right instanceof DBSPUnaryExpression unaryRight &&
-                        unaryLeft.opcode == DBSPOpcode.WRAP_BOOL &&
-                        unaryRight.opcode == DBSPOpcode.WRAP_BOOL) {
-                    // (bool) a && (bool) b => (bool)(a && b)
-                    result = new DBSPBinaryExpression(expression.getNode(), unaryLeft.source.getType(),
-                            DBSPOpcode.AND, unaryLeft.source, unaryRight.source).wrapBoolIfNeeded();
                 }
+                // Do not rewrite (bool) a && (bool) b to (bool)(a && b):
+                // the SQL AND also evaluates b when a is NULL, and b can fail
             } else if (opcode == DBSPOpcode.OR) {
                 if (left.is(DBSPBoolLiteral.class)) {
                     DBSPBoolLiteral bLeft = left.to(DBSPBoolLiteral.class);
@@ -828,7 +768,7 @@ public class Simplify extends ExpressionTranslator {
                     IsNumericType iLeftType = leftType.to(IsNumericType.class);
                     if (iLeftType.isOne(leftLit)) {
                         // This works even for null
-                        result = right.cast(expression.getNode(), expression.getType(), DBSPCastExpression.CastType.SqlUnsafe);
+                        result = castResult(expression.getNode(), right, expression.getType());
                     } else if (iLeftType.isZero(leftLit) && !rightMayBeNull && !leftType.is(DBSPTypeFP.class)) {
                         // Not true for null values; for floats 0 * Infinity is NaN
                         result = left;
@@ -935,11 +875,19 @@ public class Simplify extends ExpressionTranslator {
                     boolean same = leftLit.sameValue(rightLit);
                     result = new DBSPBoolLiteral(expression.getNode(), expression.type, !same);
                 }
+            } else if (opcode == DBSPOpcode.COALESCE) {
+                if (left.is(DBSPLiteral.class)) {
+                    // COALESCE(NULL, x) = x; COALESCE(literal, x) = literal
+                    result = left.to(DBSPLiteral.class).isNull() ? right : left;
+                } else if (right.is(DBSPLiteral.class) && right.to(DBSPLiteral.class).isNull()) {
+                    // COALESCE(x, NULL) = x
+                    result = left;
+                }
             }
         } catch (ArithmeticException unused) {
             // ignore, defer to runtime
         }
-        this.map(expression, result.cast(expression.getNode(), expression.getType(), DBSPCastExpression.CastType.SqlUnsafe));
+        this.map(expression, castResult(expression.getNode(), result, expression.getType()));
     }
 
     @Override

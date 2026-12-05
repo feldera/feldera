@@ -1,5 +1,6 @@
 use crate::checkpoint::CheckpointMetadata;
 use crate::error::ErrorResponse;
+use crate::size::ConfigSize;
 use actix_web::body::BoxBody;
 use actix_web::http::StatusCode;
 use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder, Responder, ResponseError};
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt;
 use std::fmt::Display;
+use std::str::FromStr;
 use utoipa::ToSchema;
 
 /// Runtime status of the pipeline.
@@ -71,6 +73,29 @@ pub enum RuntimeStatus {
     Synchronizing,
 }
 
+/// Parses the snake_case name; serde uses the PascalCase name instead.
+impl FromStr for RuntimeStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "unavailable" => Ok(Self::Unavailable),
+            "coordination" => Ok(Self::Coordination),
+            "standby" => Ok(Self::Standby),
+            "awaiting_approval" => Ok(Self::AwaitingApproval),
+            "initializing" => Ok(Self::Initializing),
+            "bootstrapping" => Ok(Self::Bootstrapping),
+            "concurrent_bootstrapping" => Ok(Self::ConcurrentBootstrapping),
+            "synchronizing" => Ok(Self::Synchronizing),
+            "replaying" => Ok(Self::Replaying),
+            "paused" => Ok(Self::Paused),
+            "running" => Ok(Self::Running),
+            "suspended" => Ok(Self::Suspended),
+            _ => Err(format!("unknown runtime status: {s}")),
+        }
+    }
+}
+
 impl From<RuntimeDesiredStatus> for RuntimeStatus {
     fn from(value: RuntimeDesiredStatus) -> Self {
         match value {
@@ -93,6 +118,23 @@ pub enum RuntimeDesiredStatus {
     Paused,
     Running,
     Suspended,
+}
+
+/// Parses the snake_case name; serde uses the PascalCase name instead.
+impl FromStr for RuntimeDesiredStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "unavailable" => Ok(Self::Unavailable),
+            "coordination" => Ok(Self::Coordination),
+            "standby" => Ok(Self::Standby),
+            "paused" => Ok(Self::Paused),
+            "running" => Ok(Self::Running),
+            "suspended" => Ok(Self::Suspended),
+            _ => Err(format!("unknown runtime desired status: {s}")),
+        }
+    }
 }
 
 impl RuntimeDesiredStatus {
@@ -405,6 +447,13 @@ pub struct RuntimeStatusDetails {
     /// Specifically useful for: `Paused`, `Running`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub connector_stats: Option<ConnectorStats>,
+
+    /// The `resources.memory_max` the pipeline uses, which a resize changes.
+    ///
+    /// Specifically useful for: `Paused`, `Running`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub memory_max: Option<ConfigSize>,
 
     /// The diff which is awaiting approval.
     ///

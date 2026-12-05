@@ -21,7 +21,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 /** The inverse of the map_index operator.  This operator simply drops the index
  * from an indexed z-set and keeps all the values.  It can be implemented by
  * a DBSP map operator, but it is worthwhile to have a separate operation. */
-public final class DBSPDeindexOperator extends DBSPUnaryOperator implements ILinear {
+public final class DBSPDeindexOperator extends DBSPUnaryOperator implements ILinear, IPrimitive {
     static DBSPType outputType(DBSPTypeIndexedZSet ix) {
         return TypeCompiler.makeZSet(ix.elementType);
     }
@@ -34,12 +34,12 @@ public final class DBSPDeindexOperator extends DBSPUnaryOperator implements ILin
 
     public DBSPDeindexOperator(CalciteRelNode node, CalciteObject functionNode, OutputPort input) {
         super(node, "map", function(functionNode, input.outputType()),
-                outputType(input.getOutputIndexedZSetType()), true, input);
+                outputType(input.getOutputIndexedZSetType()), input);
     }
 
     /** Rebuilds a decoded operator with its serialized function. */
     DBSPDeindexOperator(CalciteRelNode node, DBSPClosureExpression function, DBSPType outputType, OutputPort input) {
-        super(node, "map", function, outputType, true, input);
+        super(node, "map", function, outputType, input);
     }
 
     @Override

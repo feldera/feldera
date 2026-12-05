@@ -724,8 +724,7 @@ impl RawVec {
     /// Selects the given capacity's next growth target
     ///
     /// Expects that the current element's size is non-zero
-    // TODO: We could be allocator-aware here and specialize for something like
-    // mimalloc here
+    // TODO: We could be allocator-aware here and specialize for the allocator
     fn next_capacity(&self, capacity: usize) -> usize {
         debug_assert_ne!(self.val_size, 0);
         let size = self.val_size;
@@ -746,8 +745,7 @@ impl RawVec {
     /// Selects the given capacity's next growth target
     ///
     /// Expects that the current element's size is non-zero
-    // TODO: We could be allocator-aware here and specialize for something like
-    // mimalloc here
+    // TODO: We could be allocator-aware here and specialize for the allocator
     fn try_next_capacity(&self, capacity: usize) -> Option<usize> {
         debug_assert_ne!(self.val_size, 0);
         let size = self.val_size;
@@ -961,7 +959,7 @@ impl FusedIterator for RawIter<'_> {}
 
 // FIXME: properly implement rkyv traits for LeanVec
 pub struct LeanVec<T> {
-    pub vec: RawVec,
+    pub(crate) vec: RawVec,
     phantom: PhantomData<T>,
 }
 
@@ -1164,6 +1162,15 @@ where
 {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl<T, U> crate::dynamic::OrdRepr<LeanVec<U>> for ArchivedLeanVec<T>
+where
+    T: crate::dynamic::OrdRepr<U>,
+{
+    fn ord_cmp(&self, other: &LeanVec<U>) -> std::cmp::Ordering {
+        crate::dynamic::OrdRepr::ord_cmp(self.as_slice(), other.as_slice())
     }
 }
 

@@ -1,46 +1,69 @@
 <script lang="ts" module>
   let currentPipelineFile: Record<string, string> = $state({})
+
+  /** The status bar under the editor. In dark mode it takes the editor's near-black, so it
+   *  reads as part of the editor above it. `bg-white-dark` also sets `--hover-base`, so the
+   *  hover colour of the buttons in the bar starts from the near-black, not from the panel. */
+  export const codeStatusBarClass =
+    'bg-white-dark flex flex-wrap items-center gap-x-8 border-t border-line py-[5px] pr-5 pl-5 dark:border-white/[0.06]'
 </script>
 
 <script lang="ts">
-  import PipelineActions from '$lib/components/pipelines/list/Actions.svelte'
+  import { fileTabClass } from 'common-ui'
+  import { nonNull } from 'common-lib/function'
+  import PipelineActions from '#lib/components/pipelines/list/Actions.svelte'
   import {
     extractProgramErrors,
     programErrorReport,
     programErrorsPerFile,
     pipelineFileNameRegex
-  } from '$lib/compositions/health/systemErrors'
-  import { extractErrorMarkers, felderaCompilerMarkerSource } from '$lib/functions/pipelines/monaco'
-  import { type PipelineAction } from '$lib/services/pipelineManager'
-  import { useUpdatePipelineList } from '$lib/compositions/pipelines/usePipelineList.svelte'
-  import { usePipelineActionCallbacks } from '$lib/compositions/pipelines/usePipelineActionCallbacks.svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
+  } from '#lib/compositions/health/systemErrors.ts'
+  import {
+    extractErrorMarkers,
+    felderaCompilerMarkerSource
+  } from '#lib/functions/pipelines/monaco.ts'
+  import { type PipelineAction } from '#lib/services/pipelineManager.ts'
+  import { useUpdatePipelineList } from '#lib/compositions/pipelines/usePipelineList.svelte.ts'
+  import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
   import CodeEditor, {
     disposeFile as disposeCodeEditorFile
-  } from '$lib/components/pipelines/editor/CodeEditor.svelte'
-  import type { WritablePipeline } from '$lib/compositions/useWritablePipeline.svelte'
+  } from '#lib/components/pipelines/editor/CodeEditor.svelte'
+  import type { WritablePipeline } from '#lib/compositions/useWritablePipeline.svelte.ts'
   import { untrack } from 'svelte'
   import { page } from '$app/state'
   import UnsavedPipelineChanges from './UnsavedPipelineChanges.svelte'
-  import type { Snippet } from '$lib/types/svelte'
-  import { getRuntimeVersion } from '$lib/functions/pipelines/runtimeVersion'
-  import { nonNull } from '$lib/functions/common/function'
-  import { isUpgradeRequired, isPipelineCodeEditable } from '$lib/functions/pipelines/status'
-  import FocusBanner from '$lib/components/pipelines/editor/FocusBanner.svelte'
-  import StorageInUseBanner from '$lib/components/pipelines/editor/StorageInUseBanner.svelte'
+  import type { Snippet } from '#lib/types/svelte.ts'
+  import { getRuntimeVersion } from '#lib/functions/pipelines/runtimeVersion.ts'
+  import { isUpgradeRequired, isPipelineCodeEditable } from '#lib/functions/pipelines/status.ts'
+  import FocusBanner from '#lib/components/pipelines/editor/FocusBanner.svelte'
+  import StorageInUseBanner from '#lib/components/pipelines/editor/StorageInUseBanner.svelte'
+  import PastedLinkSaveDialog from '#lib/components/pipelines/editor/PastedLinkSaveDialog.svelte'
+  import {
+    pastedLinkFileNames,
+    usePastedLinks
+  } from '#lib/compositions/pipelines/usePastedLink.svelte.ts'
+  import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
+  import { useCodeEditorSettings } from '#lib/compositions/pipelines/useCodeEditorSettings.svelte.ts'
 
   let {
     pipeline,
     deleted,
     children,
     statusBarCenter,
-    statusBarEnd
+    statusBarEnd,
+    toolBarStart,
+    unsavedChanges = $bindable(false)
   }: {
     pipeline: WritablePipeline<true>
     deleted: boolean
     children?: Snippet<[editor: Snippet]>
     statusBarCenter: Snippet
     statusBarEnd: Snippet
+    /** Rendered before the file tabs, such as the pipelines list toggle. */
+    toolBarStart?: Snippet
+    /** Whether the editor holds changes that are not saved yet. Read-only for the parent. */
+    unsavedChanges?: boolean
   } = $props()
 
   let runtimeVersion = $derived(
@@ -91,9 +114,20 @@
     )
   )
 
+  // With Rust UDFs turned off, an empty UDF file is read-only and says why, while existing
+  // UDF code stays editable so that its author can remove it.
+  const rustUdfsOffMessage = 'Rust UDFs are turned off by the operator of this Feldera instance'
+  const rustUdfsAllowed = $derived(page.data.feldera?.config.allow_rust_udfs ?? true)
+
+  const pastedLinks = usePastedLinks()
+  let pastedLinkFiles = $derived(pastedLinks.get(pipeline.current.id))
+
   let files = $derived.by(() => {
     const current = pipeline.current
     const patch = pipeline.patch
+    const drafts = pastedLinkFiles
+    const lockUdfRs = !rustUdfsAllowed && current.programUdfRs.trim() === ''
+    const lockUdfToml = !rustUdfsAllowed && current.programUdfToml.trim() === ''
     return [
       {
         name: `program.sql`,
@@ -109,7 +143,8 @@
         markers: ((errors) =>
           errors ? { [felderaCompilerMarkerSource]: extractErrorMarkers(errors) } : undefined)(
           programErrors['program.sql']
-        )
+        ),
+        initialDraft: drafts?.['program.sql']
       },
       {
         name: `stubs.rs`,
@@ -127,55 +162,108 @@
       },
       {
         name: `udf.rs`,
-        access: {
-          get current() {
-            return current.programUdfRs
-          },
-          set current(programUdfRs: string) {
-            patch({ programUdfRs }, true)
-          }
-        },
+        access: lockUdfRs
+          ? {
+              get current() {
+                return current.programUdfRs
+              }
+            }
+          : {
+              get current() {
+                return current.programUdfRs
+              },
+              set current(programUdfRs: string) {
+                patch({ programUdfRs }, true)
+              }
+            },
         language: 'rust' as const,
         markers: ((errors) =>
           errors ? { [felderaCompilerMarkerSource]: extractErrorMarkers(errors) } : undefined)(
           programErrors['udf.rs']
         ),
-        placeholder: `// UDF implementation in Rust.
+        initialDraft: lockUdfRs ? undefined : drafts?.['udf.rs'],
+        placeholder: lockUdfRs
+          ? `// ${rustUdfsOffMessage}.`
+          : `// UDF implementation in Rust.
 // See function prototypes in \`stubs.rs\`
 
 pub fn my_udf(input: String) -> Result<String, Box<dyn std::error::Error>> {
   todo!()
-}`
+}`,
+        readOnlyMessage: rustUdfsOffMessage
       },
       {
         name: `udf.toml`,
-        access: {
-          get current() {
-            return current.programUdfToml
-          },
-          set current(programUdfToml: string) {
-            patch({ programUdfToml }, true)
-          }
-        },
+        access: lockUdfToml
+          ? {
+              get current() {
+                return current.programUdfToml
+              }
+            }
+          : {
+              get current() {
+                return current.programUdfToml
+              },
+              set current(programUdfToml: string) {
+                patch({ programUdfToml }, true)
+              }
+            },
         language: 'graphql' as const,
         markers: ((errors) =>
           errors ? { [felderaCompilerMarkerSource]: extractErrorMarkers(errors) } : undefined)(
           programErrors['udf.toml']
         ),
-        placeholder: `# List Rust dependencies required by udf.rs.
-example = "1.0"`
+        initialDraft: lockUdfToml ? undefined : drafts?.['udf.toml'],
+        placeholder: lockUdfToml
+          ? `# ${rustUdfsOffMessage}.`
+          : `# List Rust dependencies required by udf.rs.
+example = "1.0"`,
+        readOnlyMessage: rustUdfsOffMessage
       }
     ]
   })
 
   let pipelineName = $derived(pipeline.current.name)
+  // Editor state is keyed by the id, so a rename keeps open files, drafts and undo history
+  let pipelineId = $derived(pipeline.current.id)
 
   $effect.pre(() => {
-    currentPipelineFile[pipelineName] ??= 'program.sql'
+    currentPipelineFile[pipelineId] ??= 'program.sql'
   })
 
   let downstreamChanged = $state(false)
-  let saveFile = $state(() => {})
+  $effect(() => {
+    unsavedChanges = downstreamChanged
+  })
+  let saveFile = $state(async () => false)
+
+  // While the pipeline has code from a link, every save asks the user to confirm.
+  // Confirming clears the pipeline's entry in `usePastedLinks`, which restores the
+  // user's autosave setting.
+  const globalDialog = useGlobalDialog()
+  let pastedLinkSaveRequest = $state<{
+    fileNames: string[]
+    resolve: (isConfirmed: boolean) => void
+  }>()
+  const confirmPastedLinkSave = () => {
+    // `pipelineId` can change before the user answers.
+    const confirmedPipelineId = pipelineId
+    const fileNames = pastedLinkFiles ? pastedLinkFileNames(pastedLinkFiles) : []
+    return new Promise<boolean>((resolve) => {
+      pastedLinkSaveRequest = {
+        fileNames,
+        resolve: (isConfirmed) => {
+          if (isConfirmed) {
+            pastedLinks.clear(confirmedPipelineId)
+          }
+          resolve(isConfirmed)
+        }
+      }
+      globalDialog.dialog = pastedLinkSaveDialog
+    })
+  }
+  let confirmSave = $derived(pastedLinkFiles ? confirmPastedLinkSave : undefined)
+  const { autoSaveFiles } = useCodeEditorSettings()
 
   // Reference to CodeEditor component to access openFile/revealLine/setSelections
   let codeEditorRef: CodeEditor | undefined = $state(undefined)
@@ -186,20 +274,30 @@ example = "1.0"`
   // every file belonging to the given pipeline. Uses the module-level
   // `disposeCodeEditorFile` so it's safe to call from cleanup after the
   // CodeEditor instance has torn down.
-  const dropPipelineFileState = async (pipelineNameToDrop: string) => {
+  const dropPipelineFileState = (pipelineIdToDrop: string) => {
     for (const fileName of PIPELINE_FILE_NAMES) {
-      disposeCodeEditorFile(`${pipelineNameToDrop}/${fileName}`)
+      disposeCodeEditorFile(`${pipelineIdToDrop}/${fileName}`)
     }
-    delete currentPipelineFile[pipelineNameToDrop]
+    delete currentPipelineFile[pipelineIdToDrop]
+    // Disposing the models discards the link's code. Clear the entry, so that the
+    // code does not come back when the pipeline opens again.
+    pastedLinks.clear(pipelineIdToDrop)
+  }
+  // Delete callbacks get the pipeline name. Only the mounted pipeline has file state,
+  // so compare the name with the mounted pipeline.
+  const dropDeletedPipelineFileState = async (deletedPipelineName: string) => {
+    if (deletedPipelineName === pipelineName) {
+      dropPipelineFileState(pipelineId)
+    }
   }
 
   // Enforce the "only the current pipeline has in-memory state" invariant:
   // when the mounted pipeline changes (navigation to another pipeline or
   // unmount), drop the previous pipeline's file state.
   $effect(() => {
-    const mountedName = pipelineName
+    const mountedId = pipelineId
     return () => {
-      untrack(() => dropPipelineFileState(mountedName))
+      untrack(() => dropPipelineFileState(mountedId))
     }
   })
 
@@ -207,9 +305,9 @@ example = "1.0"`
   // handles the case where the currently-open pipeline is deleted from a
   // different view before unmount runs.
   $effect(() => {
-    untrack(() => pipelineActionCallbacks.add('', 'delete', dropPipelineFileState))
+    untrack(() => pipelineActionCallbacks.add('', 'delete', dropDeletedPipelineFileState))
     return () => {
-      untrack(() => pipelineActionCallbacks.remove('', 'delete', dropPipelineFileState))
+      untrack(() => pipelineActionCallbacks.remove('', 'delete', dropDeletedPipelineFileState))
     }
   })
 
@@ -259,7 +357,7 @@ example = "1.0"`
    * 1. Simple: "line:column"
    * 2. Range(s): "startLine:startColumn-endLine:endColumn,startLine2:startColumn2-endLine2:endColumn2"
    */
-  function parseSourcePosition(url: URL):
+  function parseSourcePosition(url: { hash: string }):
     | {
         fileName: string
         selection:
@@ -340,15 +438,18 @@ example = "1.0"`
 
 <CodeEditor
   bind:this={codeEditorRef}
-  path={pipelineName}
+  path={pipelineId}
   {files}
   editDisabled={codeReadOnly}
   readOnlyMessage={!codeEdit.allowed ? 'You have read-only access' : undefined}
-  bind:currentFileName={currentPipelineFile[pipelineName]}
+  bind:currentFileName={currentPipelineFile[pipelineId]}
+  autoSave={autoSaveFiles.value && !pastedLinkFiles}
+  {confirmSave}
   bind:downstreamChanged
   bind:saveFile
   {statusBarCenter}
   {statusBarEnd}
+  {toolBarStart}
   bind:isFocused={isEditorFocused}
 >
   {#snippet beforeTextArea()}
@@ -360,11 +461,12 @@ example = "1.0"`
   {/snippet}
   {#snippet codeEditor(textEditor, statusBar)}
     {#snippet editor()}
-      <div class="flex h-full flex-col rounded-container bg-surface-50-950 px-4 py-2">
+      <!-- No padding: the tab row's and status bar's lines run to the panel's edges, and
+           each row pads its own content instead. The file tabs' 12px margins centre the
+           header row, as in the tabbed panels below (`TabsPanel`). -->
+      <div class="panel flex h-full flex-col p-0">
         {@render textEditor()}
-        <div
-          class="bg-white-dark mb-2 flex flex-wrap items-center gap-x-8 rounded-b border-t border-surface-50-950 p-2 pl-4"
-        >
+        <div class={codeStatusBarClass}>
           {@render statusBar()}
         </div>
       </div>
@@ -376,20 +478,18 @@ example = "1.0"`
     {/if}
   {/snippet}
   {#snippet fileTab(text, onClick, isCurrent, isSaved)}
-    <button
-      class=" flex flex-nowrap py-2 pr-5 pl-2 font-medium sm:pl-3 {isCurrent
-        ? 'inset-y-2 border-b-2 border-surface-950-50 pb-1.5'
-        : ' hover:!bg-opacity-50 rounded hover:bg-surface-100-900'}"
-      onclick={onClick}
-    >
+    <!-- An unsaved file gets a dot after its name. -->
+    <button class={fileTabClass(isCurrent)} onclick={onClick} data-testid="btn-file-tab">
       {text}
-      <div
-        class="h-0 w-0 -translate-x-2 -translate-y-1.5 text-4xl {isSaved ? '' : 'fd fd-dot'}"
-      ></div>
+      {#if !isSaved}
+        <span class="size-1.5 shrink-0 rounded-full bg-current" title="Unsaved changes"></span>
+      {/if}
     </button>
   {/snippet}
   {#snippet toolBarEnd()}
-    <div class="flex justify-end gap-4 pb-2">
+    <!-- As tall as the 40px file-tab row, so the buttons centre in it, also when they wrap
+         onto a row of their own. -->
+    <div class="flex min-h-10 items-center justify-end gap-4 pr-5">
       <PipelineActions
         class=""
         {pipeline}
@@ -406,7 +506,17 @@ example = "1.0"`
 
 <!--
   Prevents leaving the pipeline with unsaved changes. The dialog offers
-  "Save and continue", "Discard changes", or "Cancel". On save-and-continue,
-  all dirty files are pushed upstream and then navigation proceeds.
+  "Save and continue", "Discard changes", or "Cancel". On "Save and continue",
+  the panel saves all unsaved files and then navigation proceeds. If the user
+  cancels the save, the page stays open.
 -->
 <UnsavedPipelineChanges unsavedChanges={downstreamChanged} save={() => saveFile()} />
+
+{#snippet pastedLinkSaveDialog()}
+  {#if pastedLinkSaveRequest}
+    <PastedLinkSaveDialog
+      fileNames={pastedLinkSaveRequest.fileNames}
+      onResolve={pastedLinkSaveRequest.resolve}
+    />
+  {/if}
+{/snippet}

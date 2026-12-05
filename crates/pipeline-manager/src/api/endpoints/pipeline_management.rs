@@ -8,16 +8,21 @@ use crate::config::CommonConfig;
 use crate::db::error::DBError;
 use crate::db::storage::Storage;
 use crate::db::types::combined_status::{CombinedDesiredStatus, CombinedStatus, combine_since};
+use crate::db::types::deployment::{
+    DynamicConfig, check_unchanged_deployment_config, deployment_config_view,
+    parse_deployment_config_patch,
+};
 use crate::db::types::pipeline::{
     ClientMetadata, ExtendedPipelineDescr, ExtendedPipelineDescrMonitoring, PatchClientMetadata,
     PipelineDescr, PipelineId,
 };
 use crate::db::types::program::{
-    ProgramConfig, ProgramError, ProgramInfo, ProgramStatus, RuntimeSelector,
+    ProgramConfig, ProgramError, ProgramInfo, ProgramStatus, RuntimeSelector, has_rust_udfs,
 };
 use crate::db::types::resources_status::{ResourcesDesiredStatus, ResourcesStatus};
 use crate::db::types::storage::StorageStatus;
 use crate::db::types::tenant::TenantId;
+use crate::db::types::utils::ValidationError;
 use crate::db::types::version::Version;
 use crate::error::ManagerError;
 use crate::has_unstable_feature;
@@ -32,7 +37,11 @@ use actix_web::{
 };
 use chrono::{DateTime, Utc};
 use feldera_types::adapter_stats::PipelineStatsErrorsResponse;
-use feldera_types::config::{InputEndpointConfig, OutputEndpointConfig, RuntimeConfig};
+use feldera_types::config::{
+    InputEndpointConfig, OutputEndpointConfig, ResourceConfig, RuntimeConfig,
+};
+#[allow(unused_imports)] // Used by the OpenAPI annotation.
+use feldera_types::deployment::PipelineDeployment;
 use feldera_types::error::ErrorResponse;
 use feldera_types::pipeline_diff::{PipelineDiff, compute_pipeline_diff};
 use feldera_types::program_schema::ProgramSchema;
@@ -101,6 +110,10 @@ pub struct PipelineInfo {
     pub version: Version,
     pub platform_version: String,
     pub runtime_config: RuntimeConfig,
+    /// The CPU, memory, storage, and volume attributes class of the pipeline's current or last
+    /// deployment, or `null` before its first start. Can differ from `runtime_config` after a `PATCH` of
+    /// `deployment_config`.
+    pub deployment_config: Option<DynamicConfig>,
     pub program_code: String,
     pub udf_rust: String,
     pub udf_toml: String,
@@ -152,6 +165,7 @@ pub struct PipelineInfoInternal {
     pub version: Version,
     pub platform_version: String,
     pub runtime_config: serde_json::Value,
+    pub deployment_config: Option<serde_json::Value>,
     pub program_code: String,
     pub udf_rust: String,
     pub udf_toml: String,
@@ -194,6 +208,10 @@ impl PipelineInfoInternal {
             version: extended_pipeline.version,
             platform_version: extended_pipeline.platform_version,
             runtime_config: extended_pipeline.runtime_config,
+            deployment_config: extended_pipeline
+                .deployment_config
+                .as_ref()
+                .map(deployment_config_view),
             program_code: extended_pipeline.program_code,
             udf_rust: extended_pipeline.udf_rust,
             udf_toml: extended_pipeline.udf_toml,
@@ -262,6 +280,11 @@ pub struct PipelineSelectedInfo {
     pub platform_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_config: Option<RuntimeConfig>,
+    /// The CPU, memory, storage, and volume attributes class of the pipeline's current or last
+    /// deployment, or `null` before its first start. Can differ from `runtime_config` after a `PATCH` of
+    /// `deployment_config`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_config: Option<Option<DynamicConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -321,6 +344,8 @@ pub struct PipelineSelectedInfoInternal {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_config: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_config: Option<Option<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub program_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub udf_rust: Option<String>,
@@ -373,6 +398,12 @@ impl PipelineSelectedInfoInternal {
             version: extended_pipeline.version,
             platform_version: extended_pipeline.platform_version,
             runtime_config: Some(extended_pipeline.runtime_config),
+            deployment_config: Some(
+                extended_pipeline
+                    .deployment_config
+                    .as_ref()
+                    .map(deployment_config_view),
+            ),
             program_code: Some(extended_pipeline.program_code),
             udf_rust: Some(extended_pipeline.udf_rust),
             udf_toml: Some(extended_pipeline.udf_toml),
@@ -439,6 +470,7 @@ impl PipelineSelectedInfoInternal {
             version: extended_pipeline.version,
             platform_version: extended_pipeline.platform_version,
             runtime_config: None,
+            deployment_config: None,
             program_code: None,
             udf_rust: None,
             udf_toml: None,
@@ -515,6 +547,7 @@ pub enum PipelineFieldSelector {
     /// - `version`
     /// - `platform_version`
     /// - `runtime_config`
+    /// - `deployment_config`
     /// - `program_code`
     /// - `udf_rust`
     /// - `udf_toml`
@@ -621,6 +654,9 @@ pub struct PostPutPipeline {
     #[serde(flatten)]
     pub client_metadata: ClientMetadata,
     pub runtime_config: Option<RuntimeConfig>,
+    /// Must be absent, `null`, or equal to the stored value, so a pipeline read with `GET` can be
+    /// written back. Change it with `PATCH` while the pipeline is running.
+    pub deployment_config: Option<DynamicConfig>,
     pub program_code: String,
     pub udf_rust: Option<String>,
     pub udf_toml: Option<String>,
@@ -639,6 +675,7 @@ pub struct PostPutPipelineInternal {
     #[serde(flatten)]
     pub client_metadata: ClientMetadata,
     pub runtime_config: Option<serde_json::Value>,
+    pub deployment_config: Option<serde_json::Value>,
     pub program_code: String,
     pub udf_rust: Option<String>,
     pub udf_toml: Option<String>,
@@ -680,6 +717,11 @@ pub struct PatchPipeline {
     #[serde(flatten)]
     pub client_metadata: PatchClientMetadata,
     pub runtime_config: Option<RuntimeConfig>,
+    /// Changes the CPU, memory, storage, and volume attributes class of a running pipeline in
+    /// place (experimental). Cannot be combined with other fields. Storage can only grow. The
+    /// change lasts across restarts until storage is cleared or the same resource is changed in
+    /// `runtime_config`.
+    pub deployment_config: Option<DynamicConfig>,
     pub program_code: Option<String>,
     pub udf_rust: Option<String>,
     pub udf_toml: Option<String>,
@@ -697,10 +739,25 @@ pub struct PatchPipelineInternal {
     #[serde(flatten)]
     pub client_metadata: PatchClientMetadata,
     pub runtime_config: Option<serde_json::Value>,
+    pub deployment_config: Option<serde_json::Value>,
     pub program_code: Option<String>,
     pub udf_rust: Option<String>,
     pub udf_toml: Option<String>,
     pub program_config: Option<serde_json::Value>,
+}
+
+/// Refuses a pipeline write with Rust UDFs when the instance does not allow them.
+fn check_rust_udfs_allowed(
+    common_config: &CommonConfig,
+    udf_rust: &Option<String>,
+    udf_toml: &Option<String>,
+) -> Result<(), ManagerError> {
+    let udf_rust = udf_rust.as_deref().unwrap_or_default();
+    let udf_toml = udf_toml.as_deref().unwrap_or_default();
+    if !common_config.allow_rust_udfs && has_rust_udfs(udf_rust, udf_toml) {
+        return Err(ApiError::RustUdfsNotAllowed.into());
+    }
+    Ok(())
 }
 
 /// Default for the `initial` query parameter when POST a pipeline start.
@@ -1075,7 +1132,13 @@ pub(crate) async fn post_pipeline(
     tenant_id: ReqData<TenantId>,
     body: web::Json<PostPutPipelineInternal>,
 ) -> Result<HttpResponse, ManagerError> {
-    let pipeline_descr: PipelineDescr = body.into_inner().into();
+    let body = body.into_inner();
+    check_rust_udfs_allowed(&state.common_config, &body.udf_rust, &body.udf_toml)?;
+    if let Some(deployment_config) = &body.deployment_config {
+        check_unchanged_deployment_config(None, deployment_config)?;
+    }
+    check_runtime_config_limits(&state, body.runtime_config.as_ref())?;
+    let pipeline_descr: PipelineDescr = body.into();
     let pipeline = state
         .db
         .lock()
@@ -1129,7 +1192,8 @@ pub(crate) async fn post_pipeline(
             , body = ErrorResponse
             , examples(
                 ("Name does not match pattern" = (value = json!(examples::error_pipeline_name_does_not_match_pattern()))),
-                ("Cannot update non-stopped pipeline" = (value = json!(examples::error_update_restricted_to_stopped())))
+                ("Cannot update non-stopped pipeline" = (value = json!(examples::error_update_restricted_to_stopped()))),
+                ("Changed deployment config" = (value = json!(examples::error_invalid_deployment_patch())))
             )
         ),
         (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
@@ -1144,11 +1208,20 @@ pub(crate) async fn put_pipeline(
     body: web::Json<PostPutPipelineInternal>,
 ) -> Result<HttpResponse, ManagerError> {
     let pipeline_name = path.into_inner();
-    let pipeline_descr: PipelineDescr = body.into_inner().into();
-    let (is_new, pipeline) = state
-        .db
-        .lock()
-        .await
+    let body = body.into_inner();
+    check_rust_udfs_allowed(&state.common_config, &body.udf_rust, &body.udf_toml)?;
+    let db = state.db.lock().await;
+    if let Some(deployment_config) = &body.deployment_config {
+        let stored = match db.get_pipeline(*tenant_id, &pipeline_name).await {
+            Ok(pipeline) => pipeline.deployment_config,
+            Err(DBError::UnknownPipelineName { .. }) => None,
+            Err(e) => Err(e)?,
+        };
+        check_unchanged_deployment_config(stored.as_ref(), deployment_config)?;
+    }
+    check_runtime_config_limits(&state, body.runtime_config.as_ref())?;
+    let pipeline_descr: PipelineDescr = body.into();
+    let (is_new, pipeline) = db
         .new_or_update_pipeline(
             *tenant_id,
             Uuid::now_v7(),
@@ -1187,6 +1260,10 @@ pub(crate) async fn put_pipeline(
 /// Patch Pipeline
 ///
 /// Partially update a pipeline.
+///
+/// A `deployment_config` changes the CPU, memory, storage, and volume attributes class of a
+/// running pipeline in place (experimental, enabled by `--enable-pipeline-resize`). It cannot be
+/// combined with other fields.
 #[utoipa::path(
     context_path = "/v0",
     security(("JSON web token (JWT) or API key" = [])),
@@ -1213,9 +1290,15 @@ pub(crate) async fn put_pipeline(
             , body = ErrorResponse
             , examples(
                 ("Name does not match pattern" = (value = json!(examples::error_pipeline_name_does_not_match_pattern()))),
-                ("Cannot update non-stopped pipeline" = (value = json!(examples::error_update_restricted_to_stopped())))
+                ("Cannot update non-stopped pipeline" = (value = json!(examples::error_update_restricted_to_stopped()))),
+                ("Cannot resize non-running pipeline" = (value = json!(examples::error_deployment_restricted_to_running()))),
+                ("Invalid deployment config patch" = (value = json!(examples::error_invalid_deployment_patch())))
             )
         ),
+        (status = METHOD_NOT_ALLOWED
+            , description = "The runner of this installation cannot resize a running pipeline in place"
+            , body = ErrorResponse
+            , example = json!(examples::error_unsupported_pipeline_action())),
         (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
     ),
     tag = "Pipeline CRUD"
@@ -1228,6 +1311,18 @@ pub(crate) async fn patch_pipeline(
     body: web::Json<PatchPipelineInternal>,
 ) -> Result<HttpResponse, ManagerError> {
     let pipeline_name = path.into_inner();
+    check_rust_udfs_allowed(&state.common_config, &body.udf_rust, &body.udf_toml)?;
+    if let Some(deployment_config) = body.deployment_config.as_ref().filter(|v| !v.is_null()) {
+        return patch_deployment_config(
+            state,
+            *tenant_id,
+            &pipeline_name,
+            &body,
+            deployment_config,
+        )
+        .await;
+    }
+    check_runtime_config_limits(&state, body.runtime_config.as_ref())?;
     let pipeline = state
         .db
         .lock()
@@ -1259,6 +1354,98 @@ pub(crate) async fn patch_pipeline(
     Ok(HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoCache]))
         .json(returned_pipeline))
+}
+
+/// Refuses a `runtime_config` that the runner refuses at start, so that it fails now instead of
+/// at the next start. Only new values are checked: stored ones still load.
+fn check_runtime_config_limits(
+    state: &ServerState,
+    runtime_config: Option<&serde_json::Value>,
+) -> Result<(), DBError> {
+    let Some(value) = runtime_config else {
+        return Ok(());
+    };
+    // An invalid `runtime_config` is refused later, with its own error.
+    let Ok(runtime_config) = serde_json::from_value::<RuntimeConfig>(value.clone()) else {
+        return Ok(());
+    };
+    let refused = |error| DBError::InvalidRuntimeConfig {
+        value: value.clone(),
+        error,
+    };
+    state
+        .config
+        .check_storage(&runtime_config.resources)
+        .and_then(|()| {
+            state
+                .config
+                .check_storage_autoscaling(&runtime_config.resources)
+        })
+        .map_err(|error| refused(ValidationError::UnsupportedStorage(error)))?;
+    state
+        .config
+        .check_memory(&runtime_config.resources)
+        .map_err(|error| refused(ValidationError::UnsupportedMemory(error)))
+}
+
+/// Handles a `PATCH` of `deployment_config`, which resizes a running pipeline.
+async fn patch_deployment_config(
+    state: WebData<ServerState>,
+    tenant_id: TenantId,
+    pipeline_name: &str,
+    body: &PatchPipelineInternal,
+    deployment_config: &serde_json::Value,
+) -> Result<HttpResponse, ManagerError> {
+    if !state.config.enable_pipeline_resize {
+        Err(ApiError::UnsupportedPipelineAction {
+            action: "PATCH deployment_config".to_string(),
+            reason: "the runner of this installation cannot resize a running pipeline in place"
+                .to_string(),
+        })?;
+    }
+    let combined = body.name.is_some()
+        || !body.client_metadata.contains_only_nones()
+        || body.runtime_config.is_some()
+        || body.program_code.is_some()
+        || body.udf_rust.is_some()
+        || body.udf_toml.is_some()
+        || body.program_config.is_some();
+    if combined {
+        Err(DBError::InvalidDeploymentPatch {
+            reason: "`deployment_config` cannot be combined with other fields".to_string(),
+        })?;
+    }
+    let patch = parse_deployment_config_patch(deployment_config)?;
+    // Only the patched storage and memory are checked, as in `check_runtime_config_limits`.
+    let resources = &patch.resources;
+    let patched = ResourceConfig {
+        storage_min: resources.storage_min,
+        storage_max: resources.storage_max,
+        volume_attributes_class: resources.volume_attributes_class.clone(),
+        memory_min: resources.memory_min,
+        memory_max: resources.memory_max,
+        ..Default::default()
+    };
+    state
+        .config
+        .check_storage(&patched)
+        .and_then(|()| state.config.check_memory(&patched))
+        .map_err(|reason| DBError::InvalidDeploymentPatch { reason })?;
+    let pipeline = state
+        .db
+        .lock()
+        .await
+        .patch_pipeline_deployment(tenant_id, pipeline_name, &patch)
+        .await?;
+    info!(
+        pipeline = %pipeline.name,
+        pipeline_id = %pipeline.id,
+        tenant = %tenant_id.0,
+        "Pipeline deployment config patched with {deployment_config}"
+    );
+    Ok(HttpResponse::Ok()
+        .insert_header(CacheControl(vec![CacheDirective::NoCache]))
+        .json(PipelineInfoInternal::new(pipeline)))
 }
 
 /// Recompile Pipeline
@@ -1377,15 +1564,7 @@ async fn call_compiler_validate(
     program_code: String,
     ir: bool,
 ) -> Result<ValidateProgramResponse, ApiError> {
-    let protocol = if common_config.enable_https {
-        "https"
-    } else {
-        "http"
-    };
-    let url = format!(
-        "{protocol}://{}:{}/validate_program",
-        common_config.compiler_host, common_config.compiler_port
-    );
+    let url = common_config.compiler_url("validate_program");
     let client = common_config.reqwest_client().await;
     let response = client
         .post(&url)
@@ -2075,10 +2254,15 @@ pub(crate) async fn post_pipeline_clear(
 ///
 /// Retrieve logs of a pipeline as a stream.
 ///
+/// Error lines can contain record values, for example the input of a parse error.
+///
 /// The logs stream catches up to the extent of the internally configured per-pipeline
 /// circular logs buffer (limited to a certain byte size and number of lines, whichever
 /// is reached first). After the catch-up, new lines are pushed whenever they become
 /// available.
+///
+/// Pass `follow=false` to receive only the retained buffer: the response then ends instead
+/// of waiting for new lines. It cannot be combined with `cursor`.
 ///
 /// It is possible for the logs stream to end prematurely due to the API server temporarily losing
 /// connection to the runner. In this case, it is needed to issue again a new request to this
@@ -2137,6 +2321,9 @@ pub(crate) async fn post_pipeline_clear(
             `feldera-logs-epoch` and `feldera-logs-seq` headers. Omit for the whole retained \
             buffer with no position headers. Pass empty to start from the beginning of the \
             buffer and be told the position."),
+        ("follow" = Option<bool>, Query, description = "Set to `false` to end the response \
+            after the retained buffer instead of streaming new lines. Default: `true`. \
+            Cannot be combined with `cursor`."),
     ),
     responses(
         (status = OK
@@ -2144,7 +2331,7 @@ pub(crate) async fn post_pipeline_clear(
             , content_type = "text/plain"
             , body = Vec<u8>),
         (status = BAD_REQUEST
-            , description = "Cursor is malformed"
+            , description = "Cursor is malformed, or is combined with `follow=false`"
             , body = ErrorResponse),
         (status = NOT_FOUND
             , description = "Pipeline with that name does not exist"
@@ -2180,6 +2367,53 @@ pub(crate) async fn get_pipeline_logs(
     state
         .runner
         .http_streaming_logs_from_pipeline_by_name(&client, *tenant_id, &pipeline_name, mode)
+        .await
+}
+
+/// Get Pipeline Deployment
+///
+/// Desired versus current CPU, memory, and storage per host, and the state of each change.
+/// The pipeline's `deployment_status` is the lifecycle Feldera wants; this endpoint is what
+/// exists in the runner's platform (for example Kubernetes) now.
+///
+/// `state` values follow Kubernetes
+/// [kstatus](https://github.com/kubernetes-sigs/cli-utils/blob/master/pkg/kstatus/README.md):
+/// `Current`, `InProgress`, `Failed`, `Terminating`, `NotFound`, and `Unknown`. `status.state`
+/// summarizes `status.hosts`. Runners that do not observe their resources return the spec only.
+#[utoipa::path(
+    context_path = "/v0",
+    security(("JSON web token (JWT) or API key" = [])),
+    params(
+        ("pipeline_name" = String, Path, description = "Unique pipeline name"),
+    ),
+    responses(
+        (status = OK
+            , description = "Pipeline deployment retrieved successfully"
+            , body = PipelineDeployment),
+        (status = NOT_FOUND
+            , description = "Pipeline with that name does not exist"
+            , body = ErrorResponse
+            , example = json!(examples::error_unknown_pipeline_name())),
+        (status = SERVICE_UNAVAILABLE
+            , body = ErrorResponse
+            , examples(
+                ("Runner response timeout" = (value = json!(examples::error_runner_interaction_timeout())))
+            )
+        ),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
+    ),
+    tag = "Metrics & Debugging"
+)]
+#[get("/pipelines/{pipeline_name}/deployment")]
+pub(crate) async fn get_pipeline_deployment(
+    client: WebData<awc::Client>,
+    state: WebData<ServerState>,
+    tenant_id: ReqData<TenantId>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, ManagerError> {
+    state
+        .runner
+        .get_deployment_from_pipeline(&client, *tenant_id, &path.into_inner())
         .await
 }
 
@@ -2227,10 +2461,386 @@ pub(crate) async fn post_pipeline_testing(
 #[cfg(test)]
 mod tests {
     use crate::api::endpoints::pipeline_management::{
-        backward_compatible_runtime_status_details, remove_large_fields_from_program_info,
+        backward_compatible_runtime_status_details, check_rust_udfs_allowed,
+        remove_large_fields_from_program_info,
     };
+    use crate::config::CommonConfig;
     use feldera_types::runtime_status::{ConnectorStats, RuntimeStatusDetails};
     use serde_json::json;
+
+    /// `deployment_config` can only be changed by `PATCH`, alone, when resizing is enabled. `POST`
+    /// and `PUT` accept it only unchanged, so a pipeline read with `GET` can be written back.
+    #[actix_web::test]
+    async fn deployment_config_requests() {
+        use crate::api::main::ServerState;
+        use crate::db::test::setup_pg;
+        use crate::db::types::tenant::TenantId;
+        use actix_web::{App, HttpMessage, test, web};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+        use uuid::Uuid;
+
+        crate::ensure_default_crypto_provider();
+        let (db, _temp) = setup_pg().await;
+        let db = Arc::new(Mutex::new(db));
+        let resize = json!({"resources": {"cpu_cores_min": 1.0}});
+        let unset = json!({"resources": {
+            "cpu_cores_min": null, "cpu_cores_max": null,
+            "memory_min": null, "memory_max": null,
+        }});
+        let put = |deployment_config: serde_json::Value| json!({"name": "p", "program_code": "", "deployment_config": deployment_config});
+        let cases = [
+            // (resizing enabled, method, uri, body, expected status, expected error code)
+            (
+                false,
+                "PATCH",
+                "/pipelines/missing",
+                json!({"deployment_config": resize}),
+                405,
+                Some("UnsupportedPipelineAction"),
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/missing",
+                json!({"deployment_config": resize}),
+                404,
+                Some("UnknownPipelineName"),
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/missing",
+                json!({"deployment_config": resize, "description": "d"}),
+                400,
+                Some("InvalidDeploymentPatch"),
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/missing",
+                json!({"deployment_config": resize, "runtime_config": {}}),
+                400,
+                Some("InvalidDeploymentPatch"),
+            ),
+            (
+                true,
+                "POST",
+                "/pipelines",
+                put(resize.clone()),
+                400,
+                Some("InvalidDeploymentPatch"),
+            ),
+            (
+                true,
+                "PUT",
+                "/pipelines/p",
+                put(resize.clone()),
+                400,
+                Some("InvalidDeploymentPatch"),
+            ),
+            (true, "PUT", "/pipelines/p", put(json!(null)), 201, None),
+            // Written back as read: never started, so `deployment_config` is unset.
+            (true, "PUT", "/pipelines/p", put(unset.clone()), 200, None),
+            (
+                true,
+                "PUT",
+                "/pipelines/p",
+                put(resize.clone()),
+                400,
+                Some("InvalidDeploymentPatch"),
+            ),
+            // A null `deployment_config` is a regular PATCH.
+            (
+                true,
+                "PATCH",
+                "/pipelines/p",
+                json!({"deployment_config": null, "description": "d"}),
+                200,
+                None,
+            ),
+        ];
+        for (enabled, method, uri, body, expected_status, expected_code) in cases {
+            let mut state = ServerState::test_state(db.clone()).await;
+            state.config.enable_pipeline_resize = enabled;
+            let app = test::init_service(
+                App::new()
+                    .app_data(web::Data::new(state))
+                    .service(super::patch_pipeline)
+                    .service(super::put_pipeline)
+                    .service(super::post_pipeline),
+            )
+            .await;
+            let req = test::TestRequest::default()
+                .method(method.parse().unwrap())
+                .uri(uri)
+                .set_json(&body)
+                .to_request();
+            req.extensions_mut().insert(TenantId(Uuid::nil()));
+            let resp = test::call_service(&app, req).await;
+            let status = resp.status();
+            let response: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(status, expected_status, "{method} {uri} {body}: {response}");
+            if let Some(code) = expected_code {
+                assert_eq!(response["error_code"], code, "{method} {uri} {body}");
+            } else {
+                assert_eq!(
+                    response["deployment_config"],
+                    json!(null),
+                    "{method} {uri} {body}"
+                );
+            }
+        }
+    }
+
+    /// `POST`, `PUT`, and `PATCH` refuse a `runtime_config` that the runner refuses at start, and a
+    /// `PATCH` of `deployment_config` refuses such a resize. A stored `runtime_config` still loads,
+    /// and other fields can still be edited.
+    #[actix_web::test]
+    async fn runtime_config_limit_requests() {
+        use crate::api::main::ServerState;
+        use crate::db::test::setup_pg;
+        use crate::db::types::tenant::TenantId;
+        use actix_web::{App, HttpMessage, test, web};
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+        use uuid::Uuid;
+
+        crate::ensure_default_crypto_provider();
+        let (db, _temp) = setup_pg().await;
+        let db = Arc::new(Mutex::new(db));
+        let pipeline = |name: &str, resources: serde_json::Value| json!({"name": name, "program_code": "", "runtime_config": {"resources": resources}});
+        let patch =
+            |resources: serde_json::Value| json!({"runtime_config": {"resources": resources}});
+        let resize =
+            |resources: serde_json::Value| json!({"deployment_config": {"resources": resources}});
+        let cases = [
+            // (limits set, method, uri, body, expected status)
+            // Stored before the limits were set.
+            (
+                false,
+                "POST",
+                "/pipelines",
+                pipeline("old", json!({"storage_class": "io2"})),
+                201,
+            ),
+            (true, "GET", "/pipelines/old", json!(null), 200),
+            (
+                true,
+                "PATCH",
+                "/pipelines/old",
+                json!({"description": "d"}),
+                200,
+            ),
+            (
+                true,
+                "POST",
+                "/pipelines",
+                pipeline("p", json!({"storage_class": "gp3"})),
+                201,
+            ),
+            (
+                true,
+                "POST",
+                "/pipelines",
+                pipeline("q", json!({"storage_class": "io2"})),
+                400,
+            ),
+            (
+                true,
+                "PUT",
+                "/pipelines/p",
+                pipeline("p", json!({"volume_attributes_class": "fast"})),
+                200,
+            ),
+            (
+                true,
+                "PUT",
+                "/pipelines/p",
+                pipeline("p", json!({"volume_attributes_class": "iops-4000"})),
+                400,
+            ),
+            (
+                true,
+                "PUT",
+                "/pipelines/r",
+                pipeline("r", json!({"storage_max": "2G"})),
+                400,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/p",
+                patch(json!({"storage_max": "1G"})),
+                200,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/p",
+                patch(json!({"storage_max": "2G"})),
+                400,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/p",
+                patch(json!({"storage_min": "1G", "storage_max": "500M"})),
+                400,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/old",
+                patch(json!({"storage_class": "io2"})),
+                400,
+            ),
+            (
+                true,
+                "POST",
+                "/pipelines",
+                pipeline("m", json!({"memory_max": "2G"})),
+                400,
+            ),
+            // At the limit.
+            (
+                true,
+                "PUT",
+                "/pipelines/p",
+                pipeline("p", json!({"memory_max": "1000M"})),
+                200,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/p",
+                patch(json!({"memory_max": "1001M"})),
+                400,
+            ),
+            // The deprecated spelling is checked too.
+            (
+                true,
+                "PATCH",
+                "/pipelines/p",
+                patch(json!({"memory_mb_max": 2000})),
+                400,
+            ),
+            // On all installations.
+            (
+                false,
+                "PATCH",
+                "/pipelines/p",
+                patch(json!({"memory_min": "2G", "memory_max": "1G"})),
+                400,
+            ),
+            (
+                true,
+                "POST",
+                "/pipelines",
+                pipeline("a", json!({"storage_min": "500M", "storage_max": "1G"})),
+                400,
+            ),
+            // Unset, storage autoscaling is not checked.
+            (
+                false,
+                "POST",
+                "/pipelines",
+                pipeline("a", json!({"storage_min": "500M", "storage_max": "1G"})),
+                201,
+            ),
+            // A resize is checked before the pipeline is looked up.
+            (
+                false,
+                "PATCH",
+                "/pipelines/missing",
+                resize(json!({"storage_max": "2G"})),
+                404,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/missing",
+                resize(json!({"storage_max": "2G"})),
+                400,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/missing",
+                resize(json!({"volume_attributes_class": "iops-4000"})),
+                400,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/missing",
+                resize(json!({"memory_max": "2G"})),
+                400,
+            ),
+            (
+                true,
+                "PATCH",
+                "/pipelines/missing",
+                resize(json!({"volume_attributes_class": "fast", "memory_max": "500M"})),
+                404,
+            ),
+        ];
+        for (limits, method, uri, body, expected_status) in cases {
+            let mut state = ServerState::test_state(db.clone()).await;
+            state.config.enable_pipeline_resize = true;
+            if limits {
+                state.config.upper_limit_memory_megabyte = Some(1000.0);
+                state.config.enable_storage_autoscaling = Some(false);
+                state.config.upper_limit_storage_megabyte = Some(1000.0);
+                state.config.enable_storage_classes_allowlist = true;
+                state.config.storage_classes = vec!["gp3".to_string()];
+                state.config.enable_volume_attributes_classes_allowlist = true;
+                state.config.volume_attributes_classes = vec!["fast".to_string()];
+            }
+            let app = test::init_service(
+                App::new()
+                    .app_data(web::Data::new(state))
+                    .service(super::get_pipeline)
+                    .service(super::patch_pipeline)
+                    .service(super::put_pipeline)
+                    .service(super::post_pipeline),
+            )
+            .await;
+            let mut req = test::TestRequest::default()
+                .method(method.parse().unwrap())
+                .uri(uri);
+            if !body.is_null() {
+                req = req.set_json(&body);
+            }
+            let req = req.to_request();
+            req.extensions_mut().insert(TenantId(Uuid::nil()));
+            let resp = test::call_service(&app, req).await;
+            let status = resp.status();
+            let response: serde_json::Value = test::read_body_json(resp).await;
+            assert_eq!(status, expected_status, "{method} {uri} {body}: {response}");
+            if expected_status == 400 {
+                let message = response["message"].as_str().unwrap();
+                let (code, prefixes): (_, &[&str]) = match body.get("deployment_config") {
+                    Some(_) => (
+                        "InvalidDeploymentPatch",
+                        &["Invalid deployment patch: resources."],
+                    ),
+                    None => (
+                        "InvalidRuntimeConfig",
+                        &[
+                            "unsupported storage: resources.",
+                            "unsupported memory: resources.",
+                        ],
+                    ),
+                };
+                assert_eq!(response["error_code"], code, "{response}");
+                assert!(
+                    prefixes.iter().any(|prefix| message.contains(prefix)),
+                    "{message}"
+                );
+            }
+        }
+    }
 
     /// The API never returns the large program info fields. The circuit IR in
     /// particular reaches the pipeline through the program info artifact, so
@@ -2303,6 +2913,7 @@ mod tests {
                         reason: Some("abc".to_string()),
                         connector_stats: Some(ConnectorStats { num_errors: 123 }),
                         approval_diff: Some(json!({"a": "b"})),
+                        memory_max: None,
                     }
                     .serialize_guaranteed(),
                 ),
@@ -2319,5 +2930,24 @@ mod tests {
         ] {
             assert_eq!(backward_compatible_runtime_status_details(input), expected);
         }
+    }
+
+    /// A pipeline write with Rust UDFs is refused only when the instance does not allow them.
+    #[test]
+    fn rust_udfs_need_permission() {
+        let udf_rust = Some("pub fn f() {}".to_string());
+        let udf_toml = Some("openssl-sys = \"0.9\"".to_string());
+        let mut config = CommonConfig::test_config();
+        assert!(check_rust_udfs_allowed(&config, &udf_rust, &udf_toml).is_ok());
+
+        config.allow_rust_udfs = false;
+        let error = check_rust_udfs_allowed(&config, &udf_rust, &None).unwrap_err();
+        assert!(
+            error.to_string().contains("Rust UDFs are not allowed"),
+            "{error}"
+        );
+        assert!(check_rust_udfs_allowed(&config, &None, &udf_toml).is_err());
+        assert!(check_rust_udfs_allowed(&config, &Some(String::new()), &None).is_ok());
+        assert!(check_rust_udfs_allowed(&config, &None, &None).is_ok());
     }
 }

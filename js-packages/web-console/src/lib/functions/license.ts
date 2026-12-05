@@ -1,7 +1,7 @@
 import Dayjs from 'dayjs'
 import { match, P } from 'ts-pattern'
-import type { SystemMessage } from '$lib/compositions/initSystemMessages'
-import type { Configuration, DisplaySchedule } from '$lib/services/manager'
+import type { SystemMessage } from '#lib/compositions/initSystemMessages.ts'
+import type { Configuration, DisplaySchedule } from '#lib/services/manager/index.ts'
 
 export const displayScheduleToDismissable = (schedule: DisplaySchedule) =>
   match(schedule)
@@ -11,7 +11,27 @@ export const displayScheduleToDismissable = (schedule: DisplaySchedule) =>
     .with('Always', () => 'never' as const)
     .exhaustive()
 
+const DEV_LICENSE_TEXT =
+  'This Feldera instance runs on a development license and is for development purposes only'
+
 export const getLicenseMessage = (config: Configuration, now: Date): SystemMessage | null => {
+  const statusMessage = getLicenseStatusMessage(config, now)
+  const isDevLicense =
+    config.license_validity && 'Exists' in config.license_validity
+      ? config.license_validity.Exists.is_dev === true
+      : false
+  if (!isDevLicense) {
+    return statusMessage
+  }
+  return {
+    id: `license_${config.edition}_dev`,
+    dismissable: 'never',
+    text: statusMessage ? `${DEV_LICENSE_TEXT}. ${statusMessage.text}` : DEV_LICENSE_TEXT,
+    action: statusMessage?.action
+  }
+}
+
+const getLicenseStatusMessage = (config: Configuration, now: Date): SystemMessage | null => {
   {
     const license =
       config.license_validity && 'Exists' in config.license_validity

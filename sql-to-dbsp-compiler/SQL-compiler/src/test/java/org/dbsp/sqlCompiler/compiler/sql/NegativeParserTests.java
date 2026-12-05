@@ -1,5 +1,6 @@
 package org.dbsp.sqlCompiler.compiler.sql;
 
+import org.apache.calcite.sql.parser.SqlParseException;
 import org.dbsp.sqlCompiler.CompilerMain;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
@@ -12,6 +13,7 @@ import org.junit.Test;
 import java.io.File;
 import java.io.IOException;
 import java.sql.SQLException;
+import java.util.List;
 
 /** Parser tests that are expected to fail. */
 public class NegativeParserTests extends BaseSQLTests {
@@ -45,19 +47,19 @@ public class NegativeParserTests extends BaseSQLTests {
     @Test
     public void testTableProperties() {
         String ddl = "CREATE TABLE T(T INT) WITH ( 5 )";
-        this.statementsFailingInCompilation(ddl, "Error parsing SQL: Encountered \"5\" at");
+        this.statementsFailingInCompilation(ddl, "Error parsing SQL: Encountered \"5\".\n");
 
         // properties need to be SQL strings
         ddl = "CREATE TABLE T(T INT) WITH ( a = b )";
-        this.statementsFailingInCompilation(ddl, "Error parsing SQL: Encountered \"a\" at");
+        this.statementsFailingInCompilation(ddl, "Error parsing SQL: Encountered \"a\".\n");
 
         // properties need to be SQL strings
         ddl = "CREATE TABLE T(T INT) WITH ( NULL = 'NULL' )";
-        this.statementsFailingInCompilation(ddl, "Error parsing SQL: Encountered \"NULL\" at");
+        this.statementsFailingInCompilation(ddl, "Error parsing SQL: Encountered \"NULL\".\n");
 
         // properties cannot be an empty list
         ddl = "CREATE TABLE T(T INT) WITH ( )";
-        this.statementsFailingInCompilation(ddl, "Error parsing SQL: Encountered \")\" at");
+        this.statementsFailingInCompilation(ddl, "Error parsing SQL: Encountered \")\".\n");
     }
 
     @Test
@@ -77,6 +79,28 @@ public class NegativeParserTests extends BaseSQLTests {
                     id BIGINT DEFAULT NULL DEFAULT 1
                 );""";
         this.statementsFailingInCompilation(ddl,  "Column 'id' already has a default value");
+    }
+
+    @Test
+    public void defaultValueErrorPosition() {
+        // The error points at the literal in the program, and is reported once
+        String ddl = """
+                CREATE TABLE T (
+                    a DOUBLE DEFAULT 1e400
+                );""";
+        this.statementsFailingInCompilation(ddl,
+                "(no input file):2:22: error: Compilation error: Numeric literal '1E400' out of range\n");
+    }
+
+    @Test
+    public void latenessErrorPosition() {
+        // The error points at the lateness expression in the program
+        String ddl = """
+                CREATE TABLE T (
+                    ts TIMESTAMP LATENESS INTERVAL 1e400 SECONDS
+                );""";
+        this.statementsFailingInCompilation(ddl,
+                "(no input file):2:27: error: Compilation error: Numeric literal '1E400' out of range\n");
     }
 
     @Test
@@ -165,7 +189,7 @@ public class NegativeParserTests extends BaseSQLTests {
                   a +
                   nosuch;
                 CREATE VIEW V AS SELECT f(x) FROM T;""",
-                "(no input file):4:3: error");
+                "(no input file):4:3: error: Compilation error: Column 'nosuch' not found in any table\n");
     }
 
     @Test
@@ -176,7 +200,8 @@ public class NegativeParserTests extends BaseSQLTests {
         Assert.assertEquals(1, messages.errorCount());
         CompilerMessages.Message msg = messages.getMessage(0);
         Assert.assertFalse(msg.warning);
-        Assert.assertEquals("Non-query expression encountered in illegal context", msg.message);
+        // The message continues with the tokens that the parser expected
+        Assert.assertTrue(msg.message, msg.message.startsWith("Encountered \"not SQL\"."));
 
         file = createInputScript("CREATE VIEW V AS SELECT * FROM T;");
         messages = CompilerMain.execute("--noRust", file.getPath());
@@ -274,5 +299,46 @@ public class NegativeParserTests extends BaseSQLTests {
                 CREATE TABLE T(x INT);
                 CREATE VIEW V AS SELECT current_date FROM T;""",
                 "Function 'CURRENT_DATE' is not supported; use CAST(NOW() AS DATE) instead.");
+    }
+
+    @Test
+    public void distinctOnWithoutOrderBy() {
+        this.statementsFailingInCompilation("""
+                CREATE TABLE raw(id INT, ver INT, v INT);
+                CREATE VIEW v AS SELECT DISTINCT ON (id) id, ver, v FROM raw;""",
+                "SELECT DISTINCT ON requires an ORDER BY clause");
+    }
+
+    @Test
+    public void distinctOnOrderByMismatch() {
+        // The keys are the first ORDER BY expressions, but in another order
+        this.statementsFailingInCompilation("""
+                CREATE TABLE raw(id INT, ver INT, v INT);
+                CREATE VIEW v AS SELECT DISTINCT ON (id, ver) id, ver, v FROM raw ORDER BY ver, id, v;""",
+                "2:76: error: Compilation error: The DISTINCT ON expressions must be the first ORDER BY expressions, " +
+                        "written the same way and in the same order");
+        // An ORDER BY position does not match a column name
+        this.statementsFailingInCompilation("""
+                CREATE TABLE raw(id INT, ver INT, v INT);
+                CREATE VIEW v AS SELECT DISTINCT ON (id) id, ver, v FROM raw ORDER BY 1, 2;""",
+                "2:71: error: Compilation error: The DISTINCT ON expressions must be the first ORDER BY expressions, " +
+                        "written the same way and in the same order");
+    }
+
+    /** A StackOverflowError gets its own message, also as the cause of a parse error,
+     * which then has no position */
+    @Test
+    public void stackOverflowMessage() {
+        CompilerMessages parse = new CompilerMessages(this.testCompiler());
+        parse.reportError(new SqlParseException(null, null, null, null, new StackOverflowError()));
+        CompilerMessages other = new CompilerMessages(this.testCompiler());
+        other.reportError(new RuntimeException(new StackOverflowError()));
+        for (CompilerMessages messages : List.of(parse, other)) {
+            CompilerMessages.Message message = messages.getMessage(0);
+            Assert.assertEquals("Stack overflow", message.errorType);
+            Assert.assertEquals("The compiler ran out of stack space. This happens when a query is " +
+                    "nested too deeply. Simplify the query, for example by splitting it into several views.",
+                    message.message);
+        }
     }
 }

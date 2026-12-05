@@ -35,11 +35,6 @@ columnDecl
   :   column generalType
 ```
 
-<!--
-  TODO: interning is broken, restore this if it's supported
-  :   column generalType [ INTERNED ]
--->
-
 ## Creating user-defined types
 
 ```
@@ -62,7 +57,7 @@ See [user-defined types](types.md#user-defined-types)
 ```
 createTableStatement
   :   CREATE TABLE name
-      '(' tableElement [, tableElement ]* ')'
+      '(' tableElement [, tableElement ]* [ , ] ')'
       [ 'WITH' keyValueList ]
 
 tableElement
@@ -90,10 +85,7 @@ keyValue
   : stringLiteral '=' stringLiteral
 ```
 
-<!--
- TODO: Removed INTERNED from columnConstraint, add when supported
-    |   INTERNED
--->
+The list of `tableElement`s may end with a comma.
 
 Columns that are part of a `PRIMARY KEY` cannot have nullable types.
 
@@ -175,7 +167,10 @@ WITH (
 For the available metadata properties that can be extracted, see the
 documentation for each connector.  One property, `is_delete`, is reported by any
 input connector configured with
-[soft deletes](/connectors#soft-deletes).
+[soft deletes](/connectors#soft-deletes).  A request to the
+[HTTP input connector](/connectors/sources/http#connector-metadata) can
+attach any properties to its records through the `connector_metadata` query
+parameter.
 
 #### Materialized tables
 
@@ -186,22 +181,6 @@ adding a primary key constraint to the table, a user
 instructs Feldera to also maintain the complete contents of the table.
 Such materialized tables can be browsed and queried at runtime.
 See [Materialized Tables and Views](materialized.md) for more details.
-
-<!--
-#### Interned strings
-
-The `INTERNED` annotation can be added to a column with type `VARCHAR`
-or `CHAR` (and other equivalent type aliases, such as `STRING` and
-`TEXT`), and is a hint to the compiler to use an interned
-implementation for these strings (currently this annotation is ignored
-on other column types).  Interned strings keep a single copy of each
-string and replace such strings with a cryptographic hash function of
-the string value.  This works well if strings are only used for
-equality comparisons; when interned strings participate in other
-computations, or before being emitted to the output, they are
-converted back to their original values.
-
--->
 
 #### Append-only tables
 
@@ -236,10 +215,11 @@ currently only the Delta table and Iceberg connectors can take
 advantage of this feature.
 
 Note: The simplest way to exclude unused columns is to omit them from
-the Feldera SQL table declaration. The connector never reads columns
-that aren't declared in the SQL schema. Additionally, the SQL compiler
-emits warnings for declared but unused columns—use these as a guide to
-optimize your schema.
+the Feldera SQL table declaration. A connector may still read an
+undeclared column that its own configuration names, such as the Delta
+connector's `filter`; that connector's documentation gives the exact
+rule. Additionally, the SQL compiler emits warnings for declared but
+unused columns—use these as a guide to optimize your schema.
 
 Why not always skip unused columns?  When a table is materialized, the
 pipeline stores internally the contents of the table ingested so far.
@@ -354,7 +334,7 @@ values
   :   { VALUES | VALUE } expression [, expression ]*
 
 select
-  :   SELECT [ hintComment ] [ ALL | DISTINCT [ ON '(' expression [ ',' expression ]* ')' ] ] { * | projectItem [, projectItem ]* }
+  :   SELECT [ hintComment ] [ ALL | DISTINCT [ ON '(' expression [ ',' expression ]* ')' ] ] { * | projectItem [, projectItem ]* [ , ] }
       FROM tableExpression
       [ WHERE booleanExpression ]
       [ GROUP BY { ALL | [ ALL | DISTINCT ] { groupItem [, groupItem ]* } } ]
@@ -362,11 +342,27 @@ select
       [ QUALIFY booleanExpression ]
 ```
 
-`DISTINCT ON` allows you to eliminate duplicate rows based on
-specified expressions, keeping the first row in each group as
-determined by the `ORDER BY` clause. When using `DISTINCT ON`, the
-expressions in the `DISTINCT ON` clause must match a prefix of the
-`ORDER BY` clause.
+The list of `projectItem`s may end with a comma.
+
+`DISTINCT ON` is a PostgreSQL extension of the SQL standard.  It
+allows you to eliminate duplicate rows based on specified expressions,
+keeping the first row in each group as determined by the `ORDER BY`
+clause. When using `DISTINCT ON`, the query must have an `ORDER BY`
+clause, and the expressions in the `DISTINCT ON` clause must be the
+first expressions of the `ORDER BY` clause, in the same order.  If two
+or more rows of a group are first in this order, the query keeps only
+one of them.  For example, the following query keeps the latest
+version of each `id`:
+
+```sql
+SELECT DISTINCT ON (id) id, ver, v FROM raw ORDER BY id, ver DESC;
+```
+
+The position of `NULL` values in the [order](#order) decides which
+row is kept.  In the query above, a row whose `ver` is `NULL` is kept
+only when every row with the same `id` has a `NULL` `ver`.  With
+`ORDER BY id, ver DESC NULLS FIRST`, the query keeps a row whose `ver`
+is `NULL` whenever its `id` has one.
 
 `GROUP BY ALL` without any groupItem specified groups by every
 expression in the `SELECT` clause that is not an aggregate function.
@@ -395,7 +391,7 @@ groupItem:
 
 selectWithoutFrom
   :   SELECT [ ALL | DISTINCT ]
-          { * | projectItem [, projectItem ]* }
+          { * | projectItem [, projectItem ]* [ , ] }
 
 selectWithExclude
   :   SELECT [ tableName '.' ] '*' [ ( 'EXCLUDE' | 'EXCEPT' ) parensColumnList ]
@@ -410,6 +406,11 @@ selectWithReplace
 orderItem
   :   expression [ ASC | DESC ] [ NULLS FIRST | NULLS LAST ]
 ```
+
+Without `NULLS FIRST` or `NULLS LAST`, `NULL` values sort before all
+other values in ascending order (`ASC`), and after all other values in
+descending order (`DESC`).  This also applies to the `ORDER BY` of a
+window.
 
 `ORDER BY ALL` will order on all expressions of the `SELECT`
 statement, in the order they appear.  E.g., `SELECT x, y FROM t ORDER
@@ -620,12 +621,18 @@ A scalar sub-query is a sub-query used as an expression. If the
 sub-query returns no rows, the value is `NULL`; if it returns more
 than one row, it is an error.
 
-`IN`, `EXISTS`, and scalar sub-queries can occur in any place where an
-expression can occur (such as the `SELECT` clause, `WHERE` clause,
-`ON` clause of a `JOIN`, or as an argument to an aggregate function).
+`IN`, `EXISTS`, and `UNIQUE` sub-queries, quantified comparisons
+(`value <OP> ANY (query)`, and the same with `SOME` or `ALL`), and
+scalar sub-queries can occur in any place where an expression can
+occur (such as the `SELECT` clause, `WHERE` clause, `ON` clause of a
+`JOIN`, or as an argument to an aggregate function).  The [comparison
+operations](comparisons.md#any) describe the results of quantified
+comparisons and `UNIQUE`.  `IN` and quantified comparisons [reject
+`ROW` values](comparisons.md#comparing-row-values) on the left, such
+as `(a, b) IN (SELECT x, y FROM t)`.
 
-An `IN`, `EXISTS`, or scalar sub-query may be correlated; that is,
-it may refer to tables in the `FROM` clause of an enclosing query.
+All these sub-queries and `ARRAY` sub-queries may be correlated; that
+is, they may refer to tables in the `FROM` clause of an enclosing query.
 
 `GROUP BY DISTINCT` removes duplicate grouping sets (for example,
 `GROUP BY DISTINCT GROUPING SETS ((a), (a, b), (a))` is equivalent to
@@ -711,6 +718,14 @@ windowRange
 Where `agg` is a window aggregate function as described in the [section
 on aggregation](aggregates.md#window-aggregate-functions).
 
+Window aggregates generally do not support `DISTINCT` qualifiers, e.g.:
+`SELECT COUNT(DISTINCT x) OVER (PARTITION BY p ORDER BY ts RANGE BETWEEN
+INTERVAL 1 HOUR PRECEDING AND CURRENT ROW)` is rejected.
+However, for the following aggregate functions the result is the same with or
+without the `DISTINCT` qualifier, and thus the compiler accepts them
+in even in a window with `DISTINCT`: `MIN`, `MAX`, `BIT_AND`, `BIT_OR`, `EVERY`,
+`SOME`, `BOOL_AND`, `BOOL_OR`, `LOGICAL_AND`, and `LOGICAL_OR`.
+
 Currently we require window ranges to have constant values.  This
 precludes ranges such as `INTERVAL 1 YEAR`, which have variable sizes.
 The window bounds must be non-negative constant values.
@@ -768,6 +783,39 @@ Here is an example:
 SELECT ARRAY_EXISTS(ARRAY[1, -12, 3], x -> x > 0)
 ```
 
+The body of a lambda expression can refer to its parameters, to the
+parameters of the lambda expressions that contain it, and to the
+columns of the queries that contain it:
+
+```sql
+SELECT TRANSFORM(T.a, e -> e + T.x) FROM T
+```
+
+A lambda expression in a subquery can refer to the columns of the
+enclosing queries:
+
+```sql
+SELECT T.x, (SELECT COUNT(*) FROM S WHERE ARRAY_EXISTS(S.b, e -> e = T.x)) FROM T
+```
+
+A lambda parameter hides a column with the same name.  To refer to
+the column, use a qualified name, such as `T.x` in `x -> x * T.x`.
+
+The body of a lambda expression cannot contain:
+
+- a subquery
+- an aggregate function, such as `SUM`
+- a [grouping function](#grouping-functions), such as `GROUPING`
+- a window aggregate, which uses `OVER`
+
+An aggregate function can compute an argument of a higher-order
+function, as in `TRANSFORM(ARRAY_AGG(x), e -> e * 2)`.
+
+In an `ORDER BY` clause, the body of a lambda expression can refer
+only to lambda parameters.  To use a column, give it as an argument
+of the higher-order function, as in `ORDER BY ARRAY_EXISTS(T.a, e -> e = 2)`.
+See [CALCITE-7941](https://issues.apache.org/jira/browse/CALCITE-7941).
+
 ## Setting options
 
 ```
@@ -817,16 +865,55 @@ generate code using the new feature of "star joins", which are a
 simple form of multi-joins.  We expect that option will be removed in
 the near future.
 
-`FELDERA_FLAT_VARIANT` if set to `ON`, the pipeline uses a new, faster
-runtime representation for values of type
-[`VARIANT`](/sql/json/#the-variant-type): a flat, contiguous buffer instead of
-a tree of nested allocations, which speeds up parsing JSON into
-`VARIANT` values and most `VARIANT` operations.  This option is
-currently experimental; the plan is to make the new representation the
-default in a future release.  The storage formats of the two
-representations are not compatible: changing the option modifies the
-circuit and therefore forces the pipeline to rebuild its state from
-scratch, so switching back and forth is not recommended.
+`FELDERA_DISABLE_OPTIMIZATIONS` is a string containing a comma-separated list
+of compiler passes.  The compiler does not run the passes in the list.
+Use this option to work around a compiler bug, or to find which
+optimization causes a problem.  Example:
+`SET FELDERA_DISABLE_OPTIMIZATIONS = 'FuseExpensiveMaps,RemoveUselessLeftJoins';`.
+The names are case-sensitive.  For a name that is not the name of a
+compiler pass, the compiler gives a warning with the list of all the
+pass names.
+
+:::warning
+Incorrect use of this option can produce unexpected results.  The
+compiler does not check if a pass in the list is necessary: without a
+necessary pass, the compilation can fail, or the pipeline can compute
+incorrect results.  The names and the order of the compiler passes
+are not stable: a new release can change, remove, or reorder them
+without notice.  After a change of this option, the pipeline can fail
+to restart from a checkpoint, or it may need to
+[bootstrap](/pipelines/modifying#bootstrapping).
+:::
+
+If `FELDERA_FLAT_VARIANT` is set to `OFF`, the pipeline reverts to the
+previous runtime representation for values of type
+[`VARIANT`](/sql/json/#the-variant-type).
+The previous representation will be
+removed in a future release.  A user-defined
+function that takes or returns a `VARIANT` must be written against the
+representation the option selects; see
+[`feldera_sqllib::SqlVariant`](/sql/udf).
+
+The storage formats of the two representations are not compatible.
+A pipeline that starts with the other representation does not find its
+checkpointed state; it reports the tables and views this affects and waits
+for approval before rebuilding them.
+
+To continue running a pipeline created with the legacy format
+from an old checkpoint, add the setting `SET FELDERA_FLAT_VARIANT = OFF;`
+to the SQL program before restarting.  This will enable the program to correctly
+read the old checkpoint representation.  Add it before the pipeline runs with
+the new representation: once the pipeline checkpoints, the old checkpoint is
+superseded, and setting the option no longer recovers that state.
+
+
+`FELDERA_LAZY_UPSERT` if set to `ON`, the pipeline uses an optimized
+implementation for tables with a primary key.  This implementation
+does not support partial updates (JSON
+[`update` events](/formats/json#the-insertdelete-format)).  Do not
+enable this option if you need partial updates.  The default is `OFF`.
+A change of this option can make the pipeline re-ingest its input data
+(see [Bootstrapping](/pipelines/modifying#bootstrapping)).
 
 `FELDERA_WINDOW_SHARING_THRESHOLD` how windows formed by temporal
 filters share inputs.  Two temporal filters that share an input keep
@@ -850,7 +937,7 @@ only when it is written as a [quoted identifier](identifiers.md), as in
 | F | `FETCH`, `FOREIGN`, `FRIDAY`, `FROM`, `FULL` |
 | G | `GROUP`, `GROUPING` |
 | H | `HAVING` |
-| I | `IN`, `INDEX`, `INNER`, `INSERT`, `INTERNED`, `INTERSECT`, `INTERVAL`, `INTO` |
+| I | `IN`, `INDEX`, `INNER`, `INSERT`, `INTERSECT`, `INTERVAL`, `INTO` |
 | J | `JOIN` |
 | L | `LATENESS`, `LATERAL`, `LEFT`, `LIMIT` |
 | M | `MATCH_CONDITION`, `MATCH_RECOGNIZE`, `MATERIALIZED`, `MEASURE`, `MERGE`, `MINUS`, `MONDAY` |

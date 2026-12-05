@@ -3,6 +3,9 @@
 Feldera can output a stream of changes to a SQL table or view to a Kafka topic.
 
 The Kafka output connector supports [fault tolerance](/pipelines/fault-tolerance).
+[Delivery, retries, and backpressure](#delivery-retries-and-backpressure)
+describes what the connector does when the broker is slow or down, what it
+reports, and the [metrics](#output-metrics) it exports.
 
 ## Kafka Output Connector Configuration
 
@@ -12,7 +15,7 @@ The Kafka output connector supports [fault tolerance](/pipelines/fault-tolerance
 | `bootstrap.servers` (required) | string           |         | A comma separated list of Kafka brokers to connect to. |
 | `headers`                      | array of objects |         | Kafka headers to be added to each message produced by this connector. A header specifies a key and, optionally, a value. The value must be a string or an array of bytes, e.g., `[{"key": "key1", "value": "val1"}, {"key": "key2", "value": [1,2,3,4,5]}, {"key": "key3"}]`|
 | `log_level`                    | string           |         | The log level for the Kafka client. |
-| `initialization_timeout_secs`  | seconds          | 60      | Maximum timeout in seconds to wait for the connector to connect to a Kafka broker. |
+| `initialization_timeout` | duration | `60s` | Maximum time to wait for the connector to connect to a Kafka broker, for example `60s`. Replaces the deprecated `initialization_timeout_secs`. |
 | `kafka_service`                | string           |         | If specified, this service is used to provide defaults for the Kafka options. |
 | `region`                       | string           |         | The AWS region to use while connecting to AWS Managed Streaming for Kafka (MSK). |
 | `fault_tolerance`              | object           |         | librdkafka options the connector uses when the pipeline runs with [exactly-once fault tolerance](/pipelines/fault-tolerance). See [Fault tolerance options](#fault-tolerance-options). |
@@ -36,12 +39,243 @@ adds librdkafka settings for those two clients:
 fault tolerance model does. Omitting `fault_tolerance` leaves the consumer and
 producer with the connector's other Kafka options and the librdkafka defaults.
 
+The connector leaves producer batching (`batch.size`, `batch.num.messages` and
+`linger.ms`) at the librdkafka defaults, and you can tune it in
+`producer_options`. It sets `acks`, `enable.idempotence`, `retries` and
+`socket.nagle.disable` itself, and rejects other values for them.
+
 ```json
 "fault_tolerance": {
   "consumer_options": {"fetch.max.bytes": "10485760"},
   "producer_options": {"compression.type": "lz4"}
 }
 ```
+
+### Message keys with exactly-once fault tolerance
+
+To discard duplicate output after a restart, an exactly-once connector
+records a position in every message, and on startup reads the last message
+in each partition. Where the position goes depends on whether the format
+supplies a message key:
+
+- **No key** (for example, JSON with `insert_delete`): the position is the
+  message key, and messages are spread across partitions in turn.
+- **A key** (for example, JSON `debezium`, or JSON or Avro with `key_fields`):
+  the format's key is the message key, and the position is in a header named
+  `__feldera_position`, ahead of any other headers. Kafka assigns the
+  partition from the key, so all messages with the same key go to the same
+  partition in order, and consumers can share a topic's partitions.
+  `__feldera_position` is reserved; consumers can ignore it.
+
+A message with a key but no value (a tombstone) is not supported in this
+mode, because compaction eventually removes tombstones, and recovery would
+then read an older position and write committed output again. The Avro
+`confluent_jdbc` format and the JSON `redis` format write deletions as
+tombstones, so with exactly-once fault tolerance their deletions are reported
+as errors and not written. Use a format that writes a deletion with a value,
+such as `debezium`, or at-least-once fault tolerance. Other formats are safe
+on compacted topics.
+
+The JSON `debezium` format with an `index` writes each deletion as a `d` event
+with a value, and then a tombstone. With exactly-once fault tolerance, set
+`"tombstones_on_delete": false` in its format configuration. Otherwise the
+connector writes the `d` events and reports an error for each tombstone. See
+[the Debezium format](/formats/json#the-debezium-format).
+
+## Delivery, retries, and backpressure
+
+For pipelines without exactly-once fault tolerance, the connector defaults
+`message.timeout.ms` to `0`: temporary broker failures are retried without a
+delivery deadline. When the producer queue fills, the connector waits for room.
+The controller's output queue then fills to `max_queued_records`, and the
+pipeline stops advancing until the sink catches up. Configure
+`queue.buffering.max.messages` and `queue.buffering.max.kbytes` to bound the
+producer queue; the byte limit takes priority. These bounds apply per connector.
+
+At the end of each output batch, the connector waits until Kafka acknowledges
+or fails every record that it sent. Thus, a checkpoint never covers records
+that are only in the producer queue. While the broker is unreachable, this
+wait stops the sink, and output backs up as described above.
+
+To restore the former five-minute delivery deadline, add either
+`"message.timeout.ms": "300000"` or `"delivery.timeout.ms": "300000"` to the
+transport's `config` object. The two names are aliases; configure only one.
+An explicit finite timeout or retry count can cause undelivered records to be
+dropped. Permanent errors, such as a rejected oversized message, can also lose
+records, even if a checkpoint covers them. The connector reports these losses
+as errors. Shutdown does not
+guarantee delivery of records still in the non-fault-tolerant producer queue.
+
+The connector reports unhealthy when a pending message has waited at least
+10 seconds for delivery and no delivery completed in the last 10 seconds, or
+when a delivery fails. A slow broker that keeps acknowledging is not a stall,
+however long its queue. This check also runs on a quiet connector with spare
+queue capacity and when statistics are disabled. Records purged from the
+producer queue when the pipeline stops count as delivery errors in the
+metrics but are not reported as connector errors.
+Enqueuing another message does not establish recovery. A successful delivery
+restores healthy status only if no other message is overdue and the producer
+has no fatal error. After a fatal error, fix the underlying broker or
+configuration problem and restart the pipeline. Broker connection failures
+during an outage are logged as warnings. They are not counted as connector
+errors, because the queued records are retained.
+
+These delivery defaults and health rules apply to the non-fault-tolerant sink.
+The exactly-once sink uses Kafka transactions, described next.
+
+### Exactly-once delivery and recovery
+
+With [exactly-once fault tolerance](/pipelines/fault-tolerance), the connector
+writes each step's output in one Kafka transaction and commits it at the end
+of the step. The producer retries deliveries without a retry limit. A
+transaction that stays open longer than `transaction.timeout.ms` (60 seconds
+by default) fails on the broker side.
+
+The connector keeps a copy of every record of the open transaction until the
+commit succeeds, because a transaction cannot be retried as it is: librdkafka
+fails a transaction at its first failed delivery, and the broker aborts a
+transaction older than `transaction.max.timeout.ms` (15 minutes by default).
+When a delivery fails or the commit reports that the transaction must be
+aborted, the connector aborts it, begins a new one, sends the kept records
+again, and commits. It repeats this, with a growing backoff of up to 10
+seconds, until the commit succeeds or the pipeline shuts down. When only the
+commit call times out, the connector calls commit again and does not send the
+records again. Aborted attempts stay invisible to consumers that read with
+`isolation.level=read_committed`, so successfully committed records appear
+once.
+
+A record that the client refuses for its own sake, such as one larger than
+`message.max.bytes`, is dropped and reported as a connector error, including
+when a replay first discovers the refusal. Other records in the transaction
+can still commit. A refusal by the broker, for example a batch larger than the
+topic's `max.message.bytes`, fails every record of the batch, so the connector
+cannot single out a record and drops nothing: it aborts and replays as after
+any other failure. When three aborts in a row, over at least five seconds,
+fail for a reason other than a delivery timeout, the connector reports a
+connector error once per transaction that names the reason, and keeps
+retrying. Besides a refused batch, this covers a revoked topic permission, a
+deleted topic, and a transaction whose output takes longer than
+`transaction.timeout.ms` to send and commit. For large steps, such as the
+first output after a snapshot, raise that option in the producer options, up
+to the broker's `transaction.max.timeout.ms`.
+
+The kept records live in memory up to 64 MiB per connector and spill to an
+unnamed temporary file above that. The file is in the pipeline's storage
+directory when the pipeline has one on the local file system, and in the
+system temporary directory otherwise. It holds the output of the open
+transaction beyond the first 64 MiB, so plan for free space equal to the
+largest transaction's output, for example the first output after a snapshot
+or a backfill. The file goes away at commit. An I/O error on that file is
+fatal for the connector. A record refused by the client, such as an oversized
+message, is reported once and is not kept.
+
+The connector reports unhealthy while it retries, aborts, or replays, and
+while a push waits for room in a full producer queue for more than 5 seconds.
+It reports healthy again after the next successful commit.
+
+A fatal producer error, or a transaction error whose recovery action is unknown,
+is reported as a fatal connector error. One example is a fenced producer.
+Kafka fences a transactional producer when another producer starts with the
+same `transactional.id` (here the topic name): the broker then refuses all
+further writes from the older producer, so that only one instance can commit.
+The connector stops the pipeline's output thread and holds it until the
+pipeline is stopped: it never recreates a fenced producer,
+because that could fence the instance that owns the topic now. A broker can
+also fence a producer after its transaction expires during a long outage;
+that case requires a pipeline restart too. Fix the broker
+or deployment problem and restart the pipeline. On restart the connector reads
+the last committed position from the topic and skips the transactions that
+were already committed.
+
+Commit and abort calls wait at most 10 seconds at a time. Shutdown is checked
+between calls, during retry backoff, and before each record sent during replay.
+The replay spool is retained until commit or connector teardown.
+
+### Output metrics
+
+The pipeline's `/metrics` endpoint exports the following metrics per output
+endpoint, for both sinks. Queue gauges and broker request counters refresh every
+`statistics.interval.ms`, which defaults to 10 seconds. With that option set to
+`0`, those statistics are disabled and the corresponding metrics stay at their
+initial zero values. Delivery counters and health checks remain active. The
+full-queue wait counter updates during retries and when a wait ends, including
+cancellation; its refresh delay is at most the retry polling interval (5 seconds).
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `kafka_output_queue_messages` | gauge | Messages in the producer queue. |
+| `kafka_output_queue_bytes` | gauge | Bytes in the producer queue. |
+| `kafka_output_queue_max_messages` | gauge | Configured message limit; zero means no message-count limit. |
+| `kafka_output_queue_max_bytes` | gauge | Configured byte limit. |
+| `kafka_output_produce_retries_total` | counter | Broker request retries, including metadata requests as well as produce requests. |
+| `kafka_output_request_timeouts_total` | counter | Broker requests that timed out. |
+| `kafka_output_delivered_messages_total` | counter | Successful delivery reports from librdkafka, according to the configured acknowledgement policy. |
+| `kafka_output_delivery_errors_total` | counter | Failed asynchronous deliveries. |
+| `kafka_output_queue_full_wait_seconds_total` | counter | Time spent waiting for producer queue space. |
+
+The exactly-once sink exports the same metrics, plus:
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `kafka_output_transaction_aborts_total` | counter | Transactions aborted and sent again after a delivery failure. |
+| `kafka_output_commit_retries_total` | counter | Commits repeated after a retriable error or a timeout. |
+| `kafka_output_replay_spool_bytes` | gauge | Bytes of the open transaction kept for replay, in memory and on disk. |
+
+## Distributed connectors
+
+In a multihost pipeline, the connector normally runs on one host, which writes
+all of its output.  To spread the work of writing across the hosts, set the
+generic [`distributed`](/connectors#distributed) attribute to `true`.  Then
+the connector runs on every host, and each host writes the part of the output
+on its own workers.
+
+A distributed Kafka output connector must read an
+[index](/connectors/unique_keys) of its view.  The pipeline divides the
+output among the hosts by the index key, so all of the updates to one key
+come from one host, in order.  Without an index, two hosts could write
+updates to one key in the wrong order.
+
+```json
+{
+  "transport": {
+    "name": "kafka_output",
+    "config": {
+      "bootstrap.servers": "localhost:9092",
+      "topic": "big_view"
+    }
+  },
+  "format": {
+    "name": "json",
+    "config": {
+      "update_format": "debezium"
+    }
+  },
+  "index": "big_view_idx",
+  "distributed": true
+}
+```
+
+A distributed Kafka output connector has these limits:
+
+- It must have an `index`, and it must not have a `postprocessor`, which
+  could change the message key.  Otherwise, `distributed` has no effect, and
+  the connector runs on one host.
+- Each host has its own producer.  Messages from different hosts go into a
+  partition in no specific order.  Only the order of the updates to one key
+  is kept.
+- If the format writes no message key, such as Avro with `key_mode` set to
+  `none`, Kafka spreads the messages over the partitions, so it does not
+  keep the order of the updates to one key.  This is also true for a
+  connector that is not distributed.
+- To keep the order of the messages from one host after the producer
+  retries a send, set `enable.idempotence` to `true`.  This also applies to a
+  connector that is not distributed.
+- Multihost pipelines do not support exactly-once fault tolerance, so a
+  distributed connector does not use Kafka transactions.
+- It needs a coordinator and pipeline hosts from the same Feldera release or
+  later.  If the coordinator or any host is older, the connector runs on one
+  host.
+- In a single-host pipeline, `distributed` has no effect.
 
 ## Example usage
 

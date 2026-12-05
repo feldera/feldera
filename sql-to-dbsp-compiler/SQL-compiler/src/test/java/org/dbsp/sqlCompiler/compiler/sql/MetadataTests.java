@@ -6,6 +6,10 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.dbsp.sqlCompiler.CompilerMain;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
+import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceLazyMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
+import org.dbsp.sqlCompiler.circuit.operator.IInputMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IInputOperator;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
@@ -18,10 +22,14 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateTableStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.DeclareViewStatement;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.TestSerialize;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
+import org.dbsp.util.HashString;
+import org.dbsp.util.Linq;
 import org.dbsp.util.NullPrintStream;
 import org.dbsp.util.Utilities;
 import org.junit.Assert;
@@ -40,8 +48,14 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /** Tests about table and view metadata */
@@ -237,6 +251,55 @@ public class MetadataTests extends BaseSQLTests {
     }
 
     @Test
+    public void dateDefaultsOutsideTheSupportedYearRange() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE t(
+                    zero_year DATE DEFAULT CAST('0000-01-01' AS DATE),
+                    negative_year DATE DEFAULT CAST('-0001-01-01' AS DATE),
+                    expanded_year DATE DEFAULT CAST('+10000-01-01' AS DATE),
+                    first_date DATE DEFAULT CAST('0001-01-01' AS DATE),
+                    last_date DATE DEFAULT CAST('9999-12-31' AS DATE));
+                CREATE VIEW v AS SELECT * FROM t;""");
+        compiler.getFinalCircuit(true);
+        Assert.assertEquals(0, compiler.messages.errorCount());
+        Assert.assertEquals(3, compiler.messages.warningCount());
+        for (String value : List.of("0000-01-01", "-0001-01-01", "+10000-01-01")) {
+            TestUtil.assertMessagesContain(compiler.messages,
+                    "Suspicious argument: String '" + value + "' cannot be interpreted as a DATE");
+        }
+    }
+
+    @Test
+    public void testLongLineSnippets() {
+        // Lines of 343 and 347 characters; column 'y' starts at column 180 of line 1
+        String pad = "/* " + "x".repeat(150) + " */";
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation(
+                pad + " CREATE TABLE T(x INT, y INT); " + pad + "\n" +
+                pad + " CREATE VIEW V AS SELECT x FROM T; " + pad);
+        compiler.getFinalCircuit(true);
+        // Both lines show columns 80 to 284: 100 characters before the range and 100 after it
+        TestUtil.assertMessagesContain(compiler,
+                "    1|..." + "x".repeat(74) + " */ CREATE TABLE T(x INT, y INT); /* " + "x".repeat(94) + "...\n" +
+                " ".repeat(109) + "^^^^^\n" +
+                "    2|..." + "x".repeat(74) + " */ CREATE VIEW V AS SELECT x FROM T; /* " + "x".repeat(90) + "...\n");
+
+        // The SUM call is 242 characters long
+        compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation(
+                "CREATE TABLE T(g INT, d DOUBLE); CREATE VIEW V AS SELECT g, SUM(" +
+                "d + ".repeat(59) + "d) FROM T GROUP BY g;");
+        compiler.getFinalCircuit(true);
+        // The range starts at column 61, so the line shows its first 260 characters:
+        // the 60 before the range, 100 of the range, and 100 after them
+        TestUtil.assertMessagesContain(compiler,
+                "    1|CREATE TABLE T(g INT, d DOUBLE); CREATE VIEW V AS SELECT g, SUM(" +
+                "d + ".repeat(49) + "...\n" +
+                " ".repeat(66) + "^".repeat(100) + "\n");
+    }
+
+    @Test
     public void testFormatWarnings() {
         String sql = "CREATE TABLE T(d DATE);\n" +
                 "CREATE VIEW V AS SELECT FORMAT_DATE(DATE '2020-10-10', '%Y-%m');";
@@ -252,7 +315,7 @@ public class MetadataTests extends BaseSQLTests {
         TestUtil.assertMessagesContain(compiler, """
                 Format argument does not look like a format string.
                     1|CREATE VIEW V AS SELECT PARSE_TIMESTAMP(10, '%s');
-                                                              ^^""");
+                                              ^^^^^^^^^^^^^^^^^^^^^^^^^""");
 
         compiler = this.chattyCompiler();
         compiler.submitStatementsForCompilation("CREATE VIEW V AS SELECT PARSE_TIMESTAMP('10', '%s');");
@@ -332,6 +395,12 @@ public class MetadataTests extends BaseSQLTests {
                     }
                   }
                 }""", str);
+    }
+
+    /** Whether the generated Rust embeds a table or view's 'connectors' property.
+     * Matches the quoted JSON key, since the code also imports the static_connectors crate. */
+    static boolean embedsConnectorsProperty(String rust) {
+        return rust.contains("\"" + CreateTableStatement.CONNECTORS + "\"");
     }
 
     @Test
@@ -419,7 +488,7 @@ public class MetadataTests extends BaseSQLTests {
         File file = createInputScript(sql);
         CompilerMain.execute("-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
         String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
-        Assert.assertFalse(rust.contains(CreateTableStatement.CONNECTORS));
+        Assert.assertFalse(embedsConnectorsProperty(rust));
     }
 
     @Test
@@ -443,7 +512,7 @@ public class MetadataTests extends BaseSQLTests {
         File file = createInputScript(sql);
         CompilerMain.execute("-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
         String rust = Utilities.readFile(BaseSQLTests.TEST_FILE_PATH);
-        Assert.assertFalse(rust.contains(CreateTableStatement.CONNECTORS));
+        Assert.assertFalse(embedsConnectorsProperty(rust));
     }
 
     @Test
@@ -536,10 +605,12 @@ public class MetadataTests extends BaseSQLTests {
                               "name" : "t",
                               "nullable" : false,
                               "precision" : -1,
-                              "type" : "VARCHAR"
+                              "type" : "VARCHAR",
+                              "case_sensitive" : false
                             } ],
                             "nullable" : true
-                          }
+                          },
+                          "case_sensitive" : false
                         } ],
                         "nullable" : true
                       },
@@ -554,6 +625,182 @@ public class MetadataTests extends BaseSQLTests {
     public void testValidateSkip() {
         this.statementsFailingInCompilation("CREATE TABLE T(x INT) with ('skip_unused_columns' = '{}')",
                 "Expected a boolean value for property 'skip_unused_columns'");
+    }
+
+    /** For each table of a compiled circuit that an input map feeds, whether the map is lazy. */
+    static Map<String, Boolean> lazyInputMaps(DBSPCircuit circuit) {
+        Map<String, Boolean> result = new HashMap<>();
+        for (IInputOperator input : circuit.sourceOperators.values()) {
+            if (input.asOperator().is(IInputMapOperator.class))
+                result.put(input.getTableName().name(), input.asOperator().is(DBSPSourceLazyMapOperator.class));
+        }
+        return result;
+    }
+
+    @Test
+    public void lazyInputMapSurvivesMetadataRebuilds() {
+        DBSPCompiler compiler = this.testCompiler();
+        // The cast in each DEFAULT makes the compiler rebuild the input map with new metadata
+        compiler.submitStatementsForCompilation("""
+                SET FELDERA_LAZY_UPSERT = ON;
+                CREATE TABLE lazy_t(id INT NOT NULL PRIMARY KEY, d DATE DEFAULT '2024-01-01');
+                CREATE TABLE late_t(id INT NOT NULL PRIMARY KEY, d DATE DEFAULT '2024-01-01',
+                    ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 MINUTE);""");
+        DBSPCircuit circuit = getCircuit(compiler);
+        Map<String, Boolean> expected = Map.of("lazy_t", true, "late_t", false);
+        Assert.assertEquals(expected, lazyInputMaps(circuit));
+        DBSPCircuit decoded = new TestSerialize(compiler).apply(circuit);
+        Assert.assertEquals(expected, lazyInputMaps(decoded));
+    }
+
+    /** Inserts and deletes do the same to a table with a primary key whether the program
+     * turns lazy upserts on or off, although the table takes the lazy input map in one
+     * program and the eager map in the other: an insert replaces the row with the same
+     * key, and a delete removes it. */
+    @Test
+    public void lazyUpsertKeepsInsertsAndDeletes() {
+        for (String value : List.of("ON", "OFF")) {
+            var ccs = this.getCCS("SET FELDERA_LAZY_UPSERT = " + value + ";" + """
+                    CREATE TABLE t(id INT NOT NULL PRIMARY KEY, v INT);
+                    CREATE VIEW v AS SELECT id, v FROM t;""");
+            ccs.step("INSERT INTO t VALUES (1, 10), (2, 20);", """
+                     id | v  | weight
+                    ------------------
+                     1  | 10 | 1
+                     2  | 20 | 1""");
+            ccs.step("""
+                    INSERT INTO t VALUES (1, 11);
+                    REMOVE FROM t VALUES (2, 20);""", """
+                     id | v  | weight
+                    ------------------
+                     1  | 10 | -1
+                     1  | 11 | 1
+                     2  | 20 | -1""");
+        }
+    }
+
+    /** The persistent id of the input operator of each table of {@code sql}, by table name. */
+    Map<String, HashString> tablePersistentIds(String sql) {
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation(sql);
+        DBSPCircuit circuit = getCircuit(compiler);
+        Map<String, HashString> result = new HashMap<>();
+        for (IInputOperator input : circuit.sourceOperators.values())
+            result.put(input.getTableName().name(), OperatorHash.getHash(input.asOperator(), true));
+        return result;
+    }
+
+    /** Lazy upserts change the persistent id of the tables that take the lazy input map,
+     * and of no other table. */
+    @Test
+    public void lazyUpsertChangesTheIdOnlyWithTheMap() {
+        String tables = """
+                CREATE TABLE keyed_t(id INT NOT NULL PRIMARY KEY, s VARCHAR);
+                CREATE TABLE late_t(id INT NOT NULL PRIMARY KEY,
+                    ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 MINUTE);
+                CREATE TABLE keyless_t(id INT, s VARCHAR);""";
+        Map<String, HashString> byDefault = this.tablePersistentIds(tables);
+        Map<String, HashString> off = this.tablePersistentIds("SET FELDERA_LAZY_UPSERT = OFF;" + tables);
+        Map<String, HashString> on = this.tablePersistentIds("SET FELDERA_LAZY_UPSERT = ON;" + tables);
+        Assert.assertEquals(byDefault, off);
+        Assert.assertEquals(Set.of("keyed_t", "late_t", "keyless_t"), on.keySet());
+        Assert.assertNotEquals(off.get("keyed_t"), on.get("keyed_t"));
+        for (String table : List.of("late_t", "keyless_t"))
+            Assert.assertEquals(table, off.get(table), on.get(table));
+    }
+
+    /** A program that turns lazy upserts on feeds every table with a primary key and no
+     * LATENESS through the lazy input map; off, the default, keeps every table on the
+     * eager map.  The SET statement applies wherever it appears, here after the tables,
+     * and is a known setting. */
+    @Test
+    public void lazyUpsertDecidesForEveryKeyedTable() {
+        String tables = """
+                CREATE TABLE t1(id INT NOT NULL PRIMARY KEY, s VARCHAR);
+                CREATE TABLE t2(id INT NOT NULL PRIMARY KEY, s VARCHAR);
+                CREATE TABLE late_t(id INT NOT NULL PRIMARY KEY,
+                    ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 MINUTE);
+                CREATE TABLE keyless_t(id INT, s VARCHAR);
+                """;
+        Map<String, Boolean> lazy = Map.of("t1", true, "t2", true, "late_t", false);
+        Map<String, Boolean> eager = Map.of("t1", false, "t2", false, "late_t", false);
+        for (String value : List.of("ON", "true", "OFF", "false", "")) {
+            DBSPCompiler compiler = this.testCompiler();
+            // An empty value leaves the setting out.
+            compiler.submitStatementsForCompilation(
+                    value.isEmpty() ? tables : tables + "SET FELDERA_LAZY_UPSERT = " + value + ";");
+            DBSPCircuit circuit = getCircuit(compiler);
+            boolean on = value.equals("ON") || value.equals("true");
+            Assert.assertEquals(value, on ? lazy : eager, lazyInputMaps(circuit));
+            // Test compilers are quiet, which keeps warnings out of messages.toString().
+            for (var message : compiler.messages.messages)
+                Assert.assertFalse(message.toString(), message.toString().contains("Unknown setting"));
+        }
+    }
+
+    /** A program with a LEFT JOIN that RemoveUselessLeftJoins removes; that pass is the
+     * only one that reports a LEFT JOIN without effect. */
+    static final String USELESS_LEFT_JOIN = """
+            CREATE TABLE t(a INT NOT NULL PRIMARY KEY, c INT);
+            CREATE TABLE s(x INT NOT NULL PRIMARY KEY, y INT);
+            CREATE VIEW v AS SELECT t.a, t.c FROM t LEFT JOIN s ON t.c = s.x;""";
+
+    /** FELDERA_DISABLE_OPTIMIZATIONS skips the passes it lists; spaces around names are ignored. */
+    @Test
+    public void disableOptimization() {
+        String disable = "SET feldera_disable_optimizations = ' CSE,RemoveUselessLeftJoins';\n";
+        for (String setting : List.of("", disable)) {
+            DBSPCompiler compiler = this.testCompiler();
+            compiler.submitStatementsForCompilation(setting + USELESS_LEFT_JOIN);
+            getCircuit(compiler);
+            boolean removed = false;
+            for (var message : compiler.messages.messages) {
+                Assert.assertFalse(message.toString(), message.errorType.equals("Unknown optimization"));
+                removed |= message.warning && message.errorType.equals("LEFT JOIN has no effect");
+            }
+            Assert.assertEquals(setting, setting.isEmpty(), removed);
+        }
+    }
+
+    /** Overwriting a variable, even with different case, produces a warning; the last value wins. */
+    @Test
+    public void overwriteSetting() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                SET FELDERA_DISABLE_OPTIMIZATIONS = 'RemoveUselessLeftJoins';
+                SET feldera_disable_optimizations = 'CSE';
+                """ + USELESS_LEFT_JOIN);
+        getCircuit(compiler);
+        TestUtil.assertMessagesContain(compiler, """
+                warning: Overwriting value: Variable 'feldera_disable_optimizations' is already set to 'RemoveUselessLeftJoins'
+                    2|SET feldera_disable_optimizations = 'CSE';
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^""");
+        // The second list does not name RemoveUselessLeftJoins, so the pass runs
+        TestUtil.assertMessagesContain(compiler, "LEFT JOIN has no effect");
+    }
+
+    /** A name that is not a pass, or a pass name with the wrong case, produces a warning. */
+    @Test
+    public void disableUnknownOptimization() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                SET feldera_disable_optimizations = 'CSE,Fake,cse';
+                CREATE TABLE t(a INT);
+                CREATE VIEW v AS SELECT * FROM t;""");
+        getCircuit(compiler);
+        String text = " is not the name of a compiler pass; the passes are: AdjustSqlIndex, BalancedJoins, CSE,";
+        TestUtil.assertMessagesContain(compiler, "warning: Unknown optimization: 'Fake'" + text);
+        TestUtil.assertMessagesContain(compiler, "warning: Unknown optimization: 'cse'" + text);
+        TestUtil.assertMessagesContain(compiler, """
+                    1|SET feldera_disable_optimizations = 'CSE,Fake,cse';
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                """);
+        Assert.assertEquals(2, compiler.messages.warningCount());
+        // The list names the visitors that wrapper passes run, not the wrappers
+        String messages = compiler.messages.toString();
+        Assert.assertTrue(messages.contains(" RemoveNoops,"));
+        for (String wrapper : List.of("OptimizeWithGraph", "Conditional", "CircuitRewriter", "CircuitDispatcher"))
+            Assert.assertFalse(wrapper, Pattern.compile("\\b" + wrapper + "\\b").matcher(messages).find());
     }
 
     @Test
@@ -595,6 +842,127 @@ public class MetadataTests extends BaseSQLTests {
         Assert.assertTrue(skip);
         Assert.assertTrue(compiler.messages.toString().contains(
                 "The per-connector property 'skip_unused_columns' is deprecated;"));
+    }
+
+    private static final String TRIM_NESTED_ROW = """
+            CREATE TABLE t(a INT, b ROW(w INT, x VARCHAR), c BIGINT);
+            CREATE VIEW v AS SELECT t.b.x AS x FROM t;""";
+
+    private DBSPCircuit trimInputs(String sql) {
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.options.ioOptions.trimInputs = true;
+        compiler.options.languageOptions.incrementalize = true;
+        compiler.submitStatementsForCompilation(sql);
+        return getCircuit(compiler);
+    }
+
+    private static DBSPTypeTuple inputType(DBSPCircuit circuit) {
+        IInputOperator input = circuit.getInput(new ProgramIdentifier("t", false));
+        Assert.assertNotNull(input);
+        return input.getDataOutputType().to(DBSPTypeZSet.class).elementType.to(DBSPTypeTuple.class);
+    }
+
+    @Test
+    public void trimInputWithNestedRow() {
+        DBSPTypeTuple input = inputType(this.trimInputs(TRIM_NESTED_ROW));
+        Assert.assertEquals(1, input.size());
+        DBSPTypeTuple nested = input.getFieldType(0).to(DBSPTypeTuple.class);
+        Assert.assertTrue(nested.mayBeNull);
+        Assert.assertEquals(2, nested.size());
+    }
+
+    @Test
+    public void trimDoublyNestedRow() {
+        DBSPTypeTuple input = inputType(this.trimInputs("""
+                CREATE TABLE t(a INT, b ROW(w INT, y ROW(p INT, q VARCHAR) NOT NULL), c BIGINT);
+                CREATE VIEW v AS SELECT t.b.y.q FROM t;"""));
+        Assert.assertEquals(1, input.size());
+        DBSPTypeTuple outer = input.getFieldType(0).to(DBSPTypeTuple.class);
+        Assert.assertEquals(2, outer.size());
+        DBSPTypeTuple inner = outer.getFieldType(1).to(DBSPTypeTuple.class);
+        Assert.assertFalse(inner.mayBeNull);
+        Assert.assertEquals(2, inner.size());
+    }
+
+    @Test
+    public void trimArrayOfRow() {
+        DBSPTypeTuple input = inputType(this.trimInputs("""
+                CREATE TABLE t(a INT, b ROW(w INT, x VARCHAR) ARRAY, c BIGINT);
+                CREATE VIEW v AS SELECT b[1].x FROM t;"""));
+        Assert.assertEquals(1, input.size());
+        DBSPTypeArray array = input.getFieldType(0).to(DBSPTypeArray.class);
+        Assert.assertEquals(2, array.getElementType().to(DBSPTypeTuple.class).size());
+    }
+
+    @Test
+    public void trimAllInputsForCount() {
+        DBSPTypeTuple input = inputType(this.trimInputs("""
+                CREATE TABLE t(a INT, b BIGINT);
+                CREATE VIEW v AS SELECT COUNT(*) AS n FROM t;"""));
+        Assert.assertEquals(0, input.size());
+    }
+
+    @Test
+    public void trimUnusedLatenessColumnForCount() {
+        DBSPCircuit circuit = this.trimInputs("""
+                CREATE TABLE t(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, b BIGINT);
+                CREATE VIEW v AS SELECT COUNT(*) AS n FROM t;""");
+        Assert.assertEquals(0, inputType(circuit).size());
+        Assert.assertFalse(Linq.any(circuit.getAllOperators(), op -> op.is(DBSPWaterlineOperator.class)));
+    }
+
+    @Test
+    public void trimKeepsUsedLatenessColumn() {
+        DBSPCircuit circuit = this.trimInputs("""
+                CREATE TABLE t(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, b BIGINT);
+                CREATE VIEW v AS SELECT ts, COUNT(*) AS n FROM t GROUP BY ts;""");
+        Assert.assertEquals(1, inputType(circuit).size());
+        Assert.assertTrue(Linq.any(circuit.getAllOperators(), op -> op.is(DBSPWaterlineOperator.class)));
+    }
+
+    @Test
+    public void trimNestedRowThroughCatalog() throws IOException, SQLException, InterruptedException {
+        assumeRustBackend();
+        File sql = createInputScript(TRIM_NESTED_ROW);
+        CompilerMessages messages = CompilerMain.execute("-i", "--trimInputs", "-o", TEST_FILE_PATH, sql.getPath());
+        Assert.assertEquals(messages.toString(), 0, messages.exitCode);
+        Files.writeString(Path.of(TEST_FILE_PATH), """
+                #[test]
+                fn trimmed_nested_row() {
+                    use static_connectors::{CircuitCatalog, RecordFormat};
+                    use serde_json::json;
+
+                    let (mut circuit, catalog) = circuit(CircuitConfig::with_workers(1)).unwrap();
+                    let format = || RecordFormat::Json(Default::default());
+                    let mut input = catalog.input_collection_handle(&SqlIdentifier::from("t")).unwrap()
+                        .handle.configure_deserializer(format()).unwrap();
+                    let output = catalog.output_handles(&SqlIdentifier::from("v")).unwrap();
+                    output.enable_count.enable();
+                    let row = br#"{"a":1,"b":{"w":2,"x":"kept"},"c":3}"#.as_slice();
+                    let null_row = br#"{"a":4,"b":null,"c":5}"#.as_slice();
+                    for (record, expected, weight) in [
+                        (row, json!({"x":"kept"}), 1),
+                        (null_row, json!({"x":null}), 1),
+                        (row, json!({"x":"kept"}), -1),
+                    ] {
+                        if weight > 0 {
+                            input.insert(record, &None).unwrap();
+                        } else {
+                            input.delete(record, &None).unwrap();
+                        }
+                        input.flush().unwrap();
+                        circuit.transaction().unwrap();
+                        let batch = output.delta_handle.take_readers().whole;
+                        let mut cursor = batch.cursor(format()).unwrap();
+                        assert!(cursor.key_valid());
+                        assert_eq!(cursor.key_to_json().unwrap(), expected);
+                        assert_eq!(cursor.weight(), weight);
+                        cursor.step_key().unwrap();
+                        assert!(!cursor.key_valid());
+                    }
+                }
+                """, StandardOpenOption.APPEND);
+        compileAndTestRust(true);
     }
 
     @Test
@@ -658,6 +1026,20 @@ public class MetadataTests extends BaseSQLTests {
                 Note that UNION never reorders fields.
                 First type: (x INTEGER, y INTEGER)
                 Mismatched type: (y INTEGER, x INTEGER)""");
+    }
+
+    /** Two views with the same definition always have the same contents. */
+    @Test
+    public void identicalViews() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE T(x INT, y INT);
+                CREATE VIEW V1 AS SELECT x FROM T WHERE y > 0;
+                CREATE VIEW V2 AS SELECT x FROM T WHERE y > 0;""");
+        DBSPCircuit circuit = compiler.getFinalCircuit(false);
+        Assert.assertNotNull(circuit);
+        TestUtil.assertMessagesContain(compiler.messages,
+                "warning: Identical views: View 'v2' always has the same contents as view 'v1'");
     }
 
     @Test
@@ -919,6 +1301,12 @@ public class MetadataTests extends BaseSQLTests {
                         #[inline]
                         fn deserialize(&self, _: &mut D) -> Result<I256Wrapper, D::Error> {
                             Ok(I256Wrapper::from(self.bytes))
+                        }
+                    }
+
+                    impl dbsp::dynamic::OrdRepr<I256Wrapper> for ArchivedI256Wrapper {
+                        fn ord_cmp(&self, other: &I256Wrapper) -> std::cmp::Ordering {
+                            I256::from_be_bytes(self.bytes).cmp(&other.data)
                         }
                     }
 
@@ -1295,6 +1683,39 @@ public class MetadataTests extends BaseSQLTests {
     }
 
     @Test
+    public void issue8025() throws IOException, SQLException {
+        String sql = """
+                CREATE TABLE "🐍t"(s VARCHAR);
+                CREATE VIEW V AS SELECT s || '🐍x' FROM "🐍t";""";
+        File file = createInputScript(sql);
+        File json = this.createTempJsonFile();
+        CompilerMessages messages = CompilerMain.execute("--dataflow", json.getPath(), "--noRust", file.getPath());
+        Assert.assertEquals(0, messages.exitCode);
+        ObjectMapper mapper = Utilities.deterministicObjectMapper();
+        JsonNode parsed = mapper.readTree(json);
+        Assert.assertEquals(mapper.valueToTree(Arrays.asList(sql.split("\n"))), parsed.get("sources"));
+        Set<String> tables = new HashSet<>();
+        for (JsonNode operator : parsed.get("mir"))
+            if (operator.has("table"))
+                tables.add(operator.get("table").asText());
+        Assert.assertTrue(tables.toString(), tables.contains("🐍t"));
+    }
+
+    /** The dataflow report escapes a view name that is a JSON key */
+    @Test
+    public void dataflowViewNameKey() throws IOException, SQLException {
+        String sql = """
+                CREATE TABLE T(x INT);
+                CREATE VIEW "🐍\\q" AS SELECT x FROM T;""";
+        File file = createInputScript(sql);
+        File json = this.createTempJsonFile();
+        CompilerMessages messages = CompilerMain.execute("--dataflow", json.getPath(), "--noRust", file.getPath());
+        Assert.assertEquals(0, messages.exitCode);
+        JsonNode parsed = Utilities.deterministicObjectMapper().readTree(json);
+        Assert.assertTrue(parsed.get("calcite_plan").has("🐍\\q"));
+    }
+
+    @Test
     public void generateDFTest() throws IOException, SQLException {
         String sql = """
             CREATE TABLE T (COL1 INT NOT NULL, COL2 DOUBLE NOT NULL);
@@ -1302,7 +1723,7 @@ public class MetadataTests extends BaseSQLTests {
         File file = createInputScript(sql);
         File json = this.createTempJsonFile();
         CompilerMessages msg = CompilerMain.execute(
-                "--dataflow", json.getPath(), "--noRust", file.getPath());
+                "-i", "--dataflow", json.getPath(), "--noRust", file.getPath());
         Assert.assertEquals(0, msg.exitCode);
         String jsonContents = Utilities.readFile(json.toPath());
         String expected = TestUtil.readStringFromResourceFile("metadataTests-generateDF.json");
@@ -1355,7 +1776,7 @@ public class MetadataTests extends BaseSQLTests {
         PrintStream savedOut = System.out;
         System.setOut(NullPrintStream.INSTANCE);
         CompilerMessages msg = CompilerMain.execute(
-                "-v", "1", "--dataflow", json.getPath(), "--noRust", file.getPath());
+                "-i", "-v", "1", "--dataflow", json.getPath(), "--noRust", file.getPath());
         System.setOut(savedOut);
         Assert.assertEquals(0, msg.exitCode);
         String jsonContents = Utilities.readFile(json.toPath());
@@ -2406,5 +2827,134 @@ public class MetadataTests extends BaseSQLTests {
                 "LATENESS on views inside recursive components is not supported: view 'a'");
         this.statementsFailingInCompilation(program + "LATENESS b.x 2;",
                 "LATENESS on views inside recursive components is not supported: view 'b'");
+    }
+
+    /** The Rust type of a VARIANT column, from the generated code. */
+    private String variantColumnType(String setStatement) throws IOException, SQLException {
+        File file = createInputScript(setStatement + """
+                CREATE TABLE T(V VARIANT);
+                CREATE VIEW P AS SELECT V FROM T;""");
+        CompilerMain.execute("-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
+        // Every generated file names SqlVariant in deserialize_table_record!,
+        // which passes connector metadata, so read the type of the column.
+        String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
+        Matcher m = Pattern.compile("\"v\", (?:true|false), Option<(\\w+)>").matcher(rust);
+        Assert.assertTrue("no field for column v", m.find());
+        return m.group(1);
+    }
+
+
+
+    /** Maps each persistent id in the generated Rust to the operator declaration
+     * that follows it. */
+    private Map<String, String> persistentIds(String setStatement)
+            throws IOException, SQLException {
+        File file = createInputScript(setStatement + """
+                CREATE TABLE T(V VARIANT, K INT);
+                CREATE TABLE U(W VARIANT, K INT);
+                CREATE MATERIALIZED VIEW J AS
+                    SELECT T.V AS A, U.W AS B FROM T JOIN U ON T.K = U.K;
+                CREATE MATERIALIZED VIEW G AS
+                    SELECT V, COUNT(*) AS N FROM T GROUP BY V;
+                CREATE MATERIALIZED VIEW D AS SELECT DISTINCT V FROM T;""");
+        CompilerMain.execute("-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
+        String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
+        Map<String, String> result = new HashMap<>();
+        Matcher m = Pattern.compile(
+                "let hash = Some\\((?:concat!\\()?\"([0-9a-f]+)\"[^;]*;\\s*\\n(.*)")
+                .matcher(rust);
+        while (m.find())
+            result.put(m.group(1), m.group(2));
+        return result;
+    }
+
+    /** Every operator that holds VARIANT-typed state gets a different persistent
+     * id under the two representations.  Persistent ids are hashes of the
+     * generated Rust, and the representation appears in the type of any operator
+     * that stores VARIANT values, so a pipeline resumed after the switch does not
+     * find, and therefore cannot misread, state written in the other format. */
+    @Test
+    public void variantStateIsNotSharedAcrossRepresentations()
+            throws IOException, SQLException {
+        Map<String, String> flat = this.persistentIds("");
+        Map<String, String> legacy = this.persistentIds("SET FELDERA_FLAT_VARIANT = 'off';\n");
+        // Without VARIANT-typed operators the loop below would prove nothing.
+        long variantOperators = flat.values().stream()
+                .filter(declaration -> declaration.contains("SqlVariant")).count();
+        Assert.assertTrue("no VARIANT operators in the program", variantOperators > 0);
+
+        Set<String> shared = new HashSet<>(flat.keySet());
+        shared.retainAll(legacy.keySet());
+        for (String id : shared)
+            Assert.assertFalse(
+                    "operator holding VARIANT state kept its persistent id: " + flat.get(id),
+                    flat.get(id).contains("SqlVariant"));
+
+        // Some ids must move, or the check above proves nothing.
+        Assert.assertNotEquals(flat.keySet(), legacy.keySet());
+    }
+
+    @Test
+    public void flatVariantIsTheDefault() throws IOException, SQLException {
+        Assert.assertEquals("SqlVariant", this.variantColumnType(""));
+    }
+
+    /** FELDERA_FLAT_VARIANT = 'off' still selects the enum representation. */
+    @Test
+    public void flatVariantCanBeTurnedOff() throws IOException, SQLException {
+        Assert.assertEquals("Variant",
+                this.variantColumnType("SET FELDERA_FLAT_VARIANT = 'off';\n"));
+        // The setting must not leak into the next compilation.
+        Assert.assertEquals("SqlVariant", this.variantColumnType(""));
+    }
+
+    /** A VARIANT column defaulted from connector metadata takes the
+     * SqlVariant that connectors deliver, with no conversion. */
+    @Test
+    public void variantColumnFromConnectorMetadata()
+            throws IOException, InterruptedException, SQLException {
+        File file = createInputScript("""
+                CREATE TABLE T(
+                    V VARIANT DEFAULT CONNECTOR_METADATA()['headers'],
+                    S VARCHAR DEFAULT CAST(CONNECTOR_METADATA()['topic'] AS VARCHAR)
+                );
+                CREATE VIEW P AS SELECT * FROM T;""");
+        CompilerMessages messages = CompilerMain.execute(
+                "-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
+        if (messages.errorCount() > 0)
+            throw new RuntimeException(messages.toString());
+        String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
+        Assert.assertTrue(rust.contains("connector_metadata: &Option<SqlVariant>| Some(indexFVN_("));
+        Assert.assertFalse(rust.contains("Variant::from"));
+        BaseSQLTests.compileAndTestRust(false);
+    }
+
+    /** A DEFAULT expression applies the VARIANT functions of the program's
+     * representation to connector metadata: a program that sets
+     * {@code FELDERA_FLAT_VARIANT=OFF} keeps the legacy enum {@code Variant}
+     * representation of connector metadata, and converts the metadata only
+     * where it reads it. */
+    @Test
+    public void variantFunctionsOfConnectorMetadata()
+            throws IOException, InterruptedException, SQLException {
+        for (String setStatement : List.of("", "SET FELDERA_FLAT_VARIANT = 'off';\n")) {
+            File file = createInputScript(setStatement + """
+                    CREATE TABLE T(
+                        TY VARCHAR DEFAULT TYPEOF(CONNECTOR_METADATA()['topic']),
+                        J VARCHAR DEFAULT TO_JSON(CONNECTOR_METADATA()),
+                        VN VARIANT DEFAULT VARIANTNULL(),
+                        S VARCHAR DEFAULT CAST(CONNECTOR_METADATA()['topic'] AS VARCHAR)
+                    );
+                    CREATE VIEW P AS SELECT * FROM T;""");
+            CompilerMessages messages = CompilerMain.execute(
+                    "-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
+            if (messages.errorCount() > 0)
+                throw new RuntimeException(messages.toString());
+            String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
+            long conversions = Pattern.compile("\\.as_ref\\(\\)\\.map\\(Variant::from\\)")
+                    .matcher(rust).results().count();
+            Assert.assertEquals(setStatement.isEmpty() ? 0 : 3, conversions);
+            BaseSQLTests.compileAndTestRust(false);
+        }
     }
 }

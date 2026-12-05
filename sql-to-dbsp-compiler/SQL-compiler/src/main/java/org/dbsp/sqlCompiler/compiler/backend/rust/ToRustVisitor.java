@@ -29,6 +29,7 @@ import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.annotation.JoinStrategy;
 import org.dbsp.sqlCompiler.circuit.operator.*;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.*;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.Recursive;
@@ -49,6 +50,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.CanonicalForm;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CollectSourcePositions;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.DeclareComparators;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitPostfix;
@@ -112,6 +114,7 @@ public class ToRustVisitor extends CircuitVisitor {
     final Set<String> perCircuitDeclarations;
     final SourcePositionResource sourcePositionResource;
     final CircuitPostfix postfix;
+    final MultisetAnalysis multisets;
 
     /* Example output generated when 'useHandles' is false:
      * pub fn circuit0(workers: usize) -> (DBSPHandle, Catalog) {
@@ -136,9 +139,11 @@ public class ToRustVisitor extends CircuitVisitor {
      * @param metadata  Program metadata for the program compiled.
      * @param projectDeclarations Information about global per-circuit structures.
      * @param postfix   Data structures that generate code after the circuit scanning is done.
+     * @param multisets Finds the outputs that are sets, which the generated code marks as distinct.
      */
     public ToRustVisitor(DBSPCompiler compiler, IIndentStream builder, ProgramMetadata metadata,
-                         ProjectDeclarations projectDeclarations, CircuitPostfix postfix) {
+                         ProjectDeclarations projectDeclarations, CircuitPostfix postfix,
+                         MultisetAnalysis multisets) {
         super(compiler);
         this.options = compiler.options;
         this.builder = builder;
@@ -149,6 +154,7 @@ public class ToRustVisitor extends CircuitVisitor {
         this.innerVisitor = this.createInnerVisitor(builder);
         this.sourcePositionResource = new SourcePositionResource();
         this.postfix = postfix;
+        this.multisets = multisets;
     }
 
     ToRustInnerVisitor createInnerVisitor(IIndentStream builder) {
@@ -541,6 +547,22 @@ public class ToRustVisitor extends CircuitVisitor {
         return json;
     }
 
+    /** Remove the source positions of the properties from a json tree. */
+    JsonNode stripPositions(JsonNode json) {
+        if (!json.isObject())
+            return json;
+        ObjectNode j = (ObjectNode) json;
+        ObjectNode props = (ObjectNode) j.get("properties");
+        if (props == null)
+            return json;
+        for (JsonNode property: props) {
+            ObjectNode value = (ObjectNode) property;
+            value.remove("key_position");
+            value.remove("value_position");
+        }
+        return json;
+    }
+
     public static class FindNestedStructs extends InnerVisitor {
         final List<DBSPStructItem> structs;
         final Set<String> found = new HashSet<>();
@@ -692,6 +714,7 @@ public class ToRustVisitor extends CircuitVisitor {
         IHasSchema tableDescription = this.metadata.getTableDescription(operator.tableName);
         JsonNode j = tableDescription.asJson(true);
         j = this.stripConnectors(j);
+        j = this.stripPositions(j);
         DBSPStrLiteral json = new DBSPStrLiteral(j.toString(), true);
         operator.originalRowType.accept(this.innerVisitor);
         this.builder.append(">(").increase()
@@ -795,7 +818,7 @@ public class ToRustVisitor extends CircuitVisitor {
         this.builder.decrease().append(");").newline();
         this.tagStream(operator.asOperator());
         this.builder.newline();
-        this.sourceMapPostfix(operator);
+        this.emitSourceMapPostfix(operator);
         return VisitDecision.STOP;
     }
 
@@ -855,21 +878,77 @@ public class ToRustVisitor extends CircuitVisitor {
         this.builder.append(", ");
         operator.filter.accept(this.innerVisitor);
         this.builder.append(", ");
+        operator.keyFilter.accept(this.innerVisitor);
+        this.builder.append(", ");
         operator.error.accept(this.innerVisitor);
+        this.builder.append(", ");
+        operator.keyError.accept(this.innerVisitor);
         this.builder.decrease().append(");").newline();
         this.builder.newline()
                 .append(operator.getOutput(0).getName(this.preferHash))
                 .append(".set_persistent_id(hash);");
         this.builder.newline();
-        return this.sourceMapPostfix(operator);
+        return this.emitSourceMapPostfix(operator);
     }
 
-    public VisitDecision sourceMapPostfix(IInputMapOperator operator) {
-        DBSPTypeStruct type = operator.getOriginalRowType();
+    @Override
+    public VisitDecision preorder(DBSPSourceLazyMapOperator operator) {
+        this.computeHash(operator);
+        DBSPTypeIndexedZSet ix = operator.getOutputIndexedZSetType();
+        this.writeComments(operator)
+                .append("let (")
+                .append(operator.getNodeName(this.preferHash))
+                .append(", ")
+                .append(this.handleName(operator))
+                .append(") = circuit.add_lazy_input_map_persistent::<");
+        this.innerVisitor.setOperatorContext(operator);
+        ix.keyType.accept(this.innerVisitor);
+        this.builder.append(", ");
+        ix.elementType.accept(this.innerVisitor);
+        this.builder.append(">(hash);").newline();
+        this.tagStream(operator);
+        this.builder.newline();
+
         DBSPTypeStruct keyStructType = operator.getKeyStructType(
                 new ProgramIdentifier(operator.getOriginalRowType().hashName + "_key", false));
         DBSPTypeStruct upsertStruct = operator.getStructUpsertType(
                 new ProgramIdentifier(operator.getOriginalRowType().hashName + "_upsert", false));
+        DBSPStrLiteral json = this.emitSourceMapPrologue(operator, keyStructType, upsertStruct);
+        if (json != null) {
+            // A lazy table is always materialized: the map keeps the integral that it
+            // resolves against, and the catalog reads that one.
+            this.builder.append("catalog.register_lazy_materialized_input_map::<");
+            keyStructType.toTuple().accept(this.innerVisitor);
+            this.builder.append(", ");
+            keyStructType.accept(this.innerVisitor);
+            this.builder.append(", ");
+            ix.elementType.accept(this.innerVisitor);
+            this.builder.append(", ");
+            operator.getOriginalRowType().accept(this.innerVisitor);
+            this.builder.append(", _>(").increase()
+                    .append(operator.getOutput(operator.getDataOutputIndex()).getName(this.preferHash))
+                    .append(".clone(),").newline()
+                    .append(this.handleName(operator))
+                    .append(".clone(),").newline();
+            CanonicalForm cf = new CanonicalForm(this.compiler);
+            DBSPExpression key = cf.apply(operator.getKeyFunc()).to(DBSPExpression.class);
+            key.accept(this.innerVisitor);
+            this.builder.append(",").newline();
+            json.accept(this.innerVisitor);
+            this.builder.newline().decrease().append(");")
+                    .newline();
+        }
+        this.innerVisitor.setOperatorContext(null);
+        return VisitDecision.STOP;
+    }
+
+    /** Emit what an input map needs before the catalog registers it: the binding of the
+     * table's SQL name and, unless the circuit uses handles, the structs of the table's
+     * rows, keys, and updates.  Return the table's description for the catalog, or null
+     * if the circuit uses handles and registers nothing. */
+    @Nullable
+    private DBSPStrLiteral emitSourceMapPrologue(
+            IInputMapOperator operator, DBSPTypeStruct keyStructType, DBSPTypeStruct upsertStruct) {
         if (this.options.ioOptions.sqlNames) {
             this.builder.append("let ")
                     .append(operator.getTableName().name())
@@ -878,17 +957,27 @@ public class ToRustVisitor extends CircuitVisitor {
                     .append(";")
                     .newline();
         }
+        if (this.useHandles)
+            return null;
 
-        if (!this.useHandles) {
-            this.generateNestedStructs(new DBSPStructItem(type, operator.getMetadata()), false);
-            this.generateNestedStructs(new DBSPStructItem(keyStructType, null), false);
-            this.generateNestedStructs(new DBSPStructItem(upsertStruct, operator.getMetadata()), false);
+        this.generateNestedStructs(new DBSPStructItem(operator.getOriginalRowType(), operator.getMetadata()), false);
+        this.generateNestedStructs(new DBSPStructItem(keyStructType, null), false);
+        this.generateNestedStructs(new DBSPStructItem(upsertStruct, operator.getMetadata()), false);
 
-            IHasSchema tableDescription = this.metadata.getTableDescription(operator.getTableName());
-            JsonNode j = tableDescription.asJson(true);
-            j = this.stripConnectors(j);
-            DBSPStrLiteral json = new DBSPStrLiteral(j.toString(), true);
+        IHasSchema tableDescription = this.metadata.getTableDescription(operator.getTableName());
+        JsonNode j = tableDescription.asJson(true);
+        j = this.stripConnectors(j);
+        j = this.stripPositions(j);
+        return new DBSPStrLiteral(j.toString(), true);
+    }
 
+    private VisitDecision emitSourceMapPostfix(IInputMapOperator operator) {
+        DBSPTypeStruct keyStructType = operator.getKeyStructType(
+                new ProgramIdentifier(operator.getOriginalRowType().hashName + "_key", false));
+        DBSPTypeStruct upsertStruct = operator.getStructUpsertType(
+                new ProgramIdentifier(operator.getOriginalRowType().hashName + "_upsert", false));
+        DBSPStrLiteral json = this.emitSourceMapPrologue(operator, keyStructType, upsertStruct);
+        if (json != null) {
             // Check if any of the primary keys columns has a LATENESS annotation
             boolean keyWithLateness = false;
             boolean hasPrimaryKeys = !operator.getMetadata().getPrimaryKeys().isEmpty();
@@ -948,6 +1037,7 @@ public class ToRustVisitor extends CircuitVisitor {
 
     @Override
     public VisitDecision preorder(DBSPDistinctOperator operator) {
+        this.computeHash(operator);
         DBSPType streamType = this.streamType(operator);
         this.writeComments(operator)
                 .append("let ")
@@ -969,6 +1059,7 @@ public class ToRustVisitor extends CircuitVisitor {
 
     @Override
     public VisitDecision preorder(DBSPPositiveOperator operator) {
+        this.computeHash(operator);
         // No "persistent" version
         DBSPType streamType = this.streamType(operator);
         this.writeComments(operator)
@@ -989,7 +1080,7 @@ public class ToRustVisitor extends CircuitVisitor {
 
     @Override
     public VisitDecision preorder(DBSPControlledKeyFilterOperator operator) {
-        // No need to use the Merkle Hash
+        this.computeHash(operator);
         this.builder.append("let (")
                 .append(operator.getOutput(0).getName(this.preferHash))
                 .append(",")
@@ -1060,24 +1151,9 @@ public class ToRustVisitor extends CircuitVisitor {
         this.builder.append(" = ")
                 .append(this.getInputName(operator, 0))
                 .append(".integral_weight_validator(")
-                .append(Utilities.doubleQuote(operator.message, false))
+                .append(Utilities.doubleQuote(operator.message, true))
                 .append(");");
         this.tagStream(operator);
-        return VisitDecision.STOP;
-    }
-
-    @Override
-    public VisitDecision preorder(DBSPInternOperator operator) {
-        this.writeComments(operator)
-                .append("let ")
-                .append(operator.getNodeName(this.preferHash))
-                .append(" = ")
-                .append(this.getInputName(operator, 0))
-                .append(";")
-                .newline()
-                .append("build_string_interner(")
-                .append(operator.getNodeName(this.preferHash))
-                .append(".clone(), None);");
         return VisitDecision.STOP;
     }
 
@@ -1178,15 +1254,15 @@ public class ToRustVisitor extends CircuitVisitor {
             if (!first)
                 this.builder.append(",");
             first = false;
-            this.builder.append("\"")
-                    .append(field.toString())
-                    .append("\".to_string()");
+            this.builder.append(Utilities.doubleQuote(field.toString(), true))
+                    .append(".to_string()");
         }
         this.builder.append("]");
     }
 
     @Override
     public VisitDecision preorder(DBSPSinkOperator operator) {
+        this.computeHash(operator);
         this.innerVisitor.setOperatorContext(operator);
         if (!this.useHandles) {
             /*
@@ -1235,23 +1311,24 @@ public class ToRustVisitor extends CircuitVisitor {
                         .append(this.getInputName(operator, 0))
                         .append(".clone(),").newline();
                 if (registerAsMap) {
-                    this.builder.append("Some(SqlIdentifier::from(\"");
-                    this.builder.append(operator.viewName.toString())
-                            .append("\")),").newline();
+                    this.builder.append("Some(SqlIdentifier::from(")
+                            .append(Utilities.doubleQuote(operator.viewName.toString(), true))
+                            .append(")),").newline();
                     // schema
                     IHasSchema description = this.metadata.getViewDescription(indexes.getView().viewName);
                     JsonNode j = description.asJson(true);
                     j = this.stripConnectors(j);
+                    j = this.stripPositions(j);
                     DBSPStrLiteral schemaJson = new DBSPStrLiteral(j.toString(), true);
                     schemaJson.accept(this.innerVisitor);
                     this.builder.append(",").newline();
                 } else {
-                    this.builder.append("&SqlIdentifier::from(\"");
-                    this.builder.append(operator.viewName.toString())
-                            .append("\"),").newline();
-                    this.builder.append("& SqlIdentifier::from(\"")
-                            .append(operator.query)
-                            .append("\"),")
+                    this.builder.append("&SqlIdentifier::from(")
+                            .append(Utilities.doubleQuote(operator.viewName.toString(), true))
+                            .append("),").newline();
+                    this.builder.append("& SqlIdentifier::from(")
+                            .append(Utilities.doubleQuote(operator.query, true))
+                            .append("),")
                             .newline();
                 }
                 this.appendIndexKeys(operator);
@@ -1266,6 +1343,7 @@ public class ToRustVisitor extends CircuitVisitor {
                     IHasSchema description = this.metadata.getViewDescription(operator.viewName);
                     JsonNode j = description.asJson(true);
                     j = this.stripConnectors(j);
+                    j = this.stripPositions(j);
                     DBSPStrLiteral schemaJson = new DBSPStrLiteral(j.toString(), true);
 
                     String registerFunction = switch (operator.metadata.viewKind) {
@@ -1398,6 +1476,7 @@ public class ToRustVisitor extends CircuitVisitor {
 
     @Override
     public VisitDecision preorder(DBSPIndexedTopKOperator operator) {
+        this.computeHash(operator);
         this.innerVisitor.setOperatorContext(operator);
         DBSPExpression comparator = operator.getFunction();
         String streamOperation = switch (operator.numbering) {
@@ -1517,7 +1596,7 @@ public class ToRustVisitor extends CircuitVisitor {
     }
 
     String markDistinct(DBSPOperator operator, @SuppressWarnings("SameParameterValue") int outputNo) {
-        if (!operator.isMultiset(outputNo))
+        if (!this.multisets.isMultiset(operator.getOutput(outputNo)))
             return ".mark_distinct()";
         return "";
     }
@@ -1633,6 +1712,46 @@ public class ToRustVisitor extends CircuitVisitor {
         this.builder.append(", _>")
                 .append("(hash, ")
                 .increase();
+        DBSPISizeLiteral offset = new DBSPISizeLiteral(operator.offset);
+        offset.accept(this.innerVisitor);
+        this.builder.append(",").newline();
+        operator.projection.accept(this.innerVisitor);
+        this.builder.append(",").newline();
+        operator.getFunction().accept(this.innerVisitor);
+        this.builder.newline()
+                .decrease()
+                .append(")")
+                .append(this.markDistinct(operator))
+                .append(";");
+        this.innerVisitor.setOperatorContext(null);
+        this.tagStream(operator);
+        return VisitDecision.STOP;
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPLagWithWaterlineOperator operator) {
+        this.computeHash(operator);
+        this.innerVisitor.setOperatorContext(operator);
+        DBSPType streamType = this.streamType(operator);
+        this.writeComments(operator)
+                .append("let ")
+                .append(operator.getNodeName(this.preferHash))
+                .append(": ");
+        streamType.accept(this.innerVisitor);
+        this.builder.append(" = ")
+                .append(this.getInputName(operator, 0))
+                .append(".")
+                .append(operator.operation);
+        this.builder.append("_persistent");
+        this.builder.append("::<_, _, _, ");
+        this.builder.append(operator.comparator.to(DBSPComparatorExpression.class).getComparatorStructName());
+        this.builder.append(", _, _, _>")
+                .append("(hash, &")
+                .append(this.getInputName(operator, 1))
+                .append(",")
+                .increase();
+        operator.aboveWaterline.accept(this.innerVisitor);
+        this.builder.append(",").newline();
         DBSPISizeLiteral offset = new DBSPISizeLiteral(operator.offset);
         offset.accept(this.innerVisitor);
         this.builder.append(",").newline();
@@ -2064,8 +2183,8 @@ public class ToRustVisitor extends CircuitVisitor {
         return this.processJoinIndexOperator(operator);
     }
 
-    @Override
-    public VisitDecision preorder(DBSPConstantOperator operator) {
+    /** Generates a source that the {@code generator} type produces from the value of {@code operator}. */
+    VisitDecision constantSource(DBSPSimpleOperator operator, String generator) {
         this.computeHash(operator);
         this.innerVisitor.setOperatorContext(operator);
         DBSPType streamType = this.streamType(operator);
@@ -2077,12 +2196,58 @@ public class ToRustVisitor extends CircuitVisitor {
         this.builder.append(" = ")
                 .append("circuit.add_source(")
                 .increase()
-                .append("ConstantGenerator::new(");
+                .append(generator)
+                .append("::new(");
         operator.function.accept(this.innerVisitor);
         this.builder.append("));").decrease();
         this.tagStream(operator);
         this.innerVisitor.setOperatorContext(null);
         return VisitDecision.STOP;
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPConstantOperator operator) {
+        return this.constantSource(operator, "ConstantGenerator");
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPIncrementalConstantOperator operator) {
+        return this.constantSource(operator, "IncrementalConstantGenerator");
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPDelayOutputOperator operator) {
+        throw new InternalCompilerError("No Rust implementation for " + operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPDelayInputOperator operator) {
+        throw new InternalCompilerError("No Rust implementation for " + operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPIntegralOutputOperator operator) {
+        throw new InternalCompilerError("No Rust implementation for " + operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPIntegralInputOperator operator) {
+        throw new InternalCompilerError("No Rust implementation for " + operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPAccumulatorOperator operator) {
+        throw new InternalCompilerError("No Rust implementation for " + operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPChainAggregateKernelOperator operator) {
+        throw new InternalCompilerError("No Rust implementation for " + operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPJoinKernelOperator operator) {
+        throw new InternalCompilerError("No Rust implementation for " + operator);
     }
 
     @Override
@@ -2141,7 +2306,7 @@ public class ToRustVisitor extends CircuitVisitor {
     }
 
     /** A view and all its indexes */
-    static class ViewAndIndexes {
+    public static class ViewAndIndexes {
         @Nullable DBSPSinkOperator view;
         final List<DBSPSinkOperator> indexes = new ArrayList<>();
 
@@ -2176,27 +2341,31 @@ public class ToRustVisitor extends CircuitVisitor {
         }
     }
 
-    // Key is a view name
-    final Map<String, ViewAndIndexes> indexes = new HashMap<>();
+    /** Key is a view name, value is the view and its indexes */
+    Map<String, ViewAndIndexes> indexes = new HashMap<>();
 
-    /** Group all indexes of a view in the 'indexes' map. */
-    public void discoverIndexes(DBSPCircuit circuit) {
+    /** Group the indexes of each view of the circuit by view name. */
+    public static Map<String, ViewAndIndexes> discoverIndexes(DBSPCircuit circuit) {
+        Map<String, ViewAndIndexes> result = new HashMap<>();
         for (DBSPOperator op: circuit.getAllOperators()) {
             if (op.is(DBSPSinkOperator.class)) {
                 DBSPSinkOperator sink = op.to(DBSPSinkOperator.class);
                 if (sink.isIndex()) {
-                    String view = sink.query;
-                    if (!this.indexes.containsKey(view))
-                        this.indexes.put(view, new ViewAndIndexes());
-                    this.indexes.get(view).addIndex(sink);
+                    ViewAndIndexes viewAndIndexes = result.computeIfAbsent(sink.query, k -> new ViewAndIndexes());
+                    viewAndIndexes.addIndex(sink);
                 } else {
-                    String view = sink.viewName.name();
-                    if (!this.indexes.containsKey(view))
-                        this.indexes.put(view, new ViewAndIndexes());
-                    this.indexes.get(view).setView(sink);
+                    ViewAndIndexes viewAndIndexes = result.computeIfAbsent(sink.viewName.name(), k -> new ViewAndIndexes());
+                    viewAndIndexes.setView(sink);
                 }
             }
         }
+        return result;
+    }
+
+    /** Use the indexes that {@link #discoverIndexes} found, for a visitor that does not visit the whole circuit. */
+    public ToRustVisitor withIndexes(Map<String, ViewAndIndexes> indexes) {
+        this.indexes = indexes;
+        return this;
     }
 
     @Override
@@ -2204,7 +2373,7 @@ public class ToRustVisitor extends CircuitVisitor {
         Token result = super.startVisit(node);
         DBSPCircuit circuit = node.to(DBSPCircuit.class);
         this.discoverLateMaterializations(circuit);
-        this.discoverIndexes(circuit);
+        this.indexes = discoverIndexes(circuit);
         return result;
     }
 }

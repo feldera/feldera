@@ -15,6 +15,9 @@ use crate::db::types::utils::{
     validate_runtime_config, validate_storage_status_details,
 };
 use crate::db::types::version::Version;
+use crate::diagnostic_redaction::{
+    redact_connection_credentials, redact_connection_credentials_in_json,
+};
 use chrono::{DateTime, Utc};
 use feldera_types::error::ErrorResponse;
 use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
@@ -43,7 +46,7 @@ pub const PIPELINE_COLUMNS_ALL: &str =
 pub const PIPELINE_COLUMNS_MONITORING: &str =
     "p.id, p.name, p.client_metadata, p.created_at, p.version, p.platform_version, p.runtime_config,
      p.program_config, p.program_version, p.program_status, p.program_status_since,
-     p.deployment_error, p.deployment_location, p.refresh_version,
+     p.deployment_error, p.deployment_config, p.deployment_location, p.refresh_version,
      p.storage_status, p.storage_status_details, p.deployment_id, p.deployment_initial,
      p.deployment_resources_status, p.deployment_resources_status_since,
      p.deployment_resources_desired_status, p.deployment_resources_desired_status_since,
@@ -134,6 +137,7 @@ pub fn parse_pipeline_row_monitoring(row: &Row) -> Result<ExtendedPipelineDescrM
         program_status: parse_from_row_program_status(row)?,
         program_status_since: parse_from_row_program_status_since(row),
         deployment_error: parse_from_row_deployment_error(row)?,
+        deployment_config: parse_from_row_deployment_config(row)?,
         deployment_location: parse_from_row_deployment_location(row),
         refresh_version: parse_from_row_refresh_version(row),
         storage_status: parse_from_row_storage_status(row)?,
@@ -355,7 +359,7 @@ fn parse_from_row_storage_status_details(row: &Row) -> Result<Option<serde_json:
     // Storage status details: StorageStatusDetails
     let storage_status_details = match row.get::<_, Option<String>>("storage_status_details") {
         None => None,
-        Some(s) => Some(deserialize_json_value(&s)?),
+        Some(s) => Some(deserialize_diagnostic_json(&s)?),
     };
     if let Some(value) = &storage_status_details {
         let _ = validate_storage_status_details(value); // Prints to log if validation failed
@@ -386,7 +390,7 @@ fn parse_from_row_deployment_resources_status_details(
     Ok(
         match row.get::<_, Option<String>>("deployment_resources_status_details") {
             None => None,
-            Some(s) => Some(deserialize_json_value(&s)?),
+            Some(s) => Some(deserialize_diagnostic_json(&s)?),
         },
     )
 }
@@ -421,7 +425,7 @@ fn parse_from_row_deployment_runtime_status_details(
     Ok(
         match row.get::<_, Option<String>>("deployment_runtime_status_details") {
             None => None,
-            Some(s) => Some(deserialize_json_value(&s)?),
+            Some(s) => Some(deserialize_diagnostic_json(&s)?),
         },
     )
 }
@@ -464,6 +468,14 @@ fn parse_from_row_deployment_has_error(row: &Row) -> bool {
     row.get::<_, bool>("deployment_has_error")
 }
 
+/// A stored diagnostic as JSON, with URL passwords replaced: a row written
+/// before the secret fix, or by a pipeline on an older runtime, can hold one.
+fn deserialize_diagnostic_json(s: &str) -> Result<serde_json::Value, DBError> {
+    let mut value = deserialize_json_value(s)?;
+    redact_connection_credentials_in_json(&mut value);
+    Ok(value)
+}
+
 /// Parses string as a JSON value.
 fn deserialize_json_value(s: &str) -> Result<serde_json::Value, DBError> {
     serde_json::from_str::<serde_json::Value>(s).map_err(|e| DBError::InvalidJsonData {
@@ -480,15 +492,25 @@ pub fn serialize_program_error(program_error: &ProgramError) -> Result<String, D
 }
 
 /// Serializes the [`ErrorResponse`] as a string of JSON.
+///
+/// A URL password in the message or the details is stored as `[REDACTED]`:
+/// a pipeline on a runtime from before the secret fix still reports one.
 pub(crate) fn serialize_error_response(error_response: &ErrorResponse) -> Result<String, DBError> {
-    serde_json::to_string(error_response).map_err(|e| DBError::FailedToSerializeErrorResponse {
+    let mut details = error_response.details.clone();
+    redact_connection_credentials_in_json(&mut details);
+    let error_response = ErrorResponse {
+        message: redact_connection_credentials(&error_response.message).into_owned(),
+        error_code: error_response.error_code.clone(),
+        details,
+    };
+    serde_json::to_string(&error_response).map_err(|e| DBError::FailedToSerializeErrorResponse {
         error: e.to_string(),
     })
 }
 
 /// Deserializes the string of JSON as an [`ErrorResponse`].
 pub fn deserialize_error_response(s: &str) -> Result<ErrorResponse, DBError> {
-    let json_value = deserialize_json_value(s)?;
+    let json_value = deserialize_diagnostic_json(s)?;
     let error_response: ErrorResponse =
         serde_json::from_value(json_value.clone()).map_err(|e| DBError::InvalidErrorResponse {
             value: json_value,
@@ -523,6 +545,7 @@ fn deserialize_program_error_with_default(s: &str) -> ProgramError {
 
 #[cfg(test)]
 mod tests {
+    use super::deserialize_diagnostic_json;
     use super::{
         PIPELINE_COLUMNS_ALL, PIPELINE_COLUMNS_EVENT_INFO, PIPELINE_COLUMNS_MONITORING,
         PIPELINE_EVENT_COLUMNS_ALL, PIPELINE_EVENT_COLUMNS_SHORT, deserialize_error_response,
@@ -680,6 +703,7 @@ mod tests {
             program_status: ProgramStatus::Pending,
             program_status_since: Default::default(),
             deployment_error: None,
+            deployment_config: None,
             deployment_location: None,
             refresh_version: Version(3),
             storage_status: StorageStatus::Cleared,
@@ -895,6 +919,75 @@ mod tests {
         ));
     }
 
+    /// A deployment error from a pipeline on an unfixed runtime can carry a
+    /// connection URI with its password; the stored copy must not.
+    #[test]
+    fn error_response_is_stored_without_url_passwords() {
+        let uri = "postgres://feldera:stored-secret-2136@db.internal:5432/app";
+        let error_response = ErrorResponse {
+            message: format!("Failed to connect to {uri}"),
+            error_code: Cow::from("InitializationError"),
+            details: json!({"error": format!("Failed to connect to {uri}")}),
+        };
+        let stored = serialize_error_response(&error_response).unwrap();
+        assert!(!stored.contains("stored-secret-2136"), "{stored}");
+        // A row written before the fix is read without the password too.
+        let old_row = format!(
+            r#"{{"message": "Failed to connect to {uri}", "error_code": "InitializationError", "details": {{}}}}"#
+        );
+        assert_eq!(
+            deserialize_error_response(&old_row).unwrap().message,
+            "Failed to connect to postgres://feldera:[REDACTED]@db.internal:5432/app"
+        );
+        assert_eq!(
+            deserialize_diagnostic_json(&format!(r#"{{"reason": "status body: {uri}"}}"#)).unwrap(),
+            json!({"reason": "status body: postgres://feldera:[REDACTED]@db.internal:5432/app"})
+        );
+        assert_eq!(
+            deserialize_error_response(&stored).unwrap(),
+            ErrorResponse {
+                message: "Failed to connect to postgres://feldera:[REDACTED]@db.internal:5432/app"
+                    .to_string(),
+                error_code: Cow::from("InitializationError"),
+                details: json!({
+                    "error": "Failed to connect to postgres://feldera:[REDACTED]@db.internal:5432/app"
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn connection_syntax_regressions_are_scrubbed_on_read_and_write() {
+        for uri in [
+            "postgres://u@host/db?%70assword=db-secret-2136",
+            "postgres://u:db-secret-2136 with space@host/db",
+            r"host=host password='head\'db-secret-2136' dbname=db",
+            "host=host password='head\ndb-secret-2136' dbname=db",
+        ] {
+            let original = ErrorResponse {
+                message: format!("Failed to connect to {uri}"),
+                error_code: Cow::from("InitializationError"),
+                details: json!({"error": uri}),
+            };
+            let old_row = serde_json::to_string(&original).unwrap();
+            let stored = serialize_error_response(&original).unwrap();
+            assert!(!stored.contains("db-secret-2136"), "{stored}");
+            for row in [&old_row, &stored] {
+                let error = deserialize_error_response(row).unwrap();
+                assert_eq!(error.error_code, "InitializationError");
+                assert!(
+                    !serde_json::to_string(&error)
+                        .unwrap()
+                        .contains("db-secret-2136")
+                );
+            }
+            let details =
+                deserialize_diagnostic_json(&serde_json::to_string(&original.details).unwrap())
+                    .unwrap();
+            assert!(!details.to_string().contains("db-secret-2136"));
+        }
+    }
+
     #[test]
     fn program_error_de_serialization() {
         // ProgramError -> JSON string -> ProgramError is the same as original
@@ -916,11 +1009,11 @@ mod tests {
                     },
                 )],
             }),
-            rust_compilation: Some(RustCompilationInfo {
-                exit_code: 89,
-                stdout: "stdout-example".to_string(),
-                stderr: "stderr-example".to_string(),
-            }),
+            rust_compilation: Some(RustCompilationInfo::from_process_output_streams(
+                89,
+                "stdout-example".to_string(),
+                "stderr-example".to_string(),
+            )),
             system_error: Some("system-error-example".to_string()),
         };
         let data = serialize_program_error(&program_error).unwrap();
@@ -963,6 +1056,7 @@ mod tests {
                 system_error: None,
             }
         );
+        // Older rust_compilation JSON omitted `messages`.
         assert_eq!(
             deserialize_program_error(
                 "{ \"sql_compilation\": { \"exit_code\": 0, \"messages\": [] }, \"rust_compilation\": { \"exit_code\": 0, \"stdout\": \"\", \"stderr\": \"\" } }"
@@ -973,11 +1067,11 @@ mod tests {
                     exit_code: 0,
                     messages: vec![],
                 }),
-                rust_compilation: Some(RustCompilationInfo {
-                    exit_code: 0,
-                    stdout: "".to_string(),
-                    stderr: "".to_string(),
-                }),
+                rust_compilation: Some(RustCompilationInfo::from_process_output_streams(
+                    0,
+                    "".to_string(),
+                    "".to_string(),
+                )),
                 system_error: None,
             }
         );
@@ -991,11 +1085,11 @@ mod tests {
                     exit_code: 2,
                     messages: vec![],
                 }),
-                rust_compilation: Some(RustCompilationInfo {
-                    exit_code: 3,
-                    stdout: "a".to_string(),
-                    stderr: "b".to_string(),
-                }),
+                rust_compilation: Some(RustCompilationInfo::from_process_output_streams(
+                    3,
+                    "a".to_string(),
+                    "b".to_string(),
+                )),
                 system_error: None,
             }
         );

@@ -72,7 +72,7 @@ pub enum TupleFormat {
     Dense = 1,
 }
 
-// Make sure to also call `dbsp_adapters::deserialize_without_context!`
+// Make sure to also call `feldera_types::deserialize_without_context!`
 // and `sltsqlvalue::to_sql_row_impl!` for each new tuple type.
 // Also the compiler currently generates Tup11..Tup* if necessary,
 // so if e.g., we add Tup11 here the compiler needs to be adjusted too.
@@ -114,6 +114,7 @@ deserialize_without_context!(Tup10, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
     rkyv::Serialize,
     rkyv::Deserialize,
     feldera_macros::IsNone,
+    feldera_macros::OrdRepr,
 )]
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 #[archive(bound())]

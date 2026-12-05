@@ -2,8 +2,8 @@ use crate::api::error::ApiError;
 use crate::common_error::CommonError;
 use crate::compiler::error::CompilerError;
 use crate::compiler::rust_compiler::{
-    CLEANUP_INTERVAL, RustCompilationError, RustCompilationResult, cleanup_pipeline_binaries,
-    perform_rust_compilation, rust_compiler_task,
+    CLEANUP_INTERVAL, RustCompilationError, RustCompilationResult, cargo_profile_dir,
+    cleanup_pipeline_binaries, perform_rust_compilation, rust_compiler_task,
 };
 use crate::compiler::sql_compiler::{
     ProgramValidationRequest, SqlCompilationError, SqlCompilationOutput, decide_stale_jar,
@@ -12,7 +12,8 @@ use crate::compiler::sql_compiler::{
 };
 use crate::compiler::util::{
     CleanupDecision, DiskSpace, cleanup_specific_directories, cleanup_specific_files,
-    pipeline_binary_filename, program_info_filename, validate_is_sha256_checksum,
+    crate_name_pipeline_main, pipeline_binary_filename, program_info_filename,
+    validate_is_sha256_checksum,
 };
 use crate::config::{CommonConfig, CompilerConfig};
 use crate::db::probe::DbProbe;
@@ -23,8 +24,13 @@ use crate::db::types::tenant::TenantId;
 use crate::db::types::version::Version;
 use crate::error::ManagerError;
 use actix_files::NamedFile;
+use actix_web::body::MessageBody;
+use actix_web::dev::{ServiceRequest, ServiceResponse};
 use actix_web::error::PayloadError;
+use actix_web::http::Method;
+use actix_web::middleware::{Condition, Next, from_fn};
 use actix_web::{HttpRequest, HttpResponse, HttpServer, Responder, get, post, web};
+use feldera_mtls::{Caller, authorize};
 use futures_util::{Stream, StreamExt};
 use std::net::TcpListener;
 use std::path::Path;
@@ -241,7 +247,7 @@ async fn get_binary(
         ));
 
     // Read and return file as response
-    Ok(NamedFile::open_async(binary_file_path).await)
+    Ok(NamedFile::open(binary_file_path))
 }
 
 /// Retrieves the program info file (that contains `PipelineConfigProgramInfo` data).
@@ -304,7 +310,7 @@ async fn get_program_info(
         ));
 
     // Read and return file as response
-    Ok(NamedFile::open_async(info_file_path).await)
+    Ok(NamedFile::open(info_file_path))
 }
 
 /// Uploads a compiled binary using streaming.
@@ -509,6 +515,13 @@ async fn upload_program_info(
         "integrity_checksum": expected_integrity_checksum,
         "file_size": total_size
     })))
+}
+
+/// JSON body settings of the compiler server. `/validate_program` gets the program from the API
+/// server, which already applied its own limit (`--max-json-body-bytes`), so there is no second
+/// limit here. The actix-web default of 2 MiB would reject programs that the API server accepts.
+fn json_config() -> web::JsonConfig {
+    web::JsonConfig::default().limit(usize::MAX)
 }
 
 /// Validates a SQL program by running the SQL compiler without persisting
@@ -802,6 +815,8 @@ async fn create_working_directory_if_not_exists(
 
 /// Performs SQL and Rust compilation of a dummy program such that subsequent
 /// compilations are faster and a `Cargo.lock` has already been generated.
+/// Afterward, builds the binaries of `--prebuild-sql-program` into
+/// `--prebuilt-binaries-directory`.
 pub async fn compiler_precompile(
     common_config: CommonConfig,
     config: CompilerConfig,
@@ -809,7 +824,80 @@ pub async fn compiler_precompile(
     // Compiler working directory
     create_working_directory_if_not_exists(&config).await?;
 
-    // Dummy pipeline program values
+    let (rust_result, sql_duration) = precompile_program(&common_config, &config, "").await?;
+    info!(
+        "Pre-compilation finished: SQL took {:.2}s and Rust took {:.2}s (source checksum: {}; binary integrity checksum: {}, binary size: {} bytes, program info integrity checksum: {}, profile: {})",
+        sql_duration.as_secs_f64(),
+        rust_result.duration.as_secs_f64(),
+        rust_result.source_checksum,
+        rust_result.binary_integrity_checksum,
+        rust_result.binary_size,
+        rust_result.program_info_integrity_checksum,
+        rust_result.profile
+    );
+
+    for sql_program_path in &config.prebuild_sql_program {
+        prebuild_program(&common_config, &config, Path::new(sql_program_path)).await?;
+    }
+    Ok(())
+}
+
+/// Builds the binary of the SQL program at `sql_program_path` into the
+/// prebuilt binaries directory.
+async fn prebuild_program(
+    common_config: &CommonConfig,
+    config: &CompilerConfig,
+    sql_program_path: &Path,
+) -> Result<(), ManagerError> {
+    let prebuilt_binaries_directory = config
+        .prebuilt_binaries_directory
+        .as_ref()
+        .expect("clap requires --prebuilt-binaries-directory with --prebuild-sql-program");
+    let program_code = fs::read_to_string(sql_program_path).await.map_err(|e| {
+        CompilerError::PrecompilationError {
+            error: format!("unable to read '{}': {e}", sql_program_path.display()),
+        }
+    })?;
+    let (rust_result, _sql_duration) =
+        precompile_program(common_config, config, &program_code).await?;
+    let prebuilt_binary_key = rust_result
+        .prebuilt_binary_key
+        .as_ref()
+        .expect("Rust compilation names the prebuilt binary when the directory is configured");
+    let prebuilt_binary_path = Path::new(prebuilt_binaries_directory).join(prebuilt_binary_key);
+    // A program already present was delivered from the directory without building it.
+    if !prebuilt_binary_path.is_file() {
+        let built_binary_path = cargo_profile_dir(
+            &config.working_dir().join("rust-compilation"),
+            &rust_result.profile,
+        )
+        .join(crate_name_pipeline_main(PipelineId(Uuid::nil())));
+        fs::copy(&built_binary_path, &prebuilt_binary_path)
+            .await
+            .map_err(|e| CompilerError::PrecompilationError {
+                error: format!(
+                    "unable to copy '{}' to '{}': {e}",
+                    built_binary_path.display(),
+                    prebuilt_binary_path.display()
+                ),
+            })?;
+    }
+    info!(
+        "Prebuilt binary of '{}' (profile: {}): {}",
+        sql_program_path.display(),
+        rust_result.profile,
+        prebuilt_binary_path.display()
+    );
+    Ok(())
+}
+
+/// Performs SQL and Rust compilation of `program_code` as the nil pipeline,
+/// returning the Rust compilation result and the SQL compilation duration.
+async fn precompile_program(
+    common_config: &CommonConfig,
+    config: &CompilerConfig,
+    program_code: &str,
+) -> Result<(RustCompilationResult, Duration), ManagerError> {
     let tenant_id = TenantId(Uuid::nil());
     let pipeline_id = PipelineId(Uuid::nil());
     let platform_version = &common_config.platform_version;
@@ -826,14 +914,13 @@ pub async fn compiler_precompile(
             e,
         )
     })?;
-    let program_code = "";
     let udf_rust = "";
     let udf_toml = "";
 
     // SQL
     let (program_info, sql_duration, _) = perform_sql_compilation(
-        &common_config,
-        &config,
+        common_config,
+        config,
         None,
         tenant_id,
         pipeline_id,
@@ -842,8 +929,6 @@ pub async fn compiler_precompile(
         program_version,
         &program_config,
         program_code,
-        udf_rust,
-        udf_toml,
         SqlCompilationOutput::Full,
     )
     .await
@@ -864,17 +949,9 @@ pub async fn compiler_precompile(
     })?;
 
     // Rust
-    let RustCompilationResult {
-        source_checksum,
-        binary_integrity_checksum,
-        binary_size,
-        program_info_integrity_checksum,
-        profile,
-        duration: rust_duration,
-        rustc_result: _rustc_result,
-    } = perform_rust_compilation(
-        &common_config,
-        &config,
+    let rust_result = perform_rust_compilation(
+        common_config,
+        config,
         None,
         tenant_id,
         pipeline_id,
@@ -905,19 +982,7 @@ pub async fn compiler_precompile(
             CompilerError::PrecompilationError { error }
         }
     })?;
-
-    // Success
-    info!(
-        "Pre-compilation finished: SQL took {:.2}s and Rust took {:.2}s (source checksum: {}; binary integrity checksum: {}, binary size: {} bytes, program info integrity checksum: {}, profile: {})",
-        sql_duration.as_secs_f64(),
-        rust_duration.as_secs_f64(),
-        source_checksum,
-        binary_integrity_checksum,
-        binary_size,
-        program_info_integrity_checksum,
-        profile
-    );
-    Ok(())
+    Ok((rust_result, sql_duration))
 }
 
 /// Main to start the compiler, which consists of:
@@ -996,6 +1061,34 @@ pub async fn artifact_server_main(
     }))
 }
 
+/// Decides whether `caller` may send a `method` request for `path` to the compiler server.
+/// Routes that are not listed are for the control plane only, so new routes start closed.
+fn is_compiler_request_allowed(caller: &Caller, method: &Method, path: &str) -> bool {
+    if *caller == Caller::ControlPlane {
+        return true;
+    }
+    if method == Method::GET && path == "/healthz" {
+        return true;
+    }
+    let Caller::Pipeline(own_id) = caller else {
+        return false;
+    };
+    // GET /binary/{pipeline_id}/... and GET /program_info/{pipeline_id}/... on the raw path:
+    // a percent-encoded id is not a UUID, so it is refused.
+    let mut segments = path.strip_prefix('/').unwrap_or(path).split('/');
+    method == Method::GET
+        && matches!(segments.next(), Some("binary" | "program_info"))
+        && segments.next().and_then(|id| Uuid::parse_str(id).ok()) == Some(*own_id)
+}
+
+/// Refuses the compiler server requests that [`is_compiler_request_allowed`] does not allow.
+async fn authorize_compiler_caller(
+    req: ServiceRequest,
+    next: Next<impl MessageBody>,
+) -> Result<ServiceResponse<impl MessageBody>, actix_web::Error> {
+    authorize("compiler", is_compiler_request_allowed, req, next).await
+}
+
 /// Spawns the compiler HTTP(S) server serving artifacts, uploads, program
 /// validation, and health checks. Panics if the listener cannot be bound.
 async fn spawn_compiler_http_server(
@@ -1003,14 +1096,21 @@ async fn spawn_compiler_http_server(
     config: &CompilerConfig,
     db: &Arc<Mutex<StoragePostgres>>,
 ) -> JoinHandle<Result<(), std::io::Error>> {
+    let require_client_certificates = common_config.require_client_certificates;
+    let server_config = common_config.internal_https_server_config();
     let config = web::Data::new(config.clone());
     let common_config_data = web::Data::new(common_config.clone());
     let probe = web::Data::new(DbProbe::new(db.clone()).await);
     let server = HttpServer::new(move || {
         actix_web::App::new()
+            .wrap(Condition::new(
+                require_client_certificates,
+                from_fn(authorize_compiler_caller),
+            ))
             .app_data(config.clone())
             .app_data(common_config_data.clone())
             .app_data(probe.clone())
+            .app_data(json_config())
             .service(check_compilation_artifacts)
             .service(get_binary)
             .service(get_program_info)
@@ -1019,6 +1119,7 @@ async fn spawn_compiler_http_server(
             .service(validate_program_endpoint)
             .service(healthz)
     })
+    .on_connect(Caller::record)
     .workers(common_config.http_workers)
     .worker_max_blocking_threads(std::cmp::max(512 / common_config.http_workers, 1));
     let listener = TcpListener::bind((
@@ -1031,21 +1132,19 @@ async fn spawn_compiler_http_server(
             common_config.bind_address, common_config.compiler_port
         )
     });
-    let http_server = spawn(
-        if let Some(server_config) = common_config.https_server_config() {
-            server
-                .listen_rustls_0_23(listener, server_config)
-                .expect("compiler HTTPS server unable to listen")
-                .run()
-        } else {
-            server
-                .listen(listener)
-                .expect("compiler HTTP server unable to listen")
-                .run()
-        },
-    );
+    let http_server = spawn(if let Some(server_config) = server_config {
+        server
+            .listen_rustls_0_23(listener, server_config)
+            .expect("compiler HTTPS server unable to listen")
+            .run()
+    } else {
+        server
+            .listen(listener)
+            .expect("compiler HTTP server unable to listen")
+            .run()
+    });
     info!(
-        "Compiler {} server: ready on port {} ({} workers)",
+        "Compiler {} server: ready on port {} ({} workers, client certificates {})",
         if common_config.enable_https {
             "HTTPS"
         } else {
@@ -1053,6 +1152,11 @@ async fn spawn_compiler_http_server(
         },
         common_config.compiler_port,
         common_config.http_workers,
+        if require_client_certificates {
+            "required"
+        } else {
+            "not required"
+        },
     );
     http_server
 }
@@ -1186,7 +1290,11 @@ mod test {
             binary_upload_timeout_secs: 600,
             binary_upload_max_retries: 3,
             binary_upload_retry_delay_ms: 1000,
+            gen2_udf_sdk_path: None,
+            gen2_udf_sdk_version: None,
             precompile: false,
+            prebuilt_binaries_directory: None,
+            prebuild_sql_program: vec![],
         })
         .await
         .unwrap();
@@ -1206,7 +1314,11 @@ mod test {
             binary_upload_timeout_secs: 600,
             binary_upload_max_retries: 3,
             binary_upload_retry_delay_ms: 1000,
+            gen2_udf_sdk_path: None,
+            gen2_udf_sdk_version: None,
             precompile: false,
+            prebuilt_binaries_directory: None,
+            prebuild_sql_program: vec![],
         })
         .await
         .unwrap();
@@ -1614,7 +1726,11 @@ mod test {
             binary_upload_timeout_secs: 600,
             binary_upload_max_retries: 3,
             binary_upload_retry_delay_ms: 1000,
+            gen2_udf_sdk_path: None,
+            gen2_udf_sdk_version: None,
             precompile: false,
+            prebuilt_binaries_directory: None,
+            prebuild_sql_program: vec![],
         };
 
         (tempdir, config)
@@ -1634,6 +1750,33 @@ mod test {
                 .service(upload_binary),
         )
         .await
+    }
+
+    /// `/validate_program` accepts a program over the actix-web default JSON limit of 2 MiB.
+    #[actix_web::test]
+    async fn validate_program_accepts_large_program() {
+        let (_tempdir, config) = create_test_config("validate_large");
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(config))
+                .app_data(web::Data::new(crate::config::CommonConfig::test_config()))
+                .app_data(super::json_config())
+                .service(super::validate_program_endpoint),
+        )
+        .await;
+        let body = serde_json::json!({
+            "program_config": {},
+            "program_code": "x".repeat(3 * 1024 * 1024),
+            "ir": false,
+        });
+        let req = actix_test::TestRequest::post()
+            .uri("/validate_program")
+            .set_json(&body)
+            .to_request();
+        let resp = actix_test::call_service(&app, req).await;
+        // The test config has no SQL compiler, so the response carries a compiler error. The
+        // status shows that the server read the body.
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
     }
 
     /// Creates test binary data of specified size with predictable pattern
@@ -1715,6 +1858,340 @@ mod test {
                 &self.source_checksum,
                 &self.integrity_checksum,
             )
+        }
+    }
+
+    /// Client certificates: route table and TLS handshakes of the compiler server.
+    mod client_certificates {
+        use crate::compiler::main::{
+            authorize_compiler_caller, check_compilation_artifacts, get_binary,
+            is_compiler_request_allowed, upload_binary,
+        };
+        use crate::compiler::util::pipeline_binary_filename;
+        use crate::config::{CommonConfig, CompilerConfig};
+        use crate::db::types::pipeline::PipelineId;
+        use crate::db::types::program::CompilationProfile;
+        use crate::db::types::version::Version;
+        use actix_web::http::{Method, StatusCode};
+        use actix_web::middleware::from_fn;
+        use actix_web::{App, HttpResponse, HttpServer, web};
+        use feldera_mtls::{CONTROL_PLANE_CERTIFICATE_URI, Caller, pipeline_certificate_uri};
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+            SanType,
+        };
+        use std::net::TcpListener;
+        use std::path::Path;
+        use uuid::Uuid;
+
+        const PIPELINE_A: PipelineId = PipelineId(Uuid::from_u128(0xa));
+        const PIPELINE_B: PipelineId = PipelineId(Uuid::from_u128(0xb));
+        const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        /// `id` with its first character percent-encoded, which the router decodes.
+        fn percent_encoded(id: PipelineId) -> String {
+            let id = id.to_string();
+            format!("%{:02X}{}", id.as_bytes()[0], &id[1..])
+        }
+
+        struct TestCa {
+            issuer: Issuer<'static, KeyPair>,
+            pem: String,
+        }
+
+        fn test_ca(name: &str) -> TestCa {
+            let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, name);
+            let key = KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            TestCa {
+                pem: cert.pem(),
+                issuer: Issuer::new(params, key),
+            }
+        }
+
+        /// Issues a certificate with these SANs and returns (certificate chain PEM, key PEM).
+        fn issue(
+            ca: &TestCa,
+            sans: Vec<SanType>,
+            eku: ExtendedKeyUsagePurpose,
+        ) -> (String, String) {
+            let mut params = CertificateParams::default();
+            params.subject_alt_names = sans;
+            params.extended_key_usages = vec![eku];
+            let key = KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &ca.issuer).unwrap();
+            (format!("{}{}", cert.pem(), ca.pem), key.serialize_pem())
+        }
+
+        fn uri(uri: &str) -> SanType {
+            SanType::URI(uri.try_into().unwrap())
+        }
+
+        /// Each caller reaches only the routes of the compiler server route table, also when
+        /// the path is percent-encoded.
+        #[test]
+        fn compiler_route_table() {
+            use Caller::{Anonymous, ControlPlane, External, Pipeline};
+            let a = PIPELINE_A.to_string();
+            let b = PIPELINE_B.to_string();
+            let binary_a = format!("/binary/{a}/1/{SHA}/{SHA}");
+            let binary_b = format!("/binary/{b}/1/{SHA}/{SHA}");
+            let info_a = format!("/program_info/{a}/1/{SHA}/{SHA}");
+            let info_b = format!("/program_info/{b}/1/{SHA}/{SHA}");
+            let artifacts_a = format!("/artifacts/{a}/1/{SHA}/{SHA}/{SHA}");
+            let binary_a_upper = format!("/binary/{}/1/{SHA}/{SHA}", a.to_uppercase());
+            let binary_a_encoded = format!("/binary/{}/1/{SHA}/{SHA}", percent_encoded(PIPELINE_A));
+            let binary_b_encoded = format!("/binary/{}/1/{SHA}/{SHA}", percent_encoded(PIPELINE_B));
+            let binary_b_urn = format!("/binary/urn:uuid:{b}/1/{SHA}/{SHA}");
+            let binary_a_slash_b = format!("/binary/{a}%2F..%2F{b}/1/{SHA}/{SHA}");
+            let binary_a_double_slash = format!("//binary/{a}/1/{SHA}/{SHA}");
+            let callers = [
+                ControlPlane,
+                Pipeline(PIPELINE_A.0),
+                External("urn:example:sidecar".to_string()),
+                Anonymous,
+            ];
+
+            #[rustfmt::skip]
+            let table: Vec<(Method, &str, [bool; 4])> = vec![
+                //                                     control plane, pipeline A, external, anonymous
+                (Method::GET,  &binary_a,               [true, true,  false, false]),
+                (Method::GET,  &binary_b,               [true, false, false, false]),
+                (Method::GET,  &info_a,                 [true, true,  false, false]),
+                (Method::GET,  &info_b,                 [true, false, false, false]),
+                (Method::GET,  &artifacts_a,            [true, false, false, false]),
+                (Method::POST, &binary_a,               [true, false, false, false]),
+                (Method::POST, &info_a,                 [true, false, false, false]),
+                (Method::POST, "/validate_program",     [true, false, false, false]),
+                (Method::GET,  "/healthz",              [true, true,  true,  true]),
+                (Method::GET,  "/health%7Az",           [true, false, false, false]),
+                (Method::GET,  "/unknown",              [true, false, false, false]),
+                (Method::GET,  "/binary/A/1/x/y",       [true, false, false, false]),
+                (Method::GET,  &binary_a_upper,         [true, true,  false, false]),
+                (Method::GET,  &binary_a_encoded,       [true, false, false, false]),
+                (Method::GET,  &binary_b_encoded,       [true, false, false, false]),
+                (Method::GET,  &binary_b_urn,           [true, false, false, false]),
+                (Method::GET,  &binary_a_slash_b,       [true, false, false, false]),
+                (Method::GET,  &binary_a_double_slash,  [true, false, false, false]),
+            ];
+            for (method, path, expected) in table {
+                for (caller, allowed) in callers.iter().zip(expected) {
+                    assert_eq!(
+                        is_compiler_request_allowed(caller, &method, path),
+                        allowed,
+                        "{caller:?} {method} {path}"
+                    );
+                }
+            }
+        }
+
+        fn write(dir: &Path, name: &str, contents: &str) -> String {
+            let path = dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+
+        /// Configuration of a compiler server client that presents `client` (certificate chain
+        /// PEM, key PEM).
+        fn client_config(
+            dir: &Path,
+            server_ca: &TestCa,
+            client: Option<&(String, String)>,
+        ) -> CommonConfig {
+            let mut config = CommonConfig::test_config();
+            config.enable_https = true;
+            config.https_tls_cert_path = Some(write(dir, "client-trust.crt", &server_ca.pem));
+            config.https_tls_key_path = Some(write(dir, "unused.key", ""));
+            if let Some((cert, key)) = client {
+                let name = Uuid::now_v7();
+                config.https_client_cert_path = Some(write(dir, &format!("{name}.crt"), cert));
+                config.https_client_key_path = Some(write(dir, &format!("{name}.key"), key));
+            }
+            config
+        }
+
+        async fn client(
+            dir: &Path,
+            server_ca: &TestCa,
+            client: Option<&(String, String)>,
+        ) -> reqwest::Client {
+            client_config(dir, server_ca, client).reqwest_client().await
+        }
+
+        /// Over TLS, the compiler server identifies each caller by its client certificate and
+        /// answers only the requests of the route table.
+        #[actix_web::test]
+        async fn client_certificates_over_tls() {
+            crate::ensure_default_crypto_provider();
+            let dir = tempfile::tempdir().unwrap();
+            let server_ca = test_ca("server ca");
+            let private_ca = test_ca("private ca");
+            let foreign_ca = test_ca("foreign ca");
+
+            // Server: certificate from the server CA, client certificates from the private CA.
+            let (server_cert, server_key) = issue(
+                &server_ca,
+                vec![SanType::DnsName("localhost".try_into().unwrap())],
+                ExtendedKeyUsagePurpose::ServerAuth,
+            );
+            let mut server_common_config = CommonConfig::test_config();
+            server_common_config.enable_https = true;
+            server_common_config.https_tls_cert_path =
+                Some(write(dir.path(), "server.crt", &server_cert));
+            server_common_config.https_tls_key_path =
+                Some(write(dir.path(), "server.key", &server_key));
+            server_common_config.private_ca_cert_path =
+                Some(write(dir.path(), "private-ca.crt", &private_ca.pem));
+            server_common_config.require_client_certificates = true;
+            let server_tls_config = server_common_config.internal_https_server_config().unwrap();
+            // `ServerConfig::fips` does not cover the client certificate verifier, which uses
+            // `feldera_mtls::crypto_provider`.
+            #[cfg(feature = "fips")]
+            assert!(server_tls_config.fips() && feldera_mtls::crypto_provider().fips());
+
+            // Binaries of pipelines A and B that their downloads return.
+            let compiler_dir = tempfile::tempdir().unwrap();
+            let compiler_config = CompilerConfig {
+                compiler_working_directory: compiler_dir.path().to_string_lossy().into_owned(),
+                compilation_profile: CompilationProfile::Optimized,
+                sql_compiler_path: String::new(),
+                sql_compiler_cache_url: String::new(),
+                compilation_cargo_lock_path: String::new(),
+                dbsp_override_path: String::new(),
+                binary_upload_endpoint: None,
+                binary_upload_timeout_secs: 600,
+                binary_upload_max_retries: 3,
+                binary_upload_retry_delay_ms: 1000,
+                gen2_udf_sdk_path: None,
+                gen2_udf_sdk_version: None,
+                precompile: false,
+                prebuilt_binaries_directory: None,
+                prebuild_sql_program: vec![],
+            };
+            let binaries = compiler_dir
+                .path()
+                .join("rust-compilation/pipeline-binaries");
+            std::fs::create_dir_all(&binaries).unwrap();
+            for pipeline_id in [PIPELINE_A, PIPELINE_B] {
+                std::fs::write(
+                    binaries.join(pipeline_binary_filename(&pipeline_id, Version(1), SHA, SHA)),
+                    b"binary",
+                )
+                .unwrap();
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let compiler_config = web::Data::new(compiler_config);
+            let server = HttpServer::new(move || {
+                App::new()
+                    .wrap(from_fn(authorize_compiler_caller))
+                    .app_data(compiler_config.clone())
+                    .service(check_compilation_artifacts)
+                    .service(get_binary)
+                    .service(upload_binary)
+                    .route("/healthz", web::get().to(HttpResponse::Ok))
+            })
+            .on_connect(Caller::record)
+            .workers(1)
+            .listen_rustls_0_23(listener, server_tls_config)
+            .unwrap()
+            .run();
+            let server_handle = server.handle();
+            actix_web::rt::spawn(server);
+
+            let url = |path: &str| format!("https://localhost:{port}{path}");
+            let binary_a = url(&format!("/binary/{PIPELINE_A}/1/{SHA}/{SHA}"));
+            let binary_b = url(&format!("/binary/{PIPELINE_B}/1/{SHA}/{SHA}"));
+            let binary_b_encoded = url(&format!(
+                "/binary/{}/1/{SHA}/{SHA}",
+                percent_encoded(PIPELINE_B)
+            ));
+            let artifacts_a = url(&format!("/artifacts/{PIPELINE_A}/1/{SHA}/{SHA}/none"));
+
+            let anonymous = client(dir.path(), &server_ca, None).await;
+            let control_plane_cert = issue(
+                &private_ca,
+                vec![uri(CONTROL_PLANE_CERTIFICATE_URI)],
+                ExtendedKeyUsagePurpose::ClientAuth,
+            );
+            let control_plane = client(dir.path(), &server_ca, Some(&control_plane_cert)).await;
+            // In a FIPS build, client certificates keep both ends of the handshake FIPS
+            // compliant.
+            #[cfg(feature = "fips")]
+            assert!(
+                client_config(dir.path(), &server_ca, Some(&control_plane_cert))
+                    .https_client_tls_config()
+                    .fips()
+            );
+            let pipeline_a_cert = issue(
+                &private_ca,
+                vec![uri(&pipeline_certificate_uri(PIPELINE_A.0))],
+                ExtendedKeyUsagePurpose::ClientAuth,
+            );
+            let pipeline_a = client(dir.path(), &server_ca, Some(&pipeline_a_cert)).await;
+            let foreign_cert = issue(
+                &foreign_ca,
+                vec![uri(CONTROL_PLANE_CERTIFICATE_URI)],
+                ExtendedKeyUsagePurpose::ClientAuth,
+            );
+            let foreign = client(dir.path(), &server_ca, Some(&foreign_cert)).await;
+
+            let get = |client: &reqwest::Client, url: &str| client.get(url).send();
+            let status = |response: reqwest::Response| {
+                StatusCode::from_u16(response.status().as_u16()).unwrap()
+            };
+
+            assert_eq!(
+                status(get(&anonymous, &url("/healthz")).await.unwrap()),
+                StatusCode::OK
+            );
+            assert_eq!(
+                status(get(&anonymous, &binary_a).await.unwrap()),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                status(get(&control_plane, &binary_a).await.unwrap()),
+                StatusCode::OK
+            );
+            assert_eq!(
+                status(get(&control_plane, &artifacts_a).await.unwrap()),
+                StatusCode::OK
+            );
+            assert_eq!(
+                status(get(&pipeline_a, &binary_a).await.unwrap()),
+                StatusCode::OK
+            );
+            assert_eq!(
+                status(get(&pipeline_a, &binary_b).await.unwrap()),
+                StatusCode::FORBIDDEN
+            );
+            // The router decodes the path to the binary of pipeline B, which pipeline A may
+            // not download either.
+            assert_eq!(
+                status(get(&control_plane, &binary_b_encoded).await.unwrap()),
+                StatusCode::OK
+            );
+            assert_eq!(
+                status(get(&pipeline_a, &binary_b_encoded).await.unwrap()),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                status(get(&pipeline_a, &artifacts_a).await.unwrap()),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                status(pipeline_a.post(&binary_a).body("x").send().await.unwrap()),
+                StatusCode::FORBIDDEN
+            );
+            // A certificate from another CA fails the handshake.
+            assert!(get(&foreign, &url("/healthz")).await.is_err());
+
+            server_handle.stop(false).await;
         }
     }
 }

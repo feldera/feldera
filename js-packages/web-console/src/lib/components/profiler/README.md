@@ -6,7 +6,7 @@ Svelte 5 component wrapper for the `profiler-lib` visualization library. Provide
 
 ```svelte
 <script lang="ts">
-  import ProfilerDiagram from '$lib/components/profiler/ProfilerDiagram.svelte'
+  import ProfilerDiagram from '#lib/components/profiler/ProfilerDiagram.svelte'
   import type { JsonProfiles, Dataflow } from 'profiler-lib'
 
   // Fetch profile data from pipeline manager API
@@ -62,7 +62,7 @@ The component provides a complete UI layout:
 
 **Sidebar** (left):
 
-- Metric selector dropdown (time%, memory, etc.)
+- Metric selector dropdown (runtime_percent, memory, etc.)
 - Worker thread checkboxes
 - Navigator minimap
 
@@ -111,6 +111,7 @@ GET / v0 / pipelines / { pipeline_name } / circuit_profile
 Contains:
 
 - `worker_profiles[]`: Per-worker performance measurements
+- `hosts[]`: The host (pod, node, CPU and memory limits) of each range of workers
 - `graph`: Circuit structure (nodes, edges, hierarchies)
 
 ### Dataflow Graph (`Dataflow`)
@@ -137,7 +138,7 @@ Contains:
 ```svelte
 <script lang="ts">
   import { onMount } from 'svelte'
-  import ProfilerDiagram from '$lib/components/profiler/ProfilerDiagram.svelte'
+  import ProfilerDiagram from '#lib/components/profiler/ProfilerDiagram.svelte'
   import type { JsonProfiles, Dataflow } from 'profiler-lib'
 
   let profileData = $state<JsonProfiles | null>(null)
@@ -149,7 +150,7 @@ Contains:
     try {
       // Fetch both datasets in parallel
       const [profile, dataflow] = await Promise.all([
-        fetch(`/v0/pipelines/${pipelineId}/circuit_profile`).then((r) => r.json()),
+        fetch(`/v0/pipelines/${pipelineId}/circuit_json_profile`).then((r) => r.json()),
         fetch(`/dataflow/${pipelineId}.json`).then((r) => r.json())
       ])
 

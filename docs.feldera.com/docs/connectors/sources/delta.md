@@ -26,31 +26,23 @@ exactly once fault tolerance.
 |-----------------------------|--------|------------|---------------|
 | `uri`*                      | string |            | Table URI, e.g., `s3://feldera-fraud-detection-data/demographics_train`. Supported URI schemes include: <ul><li>AWS S3: `s3://`, `s3a://`</li><li>Azure Blob Storage: `az://`, `adl://`, `azure://`, `abfs://`, `abfss://`</li><li>Google Cloud Storage: `gs://`</li><li>`uc://` - Unity catalog</li></ul> |
 | `mode`*                     | enum   |            | Table read mode. Four options are available: <ul> <li>`snapshot` - read a snapshot of the table and stop.</li> <li>`follow` - follow the changelog of the table, only ingesting changes (new and deleted rows)</li> <li>`snapshot_and_follow` - Read a snapshot of the table before switching to the `follow` mode.  This mode implements the backfill pattern where we load historical data for the table before ingesting the stream of real-time updates.</li><li>`cdc` - Change-Data-Capture (CDC) mode. The connector treats the table as an append-only log where every row represents an insert or delete action. The order of actions is determined by the `cdc_order_by` property, and the type of each action is determined by the `cdc_delete_filter` property. Removed rows are ignored, so users can clean up old log entries without affecting the contents of the ingested stream. In this mode, the connector does not read the initial snapshot of the table and follows the transaction log starting from the version of the table specified by the `version` or `datetime` property. This mode reads a change log that the writer encoded as table rows; to read the Delta Lake change data feed (CDF), see [`change_feed`](#reading-the-change-data-feed).</li> </ul>|
-| `transaction_mode`          | enum   | `none`     | Determines how the connector breaks up its input into transactions. Supported values are `none`, `snapshot`, `catchup`, and `always`. See [below](#transactions) for details. |
+| `transaction_mode`          | enum   | `always`   | Determines how the connector breaks up its input into transactions. Supported values are `none`, `snapshot`, `catchup`, and `always`. See [below](#transactions) for details. |
 | `change_feed`               | enum   | `off`      | <p>How the connector reads changes: from the table's [Change Data Feed](#reading-the-change-data-feed), or from the data files each commit added and removed. The result is the same either way; the option chooses how a change is read.</p><ul><li>`auto` - read change data when a commit records it, otherwise read the commit's file actions.</li><li>`require` - like `auto`, but fail at startup unless the table has `delta.enableChangeDataFeed` set.</li><li>`off` - never read change data feed.</li></ul><p>Valid only in the `follow` and `snapshot_and_follow` modes.</p>|
-| `timestamp_column`          | string |            | Table column that serves as an event timestamp. When this option is specified, and `mode` takes an initial snapshot (`snapshot` or `snapshot_and_follow`), table rows are ingested in the timestamp order, respecting the [`LATENESS`](/sql/streaming#lateness-expressions) property of the column: each ingested row has a timestamp no more than `LATENESS` time units earlier than the most recent timestamp of any previously ingested row.  See details [below](#ingesting-time-series-data-from-a-delta-lake). |
+| `timestamp_column`          | string |            | Table column that serves as an event timestamp. When this option is specified, and `mode` takes an initial snapshot (`snapshot` or `snapshot_and_follow`), table rows are ingested in the timestamp order, respecting the [`LATENESS`](/sql/streaming#lateness-expressions) property of the column: each ingested row has a timestamp no more than `LATENESS` time units earlier than the most recent timestamp of any previously ingested row.  For efficient ingest, the Delta log must keep statistics for this column. See details [below](#ingesting-time-series-data-from-a-delta-lake). |
 | <a name="filter">`filter`</a> | string |            | <p>Optional row filter.</p> <p>When specified, only rows that satisfy the filter condition are read from the delta table. The condition must be a valid SQL Boolean expression that can be used in the `where` clause of the `select * from my_table where ...` query.</p> |
-| `snapshot_filter`           | string |            | <p>Optional snapshot filter.</p><p>This option is only valid in a mode that takes an initial snapshot: `snapshot` or `snapshot_and_follow`. When specified, only rows that satisfy the filter condition are included in the snapshot.</p> <p>The condition must be a valid SQL Boolean expression that can be used in  the `where` clause of the `select * from snapshot where ...` query.</p><p>Unlike the `filter` option, which applies to all records retrieved from the table, this filter only applies to rows in the initial snapshot of the table. For instance, it can be used to specify the range of event times to include in the snapshot, e.g.: `ts BETWEEN TIMESTAMP '2005-01-01 00:00:00' AND TIMESTAMP '2010-12-31 23:59:59'`. This option can be used together with the `filter` option. During the initial snapshot, only rows that satisfy both `filter` and `snapshot_filter` are retrieved from the Delta table. When subsequently following changes in the the transaction log (`mode = snapshot_and_follow`), all rows that meet the `filter` condition are ingested, regardless of `snapshot_filter`. </p> |
+| `snapshot_filter`           | string |            | <p>Optional snapshot filter.</p><p>This option is only valid in a mode that takes an initial snapshot: `snapshot` or `snapshot_and_follow`. When specified, only rows that satisfy the filter condition are included in the snapshot.</p> <p>The condition must be a valid SQL Boolean expression that can be used in  the `where` clause of the `select * from snapshot where ...` query.</p><p>Unlike the `filter` option, which applies to all records retrieved from the table, this filter only applies to rows in the initial snapshot of the table. For instance, it can be used to specify the range of event times to include in the snapshot, e.g.: `ts BETWEEN TIMESTAMP '2005-01-01 00:00:00' AND TIMESTAMP '2010-12-31 23:59:59'`. This option can be used together with the `filter` option. During the initial snapshot, only rows that satisfy both `filter` and `snapshot_filter` are retrieved from the Delta table. When subsequently following changes in the the transaction log (`mode = snapshot_and_follow`), all rows that meet the `filter` condition are ingested, regardless of `snapshot_filter`. </p><p>The filter skips a data file only when its columns are partition columns or have statistics in the Delta log. Otherwise the connector reads every data file. See [statistics](#ingesting-time-series-data-from-a-delta-lake).</p> |
 | `version`, `start_version`  | integer|            | <p>Optional table version.  When this option is set, the connector finds and opens the specified version of the table. In the snapshot-taking modes it retrieves the snapshot of this version of the table.  In the log-following modes (`follow`, `snapshot_and_follow`, `cdc`) it follows transaction log records **after** this version.</p><p>Note: at most one of `version` and `datetime` options can be specified.  When neither of the two options is specified, the latest committed version of the table is used.</p> |
 | `datetime`                  | string |            | <p>Optional timestamp for the snapshot in the ISO-8601/RFC-3339 format, e.g., "2024-12-09T16:09:53+00:00". When this option is set, the connector finds and opens the version of the table as of the specified point in time (based on the server time recorded in the transaction log, not the event time encoded in the data).  In the snapshot-taking modes it retrieves the snapshot of this version of the table.  In the log-following modes (`follow`, `snapshot_and_follow`, `cdc`) it follows transaction log records **after** this version.</p><p> Note: at most one of `version` and `datetime` options can be specified.  When neither of the two options is specified, the latest committed version of the table is used.</p>|
 | `end_version`               | integer|            | <p>Optional final table version.</p><p>Valid only when the connector follows the transaction log: `follow`, `snapshot_and_follow`, or `cdc` mode.</p><p>When set, the connector will stop scanning the table’s transaction log after reaching this version or any greater version.</p><p>This bound is inclusive: if the specified version appears in the log, it will be processed before signaling end-of-input.</p>|
 | `cdc_delete_filter`          | string |            | <p>A predicate that determines whether the record represents a deletion.</p><p>This setting is only valid in the `cdc` mode. It specifies a predicate applied to each row in the Delta table to determine whether the row represents a deletion event. Its value must be a valid Boolean SQL expression that can be used in a query of the form `SELECT * from <table> WHERE <cdc_delete_filter>`.</p>|
 | `cdc_order_by`              | string |            | <p>An expression that determines the ordering of updates in the Delta table.</p><p>This setting is only valid in the `cdc` mode. It specifies a predicate applied to each row in the Delta table to determine the order in which updates in the table should be applied. Its value must be a valid SQL expression that can be used in a query of the form `SELECT * from <table> ORDER BY <cdc_order_by>`.</p>|
-| `num_parsers`               | integer| 4          | The number of parallel parsing tasks the connector uses to process data read from the table. Increasing this value can enhance performance by allowing more concurrent processing. Recommended range: 1–10.|
+| `num_parsers`               | integer| CPU cores, at most 16 | The number of record batches the connector parses at the same time. Parsing runs on a pool with one thread per CPU core that all connectors share, so a larger value only helps while the pool has idle threads. Each batch in flight holds memory. All connectors together keep at most two batches per CPU core in flight.|
 | `max_retries`               | integer| unlimited retries| <p>Maximum number of retries for failed object store operations.</p><p>Controls how many times the connector retries high-level storage operations, such as reading a Delta log entry or a Parquet file.</p><p>This is in addition to lower-level retries (e.g., individual S3 operation retries governed by storage options like `retry_timeout`). If those retries are exhausted or the failure is otherwise unrecoverable at the storage layer, the connector retries the entire operation.</p><p>Defaults to unlimited retries. Set to 0 to disable retries.</p><p>See [retries and at-least-once delivery](#retries-and-at-least-once-delivery)</p>|
 | `skip_unused_columns` (<b>DEPRECATED</b>) | bool   | false | <p>This property is deprecated. Use the [table-level `skip_unused_columns` property](/sql/grammar#ignoring-unused-columns) instead.</p><p>Don't read unused columns from the Delta table.  When set to `true`, this option instructs the connector to avoid reading columns from the Delta table that are not used in any view definitions. To be skipped, the columns must be either nullable or have default values. This can improve ingestion performance, especially for wide tables.</p><p>Note: The simplest way to exclude unused columns is to omit them from the Feldera SQL table declaration. The connector reads an undeclared column only when its own configuration names it in `filter`, `snapshot_filter`, `cdc_order_by`, or `cdc_delete_filter`. Additionally, the SQL compiler emits warnings for declared but unused columns—use these as a guide to optimize your schema.</p>|
 | `max_concurrent_readers`    | integer| 6          | <p>Maximum number of concurrent object store reads performed by all Delta Lake connectors.</p><p>This setting is used to limit the number of concurrent reads of the object store in a pipeline with a large number of Delta Lake connectors. When multiple connectors are simultaneously reading from the object store, this can lead to transport timeouts.</p><p>When enabled, this setting limits the number of concurrent reads across all connectors. This is a global setting that affects all Delta Lake connectors, and not just the connector where it is specified. It should therefore be used at most once in a pipeline.  If multiple connectors specify this setting, they must all use the same value.</p><p>The default value is 6.</p>|
 | `verbose`                   | integer| 0          | <p>Verbosity of the connector's logging.</p><ul><li>`0` - no verbose logging.</li><li>`1` - log every Delta log entry read in the log-following modes (`follow`, `snapshot_and_follow`, `cdc`), at INFO level.</li></ul><p>Values above 1 are reserved for future use.</p>|
 
 [*]: Required fields
-
-:::caution
-In `cdc` mode, transactions that need to reconcile Add and Remove actions
-(such as `MERGE` or `UPDATE`) are not currently supported on Delta tables
-whose schema contains a `Map` column. Ingest of such transactions fails
-with an error. Pure-append transactions on the same tables continue to
-work.
-:::
 
 ### Storage parameters
 
@@ -147,12 +139,18 @@ along with the following configuration options
 | `unity_msi_endpoint`, `databricks_msi_endpoint`                           | `UNITY_MSI_ENDPOINT`, `DATABRICKS_MSI_ENDPOINT` | Endpoint to request a IMDS managed identity token.                         |
 | `unity_object_id`, `databricks_object_id`                                 | `UNITY_OBJECT_ID`, `DATABRICKS_OBJECT_ID`| Object id for use with managed identity authentication.                           |
 | `unity_msi_resource_id`, `databricks_msi_resource_id`                     | `UNITY_MSI_RESOURCE_ID`, `DATABRICKS_MSI_RESOURCE_ID`| MSI resource id for use with managed identity authentication.         |
-| `unity_federated_token_file`, `databricks_federated_token_file`           | `UNITY_FEDERATED_TOKEN_FILE`, `DATABRICKS_FEDERATED_TOKEN_FILE`| File containing token for Azure AD workload identity federation.|
+| `unity_federated_token_file`, `databricks_federated_token_file`           | `UNITY_FEDERATED_TOKEN_FILE`, `DATABRICKS_FEDERATED_TOKEN_FILE`| File containing an OIDC token (for example a Kubernetes service account token) for Databricks workload identity federation. Use it with `unity_client_id` and `databricks_host` and no client secret. The file is read again on each token refresh.|
 | `unity_allow_http_url`, `databricks_allow_http_url`                       | `UNITY_ALLOW_HTTP_URL`, `DATABRICKS_ALLOW_HTTP_URL`| Allow http url (e.g. http://localhost:8080/api/2.1/...)                 |
     </TabItem>
 </Tabs>
 
 A typical connector config includes `unity_client_id`, `unity_client_secret`,  and `databricks_host` options.
+To authenticate without a long-lived secret, replace `unity_client_secret` with
+`unity_federated_token_file` ([workload identity federation](https://docs.databricks.com/aws/en/dev-tools/auth/oauth-federation)).
+If several credentials are set, the connector uses the first of: `unity_token`,
+`unity_client_id` + `unity_client_secret`, `unity_client_id` + `unity_federated_token_file`.
+Unity Catalog options are shared by all Delta Lake connectors in a pipeline, so use one
+type of credential for all of them.
 You may need to configure additional object store-specific properties,
 e.g., you may need to configure `aws_region` when opening a Delta table in S3.
 
@@ -187,7 +185,7 @@ Additional configuration options to configure HTTP client for remote object stor
 | Property                    | Type   | Default    | Description   |
 |-----------------------------|--------|------------|---------------|
 | `batch_size`                | integer| 8192       | <p>Maximum number of rows the connector decodes into one Arrow batch.</p><p>A batch is the unit the connector decodes a Parquet file into, and its memory cost is this many rows of every column it reads. Lower values reduce the memory a read holds at the cost of throughput. The connector already sizes its reads from the table's statistics, so this setting is rarely needed; reach for it when a read holds too much memory, or when the Delta log carries no row counts and so cannot be measured.</p>|
-| `scan_parallelism`          | integer| `io_workers`| <p>Number of data files the connector decodes concurrently.</p><p>Reading more files at a time is faster and holds more decoded data in memory at once. Unlike `max_concurrent_readers`, which caps concurrent object store reads across every Delta Lake connector in the pipeline, this applies to one connector and governs the parallelism of a single read.</p><p>Defaults to the pipeline's `io_workers`, or its `workers` when `io_workers` is not set.</p>|
+| `scan_parallelism`          | integer| `io_workers`| <p>Number of data files the connector decodes concurrently.</p><p>Reading more files at a time is faster and holds more decoded data in memory at once. Unlike `max_concurrent_readers`, which caps concurrent object store reads across every Delta Lake connector in the pipeline, this applies to one connector and governs the parallelism of a single read.</p><p>Defaults to the pipeline's `io_workers`, or to the workers on each host when `io_workers` is not set.</p>|
 
 ## Data type mapping
 
@@ -205,12 +203,13 @@ The following table lists supported Delta Lake data types and corresponding Feld
 | `SMALLINT`                  | `SMALLINT`       |               |
 | `STRING`                    | `STRING`         |               |
 | `DECIMAL(P,S)`              | `DECIMAL(P,S)`   | The largest supported precision `P` is 28.|
-| `TIMESTAMP`, `TIMESTAMP_NTZ`| `TIMESTAMP`      | Timestamp values are rounded to the nearest millisecond.  Feldera currently does not support timestamps with time zones.  When using the `TIMESTAMP` DeltaLake type, time zone information gets discarded. |
+| `TIMESTAMP`                 | `TIMESTAMP WITH TIME ZONE` or `TIMESTAMP` | Timestamp values are truncated to the microsecond.  Read into a `TIMESTAMP` column, the time zone information gets discarded. |
+| `TIMESTAMP_NTZ`             | `TIMESTAMP`      | Timestamp values are truncated to the microsecond. |
 | `TINYINT`                   | `TINYINT`        |               |
 | `MAP<K,V>`                  | `MAP<K,V>`       |               |
 | `ARRAY<T>`                  | `T ARRAY`        |               |
 | `STRUCT`                    | `ROW` or [user-defined type](/sql/types#user-defined-types)| structs can be encoded as either anonymous `ROW` types or as named user-defined structs |
-| `VARIANT`                   | `VARIANT`        | Read from the Parquet variant binary encoding, keeping the types the writer encoded (dates, decimals, timestamps and binary stay typed inside the `VARIANT`). Shredded variants (the `variantShredding-preview` table feature) are not supported. Timestamps with nanosecond precision are truncated to microseconds. A `VARIANT` column stored as a JSON string is also accepted. |
+| `VARIANT`                   | `VARIANT`        | Read from the Parquet variant binary encoding, keeping the types the writer encoded (dates, decimals, timestamps and binary stay typed inside the `VARIANT`). A table that enables variant shredding (the `variantShredding` or `variantShredding-preview` table feature) is refused. Timestamps with nanosecond precision are truncated to microseconds. A `VARIANT` column stored as a JSON string is also accepted. |
 
 
 ## Reading the Change Data Feed
@@ -282,19 +281,26 @@ is set: check that `changeDataFeed` is among the table's `writerFeatures`.
 - Some maintenance operations, `RESTORE` among them, record no change data. The
   connector reads them from their file actions.
 - An `UPDATE` reaches the pipeline as a retraction of the old row and an
-  insertion of the new one. Those can land in different Feldera steps, leaving
-  the row briefly absent from downstream views. Set
-  [`transaction_mode`](#transactions) to `always` to make each Delta commit a
-  single Feldera transaction, or to `catchup` to batch several.
+  insertion of the new one. With [`transaction_mode`](#transactions) set to
+  `none` or `snapshot`, those can land in different Feldera steps, leaving
+  the row briefly absent from downstream views. The default mode, `always`,
+  makes each Delta commit a single Feldera transaction. The `catchup` mode
+  batches several commits into one transaction.
 - `filter` applies to both images of an update, so a row that moves across the
   filter boundary is retracted or inserted accordingly.
 - The `cdc` mode never reads change data. It interprets each row as an event
   whose polarity comes from `cdc_delete_filter`, and Delta's `_change_type` is a
   second, incompatible answer to the same question.
 
+## Column mapping
+
+[Column mapping](https://docs.delta.io/latest/delta-column-mapping.html) lets a
+Delta table rename or reorder columns without rewriting its data files. Feldera
+reads both mapping modes, `name` and `id`.
+
 ## Transactions
 
-The Delta Lake connector can be configured to automatically initiate [transactions](/pipelines/transactions)
+By default, the Delta Lake connector initiates [transactions](/pipelines/transactions)
 when ingesting the table snapshot and following the transaction log.
 The `transaction_mode` property configures this feature:
 
@@ -304,9 +310,22 @@ The `transaction_mode` property configures this feature:
   and when following the transaction log (in `follow`, `snapshot_and_follow`, or `cdc` mode). The connector
   batches multiple Delta table versions into a single Feldera transaction. See
   [below](#ingesting-the-delta-transaction-log-using-transactions).
-* `always` - all updates generated by the connector are grouped into transactions, both when reading the initial snapshot
+* `always` (default) - all updates generated by the connector are grouped into transactions, both when reading the initial snapshot
   and when following the transaction log, with one Feldera transaction per Delta log entry.
   See [below](#ingesting-the-delta-transaction-log-using-transactions).
+
+:::note
+
+While a transaction is open, the pipeline produces no output and takes no
+checkpoints, and all inputs that the pipeline ingests become part of the
+transaction (see [transaction limitations](/pipelines/transactions#limitations)).
+With the default `always` mode and no `timestamp_column`, the connector
+ingests the initial snapshot in one transaction. Thus, views first update
+after the pipeline has ingested the full snapshot, and a pipeline that fails
+during the snapshot ingests the snapshot again from the start.
+Set `transaction_mode` to `none` to ingest the table without transactions.
+
+:::
 
 ### Ingesting table snapshot using transactions
 
@@ -320,6 +339,10 @@ each timestamp range of width equal to the `LATENESS` attribute of the `timestam
 ingested in a separate transaction.
 
 See `timestamp_column` documentation for more details.
+
+A [distributed connector](#distributed-connectors) ingests the snapshot
+in one transaction across all of the hosts: the transaction commits
+only after every host has ingested its part of the snapshot.
 
 ### Ingesting the Delta transaction log using transactions
 
@@ -373,6 +396,14 @@ Requirements:
   valid Feldera SQL expressions are accepted by DataFusion.
 * For efficient ingest, the Delta table must be optimized for timestamp-based queries
   using partitioning, Z-ordering, or liquid clustering.
+* For efficient ingest, the Delta table must keep statistics (min and max values) for the
+  timestamp column. Without them, the connector logs a warning and must read every data file,
+  which can take hours on a large table. By default, Delta keeps statistics only for the first
+  32 columns, and each field of a nested column counts as one column. See
+  [data skipping](https://docs.databricks.com/aws/en/tables/data-skipping) to choose the
+  columns that get statistics.
+* When `filter` or `snapshot_filter` is set, the connector does not read the timestamp range
+  from the statistics. It runs a query that reads every data file that the filter cannot skip.
 
 Note that the `timestamp_column` property only controls the initial table snapshot.
 When `mode` is set to `follow` or `snapshot_and_follow` and the connector is following
@@ -447,39 +478,93 @@ it is marked **UNHEALTHY** while retrying failed operations.
 If the pipeline is stopped and restarted during a retry, the connector resumes from the last successfully
 ingested table version. This guarantees that no data loss occurs due to object store read errors.
 
-## Optimizing multihost performance for unbalanced large data
+## Distributed connectors
 
-In a multihost pipeline, Feldera currently assigns each input
-connector to one host.  All of the work related to reading data from
-that input connector then takes place on that host.  When a pipeline
-has several input connectors that read comparable amounts of data,
-this spreads the network and CPU load related to them across the
-hosts.
+In a multihost pipeline, Feldera assigns each input connector to one
+host by default.  That host does all of the work to read the
+connector's data.  When one input connector reads most of the
+pipeline's data, one host does most of the work.
 
-On the other hand, if a pipeline that has one input connector that
-reads most of the pipeline's data, only a single host does all the
-work.  In such a case, it makes sense to divide the connector into
-multiple connectors, one per host.  Feldera places input connectors on
-hosts "round robin" in alphabetical order, which means that using the
-default connector names or names with the same prefix and a sequential
-suffix will ensure that they are spread as evenly as possible across
-the hosts.
+To spread the work of reading a Delta Lake table's snapshot across the
+hosts, set the generic [`distributed`](/connectors#distributed)
+attribute to `true`.  Then the connector runs on every host, and each
+host reads a different subset of the snapshot's data files.  Together,
+the hosts read each file exactly once.
 
-When a Delta Lake source is divided into
-[partitions](https://docs.delta.io/best-practices/), its input
-connector can be divided into multiple connectors by specifying a
-different [`filter`](#filter) for each one.  For example, if the
-source is partitioned by an integer column `partition` that takes one
-of the six values 0 through 5, and there are 3 hosts, one might use 3
-copies of the input connector, one with `"filter": "partition = 0 OR
-partition = 1"`, one with `"filter": "partition = 2 OR partition =
-3"`, and one with `"filter": "partition = 4 OR partition = 5`.
+```json
+{
+  "transport": {
+    "name": "delta_table_input",
+    "config": {
+      "uri": "s3://my-bucket/big_table",
+      "mode": "snapshot_and_follow",
+      "transaction_mode": "snapshot"
+    }
+  },
+  "distributed": true
+}
+```
 
-> ⚠️ [Tables with LATENESS] cannot correctly be divided into multiple
-> connectors this way, because the different connectors can read data
-> "out of sync" from one another.
+A distributed connector works as follows:
 
-[Tables with LATENESS]: /sql/streaming/#lateness-expressions
+- Host 0 opens the table at the version that the connector's
+  configuration selects (the latest version, or the one that `version`
+  or `datetime` selects).  The other hosts open the same version, so
+  that all of the hosts read one snapshot.
+- The hosts divide the snapshot's data files, not its partitions, so an
+  unpartitioned table divides as well as a partitioned one.  With a
+  `filter` or `snapshot_filter`, the hosts divide only the files that
+  the filter can match, according to the per-file statistics and
+  partition values in the table's transaction log.  They skip the same
+  files as a connector that is not distributed, except with a filter
+  that calls a function whose result can change, such as `now()`.  Such
+  a filter skips no files, because the hosts could evaluate it
+  differently.
+- In `follow` and `snapshot_and_follow` modes, only one host follows the
+  table's transaction log after the snapshot, because the log is a
+  single sequence of commits.  The other hosts end their input after
+  their part of the snapshot.
+- In `snapshot_and_follow` mode, a distributed connector requires a
+  [`transaction_mode`](#transactions) other than `none`.  The default
+  mode, `always`, satisfies this requirement.  The hosts
+  then read the snapshot in one transaction, which commits after every
+  host has read its part, and the host that follows the table reads
+  changes only after that.  Otherwise, it could read changes to rows
+  before the other hosts read those rows from the snapshot.
+- When the pipeline resumes from a checkpoint, each host continues from
+  its own checkpointed state.  A host that had opened the table but not
+  yet read its part of the snapshot reads it at the version that it
+  opened, so all of the hosts still read one snapshot.  If the
+  snapshot's transaction committed before a host read its part, for
+  example because the host failed, then that host reads its part in a
+  transaction of its own.
+  As for any multihost pipeline, the pipeline must have the same number
+  of hosts as when it took the checkpoint (see [checkpoint
+  sync](/pipelines/checkpoint-sync#how-sync-works)).
+
+Limits:
+
+- A distributed connector that feeds a [table with LATENESS] must set
+  [`timestamp_column`](#ingesting-time-series-data-from-a-delta-lake).
+  Otherwise, a host that reads ahead of the others could make their
+  records late, so the pipeline refuses to start.  With
+  `timestamp_column`, the hosts read their parts of the snapshot in
+  timestamp order together, through the multihost coordinator.  A host
+  ingests a range of timestamps only when no host still has an earlier
+  range to ingest, so the slowest host sets the pace.  A host that reads
+  ahead of the others holds its ranges back, up to the connector's queue
+  limits (`max_queued_records`).  Each range is as wide as the
+  `LATENESS` of `timestamp_column`, and moving to the next range waits
+  for the multihost coordinator, so a `LATENESS` that is short compared
+  with the time that the snapshot covers makes reading it slow.  For now,
+  such a connector requires `transaction_mode` to be set to `none`, which
+  is not the default.
+- A distributed connector does not support `cdc` mode.
+- The pipeline and its multihost coordinator must both support
+  distributed Delta Lake connectors.  Otherwise, the pipeline fails to
+  start.
+
+[table with LATENESS]: /sql/streaming/#lateness-expressions
 
 ## Additional examples
 
@@ -560,6 +645,19 @@ Read table snapshot via Unity catalog.
   "mode": "snapshot",
   "unity_client_id": "<CLIENT_ID>",
   "unity_client_secret": "<CLIENT_SECRET>",
+  "databricks_host": "https://dbc-XXX-XXX.cloud.databricks.com",
+  "aws_region": "us-west-1"
+}
+```
+
+Read the same table with workload identity federation instead of a client secret.
+
+```json
+{
+  "uri": "uc://feldera_experimental.default.people_2m",
+  "mode": "snapshot",
+  "unity_client_id": "<CLIENT_ID>",
+  "unity_federated_token_file": "/var/run/secrets/databricks/token",
   "databricks_host": "https://dbc-XXX-XXX.cloud.databricks.com",
   "aws_region": "us-west-1"
 }

@@ -1,3 +1,4 @@
+use feldera_types::size::ConfigSize;
 use std::{
     backtrace::Backtrace,
     borrow::Cow,
@@ -7,24 +8,24 @@ use std::{
     string::ToString,
 };
 
+use crate::bootstrap::BootstrapInfo;
 use actix_web::body::BoxBody;
 use actix_web::http::StatusCode;
 use actix_web::{HttpResponse, HttpResponseBuilder, ResponseError};
 use anyhow::Error as AnyError;
-use dbsp::{
-    Error as DbspError,
-    circuit::{LayoutError, circuit_builder::BootstrapInfo},
-    storage::backend::StorageError,
-};
+use feldera_storage::error::StorageError;
+use feldera_types::circuit::LayoutError;
 use feldera_types::{
-    error::{DetailedError, ErrorResponse},
+    error::{DetailedError, EngineError, ErrorResponse},
     runtime_status::RuntimeDesiredStatus,
     suspend::SuspendError,
+    transaction::TransactionId,
 };
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use super::journal::StepError;
-use crate::{DbspDetailedError, format::ParseError, transport::Step};
+use crate::{format::ParseError, transport::Step};
+pub use feldera_types::display_url::REDACTED;
 
 /// Controller configuration error.
 #[derive(Debug, Serialize)]
@@ -35,18 +36,19 @@ pub enum ConfigError {
         error: String,
     },
 
-    /// Failed to parse parser configuration for an endpoint.
+    /// Failed to parse parser configuration for an endpoint. The error
+    /// names the category, the expected values and the field, never the
+    /// configuration, which can hold credentials.
     ParserConfigParseError {
         endpoint_name: String,
         error: String,
-        config: String,
     },
 
-    /// Failed to parse encoder configuration for an endpoint.
+    /// Failed to parse encoder configuration for an endpoint, see
+    /// `ParserConfigParseError`.
     EncoderConfigParseError {
         endpoint_name: String,
         error: String,
-        config: String,
     },
 
     /// Input endpoint with this name already exists.
@@ -162,6 +164,11 @@ pub enum ConfigError {
         error: String,
     },
 
+    InvalidQueueLimits {
+        endpoint_name: String,
+        error: String,
+    },
+
     CyclicDependency {
         cycle: Vec<(String, String)>,
     },
@@ -173,16 +180,21 @@ pub enum ConfigError {
     FtRequiresStorage,
     FtRequiresFtInput,
 
-    /// `datafusion_memory_mb` was set to a value greater than or equal to
-    /// the pipeline's effective memory budget, which would leave no memory
-    /// for the DBSP circuit.
+    /// `datafusion_memory` was set to a value greater than or equal to the
+    /// pipeline's effective memory budget, which would leave no memory for
+    /// the DBSP circuit.
     DatafusionMemoryExceedsBudget {
-        datafusion_memory_mb: u64,
-        max_rss_mb: u64,
+        datafusion_memory: ConfigSize,
+        max_rss: ConfigSize,
     },
 
     /// A `dev_tweaks` setting is outside the range it accepts.
     InvalidDevTweaks {
+        error: String,
+    },
+
+    /// The checkpoint sync configuration of the storage backend is not valid.
+    InvalidSyncConfig {
         error: String,
     },
 
@@ -191,7 +203,7 @@ pub enum ConfigError {
 
 impl StdError for ConfigError {}
 
-impl DbspDetailedError for ConfigError {
+impl DetailedError for ConfigError {
     fn error_code(&self) -> Cow<'static, str> {
         match self {
             Self::PipelineConfigParseError { .. } => Cow::from("PipelineConfigParseError"),
@@ -218,6 +230,7 @@ impl DbspDetailedError for ConfigError {
             Self::InvalidTransportConfig { .. } => Cow::from("InvalidTransportConfig"),
             Self::InvalidOutputBufferConfig { .. } => Cow::from("InvalidOutputBufferConfig"),
             Self::InvalidSoftDeleteConfig { .. } => Cow::from("InvalidSoftDeleteConfig"),
+            Self::InvalidQueueLimits { .. } => Cow::from("InvalidQueueLimits"),
             Self::FtRequiresStorage => Cow::from("FtRequiresStorage"),
             Self::FtRequiresFtInput => Cow::from("FtWithNonFtInput"),
             Self::CyclicDependency { .. } => Cow::from("CyclicDependency"),
@@ -226,6 +239,7 @@ impl DbspDetailedError for ConfigError {
                 Cow::from("DatafusionMemoryExceedsBudget")
             }
             Self::InvalidDevTweaks { .. } => Cow::from("InvalidDevTweaks"),
+            Self::InvalidSyncConfig { .. } => Cow::from("InvalidSyncConfig"),
             Self::InvalidLayout(_) => Cow::from("LayoutError"),
         }
     }
@@ -240,21 +254,19 @@ impl Display for ConfigError {
             Self::ParserConfigParseError {
                 endpoint_name,
                 error,
-                config,
             } => {
                 write!(
                     f,
-                    "Error parsing format configuration for input endpoint '{endpoint_name}': {error}\nInvalid configuration: {config}"
+                    "Error parsing format configuration for input endpoint '{endpoint_name}': {error}"
                 )
             }
             Self::EncoderConfigParseError {
                 endpoint_name,
                 error,
-                config,
             } => {
                 write!(
                     f,
-                    "Error parsing format configuration for output endpoint '{endpoint_name}': {error}\nInvalid configuration: {config}"
+                    "Error parsing format configuration for output endpoint '{endpoint_name}': {error}"
                 )
             }
             Self::DuplicateInputEndpoint { endpoint_name } => {
@@ -418,6 +430,15 @@ impl Display for ConfigError {
                     "endpoint '{endpoint_name}' cannot use the 'soft_delete' property: {error}"
                 )
             }
+            Self::InvalidQueueLimits {
+                endpoint_name,
+                error,
+            } => {
+                write!(
+                    f,
+                    "invalid backpressure configuration for endpoint '{endpoint_name}': {error}"
+                )
+            }
             Self::CyclicDependency { cycle } => {
                 let mut cycle = cycle.clone();
                 cycle.push(cycle[0].clone());
@@ -450,13 +471,15 @@ impl Display for ConfigError {
                 "Fault tolerance is configured, but it cannot be enabled because the pipeline has at least one non-fault-tolerant input adapter"
             ),
             Self::DatafusionMemoryExceedsBudget {
-                datafusion_memory_mb,
-                max_rss_mb,
+                datafusion_memory,
+                max_rss,
             } => write!(
                 f,
-                "'datafusion_memory_mb' ({datafusion_memory_mb} MB) must be less than the pipeline's memory budget ({max_rss_mb} MB); the difference is the budget available to the DBSP circuit"
+                "'datafusion_memory' ({datafusion_memory}) must be less than the pipeline's memory budget ({max_rss}); the difference is the budget available to the DBSP circuit"
             ),
             Self::InvalidDevTweaks { error } => write!(f, "invalid dev_tweaks: {error}"),
+            // The messages of `SyncConfig::validate` name the config themselves.
+            Self::InvalidSyncConfig { error } => f.write_str(error),
             Self::InvalidLayout(e) => write!(f, "Multihost layout error: {e}"),
         }
     }
@@ -472,31 +495,55 @@ impl ConfigError {
         }
     }
 
-    pub fn parser_config_parse_error<E>(endpoint_name: &str, error: &E, config: &str) -> Self
+    pub fn parser_config_parse_error<E>(endpoint_name: &str, error: &E) -> Self
     where
         E: ToString,
     {
         Self::ParserConfigParseError {
             endpoint_name: endpoint_name.to_owned(),
-            error: error.to_string(),
-            config: config.to_string(),
+            error: feldera_types::config_diagnostics::deserialization_error(&error.to_string())
+                .to_string(),
         }
     }
 
-    pub fn encoder_config_parse_error<E>(endpoint_name: &str, error: &E, config: &str) -> Self
+    pub fn encoder_config_parse_error<E>(endpoint_name: &str, error: &E) -> Self
     where
         E: ToString,
     {
         Self::EncoderConfigParseError {
             endpoint_name: endpoint_name.to_owned(),
-            error: error.to_string(),
-            config: config.to_string(),
+            error: feldera_types::config_diagnostics::deserialization_error(&error.to_string())
+                .to_string(),
         }
     }
 
-    pub fn duplicate_input_endpoint(endpoint_name: &str) -> Self {
-        Self::DuplicateInputEndpoint {
+    /// [`Self::parser_config_parse_error`] for an error that carries the
+    /// path of the field, which is schema-defined and names what to fix.
+    pub fn parser_config_field_error(
+        endpoint_name: &str,
+        error: &serde_json_path_to_error::Error,
+    ) -> Self {
+        Self::ParserConfigParseError {
             endpoint_name: endpoint_name.to_owned(),
+            error: field_error_text(error),
+        }
+    }
+
+    /// [`Self::encoder_config_parse_error`] for an error that carries the
+    /// path of the field.
+    pub fn encoder_config_field_error(
+        endpoint_name: &str,
+        error: &serde_json_path_to_error::Error,
+    ) -> Self {
+        Self::EncoderConfigParseError {
+            endpoint_name: endpoint_name.to_owned(),
+            error: field_error_text(error),
+        }
+    }
+
+    pub fn duplicate_input_endpoint(endpoint_name: impl Into<String>) -> Self {
+        Self::DuplicateInputEndpoint {
+            endpoint_name: endpoint_name.into(),
         }
     }
 
@@ -635,6 +682,13 @@ impl ConfigError {
         }
     }
 
+    pub fn invalid_queue_limits(endpoint_name: &str, error: &str) -> Self {
+        Self::InvalidQueueLimits {
+            endpoint_name: endpoint_name.to_string(),
+            error: error.to_string(),
+        }
+    }
+
     pub fn cyclic_dependency(cycle: Vec<(String, String)>) -> Self {
         Self::CyclicDependency { cycle }
     }
@@ -708,6 +762,11 @@ pub enum ControllerError {
 
     /// Error parsing program IR file.
     IrParseError {
+        error: String,
+    },
+
+    /// The program's UDF library (its Rust UDFs compiled to a shared library) does not load.
+    UdfLibraryError {
         error: String,
     },
 
@@ -785,9 +844,9 @@ pub enum ControllerError {
         error: String,
     },
 
-    /// Error evaluating the DBSP circuit.
+    /// Error evaluating the DBSP circuit, from the engine that runs it.
     DbspError {
-        error: DbspError,
+        error: Box<dyn EngineError>,
     },
 
     /// Error inside the Prometheus module.
@@ -816,6 +875,10 @@ pub enum ControllerError {
 
     /// Enterprise-only feature.
     EnterpriseFeature(&'static str),
+
+    /// A recognized operation whose subsystem is not implemented in this
+    /// runtime. Maps to HTTP 501 Not Implemented.
+    NotImplemented(&'static str),
 
     /// Cannot checkpoint or suspend.
     SuspendError(SuspendError),
@@ -848,6 +911,16 @@ pub enum ControllerError {
 
     TransactionInProgress,
     NoTransactionInProgress,
+
+    /// `/commit_transaction?transaction_id=<requested>` failed because
+    /// `requested` is not the open transaction that `/start_transaction`
+    /// started, and it is not the last transaction that `/commit_transaction`
+    /// committed, which a retry names.  `open` is the ID of
+    /// the open transaction that `/start_transaction` started, if any.
+    TransactionIdMismatch {
+        requested: TransactionId,
+        open: Option<TransactionId>,
+    },
 
     /// Invalid initial desired status.
     InvalidInitialStatus(RuntimeDesiredStatus),
@@ -896,12 +969,14 @@ impl ResponseError for ControllerError {
             Self::ParseError { .. } => StatusCode::BAD_REQUEST,
             Self::NotSupported { .. } => StatusCode::BAD_REQUEST,
             Self::EnterpriseFeature(_) => StatusCode::NOT_IMPLEMENTED,
+            Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::RestoreInProgress => StatusCode::SERVICE_UNAVAILABLE,
             Self::BootstrapInProgress => StatusCode::SERVICE_UNAVAILABLE,
             Self::PipelineRestarted { .. } => StatusCode::GONE,
             Self::UnknownEndpointInCompletionToken { .. } => StatusCode::GONE,
             Self::TransactionInProgress => StatusCode::CONFLICT,
             Self::NoTransactionInProgress => StatusCode::BAD_REQUEST,
+            Self::TransactionIdMismatch { .. } => StatusCode::CONFLICT,
             Self::InvalidInitialStatus(_) => StatusCode::GONE,
             Self::BootstrapRejectedByUser => StatusCode::CONFLICT,
             Self::UnexpectedBootstrap { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -997,7 +1072,7 @@ where
     ser.end()
 }
 
-impl DbspDetailedError for ControllerError {
+impl DetailedError for ControllerError {
     // TODO: attempts to cast `AnyError` to `DetailedError`.
     fn error_code(&self) -> Cow<'static, str> {
         match self {
@@ -1015,6 +1090,7 @@ impl DbspDetailedError for ControllerError {
             Self::UnexpectedStep { .. } => Cow::from("UnexpectedStep"),
             Self::ReplayFailure { .. } => Cow::from("ReplayFailure"),
             Self::IrParseError { .. } => Cow::from("IrParseError"),
+            Self::UdfLibraryError { .. } => Cow::from("UdfLibraryError"),
             Self::CliArgsError { .. } => Cow::from("ControllerCliArgsError"),
             Self::Config { config_error } => {
                 Cow::from(format!("ConfigError.{}", config_error.error_code()))
@@ -1032,6 +1108,7 @@ impl DbspDetailedError for ControllerError {
             Self::ControllerPanic => Cow::from("ControllerPanic"),
             Self::ControllerExit => Cow::from("ControllerExit"),
             Self::EnterpriseFeature(_) => Cow::from("EnterpriseFeature"),
+            Self::NotImplemented(_) => Cow::from("NotImplemented"),
             Self::StorageError { .. } => Cow::from("StorageError"),
             Self::SuspendError(_) => Cow::from("SuspendError"),
             Self::UnexpectedJsonStructure { .. } => Cow::from("UnexpectedJsonStructure"),
@@ -1043,6 +1120,7 @@ impl DbspDetailedError for ControllerError {
             Self::CheckpointPushError { .. } => Cow::from("CheckpointPushError"),
             Self::TransactionInProgress => Cow::from("TransactionInProgress"),
             Self::NoTransactionInProgress => Cow::from("NoTransactionInProgress"),
+            Self::TransactionIdMismatch { .. } => Cow::from("TransactionIdMismatch"),
             Self::InvalidInitialStatus(_) => Cow::from("InvalidInitialStatus"),
             Self::InvalidStandby(_) => Cow::from("InvalidStandby"),
             Self::InvalidStartupTransition { .. } => Cow::from("InvalidStartupTransition"),
@@ -1051,13 +1129,6 @@ impl DbspDetailedError for ControllerError {
             Self::UnexpectedBootstrap { .. } => Cow::from("UnexpectedBootstrap"),
             Self::UnexpectedRuntimeVersion { .. } => Cow::from("UnexpectedRuntimeVersion"),
         }
-    }
-}
-
-impl DetailedError for ControllerError {
-    // TODO: attempts to cast `AnyError` to `DetailedError`.
-    fn error_code(&self) -> Cow<'static, str> {
-        DbspDetailedError::error_code(self)
     }
 }
 
@@ -1128,6 +1199,9 @@ impl Display for ControllerError {
             }
             Self::IrParseError { error } => {
                 write!(f, "Error parsing program IR: {error}")
+            }
+            Self::UdfLibraryError { error } => {
+                write!(f, "Error loading the program's UDFs: {error}")
             }
             Self::CliArgsError { error } => {
                 write!(f, "Error parsing command line arguments: {error}")
@@ -1213,6 +1287,9 @@ impl Display for ControllerError {
                     "Cannot use enterprise-only feature ({feature}) in Feldera community edition."
                 )
             }
+            Self::NotImplemented(feature) => {
+                write!(f, "{feature} is not implemented in this runtime.")
+            }
             Self::StorageError { context, error, .. } => {
                 write!(f, "I/O error {context}: {error}")
             }
@@ -1247,6 +1324,16 @@ impl Display for ControllerError {
                     "This operation requires an active transaction, but none is currently in progress"
                 )
             }
+            Self::TransactionIdMismatch { requested, open } => match open {
+                Some(open) => write!(
+                    f,
+                    "Cannot commit transaction {requested}: the open transaction that /start_transaction started is {open}"
+                ),
+                None => write!(
+                    f,
+                    "Cannot commit transaction {requested}: no transaction that /start_transaction started is open"
+                ),
+            },
             Self::InvalidInitialStatus(status) => {
                 write!(
                     f,
@@ -1332,6 +1419,12 @@ impl ControllerError {
         }
     }
 
+    pub fn udf_library_error(error: &str) -> Self {
+        Self::UdfLibraryError {
+            error: error.to_string(),
+        }
+    }
+
     pub fn cli_args_error<E>(error: &E) -> Self
     where
         E: ToString,
@@ -1362,20 +1455,16 @@ impl ControllerError {
         }
     }
 
-    pub fn parser_config_parse_error<E>(endpoint_name: &str, error: &E, config: &str) -> Self
+    pub fn parser_config_parse_error<E>(endpoint_name: &str, error: &E) -> Self
     where
         E: ToString,
     {
         Self::Config {
-            config_error: Box::new(ConfigError::parser_config_parse_error(
-                endpoint_name,
-                error,
-                config,
-            )),
+            config_error: Box::new(ConfigError::parser_config_parse_error(endpoint_name, error)),
         }
     }
 
-    pub fn encoder_config_parse_error<E>(endpoint_name: &str, error: &E, config: &str) -> Self
+    pub fn encoder_config_parse_error<E>(endpoint_name: &str, error: &E) -> Self
     where
         E: ToString,
     {
@@ -1383,12 +1472,32 @@ impl ControllerError {
             config_error: Box::new(ConfigError::encoder_config_parse_error(
                 endpoint_name,
                 error,
-                config,
             )),
         }
     }
 
-    pub fn duplicate_input_endpoint(endpoint_name: &str) -> Self {
+    pub fn parser_config_field_error(
+        endpoint_name: &str,
+        error: &serde_json_path_to_error::Error,
+    ) -> Self {
+        Self::Config {
+            config_error: Box::new(ConfigError::parser_config_field_error(endpoint_name, error)),
+        }
+    }
+
+    pub fn encoder_config_field_error(
+        endpoint_name: &str,
+        error: &serde_json_path_to_error::Error,
+    ) -> Self {
+        Self::Config {
+            config_error: Box::new(ConfigError::encoder_config_field_error(
+                endpoint_name,
+                error,
+            )),
+        }
+    }
+
+    pub fn duplicate_input_endpoint(endpoint_name: impl Into<String>) -> Self {
         Self::Config {
             config_error: Box::new(ConfigError::duplicate_input_endpoint(endpoint_name)),
         }
@@ -1553,6 +1662,12 @@ impl ControllerError {
         }
     }
 
+    pub fn invalid_queue_limits(endpoint_name: &str, error: &str) -> Self {
+        Self::Config {
+            config_error: Box::new(ConfigError::invalid_queue_limits(endpoint_name, error)),
+        }
+    }
+
     pub fn input_transport_error(endpoint_name: &str, fatal: bool, error: AnyError) -> Self {
         Self::InputTransportError {
             endpoint_name: endpoint_name.to_owned(),
@@ -1599,8 +1714,10 @@ impl ControllerError {
         }
     }
 
-    pub fn dbsp_error(error: DbspError) -> Self {
-        Self::DbspError { error }
+    pub fn dbsp_error(error: impl EngineError) -> Self {
+        Self::DbspError {
+            error: Box::new(error),
+        }
     }
 
     pub fn dbsp_panic() -> Self {
@@ -1641,17 +1758,15 @@ impl ControllerError {
             Self::NotSupported { .. } | Self::SuspendError(SuspendError::Permanent(_)) => {
                 ErrorKind::Unsupported
             }
-            Self::DbspError {
-                error: DbspError::IO(error),
-            } => error.kind(),
-            Self::DbspError { .. }
-            | Self::SchemaParseError { .. }
+            Self::DbspError { error } => error.io_error_kind().unwrap_or(ErrorKind::Other),
+            Self::SchemaParseError { .. }
             | Self::SchemaValidationError { .. }
             | Self::CheckpointParseError { .. }
             | Self::CheckpointDoesNotMatchPipeline
             | Self::UnexpectedStep { .. }
             | Self::ReplayFailure { .. }
             | Self::IrParseError { .. }
+            | Self::UdfLibraryError { .. }
             | Self::CliArgsError { .. }
             | Self::Config { .. }
             | Self::UnknownInputEndpoint { .. }
@@ -1666,12 +1781,14 @@ impl ControllerError {
             | Self::ControllerPanic
             | Self::ControllerExit
             | Self::EnterpriseFeature(_)
+            | Self::NotImplemented(_)
             | Self::UnexpectedJsonStructure { .. }
             | Self::UnknownEndpointInCompletionToken { .. }
             | Self::CheckpointFetchError { .. }
             | Self::CheckpointPushError { .. }
             | Self::PipelineRestarted { .. }
             | Self::NoTransactionInProgress
+            | Self::TransactionIdMismatch { .. }
             | Self::InvalidInitialStatus(_)
             | Self::BootstrapRejectedByUser
             | Self::BootstrapNotAllowed { .. }
@@ -1693,12 +1810,6 @@ impl From<ConfigError> for ControllerError {
     }
 }
 
-impl From<DbspError> for ControllerError {
-    fn from(error: DbspError) -> Self {
-        Self::DbspError { error }
-    }
-}
-
 impl From<SuspendError> for ControllerError {
     fn from(error: SuspendError) -> Self {
         Self::SuspendError(error)
@@ -1712,5 +1823,156 @@ impl From<feldera_types::pipeline_diff::PipelineDiffError> for ControllerError {
                 Self::BootstrapNotAllowed { error }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::borrow::Cow;
+    use std::error::Error as StdError;
+    use std::fmt::{Display, Formatter, Result as FmtResult};
+    use std::io::ErrorKind;
+
+    use actix_web::ResponseError;
+    use actix_web::http::StatusCode;
+    use feldera_types::error::{DetailedError, EngineError};
+    use serde::Serialize;
+    use serde_json::json;
+
+    use super::ControllerError;
+
+    #[test]
+    fn format_errors_do_not_echo_rejected_secret_values() {
+        use feldera_types::format::avro::AvroEncoderConfig;
+        for config in [
+            json!("hunter2"),
+            json!({"registry_urls": "hunter2"}),
+            json!({"update_format": "hunter2"}),
+            // An unknown field is named; the value under it is not echoed.
+            json!({"regitry_urls": "hunter2"}),
+        ] {
+            let cause = serde_json::from_value::<AvroEncoderConfig>(config).unwrap_err();
+            for error in [
+                ControllerError::parser_config_parse_error("avro_in", &cause),
+                ControllerError::encoder_config_parse_error("avro_out", &cause),
+            ] {
+                for text in [error.to_string(), serde_json::to_string(&error).unwrap()] {
+                    assert!(!text.contains("hunter2"), "{text}");
+                    assert!(!text.contains("\"config\""), "{text}");
+                    assert!(text.contains("avro_"), "{text}");
+                    // The category stays, with serde's expected part when it has one.
+                    assert!(
+                        text.contains("expected") || text.contains("documented"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Serialize)]
+    struct StalledEngine {
+        reason: &'static str,
+    }
+
+    impl Display for StalledEngine {
+        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+            write!(f, "{}", self.reason)
+        }
+    }
+
+    impl StdError for StalledEngine {}
+
+    impl EngineError for StalledEngine {
+        fn error_code(&self) -> Cow<'static, str> {
+            Cow::from("StalledEngine")
+        }
+
+        fn io_error_kind(&self) -> Option<ErrorKind> {
+            Some(ErrorKind::TimedOut)
+        }
+    }
+
+    /// An engine that lacks a subsystem reports it with HTTP 501, in the wording and with the
+    /// code that customers see.
+    #[test]
+    fn not_implemented_names_the_feature() {
+        let error = ControllerError::NotImplemented("checkpoints");
+        assert_eq!(
+            error.to_string(),
+            "checkpoints is not implemented in this runtime."
+        );
+        assert_eq!(DetailedError::error_code(&error), "NotImplemented");
+        assert_eq!(
+            ResponseError::status_code(&error),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(error.kind(), ErrorKind::Other);
+    }
+
+    /// A UDF library that does not load is reported in the wording and with the code that
+    /// customers see.
+    #[test]
+    fn a_udf_library_error_names_the_cause() {
+        let error = ControllerError::udf_library_error("checksum mismatch");
+        assert_eq!(
+            error.to_string(),
+            "Error loading the program's UDFs: checksum mismatch"
+        );
+        assert_eq!(DetailedError::error_code(&error), "UdfLibraryError");
+        assert_eq!(
+            ResponseError::status_code(&error),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(error.kind(), ErrorKind::Other);
+    }
+
+    /// An engine's error keeps its code, its I/O kind, its message, and its JSON inside a
+    /// controller error.
+    #[test]
+    fn an_engine_error_keeps_what_it_reports() {
+        let error = ControllerError::dbsp_error(StalledEngine { reason: "stalled" });
+        assert_eq!(DetailedError::error_code(&error), "StalledEngine");
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "DBSP error: stalled");
+        assert_eq!(
+            serde_json::to_value(&error).unwrap(),
+            json!({"error": {"reason": "stalled"}})
+        );
+    }
+}
+
+/// Describes `error` by its category, serde's expected part and the field
+/// path, which all come from the schema. The rejected value is never copied:
+/// it can be a credential.
+fn field_error_text(error: &serde_json_path_to_error::Error) -> String {
+    let text = feldera_types::config_diagnostics::deserialization_error(error.inner());
+    let path = error.path().to_string();
+    if path == "." {
+        text
+    } else {
+        format!("{text} (field `{path}`)")
+    }
+}
+
+#[cfg(test)]
+mod field_error_tests {
+    use super::ControllerError;
+    use serde_json::json;
+
+    /// The field is named, the rejected value is not.
+    #[test]
+    fn the_failing_field_is_named_and_its_value_is_not() {
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Options {
+            threads: Option<usize>,
+        }
+        let error = serde_json_path_to_error::from_value::<Options>(json!({"threads": "hunter2"}))
+            .unwrap_err();
+        let text = ControllerError::parser_config_field_error("ep", &error).to_string();
+        assert!(text.contains("(field `threads`)"), "{text}");
+        assert!(text.contains("expected usize"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
     }
 }

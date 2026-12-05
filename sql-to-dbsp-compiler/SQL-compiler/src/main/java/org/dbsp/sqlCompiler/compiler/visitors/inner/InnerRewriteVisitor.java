@@ -25,7 +25,6 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI16Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI64Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPISizeLiteral;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPInternedStringLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPShortIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLongIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPKeywordLiteral;
@@ -187,7 +186,14 @@ public abstract class InnerRewriteVisitor
         return this.getResult().to(DBSPStatement.class);
     }
 
+    /** True if this visitor may change types.  A visitor that returns false skips all types. */
+    protected boolean rewritesTypes() {
+        return true;
+    }
+
     protected DBSPType transform(DBSPType type) {
+        if (!this.rewritesTypes())
+            return type;
         type.accept(this);
         return this.getResultType();
     }
@@ -631,15 +637,6 @@ public abstract class InnerRewriteVisitor
     }
 
     @Override
-    public VisitDecision preorder(DBSPInternedStringLiteral expression) {
-        this.push(expression);
-        this.pop(expression);
-        DBSPExpression result = new DBSPInternedStringLiteral();
-        this.map(expression, result);
-        return VisitDecision.STOP;
-    }
-
-    @Override
     public VisitDecision preorder(DBSPKeywordLiteral expression) {
         this.map(expression, expression);
         return VisitDecision.STOP;
@@ -668,8 +665,7 @@ public abstract class InnerRewriteVisitor
         this.push(expression);
         DBSPType type = this.transform(expression.getType());
         this.pop(expression);
-        DBSPExpression result = new DBSPStringLiteral(
-                expression.getNode(), type, expression.value, expression.charset);
+        DBSPExpression result = new DBSPStringLiteral(expression.getNode(), type, expression.value);
         this.map(expression, result);
         return VisitDecision.STOP;
     }
@@ -840,14 +836,14 @@ public abstract class InnerRewriteVisitor
             indexType = this.transform(expression.ordinalityIndexType);
         DBSPClosureExpression collectionExpression = this.transform(expression.collectionExpression)
                 .to(DBSPClosureExpression.class);
-        List<DBSPClosureExpression> rightProjections = null;
-        if (expression.rightProjections != null)
-            rightProjections = Linq.map(expression.rightProjections,
+        List<DBSPClosureExpression> postProcess = null;
+        if (expression.postProcess != null)
+            postProcess = Linq.map(expression.postProcess,
                     e -> this.transform(e).to(DBSPClosureExpression.class));
         this.pop(expression);
         DBSPExpression result = new DBSPFlatmap(expression.getNode(),
                 inputElementType, collectionExpression,
-                expression.leftInputIndexes, rightProjections, indexType, expression.shuffle);
+                expression.passthroughIndexes, postProcess, indexType, expression.isOuter, expression.shuffle);
         this.map(expression, result);
         return VisitDecision.STOP;
     }
@@ -869,7 +865,7 @@ public abstract class InnerRewriteVisitor
         DBSPExpression function = this.transform(expression.function);
         DBSPType type = this.transform(expression.getType());
         this.pop(expression);
-        DBSPExpression result = new DBSPApplyExpression(function, type, arguments);
+        DBSPExpression result = new DBSPApplyExpression(expression.getNode(), function, type, arguments);
         this.map(expression, result);
         return VisitDecision.STOP;
     }
@@ -882,7 +878,7 @@ public abstract class InnerRewriteVisitor
         DBSPExpression self = this.transform(expression.self);
         DBSPType type = this.transform(expression.getType());
         this.pop(expression);
-        DBSPExpression result = new DBSPApplyMethodExpression(function, type, self, arguments);
+        DBSPExpression result = new DBSPApplyMethodExpression(expression.getNode(), function, type, self, arguments);
         this.map(expression, result);
         return VisitDecision.STOP;
     }
@@ -960,7 +956,7 @@ public abstract class InnerRewriteVisitor
         this.push(expression);
         DBSPExpression source = this.transform(expression.expression);
         this.pop(expression);
-        DBSPExpression result = new DBSPSomeExpression(expression.getNode(), source);
+        DBSPExpression result = source.some(expression.getNode());
         this.map(expression, result);
         return VisitDecision.STOP;
     }

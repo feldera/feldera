@@ -129,8 +129,7 @@ public class OptimizeIncrementalVisitor extends CircuitCloneVisitor {
             List<OutputPort> sourceSource = Linq.map(sources, s -> s.node().inputs.get(0));
             DBSPSimpleOperator replace = new DBSPJoinOperator(operator.getRelNode(),
                     operator.getOutputZSetType(),
-                    operator.getFunction(), operator.isMultiset,
-                    sourceSource.get(0), sourceSource.get(1), operator.balanced)
+                    operator.getFunction(), sourceSource.get(0), sourceSource.get(1), operator.balanced)
                     .copyAnnotations(operator);
             this.addOperator(replace);
             DBSPIntegrateOperator integral = new DBSPIntegrateOperator(
@@ -148,8 +147,7 @@ public class OptimizeIncrementalVisitor extends CircuitCloneVisitor {
             List<OutputPort> sourceSource = Linq.map(sources, s -> s.node().inputs.get(0));
             DBSPSimpleOperator replace = new DBSPJoinIndexOperator(operator.getRelNode(),
                     operator.getOutputIndexedZSetType(),
-                    operator.getFunction(), operator.isMultiset,
-                    sourceSource.get(0), sourceSource.get(1), operator.balanced)
+                    operator.getFunction(), sourceSource.get(0), sourceSource.get(1), operator.balanced)
                     .copyAnnotations(operator);
             this.addOperator(replace);
             DBSPIntegrateOperator integral = new DBSPIntegrateOperator(operator.getRelNode(), replace.outputPort());
@@ -273,9 +271,10 @@ public class OptimizeIncrementalVisitor extends CircuitCloneVisitor {
         if (this.visited.contains(operator))
             return VisitDecision.STOP;
         super.preorder(operator);
-        // Check if all inputs are integrators
+        // Check if all inputs are integrators; an operator without inputs has none to move
         List<OutputPort> sources = Linq.map(operator.inputs, this::mapped);
-        boolean allIntegrators = Linq.all(sources, s -> s.node().is(DBSPIntegrateOperator.class));
+        boolean allIntegrators = !sources.isEmpty() &&
+                Linq.all(sources, s -> s.node().is(DBSPIntegrateOperator.class));
         if (allIntegrators) {
             this.pushIntegrators.add(operator);
         }
@@ -312,5 +311,7 @@ public class OptimizeIncrementalVisitor extends CircuitCloneVisitor {
                 this.map(nestedPort, integral.outputPort());
             }
         }
+        this.typecheckBackEdges(result);
+        Utilities.enforce(operator.outputCount() == result.outputCount());
     }
 }

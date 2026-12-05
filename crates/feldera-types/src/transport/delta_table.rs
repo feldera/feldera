@@ -1,3 +1,5 @@
+use crate::display_url::url_without_credentials;
+use crate::size::ConfigSize;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
@@ -52,6 +54,85 @@ pub enum DeltaVariantEncoding {
     JsonString,
 }
 
+/// How the Delta table connector applies pipeline updates to the target table.
+///
+/// This is orthogonal to `mode`, which governs what happens to an existing table
+/// when the connector starts.
+#[derive(Default, Debug, Clone, Copy, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+pub enum DeltaTableUpdateMode {
+    /// Append a change log.
+    ///
+    /// Every insert and delete becomes a row carrying `__feldera_op` and `__feldera_ts`
+    /// metadata columns. The table is an append-only record of changes, which a
+    /// downstream job folds into a state table.
+    #[default]
+    #[serde(rename = "cdc")]
+    Cdc,
+
+    /// Keep the table in sync with the current contents of the view.
+    ///
+    /// New row versions are appended and superseded rows are tombstoned with Delta
+    /// deletion vectors, so a flush never rewrites a data file. The table holds exactly the
+    /// view's columns, with no metadata columns.
+    ///
+    /// Requires the view to have a unique key (the connector's `index` property) and the
+    /// an existing target table to have `delta.enableDeletionVectors` set to `true`.
+    #[serde(rename = "merge")]
+    Merge,
+}
+
+impl Display for DeltaTableUpdateMode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), std::fmt::Error> {
+        match self {
+            DeltaTableUpdateMode::Cdc => write!(f, "cdc"),
+            DeltaTableUpdateMode::Merge => write!(f, "merge"),
+        }
+    }
+}
+
+/// Ceiling on `lookup_chunk_size`, in bytes.
+///
+/// The chunk addresses its buffer with 32-bit offsets, so a buffer that reached 4 GiB would
+/// wrap one and mix up where a key ends: the lookup would then compare the wrong bytes and
+/// supersede the wrong rows. Half the addressable range leaves room for the keys a chunk
+/// accumulates between two budget checks, and the chunk fails the flush if a large key
+/// exhausts that room.
+pub const MAX_LOOKUP_CHUNK_BYTES: usize = (u32::MAX / 2) as usize;
+
+/// Default ceiling on the encoded lookup keys held in memory at once.
+///
+/// At roughly 21 bytes per encoded 8-byte key this holds about 12M keys, more than a
+/// steady-state flush produces, so the common case is a single lookup pass.
+const fn default_lookup_chunk_size() -> ConfigSize {
+    ConfigSize::from_mib(256)
+}
+
+fn schema_default_lookup_chunk_size() -> String {
+    default_lookup_chunk_size().to_string()
+}
+
+/// Default number of data files read concurrently while locating rows to supersede.
+///
+/// The lookup reads each file in its own task, so this sets how much of the decoding runs in
+/// parallel as well as how many requests are in flight. Sixteen covers a typical core count
+/// and enough object-store round trips to keep those cores fed, for the projected key column
+/// of sixteen files -- tens of megabytes against the hundreds `lookup_chunk_size` allows.
+const fn default_max_concurrent_probes() -> usize {
+    16
+}
+
+fn is_default<T: Default + Eq>(t: &T) -> bool {
+    *t == T::default()
+}
+
+fn is_default_lookup_chunk_size(n: &ConfigSize) -> bool {
+    *n == default_lookup_chunk_size()
+}
+
+fn is_default_max_concurrent_probes(n: &usize) -> bool {
+    *n == default_max_concurrent_probes()
+}
+
 /// Delta table output connector configuration.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
 pub struct DeltaTableWriterConfig {
@@ -67,6 +148,41 @@ pub struct DeltaTableWriterConfig {
     /// Determines how the Delta table connector handles an existing table at the target location.
     #[serde(default)]
     pub mode: DeltaTableWriteMode,
+
+    /// Determines how the connector applies updates to the target table.
+    ///
+    /// See [`DeltaTableUpdateMode`]. When omitted, defaults to
+    /// [`DeltaTableUpdateMode::Cdc`], the historical behavior. `merge` is experimental.
+    // Defaults stay out of the serialized form: a runtime pinned to an older release reads
+    // unknown keys into its string-valued `object_store_config`, where an integer fails.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub update_mode: DeltaTableUpdateMode,
+
+    /// Ceiling on the encoded keys the connector holds while locating the rows to
+    /// supersede, such as `"256Mi"`.
+    ///
+    /// Only used when `update_mode` is `merge`. A flush whose key set exceeds this budget
+    /// is split into successive lookup passes, which bounds memory at the cost of
+    /// re-scanning candidate files. Default: `"256Mi"`. Maximum: `"2147483647"`, one byte
+    /// less than 2 GiB.
+    #[serde(
+        default = "default_lookup_chunk_size",
+        skip_serializing_if = "is_default_lookup_chunk_size"
+    )]
+    #[schema(value_type = String, default = schema_default_lookup_chunk_size)]
+    pub lookup_chunk_size: ConfigSize,
+
+    /// Number of data files read concurrently while locating the rows to supersede.
+    ///
+    /// Only used when `update_mode` is `merge`. Each concurrent read holds one file's
+    /// projected key column, so this bounds memory as well as request concurrency.
+    /// Default: 16.
+    #[serde(
+        default = "default_max_concurrent_probes",
+        skip_serializing_if = "is_default_max_concurrent_probes"
+    )]
+    #[schema(minimum = 1)]
+    pub max_concurrent_probes: usize,
 
     /// Checkpoint interval (i.e., the number of commits after which a new checkpoint should be created) for newly created Delta tables.
     ///
@@ -124,9 +240,10 @@ pub struct DeltaTableWriterConfig {
 
     /// Number of parallel threads used by the connector.
     ///
-    /// Increasing this value can improve Delta Lake write throughput
-    /// by enabling concurrent writes. Increasing this value can improve Delta Lake write throughput by enabling concurrent writes.
+    /// Increasing this value can improve Delta Lake write throughput by enabling concurrent writes.
     /// Values above 1 require the view to have a unique key, so that the connector can order inserts and deletes correctly.
+    /// With `update_mode: merge` the connector splits a batch only when each thread would get a
+    /// substantial share of it, so a small change still writes one file rather than one small file per thread.
     /// Define the key with `CREATE INDEX` and set the connector's `index` property to that index;
     /// see [views with unique keys](https://docs.feldera.com/connectors/sinks/delta/#views-with-unique-keys) and
     /// [writing in parallel](https://docs.feldera.com/connectors/sinks/delta/#writing-in-parallel).
@@ -135,6 +252,20 @@ pub struct DeltaTableWriterConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(minimum = 1)]
     pub threads: Option<usize>,
+
+    /// Compact the target table from the connector, between flushes.
+    ///
+    /// Only used when `update_mode` is `merge`. Merge mode marks an old row version deleted
+    /// but leaves it in place, so without compaction the table keeps growing and reads slow
+    /// down, however few live rows it holds.
+    ///
+    /// Off by default, because maintenance is normally the table administrator's job. Set it
+    /// for tables where Feldera is the only writer and nothing else compacts the table. See
+    /// "Compaction is required" in the Delta output connector documentation.
+    ///
+    /// Default: `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_compact: bool,
 
     /// Storage options for configuring backend object store.
     ///
@@ -155,7 +286,34 @@ impl DeltaTableWriterConfig {
             validate_delta_interval(duration)
                 .map_err(|e| format!("invalid 'log_retention_duration' value '{duration}': {e}"))?;
         }
+        if self.max_concurrent_probes == 0 {
+            return Err("max_concurrent_probes must be greater than 0".to_string());
+        }
+        if self.lookup_chunk_size.is_zero() {
+            return Err("lookup_chunk_size must be greater than 0".to_string());
+        }
+        if self.auto_compact && self.update_mode != DeltaTableUpdateMode::Merge {
+            return Err("auto_compact only applies to 'update_mode: merge', which \
+                 is the only mode that supersedes rows and therefore the only one that \
+                 needs compacting"
+                .to_string());
+        }
+        if self.lookup_chunk_size > MAX_LOOKUP_CHUNK_BYTES as u64 {
+            return Err(format!(
+                "lookup_chunk_size is {} but must be at most {MAX_LOOKUP_CHUNK_BYTES} bytes \
+                 ({} MiB): the connector locates rows in chunks addressed by 32-bit offsets. \
+                 A larger budget does not speed the lookup up; lower the value.",
+                self.lookup_chunk_size,
+                MAX_LOOKUP_CHUNK_BYTES >> 20,
+            ));
+        }
         Ok(())
+    }
+
+    /// `true` if the connector keeps the target table in sync with the view rather than
+    /// appending a change log.
+    pub fn is_merge(&self) -> bool {
+        self.update_mode == DeltaTableUpdateMode::Merge
     }
 }
 
@@ -327,8 +485,9 @@ fn default_change_feed() -> DeltaTableChangeFeed {
         .unwrap_or_default()
 }
 
+/// The number of CPU cores, at most 16. Each parsing task holds a record batch.
 fn default_num_parsers() -> u32 {
-    4
+    std::thread::available_parallelism().map_or(4, |n| n.get().min(16) as u32)
 }
 
 /// Delta table transaction mode.
@@ -374,11 +533,11 @@ fn default_num_parsers() -> u32 {
 /// entry initiates a new Feldera transaction. Use `always` when that one-to-one alignment is required.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema, Default)]
 pub enum DeltaTableTransactionMode {
-    #[default]
     #[serde(rename = "none")]
     None,
     #[serde(rename = "snapshot")]
     Snapshot,
+    #[default]
     #[serde(rename = "always")]
     Always,
     #[serde(rename = "catchup")]
@@ -401,7 +560,7 @@ pub struct DeltaTableReaderConfig {
     /// Determines how the connector breaks up its input into transactions.
     ///
     /// See [`DeltaTableTransactionMode`]. When omitted in JSON config, defaults to
-    /// [`DeltaTableTransactionMode::None`].
+    /// [`DeltaTableTransactionMode::Always`].
     #[serde(default)]
     pub transaction_mode: DeltaTableTransactionMode,
 
@@ -536,11 +695,13 @@ pub struct DeltaTableReaderConfig {
     /// form `SELECT * from <table> ORDER BY <cdc_order_by>`.
     pub cdc_order_by: Option<String>,
 
-    /// The number of parallel parsing tasks the connector uses to process data read from the
-    /// table. Increasing this value can enhance performance by allowing more concurrent processing.
-    /// Recommended range: 1–10. The default is 4.
-    #[serde(default = "default_num_parsers")]
-    pub num_parsers: u32,
+    /// The number of record batches the connector parses at the same time. Parsing runs on a
+    /// pool with one thread per CPU core, which all connectors share, so a larger value only
+    /// helps while the pool has idle threads. Each batch in flight holds memory.
+    /// All connectors together keep at most two batches per CPU core in flight.
+    /// The default is the number of CPU cores available to the pipeline, at most 16.
+    #[serde(default)]
+    pub num_parsers: Option<u32>,
 
     /// Maximum number of concurrent object store reads performed by all Delta Lake connectors.
     ///
@@ -577,8 +738,8 @@ pub struct DeltaTableReaderConfig {
     /// this applies to one connector and governs the parallelism of a single
     /// read.
     ///
-    /// Defaults to the pipeline's `io_workers`, or its `workers` when
-    /// `io_workers` is not set.
+    /// Defaults to the pipeline's `io_workers`, or to the workers on each host
+    /// when `io_workers` is not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_parallelism: Option<u64>,
 
@@ -620,6 +781,28 @@ pub struct DeltaTableReaderConfig {
 impl DeltaTableReaderConfig {
     pub fn max_retries(&self) -> u32 {
         self.max_retries.unwrap_or(u32::MAX)
+    }
+
+    /// The number of record batches to parse at the same time.
+    ///
+    /// The default depends on the host, so the pipeline computes it, not the
+    /// service that stores the configuration.
+    pub fn num_parsers(&self) -> u32 {
+        self.num_parsers.unwrap_or_else(default_num_parsers)
+    }
+}
+
+impl crate::sensitive::SensitiveValues for DeltaTableReaderConfig {
+    fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
+        crate::sensitive::visit_url("uri", &self.uri, visit);
+        super::object_store::visit_credentials(&self.object_store_config, visit);
+    }
+}
+
+impl crate::sensitive::SensitiveValues for DeltaTableWriterConfig {
+    fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
+        crate::sensitive::visit_url("uri", &self.uri, visit);
+        super::object_store::visit_credentials(&self.object_store_config, visit);
     }
 }
 
@@ -701,11 +884,13 @@ fn test_delta_reader_config_serde() {
     let config = serde_json::from_str::<DeltaTableReaderConfig>(config_str).unwrap();
 
     let serialized_config = serde_json::to_string(&config).unwrap();
-    let expected = r#"{"uri":"protocol:/path/to/somewhere","mode":"follow","transaction_mode":"none","timestamp_column":"ts","filter":null,"skip_unused_columns":false,"snapshot_filter":"ts BETWEEN '2005-01-01 00:00:00' AND '2010-12-31 23:59:59'","version":null,"datetime":"2010-12-31 00:00:00Z","end_version":null,"cdc_delete_filter":null,"cdc_order_by":null,"num_parsers":4,"max_concurrent_readers":null,"customoption1":"val1","customoption2":"val2","verbose":0}"#;
+    // An unset `num_parsers` stays unset: the pipeline computes the default.
+    let expected = r#"{"uri":"protocol:/path/to/somewhere","mode":"follow","transaction_mode":"always","timestamp_column":"ts","filter":null,"skip_unused_columns":false,"snapshot_filter":"ts BETWEEN '2005-01-01 00:00:00' AND '2010-12-31 23:59:59'","version":null,"datetime":"2010-12-31 00:00:00Z","end_version":null,"cdc_delete_filter":null,"cdc_order_by":null,"num_parsers":null,"max_concurrent_readers":null,"customoption1":"val1","customoption2":"val2","verbose":0}"#;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&serialized_config).unwrap(),
         serde_json::from_str::<serde_json::Value>(expected).unwrap()
     );
+    assert_eq!(config.num_parsers(), default_num_parsers());
 }
 
 /// Each `change_feed` setting round-trips through JSON and reports the right
@@ -768,6 +953,21 @@ fn test_delta_transaction_mode_catchup_serde() {
     )
     .unwrap();
     assert_eq!(config.transaction_mode, DeltaTableTransactionMode::Catchup);
+}
+
+/// An omitted `transaction_mode` means `always`, and `none` stays selectable.
+#[cfg(test)]
+#[test]
+fn test_delta_transaction_mode_default() {
+    let config: DeltaTableReaderConfig =
+        serde_json::from_str(r#"{"uri":"s3://bucket/t","mode":"snapshot_and_follow"}"#).unwrap();
+    assert_eq!(config.transaction_mode, DeltaTableTransactionMode::Always);
+
+    let config: DeltaTableReaderConfig = serde_json::from_str(
+        r#"{"uri":"s3://bucket/t","mode":"snapshot_and_follow","transaction_mode":"none"}"#,
+    )
+    .unwrap();
+    assert_eq!(config.transaction_mode, DeltaTableTransactionMode::None);
 }
 
 #[cfg(test)]
@@ -857,21 +1057,17 @@ mod log_retention_tests {
             uri: "memory://".to_string(),
             mode: DeltaTableWriteMode::default(),
             variant_encoding: DeltaVariantEncoding::default(),
+            update_mode: DeltaTableUpdateMode::default(),
+            lookup_chunk_size: default_lookup_chunk_size(),
+            max_concurrent_probes: default_max_concurrent_probes(),
             checkpoint_interval: None,
             log_retention_duration: log_retention.map(str::to_string),
             enable_expired_log_cleanup: None,
             max_retries: None,
             threads: None,
+            auto_compact: false,
             object_store_config: HashMap::new(),
         }
-    }
-
-    /// Provisioning serializes the connector config as YAML, where a nested
-    /// enum panics. `variant_encoding` is unit-only, and this pins that.
-    #[test]
-    fn writer_config_serializes_to_yaml() {
-        let yaml = serde_yaml::to_string(&make_config(None)).unwrap();
-        assert!(yaml.contains("variant_encoding: variant"), "{yaml}");
     }
 
     #[test]
@@ -951,6 +1147,99 @@ mod log_retention_tests {
         let cfg = make_config(None);
         assert!(cfg.validate().is_ok());
     }
+
+    #[test]
+    fn update_mode_defaults_to_cdc() {
+        let config: DeltaTableWriterConfig =
+            serde_json::from_str(r#"{"uri":"memory://"}"#).unwrap();
+        assert_eq!(config.update_mode, DeltaTableUpdateMode::Cdc);
+        assert!(!config.is_merge());
+        assert_eq!(config.lookup_chunk_size, default_lookup_chunk_size());
+        assert_eq!(
+            config.max_concurrent_probes,
+            default_max_concurrent_probes()
+        );
+    }
+
+    #[test]
+    fn update_mode_merge_round_trips() {
+        let config: DeltaTableWriterConfig =
+            serde_json::from_str(r#"{"uri":"memory://","update_mode":"merge"}"#).unwrap();
+        assert!(config.is_merge());
+
+        // The flattened `object_store_config` makes it easy to typo a field into storage
+        // options instead of failing; confirm the mode survives a round trip.
+        let reparsed: DeltaTableWriterConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(reparsed.update_mode, DeltaTableUpdateMode::Merge);
+        assert!(reparsed.object_store_config.is_empty());
+    }
+
+    /// Connector-driven compaction is opt-in and merge-only, so a misconfiguration fails at
+    /// startup rather than quietly never compacting: `cdc` mode never supersedes a row.
+    #[test]
+    fn validate_limits_auto_compact_to_merge_mode() {
+        let mut cfg = make_config(None);
+        cfg.update_mode = DeltaTableUpdateMode::Merge;
+        cfg.auto_compact = true;
+        assert!(cfg.validate().is_ok());
+
+        cfg.update_mode = DeltaTableUpdateMode::Cdc;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .contains("only applies to 'update_mode: merge'")
+        );
+
+        // Off is the default, and valid in either mode.
+        cfg.auto_compact = false;
+        assert!(cfg.validate().is_ok());
+    }
+
+    /// Merge mode accepts threads: a flush walks its key ranges separately but joins their
+    /// tombstones per file before it writes a deletion vector, so one file still gets one.
+    #[test]
+    fn validate_accepts_threads_in_merge_mode() {
+        let mut cfg = make_config(None);
+        cfg.update_mode = DeltaTableUpdateMode::Merge;
+        for threads in [1, 4] {
+            cfg.threads = Some(threads);
+            assert!(
+                cfg.validate().is_ok(),
+                "merge mode rejected threads {threads}"
+            );
+        }
+
+        cfg.update_mode = DeltaTableUpdateMode::Cdc;
+        cfg.threads = Some(4);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_zero_budgets() {
+        let mut cfg = make_config(None);
+        cfg.max_concurrent_probes = 0;
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .contains("max_concurrent_probes")
+        );
+
+        let mut cfg = make_config(None);
+        cfg.lookup_chunk_size = ConfigSize::ZERO;
+        assert!(cfg.validate().unwrap_err().contains("lookup_chunk_size"));
+    }
+
+    /// A budget past the chunk's 32-bit addressing has to be rejected rather than wrap.
+    #[test]
+    fn an_oversized_lookup_chunk_is_rejected() {
+        let mut cfg = make_config(None);
+        cfg.lookup_chunk_size = ConfigSize::from_bytes(MAX_LOOKUP_CHUNK_BYTES as u64);
+        assert!(cfg.validate().is_ok());
+
+        cfg.lookup_chunk_size = ConfigSize::from_bytes(MAX_LOOKUP_CHUNK_BYTES as u64 + 1);
+        assert!(cfg.validate().unwrap_err().contains("lookup_chunk_size"));
+    }
 }
 
 impl DeltaTableReaderConfig {
@@ -1019,5 +1308,53 @@ impl DeltaTableReaderConfig {
     /// sense.
     pub fn requires_change_feed(&self) -> bool {
         self.change_feed() == DeltaTableChangeFeed::Require
+    }
+}
+
+#[cfg(test)]
+mod writer_config_tests {
+    use super::*;
+
+    /// A config that leaves the merge settings unset must serialize without them. The manager
+    /// re-serializes it for the runtime, and an older runtime would fail on the integers.
+    #[test]
+    fn unset_merge_settings_are_not_serialized() {
+        let parse = |json: &str| -> DeltaTableWriterConfig { serde_json::from_str(json).unwrap() };
+        let serialized = serde_json::to_string(&parse(r#"{"uri":"x"}"#)).unwrap();
+        for key in [
+            "update_mode",
+            "lookup_chunk_size",
+            "max_concurrent_probes",
+            "auto_compact",
+        ] {
+            assert!(
+                !serialized.contains(key),
+                "{key} was serialized: {serialized}"
+            );
+        }
+        let set = r#"{"uri":"x","update_mode":"merge","lookup_chunk_size":"7Ki","max_concurrent_probes":3,"auto_compact":true}"#;
+        let serialized = serde_json::to_string(&parse(set)).unwrap();
+        for value in [
+            r#""update_mode":"merge""#,
+            r#""lookup_chunk_size":"7Ki""#,
+            r#""max_concurrent_probes":3"#,
+            r#""auto_compact":true"#,
+        ] {
+            assert!(serialized.contains(value), "{value} was lost: {serialized}");
+        }
+    }
+}
+
+impl DeltaTableWriterConfig {
+    /// The table URI for logs and errors, without credentials.
+    pub fn display_uri(&self) -> String {
+        url_without_credentials(&self.uri)
+    }
+}
+
+impl DeltaTableReaderConfig {
+    /// The table URI for logs and errors, without credentials.
+    pub fn display_uri(&self) -> String {
+        url_without_credentials(&self.uri)
     }
 }

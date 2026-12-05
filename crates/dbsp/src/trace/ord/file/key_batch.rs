@@ -1,8 +1,10 @@
 use crate::storage::file::format::BatchMetadata;
 use crate::storage::file::{
-    FilterKind, FilterStats, TouchedWindowCount, TouchedWindowCounter, collect_roaring_metadata,
+    FilterKind, FilterStats, RuntimeVersion, TouchedWindowCount, TouchedWindowCounter,
+    collect_roaring_metadata,
 };
 use crate::trace::cursor::Position;
+use crate::trace::ord::retraction_counter::RetractionCounter;
 use crate::{
     DBData, DBWeight, NumEntries, Runtime, Timestamp,
     dynamic::{
@@ -18,9 +20,9 @@ use crate::{
         },
     },
     trace::{
-        Batch, BatchFactories, BatchLocation, BatchReader, BatchReaderFactories, Builder, Cursor,
-        WeightedItem,
-        filter::BatchFilters,
+        Batch, BatchFactories, BatchLayout, BatchLocation, BatchReader, BatchReaderFactories,
+        Builder, Cursor, WeightedItem,
+        filter::{BatchFilters, LazyCursorFilters},
         ord::{file::UnwrapStorage, merge_batcher::MergeBatcher},
     },
     utils::Tup2,
@@ -273,6 +275,12 @@ where
     T: Timestamp,
     R: WeightTrait + ?Sized,
 {
+    fn is_empty(&self) -> bool {
+        // `len_upper_bound` counts a (key, value) pair once per time for this batch
+        // type, so it can exceed the pair count, but it is zero exactly when the
+        // batch is empty.
+        self.len_upper_bound() == 0
+    }
     type Factories = FileKeyBatchFactories<K, T, R>;
     type Key = K;
     type Val = DynUnit;
@@ -289,12 +297,12 @@ where
     }
 
     #[inline]
-    fn key_count(&self) -> usize {
+    fn key_count_upper_bound(&self) -> usize {
         self.file.n_rows(0) as usize
     }
 
     #[inline]
-    fn len(&self) -> usize {
+    fn len_upper_bound(&self) -> usize {
         self.file.n_rows(1) as usize
     }
 
@@ -327,7 +335,7 @@ where
     where
         RG: Rng,
     {
-        let size = self.key_count();
+        let size = self.key_count_upper_bound();
         let mut cursor = self.cursor();
         if sample_size >= size {
             output.reserve(size);
@@ -359,6 +367,10 @@ where
     type Batcher = MergeBatcher<Self>;
     type Builder = FileKeyBuilder<K, T, R>;
 
+    fn runtime_version(&self) -> RuntimeVersion {
+        self.file.metadata().runtime_version.clone()
+    }
+
     fn file_reader(&self) -> Option<Arc<dyn FileReader>> {
         self.file.mark_for_checkpoint();
         Some(self.file.file_handle().clone())
@@ -388,6 +400,10 @@ where
         None
     }
 
+    fn retraction_count(&self) -> u64 {
+        self.file.metadata().retraction_count
+    }
+
     fn touched_window_count(&self) -> TouchedWindowCount {
         self.file.metadata().touched_window_count
     }
@@ -414,6 +430,8 @@ where
     R: WeightTrait + ?Sized,
 {
     batch: &'s FileKeyBatch<K, T, R>,
+    #[size_of(skip)]
+    filters: LazyCursorFilters<'s, K>,
     pub(crate) cursor: RawKeyCursor<'s, K, T, R>,
     val_valid: bool,
 
@@ -430,6 +448,7 @@ where
     fn clone(&self) -> Self {
         Self {
             batch: self.batch,
+            filters: self.filters.clone(),
             cursor: self.cursor.clone(),
             val_valid: self.val_valid,
 
@@ -460,6 +479,7 @@ where
 
         Self {
             batch,
+            filters: batch.filters.for_cursor_lazily(),
             cursor,
             val_valid: key_valid,
             time: batch.factories.factories1.key_factory.default_box(),
@@ -486,6 +506,12 @@ where
     T: Timestamp,
     R: WeightTrait + ?Sized,
 {
+    fn value_count_upper_bound(&self) -> usize {
+        // Each key has exactly one value, the unit value, which can occur at
+        // more than one time.
+        self.key_valid() as usize
+    }
+
     fn weight_factory(&self) -> &'static dyn Factory<R> {
         self.batch.factories.weight_factory
     }
@@ -582,7 +608,7 @@ where
     }
 
     fn seek_key_exact(&mut self, key: &K, hash: Option<u64>) -> bool {
-        if !self.batch.filters.maybe_contains_key(key, hash) {
+        if !self.filters.maybe_contains_key(key, hash) {
             return false;
         }
         self.seek_key(key);
@@ -667,6 +693,7 @@ where
     stats: BatchMetadata,
     #[size_of(skip)]
     touched_window_counter: Option<TouchedWindowCounter>,
+    retractions: RetractionCounter,
 }
 
 impl<K, T, R> Builder<FileKeyBatch<K, T, R>> for FileKeyBuilder<K, T, R>
@@ -698,6 +725,7 @@ where
             num_tuples: 0,
             stats: BatchMetadata::default(),
             touched_window_counter: collect_roaring_metadata().then(TouchedWindowCounter::default),
+            retractions: RetractionCounter::default(),
         }
     }
 
@@ -705,14 +733,19 @@ where
         factories: &FileKeyBatchFactories<K, T, R>,
         batches: I,
         _location: Option<BatchLocation>,
+        layout: BatchLayout,
     ) -> Self
     where
         B: Batch<Key = K, Val = DynUnit, Time = T, R = R>,
         I: IntoIterator<Item = &'a B> + Clone,
     {
-        let key_capacity = batches.clone().into_iter().map(|b| b.key_count()).sum();
+        let key_capacity = batches
+            .clone()
+            .into_iter()
+            .map(|b| b.key_count_upper_bound())
+            .sum();
         let key_filter = if collect_roaring_metadata() {
-            let filter_plan = FilterPlan::from_batches(batches.clone());
+            let filter_plan = FilterPlan::from_batches(batches);
             filter_plan.map_or_else(
                 || FilterPlan::<K>::decide_filter(None, key_capacity),
                 |filter_plan| FilterPlan::decide_filter(Some(&filter_plan), key_capacity),
@@ -727,7 +760,7 @@ where
                 &factories.factories1,
                 Runtime::buffer_cache,
                 &*Runtime::storage_backend().unwrap_storage(),
-                Runtime::file_writer_parameters(),
+                Runtime::file_writer_parameters_for(layout),
                 key_filter,
             )
             .unwrap_storage(),
@@ -735,6 +768,7 @@ where
             num_tuples: 0,
             stats: BatchMetadata::default(),
             touched_window_counter: collect_roaring_metadata().then(TouchedWindowCounter::default),
+            retractions: RetractionCounter::default(),
         }
     }
 
@@ -745,12 +779,14 @@ where
             self.touched_window_counter = None;
         }
         self.writer.write0((key, &())).unwrap_storage();
+        self.retractions.end_pair();
     }
 
     fn push_val(&mut self, _val: &DynUnit) {}
 
     fn push_time_diff(&mut self, time: &T, weight: &R) {
         debug_assert!(!weight.is_zero());
+        self.retractions.push(weight);
         self.writer.write1((time, weight)).unwrap_storage();
         self.num_tuples += 1;
     }
@@ -760,6 +796,7 @@ where
             .touched_window_counter
             .map(TouchedWindowCounter::finish)
             .unwrap_or_default();
+        self.stats.retraction_count = self.retractions.tuples();
         let (file, filters) = self.writer.into_reader(self.stats).unwrap_storage();
         let file = Arc::new(file);
         FileKeyBatch::from_parts(self.factories, file, filters)

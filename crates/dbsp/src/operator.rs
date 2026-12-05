@@ -52,6 +52,8 @@ pub mod join;
 mod join_range;
 pub mod neighborhood;
 mod non_incremental;
+#[cfg(test)]
+mod nonlinear_recursion_tests;
 mod recursive;
 pub mod sample;
 mod semijoin;
@@ -73,12 +75,16 @@ pub use dynamic::aggregate::{
     Aggregator, Avg, Fold, Max, MaxSemigroup, Min, MinSemigroup, Postprocess,
 };
 pub use dynamic::neighborhood::DynNeighborhood;
-pub use generator::{ConstantGenerator, Generator, GeneratorNested, TransactionGenerator};
+pub use generator::{
+    ConstantGenerator, Generator, GeneratorNested, IncrementalConstantGenerator,
+    TransactionGenerator,
+};
 // // //pub use index::Index;
 pub use group::CmpFunc;
 use input::Mailbox;
 pub use input::{
-    IndexedZSetHandle, Input, InputHandle, MapHandle, StagedBuffers, Update, ZSetHandle,
+    IndexedZSetHandle, Input, InputHandle, LazyMapHandle, MapHandle, StagedBuffers, Update,
+    ZSetHandle,
 };
 pub use inspect::Inspect;
 

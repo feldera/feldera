@@ -7,13 +7,15 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPBinaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayOutputOperator;
+import org.dbsp.sqlCompiler.circuit.operator.ISplitInput;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLagOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLagWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPOperatorWithError;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPRankOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceBaseOperator;
@@ -49,7 +51,7 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
     public final JsonStream stream;
     final int verbosity;
     final Set<Long> serialized;
-    final ToJsonInnerVisitor innerVisitor;
+    protected final ToJsonInnerVisitor innerVisitor;
 
     public ToJsonOuterVisitor(DBSPCompiler compiler, int verbosity, ToJsonInnerVisitor innerVisitor) {
         super(compiler);
@@ -59,12 +61,15 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
         this.innerVisitor = innerVisitor;
     }
 
-    public static ToJsonOuterVisitor create(DBSPCompiler compiler, int verbosity) {
+    static ToJsonInnerVisitor createInner(DBSPCompiler compiler) {
         IndentStream stream = new IndentStream(new StringBuilder());
         stream.setIndentAmount(1);
         JsonStream json = new JsonStream(stream);
-        ToJsonInnerVisitor inner = new ToJsonInnerVisitor(compiler, json, 1);
-        return new ToJsonOuterVisitor(compiler, verbosity, inner);
+        return new ToJsonInnerVisitor(compiler, json, 1);
+    }
+
+    public static ToJsonOuterVisitor create(DBSPCompiler compiler, int verbosity) {
+        return new ToJsonOuterVisitor(compiler, verbosity, createInner(compiler));
     }
 
     final List<Integer> propertyIndexStack = new ArrayList<>();
@@ -130,6 +135,11 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
         return VisitDecision.STOP;
     }
 
+    /** Writes an edge that reads {@code port}. */
+    protected void edge(OutputPort port) {
+        port.asJson(this);
+    }
+
     @Override
     public VisitDecision preorder(DBSPOperator operator) {
         if (this.preorder(operator.to(IDBSPOuterNode.class)).stop())
@@ -139,9 +149,14 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
         this.label("inputs");
         this.stream.beginArray();
         for (OutputPort port: operator.inputs) {
-            port.asJson(this);
+            this.edge(port);
         }
         this.stream.endArray();
+        ISplitInput split = operator.as(ISplitInput.class);
+        if (split != null) {
+            this.label("splitOutput");
+            split.splitOutput().outputPort().asJson(this);
+        }
         operator.accept(this.innerVisitor);
         return VisitDecision.CONTINUE;
     }
@@ -157,7 +172,7 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
             if (port == null)
                 this.stream.appendNull();
             else
-                port.asJson(this);
+                this.edge(port);
         }
         this.stream.endArray();
 
@@ -184,6 +199,16 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
     }
 
     @Override
+    public VisitDecision preorder(DBSPDelayOutputOperator operator) {
+        VisitDecision decision = this.preorder(operator.to(DBSPSimpleOperator.class));
+        if (decision.stop())
+            return VisitDecision.STOP;
+        this.label("kind");
+        this.stream.append(operator.kind.name());
+        return VisitDecision.CONTINUE;
+    }
+
+    @Override
     public VisitDecision preorder(DBSPRankOperator operator) {
         VisitDecision decision = this.preorder(operator.to(DBSPUnaryOperator.class));
         if (decision.stop())
@@ -193,17 +218,7 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
         return VisitDecision.CONTINUE;
     }
 
-    @Override
-    public VisitDecision preorder(DBSPSimpleOperator operator) {
-        VisitDecision decision = this.preorder(operator.to(DBSPOperator.class));
-        if (decision.stop())
-            return VisitDecision.STOP;
-        this.property("isMultiset");
-        this.stream.append(operator.isMultiset);
-        return VisitDecision.CONTINUE;
-    }
-
-    void asJsonInner(IJson value) {
+    protected void asJsonInner(IJson value) {
         value.asJson(this.innerVisitor);
     }
 
@@ -301,12 +316,11 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
     }
 
     @Override
-    public VisitDecision preorder(DBSPOperatorWithError operator) {
-        if (this.preorder(operator.to(DBSPOperator.class)).stop())
+    public VisitDecision preorder(DBSPLagWithWaterlineOperator operator) {
+        if (this.preorder(operator.to(DBSPBinaryOperator.class)).stop())
             return VisitDecision.STOP;
-        this.property("isMultiset");
-        // This is not really used, but makes reading it back simpler
-        this.stream.append(false);
+        this.property("offset");
+        this.stream.append(operator.offset);
         return VisitDecision.CONTINUE;
     }
 

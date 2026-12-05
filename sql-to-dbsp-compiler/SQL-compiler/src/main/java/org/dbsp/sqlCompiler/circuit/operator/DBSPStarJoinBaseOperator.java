@@ -12,12 +12,12 @@ import java.util.List;
 
 /** A Join operator that has N inputs; each input is indexed and all keys must be of the same type;
  * this operator is incremental-only. */
-public abstract class DBSPStarJoinBaseOperator extends DBSPSimpleOperator implements IJoin, IIncremental {
+public abstract class DBSPStarJoinBaseOperator extends DBSPSimpleOperator implements IJoin, IHasInputIntegrator, IIncremental {
     protected DBSPStarJoinBaseOperator(
             CalciteRelNode node, String operation,
             DBSPType outputType, DBSPClosureExpression function,
-            boolean isMultiset, List<OutputPort> inputs) {
-        super(node, operation, function, outputType, isMultiset);
+            List<OutputPort> inputs) {
+        super(node, operation, function, outputType);
         Utilities.enforce(inputs.size() > 1);
         Utilities.enforce(inputs.size() == function.parameters.length - 1);
         DBSPType keyType = inputs.get(0).outputType().to(DBSPTypeIndexedZSet.class).keyType;

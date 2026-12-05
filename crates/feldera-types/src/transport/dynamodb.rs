@@ -1,3 +1,4 @@
+use crate::size::{ConfigSize, LegacySizeUnit};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -8,16 +9,24 @@ fn default_threads() -> usize {
     1
 }
 
-/// Ten attempts with the ~13s backoff ceiling retries for roughly two minutes:
+/// Ten retries with the ~13s backoff ceiling retry for roughly one minute:
 /// enough to ride out transient throttling, bounded enough not to stall the
 /// pipeline forever. Set `max_retries` to `null` for unbounded.
 fn default_max_retries() -> Option<u8> {
     Some(10)
 }
 
-fn default_max_buffer_size_bytes() -> usize {
-    1024 * 1024
+fn default_max_buffer_size() -> ConfigSize {
+    ConfigSize::from_mib(1)
 }
+fn schema_default_max_buffer_size() -> String {
+    default_max_buffer_size().to_string()
+}
+crate::required_size_setting!(
+    size_max_buffer_size,
+    "max_buffer_size",
+    LegacySizeUnit::Bytes
+);
 
 /// Number of concurrent requests made to DynamoDB at any time.
 /// Increasing this may improve the throughput, but may also cause
@@ -104,12 +113,20 @@ pub struct DynamoDBWriterConfig {
     #[schema(default = default_write_mode)]
     pub write_mode: DynamoDBWriteMode,
 
-    /// Maximum number of bytes buffered by each worker before flushing writes.
+    /// Maximum size of the data buffered by each worker before flushing
+    /// writes, such as `"1Mi"`.
     ///
     /// This is an approximate size based on encoded DynamoDB attributes.
-    #[serde(default = "default_max_buffer_size_bytes")]
-    #[schema(default = default_max_buffer_size_bytes)]
-    pub max_buffer_size_bytes: usize,
+    ///
+    /// Before release 0.367.0 this setting was `max_buffer_size_bytes`, a
+    /// number of bytes. That name is deprecated but still read.
+    #[serde(
+        default = "default_max_buffer_size",
+        alias = "max_buffer_size_bytes",
+        deserialize_with = "size_max_buffer_size"
+    )]
+    #[schema(value_type = String, default = schema_default_max_buffer_size)]
+    pub max_buffer_size: ConfigSize,
 
     /// Maximum number of DynamoDB write requests in flight per worker thread.
     ///
@@ -126,20 +143,30 @@ pub struct DynamoDBWriterConfig {
     #[schema(default = default_threads)]
     pub threads: usize,
 
-    /// Maximum number of retries for a failed or partially-applied DynamoDB write chunk.
+    /// Maximum number of retries of a DynamoDB write chunk after its first request.
     ///
-    /// For `batch` writes, `BatchWriteItem` may return some items as "unprocessed" in a
-    /// successful 200 response; those are re-submitted and counted as retries. For
-    /// `transactional` writes, a failed `TransactWriteItems` call is retried in full.
+    /// One budget covers every reason a chunk is sent again: items that a successful
+    /// `BatchWriteItem` response returns as unprocessed, a `TransactWriteItems` call cancelled by
+    /// transient contention, and a request that fails with a retryable error, such as
+    /// throttling, a timeout, a network failure, a server error, or a temporary failure to
+    /// obtain credentials. The AWS SDK makes its own few attempts first; only a retry that this
+    /// connector starts after the SDK gave up counts here. Each retry waits longer than the
+    /// previous one (exponential backoff with random jitter), up to a ceiling of roughly 13
+    /// seconds.
     ///
-    /// Transient errors (throttling, network failures) are first handled transparently by the
-    /// AWS SDK. Only attempts that reach this connector's retry loop count against this limit.
-    /// Each retry waits longer than the previous one (exponential backoff), up to a ceiling
-    /// of roughly 13 seconds.
+    /// `0` permits no retry. Set to `null` to retry indefinitely: the connector keeps retrying
+    /// at the ceiling interval, and the pipeline waits behind it, until DynamoDB recovers or
+    /// the pipeline stops. When a bounded budget runs out, the chunk's remaining records are
+    /// discarded and counted in `dynamodb_output_failed_items_total`.
     ///
-    /// Set to `null` to retry indefinitely. After the backoff ceiling is reached the connector
-    /// keeps retrying at that interval, providing backpressure until DynamoDB recovers.
-    /// Defaults to `10`.
+    /// An error that a retry cannot fix, such as a validation error, a missing table, denied
+    /// access, or an invalid credential configuration, discards the chunk at once, whatever
+    /// the budget. Items of a transaction that fail their condition expression are dropped
+    /// without a retry, which costs nothing here.
+    ///
+    /// Once a chunk has retried for ten seconds, the connector reports itself unhealthy in
+    /// the pipeline's statistics, with the cause; it reports healthy again once no chunk
+    /// retries and a chunk has landed. Defaults to `10`.
     #[serde(default = "default_max_retries")]
     #[schema(default = default_max_retries)]
     pub max_retries: Option<u8>,
@@ -218,8 +245,8 @@ impl DynamoDBWriterConfig {
         if self.threads == 0 {
             return Err("threads must be at least 1".to_string());
         }
-        if self.max_buffer_size_bytes == 0 {
-            return Err("max_buffer_size_bytes must be greater than 0".to_string());
+        if self.max_buffer_size.is_zero() {
+            return Err("max_buffer_size must be greater than 0".to_string());
         }
         if self.max_concurrent_requests == 0 {
             return Err("max_concurrent_requests must be greater than 0".to_string());
@@ -265,6 +292,19 @@ impl DynamoDBWriteMode {
     }
 }
 
+impl crate::sensitive::SensitiveValues for DynamoDBWriterConfig {
+    fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
+        crate::sensitive::visit_optional(
+            "aws_secret_access_key",
+            self.aws_secret_access_key.as_deref(),
+            visit,
+        );
+        if let Some(url) = &self.endpoint_url {
+            crate::sensitive::visit_url("endpoint_url", url, visit);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,7 +318,7 @@ mod tests {
             aws_secret_access_key: None,
             batch_size,
             write_mode,
-            max_buffer_size_bytes: 1024 * 1024,
+            max_buffer_size: ConfigSize::from_mib(1),
             max_concurrent_requests: 16,
             threads: 1,
             max_retries: Some(10u8),

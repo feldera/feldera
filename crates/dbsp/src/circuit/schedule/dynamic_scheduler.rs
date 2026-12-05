@@ -194,8 +194,16 @@ struct Inner {
     /// Broadcast object used to exchange metadata with peers.
     metadata_broadcast: Broadcast<CircuitMetadata>,
 
-    // True before the circuit has executed any steps.
-    before_first_step: bool,
+    /// True if the next step must exchange metadata before it evaluates any
+    /// operators: before the circuit's first step, and after a step that
+    /// completes a transaction.
+    ///
+    /// Deferring the exchange from the end of a transaction's last step to the
+    /// start of the next transaction's first step, after
+    /// [`Operator::start_transaction`](crate::circuit::operator_traits::Operator::start_transaction)
+    /// has run on every worker, lets that first step see the metadata that
+    /// operators publish in `start_transaction`, without an extra exchange.
+    exchange_metadata_before_step: bool,
 
     flush_state: bool,
 }
@@ -267,7 +275,26 @@ impl Inner {
         }
     }
 
-    fn prepare<C>(circuit: &C, active_nodes: Option<&BTreeSet<NodeId>>) -> Result<Self, Error>
+    /// Creates the scheduler internals for `circuit`.
+    ///
+    /// # Arguments
+    ///
+    /// * `circuit` - the circuit to schedule.
+    /// * `active_nodes` - the nodes to schedule, or `None` to schedule all of
+    ///   the nodes of `circuit`.
+    /// * `previous` - the internals that the new ones replace, if any.  The new
+    ///   internals take over their broadcasts instead of creating new ones,
+    ///   because preparing a scheduler again must not create exchanges (see
+    ///   [`Scheduler::prepare`]).
+    ///
+    /// # Returns
+    ///
+    /// The new internals, or an error if `circuit` cannot be scheduled.
+    fn prepare<C>(
+        circuit: &C,
+        active_nodes: Option<&BTreeSet<NodeId>>,
+        previous: Option<Inner>,
+    ) -> Result<Self, Error>
     where
         C: Circuit,
     {
@@ -352,15 +379,26 @@ impl Inner {
             );
         }
 
+        let (global_commit_consensus, metadata_broadcast) = match previous {
+            Some(previous) => (
+                previous.global_commit_consensus,
+                previous.metadata_broadcast,
+            ),
+            None => (
+                Broadcast::new("global commit consensus"),
+                Broadcast::new("metadata"),
+            ),
+        };
+
         let scheduler = Self {
             tasks,
             notifications: Notifications::new(num_async_nodes),
             handles: JoinSet::new(),
             waiting: false,
             transaction_phase: TransactionPhase::CommitComplete,
-            global_commit_consensus: Broadcast::new("global commit consensus"),
-            metadata_broadcast: Broadcast::new("metadata"),
-            before_first_step: true,
+            global_commit_consensus,
+            metadata_broadcast,
+            exchange_metadata_before_step: true,
             flush_state: false,
         };
 
@@ -510,7 +548,7 @@ impl Inner {
             return Ok(());
         }
 
-        let metadata = circuit.metadata_exchange().local_metadata().clone();
+        let metadata = circuit.metadata_exchange().local_metadata();
         let global_metadata = self.metadata_broadcast.collect(metadata).await?;
         circuit
             .metadata_exchange()
@@ -536,8 +574,8 @@ impl Inner {
 
         circuit.log_scheduler_event(&SchedulerEvent::step_start(circuit.global_id()));
 
-        if self.before_first_step {
-            self.before_first_step = false;
+        if self.exchange_metadata_before_step {
+            self.exchange_metadata_before_step = false;
             self.exchange_metadata(circuit).await?;
             if circuit.root_scope() == 0 {
                 circuit.balancer().update_metadata();
@@ -547,12 +585,6 @@ impl Inner {
             circuit.balancer().start_step();
         }
         let result = self.do_step(circuit).await;
-
-        // Exchange metadata with peers.
-        self.exchange_metadata(circuit).await?;
-        if circuit.root_scope() == 0 {
-            circuit.balancer().update_metadata();
-        }
 
         if let TransactionPhase::Committing(unflushed_operators) = &self.transaction_phase {
             let statuses = self
@@ -576,6 +608,20 @@ impl Inner {
                 if circuit.root_scope() == 0 {
                     circuit.balancer().transaction_committed();
                 }
+            }
+        }
+
+        // Exchange metadata with peers, unless this step completed the
+        // transaction: then the next step starts a new transaction and
+        // exchanges metadata first (see `exchange_metadata_before_step`).
+        // Every worker reaches the same decision, because the commit consensus
+        // above is global.
+        if self.commit_complete() {
+            self.exchange_metadata_before_step = true;
+        } else {
+            self.exchange_metadata(circuit).await?;
+            if circuit.root_scope() == 0 {
+                circuit.balancer().update_metadata();
             }
         }
 
@@ -729,7 +775,8 @@ impl Scheduler for DynamicScheduler {
     where
         C: Circuit,
     {
-        self.0 = Some(RefCell::new(Inner::prepare(circuit, nodes)?));
+        let previous = self.0.take().map(RefCell::into_inner);
+        self.0 = Some(RefCell::new(Inner::prepare(circuit, nodes, previous)?));
         Ok(())
     }
 
@@ -772,5 +819,209 @@ impl Scheduler for DynamicScheduler {
 
     fn is_flush_complete(&self) -> bool {
         self.inner().is_flush_complete()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use std::{borrow::Cow, cell::RefCell, collections::BTreeSet, rc::Rc};
+
+    use serde_json::{Value, json};
+
+    use crate::{
+        Circuit, RootCircuit, Runtime,
+        circuit::{
+            CircuitBase, GlobalNodeId, NodeId, Scope,
+            circuit_builder::MetadataExchange,
+            operator_traits::{Operator, SinkOperator},
+        },
+        operator::Generator,
+        utils::test::{init_test_logger, multihost::run_on_hosts},
+    };
+
+    /// Publishes the number of the current transaction as its metadata in
+    /// `start_transaction`, and records the metadata of every worker as this
+    /// worker sees it in the first step of each transaction.
+    struct TransactionProbe {
+        metadata_exchange: MetadataExchange,
+        node_id: Option<NodeId>,
+        transaction: u64,
+        first_step: bool,
+
+        /// For each transaction, the metadata seen in its first step.
+        seen: Rc<RefCell<Vec<Vec<Option<Value>>>>>,
+    }
+
+    impl Operator for TransactionProbe {
+        fn name(&self) -> Cow<'static, str> {
+            Cow::from("TransactionProbe")
+        }
+
+        fn init(&mut self, global_id: &GlobalNodeId) {
+            self.node_id = global_id.local_node_id();
+        }
+
+        fn fixedpoint(&self, _scope: Scope) -> bool {
+            true
+        }
+
+        fn start_transaction(&mut self) {
+            self.transaction += 1;
+            self.first_step = true;
+            self.metadata_exchange
+                .set_local_operator_metadata(self.node_id.unwrap(), json!(self.transaction));
+        }
+    }
+
+    impl SinkOperator<usize> for TransactionProbe {
+        async fn eval(&mut self, _input: &usize) {
+            if self.first_step {
+                self.first_step = false;
+                let seen = self
+                    .metadata_exchange
+                    .get_global_operator_metadata(self.node_id.unwrap());
+                self.seen.borrow_mut().push(seen);
+            }
+        }
+    }
+
+    /// Runs transactions on this worker's copy of a circuit that contains a
+    /// [TransactionProbe], and checks that the first step of each transaction
+    /// sees the transaction number that every worker published when it
+    /// started the transaction.
+    ///
+    /// Odd transactions take steps before they start committing; even ones
+    /// start committing at once, so that their first step is also a commit
+    /// step.
+    ///
+    /// # Arguments
+    ///
+    /// None.  The worker's runtime determines the number of workers.
+    ///
+    /// # Returns
+    ///
+    /// Nothing.  Panics if a first step sees any other metadata.
+    fn check_first_step_metadata() {
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let (circuit, ()) = RootCircuit::build({
+            let seen = seen.clone();
+            move |circuit| {
+                let source = circuit.add_source(Generator::new(|| 0usize));
+                circuit.add_sink(
+                    TransactionProbe {
+                        metadata_exchange: circuit.metadata_exchange().clone(),
+                        node_id: None,
+                        transaction: 0,
+                        first_step: false,
+                        seen,
+                    },
+                    &source,
+                );
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        for transaction in 1..=8u64 {
+            if transaction % 2 == 0 {
+                circuit.transaction().unwrap();
+            } else {
+                circuit.start_transaction().unwrap();
+                circuit.step().unwrap();
+                circuit.step().unwrap();
+                circuit.start_commit_transaction().unwrap();
+                while !circuit.is_commit_complete() {
+                    circuit.step().unwrap();
+                }
+            }
+            let expected = vec![Some(json!(transaction)); Runtime::num_workers()];
+            assert_eq!(
+                seen.borrow().get(transaction as usize - 1),
+                Some(&expected),
+                "worker {} in transaction {transaction}",
+                Runtime::worker_index()
+            );
+        }
+    }
+
+    /// The first step of a transaction sees the metadata that every worker
+    /// published in `start_transaction`, with all workers on one host.
+    #[test]
+    fn first_step_sees_start_transaction_metadata() {
+        init_test_logger();
+        for workers in [1, 2, 4] {
+            run_on_hosts(workers, 1, check_first_step_metadata);
+        }
+    }
+
+    /// Like [first_step_sees_start_transaction_metadata], with the workers
+    /// spread over several hosts.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn first_step_sees_start_transaction_metadata_multihost() {
+        init_test_logger();
+        for (workers, hosts) in [(2, 2), (4, 2), (3, 3)] {
+            run_on_hosts(workers, hosts, check_first_step_metadata);
+        }
+    }
+
+    /// Builds this worker's copy of a circuit and prepares its scheduler
+    /// again, first for part of the circuit and then for all of it, as a
+    /// bootstrap does.  Checks that neither preparation creates an exchange,
+    /// and runs a transaction after each one.
+    ///
+    /// Every exchange takes its ID from [Runtime::sequence_next], so the check
+    /// is that a preparation takes no ID from it.
+    ///
+    /// # Arguments
+    ///
+    /// None.  The runtime must have more than one worker, because with one
+    /// worker the scheduler creates no exchanges.
+    ///
+    /// # Returns
+    ///
+    /// Nothing.  Panics if a preparation creates an exchange.
+    fn check_prepare_again_creates_no_exchanges() {
+        let runtime = Runtime::runtime().unwrap();
+        let before_build = runtime.sequence_next();
+        let (mut handle, source) = RootCircuit::build(|circuit| {
+            let source = circuit.add_source(Generator::new(|| 0usize));
+            source.inspect(|_| ());
+            Ok(source.local_node_id())
+        })
+        .unwrap();
+
+        // Building the circuit prepares the scheduler for the first time,
+        // which creates its broadcasts.  Each one takes an ID, as a broadcast
+        // that a later preparation created would.
+        assert!(
+            runtime.sequence_next() > before_build + 1,
+            "worker {}: the scheduler's broadcasts took no IDs",
+            Runtime::worker_index()
+        );
+
+        for nodes in [Some(BTreeSet::from([source])), None] {
+            let before = runtime.sequence_next();
+            handle
+                .executor
+                .prepare(&handle.circuit, nodes.as_ref())
+                .unwrap();
+
+            // Each read takes one ID.
+            assert_eq!(
+                runtime.sequence_next(),
+                before + 1,
+                "worker {}: preparing the scheduler again took an ID",
+                Runtime::worker_index()
+            );
+            handle.transaction().unwrap();
+        }
+    }
+
+    /// Preparing a scheduler again creates no exchanges.
+    #[test]
+    fn prepare_again_creates_no_exchanges() {
+        init_test_logger();
+        run_on_hosts(2, 1, check_prepare_again_creates_no_exchanges);
     }
 }

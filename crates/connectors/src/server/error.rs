@@ -1,0 +1,640 @@
+//! Error type returned by HTTP endpoints of the pipeline runner server.
+//!
+//! [`PipelineError`] is the top-level error type returned by HTTP endpoints of
+//! the pipeline runner server.  Other error types, defined by the controller,
+//! by various transport and format adapters, and by the engine, are returned as
+//! variants of this type.
+//!
+//! ## Error hierarchy
+//!
+//! At a high level, the error hierarchy looks like this:
+//!
+//! * [`PipelineError`], in this module, include errors related to interacting
+//!   with the client via HTTP endpoints (e.g., invalid API arguments).  In some
+//!   variants, it embeds:
+//!
+//!    * [`controller::ControllerError`](ControllerError), for errors that arise
+//!      from operating a streaming pipeline consisting of input adapters, output adapters,
+//!      and a DBSP circuit, via the controller API.  In some variants, it embeds:
+//!
+//!      * The engine's error, an [`EngineError`](feldera_types::error::EngineError)
+//!        in [`ControllerError::DbspError`], which indicates invalid pipeline or
+//!        endpoint configuration.
+//!      * [`ConfigError`](feldera_adapterlib::errors::controller::ConfigError)
+//!      * [`ControllerError::InputTransportError`]<br>
+//!        [`ControllerError::OutputTransportError`]<br>
+//!        [`ControllerError::ParseError`]<br>
+//!        [`ControllerError::EncodeError`]<br> Errors that transport and format
+//!        adapters return as dynamically typed [`anyhow::Error`] instances.
+//!
+//! ## [`struct ErrorResponse`](`ErrorResponse`)
+//!
+//! This type represents the body of an HTTP error response returned by all
+//! endpoints in this crate and in the manager crate.  An instance of
+//! [`ErrorResponse`] can be generated from any type that implements `trait
+//! DetailedError`, including all types in our error hierarchy.
+//!
+//! ## Implementing `trait ResponseError`
+//!
+//! Finally, we implement the `actix-web` `ResponseError` trait for
+//! [`PipelineError`], which allows [`PipelineError`] to be returned as an error
+//! type by HTTP endpoints.
+
+use crate::{ControllerError, ParseError, dyn_event};
+use actix_web::{
+    HttpResponse, HttpResponseBuilder, ResponseError, body::BoxBody, http::StatusCode,
+};
+use anyhow::Error as AnyError;
+use arrow::error::ArrowError;
+use datafusion::error::DataFusionError;
+use feldera_types::error::DetailedError;
+use feldera_types::runtime_status::RuntimeDesiredStatus;
+use feldera_types::secret_redaction::secret_redactor;
+use parquet::errors::ParquetError;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as JsonValue, json};
+use std::{
+    borrow::Cow,
+    error::Error as StdError,
+    fmt::{Display, Error as FmtError, Formatter},
+    sync::Arc,
+};
+use tracing::{Level, error, warn};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+pub const MAX_REPORTED_PARSE_ERRORS: usize = 1_000;
+
+/// Information returned by REST API endpoints on error.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct ErrorResponse {
+    /// Human-readable error message.
+    #[schema(example = "Unknown input format 'xml'.")]
+    pub message: String,
+    /// Error code is a string that specifies this error type.
+    #[schema(example = "UnknownInputFormat")]
+    pub error_code: Cow<'static, str>,
+    /// Detailed error metadata.
+    /// The contents of this field is determined by `error_code`.
+    #[schema(value_type=Value)]
+    pub details: JsonValue,
+}
+
+impl<E> From<&E> for ErrorResponse
+where
+    E: DetailedError,
+{
+    fn from(error: &E) -> ErrorResponse {
+        Self::from_error(error)
+    }
+}
+
+impl ErrorResponse {
+    pub fn from_anyerror(error: &AnyError) -> Self {
+        let message = secret_redactor().redact(&error.to_string()).into_owned();
+        let error_code = Cow::from("UnknownError");
+
+        error!("[HTTP error response] {error_code}: {message}");
+        warn!("Backtrace: {:#?}", error.backtrace());
+
+        Self {
+            message,
+            error_code,
+            details: json!(null),
+        }
+    }
+
+    pub fn from_error<E>(error: &E) -> Self
+    where
+        E: DetailedError,
+    {
+        let result = Self::from_error_nolog(error);
+
+        dyn_event!(
+            error.log_level(),
+            "[HTTP error response] {}: {}",
+            result.error_code,
+            result.message
+        );
+        // Uncomment this when all pipeline manager errors implement `ResponseError`
+        // if error.status_code() == StatusCode::INTERNAL_SERVER_ERROR {
+        if let Some(backtrace) = result.details.get("backtrace").and_then(JsonValue::as_str) {
+            error!("Error backtrace:\n{backtrace}");
+        }
+        // }
+
+        result
+    }
+
+    pub fn from_error_nolog<E>(error: &E) -> Self
+    where
+        E: DetailedError,
+    {
+        // A resolved secret value that the error copied shows as its reference.
+        let redactor = secret_redactor();
+        let message = redactor.redact(&error.to_string()).into_owned();
+        let error_code = error.error_code();
+        let mut details = serde_json::to_value(error).unwrap_or_else(|e| {
+            JsonValue::String(format!("Failed to serialize error. Details: '{e}'"))
+        });
+        redactor.redact_json(&mut details);
+
+        Self {
+            message,
+            error_code,
+            details,
+        }
+    }
+}
+
+/// Top-level error type returned by the pipeline server.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum PipelineError {
+    Initializing,
+    AwaitingApproval,
+    Terminating,
+    InitializationError {
+        error: Arc<ControllerError>,
+    },
+    PrometheusError {
+        error: String,
+    },
+    MissingUrlEncodedParam {
+        param: &'static str,
+    },
+    InvalidParam {
+        error: String,
+    },
+    ApiConnectionLimit,
+    ControllerError {
+        // Fold `ControllerError` directly into `PipelineError` to simplify
+        // the error hierarchy from the user's perspective.
+        #[serde(flatten)]
+        error: Arc<ControllerError>,
+    },
+    ParseErrors {
+        num_errors: u64,
+        errors: Vec<ParseError>,
+    },
+    HeapProfilerError {
+        error: String,
+    },
+    AdHocQueryError {
+        error: String,
+        #[serde(skip)]
+        df: Option<Box<DataFusionError>>,
+    },
+    Suspended,
+    InvalidActivateStatus(RuntimeDesiredStatus),
+    InvalidTransition(&'static str, RuntimeDesiredStatus),
+    IncarnationUuidMismatch {
+        /// The UUID in the request.
+        requested: Uuid,
+        /// The incarnation UUID of the running pipeline.
+        expected: Uuid,
+    },
+    /// A request for a `/coordination` route to a pipeline that has no coordinator.
+    NoCoordinator,
+}
+
+impl From<ControllerError> for PipelineError {
+    fn from(error: ControllerError) -> Self {
+        Self::ControllerError {
+            error: Arc::new(error),
+        }
+    }
+}
+
+impl From<Arc<ControllerError>> for PipelineError {
+    fn from(error: Arc<ControllerError>) -> Self {
+        Self::ControllerError { error }
+    }
+}
+
+impl From<DataFusionError> for PipelineError {
+    fn from(error: DataFusionError) -> Self {
+        Self::AdHocQueryError {
+            // Until https://github.com/apache/datafusion/issues/14080 is fixed, we'll
+            // remove the `DataFusionError::External` strings of the error message
+            //
+            // Tracking issue: https://github.com/feldera/feldera/issues/3215
+            error: error.to_string().replace("External error: ", ""),
+            df: Some(Box::new(error)),
+        }
+    }
+}
+
+impl From<ArrowError> for PipelineError {
+    fn from(error: ArrowError) -> Self {
+        Self::AdHocQueryError {
+            error: error.to_string(),
+            df: None,
+        }
+    }
+}
+
+impl From<ParquetError> for PipelineError {
+    fn from(error: ParquetError) -> Self {
+        Self::AdHocQueryError {
+            error: error.to_string(),
+            df: None,
+        }
+    }
+}
+
+impl StdError for PipelineError {}
+
+impl Display for PipelineError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
+        match self {
+            Self::Initializing => {
+                f.write_str("Operation failed because the pipeline has not finished initializing.")
+            }
+            Self::AwaitingApproval => {
+                f.write_str("Operation failed: the pipeline is waiting for approval to bootstrap modified components.")
+            }
+            Self::Terminating => {
+                f.write_str("Operation failed because the pipeline is shutting down.")
+            }
+            Self::InitializationError{error} => {
+                write!(f, "Operation failed because the pipeline failed to initialize. Error details: {error}.")
+            }
+            Self::PrometheusError{error} => {
+                write!(f, "Error retrieving Prometheus metrics: {error}.")
+            }
+            Self::MissingUrlEncodedParam { param } => {
+                write!(f, "Missing URL-encoded parameter '{param}'.")
+            }
+            Self::InvalidParam { error } => {
+                write!(f, "Invalid parameter: {error}.")
+            }
+            Self::ApiConnectionLimit => {
+                f.write_str("The API connections limit has been exceded. Close some of the existing connections before opening new ones.")
+            }
+            Self::ControllerError{ error } => {
+                error.fmt(f)
+            }
+            Self::ParseErrors{ num_errors, errors } => {
+                if *num_errors > errors.len() as u64 {
+                    write!(f, "Errors parsing input data (reporting {} out of {} total errors):", errors.len(), num_errors)?;
+                    for error in errors.iter() {
+                        write!(f, "\n    {error}")?;
+                    }
+                    Ok(())
+                } else {
+                    write!(f, "Errors parsing input data ({} errors):", errors.len())?;
+                    for error in errors.iter() {
+                        write!(f, "\n    {error}")?;
+                    }
+                    Ok(())
+                }
+            }
+            Self::HeapProfilerError {error} => {
+                write!(f, "Heap profiler error: {error}.")
+            }
+            Self::AdHocQueryError {error, df: _} => {
+                write!(f, "Error during query processing: {error}.")
+            }
+            Self::Suspended => {
+                write!(f, "Operation failed because the pipeline has been suspended.")
+            }
+            Self::InvalidActivateStatus(status) => {
+                write!(
+                    f,
+                    "Invalid activation status {status:?} (only running and paused are valid)"
+                )
+            }
+            Self::InvalidTransition(transition, status) => {
+                write!(f, "Cannot execute {transition} transition starting from {status:?}")
+            }
+            Self::IncarnationUuidMismatch { requested, expected } => write!(f, "Incarnation UUID mismatch ({requested} in request, expected {expected})"),
+            Self::NoCoordinator => f.write_str("This pipeline has no coordinator, so it does not serve the /coordination routes. Only a host of a multihost pipeline serves them.")
+        }
+    }
+}
+
+impl DetailedError for PipelineError {
+    fn error_code(&self) -> Cow<'static, str> {
+        match self {
+            Self::Initializing => Cow::from("Initializing"),
+            Self::AwaitingApproval => Cow::from("AwaitingApproval"),
+            Self::Terminating => Cow::from("Terminating"),
+            Self::InitializationError { .. } => Cow::from("InitializationError"),
+            Self::PrometheusError { .. } => Cow::from("PrometheusError"),
+            Self::MissingUrlEncodedParam { .. } => Cow::from("MissingUrlEncodedParam"),
+            Self::InvalidParam { .. } => Cow::from("InvalidParam"),
+            Self::ApiConnectionLimit => Cow::from("ApiConnectionLimit"),
+            Self::ParseErrors { .. } => Cow::from("ParseErrors"),
+            Self::ControllerError { error } => error.error_code(),
+            Self::HeapProfilerError { .. } => Cow::from("HeapProfilerError"),
+            Self::AdHocQueryError { .. } => Cow::from("AdHocQueryError"),
+            Self::Suspended => Cow::from("Suspended"),
+            Self::InvalidActivateStatus(_) => Cow::from("InvalidActivateStatus"),
+            Self::InvalidTransition(_, _) => Cow::from("InvalidTransition"),
+            Self::IncarnationUuidMismatch { .. } => Cow::from("IncarnationUuidMismatch"),
+            Self::NoCoordinator => Cow::from("NoCoordinator"),
+        }
+    }
+
+    fn log_level(&self) -> Level {
+        match self {
+            Self::Initializing => Level::INFO,
+            Self::Terminating => Level::INFO,
+            Self::ControllerError { error } => error.log_level(),
+            _ => Level::ERROR,
+        }
+    }
+}
+
+// Implement `ResponseError`, so that `PipelineError` can be returned as error
+// type by HTTP endpoint handlers.
+impl ResponseError for PipelineError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::Initializing => StatusCode::SERVICE_UNAVAILABLE,
+            Self::AwaitingApproval => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Terminating => StatusCode::GONE,
+            Self::InitializationError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::PrometheusError { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::MissingUrlEncodedParam { .. } => StatusCode::BAD_REQUEST,
+            Self::InvalidParam { .. } => StatusCode::BAD_REQUEST,
+            Self::ApiConnectionLimit => StatusCode::TOO_MANY_REQUESTS,
+            Self::ParseErrors { .. } => StatusCode::BAD_REQUEST,
+            Self::HeapProfilerError { .. } => StatusCode::BAD_REQUEST,
+            Self::ControllerError { error } => error.status_code(),
+            Self::AdHocQueryError { .. } => StatusCode::BAD_REQUEST,
+            Self::Suspended => StatusCode::SERVICE_UNAVAILABLE,
+            Self::InvalidActivateStatus(_) => StatusCode::BAD_REQUEST,
+            Self::InvalidTransition(_, _) => StatusCode::BAD_REQUEST,
+            Self::IncarnationUuidMismatch { .. } => StatusCode::BAD_REQUEST,
+            Self::NoCoordinator => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    fn error_response(&self) -> HttpResponse<BoxBody> {
+        HttpResponseBuilder::new(self.status_code()).json(ErrorResponse::from_error(self))
+    }
+}
+
+impl PipelineError {
+    pub fn parse_errors<'a, I: IntoIterator<Item = &'a ParseError>>(
+        num_errors: usize,
+        errors: I,
+    ) -> Self {
+        Self::ParseErrors {
+            num_errors: num_errors as u64,
+            errors: errors.into_iter().cloned().collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ErrorResponse;
+    use feldera_types::error::DetailedError;
+    use feldera_types::secret_redaction::secret_redactor;
+    use serde::Serialize;
+    use serde_json::json;
+    use std::borrow::Cow;
+
+    /// Exercise the production JSON formatter with the real registry. Serde
+    /// escapes rejected strings, and JSON adds another escaping layer.
+    #[test]
+    fn json_logs_redact_escaped_secret_values() {
+        use crate::server::SecretLineRedactor;
+        use feldera_observability::json_logging::{JsonPipelineFormat, LogIdentity};
+        use feldera_types::format::avro::AvroEncoderConfig;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Buffer {
+            type Writer = Self;
+            fn make_writer(&self) -> Self {
+                self.clone()
+            }
+        }
+
+        for secret in ["json-log-quote\"secret2136", "json-log-back\\slash2136"] {
+            let reference = "${secret:kubernetes:logging/password}";
+            secret_redactor().register(reference, secret);
+            let cause =
+                serde_json::from_value::<AvroEncoderConfig>(json!({"registry_urls": secret}))
+                    .unwrap_err();
+            let buffer = Buffer::default();
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .event_format(
+                        JsonPipelineFormat::new(LogIdentity::Pipeline {
+                            pipeline_name: None,
+                            pipeline_id: None,
+                        })
+                        .with_redaction(SecretLineRedactor),
+                    )
+                    .with_writer(buffer.clone()),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::error!("Error initializing the pipeline: {cause}.");
+            });
+            let line = buffer.0.lock().unwrap();
+            let log: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            let message = log["fields"]["message"].as_str().unwrap();
+            assert!(message.contains(reference), "{message}");
+            assert!(!message.contains("json-log-"), "{message}");
+            assert!(message.contains("expected a sequence"), "{message}");
+        }
+    }
+
+    /// Exercise both transport construction entry points, then the production
+    /// log/response sinks with a dependency diagnostic that repeats credentials.
+    #[cfg(feature = "with-kafka")]
+    #[test]
+    fn transport_registration_precedes_diagnostics() {
+        use crate::server::SecretLineRedactor;
+        use crate::transport::{
+            input_transport_config_to_endpoint, output_transport_config_to_endpoint,
+        };
+        use feldera_observability::json_logging::{JsonPipelineFormat, LogIdentity};
+        use feldera_observability::log_redaction::RedactingMakeWriter;
+        use feldera_types::config::TransportConfig;
+        use std::sync::{Arc, Mutex};
+        use tokio_util::sync::CancellationToken;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Buffer {
+            type Writer = Self;
+            fn make_writer(&self) -> Self {
+                self.clone()
+            }
+        }
+        for json_logs in [false, true] {
+            let secrets = tempfile::tempdir().unwrap();
+            let directory = secrets.path().join("kubernetes/registration");
+            std::fs::create_dir_all(&directory).unwrap();
+            let topic = format!("private-topic-registration-{json_logs}-2136");
+            let free_form = format!("freeform-registration-{json_logs}-2136");
+            let password = format!("inline-registration-{json_logs}-quote\"2136");
+            std::fs::write(directory.join("topic"), &topic).unwrap();
+            std::fs::write(directory.join("free"), &free_form).unwrap();
+            let buffer = Buffer::default();
+            let json_layer = json_logs.then(|| {
+                tracing_subscriber::fmt::layer()
+                    .event_format(
+                        JsonPipelineFormat::new(LogIdentity::Pipeline {
+                            pipeline_name: None,
+                            pipeline_id: None,
+                        })
+                        .with_redaction(SecretLineRedactor),
+                    )
+                    .with_writer(buffer.clone())
+            });
+            let text_layer = (!json_logs).then(|| {
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(RedactingMakeWriter::new(SecretLineRedactor, buffer.clone()))
+            });
+            let subscriber = tracing_subscriber::registry()
+                .with(json_layer)
+                .with(text_layer);
+            tracing::subscriber::with_default(subscriber, || {
+                for (name, field_password) in [
+                    ("kafka_input", format!("input-{password}")),
+                    ("kafka_output", password.clone()),
+                ] {
+                    let config: TransportConfig = serde_json::from_value(json!({"name":name,"config":{
+                        "topic":"${secret:kubernetes:registration/topic}", "sasl.password":field_password,
+                        "invalid.option":"${secret:kubernetes:registration/free}", "bootstrap.servers":"127.0.0.1:1"
+                    }})).unwrap();
+                    let original = config.clone();
+                    if name == "kafka_input" {
+                        // This constructor only validates/stores the config; it
+                        // does not contact Kafka until its reader is opened.
+                        assert!(
+                            input_transport_config_to_endpoint(
+                                &config,
+                                "registered",
+                                secrets.path(),
+                                None
+                            )
+                            .unwrap()
+                            .is_some()
+                        );
+                    } else {
+                        // An unknown librdkafka option fails before any I/O.
+                        let error = output_transport_config_to_endpoint(
+                            &config,
+                            "registered",
+                            false,
+                            secrets.path(),
+                            None,
+                            CancellationToken::new(),
+                        )
+                        .err()
+                        .expect("invalid option must fail");
+                        assert!(error.to_string().contains("invalid.option"), "{error}");
+                    }
+                    assert_eq!(config, original);
+                    let error = ConnectError {
+                        uri: format!("{field_password} {topic} {free_form}"),
+                    };
+                    let response = ErrorResponse::from_error_nolog(&error);
+                    let serialized = serde_json::to_string(&response).unwrap();
+                    assert!(!serialized.contains("inline-registration"), "{serialized}");
+                    assert!(
+                        !serialized.contains("private-topic-registration"),
+                        "{serialized}"
+                    );
+                    assert!(
+                        !serialized.contains("freeform-registration"),
+                        "{serialized}"
+                    );
+                    assert!(serialized.contains("${secret:kubernetes:registration/topic}"));
+                    assert!(serialized.contains("${secret:kubernetes:registration/free}"));
+                    assert!(serialized.contains("[REDACTED]"));
+                    tracing::error!("dependency diagnostic: {error}");
+                }
+            });
+            let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(!output.contains("inline-registration"), "{output}");
+            assert!(!output.contains("private-topic-registration"), "{output}");
+            assert!(!output.contains("freeform-registration"), "{output}");
+            assert!(
+                output.contains("${secret:kubernetes:registration/topic}"),
+                "{output}"
+            );
+            assert!(output.contains("[REDACTED]"), "{output}");
+            if json_logs {
+                for line in output.lines() {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap();
+                }
+            }
+        }
+    }
+
+    #[derive(Debug, Serialize)]
+    struct ConnectError {
+        uri: String,
+    }
+
+    impl std::fmt::Display for ConnectError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "connection to {} refused", self.uri)
+        }
+    }
+
+    impl std::error::Error for ConnectError {}
+
+    impl DetailedError for ConnectError {
+        fn error_code(&self) -> Cow<'static, str> {
+            Cow::from("ConnectError")
+        }
+    }
+
+    /// `/status` builds this response type, not the shared one: it redacts
+    /// the same way.
+    #[test]
+    fn response_shows_the_secret_reference_not_the_value() {
+        let uri = "postgres://feldera:server-response-secret@db:5432/app";
+        secret_redactor().register("${secret:kubernetes:pg/uri}", uri);
+
+        let response = ErrorResponse::from_error_nolog(&ConnectError {
+            uri: uri.to_string(),
+        });
+        assert_eq!(
+            response.message,
+            "connection to ${secret:kubernetes:pg/uri} refused"
+        );
+        assert_eq!(
+            response.details,
+            json!({"uri": "${secret:kubernetes:pg/uri}"})
+        );
+
+        let error = anyhow::anyhow!("connect {uri} failed");
+        assert_eq!(
+            ErrorResponse::from_anyerror(&error).message,
+            "connect ${secret:kubernetes:pg/uri} failed"
+        );
+    }
+}

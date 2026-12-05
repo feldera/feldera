@@ -9,6 +9,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLagOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
@@ -28,16 +29,25 @@ import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlCreateView;
 import org.dbsp.sqlCompiler.compiler.sql.StreamingTestBase;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing.ShareIndexes;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing.ShareOutputIntegrators;
+import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPArrayExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPGeoPointConstructor;
+import org.dbsp.sqlCompiler.ir.expression.DBSPMapExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPVariantExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPDoubleLiteral;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeStruct;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeGeoPoint;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeMap;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 import org.dbsp.util.Linq;
@@ -459,7 +469,7 @@ public class ShareIndexesTests extends StreamingTestBase {
             ProgramIdentifier column = new ProgramIdentifier(columns[i]);
             fields.add(new DBSPTypeStruct.Field(CalciteObject.EMPTY, column, i, INT));
             columnMetadata.add(new InputColumnMetadata(
-                    CalciteObject.EMPTY, column, INT, false, null, null, null, false));
+                    CalciteObject.EMPTY, column, INT, false, null, null, null));
         }
         DBSPTypeStruct struct = new DBSPTypeStruct(CalciteObject.EMPTY, tableName, fields, false);
         DBSPSourceMultisetOperator result = new DBSPSourceMultisetOperator(
@@ -520,6 +530,61 @@ public class ShareIndexesTests extends StreamingTestBase {
         return found.get(0);
     }
 
+    /** Two joins read indexes of T whose values are {@code first} and {@code second}.
+     * The shared index keeps both values, each with its own type. */
+    private void sharedIndexKeepsBothValues(DBSPExpression first, DBSPExpression second) {
+        DBSPCompiler compiler = this.testCompiler();
+        DBSPCircuit circuit = new DBSPCircuit(new ProgramMetadata(), false);
+        DBSPSourceMultisetOperator t = table(circuit, "T", "k");
+        DBSPSourceMultisetOperator s = table(circuit, "S", "k", "b");
+        List<DBSPExpression> values = List.of(first, second);
+        for (int i = 0; i < values.size(); i++) {
+            DBSPVariablePath row = t.getOutputZSetElementType().ref().var();
+            DBSPMapIndexOperator index = new DBSPMapIndexOperator(CalciteEmptyRel.INSTANCE,
+                    new DBSPRawTupleExpression(
+                            new DBSPTupleExpression(row.deref().field(0)),
+                            new DBSPTupleExpression(values.get(i))).closure(row), t.outputPort());
+            circuit.addOperator(index);
+            List<OutputPort> joinInputs = Linq.list(index.outputPort(), index(circuit, s, 1));
+            DBSPClosureExpression joinFunction = firstFields(joinInputs);
+            DBSPJoinOperator join = new DBSPJoinOperator(CalciteEmptyRel.INSTANCE,
+                    new DBSPTypeZSet(joinFunction.getResultType()), joinFunction,
+                    joinInputs.get(0), joinInputs.get(1), false);
+            circuit.addOperator(join);
+            view(circuit, "J" + i, join);
+        }
+        DBSPCircuit shared = new ShareIndexes(compiler).apply(circuit);
+        List<DBSPJoinBaseOperator> joins = operators(shared, DBSPJoinBaseOperator.class);
+        Assert.assertEquals(2, joins.size());
+        Assert.assertSame(joins.get(0).left().node(), joins.get(1).left().node());
+        Assert.assertEquals(2, joins.get(0).left().getOutputIndexedZSetType().elementType
+                .to(DBSPTypeTuple.class).size());
+    }
+
+    /** Index values that differ only in nullability. */
+    @Test
+    public void issue7832() {
+        // The circuits are built by hand: no SQL program is known that gives two indexes
+        // of one input whose values differ only in nullability
+        this.sharedIndexKeepsBothValues(new DBSPI32Literal(1), new DBSPI32Literal(1, true));
+        this.sharedIndexKeepsBothValues(
+                new DBSPArrayExpression(false, new DBSPI32Literal(1)),
+                new DBSPArrayExpression(true, new DBSPI32Literal(1)));
+        this.sharedIndexKeepsBothValues(
+                new DBSPMapExpression(new DBSPTypeMap(INT, INT, false),
+                        Linq.list(new DBSPI32Literal(1)), Linq.list(new DBSPI32Literal(2))),
+                new DBSPMapExpression(new DBSPTypeMap(INT, INT, true),
+                        Linq.list(new DBSPI32Literal(1)), Linq.list(new DBSPI32Literal(2))));
+        this.sharedIndexKeepsBothValues(
+                new DBSPVariantExpression(new DBSPI32Literal(1), false),
+                new DBSPVariantExpression(new DBSPI32Literal(1), true));
+        this.sharedIndexKeepsBothValues(
+                new DBSPGeoPointConstructor(CalciteObject.EMPTY, new DBSPDoubleLiteral(1.0),
+                        new DBSPDoubleLiteral(2.0), DBSPTypeGeoPoint.create(CalciteObject.EMPTY, false)),
+                new DBSPGeoPointConstructor(CalciteObject.EMPTY, new DBSPDoubleLiteral(1.0),
+                        new DBSPDoubleLiteral(2.0), DBSPTypeGeoPoint.create(CalciteObject.EMPTY, true)));
+    }
+
     @Test
     public void starJoinSharesIndex() {
         // The integrals the star join and the join keep of their T inputs are shared, and so
@@ -534,14 +599,14 @@ public class ShareIndexesTests extends StreamingTestBase {
         List<OutputPort> starInputs = Linq.list(index(circuit, t, 1), index(circuit, s, 1), index(circuit, u, 1));
         DBSPClosureExpression starFunction = firstFields(starInputs);
         DBSPStarJoinOperator star = new DBSPStarJoinOperator(CalciteEmptyRel.INSTANCE,
-                new DBSPTypeZSet(starFunction.getResultType()), starFunction, false, starInputs);
+                new DBSPTypeZSet(starFunction.getResultType()), starFunction, starInputs);
         circuit.addOperator(star);
         view(circuit, "SJ", star);
 
         List<OutputPort> joinInputs = Linq.list(index(circuit, t, 2), index(circuit, s, 1));
         DBSPClosureExpression joinFunction = firstFields(joinInputs);
         DBSPJoinOperator join = new DBSPJoinOperator(CalciteEmptyRel.INSTANCE,
-                new DBSPTypeZSet(joinFunction.getResultType()), joinFunction, false,
+                new DBSPTypeZSet(joinFunction.getResultType()), joinFunction,
                 joinInputs.get(0), joinInputs.get(1), false);
         circuit.addOperator(join);
         view(circuit, "J", join);
@@ -561,5 +626,61 @@ public class ShareIndexesTests extends StreamingTestBase {
         for (int i = 0; i < sharedStar.inputs.size(); i++)
             Assert.assertTrue(function.parameters[i + 1].getType().deref()
                     .sameType(sharedStar.inputs.get(i).getOutputIndexedZSetType().elementType));
+    }
+
+    @Test
+    public void projectionOfIndexSharesIndex() {
+        // One join reads an index of a map of T with the values 'a' and 's'.  The other join
+        // reads a projection of that index that keeps 's'.  Both joins keep one integral.
+        DBSPCompiler compiler = this.testCompiler();
+        DBSPCircuit circuit = new DBSPCircuit(new ProgramMetadata(), false);
+        DBSPSourceMultisetOperator t = table(circuit, "T", "k", "a", "s");
+        DBSPSourceMultisetOperator s = table(circuit, "S", "k", "b");
+
+        // The function call makes the map expensive, so the indexes are not merged with the map
+        DBSPVariablePath tRow = t.getOutputZSetElementType().ref().var();
+        DBSPMapOperator map = new DBSPMapOperator(CalciteEmptyRel.INSTANCE,
+                new DBSPTupleExpression(
+                        tRow.deref().field(0),
+                        new DBSPApplyExpression("f", INT, tRow.deref().field(1)),
+                        tRow.deref().field(2)).closure(tRow),
+                t.outputPort());
+        circuit.addOperator(map);
+
+        DBSPVariablePath row = map.getOutputZSetElementType().ref().var();
+        DBSPMapIndexOperator wide = new DBSPMapIndexOperator(CalciteEmptyRel.INSTANCE,
+                new DBSPRawTupleExpression(
+                        new DBSPTupleExpression(row.deref().field(0)),
+                        new DBSPTupleExpression(row.deref().field(1), row.deref().field(2))).closure(row),
+                map.outputPort());
+        circuit.addOperator(wide);
+        DBSPVariablePath keyValue = wide.getOutputIndexedZSetType().getKVRefType().var();
+        DBSPMapIndexOperator narrow = new DBSPMapIndexOperator(CalciteEmptyRel.INSTANCE,
+                new DBSPRawTupleExpression(
+                        new DBSPTupleExpression(keyValue.field(0).deref().field(0)),
+                        new DBSPTupleExpression(keyValue.field(1).deref().field(1))).closure(keyValue),
+                wide.outputPort());
+        circuit.addOperator(narrow);
+
+        List<DBSPMapIndexOperator> indexes = List.of(wide, narrow);
+        for (int i = 0; i < indexes.size(); i++) {
+            List<OutputPort> joinInputs = Linq.list(indexes.get(i).outputPort(), index(circuit, s, 1));
+            DBSPClosureExpression joinFunction = firstFields(joinInputs);
+            DBSPJoinOperator join = new DBSPJoinOperator(CalciteEmptyRel.INSTANCE,
+                    new DBSPTypeZSet(joinFunction.getResultType()), joinFunction,
+                    joinInputs.get(0), joinInputs.get(1), false);
+            circuit.addOperator(join);
+            view(circuit, "J" + i, join);
+        }
+
+        DBSPCircuit shared = new ShareIndexes(compiler).apply(circuit);
+        List<DBSPJoinBaseOperator> joins = operators(shared, DBSPJoinBaseOperator.class);
+        Assert.assertEquals(2, joins.size());
+        Assert.assertSame(joins.get(0).left().node(), joins.get(1).left().node());
+        // One index of T and one index of S
+        Assert.assertEquals(2, operators(shared, DBSPMapIndexOperator.class).size());
+        // The shared value of T holds 'a' and 's'
+        Assert.assertEquals(2, joins.get(0).left().getOutputIndexedZSetType().elementType
+                .to(DBSPTypeTuple.class).size());
     }
 }

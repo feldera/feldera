@@ -25,7 +25,6 @@ package org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.google.common.base.Charsets;
 import org.apache.calcite.avatica.util.Casing;
 import org.apache.calcite.config.CalciteConnectionConfig;
 import org.apache.calcite.config.CalciteConnectionConfigImpl;
@@ -105,6 +104,7 @@ import org.apache.calcite.sql.SqlWithItem;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.OracleSqlDialect;
 import org.apache.calcite.sql.fun.SqlDatetimeSubtractionOperator;
+import org.apache.calcite.sql.fun.SqlLibraryOperators;
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.parser.SqlParserPos;
@@ -117,7 +117,6 @@ import org.apache.calcite.sql.type.SqlTypeFactoryImpl;
 import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
-import org.apache.calcite.sql.util.ListSqlOperatorTable;
 import org.apache.calcite.sql.util.SqlBasicVisitor;
 import org.apache.calcite.sql.util.SqlOperatorTables;
 import org.apache.calcite.sql.util.SqlShuttle;
@@ -133,6 +132,7 @@ import org.apache.calcite.util.Litmus;
 import org.apache.calcite.util.Pair;
 import org.dbsp.generated.parser.DbspParserImpl;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
+import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.Documentation;
 import org.dbsp.sqlCompiler.compiler.IErrorReporter;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
@@ -144,6 +144,13 @@ import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
 import org.dbsp.sqlCompiler.compiler.frontend.CalciteToDBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.ExtendedSqlParserPos;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CalciteFunctions;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CaseInsensitiveOperatorTable;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ExternalFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlArrayAggFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlUserDefinedAggregationFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.CalciteOptimizer;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.PropertyList;
@@ -194,6 +201,7 @@ import javax.annotation.Nullable;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -207,6 +215,8 @@ import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+
+import static org.apache.calcite.util.Static.RESOURCE;
 
 /**
  * The SqlToRel compiler compiles SQL into Calcite RelNode representations.
@@ -244,6 +254,9 @@ public class SqlToRelCompiler implements IWritesLogs {
     private final CustomFunctions customFunctions;
     /** User-defined types */
     private final HashMap<ProgramIdentifier, RelDataType> udt;
+    /** Literals validated as column default values.  Key is the SQL text of the literal,
+     * value is the validated expression. */
+    private final HashMap<String, RexNode> validatedLiterals;
     private final HashMap<ProgramIdentifier, DeclareViewStatement> declaredViews;
     /** Names of the relations in the SQL that the compiler synthesizes to validate an
      * expression.  The clone that compiles that SQL shares the program's catalog and view
@@ -325,6 +338,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         connConfigProp.put(CalciteConnectionProperty.CASE_SENSITIVE.camelName(), String.valueOf(true));
         connConfigProp.put(CalciteConnectionProperty.DEFAULT_NULL_COLLATION.camelName(), NULL_COLLATION);
         this.udt = new HashMap<>();
+        this.validatedLiterals = new HashMap<>();
         this.connectionConfig = new CalciteConnectionConfigImpl(connConfigProp);
         this.parserConfig = SqlParser.config()
                 .withLex(Lex.ORACLE)
@@ -358,16 +372,15 @@ public class SqlToRelCompiler implements IWritesLogs {
                 // It is really an annotation attached to a rel node remembering the original AS alias
                 .hintStrategy(HINT_ALIAS, HintStrategy.builder(HintPredicates.JOIN).build())
                 .build();
-        this.cluster = RelOptCluster.create(planner, new RexBuilder(this.typeFactory));
+        this.cluster = RelOptCluster.create(planner, new FelderaRexBuilder(this.typeFactory));
         this.cluster.setHintStrategies(hints);
         var metadataProvider = ChainedRelMetadataProvider.of(List.of(RelMdRowCount.SOURCE,
                 DefaultRelMetadataProvider.INSTANCE));
         this.cluster.setMetadataProvider(metadataProvider);
         this.converterConfig = SqlToRelConverter.config()
-                // Calcite recommends not using withExpand, but there are no
-                // rules to decorrelate some queries that withExpand will produce,
-                // e.g., AggScottTests.testAggregates4
-                .withExpand(true)
+                .withExpand(false)
+                // IN lists with up to 50 constants stay filter predicates instead of joins with VALUES
+                .withInSubQueryThreshold(50)
                 .withTrimUnusedFields(true)
                 .withRelBuilderConfigTransform(t -> t.withSimplify(false))
                 .withHintStrategyTable(hints)
@@ -387,15 +400,21 @@ public class SqlToRelCompiler implements IWritesLogs {
     /** Create a copy of the 'source' compiler which can be used to compile
      * some generated SQL without affecting its data structures */
     public SqlToRelCompiler(SqlToRelCompiler source) {
+        this(source, source.errorReporter);
+    }
+
+    /** A copy of 'source' which reports problems to 'errorReporter' */
+    public SqlToRelCompiler(SqlToRelCompiler source, IErrorReporter errorReporter) {
         this.options = source.options;
         this.parserConfig = source.parserConfig;
         this.cluster = source.cluster;
         this.converterConfig = source.converterConfig;
         this.connectionConfig = source.connectionConfig;
-        this.errorReporter = source.errorReporter;
+        this.errorReporter = errorReporter;
         this.customFunctions = new CustomFunctions(source.customFunctions);
         this.calciteCatalog = new Catalog(source.calciteCatalog);
         this.udt = new HashMap<>(source.udt);
+        this.validatedLiterals = new HashMap<>();
         this.declaredViews = new HashMap<>(source.declaredViews);
         this.rootSchema = CalciteSchema.createRootSchema(false, false).plus();
         this.copySchema(source.rootSchema);
@@ -477,7 +496,7 @@ public class SqlToRelCompiler implements IWritesLogs {
 
         @Override
         public Charset getDefaultCharset() {
-            return Charsets.UTF_8;
+            return StandardCharsets.UTF_8;
         }
 
         @Override
@@ -557,6 +576,31 @@ public class SqlToRelCompiler implements IWritesLogs {
             this.errorReporter = errorReporter;
         }
 
+        /** Calcite has no quantified IS [NOT] DISTINCT FROM: in 'x <=> SOME (query)' the parser
+         * applies the SOME aggregate function, or an unknown function ALL, to the query */
+        void checkQuantifiedDistinct(SqlCall call) {
+            if (!(call.operand(1) instanceof SqlCall right) || right.operandCount() != 1)
+                return;
+            String name = right.getOperator().getName();
+            String quantifier;
+            if (name.equalsIgnoreCase("SOME"))
+                quantifier = "SOME";
+            else if (name.equalsIgnoreCase("ALL"))
+                quantifier = "ALL";
+            else
+                return;
+            SqlNode argument = right.operand(0);
+            if (argument == null || !SqlKind.QUERY.contains(argument.getKind()))
+                return;
+            String rewrite = quantifier.equals("ALL") ? "NOT EXISTS" : "EXISTS";
+            this.errorReporter.reportError(new SourcePositionRange(call.getParserPosition()),
+                    UnsupportedException.KIND,
+                    Utilities.singleQuote(call.getOperator().getName()) + " cannot be combined with " +
+                            Utilities.singleQuote(quantifier) + "; consider using " +
+                            Utilities.singleQuote(rewrite) + " instead.\n" +
+                            QUANTIFIED_DISTINCT_DOCUMENTATION.citation());
+        }
+
         /** Calcite can build calls that have null operands.
          * Find such cases and reject them. */
         @Override
@@ -570,6 +614,8 @@ public class SqlToRelCompiler implements IWritesLogs {
                                 "use DECLARE RECURSIVE VIEW instead. " +
                                 RECURSION_DOCUMENTATION.citation());
             }
+            if (call.getKind() == SqlKind.IS_NOT_DISTINCT_FROM || call.getKind() == SqlKind.IS_DISTINCT_FROM)
+                this.checkQuantifiedDistinct(call);
             SqlOperator operator = call.getOperator();
             if (operator instanceof SqlFunction) {
                 for (SqlNode node : call.getOperandList()) {
@@ -656,22 +702,6 @@ public class SqlToRelCompiler implements IWritesLogs {
         }
     }
 
-    /** An operator table which does name matching always in a case-insensitive way.
-     * As a consequence, all function name lookups are case-insensitive in SQL. */
-    static class CaseInsensitiveOperatorTable extends ListSqlOperatorTable {
-        @SuppressWarnings("deprecation")
-        CaseInsensitiveOperatorTable(List<? extends SqlOperator> operators) {
-            //noinspection unchecked
-            super((List<SqlOperator>) operators);
-        }
-
-        @Override
-        protected void lookUpOperators(String name, boolean caseSensitive, Consumer<SqlOperator> consumer) {
-            // always case-insensitive
-            super.lookUpOperators(name, false, consumer);
-        }
-    }
-
     SqlOperatorTable createOperatorTable() {
         return SqlOperatorTables.chain(
                 CalciteFunctions.INSTANCE.getFunctions(),
@@ -710,7 +740,12 @@ public class SqlToRelCompiler implements IWritesLogs {
 
         @Override
         public boolean allowLambdaClosure() {
-            return false;
+            return true;
+        }
+
+        @Override
+        public boolean isDistinctOnAllowed() {
+            return true;
         }
     }
 
@@ -735,11 +770,14 @@ public class SqlToRelCompiler implements IWritesLogs {
                 Collections.singletonList(calciteCatalog.schemaName),
                 this.typeFactory,
                 this.connectionConfig);
-        this.validator = SqlValidatorUtil.newValidator(
+        this.validator = new FelderaSqlValidator(
                 newOperatorTable,
                 catalogReader,
                 this.typeFactory,
-                validatorConfig
+                validatorConfig,
+                // The lambda reads the remap when the validator reports an error:
+                // a clone of this compiler replaces the remap after it creates its validator
+                position -> this.sourcePositionRemap.apply(position)
         );
         this.converter = new FelderaSqlToRelConverter(
                 (type, query, schema, path) -> null,
@@ -782,10 +820,12 @@ public class SqlToRelCompiler implements IWritesLogs {
      * below: for each invocation of parseStatements we create a new SqlParser.
      * There is no way to reuse the previous parser one, unfortunately. */
     public static final Documentation.Link RECURSION_DOCUMENTATION = new Documentation.Link("sql/recursion");
+    public static final Documentation.Link QUANTIFIED_DISTINCT_DOCUMENTATION =
+            new Documentation.Link("sql/comparisons", "any");
     final StringBuilder newlines = new StringBuilder();
     /** Maps a position in the program being compiled to the position reported to the user.
-     * This is normally the identity function, except while compiling the body of a user-defined
-     * function. */
+     * This is the identity function, except while compiling SQL that the compiler generates:
+     * the body of a user-defined function, a column default value, or a lateness. */
     UnaryOperator<SqlParserPos> sourcePositionRemap = UnaryOperator.identity();
 
     /** Create a new parser.
@@ -869,6 +909,35 @@ public class SqlToRelCompiler implements IWritesLogs {
         }
     }
 
+    /** Replace calls to Calcite's ARRAY_AGG with calls to {@link SqlArrayAggFunction} */
+    static class ReplaceArrayAgg extends SqlShuttle {
+        @Override
+        public @org.checkerframework.checker.nullness.qual.Nullable SqlNode visit(SqlCall call) {
+            SqlCall newCall = Objects.requireNonNull((SqlCall) super.visit(call));
+            if (newCall.getOperator() == SqlLibraryOperators.ARRAY_AGG)
+                return SqlArrayAggFunction.INSTANCE.createCall(newCall.getFunctionQuantifier(),
+                        newCall.getParserPosition(), newCall.getOperandList());
+            return newCall;
+        }
+    }
+
+    /** Rejects FILTER on an aggregate function that does not allow it, such as GROUPING.
+     * The Calcite validator accepts such a call, but SqlToRelConverter cannot convert it. */
+    private class RejectFilter extends SqlBasicVisitor<Void> {
+        @Override
+        public Void visit(SqlCall call) {
+            if (call.getKind() == SqlKind.FILTER) {
+                SqlCall aggregate = SqlValidatorUtil.flatten(call).aggregateCall;
+                if (aggregate.getOperator() instanceof SqlAggFunction function && !function.allowsFilter()) {
+                    SqlParserPos position = SqlToRelCompiler.this.sourcePositionRemap.apply(call.getParserPosition());
+                    throw new CompilationError(new SourcePositionRange(position), "Illegal expression",
+                            "FILTER cannot be applied to " + function.getName());
+                }
+            }
+            return super.visit(call);
+        }
+    }
+
     SqlNode postParsingProcess(SqlNode node, boolean saveLines) {
         node.accept(this.getExtraValidator());
         if (this.options.languageOptions.unaryPlusNoop) {
@@ -879,6 +948,8 @@ public class SqlToRelCompiler implements IWritesLogs {
         node = Objects.requireNonNull(replace.visitNode(node));
         ReplaceSafeCasts replace1 = new ReplaceSafeCasts();
         node = Objects.requireNonNull(replace1.visitNode(node));
+        ReplaceArrayAgg replace2 = new ReplaceArrayAgg();
+        node = Objects.requireNonNull(replace2.visitNode(node));
         return node;
     }
 
@@ -928,7 +999,8 @@ public class SqlToRelCompiler implements IWritesLogs {
 
         CalciteOptimizer optimizer = new CalciteOptimizer(
                 this.options.languageOptions.optimizationLevel, relBuilder, this.errorReporter);
-        rel = optimizer.apply(rel, this.options);
+        RelNode input = rel;
+        rel = DBSPCompiler.timed("Calcite.optimize", () -> optimizer.apply(input, this.options));
         RelNode finalRel1 = rel;
         if (visible)
             Logger.INSTANCE.belowLevel(this, level)
@@ -1168,6 +1240,8 @@ public class SqlToRelCompiler implements IWritesLogs {
 
     RexNode validateLateness(SqlIdentifier columnName, SqlDataTypeSpec columnType,
                              SqlNode value, SourceFileContents sources) {
+        // The generated SQL contains a reformatted copy of 'value', so problems are reported at all of 'value'
+        UnaryOperator<SqlParserPos> remap = generated -> value.getParserPosition();
         try {
             /* We generate the following SQL:
               CREATE TABLE FELDERA_SYNTHESIZED_TABLE(column type);
@@ -1185,6 +1259,7 @@ public class SqlToRelCompiler implements IWritesLogs {
                     .append(sql)
                     .newline();
             SqlToRelCompiler clone = new SqlToRelCompiler(this);
+            clone.sourcePositionRemap = remap;
             List<ParsedStatement> list = clone.parseStatements(sql, false, true);
             RelStatement lastStatement = null;
             for (ParsedStatement node : list) {
@@ -1206,23 +1281,23 @@ public class SqlToRelCompiler implements IWritesLogs {
                     if (subtract.getKind() == SqlKind.CAST) {
                         subtract = ((RexCall) subtract).getOperands().get(0);
                     }
-                    if (subtract instanceof RexCall call) {
-                        if (call.getKind() == SqlKind.MINUS || call.getKind() == SqlKind.CHECKED_MINUS) {
-                            RexNode left = call.getOperands().get(0);
-                            if (left instanceof RexInputRef) {
-                                // This may include some casts
-                                return call.getOperands().get(1);
-                            }
+                    if (subtract instanceof RexCall call
+                            && (call.getKind() == SqlKind.MINUS || call.getKind() == SqlKind.CHECKED_MINUS)) {
+                        RexNode left = call.getOperands().get(0);
+                        if (left instanceof RexInputRef) {
+                            // This may include some casts
+                            return call.getOperands().get(1);
                         }
+                    } else {
+                        // No subtraction: the simplifier removed a subtraction with 0,
+                        // so the lateness must have been zero.
+                        Utilities.enforce(this.converter != null);
+                        return this.converter.convertExpression(value);
                     }
                 }
             }
         } catch (CalciteContextException e) {
-            SqlParserPos pos = value.getParserPosition();
-            String message = e.getMessage();
-            CalciteContextException ex = new CalciteContextException(message != null ? message : "", e.getCause());
-            ex.setPosition(pos.getLineNum(), pos.getColumnNum(), pos.getEndLineNum(), pos.getEndColumnNum());
-            throw ex;
+            throw rewriteException(e, remap);
         } catch (SqlParseException e) {
             // Do we need to rewrite other exceptions?
             throw new RuntimeException(e);
@@ -1232,8 +1307,58 @@ public class SqlToRelCompiler implements IWritesLogs {
                 columnType, CalciteObject.create(value));
     }
 
-    RexNode validateConstantExpression(SqlExtendedColumnDeclaration column,
-                                       SqlNode value, SourceFileContents sources) {
+    /** Forwards problems to another reporter and counts them */
+    static class CountingReporter implements IErrorReporter {
+        final IErrorReporter target;
+        int problems;
+
+        CountingReporter(IErrorReporter target) {
+            this.target = target;
+            this.problems = 0;
+        }
+
+        @Override
+        public void setErrorContext(SourcePositionRange range) {
+            this.target.setErrorContext(range);
+        }
+
+        @Override
+        public void reportProblem(SourcePositionRange range, boolean warning, boolean continuation,
+                                  String errorType, String message) {
+            this.problems++;
+            this.target.reportProblem(range, warning, continuation, errorType, message);
+        }
+
+        @Override
+        public boolean hasErrors() {
+            return this.target.hasErrors();
+        }
+    }
+
+    /** Validate a column default value.  The validation of a literal depends only on its text,
+     * so each distinct literal is validated once. */
+    RexNode validateDefaultValue(SqlExtendedColumnDeclaration column,
+                                 SqlNode value, SourceFileContents sources) {
+        if (!(value instanceof SqlLiteral))
+            return this.validateConstantExpression(column, value, sources, this.errorReporter);
+        String text = value.toSqlString(OracleSqlDialect.DEFAULT).getSql();
+        RexNode validated = this.validatedLiterals.get(text);
+        if (validated != null)
+            return validated;
+        CountingReporter reporter = new CountingReporter(this.errorReporter);
+        validated = this.validateConstantExpression(column, value, sources, reporter);
+        // A literal whose validation reports a problem, or throws, is validated again at each
+        // occurrence, which reports the problem at that occurrence
+        if (reporter.problems == 0)
+            this.validatedLiterals.put(text, validated);
+        return validated;
+    }
+
+    /** Validate 'value', reporting problems to 'reporter' */
+    RexNode validateConstantExpression(SqlExtendedColumnDeclaration column, SqlNode value,
+                                       SourceFileContents sources, IErrorReporter reporter) {
+        // The generated SQL contains a reformatted copy of 'value', so problems are reported at all of 'value'
+        UnaryOperator<SqlParserPos> remap = generated -> value.getParserPosition();
         try {
             /* We generate the following SQL:
               CREATE VIEW FELDERA_SYNTHESIZED_VIEW AS SELECT expression;
@@ -1244,7 +1369,8 @@ public class SqlToRelCompiler implements IWritesLogs {
                     .newline()
                     .append(sql)
                     .newline();
-            SqlToRelCompiler clone = new SqlToRelCompiler(this);
+            SqlToRelCompiler clone = new SqlToRelCompiler(this, reporter);
+            clone.sourcePositionRemap = remap;
             List<ParsedStatement> list = clone.parseStatements(sql, false, true);
             RelStatement lastStatement = null;
             for (ParsedStatement node : list) {
@@ -1265,11 +1391,7 @@ public class SqlToRelCompiler implements IWritesLogs {
                 }
             }
         } catch (CalciteContextException e) {
-            SqlParserPos pos = value.getParserPosition();
-            String message = e.getMessage();
-            CalciteContextException ex = new CalciteContextException(message != null ? message : "", e.getCause());
-            ex.setPosition(pos.getLineNum(), pos.getColumnNum(), pos.getEndLineNum(), pos.getEndColumnNum());
-            throw ex;
+            throw rewriteException(e, remap);
         } catch (SqlParseException e) {
             // Do we need to rewrite other exceptions?
             throw new RuntimeException(e);
@@ -1286,6 +1408,9 @@ public class SqlToRelCompiler implements IWritesLogs {
         Map<String, SqlNode> columnDefinition = new HashMap<>();
         SqlPrimaryKey key = null;
         Map<String, SqlIdentifier> primaryKeys = new HashMap<>();
+        // The PRIMARY KEY columns, and the first PRIMARY KEY column declaration
+        List<RelDataTypeField> keyColumns = new ArrayList<>();
+        SqlParserPos keyPosition = null;
 
         // First scan for standard style PRIMARY KEY constraints.
         for (SqlNode col: Objects.requireNonNull(list)) {
@@ -1331,7 +1456,6 @@ public class SqlToRelCompiler implements IWritesLogs {
             RexNode lateness = null;
             RexNode defaultValue = null;
             SourcePositionRange defaultValueRange = null;
-            boolean interned;
             if (col instanceof SqlExtendedColumnDeclaration cd) {
                 name = cd.name;
                 typeSpec = cd.dataType;
@@ -1352,9 +1476,9 @@ public class SqlToRelCompiler implements IWritesLogs {
                 }
                 if (cd.defaultValue != null) {
                     defaultValueRange = new SourcePositionRange(cd.defaultValue.getParserPosition());
-                    defaultValue = this.validateConstantExpression(cd, cd.defaultValue, sources);
+                    defaultValue = DBSPCompiler.timed("Calcite.defaults",
+                            () -> this.validateDefaultValue(cd, cd.defaultValue, sources));
                 }
-                interned = cd.interned;
             } else if (col instanceof SqlPrimaryKey ||
                        col instanceof SqlForeignKey) {
                 continue;
@@ -1407,8 +1531,13 @@ public class SqlToRelCompiler implements IWritesLogs {
                     name.getSimple(), index++, type);
             RelColumnMetadata meta = new RelColumnMetadata(
                     CalciteObject.create(col), field, isPrimaryKey, Utilities.identifierIsQuoted(name),
-                    lateness, defaultValue, defaultValueRange, interned);
+                    lateness, defaultValue, defaultValueRange);
             result.add(meta);
+            if (isPrimaryKey) {
+                keyColumns.add(field);
+                if (keyPosition == null)
+                    keyPosition = col.getParserPosition();
+            }
         }
 
         if (!primaryKeys.isEmpty()) {
@@ -1421,6 +1550,12 @@ public class SqlToRelCompiler implements IWritesLogs {
 
         if (this.errorReporter.hasErrors())
             throw new CompilationError("aborting.");
+        // Upserts and deletes find rows by comparing their keys for equality
+        if (key != null)
+            keyPosition = key.getParserPosition();
+        if (keyPosition != null)
+            WarnFloatingPointEquality.checkColumns(this.errorReporter,
+                    new SourcePositionRange(keyPosition), "PRIMARY KEY", keyColumns);
         return result;
     }
 
@@ -1524,7 +1659,7 @@ public class SqlToRelCompiler implements IWritesLogs {
             }
             colByName.put(actualColumnName, field);
             RelColumnMetadata meta = new RelColumnMetadata(node,
-                    field, false, nameIsQuoted, lateness, null, null, false);
+                    field, false, nameIsQuoted, lateness, null, null);
             if (kind != SqlCreateView.ViewKind.LOCAL && !this.options.languageOptions.unrestrictedIOTypes)
                 this.validateColumnType(true, position, field.getType(), field.getName(), viewName);
             columns.add(meta);
@@ -1585,6 +1720,7 @@ public class SqlToRelCompiler implements IWritesLogs {
 
         int newLineNumber = 0;
         SqlParserPos position = body.getParserPosition();
+        UnaryOperator<SqlParserPos> remap = UnaryOperator.identity();
         try {
             /* To compile a function like
               CREATE FUNCTION fun(a type0, b type1) returning type2 as expression;
@@ -1618,7 +1754,8 @@ public class SqlToRelCompiler implements IWritesLogs {
                     .newline();
             SqlToRelCompiler clone = new SqlToRelCompiler(this);
             int bodyStartLine = newLineNumber;
-            clone.sourcePositionRemap = generated -> positionInFunctionBody(generated, bodyStartLine, position);
+            remap = generated -> positionInFunctionBody(generated, bodyStartLine, position);
+            clone.sourcePositionRemap = remap;
             List<ParsedStatement> list = clone.parseStatements(sql, true, true);
             RelStatement statement = null;
             for (ParsedStatement node : list) {
@@ -1632,7 +1769,7 @@ public class SqlToRelCompiler implements IWritesLogs {
             extractor.go(node);
             return Objects.requireNonNull(extractor.body);
         } catch (CalciteContextException e) {
-            throw this.rewriteException(e, newLineNumber, position);
+            throw rewriteException(e, remap);
         } catch (SqlParseException e) {
             // Do we need to rewrite other exceptions?
             throw new RuntimeException(e);
@@ -1879,17 +2016,25 @@ public class SqlToRelCompiler implements IWritesLogs {
         return new SqlParserPos(line, column, endLine, endColumn);
     }
 
-    /** The exception {@code e}, raised while compiling a function body inside a generated
-     * program, with its position moved into the user's program */
-    CalciteContextException rewriteException(
-            CalciteContextException e, int bodyStartLine, SqlParserPos body) {
+    /** The exception {@code e}, raised while compiling SQL that the compiler generated,
+     * with its position moved by {@code remap} into the user's program.
+     * The message is built again, since Calcite writes the old position into it. */
+    static CalciteContextException rewriteException(
+            CalciteContextException e, UnaryOperator<SqlParserPos> remap) {
         SqlParserPos generated = new SqlParserPos(
                 e.getPosLine(), e.getPosColumn(), e.getEndPosLine(), e.getEndPosColumn());
-        SqlParserPos position = positionInFunctionBody(generated, bodyStartLine, body);
-        return new CalciteContextException(
-                e.getMessage() == null ? "" : e.getMessage(), e.getCause(),
-                position.getLineNum(), position.getColumnNum(),
-                position.getEndLineNum(), position.getEndColumnNum());
+        SqlParserPos position = remap.apply(generated);
+        int line = position.getLineNum();
+        int column = position.getColumnNum();
+        int endLine = position.getEndLineNum();
+        int endColumn = position.getEndColumnNum();
+        // Same context message as SqlUtil.newContextException
+        var context = line == endLine && column == endColumn
+                ? RESOURCE.validatorContextPoint(line, column)
+                : RESOURCE.validatorContext(line, column, endLine, endColumn);
+        CalciteContextException result = context.ex(Objects.requireNonNull(e.getCause()));
+        result.setPosition(line, column, endLine, endColumn);
+        return result;
     }
 
     private DropTableStatement compileDropTable(ParsedStatement node) {
@@ -1978,6 +2123,20 @@ public class SqlToRelCompiler implements IWritesLogs {
         return table;
     }
 
+    /** Rejects a name that the generated Rust code cannot use as an identifier.
+     * @param kind  SQL construct that the name belongs to, for the error message. */
+    static void validateUserDefinedName(String kind, SqlIdentifier name) {
+        String simple = name.getSimple();
+        SourcePositionRange range = new SourcePositionRange(name.getParserPosition());
+        if (Utilities.isRustReserved(simple))
+            throw new CompilationError(range, "Illegal name",
+                    kind + " name " + Utilities.singleQuote(simple) + " is reserved in Rust");
+        if (!Utilities.isLegalRustIdentifier(simple))
+            throw new CompilationError(range, "Illegal name",
+                    kind + " name " + Utilities.singleQuote(simple) +
+                            " can contain only letters, digits, and '_', and must start with a letter or '_'");
+    }
+
     public CreateAggregateStatement compileCreateAggregate(ParsedStatement node, SourceFileContents ignoredSources) {
         SqlCreateAggregate decl = (SqlCreateAggregate) node.statement();
         CalciteObject object = CalciteObject.create(node);
@@ -1985,9 +2144,11 @@ public class SqlToRelCompiler implements IWritesLogs {
             throw new UnsupportedException("IF NOT EXISTS not supported for CREATE AGGREGATE", object);
         if (decl.getReplace())
             throw new UnsupportedException("REPLACE not supported for CREATE AGGREGATE", object);
+        validateUserDefinedName("Aggregate", decl.getName());
         List<Map.Entry<String, RelDataType>> parameters = Linq.map(
                 decl.getParameters(), param -> {
                     SqlAttributeDefinition attr = (SqlAttributeDefinition) param;
+                    validateUserDefinedName("Parameter", attr.name);
                     String name = attr.name.getSimple();
                     RelDataType type = this.specToRel(attr.dataType, false);
                     return new MapEntry<>(name, type);
@@ -2010,9 +2171,11 @@ public class SqlToRelCompiler implements IWritesLogs {
             throw new UnsupportedException("IF NOT EXISTS not supported for CREATE FUNCTION", object);
         if (decl.getReplace())
             throw new UnsupportedException("OR REPLACE not supported for CREATE FUNCTION", object);
+        validateUserDefinedName("Function", decl.getName());
         List<Map.Entry<String, RelDataType>> parameters = Linq.map(
                 decl.getParameters(), param -> {
                     SqlAttributeDefinition attr = (SqlAttributeDefinition) param;
+                    validateUserDefinedName("Parameter", attr.name);
                     String name = attr.name.getSimple();
                     RelDataType type = this.specToRel(attr.dataType, false);
                     return new MapEntry<>(name, type);
@@ -2031,12 +2194,18 @@ public class SqlToRelCompiler implements IWritesLogs {
 
     RelRoot sqlToRel(SqlNode node) {
         SqlToRelConverter converter = this.getConverter();
-        SqlNode validated = this.getValidator().validate(node);
+        // Wrap the string literals with characters above U+FFFF in calls to a
+        // fictitious function, to prevent Calcite from computing with Java
+        // Strings, which count each such character as two UTF-16 code units.
+        SqlNode wrappedStringLiterals = Objects.requireNonNull(
+                node.accept(new NonBmpLiterals(this.sourcePositionRemap)));
+        // Phase names with a "Calcite." prefix measure parts of the "Calcite" phase
+        SqlNode validated = DBSPCompiler.timed("Calcite.validate",
+                () -> this.getValidator().validate(wrappedStringLiterals));
         validated.accept(new WarnFloatingPointEquality(
                 this.getValidator(), this.errorReporter, this.sourcePositionRemap));
-        RelRoot root = converter.convertQuery(validated, false, true);
-        root.rel.accept(new RejectUnsupportedPlans(this.errorReporter));
-        return root;
+        validated.accept(new RejectFilter());
+        return DBSPCompiler.timed("Calcite.toRel", () -> converter.convertQuery(validated, false, true));
     }
 
     void validateViewProperty(ProgramIdentifier view, SqlCreateView.ViewKind viewKind,
@@ -2352,31 +2521,21 @@ public class SqlToRelCompiler implements IWritesLogs {
 
             SqlFragment val = viewProperties.getPropertyValue(CreateViewStatement.EMIT_FINAL);
             if (val != null) {
-                try {
-                    int index = Integer.parseInt(val.getString());
-                    if (index < 0 || index >= columns.size())
-                        this.errorReporter.reportError(
-                                new SourcePositionRange(val.getParserPosition()),
-                                "Illegal column number",
-                                "View " + viewName.singleQuote() +
-                            " does not have a column with number " + index);
-                } catch (NumberFormatException ignored) {
-                    ProgramIdentifier canonical =
-                            new ProgramIdentifier(options.canonicalName(
-                                    val.getString(), false));
-                    for (int i = 0; i < columns.size(); i++) {
-                        if (columns.get(i).getName().equals(canonical)) {
-                            emitFinal = i;
-                            break;
-                        }
+                ProgramIdentifier canonical =
+                        new ProgramIdentifier(options.canonicalName(
+                                val.getString(), false));
+                for (int i = 0; i < columns.size(); i++) {
+                    if (columns.get(i).getName().equals(canonical)) {
+                        emitFinal = i;
+                        break;
                     }
-                    if (emitFinal < 0) {
-                        this.errorReporter.reportError(
-                                new SourcePositionRange(val.getParserPosition()),
-                                "Illegal column name",
-                                "Column " + canonical.singleQuote() +
-                                        " not found in " + viewName.singleQuote());
-                    }
+                }
+                if (emitFinal < 0) {
+                    this.errorReporter.reportError(
+                            new SourcePositionRange(val.getParserPosition()),
+                            "Illegal column name",
+                            "Column " + canonical.singleQuote() +
+                                    " not found in " + viewName.singleQuote());
                 }
             }
 
@@ -2507,7 +2666,7 @@ public class SqlToRelCompiler implements IWritesLogs {
             RelDataType type = this.specToRel(cd.dataType, false);
             RelDataTypeField field = new RelDataTypeFieldImpl(name, index++, type);
             var meta = new RelColumnMetadata(CalciteObject.create(n), field, false,
-                    Utilities.identifierIsQuoted(cd.name), null, null, null, cd.interned);
+                    Utilities.identifierIsQuoted(cd.name), null, null, null);
             columns.add(meta);
         }
         var result = new DeclareViewStatement(node, ProgramIdentifier.fromSqlId(cv.name), columns);

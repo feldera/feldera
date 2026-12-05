@@ -50,7 +50,7 @@ import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 
 public final class DBSPPartitionedRollingAggregateWithWaterlineOperator
         extends DBSPBinaryOperator
-        implements INonLinearAggregate, IHasPostIntegrator, IIncremental {
+        implements INonLinearAggregate, IHasInputIntegrator, IHasPostIntegrator, IIncremental {
     @Nullable
     public final DBSPAggregateList aggregateList;
     public final DBSPClosureExpression partitioningFunction;
@@ -73,7 +73,7 @@ public final class DBSPPartitionedRollingAggregateWithWaterlineOperator
             DBSPTypeIndexedZSet outputType,
             OutputPort dataInput, OutputPort waterlineInput) {
         super(node, "partitioned_rolling_aggregate_with_waterline",
-                function, outputType, true, dataInput, waterlineInput);
+                function, outputType, dataInput, waterlineInput);
         this.aggregateList = aggregateList;
         this.lower = lower;
         this.upper = upper;
@@ -108,6 +108,18 @@ public final class DBSPPartitionedRollingAggregateWithWaterlineOperator
                 this.partitioningFunction.equivalent(otherOperator.partitioningFunction) &&
                 this.lower.equivalent(otherOperator.lower) &&
                 this.upper.equivalent(otherOperator.upper);
+    }
+
+    @Override
+    public boolean hasInputIntegrator(int inputIndex) {
+        // Input 1 carries the waterline
+        return inputIndex == 0;
+    }
+
+    @Override
+    public boolean garbageCollectsInput(int inputIndex) {
+        // The runtime truncates the trace of input 0 below a bound that it computes from the waterline
+        return inputIndex == 0;
     }
 
     @Override

@@ -15,20 +15,20 @@ export const REGION_PADDING = 10;
 export const NODE_PADDING_X = 8;
 const NODE_BORDER_WIDTH = 1;
 export const NODE_OUTER_HEIGHT = 25;
-/** The node box itself, which is what `renderedHeight` measures, so `FOCUS_ZOOM` is picked against it. */
+/** The `height` style of an operator node: the body height without padding and border. */
 export const NODE_INNER_HEIGHT = NODE_OUTER_HEIGHT - 2 * NODE_PADDING_X - NODE_BORDER_WIDTH;
-/** First row of a collapsed composite, holding its counter chip, with the text in the second row. Has
- *  to fit the chip and the gap around it, which cannot be read from `chips.ts` here: the two modules
- *  import each other, so cross-reads only work inside a function body. `diagramTheme.test.ts` pins the
- *  relation instead. */
+/** First row of a collapsed circuit region, holding its counter chip, with the text in the second row.
+ *  Has to fit the chip and the gap around it, which cannot be read from `chips.ts` here: the two
+ *  modules import each other, so cross-reads only work inside a function body. `diagramTheme.test.ts`
+ *  pins the relation instead. */
 const BADGE_ROW_HEIGHT = 24;
-export const COMPOSITE_OUTER_HEIGHT = NODE_OUTER_HEIGHT + BADGE_ROW_HEIGHT;
-const COMPOSITE_INNER_HEIGHT = NODE_INNER_HEIGHT + BADGE_ROW_HEIGHT;
+export const COLLAPSED_REGION_OUTER_HEIGHT = NODE_OUTER_HEIGHT + BADGE_ROW_HEIGHT;
+const COLLAPSED_REGION_INNER_HEIGHT = NODE_INNER_HEIGHT + BADGE_ROW_HEIGHT;
 
 /** Corner radius per node kind. All three are round rectangles, so the radius is what tells them
  *  apart at a glance. */
 export const NODE_CORNER_RADIUS = 3;
-export const COMPOSITE_CORNER_RADIUS = 8;
+export const COLLAPSED_REGION_CORNER_RADIUS = 8;
 export const REGION_CORNER_RADIUS = 8;
 
 /** Weight of the id run of a node's text. The whole label is measured at this weight and the operator
@@ -40,6 +40,13 @@ export const ID_FONT_WEIGHT = 600;
  *  same font. */
 export const NODE_FONT_SIZE = 12;
 export const NODE_FONT_FAMILY = 'Helvetica Neue, Helvetica, sans-serif';
+
+/** The smallest font size on screen, in CSS pixels, of the text that the diagram paints. At 4 px
+ *  a capital letter is about 3 px high, so the text cannot be read. But the paint of this text costs
+ *  as much as the paint of readable text, and it is most of the cost of a frame when the diagram is
+ *  zoomed out. */
+export const MIN_READABLE_FONT_PX = 4;
+
 /** The font as a canvas shorthand, in the order cytoscape builds it: style, weight, size, family. */
 export const labelFont = (weight: number | string = ID_FONT_WEIGHT): string =>
     `normal ${weight} ${NODE_FONT_SIZE}px ${NODE_FONT_FAMILY}`;
@@ -86,6 +93,23 @@ export function labelWidth(text: string): number {
  *  over every plain one. */
 const TRACED_EDGE_Z_INDEX = 1;
 
+/** The width of a traced edge, in graph pixels. */
+const TRACED_EDGE_WIDTH_PX = 3;
+
+/** The space between the text of an edge label chip and its border, in graph pixels. */
+const EDGE_LABEL_PADDING_PX = 3;
+
+/** The border of an edge label chip, in graph pixels. When the edge is traced, the chip gets a
+ *  thicker border. */
+const EDGE_LABEL_BORDER_PX = 1;
+const TRACED_EDGE_LABEL_BORDER_PX = 2;
+
+/** The class that gives a traced edge `TRACED_EDGE_Z_INDEX`. It is separate from the color classes,
+ *  because a change of `z-index` makes cytoscape sort all elements again before the next draw.
+ *  `CytographRendering` adds this class one frame after the color classes, so the frame that shows
+ *  the colors does not include the sort. */
+export const RAISED_EDGE_CLASS = 'raised-edge';
+
 /** Heat above which a node's text switches to `textOnHeat`: past here the fill is a deep red that
  *  dark text sinks into. */
 export const HEAT_TEXT_FLIP = 60;
@@ -118,6 +142,9 @@ export interface DiagramPalette {
     /** Edges reachable from the hovered node, and edges that reach it. */
     edgeForward: Color;
     edgeBackward: Color;
+    /** The same, for the edges that connect directly to the hovered node. */
+    edgeForwardAdjacent: Color;
+    edgeBackwardAdjacent: Color;
     /** Corner chips: background, outline, and glyph. */
     chipFill: Color;
     chipBorder: Color;
@@ -143,6 +170,8 @@ export const DIAGRAM_PALETTES: Record<DiagramTheme, DiagramPalette> = {
         region: '#8cabfa',
         edgeForward: '#ff0000',
         edgeBackward: '#0000ff',
+        edgeForwardAdjacent: '#ff2ee0',
+        edgeBackwardAdjacent: '#4da6ff',
         chipFill: '#ffffff',
         chipBorder: '#c7ccd4',
         chipInk: '#2f353c',
@@ -165,6 +194,8 @@ export const DIAGRAM_PALETTES: Record<DiagramTheme, DiagramPalette> = {
         region: '#0f38ad',
         edgeForward: '#ff6b6b',
         edgeBackward: '#74a9ff',
+        edgeForwardAdjacent: '#d91abc',
+        edgeBackwardAdjacent: '#2f62d9',
         chipFill: '#2c3137',
         chipBorder: '#454b52',
         chipInk: '#e8eaed',
@@ -184,8 +215,8 @@ export function buildGraphStyle(theme: DiagramTheme): StylesheetJson {
             css: {
                 'shape': 'round-rectangle',
                 'corner-radius': `${NODE_CORNER_RADIUS}`,
-                // The label is measured but never drawn: `nodeText.ts` paints the text as two runs,
-                // which one label cannot be. Keeping it is what sizes the node to its text.
+                // The label is never drawn: `nodeText.ts` paints the text as two runs, which one
+                // label cannot be. The node width comes from `text_width` below, not from the label.
                 'content': 'data(label)',
                 'text-opacity': 0,
                 'text-valign': 'center',
@@ -209,13 +240,13 @@ export function buildGraphStyle(theme: DiagramTheme): StylesheetJson {
             }
         },
         {
-            // Any composite, collapsed or expanded. `has_children` comes from the node definition, so
-            // both hold from the first paint. A collapsed one is a row taller, for its counter chip; an
-            // expanded one ignores `height` and sizes itself to its children.
+            // Any circuit region, collapsed or expanded. `has_children` comes from the node definition,
+            // so both hold from the first paint. A collapsed one is a row taller, for its counter chip;
+            // an expanded one ignores `height` and sizes itself to its children.
             selector: 'node[?has_children]',
             css: {
-                'corner-radius': `${COMPOSITE_CORNER_RADIUS}`,
-                'height': `${COMPOSITE_INNER_HEIGHT}px`,
+                'corner-radius': `${COLLAPSED_REGION_CORNER_RADIUS}`,
+                'height': `${COLLAPSED_REGION_INNER_HEIGHT}px`,
             }
         },
         {
@@ -256,6 +287,11 @@ export function buildGraphStyle(theme: DiagramTheme): StylesheetJson {
                 'min-width': 'data(min_width)',
                 'min-width-bias-left': '0%',
                 'min-width-bias-right': '100%',
+                // `reserveRegionChipRows` sets this height to leave room for the chip row above the nodes.
+                'min-height': 'data(min_height)',
+                'min-height-bias-top': '100%',
+                // The cytoscape typings do not have this property.
+                ...({ 'min-height-bias-bottom': '0%' } as Record<string, string>),
                 'background-color': p.region,
                 'background-opacity': REGION_OPACITY,
             }
@@ -270,6 +306,9 @@ export function buildGraphStyle(theme: DiagramTheme): StylesheetJson {
                 // only sinks below nodes at its own depth, which leaves an edge between two operators
                 // over the region around them and over the region's chips.
                 'z-compound-depth': 'bottom',
+                // No code listens to edge events. Without `events: no`, cytoscape tests each edge and
+                // its label on each pointer move, and an edge hides the region under it from the pointer.
+                'events': 'no',
                 'curve-style': 'round-taxi',
                 'taxi-direction': 'vertical',
                 'taxi-turn': '50%',
@@ -282,12 +321,33 @@ export function buildGraphStyle(theme: DiagramTheme): StylesheetJson {
             }
         },
         {
+            // An edge shows a chip with the row count of its streams. Below the row count, the chip
+            // shows the stream count if the edge stands for more than one stream.
+            selector: 'edge[label]',
+            style: {
+                'label': 'data(label)',
+                // Breaks the label at the newline between the two counts.
+                'text-wrap': 'wrap',
+                'font-size': `${NODE_FONT_SIZE - 2}px`,
+                'min-zoomed-font-size': MIN_READABLE_FONT_PX,
+                'color': p.chipInk,
+                'text-background-color': p.chipFill,
+                'text-background-opacity': 1,
+                'text-background-shape': 'roundrectangle',
+                'text-background-padding': `${EDGE_LABEL_PADDING_PX}px`,
+                'text-border-color': p.chipBorder,
+                'text-border-width': EDGE_LABEL_BORDER_PX,
+                'text-border-opacity': 1
+            }
+        },
+        {
             selector: 'edge.highlight-backward',
             style: {
                 'line-color': p.edgeBackward,
                 'target-arrow-color': p.edgeBackward,
-                'width': 3,
-                'z-index': TRACED_EDGE_Z_INDEX
+                'width': TRACED_EDGE_WIDTH_PX,
+                'text-border-color': p.edgeBackward,
+                'text-border-width': TRACED_EDGE_LABEL_BORDER_PX
             }
         },
         {
@@ -295,8 +355,32 @@ export function buildGraphStyle(theme: DiagramTheme): StylesheetJson {
             style: {
                 'line-color': p.edgeForward,
                 'target-arrow-color': p.edgeForward,
-                'width': 3,
+                'width': TRACED_EDGE_WIDTH_PX,
+                'text-border-color': p.edgeForward,
+                'text-border-width': TRACED_EDGE_LABEL_BORDER_PX
+            }
+        },
+        {
+            selector: `edge.${RAISED_EDGE_CLASS}`,
+            style: {
                 'z-index': TRACED_EDGE_Z_INDEX
+            }
+        },
+        // After the two styles above, so that these colors shadow theirs.
+        {
+            selector: 'edge.highlight-backward-adjacent',
+            style: {
+                'line-color': p.edgeBackwardAdjacent,
+                'target-arrow-color': p.edgeBackwardAdjacent,
+                'text-border-color': p.edgeBackwardAdjacent
+            }
+        },
+        {
+            selector: 'edge.highlight-forward-adjacent',
+            style: {
+                'line-color': p.edgeForwardAdjacent,
+                'target-arrow-color': p.edgeForwardAdjacent,
+                'text-border-color': p.edgeForwardAdjacent
             }
         },
     ];

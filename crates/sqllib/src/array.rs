@@ -107,7 +107,7 @@ where
     match vec {
         // Treat like an error; the result will be unwrapped to None anyway
         None => Err(SqlRuntimeError::from_strng("")),
-        Some(vec) => array_map_safe__(vec.clone(), f),
+        Some(vec) => array_map_safe__(vec, f),
     }
 }
 
@@ -658,38 +658,6 @@ pub fn array_aggN<T>(
 {
     if let Some(accumulator) = accumulator.as_mut() {
         array_agg(accumulator, value, weight, distinct, keep)
-    }
-}
-
-#[doc(hidden)]
-pub fn array_agg_opt<T>(
-    accumulator: &mut Vec<Option<T>>,
-    value: Option<T>,
-    weight: Weight,
-    distinct: bool,
-    keep: bool,
-    ignore_nulls: bool,
-) where
-    T: Clone,
-{
-    if !ignore_nulls || value.is_some() {
-        array_agg(accumulator, value, weight, distinct, keep);
-    }
-}
-
-#[doc(hidden)]
-pub fn array_agg_optN<T>(
-    accumulator: &mut Option<Vec<Option<T>>>,
-    value: Option<T>,
-    weight: Weight,
-    distinct: bool,
-    keep: bool,
-    ignore_nulls: bool,
-) where
-    T: Clone,
-{
-    if let Some(accumulator) = accumulator.as_mut() {
-        array_agg_opt(accumulator, value, weight, distinct, keep, ignore_nulls);
     }
 }
 

@@ -39,7 +39,8 @@
 //! Layer files support cheap key-membership tests using a per-batch filter
 //! block. The default filter is Bloom-based; key types whose per-batch span
 //! fits in `u32` can alternatively use an exact roaring bitmap filter by
-//! storing keys relative to the batch minimum.
+//! storing each key's offset from a base no larger than the batch's first
+//! key.
 //!
 //! Layer files should support 1 TB data size.
 //!
@@ -113,10 +114,15 @@ use crate::{
 };
 pub use filter::BatchKeyFilter;
 pub use filter::FilterPlan;
+pub(crate) use filter::LocalFilterCounts;
 pub use filter::TrackingRoaringBitmap;
+#[cfg(test)]
+pub(crate) use filter::resident_modules;
 pub use filter::{FilterKind, FilterStats, TrackingFilterStats};
-pub(crate) use filter::{TouchedWindowCounter, collect_roaring_metadata};
-pub use format::TouchedWindowCount;
+pub(crate) use filter::{
+    TouchedWindowCounter, collect_roaring_metadata, modules_for_rate, target_modules,
+};
+pub use format::{RuntimeVersion, TouchedWindowCount};
 pub use item::{ArchivedItem, Item, ItemFactory, WithItemFactory};
 
 /// Default false-positive rate for Bloom filters in newly created files.

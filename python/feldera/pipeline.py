@@ -38,7 +38,11 @@ from feldera.enums import (
     TransactionStatus,
 )
 from feldera.output_handler import OutputHandler
-from feldera.rest.errors import FelderaAPIError
+from feldera.rest.errors import (
+    FelderaAPIError,
+    FelderaCommunicationError,
+    FelderaTimeoutError,
+)
 from feldera.rest.feldera_client import FelderaClient
 from feldera.rest.logs import LogStream
 from feldera.rest.pipeline import Pipeline as InnerPipeline
@@ -111,10 +115,47 @@ class Pipeline:
 
             time.sleep(1)
 
+    def wait_for_condition(
+        self,
+        description: str,
+        predicate_func: Callable[["Pipeline"], bool],
+        timeout_s: float | None = None,
+        poll_interval_s: float = 0.1,
+    ) -> None:
+        """
+        Wait until `predicate_func(self)` returns true.
+
+        :param description: Description of the condition for the timeout error.
+        :param predicate_func: Function that checks the condition on this pipeline.
+        :param timeout_s: Maximum wait in seconds. None means wait indefinitely.
+        :param poll_interval_s: Time in seconds between checks. The timeout is
+            checked between calls to the predicate at this interval.
+        :raises TimeoutError: If the condition is not met within the timeout.
+        :raises ValueError: If the poll interval exceeds the timeout.
+        """
+        if timeout_s is not None and poll_interval_s > timeout_s:
+            raise ValueError(
+                f"poll interval ({poll_interval_s}s) cannot be larger than"
+                f" timeout ({timeout_s}s)"
+            )
+
+        start = time.monotonic()
+        while not predicate_func(self):
+            time.sleep(poll_interval_s)
+            if timeout_s is not None and time.monotonic() - start >= timeout_s:
+                raise TimeoutError(
+                    f"timeout ({timeout_s}s) waiting for condition '{description}'"
+                )
+
     def stats(self) -> PipelineStatistics:
         """Gets the pipeline metrics and performance counters."""
 
         return PipelineStatistics.from_dict(self.client.get_pipeline_stats(self.name))
+
+    def deployment(self) -> dict:
+        """Gets the desired and current CPU, memory, and storage of each host."""
+
+        return self.client.get_pipeline_deployment(self.name)
 
     def metrics(self, format: str = "prometheus"):
         """Gets the pipeline circuit metrics.
@@ -125,10 +166,14 @@ class Pipeline:
 
         return self.client.get_pipeline_metrics(self.name, format=format)
 
-    def logs(self) -> Generator[str, None, None]:
-        """Gets the pipeline logs."""
+    def logs(self, follow: bool = True) -> Generator[str, None, None]:
+        """Gets the pipeline logs.
 
-        return self.client.get_pipeline_logs(self.name)
+        :param follow: Set False to stop after the retained logs instead of
+            waiting for new lines.
+        """
+
+        return self.client.get_pipeline_logs(self.name, follow=follow)
 
     def resume_logs(self, cursor: Optional[str] = None) -> LogStream:
         """
@@ -159,7 +204,13 @@ class Pipeline:
 
         return self.client.resume_pipeline_logs(self.name, cursor)
 
-    def input_pandas(self, table_name: str, df: pandas.DataFrame, force: bool = False):
+    def input_pandas(
+        self,
+        table_name: str,
+        df: pandas.DataFrame,
+        force: bool = False,
+        connector_metadata: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[str]:
         """
         Push all rows in a pandas DataFrame to the pipeline.
 
@@ -171,6 +222,12 @@ class Pipeline:
         :param table_name: The name of the table to insert data into.
         :param df: The pandas DataFrame to be pushed to the pipeline.
         :param force: `True` to push data even if the pipeline is paused. `False` by default.
+        :param connector_metadata: Connector metadata for every row of the DataFrame,
+            as a dict of attribute names to values. ``CONNECTOR_METADATA()`` returns it
+            for the rows. None by default.
+
+        :returns: The completion token of the last chunk pushed, which also covers
+            the earlier chunks, or None if the DataFrame is empty and nothing was pushed.
 
         :raises ValueError: If the table does not exist in the pipeline.
         :raises RuntimeError: If the pipeline is not in a valid state to push data.
@@ -201,8 +258,9 @@ class Pipeline:
             )
         else:
             # consider validating the schema here
+            token = None
             for datum in chunk_dataframe(df):
-                self.client.push_to_pipeline(
+                token = self.client.push_to_pipeline(
                     self.name,
                     table_name,
                     "json",
@@ -211,8 +269,9 @@ class Pipeline:
                     array=True,
                     serialize=False,
                     force=force,
+                    connector_metadata=connector_metadata,
                 )
-            return
+            return token
 
     def input_json(
         self,
@@ -221,6 +280,7 @@ class Pipeline:
         update_format: str = "raw",
         force: bool = False,
         wait: bool = True,
+        connector_metadata: Optional[Mapping[str, Any]] = None,
         **kwargs,
     ) -> str:
         """
@@ -236,6 +296,11 @@ class Pipeline:
             "raw", "insert_delete". https://docs.feldera.com/formats/json#the-insertdelete-format
         :param force: `True` to push data even if the pipeline is paused. `False` by default.
         :param wait: If True, blocks until this input has been processed by the pipeline
+        :param connector_metadata: Connector metadata for every record of this request,
+            as a dict of attribute names to values. ``CONNECTOR_METADATA()`` returns it
+            for the records, so a column declared with
+            ``DEFAULT CAST(CONNECTOR_METADATA()['name'] AS type)`` takes its value from
+            the ``name`` attribute. None by default.
         :param kwargs: Additional key word arguments forwarded to the Client push_to_pipeline method
 
         :returns: The completion token to this input.
@@ -262,6 +327,7 @@ class Pipeline:
             array=array,
             force=force,
             wait=wait,
+            connector_metadata=connector_metadata,
             **kwargs,
         )
 
@@ -396,6 +462,9 @@ class Pipeline:
         In order to receive all changes since the pipeline started, you can create the pipeline in the `PAUSED` state
         using :meth:`start_paused`, attach listeners and unpause the pipeline using :meth:`resume`.
 
+        To read the changes that one input caused, pass the input's completion
+        token to :meth:`.OutputHandler.wait_for_token` before reading the handle.
+
         :param view_name: The name of the view to listen to.
         """
 
@@ -453,8 +522,38 @@ class Pipeline:
         handler.start()
         event.wait()
 
+    # Statuses in which `wait_for_completion` waits for the pipeline.
+    _WAIT_FOR_COMPLETION_STATUSES = (
+        PipelineStatus.RUNNING,
+        PipelineStatus.INITIALIZING,
+        PipelineStatus.PROVISIONING,
+        PipelineStatus.BOOTSTRAPPING,
+        PipelineStatus.CONCURRENTBOOTSTRAPPING,
+        PipelineStatus.SYNCHRONIZING,
+    )
+
+    def _is_exactly_once(self) -> bool:
+        """True if the pipeline uses exactly-once fault tolerance, which
+        recovers all of its input after a restart."""
+        ft = self.runtime_config().__dict__.get("fault_tolerance") or {}
+        return ft.get("model") == "exactly_once"
+
+    def _not_running_error(self, status: PipelineStatus) -> RuntimeError:
+        """The error for a pipeline that is not in a status to complete."""
+        msg = f"Pipeline must be running to wait for completion (status: {status.name}"
+        try:
+            details = self.deployment_runtime_status_details()
+        except FelderaAPIError:
+            details = None
+        if details:
+            msg += f", details: {details}"
+        return RuntimeError(msg + ")")
+
     def wait_for_completion(
-        self, force_stop: bool = False, timeout_s: float | None = None
+        self,
+        force_stop: bool = False,
+        timeout_s: float | None = None,
+        unavailable_timeout_s: float = 60.0,
     ):
         """
         Block until the pipeline has completed processing all input records.
@@ -474,21 +573,28 @@ class Pipeline:
         :param timeout_s: Optional. The maximum time (in seconds) to wait for
             the pipeline to complete. The default is None, which means wait
             indefinitely.
+        :param unavailable_timeout_s: The maximum time (in seconds) to wait
+            for a pipeline in the UNAVAILABLE status to become available
+            again. The manager reports UNAVAILABLE when one status probe
+            fails, for example when the node is overloaded, so this status
+            is usually transient. 60 seconds by default.
 
-        :raises RuntimeError: If the pipeline returns unknown metrics.
+        :raises RuntimeError: If the pipeline is not running, stays
+            UNAVAILABLE for longer than `unavailable_timeout_s`, restarts
+            during the wait without exactly-once fault tolerance, or returns
+            unknown metrics.
         """
 
-        if self.status() not in [
-            PipelineStatus.RUNNING,
-            PipelineStatus.INITIALIZING,
-            PipelineStatus.PROVISIONING,
-            PipelineStatus.BOOTSTRAPPING,
-            PipelineStatus.CONCURRENTBOOTSTRAPPING,
-            PipelineStatus.SYNCHRONIZING,
-        ]:
-            raise RuntimeError("Pipeline must be running to wait for completion")
+        status = self.status()
+        if (
+            status not in self._WAIT_FOR_COMPLETION_STATUSES
+            and status != PipelineStatus.UNAVAILABLE
+        ):
+            raise self._not_running_error(status)
 
         start_time = time.monotonic()
+        unavailable_since: Optional[float] = None
+        first_incarnation: Optional[UUID] = None
         # Reused by the warning message below; is_complete() would fetch and
         # discard the same stats, hiding whether the wait is stalled or just
         # slow (e.g. mid-transaction-commit).
@@ -513,7 +619,51 @@ class Pipeline:
                         f" pipeline '{self.name}' to complete"
                     )
 
-            latest_stats = self.stats()
+            try:
+                latest_stats = self.stats()
+            except (
+                FelderaAPIError,
+                FelderaTimeoutError,
+                FelderaCommunicationError,
+            ) as err:
+                status = self.status()
+                if status in self._WAIT_FOR_COMPLETION_STATUSES:
+                    raise
+                if status != PipelineStatus.UNAVAILABLE:
+                    raise self._not_running_error(status) from err
+                now = time.monotonic()
+                if unavailable_since is None:
+                    unavailable_since = now
+                elif now - unavailable_since > unavailable_timeout_s:
+                    raise self._not_running_error(status) from err
+                time.sleep(1)
+                continue
+            unavailable_since = None
+
+            # Without exactly-once fault tolerance, a restarted pipeline can
+            # lose input, so its completion does not cover what we wait for.
+            incarnation = latest_stats.global_metrics.incarnation_uuid
+            if first_incarnation is None:
+                first_incarnation = incarnation
+            elif incarnation != first_incarnation:
+                if not self._is_exactly_once():
+                    raise RuntimeError(
+                        f"pipeline '{self.name}' restarted while waiting for"
+                        f" completion (incarnation {first_incarnation} became"
+                        f" {incarnation}) without exactly-once fault"
+                        " tolerance; input received since the last"
+                        " checkpoint may be lost"
+                    )
+                logger.info(
+                    "pipeline %s restarted while waiting for completion"
+                    " (incarnation %s became %s); exactly-once fault tolerance"
+                    " replays its input",
+                    self.name,
+                    first_incarnation,
+                    incarnation,
+                )
+                first_incarnation = incarnation
+
             pipeline_complete: Optional[bool] = (
                 latest_stats.global_metrics.pipeline_complete
             )
@@ -571,6 +721,12 @@ class Pipeline:
         they equal each other (thus, all input records present at the pipeline
         have been processed).
 
+        A paused pipeline does not process the input that its connectors
+        buffered, so for a paused pipeline, this function counts that input
+        as if it were processed.  The exception is input that HTTP input
+        connectors buffered, such as forced input from `input_json()`: a
+        paused pipeline processes it, so this function waits for it.
+
         :param idle_interval_s: Idle interval duration (default is 5.0 seconds).
         :param timeout_s: Timeout waiting for idle (`None` = no timeout is enforced).
         :param poll_interval_s: Polling interval, should be set substantially
@@ -605,12 +761,13 @@ class Pipeline:
 
         start_time_s = time.monotonic()
         idle_started_s = None
-        prev = (0, 0)
+        prev = (0, 0, 0)
         while True:
             now_s = time.monotonic()
 
             # Metrics retrieval
-            metrics = self.stats().global_metrics
+            stats = self.stats()
+            metrics = stats.global_metrics
             total_input_records = metrics.total_input_records
             total_processed_records = metrics.total_processed_records
             if metrics.total_input_records is None:
@@ -623,12 +780,22 @@ class Pipeline:
 metrics"""
                 )
 
+            # A paused pipeline holds buffered input until it resumes, except
+            # in HTTP input connectors, which it still polls.
+            buffered = metrics.buffered_input_records or 0
+            held = 0
+            if metrics.state == PipelineStatus.PAUSED:
+                held = sum(
+                    (i.metrics.buffered_records or 0)
+                    for i in stats.inputs
+                    if ".api-ingress-" not in (i.endpoint_name or "")
+                )
+
             # Idle check
-            unchanged = (
-                prev[0] == total_input_records and prev[1] == total_processed_records
-            )
-            equal = total_input_records == total_processed_records
-            prev = (total_input_records, total_processed_records)
+            current = (total_input_records, total_processed_records, buffered)
+            unchanged = prev == current
+            equal = total_input_records == total_processed_records + held
+            prev = current
             if unchanged and equal:
                 if idle_started_s is None:
                     idle_started_s = now_s
@@ -712,6 +879,7 @@ metrics"""
         wait: bool = True,
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
+        reloadable_tables: Optional[List[str]] = None,
     ):
         """
         .. _start:
@@ -733,7 +901,22 @@ metrics"""
         :param wait: Set True to wait for the pipeline to start. True by default
         :param dismiss_error: Set True to dismiss any deployment error before starting;
             set False to make it fail in that case. True by default.
+        :param reloadable_tables: Tables that bootstrapping may reload. Use it
+            with `bootstrap_policy=BootstrapPolicy.ALLOW` and `wait=True`.
+            If a table is modified, bootstrapping will reload the table: it truncates the table and
+            resets its input connectors. Write each name exactly as the pipeline
+            reports it in the approval diff: an unquoted SQL name in lowercase,
+            a quoted name without its quotes. For example, write `t1` for
+            `CREATE TABLE T1` and `MyTable` for `CREATE TABLE "MyTable"`.
+            None by default: ALLOW bootstraps without a check. If no tables are
+            acceptable to reload, set `reloadable_tables=[]`.
         :raises RuntimeError: If the pipeline is not in STOPPED state.
+        :raises TableReloadNotAllowedError: If a modified table is not in
+            `reloadable_tables`, or the pipeline cannot compute the program
+            diff. The pipeline stays in the AWAITINGAPPROVAL state: call
+            `approve()` to bootstrap or `stop(force=True)` to reject.
+        :raises ValueError: If `reloadable_tables` is set with a bootstrap
+            policy other than ALLOW, or with `wait=False`.
         """
 
         self.client.start_pipeline(
@@ -744,6 +927,7 @@ metrics"""
             wait=wait,
             timeout_s=timeout_s,
             dismiss_error=dismiss_error,
+            reloadable_tables=reloadable_tables,
         )
 
     def start_paused(
@@ -754,6 +938,7 @@ metrics"""
         wait: bool = True,
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
+        reloadable_tables: Optional[List[str]] = None,
     ):
         """
         Starts the pipeline in the paused state.
@@ -769,6 +954,8 @@ metrics"""
             pipeline to start (defaults to `None` = no timeout is enforced).
         :param dismiss_error: Set True to dismiss any deployment error before starting;
             set False to make it fail in that case. True by default.
+        :param reloadable_tables: Tables that bootstrapping may reload. See
+            :meth:`start`.
         """
 
         return self.client.start_pipeline_as_paused(
@@ -779,6 +966,7 @@ metrics"""
             wait=wait,
             timeout_s=timeout_s,
             dismiss_error=dismiss_error,
+            reloadable_tables=reloadable_tables,
         )
 
     def start_standby(
@@ -789,6 +977,7 @@ metrics"""
         wait: bool = True,
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
+        reloadable_tables: Optional[List[str]] = None,
     ):
         """
         Starts the pipeline in the standby state.
@@ -804,6 +993,8 @@ metrics"""
             pipeline to start (defaults to `None` = no timeout is enforced).
         :param dismiss_error: Set True to dismiss any deployment error before starting;
             set False to make it fail in that case. True by default.
+        :param reloadable_tables: Tables that bootstrapping may reload. See
+            :meth:`start`.
         """
 
         self.client.start_pipeline_as_standby(
@@ -814,6 +1005,7 @@ metrics"""
             wait=wait,
             timeout_s=timeout_s,
             dismiss_error=dismiss_error,
+            reloadable_tables=reloadable_tables,
         )
 
     def restart(
@@ -823,6 +1015,7 @@ metrics"""
         concurrent_bootstrap: bool = False,
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
+        reloadable_tables: Optional[List[str]] = None,
     ):
         """
         Restarts the pipeline.
@@ -841,6 +1034,8 @@ metrics"""
             pipeline to restart.
         :param dismiss_error: Set True to dismiss any deployment error before starting;
             set False to make it fail in that case. True by default.
+        :param reloadable_tables: Tables that bootstrapping may reload. See
+            :meth:`start`.
         """
 
         self.stop(force=True, timeout_s=timeout_s)
@@ -850,6 +1045,7 @@ metrics"""
             concurrent_bootstrap=concurrent_bootstrap,
             timeout_s=timeout_s,
             dismiss_error=dismiss_error,
+            reloadable_tables=reloadable_tables,
         )
 
     def pause(self, wait: bool = True, timeout_s: Optional[float] = None):
@@ -859,6 +1055,15 @@ metrics"""
         The pipeline can only transition to the PAUSED state from the RUNNING
         state. If the pipeline is already paused, it will remain in the PAUSED
         state.
+
+        A paused pipeline does not process the input that its connectors
+        buffered. The exceptions are input in HTTP input connectors, such as
+        forced input from :meth:`.input_json`, and the cases listed under
+        "Pausing a pipeline" in the testing guide, such as a transaction
+        commit. When this function waits, it returns after the step that was
+        in progress at the time of the pause is complete. A transaction commit
+        that was in progress at the pause still finishes after that, which
+        changes the views.
 
         :param wait: Set True to wait for the pipeline to pause. True by default
         :param timeout_s: The maximum time (in seconds) to wait for the
@@ -951,6 +1156,13 @@ metrics"""
         observe the previous ``NOW()`` until that step completes.  Poll
         the view if you need read-after-write semantics.
 
+        A paused pipeline takes the new value when it resumes, or earlier if
+        it commits a transaction: from a :meth:`.commit_transaction` request
+        until the commit starts, it polls all its connectors, the clock
+        included.  Otherwise, while the pipeline is paused, the views keep the
+        previous ``NOW()``, so do not poll the view for the new value until
+        after :meth:`.resume`.
+
         :return: A dict ``{"now_ms": <int>, "now": <RFC 3339 str>}``.
 
         :raises FelderaAPIError: If the clock is not in http-driven mode,
@@ -1009,12 +1221,28 @@ metrics"""
 
         return self.client.start_transaction(self.name)
 
+    def start_transaction_response(self) -> dict:
+        """
+        Start a new transaction, returning the full response.
+
+        :return: dict with `transaction_id` and `incarnation_uuid`; pass both
+            to `commit_transaction`.  Transaction IDs start again when the
+            pipeline restarts, so `incarnation_uuid` prevents a commit of
+            another transaction with the same ID.
+
+        :raises FelderaAPIError: If the pipeline fails to start a transaction, e.g., if the pipeline is not running or
+            there is already an active transaction.
+        """
+
+        return self.client.start_transaction_response(self.name)
+
     def commit_transaction(
         self,
         transaction_id: Optional[int] = None,
         wait: bool = True,
         timeout_s: Optional[float] = None,
         poll_interval_s: float = 0.5,
+        incarnation_uuid: Optional[str] = None,
     ):
         """
         Commit the currently active transaction.
@@ -1031,8 +1259,15 @@ metrics"""
         :param poll_interval_s: Polling interval at which to check while waiting for the
             transaction to commit (default is every 0.5 seconds). Not used if `wait=False`.
 
-        :raises RuntimeError: If there is currently no transaction in progress.
+        :param incarnation_uuid: The `incarnation_uuid` that `start_transaction_response` returned.
+            If the pipeline restarted since then, the commit fails with `IncarnationUuidMismatch`.
+            If not provided, the function uses the pipeline's incarnation when the call starts.
+
+        :raises RuntimeError: If `transaction_id` is not provided and there is currently no transaction in progress,
+            or if the pipeline restarts while the function waits for the commit.
         :raises ValueError: If the provided `transaction_id` does not match the current transaction.
+            If there is no current transaction, the pipeline checks `transaction_id`: if the last commit
+            request already committed it, the commit succeeds, so it is safe to call this again after a `TimeoutError`.
         :raises TimeoutError: If the transaction does not commit within the specified timeout (when `wait` is True).
         :raises FelderaAPIError: If the pipeline fails to commit a transaction.
         """
@@ -1043,6 +1278,7 @@ metrics"""
             wait,
             timeout_s,
             poll_interval_s=poll_interval_s,
+            incarnation_uuid=incarnation_uuid,
         )
 
     def transaction_status(self) -> TransactionStatus:
@@ -1058,7 +1294,14 @@ metrics"""
 
     def transaction_id(self) -> Optional[int]:
         """
-        Gets the ID of the currently active transaction or None if there is no active transaction.
+        Gets the ID of the transaction that the pipeline runs or commits now,
+        or None if there is no such transaction.  This is the transaction
+        that `transaction_status` describes.
+
+        This can be a different transaction than the one that
+        `start_transaction` started: an earlier transaction, for example one
+        that a connector started, can still be committing.  To commit a
+        transaction, use the ID that `start_transaction` returned.
 
         :return: The ID of the transaction.
         """
@@ -1134,6 +1377,7 @@ metrics"""
         :return: The checkpoint sequence number.
 
         :raises FelderaAPIError: If enterprise features are not enabled.
+        :raises RuntimeError: If `wait` is true and the checkpoint fails.
         """
 
         return int(
@@ -1158,6 +1402,7 @@ metrics"""
             check.
 
         :raises FelderaAPIError: If enterprise features are not enabled.
+        :raises RuntimeError: If `wait` is true and the checkpoint fails.
         """
 
         resp = self.client.checkpoint_pipeline_response(self.name)
@@ -1190,6 +1435,11 @@ pipeline '{self.name}' to make checkpoint '{seq}'"""
                     incarnation_uuid = resp.get("incarnation_uuid")
                     continue
                 raise
+            if status == CheckpointStatus.Failure:
+                raise RuntimeError(
+                    f"failed to make checkpoint '{seq}': {status.get_error()}"
+                )
+
             if status == CheckpointStatus.InProgress:
                 time.sleep(0.1)
                 continue
@@ -1302,7 +1552,7 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
                 raise
             if status == CheckpointStatus.Failure:
                 raise RuntimeError(
-                    f"failed to sync checkpoint '{uuid}': ", status.get_error()
+                    f"failed to sync checkpoint '{uuid}': {status.get_error()}"
                 )
 
             if status in [CheckpointStatus.InProgress, CheckpointStatus.Unknown]:
@@ -1545,6 +1795,12 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
             For a stable hash, the query must be deterministic which means
             it should be sorted.
 
+        Note:
+            The hash identifies a result set within one Feldera release. It
+            is built on DataFusion's row hash, so a Feldera upgrade can
+            change it for unchanged data; compare hashes taken from the same
+            release.
+
         :param query: The SQL query to be executed.
 
         :raises FelderaAPIError: If the pipeline is not in a RUNNING or PAUSED
@@ -1567,8 +1823,9 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
         an exception will be raised.
 
         Important:
-            If you try to ``INSERT`` or ``DELETE`` data from a table while the
-            pipeline is paused, it will block until the pipeline is resumed.
+            If you try to ``INSERT`` data into a table while the pipeline is
+            paused, it will block until the pipeline is resumed.  Ad-hoc
+            queries cannot delete data.
 
         :param query: The SQL query to be executed.
         :param wait: When ``True``, block until the query's writes have been
@@ -2013,6 +2270,7 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
         logs: bool = True,
         stats: bool = True,
         pipeline_config: bool = True,
+        source_code: bool = True,
         system_config: bool = True,
         dataflow_graph: bool = True,
         pipeline_events: bool = True,
@@ -2035,6 +2293,12 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
         :param logs: Whether to collect logs data (default: True)
         :param stats: Whether to collect stats data (default: True)
         :param pipeline_config: Whether to collect pipeline configuration data (default: True)
+        :param source_code: Whether the pipeline configuration includes the program
+            source code (default: True). When False, the bundle removes the SQL
+            program, the UDF code, the generated Rust code, and the code
+            excerpts in the compiler messages from the pipeline configuration.
+            The dataflow graph is a separate item, controlled by
+            ``dataflow_graph``.
         :param system_config: Whether to collect system configuration data (default: True)
         :param dataflow_graph: Whether to collect dataflow graph (default: True)
         :param pipeline_events: Whether to collect pipeline monitor events (default: True)
@@ -2060,6 +2324,8 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
             params["stats"] = "false"
         if not pipeline_config:
             params["pipeline_config"] = "false"
+        if not source_code:
+            params["source_code"] = "false"
         if not system_config:
             params["system_config"] = "false"
         if not dataflow_graph:
@@ -2067,8 +2333,10 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
         if not pipeline_events:
             params["pipeline_events"] = "false"
 
+        # Without a new collection, the request only reads stored data, so a
+        # retry is cheap.
         support_bundle_bytes = self.client.get_pipeline_support_bundle(
-            self.name, params=params
+            self.name, params=params, retry=not collect
         )
 
         if output_path is not None:
@@ -2089,7 +2357,7 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
         """
         Starts profiling this pipeline using samply.
 
-        :param duration: The duration of the profile in seconds (default: 30)
+        :param duration: The duration of the profile in seconds, from 1 to 300 (default: 30)
         :raises FelderaAPIError: If the pipeline does not exist or if there's an error
         """
 
@@ -2165,6 +2433,10 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
     def wait_for_token(self, token: str):
         """
         Blocks until the pipeline processes all inputs represented by the completion token.
+
+        The pipeline has then handed the resulting changes to every output
+        connector.  A handle from :meth:`listen` may still be receiving them;
+        :meth:`.OutputHandler.wait_for_token` waits until it has.
         """
 
         self.client.wait_for_token(self.name, token)

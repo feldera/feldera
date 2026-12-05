@@ -1,17 +1,18 @@
 <script lang="ts">
+  import { partition } from 'common-lib/array'
+  import { promisePool } from 'common-lib/promise'
   import { Tooltip } from 'common-ui'
-  import { slide } from 'svelte/transition'
-  import Popup from '$lib/components/common/Popup.svelte'
-  import SlidingPanels from '$lib/components/common/SlidingPanels.svelte'
+  import { errorTextClass, errorTextHoverClass } from 'common-ui/statusTone'
+  import { fade } from 'svelte/transition'
+  import Popup from '#lib/components/common/Popup.svelte'
+  import SlidingPanels from '#lib/components/common/SlidingPanels.svelte'
   import {
     usePipelineList,
     useUpdatePipelineList
-  } from '$lib/compositions/pipelines/usePipelineList.svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
-  import type { PipelineManagerApi } from '$lib/compositions/usePipelineManager.svelte'
-  import { useToast } from '$lib/compositions/useToastNotification'
-  import { partition } from '$lib/functions/common/array'
-  import { promisePool } from '$lib/functions/common/promise'
+  } from '#lib/compositions/pipelines/usePipelineList.svelte.ts'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import type { PipelineManagerApi } from '#lib/compositions/usePipelineManager.svelte.ts'
+  import { useToast } from '#lib/compositions/useToastNotification.ts'
   import {
     parseTag,
     tagColorOf,
@@ -19,8 +20,9 @@
     tagDisplayName,
     tagWithColor,
     validateTag
-  } from '$lib/functions/pipelines/tags'
-  import { patchPipeline } from '$lib/services/pipelineManager'
+  } from '#lib/functions/pipelines/tags.ts'
+  import { patchPipeline } from '#lib/services/pipelineManager.ts'
+  import TagChip from './TagChip.svelte'
 
   let {
     pipelineName,
@@ -163,6 +165,12 @@
   const matchesSearch = (text: string) =>
     tagDisplayName(text).toLowerCase().includes(search.trim().toLowerCase())
 
+  // A search that names no existing tag offers to create a tag with that name.
+  const searchedNewTagName = $derived.by(() => {
+    const name = search.trim()
+    return name && ![...knownTags].some((tag) => tagDisplayName(tag) === name) ? name : ''
+  })
+
   // Selected tags float to the top; both groups are sorted a–z (see design).
   const [selectedTags, unselectedTags] = $derived(
     partition([...knownTags].filter(matchesSearch), (t) => tags.includes(t)).map((group) =>
@@ -296,11 +304,15 @@
       {@render inlineTagRow(open)}
     {/snippet}
     {#snippet content()}
+      <!-- Grows with its content from 304px up to 380px; past that, long text (such as the
+           "Create new tag" button) is truncated. `grid-cols-1` lets the panels shrink
+           below their content width so the truncation can happen. -->
       <div
-        transition:slide={{ duration: 100 }}
-        class="bg-white-dark absolute top-8 left-0 z-30 flex w-[304px] flex-col overflow-hidden rounded shadow-md"
+        transition:fade={{ duration: 100 }}
+        class="bg-white-dark absolute top-full left-0 z-30 mt-1 flex w-max max-w-[380px] min-w-[304px] flex-col overflow-hidden rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
       >
         <SlidingPanels
+          class="grid-cols-1"
           current={page}
           width={280}
           pages={[
@@ -314,16 +326,16 @@
 
       {#snippet listPage()}
         {#if knownTags.size > 0}
-          <div class="p-2">
+          <div class="p-1">
             <input
-              class="input h-9 w-full"
+              class="input w-full"
               type="search"
-              placeholder="Search"
+              placeholder="Search or add tags"
               bind:value={search}
             />
           </div>
         {/if}
-        <div class="scrollbar flex max-h-[280px] flex-col overflow-y-auto pb-1">
+        <div class="scrollbar flex max-h-[280px] flex-col overflow-y-auto">
           {#each selectedTags as tag (tag)}
             {@render tagRow(tag, true)}
           {/each}
@@ -331,13 +343,17 @@
             {@render tagRow(tag, false)}
           {/each}
         </div>
-        <button
-          class="flex items-center gap-2 border-t border-surface-100-900 px-3 py-2 text-left text-sm hover:bg-surface-50-950"
-          onclick={() => openCreate(search)}
-        >
-          <span class="fd fd-plus text-[16px]"></span>
-          Create a new tag
-        </button>
+        <div class="mt-1 border-t border-surface-100-900 pt-1">
+          <button
+            class="hover-bg flex h-9 w-full min-w-0 items-center gap-2 rounded px-3 text-left text-sm"
+            onclick={() => openCreate(search)}
+          >
+            <span class="fd fd-plus text-[16px]"></span>
+            <span class="min-w-0 truncate">
+              {searchedNewTagName ? `Create new tag: “${searchedNewTagName}”` : 'Create a new tag'}
+            </span>
+          </button>
+        </div>
       {/snippet}
 
       {#snippet createPage()}
@@ -363,14 +379,14 @@
       {/snippet}
 
       {#snippet deletePage()}
-        <div class="flex items-center gap-2 px-2 py-2">
+        <div class="flex items-center gap-1 px-2 py-2">
           <button
-            class="btn-icon h-7 w-7"
+            class="btn-icon btn-icon-sm"
             onclick={() => (page = 'edit')}
             aria-label="Back"
             title="Back"
           >
-            <span class="fd fd-chevron-left text-[20px]"></span>
+            <span class="fd fd-chevron-left text-[16px]"></span>
           </button>
           <span class="text-sm font-medium">Delete tag</span>
         </div>
@@ -403,9 +419,11 @@
   the editing affordances (chips, the "+N" overflow, and the empty-state add
   button all open the popup); without it the row is static display only. -->
 {#snippet inlineTagRow(open?: () => void)}
-  <div class="flex flex-nowrap items-center gap-1">
+  <!-- The row clips its overflow, so it reaches 8px left of the cell's content (and pads
+       that back) to keep the add button's hover background, which starts there, whole. -->
+  <div class="-ml-2 flex flex-nowrap items-center gap-1 overflow-hidden pl-2">
     {#each inlineTags as tag (tag)}
-      {@render chip(tag, open)}
+      <TagChip {tag} onclick={open}></TagChip>
     {/each}
     {#if overflowCount > 0}
       {@const allTags = tags.map(tagDisplayName).join(', ')}
@@ -424,42 +442,23 @@
       {/if}
     {/if}
     {#if open && tags.length === 0}
+      <!-- A quiet ghost button, so a column of untagged pipelines doesn't read as a column
+        of boxes; it firms up while its row is hovered. -->
       <button
-        class="flex h-5 items-center gap-1 rounded border border-dashed border-surface-500 px-2 text-sm text-surface-800-200 hover:border-surface-950-50 hover:text-surface-950-50"
+        class="hover-bg -ml-2 flex h-6 items-center gap-1 rounded px-2 text-sm whitespace-nowrap text-surface-500 transition-colors group-hover:text-surface-800-200 hover:text-surface-950-50"
         onclick={open}
       >
-        <span class="fd fd-plus text-[16px]"></span>
-        Tag
+        <span class="fd fd-plus text-[14px]"></span>
+        Add tag
       </button>
     {/if}
   </div>
 {/snippet}
 
-<!-- A chip is a button that opens the popup when editable and a static label when
-  read-only; both share the same body and base class. -->
-{#snippet chip(tag: string, open?: () => void)}
-  {@const base =
-    'flex h-5 items-center gap-1.5 rounded border border-surface-200-800 px-2 text-sm whitespace-nowrap'}
-  {#if open}
-    <button class="{base} hover:bg-surface-50-950" onclick={open}>
-      {@render chipContent(tag)}
-    </button>
-  {:else}
-    <span class={base}>
-      {@render chipContent(tag)}
-    </span>
-  {/if}
-{/snippet}
-
-{#snippet chipContent(tag: string)}
-  <span class="h-2 w-2 rounded-full" style="background-color: {tagColorOf(tag)}"></span>
-  {tagDisplayName(tag)}
-{/snippet}
-
 {#snippet tagRow(tag: string, selected: boolean)}
-  <div class="group/row flex items-center hover:bg-surface-50-950">
+  <div class="group/row hover-bg flex h-9 items-center rounded">
     <button
-      class="flex flex-1 items-center gap-2 py-1.5 pl-3 text-left text-sm"
+      class="flex h-full flex-1 items-center gap-2 pl-3 text-left text-sm"
       onclick={() => toggleTag(tag)}
     >
       <input
@@ -494,14 +493,19 @@
 })}
   {@const selectedColor = opts.lockedColor ?? newTagColor}
   {@const colorName = tagColorPalette.find((c) => c.color === selectedColor)?.name ?? 'Custom'}
-  <div class="flex items-center gap-2 px-2 py-2">
-    <button class="btn-icon h-7 w-7" onclick={() => (page = 'list')} aria-label="Back" title="Back">
-      <span class="fd fd-chevron-left text-[20px]"></span>
+  <div class="flex items-center gap-1 px-2 py-2">
+    <button
+      class="btn-icon btn-icon-sm"
+      onclick={() => (page = 'list')}
+      aria-label="Back"
+      title="Back"
+    >
+      <span class="fd fd-chevron-left text-[16px]"></span>
     </button>
     <span class="text-sm font-medium">{opts.title}</span>
     {#if opts.onDelete}
       <button
-        class="ml-auto btn-icon h-7 w-7 text-surface-600-400 hover:text-error-500"
+        class="ml-auto btn-icon h-7 w-7 text-surface-600-400 {errorTextHoverClass}"
         onclick={opts.onDelete}
         aria-label="Delete tag"
         title="Delete tag"
@@ -519,52 +523,53 @@
       }
     }}
   >
-    <label class="flex flex-col gap-1 text-sm font-medium">
+    <label class="flex flex-col gap-1.5 text-sm text-surface-600-400">
       Tag name
       <input
-        class="input h-9 w-full"
+        class="input h-8 w-full text-surface-950-50 placeholder:text-surface-400-600"
         class:border-error-500={!!opts.validationError}
         type="text"
         bind:value={newTagName}
-        placeholder="Tag name"
+        placeholder="e.g. production"
       />
       {#if opts.validationError}
-        <span class="text-xs font-normal text-error-500">{opts.validationError}</span>
+        <span class="text-xs font-normal {errorTextClass}">{opts.validationError}</span>
       {/if}
     </label>
-    <div class="flex flex-col gap-1 text-sm font-medium">
-      <span class="flex items-center gap-2">
+    <div class="flex flex-col gap-1.5 text-sm text-surface-600-400">
+      <span class="flex items-center gap-1">
         Label color
-        <span class="font-normal text-surface-500">{colorName}</span>
+        <span class="text-surface-950-50">· {colorName}</span>
       </span>
-      <div class="flex flex-wrap gap-2 py-1">
+      <!-- Solid swatches; the chosen one gets a ring around it. -->
+      <div class="flex flex-wrap gap-2.5 py-1 pl-0.5">
         {#each tagColorPalette as paletteColor (paletteColor.name)}
           <button
             type="button"
             disabled={opts.lockedColor !== undefined}
-            class="flex h-6 w-6 items-center justify-center rounded-full transition-transform hover:scale-110 disabled:cursor-not-allowed disabled:opacity-40"
+            class="flex h-5 w-5 items-center justify-center rounded-full ring-offset-2 ring-offset-white transition-transform hover:scale-110 disabled:cursor-not-allowed disabled:opacity-40 dark:ring-offset-dark {paletteColor.color ===
+            selectedColor
+              ? 'ring-2 ring-surface-950-50'
+              : ''}"
             style="background-color: {paletteColor.color}"
             title={paletteColor.name}
             aria-label={paletteColor.name}
             aria-pressed={paletteColor.color === selectedColor}
             onclick={() => (newTagColor = paletteColor.color)}
           >
-            {#if paletteColor.color !== selectedColor}
-              <span class="bg-white-dark block h-4 w-4 rounded-full opacity-80"></span>
-            {/if}
           </button>
         {/each}
       </div>
     </div>
     <button
       type="submit"
-      class="btn h-9! w-full preset-filled-primary-500"
+      class="mt-1 btn h-8 w-full preset-filled-primary-500"
       disabled={opts.submitDisabled}
     >
       {opts.submitLabel}
     </button>
     {#if opts.lockedColor !== undefined}
-      <p class="">
+      <p class="text-sm text-surface-600-400">
         The tag “{newTagName.trim()}” already exists.
       </p>
     {/if}

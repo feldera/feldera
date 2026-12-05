@@ -26,7 +26,7 @@ import java.util.Objects;
  * Corresponds to the DBSP operators row_number_custom_order.
  * Similar to {@link DBSPRankOperator}. */
 public class DBSPRowNumberOperator extends DBSPUnaryOperator
-    implements IHasPostIntegrator, IIncremental {
+    implements IContainsIntegrator, IIncremental {
     /** Closure which produces the output tuple.  The signature is
      * (i64, sorted_tuple) -> output_tuple.  i64 is the rank of the current row. */
     public final DBSPClosureExpression outputProducer;
@@ -51,8 +51,7 @@ public class DBSPRowNumberOperator extends DBSPUnaryOperator
                                  DBSPExpression comparator,
                                  DBSPClosureExpression outputProducer, OutputPort source) {
         super(node, "row_number_custom_order", comparator,
-                outputType(source.getOutputIndexedZSetType(), outputProducer),
-                false, source);
+                outputType(source.getOutputIndexedZSetType(), outputProducer), source);
         DBSPType valueType = source.getOutputIndexedZSetType().elementType;
         this.outputProducer = outputProducer;
         Utilities.enforce(comparator.is(DBSPComparatorExpression.class) ||

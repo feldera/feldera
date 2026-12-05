@@ -42,6 +42,23 @@ RUN apt update --fix-missing && apt -y dist-upgrade && apt install \
   # Used to set capabilities to the samply profiler
   libcap2-bin
 
+# rclone is used by cloud's sync-checkpoint crate. The Ubuntu package (1.60)
+# does not have flags that it uses, for example --max-buffer-memory and
+# --gcs-env-auth.
+# Not RCLONE_VERSION: rclone reads RCLONE_* variables as flags (here --version).
+ARG VERSION_RCLONE=1.75.2
+RUN ARCH=`dpkg --print-architecture`; \
+  case $ARCH in \
+    amd64) SHA256=efbfe852181f7191eb3c9043ed1ab49c9b2d0ba045c61c926a5da111c939ec5c ;; \
+    arm64) SHA256=b8ba161d5c837206fad79ff1aabf0a81aa02a5fb164cdbc0ff5db4160aecd278 ;; \
+    *) echo "error: no rclone checksum for $ARCH" >&2; exit 1 ;; \
+  esac \
+  && curl -fsSL -o /tmp/rclone.deb https://downloads.rclone.org/v$VERSION_RCLONE/rclone-v$VERSION_RCLONE-linux-$ARCH.deb \
+  && echo "$SHA256  /tmp/rclone.deb" | sha256sum -c - \
+  && dpkg -i /tmp/rclone.deb \
+  && rm /tmp/rclone.deb \
+  && rclone version
+
 # Add AWS RDS bundle to trusted certificate store
 RUN curl -sS https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
       -o /usr/local/share/ca-certificates/aws-global-rds-bundle.crt
@@ -93,7 +110,8 @@ RUN mkdir -p feldera/demos/sql
 COPY --chown=ubuntu crates/pipeline-manager/demos/sql feldera/demos/sql
 
 # Install cargo and rust for this non-root user
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.96.1
+COPY --chown=ubuntu rust-toolchain.toml feldera/rust-toolchain.toml
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain $(sed -n 's/^channel *= *"\(.*\)"/\1/p' feldera/rust-toolchain.toml)
 # The download URL for mold uses x86_64/aarch64 whereas dpkg --print-architecture says amd64/arm64
 RUN arch=`dpkg --print-architecture | sed "s/arm64/aarch64/g" | sed "s/amd64/x86_64/g"`; \
   curl -LO https://github.com/rui314/mold/releases/download/v2.40.4/mold-2.40.4-$arch-linux.tar.gz \

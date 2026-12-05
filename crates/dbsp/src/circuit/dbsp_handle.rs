@@ -1,43 +1,44 @@
 use crate::circuit::GlobalNodeId;
-use crate::circuit::checkpointer::Checkpointer;
-use crate::circuit::circuit_builder::{CircuitHandle, ConcurrentRestoreOutcome};
+use crate::circuit::checkpointer::{
+    Checkpointer, CommitProgressLog, RestoredBatchVersions, take_restored_batch_versions,
+};
 use crate::circuit::metrics::{DBSP_STEP, DBSP_STEP_LATENCY_MICROSECONDS};
+use crate::circuit::operator_traits::OperatorCheckpoint;
 use crate::circuit::schedule::CommitProgress;
-use crate::monitor::visual_graph::Graph;
+use crate::circuit::{bootstrap::ConcurrentRestoreOutcome, circuit_builder::CircuitHandle};
+use crate::operator::communication::ExchangeTls;
 use crate::operator::dynamic::balance::{BalancerHint, PartitioningPolicy};
 use crate::storage::backend::StorageError;
+use crate::storage::file::RuntimeVersion;
 use crate::trace::spine_async::MAX_LEVEL0_BATCH_SIZE_RECORDS;
 use crate::{
     Error as DbspError, RootCircuit, Runtime, RuntimeError, circuit::runtime::RuntimeHandle,
     profile::Profiler,
 };
 use anyhow::Error as AnyError;
-use crossbeam::channel::{Receiver, Select, Sender, TryRecvError, bounded};
+use crossbeam::channel::{Receiver, RecvTimeoutError, Select, Sender, TryRecvError, bounded};
 use feldera_buffer_cache::ThreadType;
 use feldera_ir::LirCircuit;
-use feldera_storage::{FileCommitter, StorageBackend, StoragePath};
+use feldera_storage::metrics::WRITE_BLOCKS_BYTES;
+use feldera_storage::{StorageBackend, StoragePath};
 use feldera_types::checkpoint::CheckpointMetadata;
+use feldera_types::circuit_profile::Graph;
 use feldera_types::config::DevTweaks;
 use feldera_types::config::dev_tweaks::{
-    BufferCacheAllocationStrategy, BufferCacheStrategy, MAX_MIN_MERGE_BATCHES,
+    BufferCacheAllocationStrategy, BufferCacheStrategy, MAX_MERGE_THRESHOLD_BATCHES,
 };
 pub use feldera_types::config::{StorageCacheConfig, StorageConfig, StorageOptions};
 use feldera_types::transaction::CommitProgressSummary;
-use itertools::Either;
+use itertools::Itertools as _;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::num::NonZeroUsize;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{
     collections::HashSet,
-    error::Error as StdError,
-    fmt::{self, Debug, Display, Error as FmtError, Formatter},
-    iter::empty,
-    net::SocketAddr,
-    ops::Range,
-    path::{Path, PathBuf},
+    fmt::{self, Debug, Formatter},
     thread::Result as ThreadResult,
     time::Instant,
 };
@@ -46,245 +47,16 @@ use uuid::Uuid;
 
 #[cfg(doc)]
 use crate::circuit::circuit_builder::Stream;
-use crate::profile::{DbspProfile, GraphProfile, WorkerProfile};
+use crate::profile::{DbspProfile, HostProfile, WorkerProfile};
 
 use super::SchedulerError;
-use super::circuit_builder::BootstrapInfo;
+use super::bootstrap::BootstrapInfo;
 use super::runtime::WorkerPanicInfo;
 
 /// Default ratio of merger threads to worker threads.
 const DEFAULT_MERGER_THREAD_RATIO: usize = 1;
 
-/// A host for some workers in the [`Layout`] for a multi-host DBSP circuit.
-#[allow(clippy::manual_non_exhaustive)]
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct Host {
-    /// The IP address and TCP port on which the host listens and to which the
-    /// other hosts connect.
-    pub address: SocketAddr,
-
-    /// The worker thread IDs implemented on this host.  Worker thread IDs start
-    /// with 0 in the first host and increase sequentially from there.  A host
-    /// has `workers.len()` workers.
-    pub workers: Range<usize>,
-
-    /// Prevents `Host` and `Layout::Multihost` from being instantiated without
-    /// using the constructor (which checks the invariants).
-    _private: (),
-}
-
-impl Debug for Host {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Host")
-            .field("address", &self.address)
-            .field("workers", &self.workers)
-            .finish()
-    }
-}
-
-/// How a DBSP circuit is laid out across one or more machines.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub enum Layout {
-    /// A layout whose workers run on a single host.
-    Solo {
-        /// The number of worker threads.
-        n_workers: usize,
-    },
-
-    /// A layout across multiple machines.
-    Multihost {
-        /// Each host in the layout.  There should be two or more, each with a
-        /// unique network address.
-        hosts: Vec<Host>,
-
-        /// The index within `hosts` of the current host.
-        local_host_idx: usize,
-    },
-}
-
-impl Layout {
-    /// Returns a new solo layout with `n_workers` worker threads.
-    pub fn new_solo(n_workers: usize) -> Layout {
-        assert_ne!(n_workers, 0);
-        Layout::Solo { n_workers }
-    }
-
-    /// Returns a new multihost layout with as many hosts as specified in
-    /// `params`.  Each tuple in `params` specifies a host's unique network
-    /// address and the number of workers to run on that host.  `local_address`
-    /// must be one of the addresses in `params`.
-    ///
-    /// To execute such a multihost circuit, one must create a `Runtime` for it
-    /// on every host in `params`, passing the same `params` in each case.  Each
-    /// host must pass its own `local_address`.  The `Runtime` on each host
-    /// listens on its own address and connects to all the other addresses.
-    pub fn new_multihost(
-        params: &[(SocketAddr, usize)],
-        local_address: SocketAddr,
-    ) -> Result<Layout, LayoutError> {
-        // Check that the addresses are unique.
-        let mut uniq = HashSet::new();
-        if let Some((duplicate, _)) = params.iter().find(|(address, _)| !uniq.insert(address)) {
-            return Err(LayoutError::DuplicateAddress(*duplicate));
-        }
-
-        // Find `local_address` in `params`.
-        let local_host_idx = params
-            .iter()
-            .position(|(address, _)| *address == local_address)
-            .ok_or(LayoutError::NoSuchAddress(local_address))?;
-
-        if params.len() == 1 {
-            Ok(Self::new_solo(params[0].1))
-        } else {
-            let mut hosts = Vec::with_capacity(params.len());
-            let mut total_workers = 0;
-            for (address, n_workers) in params {
-                assert_ne!(*n_workers, 0);
-                hosts.push(Host {
-                    address: *address,
-                    workers: total_workers..total_workers + *n_workers,
-                    _private: (),
-                });
-                total_workers += *n_workers;
-            }
-            Ok(Layout::Multihost {
-                hosts,
-                local_host_idx,
-            })
-        }
-    }
-
-    /// Returns the range of IDs for the workers on the local machine.
-    pub fn local_workers(&self) -> Range<usize> {
-        match self {
-            Self::Solo { n_workers } => 0..*n_workers,
-            Self::Multihost {
-                hosts,
-                local_host_idx,
-                ..
-            } => hosts[*local_host_idx].workers.clone(),
-        }
-    }
-
-    /// Returns an iterator over `Host`s in this layout other than this one.  If
-    /// this is a single-host layout, this will be an empty iterator.
-    pub fn other_hosts(&self) -> impl Iterator<Item = &Host> {
-        match self {
-            Self::Solo { .. } => Either::Left(empty()),
-            Self::Multihost {
-                hosts,
-                local_host_idx,
-            } => Either::Right(
-                hosts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, host)| (i != *local_host_idx).then_some(host)),
-            ),
-        }
-    }
-
-    /// Returns an iterator across the ranges of workers on all the hosts in
-    /// this layout.  A single-host layout will have a single range with all the
-    /// workers, a two-host layout will have two ranges, and so on.
-    pub fn all_hosts(&self) -> impl Iterator<Item = Range<usize>> {
-        match self {
-            Self::Solo { n_workers } => Either::Left(std::iter::once(0..*n_workers)),
-            Self::Multihost { hosts, .. } => {
-                Either::Right(hosts.iter().map(|host| host.workers.clone()))
-            }
-        }
-    }
-
-    /// Returns the network address for the current machine, or `None` if this
-    /// is a solo layout.
-    pub fn local_address(&self) -> Option<SocketAddr> {
-        match self {
-            Self::Solo { .. } => None,
-            Self::Multihost {
-                hosts,
-                local_host_idx,
-                ..
-            } => Some(hosts[*local_host_idx].address),
-        }
-    }
-
-    /// Returns the total number of worker threads in this layout.
-    pub fn n_workers(&self) -> usize {
-        match self {
-            Self::Solo { n_workers } => *n_workers,
-            Self::Multihost { hosts, .. } => hosts.iter().map(|host| host.workers.len()).sum(),
-        }
-    }
-
-    pub fn is_multihost(&self) -> bool {
-        matches!(self, Self::Multihost { .. })
-    }
-
-    pub fn is_solo(&self) -> bool {
-        matches!(self, Self::Solo { .. })
-    }
-
-    pub fn n_hosts(&self) -> usize {
-        match self {
-            Layout::Solo { .. } => 1,
-            Layout::Multihost { hosts, .. } => hosts.len(),
-        }
-    }
-
-    pub fn local_host_idx(&self) -> usize {
-        match self {
-            Layout::Solo { .. } => 0,
-            Layout::Multihost { local_host_idx, .. } => *local_host_idx,
-        }
-    }
-
-    /// Returns the host index corresponding to the given `worker_idx`.
-    pub fn worker_idx_to_host_idx(&self, worker_idx: usize) -> Option<usize> {
-        self.all_hosts()
-            .position(|workers| workers.contains(&worker_idx))
-    }
-
-    /// Returns [`HostInfo`] for this host when running in multihost mode,
-    /// or `None` for solo pipelines.
-    ///
-    /// [`HostInfo`]: feldera_types::checkpoint::HostInfo
-    pub fn host_info(&self) -> Option<feldera_types::checkpoint::HostInfo> {
-        match self {
-            Layout::Solo { .. } => None,
-            Layout::Multihost {
-                hosts,
-                local_host_idx,
-            } => Some(feldera_types::checkpoint::HostInfo {
-                host_idx: *local_host_idx,
-                n_hosts: hosts.len(),
-            }),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
-pub enum LayoutError {
-    /// The socket address passed to `new_multihost()` isn't in the list of
-    /// hosts.
-    NoSuchAddress(SocketAddr),
-    /// The list of socket addresses passed to `new_multihost()` contains a
-    /// duplicate.
-    DuplicateAddress(SocketAddr),
-}
-
-impl Display for LayoutError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
-        match self {
-            Self::NoSuchAddress(address) => write!(f, "address {address} not in list of hosts"),
-            Self::DuplicateAddress(address) => {
-                write!(f, "duplicate address {address} in list of hosts")
-            }
-        }
-    }
-}
-
-impl StdError for LayoutError {}
+pub use feldera_types::circuit::{Host, Layout, LayoutError};
 
 /// DBSP circuit execution mode.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
@@ -345,6 +117,12 @@ pub struct CircuitConfig {
     /// Used to calculate the memory pressure level.
     pub max_rss_bytes: Option<u64>,
 
+    /// Part of the process memory, in bytes, that other parts of the process
+    /// (such as DataFusion) use outside the circuit. The circuit's memory
+    /// limit is `max_rss_bytes`, or the memory available to the process if
+    /// lower, minus this amount.
+    pub reserved_memory_bytes: u64,
+
     /// Optionally, CPU numbers for pinning the worker threads.
     pub pin_cpus: Vec<usize>,
 
@@ -374,6 +152,17 @@ pub struct CircuitConfig {
     /// socket must be listening on the port indicated for this host in
     /// `layout`.
     pub exchange_listener: Option<TcpListener>,
+
+    /// Optionally, TLS for exchange.  This is relevant only if `layout` is
+    /// multihost.  If it is provided, then every host must use TLS.
+    pub exchange_tls: Option<ExchangeTls>,
+
+    /// Identifies this run of a multihost circuit.  Every host of the circuit
+    /// must have the same value.  A host accepts exchange connections only from
+    /// hosts with the same value, so that a client left over from another run,
+    /// which connects to a reused address, cannot deliver to this one.  The nil
+    /// UUID by default.
+    pub exchange_uuid: Uuid,
 }
 
 /// Returns the chunk size for splitter operators, in records.
@@ -383,6 +172,29 @@ pub struct CircuitConfig {
 /// chunk size.
 pub fn splitter_output_chunk_size() -> usize {
     Runtime::with_dev_tweaks(|d| d.splitter_chunk_size_records() as usize)
+}
+
+/// Returns how many keys a lazy input map resolves before it yields.
+///
+/// The `LazyUpsert` operator yields after scanning
+/// `lazy_input_map_keys_per_step` keys, regardless of the number of output
+/// updates it has produced.
+///
+/// # Returns
+///
+/// Keys, or the default when no runtime or no tweak sets it.
+pub fn lazy_input_map_keys_per_step() -> usize {
+    Runtime::with_dev_tweaks(|d| d.lazy_input_map_keys_per_step() as usize)
+}
+
+/// Returns the minimum size of the key blocks in the accumulator used by the lazy
+/// upsert operator.
+///
+/// # Returns
+///
+/// Bytes, or the default when no runtime or no tweak sets it.
+pub fn lazy_input_map_key_block_bytes() -> usize {
+    Runtime::with_dev_tweaks(|d| d.lazy_input_map_key_block_bytes() as usize)
 }
 
 /// Returns the number of records to preallocate in the first iteration of loops
@@ -449,28 +261,29 @@ pub fn max_level0_batch_size_records() -> usize {
     max_level0_batch_size_records
 }
 
-/// Minimum number of batches an accumulator's spine merges at once above
-/// level 1; zero means the built-in minimum.
+/// Merge threshold of an accumulator's spine: how many batches each level
+/// above level 1 waits for before it merges them; zero means the built-in
+/// minimum.
 ///
-/// Configurable via `dev_tweaks.min_accumulator_merge_batches`.
-pub fn min_accumulator_merge_batches() -> usize {
-    static WARNED: Once = Once::new();
-    checked_min_merge_batches(
-        Runtime::with_dev_tweaks(|d| d.min_accumulator_merge_batches()),
-        "min_accumulator_merge_batches",
+/// Configurable via `dev_tweaks.accumulator_merge_threshold_batches`.
+pub fn accumulator_merge_threshold_batches() -> usize {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    checked_merge_threshold_batches(
+        Runtime::with_dev_tweaks(|d| d.accumulator_merge_threshold_batches()),
+        "accumulator_merge_threshold_batches",
         &WARNED,
     )
 }
 
-/// Minimum number of batches an integral's spine merges at once above level
-/// 1; zero means the built-in minimum.
+/// Merge threshold of an integral's spine: how many batches each level above
+/// level 1 waits for before it merges them; zero means the built-in minimum.
 ///
-/// Configurable via `dev_tweaks.min_integral_merge_batches`.
-pub fn min_integral_merge_batches() -> usize {
-    static WARNED: Once = Once::new();
-    checked_min_merge_batches(
-        Runtime::with_dev_tweaks(|d| d.min_integral_merge_batches()),
-        "min_integral_merge_batches",
+/// Configurable via `dev_tweaks.integral_merge_threshold_batches`.
+pub fn integral_merge_threshold_batches() -> usize {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    checked_merge_threshold_batches(
+        Runtime::with_dev_tweaks(|d| d.integral_merge_threshold_batches()),
+        "integral_merge_threshold_batches",
         &WARNED,
     )
 }
@@ -478,19 +291,43 @@ pub fn min_integral_merge_batches() -> usize {
 /// Clamps a value that slipped past `DevTweaks::validate`, warning once per
 /// setting.  This function runs on worker threads, where a panic would abort
 /// the pipeline, so it does not assert.
-fn checked_min_merge_batches(batches: u16, name: &str, warned: &Once) -> usize {
-    if batches > MAX_MIN_MERGE_BATCHES {
-        warned.call_once(|| {
-            warn!(
-                "dev_tweaks.{name} is {batches}, past the largest value accepted, {MAX_MIN_MERGE_BATCHES}; using {MAX_MIN_MERGE_BATCHES}"
-            );
-        });
+fn checked_merge_threshold_batches(batches: u16, name: &str, warned: &AtomicBool) -> usize {
+    if batches > MAX_MERGE_THRESHOLD_BATCHES && !warned.swap(true, Ordering::Relaxed) {
+        warn!(
+            "dev_tweaks.{name} is {batches}, past the largest value accepted, {MAX_MERGE_THRESHOLD_BATCHES}; using {MAX_MERGE_THRESHOLD_BATCHES}"
+        );
     }
-    usize::from(batches.min(MAX_MIN_MERGE_BATCHES))
+    usize::from(batches.min(MAX_MERGE_THRESHOLD_BATCHES))
 }
 
 pub fn negative_weight_multiplier() -> u16 {
     Runtime::with_dev_tweaks(|d| d.negative_weight_multiplier())
+}
+
+/// The share of the records at a spine's highest level with negative weights
+/// above which the level merges its batches.
+///
+/// Configurable via `dev_tweaks.top_level_negative_weight_fraction`.  A value
+/// that slipped past `DevTweaks::validate` is brought into range with a
+/// warning rather than asserted, because this runs on worker threads, where a
+/// panic aborts the pipeline.
+pub fn top_level_negative_weight_fraction() -> f64 {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let fraction = Runtime::with_dev_tweaks(|d| d.top_level_negative_weight_fraction());
+    if (0.0..=1.0).contains(&fraction) {
+        return fraction;
+    }
+    let used = if fraction.is_nan() {
+        1.0
+    } else {
+        fraction.clamp(0.0, 1.0)
+    };
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        warn!(
+            "dev_tweaks.top_level_negative_weight_fraction is {fraction}, outside 0 through 1; using {used}"
+        );
+    }
+    used
 }
 
 /// Configuration for storage in a [Runtime]-hosted circuit.
@@ -564,6 +401,7 @@ impl CircuitConfig {
         Self {
             layout: Layout::new_solo(n),
             max_rss_bytes: None,
+            reserved_memory_bytes: 0,
             pin_cpus: Vec::new(),
             mode: Mode::Ephemeral,
             step_size: StepSize::default(),
@@ -571,11 +409,18 @@ impl CircuitConfig {
             storage: None,
             dev_tweaks: DevTweaks::default(),
             exchange_listener: None,
+            exchange_tls: None,
+            exchange_uuid: Uuid::nil(),
         }
     }
 
     pub fn with_max_rss_bytes(mut self, max_rss: Option<u64>) -> Self {
         self.max_rss_bytes = max_rss;
+        self
+    }
+
+    pub fn with_reserved_memory_bytes(mut self, reserved: u64) -> Self {
+        self.reserved_memory_bytes = reserved;
         self
     }
 
@@ -619,6 +464,11 @@ impl CircuitConfig {
         self
     }
 
+    pub fn with_lazy_input_map_keys_per_step(mut self, keys: u64) -> Self {
+        self.dev_tweaks.lazy_input_map_keys_per_step = Some(keys);
+        self
+    }
+
     pub fn with_buffer_cache_strategy(mut self, strategy: BufferCacheStrategy) -> Self {
         self.dev_tweaks.buffer_cache_strategy = Some(strategy);
         self
@@ -639,7 +489,9 @@ impl CircuitConfig {
 
     #[cfg(test)]
     pub fn with_fbuf_slab_bytes_per_class(mut self, bytes_per_class: usize) -> Self {
-        self.dev_tweaks.fbuf_slab_bytes_per_class = Some(bytes_per_class);
+        self.dev_tweaks.fbuf_slab_size_per_class = Some(
+            feldera_types::size::ConfigSize::from_bytes(bytes_per_class as u64),
+        );
         self
     }
 
@@ -659,7 +511,7 @@ impl CircuitConfig {
     }
 
     #[cfg(test)]
-    pub fn with_temporary_storage(self, path: impl AsRef<Path>) -> Self {
+    pub fn with_temporary_storage(self, path: impl AsRef<std::path::Path>) -> Self {
         Self {
             storage: Some(
                 CircuitStorageConfig::for_config(
@@ -686,6 +538,16 @@ impl CircuitConfig {
 
     pub fn with_exchange_listener(mut self, exchange_listener: TcpListener) -> Self {
         self.exchange_listener = Some(exchange_listener);
+        self
+    }
+
+    pub fn with_exchange_tls(mut self, exchange_tls: Option<ExchangeTls>) -> Self {
+        self.exchange_tls = exchange_tls;
+        self
+    }
+
+    pub fn with_exchange_uuid(mut self, exchange_uuid: Uuid) -> Self {
+        self.exchange_uuid = exchange_uuid;
         self
     }
 }
@@ -872,21 +734,9 @@ impl Runtime {
                             return;
                         }
                     }
-                    Ok(Command::DumpProfile { runtime_elapsed }) => {
-                        if status_sender
-                            .send(Ok(Response::ProfileDump(
-                                profiler.dump_profile(runtime_elapsed),
-                            )))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
                     Ok(Command::RetrieveGraph) => {
-                        // This is implemented by just asking the profiler to dump the graph
-                        // without any metadata.
                         if status_sender
-                            .send(Ok(Response::ProfileDump(profiler.dump_graph())))
+                            .send(Ok(Response::Graph(profiler.dump_graph())))
                             .is_err()
                         {
                             return;
@@ -900,11 +750,8 @@ impl Runtime {
                             return;
                         }
                     }
-                    Ok(Command::Checkpoint(base)) => {
-                        let mut files = Vec::new();
-                        let response = circuit
-                            .checkpoint(&base, &mut files)
-                            .map(|_| Response::CheckpointCreated(files));
+                    Ok(Command::PrepareCheckpoint) => {
+                        let response = circuit.checkpoint().map(Response::CheckpointPrepared);
                         if status_sender.send(response).is_err() {
                             return;
                         }
@@ -972,6 +819,13 @@ impl Runtime {
                             .send(Ok(Response::CurrentBalancerPolicy(policy)))
                             .is_err()
                         {
+                            return;
+                        }
+                    }
+                    #[cfg(any(test, feature = "testing"))]
+                    Ok(Command::InjectFatalError) => {
+                        let error = DbspError::IO(std::io::Error::other("injected fatal error"));
+                        if status_sender.send(Err(error)).is_err() {
                             return;
                         }
                     }
@@ -1268,16 +1122,13 @@ enum Command {
     IsBootstrapComplete,
     CompleteBootstrap,
     EnableProfiler,
-    DumpProfile {
-        runtime_elapsed: Duration,
-    },
     /// Retrieve the circuit graph
     RetrieveGraph,
     RetrieveProfile {
         runtime_elapsed: Duration,
     },
     GetLir,
-    Checkpoint(StoragePath),
+    PrepareCheckpoint,
     Restore(StoragePath),
     SetBalancerHintsByGlobalId(Vec<(GlobalNodeId, BalancerHint)>),
     SetBalancerHints(Vec<(String, BalancerHint)>),
@@ -1308,6 +1159,57 @@ enum Command {
     /// Install the bootstrap circuit's state into the main circuit,
     /// reactivate the full main circuit, and delete the bootstrap circuit.
     CutoverBootstrapCircuit,
+    /// Test-only: every worker replies with an error that is fatal.
+    #[cfg(any(test, feature = "testing"))]
+    InjectFatalError,
+}
+
+impl Command {
+    /// Returns true if a worker's error reply to this command can leave the
+    /// workers out of step, so that the runtime must be killed.
+    ///
+    /// Returns false only for commands that do not change circuit state, so
+    /// that the circuit stays usable after an error.
+    fn error_is_fatal(&self) -> bool {
+        match self {
+            // Takes in-memory snapshots of operator state.  It writes no files
+            // and does no exchange between workers.
+            Command::PrepareCheckpoint => false,
+
+            Command::StartTransaction
+            | Command::Step
+            | Command::CommitTransaction
+            | Command::CommitProgress
+            | Command::Transaction
+            | Command::IsBootstrapComplete
+            | Command::CompleteBootstrap
+            | Command::EnableProfiler
+            | Command::RetrieveGraph
+            | Command::RetrieveProfile { .. }
+            | Command::GetLir
+            | Command::Restore(_)
+            | Command::SetBalancerHintsByGlobalId(_)
+            | Command::SetBalancerHints(_)
+            | Command::GetCurrentBalancerPolicies
+            | Command::GetCurrentBalancerPolicy(_)
+            | Command::Rebalance
+            | Command::SetAutoRebalance(_)
+            | Command::StartCompaction
+            | Command::IsCompactionComplete
+            | Command::CreateBootstrapCircuit(_)
+            | Command::StartBootstrapTransaction
+            | Command::CommitBootstrapTransaction
+            | Command::StepBootstrapCircuit
+            | Command::BootstrapCommitProgress
+            | Command::DestroyBootstrapCircuit
+            | Command::RestoreConcurrent(_)
+            | Command::SyncBootstrapCircuit
+            | Command::CutoverBootstrapCircuit => true,
+
+            #[cfg(any(test, feature = "testing"))]
+            Command::InjectFatalError => true,
+        }
+    }
 }
 
 impl Debug for Command {
@@ -1322,16 +1224,12 @@ impl Debug for Command {
             Command::CompleteBootstrap => write!(f, "CompleteBootstrap"),
             Command::EnableProfiler => write!(f, "EnableProfiler"),
             Command::RetrieveGraph => write!(f, "RetrieveGraph"),
-            Command::DumpProfile { runtime_elapsed } => f
-                .debug_struct("DumpProfile")
-                .field("runtime_elapsed", runtime_elapsed)
-                .finish(),
             Command::RetrieveProfile { runtime_elapsed } => f
                 .debug_struct("RetrieveProfile")
                 .field("runtime_elapsed", runtime_elapsed)
                 .finish(),
             Command::GetLir => write!(f, "GetLir"),
-            Command::Checkpoint(path) => f.debug_tuple("Checkpoint").field(path).finish(),
+            Command::PrepareCheckpoint => write!(f, "PrepareCheckpoint"),
             Command::Restore(path) => f.debug_tuple("Restore").field(path).finish(),
             Command::SetBalancerHintsByGlobalId(hints) => f
                 .debug_tuple("SetBalancerHintsByGlobalId")
@@ -1365,6 +1263,8 @@ impl Debug for Command {
             }
             Command::SyncBootstrapCircuit => write!(f, "SyncBootstrapCircuit"),
             Command::CutoverBootstrapCircuit => write!(f, "CutoverBootstrapCircuit"),
+            #[cfg(any(test, feature = "testing"))]
+            Command::InjectFatalError => write!(f, "InjectFatalError"),
         }
     }
 }
@@ -1376,9 +1276,9 @@ enum Response {
     BootstrapComplete(bool),
     IsCompactionComplete(bool),
     CommitProgress(CommitProgress),
-    ProfileDump(Graph),
+    Graph(Graph),
     Profile(WorkerProfile),
-    CheckpointCreated(Vec<Arc<dyn FileCommitter>>),
+    CheckpointPrepared(Vec<Box<dyn OperatorCheckpoint>>),
     CheckpointRestored(Option<BootstrapInfo>),
     ConcurrentRestore(ConcurrentRestoreOutcome),
     Lir(LirCircuit),
@@ -1390,9 +1290,6 @@ enum Response {
 /// A handle to control the execution of a circuit in a multithreaded runtime.
 #[derive(Debug)]
 pub struct DBSPHandle {
-    /// Time when the handle was created.
-    start_time: Instant,
-
     /// Time elapsed while the circuit is executing a step, multiplied by the
     /// number of foreground and background threads.
     runtime_elapsed: Duration,
@@ -1417,6 +1314,11 @@ pub struct DBSPHandle {
 
     /// Information about operators that participate in bootstrapping the new parts of the circuit.
     bootstrap_info: Option<BootstrapInfo>,
+
+    /// What the most recent restore from a checkpoint read, for
+    /// [`Self::restored_batch_versions`].  It has no entries if the circuit did
+    /// not start from a checkpoint.
+    restored_batch_versions: RestoredBatchVersions,
 
     /// The bootstrap circuit's lifecycle state (see
     /// [`Self::create_bootstrap_circuit`]).
@@ -1480,6 +1382,41 @@ impl WorkersCommitProgress {
     }
 }
 
+/// Describes `versions`, the batches restored from a checkpoint, for the log.
+///
+/// # Arguments
+///
+/// * `versions` - the number of batches, indexed by the runtime version that
+///   wrote them.
+/// * `current` - the version of this runtime, if known.
+///
+/// # Returns
+///
+/// One line, or `None` if no batches were restored.
+fn summarize_batch_versions(
+    versions: &RestoredBatchVersions,
+    current: Option<&str>,
+) -> Option<String> {
+    let total: usize = versions.values().sum();
+    if total == 0 {
+        return None;
+    }
+    let counts = versions
+        .iter()
+        .map(|(version, count)| match version.as_deref() {
+            None => format!("{count} by an unknown version"),
+            Some(version) if Some(version) == current => {
+                format!("{count} by {version} (this version)")
+            }
+            Some(version) => format!("{count} by {version}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "restored {total} batches from the checkpoint, written by runtime versions: {counts}"
+    ))
+}
+
 impl DBSPHandle {
     fn new(
         backend: Option<Arc<dyn StorageBackend>>,
@@ -1505,7 +1442,6 @@ impl DBSPHandle {
             .transpose()?
             .map(|checkpointer| Arc::new(Mutex::new(checkpointer)));
         Ok(Self {
-            start_time: Instant::now(),
             runtime: Some(runtime),
             command_senders,
             status_receivers,
@@ -1513,6 +1449,7 @@ impl DBSPHandle {
             fingerprint,
             runtime_elapsed: Duration::ZERO,
             bootstrap_info: None,
+            restored_batch_versions: RestoredBatchVersions::new(),
             bootstrap_circuit_state: BootstrapCircuitState::None,
             concurrent_bootstrap_info: None,
             concurrent_bootstrap_phase: None,
@@ -1523,6 +1460,15 @@ impl DBSPHandle {
 
     pub fn runtime(&self) -> &Runtime {
         self.runtime.as_ref().unwrap().runtime()
+    }
+
+    /// Returns the number of batches that the most recent restore from a
+    /// checkpoint read, indexed by the runtime version that wrote them.
+    ///
+    /// The result has no entries if the circuit did not start from a
+    /// checkpoint.
+    pub fn restored_batch_versions(&self) -> &RestoredBatchVersions {
+        &self.restored_batch_versions
     }
 
     fn kill_inner(&mut self) -> ThreadResult<()> {
@@ -1573,11 +1519,14 @@ impl DBSPHandle {
         // Use `Select` to wait for responses from all workers simultaneously.
         // This way if one of the workers panics, leaving other workers waiting
         // for it in exchange operators, we won't deadlock waiting for these
-        // workers.
+        // workers.  The panic receiver covers a worker that never replies
+        // because it is blocked on a background thread that panicked.
+        let panic_receiver = self.runtime.as_ref().unwrap().panic_receiver();
         let mut select = Select::new();
         for receiver in self.status_receivers.iter() {
             select.recv(receiver);
         }
+        let panic_index = select.recv(&panic_receiver);
 
         fn handle_panic(this: &mut DBSPHandle) -> Result<(), DbspError> {
             // Retrieve panic info before killing the circuit.
@@ -1587,16 +1536,26 @@ impl DBSPHandle {
             Err(DbspError::Runtime(RuntimeError::WorkerPanic { panic_info }))
         }
 
-        // Receive responses.
+        // Receive responses.  After a non-fatal error, keep receiving, so that
+        // no stale reply is left for the next command.
+        let mut error = None;
         for _ in 0..self.status_receivers.len() {
             let ready = select.select();
             let worker = ready.index();
+            // A panic may preempt pending replies; the command fails either way.
+            if worker == panic_index {
+                let _ = ready.recv(&panic_receiver);
+                return handle_panic(self);
+            }
 
             match ready.recv(&self.status_receivers[worker]) {
                 Err(_) => return handle_panic(self),
-                Ok(Err(e)) => {
+                Ok(Err(e)) if command.error_is_fatal() => {
                     let _ = self.kill_inner();
                     return Err(e);
+                }
+                Ok(Err(e)) => {
+                    error.get_or_insert(e);
                 }
                 Ok(Ok(resp)) => handler(worker, resp),
             }
@@ -1605,7 +1564,7 @@ impl DBSPHandle {
             return handle_panic(self);
         }
 
-        Ok(())
+        error.map_or(Ok(()), Err)
     }
 
     fn unicast_command(&mut self, worker: usize, command: Command) -> Result<Response, DbspError> {
@@ -1614,7 +1573,8 @@ impl DBSPHandle {
         }
 
         // Send command.
-        if self.command_senders[worker].send(command.clone()).is_err() {
+        let error_is_fatal = command.error_is_fatal();
+        if self.command_senders[worker].send(command).is_err() {
             let panic_info = self.collect_panic_info().unwrap_or_default();
 
             // Worker thread panicked. Exit without waiting for all workers to exit
@@ -1624,12 +1584,24 @@ impl DBSPHandle {
         }
         self.runtime.as_ref().unwrap().unpark_worker(worker);
 
-        let reply = match self.status_receivers[worker].recv() {
+        // The worker never replies if it is blocked on a background thread
+        // that panicked.
+        let panic_receiver = self.runtime.as_ref().unwrap().panic_receiver();
+        let mut select = Select::new();
+        let reply_index = select.recv(&self.status_receivers[worker]);
+        select.recv(&panic_receiver);
+        let ready = select.select();
+        if ready.index() != reply_index {
+            let _ = ready.recv(&panic_receiver);
+            return handle_panic(self);
+        }
+        let reply = match ready.recv(&self.status_receivers[worker]) {
             Err(_) => return handle_panic(self),
-            Ok(Err(e)) => {
+            Ok(Err(e)) if error_is_fatal => {
                 let _ = self.kill_inner();
                 return Err(e);
             }
+            Ok(Err(e)) => return Err(e),
             Ok(Ok(resp)) => resp,
         };
 
@@ -1901,12 +1873,14 @@ impl DBSPHandle {
         // outcome (divergence is unrecoverable, as in
         // `collect_restore_info`).
         let mut worker_outcomes = BTreeMap::<usize, ConcurrentRestoreOutcome>::new();
+        take_restored_batch_versions(self.runtime());
         self.broadcast_command(Command::RestoreConcurrent(base.clone()), |worker, resp| {
             let Response::ConcurrentRestore(outcome) = resp else {
                 panic!("Expected concurrent restore response, got {resp:?}");
             };
             worker_outcomes.insert(worker, outcome);
         })?;
+        self.report_restored_batches();
         for i in 1..worker_outcomes.len() {
             if worker_outcomes[&i] != worker_outcomes[&0] {
                 let _ = self.kill_inner();
@@ -1938,7 +1912,7 @@ impl DBSPHandle {
                     "Concurrent bootstrap not possible ({reason}); falling back to a \
                      non-concurrent bootstrap"
                 );
-                self.bootstrap_info = info.clone();
+                self.bootstrap_info.clone_from(&info);
                 return Ok(ConcurrentRestoreOutcome::FellBack { reason, info });
             }
             ConcurrentRestoreOutcome::Concurrent(info) => info,
@@ -1948,6 +1922,9 @@ impl DBSPHandle {
             Command::CreateBootstrapCircuit(Some(base)),
             "bootstrap-circuit restore",
         )?;
+        // The bootstrap circuit read the same checkpoint as the main circuit,
+        // which already reported it.
+        take_restored_batch_versions(self.runtime());
         // The workers hold bootstrap circuits from this point on; the only
         // non-fatal failure below is the cross-copy comparison, after which
         // the caller can clean up with `destroy_bootstrap_circuit`.
@@ -2261,8 +2238,10 @@ impl DBSPHandle {
     ///
     /// If the circuit needs bootstrapping new operators, put it in the bootstrap mode.
     fn send_restore(&mut self, base: StoragePath) -> Result<(), DbspError> {
+        take_restored_batch_versions(self.runtime());
         self.bootstrap_info =
             self.collect_restore_info(Command::Restore(base), "restart from a checkpoint")?;
+        self.report_restored_batches();
 
         if let Some(bootstrap_info) = &self.bootstrap_info {
             info!(
@@ -2271,6 +2250,21 @@ impl DBSPHandle {
         }
 
         Ok(())
+    }
+
+    /// Collects and logs the batches that the main circuit's restore from a
+    /// checkpoint just read.
+    ///
+    /// The caller discards the count with [`take_restored_batch_versions`]
+    /// before the restore, so that the count covers only that restore.
+    fn report_restored_batches(&mut self) {
+        self.restored_batch_versions = take_restored_batch_versions(self.runtime());
+        if let Some(summary) = summarize_batch_versions(
+            &self.restored_batch_versions,
+            RuntimeVersion::current().get().as_deref(),
+        ) {
+            info!("{summary}");
+        }
     }
 
     /// Notifies workers to exit the replay phase and start normal operation
@@ -2300,15 +2294,15 @@ impl DBSPHandle {
         self.checkpointer()?.lock().unwrap().list_checkpoints()
     }
 
-    /// Remove the oldest checkpoint from the list.
-    /// - Prevents removing checkpoints whose UUID is in `except`.
+    /// Removes the checkpoints that the pipeline no longer needs after it
+    /// writes a checkpoint, except those whose UUID is in `except`.  See
+    /// [Checkpointer::gc_checkpoint].
     ///
-    /// # Returns
-    /// - Uuid of the removed checkpoints, if any were removed.
-    /// - An empty set if there were no checkpoints to remove.
+    /// Returns the UUIDs of the removed checkpoints.
     pub fn gc_checkpoint(
         &mut self,
         except: HashSet<uuid::Uuid>,
+        multihost: bool,
     ) -> Result<HashSet<uuid::Uuid>, DbspError> {
         // Make sure we don't GC during concurrent bootstrapping. The bootstrapping
         // circuit may hold on to batches no longer used by the primary circuit.
@@ -2316,53 +2310,40 @@ impl DBSPHandle {
             &[BootstrapCircuitState::None],
             "garbage-collect checkpoints",
         )?;
-        self.checkpointer()?.lock().unwrap().gc_checkpoint(except)
+        self.checkpointer()?
+            .lock()
+            .unwrap()
+            .gc_checkpoint(except, multihost)
+    }
+
+    /// Removes the checkpoints that are older than `uuid`, except those whose
+    /// UUID is in `except`.  See [Checkpointer::gc_checkpoints_before].
+    ///
+    /// Returns the UUIDs of the removed checkpoints.
+    pub fn gc_checkpoints_before(
+        &mut self,
+        except: HashSet<uuid::Uuid>,
+        uuid: uuid::Uuid,
+    ) -> Result<HashSet<uuid::Uuid>, DbspError> {
+        // See `gc_checkpoint`.
+        self.check_bootstrap_circuit_state(
+            &[BootstrapCircuitState::None],
+            "garbage-collect checkpoints",
+        )?;
+        self.checkpointer()?
+            .lock()
+            .unwrap()
+            .gc_checkpoints_before(except, uuid)
     }
 
     /// Enable CPU profiler.
     ///
     /// Enable recording of CPU usage info.  When CPU profiling is enabled,
-    /// [`Self::dump_profile`] outputs CPU usage info along with memory
+    /// [`Self::retrieve_profile`] returns CPU usage info along with memory
     /// usage and other circuit metadata.  CPU profiling introduces small
     /// runtime overhead.
     pub fn enable_cpu_profiler(&mut self) -> Result<(), DbspError> {
         self.broadcast_command(Command::EnableProfiler, |_, _| {})
-    }
-
-    /// Dump profiling information to the specified directory.
-    ///
-    /// Creates `dir_path` if it doesn't exist.  For each worker thread, creates
-    /// `dir_path/<timestamp>/<worker>.dot` file containing worker profile in
-    /// the graphviz format.  If CPU profiling was enabled (see
-    /// [`Self::enable_cpu_profiler`]), the profile will contain both CPU and
-    /// memory usage information; otherwise only memory usage details are
-    /// reported.
-    pub fn dump_profile<P: AsRef<Path>>(&mut self, dir_path: P) -> Result<PathBuf, DbspError> {
-        Ok(self.graph_profile()?.dump(dir_path)?)
-    }
-
-    /// Returns an array of worker profiles in graphviz `.dot` format.  Each
-    /// array element corresponds to the profile of the corresponding worker.
-    /// If CPU profiling was enabled (see [`Self::enable_cpu_profiler`]), the
-    /// profile will contain both CPU and memory usage information; otherwise
-    /// only memory usage details are reported.
-    pub fn graph_profile(&mut self) -> Result<GraphProfile, DbspError> {
-        let mut worker_graphs = vec![Default::default(); self.status_receivers.len()];
-        self.broadcast_command(
-            Command::DumpProfile {
-                runtime_elapsed: self.runtime_elapsed(),
-            },
-            |worker, resp| {
-                if let Response::ProfileDump(prof) = resp {
-                    worker_graphs[worker] = prof;
-                }
-            },
-        )?;
-        Ok(GraphProfile {
-            elapsed_time: self.start_time.elapsed(),
-            worker_offset: self.runtime().layout().local_workers().start,
-            worker_graphs,
-        })
     }
 
     pub fn retrieve_profile(&mut self) -> Result<DbspProfile, DbspError> {
@@ -2382,12 +2363,15 @@ impl DBSPHandle {
 
         self.broadcast_command(Command::RetrieveGraph, |worker, resp| {
             // They are all identical, but the command returns one per worker.
-            if let Response::ProfileDump(graph) = resp {
+            if let Response::Graph(graph) = resp {
                 graphs[worker] = graph;
             }
         })?;
 
-        Ok(DbspProfile::new(profiles, graphs.pop()))
+        Ok(DbspProfile {
+            hosts: vec![HostProfile::local(self.runtime().layout())],
+            ..DbspProfile::new(profiles, graphs.pop())
+        })
     }
 
     pub fn lir(&mut self) -> Result<LirCircuit, DbspError> {
@@ -2552,6 +2536,14 @@ impl DBSPHandle {
         Ok(())
     }
 
+    /// Test-only: makes every worker fail a command with an error that is
+    /// fatal, so that the runtime is killed from the calling thread, as it is
+    /// for a real fatal error.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn inject_fatal_error(&mut self) -> Result<(), DbspError> {
+        self.broadcast_command(Command::InjectFatalError, |_, _| {})
+    }
+
     pub fn start_compaction(&mut self) -> Result<(), DbspError> {
         self.broadcast_command(Command::StartCompaction, |_, _| {})?;
         Ok(())
@@ -2702,20 +2694,18 @@ impl<'a> CheckpointBuilder<'a> {
         // directories during the first checkpoint commit on fresh storage.
         checkpointer.lock().unwrap().ensure_catalog_exists()?;
 
-        let uuid = Uuid::now_v7();
-        let checkpoint_dir = Checkpointer::checkpoint_dir(uuid);
-        let mut readers = Vec::new();
+        let mut worker_checkpoints = Vec::new();
         self.handle
-            .broadcast_command(Command::Checkpoint(checkpoint_dir), |_worker, resp| {
-                let Response::CheckpointCreated(r) = resp else {
+            .broadcast_command(Command::PrepareCheckpoint, |_worker, resp| {
+                let Response::CheckpointPrepared(r) = resp else {
                     panic!("Expected checkpoint response, got {resp:?}");
                 };
-                readers.push(r);
+                worker_checkpoints.push(r);
             })?;
         Ok(CheckpointCommitter {
+            runtime: self.handle.runtime().clone(),
             checkpointer,
-            readers,
-            uuid,
+            worker_checkpoints,
             fingerprint: self.handle.fingerprint,
             name: self.name,
             steps: self.steps,
@@ -2724,18 +2714,27 @@ impl<'a> CheckpointBuilder<'a> {
     }
 }
 
+/// Size of the private buffer cache of each thread that writes a checkpoint.
+///
+/// A size of 0 is not a good choice because writing a batch file does read back
+/// the file trailer when it transforms itself into a reader in `into_reader`.
+const CHECKPOINT_THREAD_CACHE_BYTES: usize = 64 * 1024;
+
+/// Time between log messages about the progress of a slow checkpoint commit.
+const CHECKPOINT_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+
 /// First phase of checkpoint commit.
 ///
-/// The first phase commits all operator data for the checkpoint and writes
-/// everything the checkpoint owns into its directory.  It does not update the
-/// checkpoint catalog, so the checkpoint is not yet visible.  This gives the
-/// client a chance to wait for output connectors to complete the output
-/// corresponding to the checkpoint, and to write its own state into the
-/// checkpoint directory, before publication in the second phase.
+/// The first phase writes all the data for the checkpoint into its directory.
+/// It does not update the checkpoint catalog, so the checkpoint is not yet
+/// visible.  This gives the client a chance to wait for output connectors to
+/// complete the output corresponding to the checkpoint, and to write its own
+/// state into the checkpoint directory, before publication in the second phase.
 pub struct CheckpointCommitter {
+    runtime: Runtime,
     checkpointer: Arc<Mutex<Checkpointer>>,
-    uuid: Uuid,
-    readers: Vec<Vec<Arc<dyn FileCommitter>>>,
+    /// For each worker, the checkpoints of its operators.
+    worker_checkpoints: Vec<Vec<Box<dyn OperatorCheckpoint>>>,
     fingerprint: u64,
     name: Option<String>,
     steps: Option<u64>,
@@ -2745,25 +2744,126 @@ pub struct CheckpointCommitter {
 impl CheckpointCommitter {
     /// Executes the first phase of checkpoint commit.
     ///
-    /// Committing a checkpoint ensures that its data is on stable storage.  It
-    /// can run in the background while the circuit processes more steps.
+    /// Committing a checkpoint writes its data and ensures that it is on stable
+    /// storage.  It can run in the background while the circuit processes more
+    /// steps.
     ///
     /// This method commits the checkpoint and returns an object that carries
     /// the checkpoint's metadata and publishes it.  In between, the client can
     /// wait for output connectors to complete writing the output corresponding
     /// to the checkpoint.
     pub fn commit(self) -> Result<CheckpointPublisher, DbspError> {
-        // One call for every worker's files, so the backend can sync them
-        // together. Committing them one at a time here would keep a single
-        // fsync in flight across the whole checkpoint.
-        let files: Vec<_> = self.readers.into_iter().flatten().collect();
+        let uuid = Uuid::now_v7();
+
+        // Spawn threads to write out all the operators' checkpoints, and then
+        // wait for all of them.
+        //
+        // We used to populate the spine batches that we write to disk back into
+        // the spines, so that any batches that are in memory before the
+        // checkpoint are on storage afterward.  We don't do that anymore (it
+        // would be difficult since we're not keeping the spines from doing
+        // further merges while we write).  It's probably at least as valid to
+        // do it this way; the batches that were spilled to disk were the
+        // smallest ones in the spines and are ordinarily due to be merged soon
+        // anyhow.
+        //
+        // We wait for all of them even if one of them fails so that we don't
+        // leave any zombies.
+        //
+        // While we wait, log the progress of a slow commit.  Each thread holds
+        // a clone of `done_sender`, so `done_receiver` disconnects when all of
+        // the threads exit.
+        let start = Instant::now();
+        let written_before = WRITE_BLOCKS_BYTES.sum();
+        let total_operators = self.worker_checkpoints.iter().map(Vec::len).sum();
+        let mut progress =
+            CommitProgressLog::new_at(uuid, start, CHECKPOINT_PROGRESS_INTERVAL, total_operators);
+        let operators_done = Arc::new(AtomicUsize::new(0));
+        let (done_sender, done_receiver) = bounded::<()>(0);
+        let handles = self
+            .worker_checkpoints
+            .into_iter()
+            .enumerate()
+            .map(|(index, operators)| {
+                let runtime = self.runtime.clone();
+                let operators_done = operators_done.clone();
+                let done_sender = done_sender.clone();
+                std::thread::Builder::new()
+                    .name(format!("dbsp-commit-{index}"))
+                    .spawn(move || {
+                        let _done_sender = done_sender;
+                        // This thread doesn't run in the context of a dbsp
+                        // foreground or background thread, which means it would
+                        // by default use, and pollute, the shared auxiliary
+                        // buffer cache.  Use a small private cache instead.
+                        let _guard = runtime
+                            .enter()
+                            .with_private_cache(CHECKPOINT_THREAD_CACHE_BYTES);
+                        let checkpoint_dir = Checkpointer::checkpoint_dir(uuid);
+                        let mut committers = Vec::new();
+                        for operator in operators {
+                            committers.extend(operator.write(&checkpoint_dir)?);
+                            operators_done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok::<_, DbspError>(committers)
+                    })
+                    .expect("should be able to start checkpoint thread")
+            })
+            .collect_vec();
+        drop(done_sender);
+        while let Err(RecvTimeoutError::Timeout) =
+            done_receiver.recv_deadline(progress.next_report())
+        {
+            if let Some(message) = progress.check_at(
+                Instant::now(),
+                operators_done.load(Ordering::Relaxed),
+                WRITE_BLOCKS_BYTES.sum().saturating_sub(written_before),
+            ) {
+                info!("{message}");
+            }
+        }
+        let commit_thread_results = handles
+            .into_iter()
+            .map(|handle| handle.join())
+            .collect_vec();
+        if let Some(message) = progress.finish_at(
+            Instant::now(),
+            WRITE_BLOCKS_BYTES.sum().saturating_sub(written_before),
+        ) {
+            info!("{message}");
+        }
+
+        // Check for errors, then get the FileCommitters out of them.
+        let file_committers = commit_thread_results
+            .into_iter()
+            .map(|result| {
+                result.unwrap_or_else(|error| {
+                    #[allow(clippy::manual_map)]
+                    let message = if let Some(v) = error.downcast_ref::<String>() {
+                        Some(v.clone())
+                    } else if let Some(v) = error.downcast_ref::<&str>() {
+                        Some(v.to_string())
+                    } else {
+                        None
+                    };
+
+                    Err(DbspError::Runtime(RuntimeError::CheckpointPanic(message)))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect_vec();
+
+        // Commit the FileCommitters.
+        //
         // Clone the backend rather than holding the checkpointer lock across
-        // the syncs, which are the slowest part of making a checkpoint.
+        // the syncs.
         let backend = self.checkpointer.lock().unwrap().backend().clone();
-        backend.commit_all(&files)?;
+        backend.commit_all(&file_committers)?;
 
         let metadata = self.checkpointer.lock().unwrap().commit(
-            self.uuid,
+            uuid,
             self.fingerprint,
             self.name,
             self.steps,
@@ -2813,21 +2913,28 @@ impl CheckpointPublisher {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use feldera_types::size::ConfigSize;
     use std::fs::{File, create_dir_all};
     use std::io;
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use std::{fs, vec};
 
-    use super::CircuitStorageConfig;
+    use super::{CHECKPOINT_THREAD_CACHE_BYTES, CheckpointPublisher, CircuitStorageConfig};
+    use crate::algebra::OrdZSet as DynOrdZSet;
     use crate::circuit::CircuitConfig;
-    use crate::circuit::checkpointer::Checkpointer;
-    use crate::circuit::runtime::TOKIO_WORKER_INDEX;
+    use crate::circuit::checkpointer::{Checkpointer, RestoredBatchVersions};
+    use crate::circuit::operator_traits::OperatorCheckpoint;
+    use crate::circuit::runtime::{AUXILIARY_CACHE, TOKIO_WORKER_INDEX, current_thread_type};
     use crate::dynamic::{ClonableTrait, DowncastTrait, DynData, Erase};
     use crate::operator::Generator;
     use crate::operator::TraceBound;
     use crate::storage::backend::StorageError;
-    use crate::trace::BatchReaderFactories;
+    use crate::storage::buffer_cache::BufferCache;
+    use crate::storage::file::RuntimeVersion;
+    use crate::trace::{BatchReaderFactories, Filter, Spine, Trace, TraceRole};
+    use crate::typed_batch::Batch as _;
     use crate::utils::Tup2;
     use crate::{
         Circuit, DBSPHandle, Error as DbspError, IndexedZSetHandle, InputHandle, OrdZSet,
@@ -2835,7 +2942,9 @@ pub(crate) mod tests {
     };
     use anyhow::anyhow;
     use feldera_buffer_cache::ThreadType;
+    use feldera_storage::{FileCommitter, StoragePath};
     use feldera_types::config::{StorageCacheConfig, StorageConfig, StorageOptions};
+    use smallvec::SmallVec;
     use tempfile::tempdir;
     use uuid::Uuid;
 
@@ -3008,6 +3117,54 @@ pub(crate) mod tests {
         }
     }
 
+    /// A background panic must fail a later `unicast_command`, not just the
+    /// command that was waiting when it happened.
+    #[test]
+    fn test_unicast_command_after_background_panic() {
+        let (panic_tx, panic_rx) = std::sync::mpsc::channel();
+        let (mut handle, _) = Runtime::init_circuit(1, move |circuit| {
+            let (_stream, _input_handle) = circuit.add_input_map::<u64, u64, i64, _>(|v, u| {
+                *v = ((*v as i64) + *u) as u64;
+            });
+            if Runtime::worker_index() == 0 {
+                let runtime = Runtime::runtime().unwrap();
+                let panic_tx = panic_tx.clone();
+                runtime.tokio_merger_runtime().unwrap().spawn(async move {
+                    TOKIO_WORKER_INDEX
+                        .scope(0, async move {
+                            let _ =
+                                std::panic::catch_unwind(|| panic!("injected background panic"));
+                            let _ = panic_tx.send(());
+                        })
+                        .await;
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        panic_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed out waiting for panic task to complete");
+
+        // Call on another thread, so that a hang fails the test instead of
+        // stalling it forever.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle.get_current_balancer_policies());
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("unicast_command hung after a background panic");
+        assert!(
+            matches!(
+                result,
+                Err(DbspError::Runtime(RuntimeError::WorkerPanic { .. }))
+            ),
+            "expected WorkerPanic, got {result:?}"
+        );
+    }
+
     /// Check that a panic in the tokio merger runtime is propagated to the client.
     #[test]
     fn test_panic_in_tokio_merger_runtime() {
@@ -3057,6 +3214,71 @@ pub(crate) mod tests {
         } else {
             panic!();
         }
+    }
+
+    /// A merger that panics while a worker waits for it must fail the step
+    /// instead of hanging it.
+    ///
+    /// The spine's key filter panics when a merge evaluates it, killing the
+    /// merger in the middle of a merge.  Within the same step, the worker
+    /// keeps inserting batches into the spine until backpressure blocks it on
+    /// merges that will never happen, so the worker never replies.  Only the
+    /// runtime's panic signal can end the wait.
+    #[test]
+    fn test_merger_panic_while_worker_waits_for_merges() {
+        const MERGER_PANIC: &str = "injected merger panic";
+
+        let (mut handle, _) = Runtime::init_circuit(1, |circuit| {
+            let mut spine = Spine::<DynOrdZSet<DynData>>::new(
+                &BatchReaderFactories::new::<u64, (), ZWeight>(),
+                Arc::new(String::from("merger_panic")),
+                TraceRole::Integral,
+            );
+            // Fail only on the merger's thread: a worker evaluates the filter
+            // too, when it spills a batch to storage.
+            spine.retain_keys(Filter::new(Box::new(|_key: &DynData| {
+                if current_thread_type() == Some(ThreadType::Background) {
+                    panic!("{MERGER_PANIC}");
+                }
+                true
+            })));
+
+            let mut next_key = 0u64;
+            circuit.add_source(Generator::new(move || {
+                // A level-0 merge takes at most 128 batches and backpressure
+                // starts at 128 loose ones, so 1000 batches force the worker
+                // to wait for a merge.
+                for _ in 0..1000 {
+                    let batch = OrdZSet::from_keys((), vec![Tup2(next_key, 1)]);
+                    next_key += 1;
+                    // An operator would await the insertion; blocking the
+                    // thread instead withholds the reply just the same.
+                    futures::executor::block_on(spine.insert(batch.into_inner()));
+                }
+            }));
+            Ok(())
+        })
+        .unwrap();
+
+        // Step on another thread, so that a hang fails the test instead of
+        // stalling it forever.
+        let (result_sender, result_receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = result_sender.send(handle.transaction());
+        });
+        let result = result_receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the step hung on a worker waiting for a panicked merger");
+
+        let Err(DbspError::Runtime(RuntimeError::WorkerPanic { panic_info })) = result else {
+            panic!("the step should fail with the merger's panic, but returned {result:?}");
+        };
+        assert!(
+            panic_info.iter().any(|(_worker, thread_type, info)| {
+                *thread_type == ThreadType::Background && info.to_string().contains(MERGER_PANIC)
+            }),
+            "the error should report the merger's panic: {panic_info:?}"
+        );
     }
 
     /// Regression test for the deadlock in `RuntimeHandle::join` (commit 1 of
@@ -3148,9 +3370,7 @@ pub(crate) mod tests {
 
         handle.enable_cpu_profiler().unwrap();
         handle.transaction().unwrap();
-        handle
-            .dump_profile(std::env::temp_dir().join("test_kill"))
-            .unwrap();
+        handle.retrieve_profile().unwrap();
         handle.kill().unwrap();
     }
 
@@ -3181,6 +3401,67 @@ pub(crate) mod tests {
             Err(DbspError::Constructor(msg)) => assert_eq!(msg.to_string(), "constructor failed"),
             _ => panic!(),
         }
+    }
+
+    /// A failed checkpoint must return the error and leave the circuit
+    /// running.  Only worker 0 fails, so the other workers' replies must be
+    /// drained, not left for the next command.
+    #[test]
+    fn test_failed_checkpoint_keeps_circuit() {
+        use crate::circuit::Mode;
+        use crate::typed_batch::IndexedZSetReader;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let temp = tempdir().unwrap();
+        let total = Arc::new(AtomicI64::new(0));
+        let total_clone = total.clone();
+        let cconf = mkconfig_with(temp.path(), 4, 0).with_mode(Mode::Persistent);
+        let (mut dbsp, input) = Runtime::init_circuit(cconf, move |circuit| {
+            let (stream, handle) = circuit.add_input_zset::<i32>();
+            stream.set_persistent_id(Some("input"));
+            let total = total_clone.clone();
+            stream.inspect(move |batch: &OrdZSet<i32>| {
+                total.fetch_add(batch.iter().map(|(_, _, w)| w).sum(), Ordering::SeqCst);
+            });
+            if Runtime::worker_index() == 0 {
+                // No persistent id, so this operator cannot be checkpointed.
+                stream.integrate();
+            }
+            Ok(handle)
+        })
+        .unwrap();
+
+        for round in 1..=2 {
+            let err = dbsp.checkpoint().run().unwrap_err();
+            assert!(
+                matches!(err, DbspError::Storage(StorageError::NoPersistentId(_))),
+                "unexpected error {err:?}"
+            );
+
+            // Panics on a stale `CheckpointPrepared` reply.
+            dbsp.commit_progress().unwrap();
+
+            input.append(&mut vec![Tup2(round, 1), Tup2(round + 10, 1)]);
+            dbsp.transaction().unwrap();
+            assert_eq!(total.load(Ordering::SeqCst), 2 * round as i64);
+        }
+        dbsp.kill().unwrap();
+    }
+
+    /// A fatal error kills the runtime, so later commands fail.
+    #[test]
+    fn test_fatal_error_kills_circuit() {
+        let temp = tempdir().unwrap();
+        let (mut dbsp, ()) =
+            Runtime::init_circuit(mkconfig_with(temp.path(), 4, 0), |_circuit| Ok(())).unwrap();
+
+        let err = dbsp.inject_fatal_error().unwrap_err();
+        assert!(matches!(err, DbspError::IO(_)), "unexpected error {err:?}");
+        let err = dbsp.transaction().unwrap_err();
+        assert!(
+            matches!(err, DbspError::Runtime(RuntimeError::Terminated)),
+            "unexpected error {err:?}"
+        );
     }
 
     type CircuitHandle = (
@@ -3278,14 +3559,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn mkconfig(path: &Path) -> CircuitConfig {
-        CircuitConfig::with_workers(1).with_storage(Some(
+        mkconfig_with(path, 1, 0)
+    }
+
+    /// Like [mkconfig], with `workers` workers, keeping batches smaller than
+    /// `min_spill_size` in memory.  A step's output batches stay in memory
+    /// unless `min_spill_size` is 0.
+    fn mkconfig_with(path: &Path, workers: usize, min_storage_bytes: usize) -> CircuitConfig {
+        CircuitConfig::with_workers(workers).with_storage(Some(
             CircuitStorageConfig::for_config(
                 StorageConfig {
                     path: path.to_string_lossy().into_owned(),
                     cache: StorageCacheConfig::default(),
                 },
                 StorageOptions {
-                    min_storage_bytes: Some(0),
+                    min_spill_size: Some(ConfigSize::from_bytes(min_storage_bytes as u64)),
+                    min_step_spill_size: (min_storage_bytes == 0).then_some(ConfigSize::ZERO),
                     ..StorageOptions::default()
                 },
             )
@@ -3344,6 +3633,62 @@ pub(crate) mod tests {
             let expected_zset = committed[i].clone();
             assert_eq!(expected_zset, res[0]);
         }
+    }
+
+    /// A restore counts the batches that it reads by the runtime version that
+    /// wrote them, and a circuit that does not start from a checkpoint counts
+    /// none.
+    #[test]
+    fn restore_counts_batch_versions() {
+        let _temp = tempdir().expect("Can't create temp dir for storage");
+        let (mut dbsp, (input_handle, _, _)) = mkcircuit(mkconfig(_temp.path())).unwrap();
+        assert!(dbsp.restored_batch_versions().is_empty());
+        let mut batch = vec![Tup2(1, Tup2(2, 1))];
+        input_handle.append(&mut batch);
+        dbsp.transaction().unwrap();
+        let cpm = dbsp.checkpoint().run().expect("commit failed");
+        let n_batches = dbsp
+            .checkpointer
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .gather_batches_for_checkpoint(&cpm)
+            .expect("failed to gather batches")
+            .len();
+        assert!(n_batches > 0);
+        drop(dbsp);
+
+        let mut cconf = mkconfig(_temp.path());
+        cconf.storage.as_mut().unwrap().init_checkpoint = Some(cpm.uuid);
+        let (dbsp, _) = mkcircuit(cconf).unwrap();
+        // Other tests in this process may set the version, so expect whatever
+        // it is now.
+        let version = RuntimeVersion::current().get().map(|v| v.into_owned());
+        assert_eq!(
+            dbsp.restored_batch_versions(),
+            &RestoredBatchVersions::from([(version, n_batches)])
+        );
+    }
+
+    #[test]
+    fn summarize_batch_versions_text() {
+        assert_eq!(
+            super::summarize_batch_versions(&RestoredBatchVersions::new(), None),
+            None
+        );
+        let versions = RestoredBatchVersions::from([
+            (None, 1),
+            (Some("0.383.0".to_string()), 2),
+            (Some("0.384.0".to_string()), 3),
+        ]);
+        assert_eq!(
+            super::summarize_batch_versions(&versions, Some("0.384.0")).as_deref(),
+            Some(
+                "restored 6 batches from the checkpoint, written by runtime versions: \
+                 1 by an unknown version, 2 by 0.383.0, 3 by 0.384.0 (this version)"
+            )
+        );
     }
 
     /// Smoke test for `gather_batches_for_checkpoint`.
@@ -3411,6 +3756,232 @@ pub(crate) mod tests {
             .map(|cpm| cpm.uuid)
             .collect::<Vec<_>>();
         assert_eq!(published, vec![cpm.uuid]);
+    }
+
+    /// An operator checkpoint that panics in `write`, with a payload of each
+    /// kind that `commit` must handle.
+    #[derive(Debug)]
+    enum PanickingCheckpoint {
+        Str,
+        String,
+        NotAString,
+    }
+
+    impl OperatorCheckpoint for PanickingCheckpoint {
+        fn write(
+            self: Box<Self>,
+            _base: &StoragePath,
+        ) -> Result<SmallVec<[Arc<dyn FileCommitter>; 1]>, DbspError> {
+            match *self {
+                Self::Str => std::panic::panic_any("str payload"),
+                Self::String => std::panic::panic_any(String::from("String payload")),
+                Self::NotAString => std::panic::panic_any(42u32),
+            }
+        }
+    }
+
+    /// A panic on a thread that writes a checkpoint in the background must
+    /// come back from `commit` as an error that carries the panic message.
+    /// It must not publish the checkpoint or mark the runtime as panicked,
+    /// so the circuit keeps running and can take the next checkpoint.
+    #[test]
+    fn commit_reports_panic_while_writing_checkpoint() {
+        let _temp = tempdir().expect("Can't create temp dir for storage");
+        let cconf = mkconfig_with(_temp.path(), 2, 0);
+        let backend = cconf.storage.as_ref().unwrap().backend.clone();
+        let (mut dbsp, (input_handle, _, _)) = mkcircuit(cconf).unwrap();
+        let mut batch = vec![Tup2(1, Tup2(2, 1))];
+        input_handle.append(&mut batch);
+        dbsp.transaction().unwrap();
+
+        for (checkpoint, expected) in [
+            (PanickingCheckpoint::Str, Some("str payload")),
+            (PanickingCheckpoint::String, Some("String payload")),
+            (PanickingCheckpoint::NotAString, None),
+        ] {
+            let mut committer = dbsp.checkpoint().prepare().expect("prepare failed");
+            // A thread of its own, beside the real workers', so that the
+            // real operators still write while this one panics.
+            committer
+                .worker_checkpoints
+                .push(vec![Box::new(checkpoint)]);
+
+            let Err(error) = committer.commit() else {
+                panic!("commit succeeded although an operator panicked");
+            };
+            assert!(
+                matches!(
+                    &error,
+                    DbspError::Runtime(RuntimeError::CheckpointPanic(message))
+                        if message.as_deref() == expected
+                ),
+                "expected CheckpointPanic({expected:?}), got {error:?}"
+            );
+            assert!(
+                !dbsp.runtime.as_ref().unwrap().panicked(),
+                "a checkpoint thread's panic marked the runtime as panicked"
+            );
+        }
+        assert!(
+            Checkpointer::read_checkpoints(&*backend)
+                .expect("failed to read catalog")
+                .is_empty(),
+            "a failed checkpoint was published"
+        );
+
+        dbsp.transaction().unwrap();
+        let cpm = dbsp
+            .checkpoint()
+            .run()
+            .expect("checkpoint after a panic failed");
+        let published = Checkpointer::read_checkpoints(&*backend)
+            .expect("failed to read catalog")
+            .iter()
+            .map(|cpm| cpm.uuid)
+            .collect::<Vec<_>>();
+        assert_eq!(published, vec![cpm.uuid]);
+    }
+
+    /// An operator checkpoint that records the buffer cache that `write` runs
+    /// with.
+    #[derive(Debug)]
+    struct CacheProbe(Arc<Mutex<Option<Arc<BufferCache>>>>);
+
+    impl OperatorCheckpoint for CacheProbe {
+        fn write(
+            self: Box<Self>,
+            _base: &StoragePath,
+        ) -> Result<SmallVec<[Arc<dyn FileCommitter>; 1]>, DbspError> {
+            *self.0.lock().unwrap() = Runtime::buffer_cache();
+            Ok(SmallVec::new())
+        }
+    }
+
+    /// Each thread that writes a checkpoint uses a small buffer cache of its
+    /// own, so that writing the spines' in-memory batches does not evict the
+    /// blocks that output connectors keep in the shared auxiliary cache.
+    #[test]
+    fn commit_threads_use_private_buffer_caches() {
+        let _temp = tempdir().expect("Can't create temp dir for storage");
+        let cconf = mkconfig_with(_temp.path(), 2, usize::MAX);
+        let (mut dbsp, (input_handle, _, _)) = mkcircuit(cconf).unwrap();
+        for i in 0..10 {
+            input_handle.append(&mut vec![Tup2(i, Tup2(i, 1))]);
+            dbsp.transaction().unwrap();
+        }
+
+        let mut committer = dbsp.checkpoint().prepare().expect("prepare failed");
+        // Put a probe after each worker's operators, so that it runs on the
+        // same thread and sees the cache that their batches were written
+        // through.
+        let probes = committer
+            .worker_checkpoints
+            .iter_mut()
+            .map(|operators| {
+                let probe = Arc::new(Mutex::new(None));
+                operators.push(Box::new(CacheProbe(probe.clone())));
+                probe
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(probes.len(), 2);
+        committer
+            .commit()
+            .and_then(CheckpointPublisher::publish)
+            .expect("checkpoint failed");
+
+        let caches = probes
+            .iter()
+            .map(|probe| {
+                probe
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("a checkpoint thread has no buffer cache")
+            })
+            .collect::<Vec<_>>();
+        for cache in &caches {
+            assert!(
+                !Arc::ptr_eq(cache, &AUXILIARY_CACHE),
+                "a checkpoint thread wrote through the shared auxiliary cache"
+            );
+            assert_eq!(cache.occupancy().1, CHECKPOINT_THREAD_CACHE_BYTES);
+        }
+        assert!(
+            !Arc::ptr_eq(&caches[0], &caches[1]),
+            "two checkpoint threads share a buffer cache"
+        );
+    }
+
+    /// A checkpoint captures the circuit state at `prepare` time.  Steps that
+    /// run between `prepare` and `commit` must stay out of it, and the running
+    /// circuit must keep its own state after the checkpoint is written.
+    ///
+    /// The circuit has two workers, so `commit` writes on more than one
+    /// thread.
+    fn check_checkpoint_is_snapshot_at_prepare(min_storage_bytes: usize) {
+        const SAMPLE_SIZE: usize = 1000;
+        let temp = tempdir().expect("Can't create temp dir for storage");
+
+        let (cpm, expected_before) = {
+            let (mut dbsp, (input_handle, output_handle, sample_size_handle)) =
+                mkcircuit(mkconfig_with(temp.path(), 2, min_storage_bytes)).unwrap();
+            for i in 0..20 {
+                sample_size_handle.set_for_all(SAMPLE_SIZE);
+                input_handle.append(&mut vec![Tup2(i, Tup2(i, 1))]);
+                dbsp.transaction().unwrap();
+            }
+            let expected_before = output_handle.take_from_all()[0].clone();
+
+            let committer = dbsp.checkpoint().prepare().expect("prepare failed");
+
+            // Change every spine, and give them the chance to merge, before
+            // the checkpoint is written.
+            for i in 20..60 {
+                sample_size_handle.set_for_all(SAMPLE_SIZE);
+                input_handle.append(&mut vec![
+                    Tup2(i, Tup2(i, 1)),
+                    Tup2(i - 20, Tup2(i - 20, -1)),
+                ]);
+                dbsp.transaction().unwrap();
+            }
+            let expected_after = output_handle.take_from_all()[0].clone();
+            assert_ne!(expected_before, expected_after);
+
+            let cpm = committer
+                .commit()
+                .and_then(CheckpointPublisher::publish)
+                .expect("checkpoint failed");
+
+            // Writing the checkpoint leaves the running circuit unchanged.
+            sample_size_handle.set_for_all(SAMPLE_SIZE);
+            dbsp.transaction().unwrap();
+            assert_eq!(output_handle.take_from_all()[0], expected_after);
+            (cpm, expected_before)
+        };
+
+        let mut cconf = mkconfig_with(temp.path(), 2, min_storage_bytes);
+        cconf.storage.as_mut().unwrap().init_checkpoint = Some(cpm.uuid);
+        let (mut dbsp, (input_handle, output_handle, sample_size_handle)) =
+            mkcircuit(cconf).unwrap();
+        sample_size_handle.set_for_all(SAMPLE_SIZE);
+        input_handle.append(&mut vec![Tup2(1000, Tup2(1000, 1))]);
+        dbsp.transaction().unwrap();
+        let restored = output_handle.take_from_all()[0].filter(|Tup2(k, _), _| *k != 1000);
+        assert_eq!(restored, expected_before);
+    }
+
+    /// The spines' batches are on storage before the checkpoint, so `commit`
+    /// only has to sync them.
+    #[test]
+    fn checkpoint_is_snapshot_at_prepare_on_storage() {
+        check_checkpoint_is_snapshot_at_prepare(0);
+    }
+
+    /// The spines' batches are in memory, so `commit` writes them to storage
+    /// on its own threads.
+    #[test]
+    fn checkpoint_is_snapshot_at_prepare_in_memory() {
+        check_checkpoint_is_snapshot_at_prepare(usize::MAX);
     }
 
     /// If we call commit, we should preserve the checkpoint list across circuit
@@ -3517,6 +4088,55 @@ pub(crate) mod tests {
         let _ = tracing_subscriber::fmt::try_init();
     }
 
+    /// Keeping only the newest checkpoint must not delete any file that the
+    /// newest checkpoint needs: a circuit restored from it gives the same
+    /// output as the circuit that wrote it.
+    #[test]
+    fn gc_keep_one_then_restore() {
+        const SAMPLE_SIZE: usize = 10_000;
+        let temp = tempdir().expect("Can't create temp dir for storage");
+
+        let (uuid, expected) = {
+            let (mut dbsp, (input_handle, output_handle, sample_size_handle)) =
+                mkcircuit(mkconfig_with(temp.path(), 2, 0)).unwrap();
+            let mut uuid = None;
+            let mut expected = None;
+            for round in 0..5 {
+                // Insert new keys and delete old ones, so that the spines
+                // merge and the checkpoints have different batch files.
+                for i in round * 20..(round + 1) * 20 {
+                    sample_size_handle.set_for_all(SAMPLE_SIZE);
+                    let mut batch = vec![Tup2(i, Tup2(i, 1))];
+                    if i >= 30 {
+                        batch.push(Tup2(i - 30, Tup2(i - 30, -1)));
+                    }
+                    input_handle.append(&mut batch);
+                    dbsp.transaction().unwrap();
+                }
+                expected = Some(output_handle.take_from_all()[0].clone());
+
+                // Write two checkpoints with no step between them, so that
+                // they share all of their batch files.  Removing the older one
+                // must keep the files that the newer one uses.
+                for _ in 0..2 {
+                    uuid = Some(dbsp.checkpoint().run().expect("checkpoint failed").uuid);
+                    dbsp.gc_checkpoint(std::collections::HashSet::new(), false)
+                        .unwrap();
+                    assert_eq!(dbsp.list_checkpoints().unwrap().len(), 1);
+                }
+            }
+            (uuid.unwrap(), expected.unwrap())
+        };
+
+        let mut cconf = mkconfig_with(temp.path(), 2, 0);
+        cconf.storage.as_mut().unwrap().init_checkpoint = Some(uuid);
+        let (mut dbsp, (_input_handle, output_handle, sample_size_handle)) =
+            mkcircuit(cconf).unwrap();
+        sample_size_handle.set_for_all(SAMPLE_SIZE);
+        dbsp.transaction().unwrap();
+        assert_eq!(output_handle.take_from_all()[0], expected);
+    }
+
     /// Checks that we end up cleaning old checkpoints on disk after calling
     /// `gc_checkpoint`.
     #[test]
@@ -3558,13 +4178,23 @@ pub(crate) mod tests {
         let prev_count = count_directory_entries(temp.path()).unwrap();
         let num_checkpoints = dbsp.list_checkpoints().unwrap().len();
 
-        assert!(num_checkpoints > Checkpointer::MIN_CHECKPOINT_THRESHOLD);
+        assert!(num_checkpoints > 2);
 
-        // Only MIN_CHECKPONT_THRESHOLD checkpoints will be kept.
-        let _r = dbsp.gc_checkpoint(std::collections::HashSet::new());
+        // A multihost pipeline keeps the two newest checkpoints.
+        let _r = dbsp.gc_checkpoint(std::collections::HashSet::new(), true);
         let count = count_directory_entries(temp.path()).unwrap();
         assert!(count < prev_count);
-        assert!(dbsp.list_checkpoints().unwrap().len() <= Checkpointer::MIN_CHECKPOINT_THRESHOLD);
+        assert!(dbsp.list_checkpoints().unwrap().len() <= 2);
+
+        // A single-host pipeline keeps only the newest checkpoint, so this
+        // removes the files of the older one.
+        let newest = dbsp.list_checkpoints().unwrap().last().unwrap().uuid;
+        dbsp.gc_checkpoint(std::collections::HashSet::new(), false)
+            .unwrap();
+        assert!(count_directory_entries(temp.path()).unwrap() < count);
+        let remaining = dbsp.list_checkpoints().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].uuid, newest);
     }
 
     /// Make sure that leftover files from uncompleted checkpoints that were

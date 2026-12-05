@@ -32,6 +32,7 @@ import org.dbsp.sqlCompiler.compiler.ICompilerComponent;
 import org.dbsp.sqlCompiler.ir.DBSPNode;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
 import org.dbsp.sqlCompiler.circuit.operator.*;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.*;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.Linq;
@@ -51,10 +52,10 @@ import java.util.*;
 public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, ICompilerComponent {
     /** For each {@link OutputPort} in the original circuit an {@link OutputPort} in the
      * result circuit which computes the same result. */
-    protected final Map<OutputPort, OutputPort> remap;
-    protected final Map<ICircuit, ICircuit> circuitRemap;
+    protected Map<OutputPort, OutputPort> remap;
+    protected Map<ICircuit, ICircuit> circuitRemap;
     protected final boolean force;
-    protected final Set<IDBSPOuterNode> visited = new HashSet<>();
+    protected Set<IDBSPOuterNode> visited = new HashSet<>();
     /** Stack of circuits under construction.  Not the same as 'current': current
      * has nodes from the *old* circuit, whereas these are nodes in the *new* circuit. */
     protected final List<ICircuit> underConstruction;
@@ -85,14 +86,34 @@ public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, 
         return Utilities.getExists(this.remap, original);
     }
 
+    /** The input half of a split operator must feed the replacement of its output half,
+     * which this visitor has already mapped, because the output half precedes the input half.
+     * @param newPort  Port about to replace a port of the previous circuit.
+     * @param add      True if the newPort.node() operator is not yet in the new circuit.
+     * @return         newPort, or the output port of a copy of its operator that feeds the
+     *                 replacement output half. */
+    OutputPort relinkSplit(OutputPort newPort, boolean add) {
+        ISplitInput first = newPort.node().as(ISplitInput.class);
+        if (first == null)
+            return newPort;
+        OutputPort second = first.splitOutput().outputPort();
+        OutputPort replacement = this.remap.get(second);
+        if (replacement == null || replacement.equals(second))
+            return newPort;
+        Utilities.enforce(add, () -> this + ": " + newPort.node() + " is already in the circuit, but it feeds "
+                + second.node() + ", which was replaced by " + replacement.node());
+        return first.withSplitOutput(replacement.node().to(ISplitOutput.class)).outputPort();
+    }
+
     /**
      * The output that used to be computed by 'old' is now
      * computed by 'newPort',
      * @param oldPort  Port in the previous circuit.
-     * @param newPort  Port replacing it in the new circuit.
-     * @param add      If true add the newPort.node() operator to the new circuit.
+     * @param port     Port replacing it in the new circuit.
+     * @param add      If true add the port.node() operator to the new circuit.
      *                 This may not be necessary if the operator has already been added. */
-    protected void map(OutputPort oldPort, OutputPort newPort, boolean add) {
+    protected void map(OutputPort oldPort, OutputPort port, boolean add) {
+        OutputPort newPort = this.relinkSplit(port, add);
         if (!oldPort.equals(newPort)) {
             if (this.preservesTypes && oldPort.exists() && newPort.exists()) {
                 Utilities.enforce(oldPort.outputType().sameType(newPort.outputType()),
@@ -233,12 +254,6 @@ public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, 
     public void postorder(DBSPNoopOperator operator) { this.replace(operator); }
 
     @Override
-    public void postorder(DBSPInternOperator operator) { this.replace(operator); }
-
-    @Override
-    public void postorder(DBSPWeighOperator operator) { this.replace(operator); }
-
-    @Override
     public void postorder(DBSPApplyOperator operator) { this.replace(operator); }
 
     @Override
@@ -265,6 +280,9 @@ public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, 
     public void postorder(DBSPRowNumberOperator operator) { this.replace(operator); }
 
     @Override
+    public void postorder(DBSPLagWithWaterlineOperator operator) { this.replace(operator); }
+
+    @Override
     public void postorder(DBSPMapIndexOperator operator) { this.replace(operator); }
 
     @Override
@@ -287,6 +305,46 @@ public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, 
 
     @Override
     public void postorder(DBSPNowOperator operator) {
+        this.replace(operator);
+    }
+
+    @Override
+    public void postorder(DBSPIncrementalConstantOperator operator) {
+        this.replace(operator);
+    }
+
+    @Override
+    public void postorder(DBSPDelayOutputOperator operator) {
+        this.replace(operator);
+    }
+
+    @Override
+    public void postorder(DBSPDelayInputOperator operator) {
+        this.replace(operator);
+    }
+
+    @Override
+    public void postorder(DBSPIntegralOutputOperator operator) {
+        this.replace(operator);
+    }
+
+    @Override
+    public void postorder(DBSPIntegralInputOperator operator) {
+        this.replace(operator);
+    }
+
+    @Override
+    public void postorder(DBSPAccumulatorOperator operator) {
+        this.replaceMultiOutput(operator);
+    }
+
+    @Override
+    public void postorder(DBSPChainAggregateKernelOperator operator) {
+        this.replace(operator);
+    }
+
+    @Override
+    public void postorder(DBSPJoinKernelOperator operator) {
         this.replace(operator);
     }
 
@@ -552,6 +610,15 @@ public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, 
     }
 
     @Override
+    public void drop() {
+        super.drop();
+        // New collections, because clear() keeps the table of the old ones
+        this.visited = new HashSet<>();
+        this.remap = new HashMap<>();
+        this.circuitRemap = new HashMap<>();
+    }
+
+    @Override
     public VisitDecision preorder(DBSPNestedOperator operator) {
         if (this.visited.contains(operator))
             return VisitDecision.STOP;
@@ -569,11 +636,13 @@ public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, 
             // Check that back-edges still type-check
             if (node.is(DBSPViewDeclarationOperator.class)) {
                 var decl = node.to(DBSPViewDeclarationOperator.class);
+                OutputPort backEdge = operator.internalOutputForDeclaration(decl);
+                Utilities.enforce(backEdge != null, () ->
+                        "No output of the recursive circuit feeds the declaration of view " +
+                        decl.originalViewName().singleQuote());
                 DBSPSimpleOperator source = decl.getCorrespondingView(operator);
-                if (source == null) {
-                    int index = operator.outputViews.indexOf(decl.originalViewName());
-                    source = operator.internalOutputs.get(index).simpleNode();
-                }
+                if (source == null)
+                    source = backEdge.simpleNode();
                 Utilities.enforce(node.getOutput(0).outputType().sameType(source.outputType));
             }
         }
@@ -625,6 +694,7 @@ public class CircuitCloneVisitor extends CircuitVisitor implements IWritesLogs, 
         circuit.accept(this);
         this.endVisit();
         ICircuit result = Utilities.getExists(this.circuitRemap, circuit);
+        this.drop();
         return result.to(DBSPCircuit.class);
     }
 }

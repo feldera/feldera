@@ -40,6 +40,44 @@ pub enum CombinedStatus {
 }
 
 impl CombinedStatus {
+    pub const ALL: [Self; 15] = [
+        Self::Stopped,
+        Self::Provisioning,
+        Self::Unavailable,
+        Self::Coordination,
+        Self::Standby,
+        Self::AwaitingApproval,
+        Self::Initializing,
+        Self::Bootstrapping,
+        Self::ConcurrentBootstrapping,
+        Self::Synchronizing,
+        Self::Replaying,
+        Self::Paused,
+        Self::Running,
+        Self::Suspended,
+        Self::Stopping,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stopped => "Stopped",
+            Self::Provisioning => "Provisioning",
+            Self::Unavailable => "Unavailable",
+            Self::Coordination => "Coordination",
+            Self::Standby => "Standby",
+            Self::AwaitingApproval => "AwaitingApproval",
+            Self::Initializing => "Initializing",
+            Self::Bootstrapping => "Bootstrapping",
+            Self::ConcurrentBootstrapping => "ConcurrentBootstrapping",
+            Self::Synchronizing => "Synchronizing",
+            Self::Replaying => "Replaying",
+            Self::Paused => "Paused",
+            Self::Running => "Running",
+            Self::Suspended => "Suspended",
+            Self::Stopping => "Stopping",
+        }
+    }
+
     pub fn new(resources_status: ResourcesStatus, runtime_status: Option<RuntimeStatus>) -> Self {
         match resources_status {
             ResourcesStatus::Stopped => Self::Stopped,
@@ -99,8 +137,10 @@ impl CombinedDesiredStatus {
             ResourcesDesiredStatus::Provisioned => {
                 if let Some(runtime_desired_status) = runtime_desired_status {
                     match runtime_desired_status {
-                        RuntimeDesiredStatus::Unavailable => Self::Unavailable,
-                        RuntimeDesiredStatus::Coordination => todo!(),
+                        // A host in coordination takes its target from the coordinator.
+                        RuntimeDesiredStatus::Unavailable | RuntimeDesiredStatus::Coordination => {
+                            Self::Unavailable
+                        }
                         RuntimeDesiredStatus::Standby => Self::Standby,
                         RuntimeDesiredStatus::Paused => Self::Paused,
                         RuntimeDesiredStatus::Running => Self::Running,
@@ -108,8 +148,10 @@ impl CombinedDesiredStatus {
                     }
                 } else if let Some(initial) = initial {
                     match initial {
-                        RuntimeDesiredStatus::Unavailable => Self::Unavailable,
-                        RuntimeDesiredStatus::Coordination => todo!(),
+                        // A host in coordination takes its target from the coordinator.
+                        RuntimeDesiredStatus::Unavailable | RuntimeDesiredStatus::Coordination => {
+                            Self::Unavailable
+                        }
                         RuntimeDesiredStatus::Standby => Self::Standby,
                         RuntimeDesiredStatus::Paused => Self::Paused,
                         RuntimeDesiredStatus::Running => Self::Running,
@@ -136,5 +178,58 @@ pub fn combine_since(
         std::cmp::max(resources_since, runtime_status_since)
     } else {
         resources_since
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::{CombinedDesiredStatus, CombinedStatus};
+    use crate::db::types::resources_status::ResourcesDesiredStatus;
+    use clap::ValueEnum;
+    use feldera_types::runtime_status::RuntimeDesiredStatus;
+    use utoipa::ToSchema;
+
+    #[test]
+    fn combined_desired_status_accepts_every_runtime_desired_status() {
+        for &status in RuntimeDesiredStatus::value_variants() {
+            let p = ResourcesDesiredStatus::Provisioned;
+            let expected = CombinedDesiredStatus::new(p, None, Some(status));
+            assert_eq!(CombinedDesiredStatus::new(p, Some(status), None), expected);
+        }
+        let p = ResourcesDesiredStatus::Provisioned;
+        let coordination = Some(RuntimeDesiredStatus::Coordination);
+        assert_eq!(
+            CombinedDesiredStatus::new(p, None, coordination),
+            CombinedDesiredStatus::Unavailable
+        );
+    }
+
+    /// Returns the variant names that the OpenAPI schema declares for `T`.
+    fn schema_variants<'a, T: ToSchema<'a>>() -> Vec<String> {
+        serde_json::to_value(T::schema().1).unwrap()["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|variant| variant.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// `as_str` is an exhaustive match, so a new variant forces an update there,
+    /// but nothing forces one in `ALL`.  A variant missing from `ALL` reports no
+    /// series at all, which reads as every status being 0.
+    #[test]
+    fn all_lists_every_variant_in_order() {
+        let listed: Vec<String> = CombinedStatus::ALL
+            .iter()
+            .map(|status| status.as_str().to_string())
+            .collect();
+        assert_eq!(listed, schema_variants::<CombinedStatus>());
+    }
+
+    #[test]
+    fn as_str_matches_the_api_representation() {
+        for status in CombinedStatus::ALL {
+            assert_eq!(serde_json::to_value(status).unwrap(), status.as_str());
+        }
     }
 }

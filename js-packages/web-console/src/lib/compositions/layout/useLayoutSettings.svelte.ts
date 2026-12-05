@@ -1,5 +1,5 @@
-import { useIsTablet } from '$lib/compositions/layout/useIsMobile.svelte'
-import { useLocalStorage } from '$lib/compositions/localStore.svelte'
+import { useIsTablet } from 'common-ui'
+import { useLocalStorage } from '#lib/compositions/localStore.svelte.js'
 
 export const useLayoutSettings = () => {
   const isTablet = useIsTablet()
@@ -16,6 +16,11 @@ export const useLayoutSettings = () => {
     'layout/pipelines/table/sort',
     { column: 'name', direction: 'asc' }
   )
+  /** Widths in px of the pipelines table columns the user has resized, by column. */
+  const pipelinesTableColumnWidths = useLocalStorage<Record<string, number>>(
+    'layout/pipelines/table/columnWidths',
+    {}
+  )
 
   return {
     showPipelinesPanel,
@@ -24,6 +29,7 @@ export const useLayoutSettings = () => {
     hideWarnings,
     verbatimErrors,
     sqlPanelFullHeight,
-    pipelinesTableSort
+    pipelinesTableSort,
+    pipelinesTableColumnWidths
   }
 }

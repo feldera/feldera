@@ -12,7 +12,7 @@ permissions:
 
 env:
   CARGO_FLAGS: "--release --locked --all-targets"
-  CARGO_FEATURES_BASE: "fips,pubsub-emulator-test,iceberg-tests-fs,iceberg-tests-glue,delta-s3-test"
+  CARGO_FEATURES_BASE: "fips,pubsub-emulator-test,iceberg-tests-fs,iceberg-tests-glue,iceberg-tests-follow,iceberg-tests-unity,delta-s3-test,delta-unity-test"
   FELDERA_PLATFORM_VERSION_SUFFIX: ${{ github.sha }}
   FELDERA_BUILD_ORIGIN: ci
   RUSTC_WRAPPER: sccache
@@ -51,7 +51,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
 
     container:
-      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6f8e388fcd3b56c72a9305f108ae43dd07e3897e
+      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
 
     steps:
       - name: Checkout repository
@@ -61,6 +61,10 @@ jobs:
         uses: ./.github/actions/feldera-gcs-cache
         with:
           # registry/src excluded — cargo regenerates it from registry/cache.
+          # postgresql_embedded's build script keeps the PostgreSQL archive in
+          # ~/.theseus/postgresql and downloads it from GitHub only if the file
+          # is missing. It uses $HOME, so this path is relative to ~, not to
+          # CARGO_HOME.
           path: |
             # Absolute paths: CARGO_HOME is /home/ubuntu/.cargo (feldera-dev image
             # env), while ~ expands to the runner's HOME (/github/home in container
@@ -68,6 +72,7 @@ jobs:
             /home/ubuntu/.cargo/registry/cache
             /home/ubuntu/.cargo/registry/index
             /home/ubuntu/.cargo/git/db
+            ~/.theseus/postgresql
           key: build-rust-cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             build-rust-cargo-${{ runner.os }}-${{ matrix.target }}-
@@ -114,48 +119,101 @@ jobs:
       # Get list of executables
       - name: Collect executables
         id: collect
+        shell: bash
         run: |
+          set -euo pipefail
           FEATURES="${{ env.CARGO_FEATURES_BASE }}"
           # Run again with --message-format=json to list out executables
           # (No real recompile since nothing has changed).
           # Then transform newlines to spaces for the artifact step.
-          EXES=$(cargo build ${{ env.CARGO_FLAGS }} --features "$FEATURES" --target=${{ matrix.target }} --message-format=json \
-            | jq -r '.executable | select(. != null)' | tr '\n' ' ')
+          cargo build ${{ env.CARGO_FLAGS }} --features "$FEATURES" --target=${{ matrix.target }} --message-format=json \
+            > "$RUNNER_TEMP/cargo-build.json"
+          EXES=$(jq -r '.executable | select(. != null)' "$RUNNER_TEMP/cargo-build.json" | tr '\n' ' ')
           echo "Found executables: $EXES"
           # Save it as an output variable for subsequent steps
           echo "executables=$EXES" >> $GITHUB_OUTPUT
+          # Test harness executables, benches left out: each must run in a job.
+          TESTS=$(jq -r 'select(.executable != null and .profile.test and .target.kind != ["bench"])
+            | .executable | split("/") | last' "$RUNNER_TEMP/cargo-build.json" | tr '\n' ' ')
+          # An empty list would let the guard pass without checking anything.
+          [ -n "$TESTS" ] || { echo "::error::no test executables in the cargo output"; exit 1; }
+          echo "tests=$TESTS" >> "$GITHUB_OUTPUT"
 
-      # Copy all executables into a single directory because upload-artifact does not support
-      # multiple paths or `|` in glob patterns
-      - name: Copy executables
+      # Sort the executables into one directory per artifact. Each test job
+      # downloads only the binaries it runs: `--all-targets` also builds benches
+      # and examples, which would make the artifact about 3 times larger.
+      - name: Sort executables by consumer
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p build-artifacts
           for exe in ${{ steps.collect.outputs.executables }}; do
             cp "$exe" build-artifacts/
           done
-          rm build-artifacts/tutorial*
-          rm build-artifacts/galen-*
-          rm build-artifacts/fraud-*
-          rm build-artifacts/degrees
-          rm build-artifacts/coord
-          rm build-artifacts/ldbc_graphalytics-*
-          rm build-artifacts/logging_demo-*
-          rm build-artifacts/nexmark_gen-*
-          rm build-artifacts/orgchart
-          rm build-artifacts/path-*
-          rm build-artifacts/pool
 
-          mkdir -p build-release-artifacts
-          # Move the executables we ship to users to a separate directory
-          mv build-artifacts/fda build-release-artifacts/
-          mv build-artifacts/pipeline-manager build-release-artifacts/
+          # place <dir> <workflow|-> <glob>...: move the executables that match
+          # each glob into <dir>. A glob that matches nothing is an error, so a
+          # renamed test target fails here instead of being silently skipped.
+          # With a workflow, each glob must also appear there as `build/<glob>`.
+          place() {
+            local dir=$1 workflow=$2 glob matches
+            shift 2
+            mkdir -p "$dir"
+            for glob in "$@"; do
+              matches=(build-artifacts/$glob)
+              if [ ! -e "${matches[0]}" ]; then
+                echo "::error::no executable matches '$glob' for $dir"
+                exit 1
+              fi
+              if [ "$workflow" != - ] && ! grep -qF "build/${glob%\*}" ".github/workflows/$workflow"; then
+                echo "::error::'$glob' is placed for $workflow, but no step there runs it"
+                exit 1
+              fi
+              mv "${matches[@]}" "$dir"/
+            done
+          }
 
-      # Upload test binaries as one artifact
-      - name: Upload test artifacts
+          # The executables we ship to users.
+          place build-release-artifacts - fda pipeline-manager
+          place unit-test-binaries test-unit.yml \
+            feldera_types-* dbsp-* feldera_fxp-* feldera_sqllib-* \
+            tuple_formats-* tuple_proptest-* storage_test_compat-* feldera_ir-* \
+            fda-* feldera_datagen-* feldera_storage-* \
+            feldera_modular_bloom-* bloom_* readers-* dbsp_nexmark-* nexmark-* \
+            pipeline_manager-* logging_demo-* \
+            feldera_iceberg-* feldera_buffer_cache-* feldera_macros-* feldera_mtls-* \
+            feldera_observability-* feldera_rest_api-* retry-* archived_ord-* \
+            cli_auth-* cli_logs-* checkpoint_blocking_phase-* checkpoint_startup_usage-* \
+            checkpoint_sync-* circuit_wait_time-* fsync_placement-* panic_hook_chain-* \
+            runtime_version-* feldera_samply-* sltsqlvalue-* golden_writer-*
+          place adapter-test-binaries test-adapters.yml \
+            feldera_adapterlib-* dbsp_connectors-* static_connectors-* connector_suites-*
+
+          echo "Not uploaded:"
+          ls build-artifacts
+
+          # Fail on a test executable that no `place` took.
+          unrun=0
+          for exe in ${{ steps.collect.outputs.tests }}; do
+            if [ -e "build-artifacts/$exe" ]; then
+              echo "::error::test executable $exe is built but no job runs it"
+              unrun=1
+            fi
+          done
+          exit "$unrun"
+
+      - name: Upload unit test binaries
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: feldera-test-binaries-${{ matrix.target }}
-          path: build-artifacts
+          name: feldera-unit-test-binaries-${{ matrix.target }}
+          path: unit-test-binaries
+          retention-days: 7
+
+      - name: Upload adapter test binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: feldera-adapter-test-binaries-${{ matrix.target }}
+          path: adapter-test-binaries
           retention-days: 7
 
       - name: Upload fda

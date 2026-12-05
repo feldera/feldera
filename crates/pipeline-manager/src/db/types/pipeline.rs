@@ -54,21 +54,8 @@ pub fn runtime_status_to_string(runtime_status: RuntimeStatus) -> String {
 /// This is used by the database operations.
 /// Upon failure returns a database error.
 pub fn parse_string_as_runtime_status(s: String) -> Result<RuntimeStatus, DBError> {
-    match s.as_str() {
-        "unavailable" => Ok(RuntimeStatus::Unavailable),
-        "coordination" => Ok(RuntimeStatus::Coordination),
-        "standby" => Ok(RuntimeStatus::Standby),
-        "awaiting_approval" => Ok(RuntimeStatus::AwaitingApproval),
-        "initializing" => Ok(RuntimeStatus::Initializing),
-        "bootstrapping" => Ok(RuntimeStatus::Bootstrapping),
-        "concurrent_bootstrapping" => Ok(RuntimeStatus::ConcurrentBootstrapping),
-        "synchronizing" => Ok(RuntimeStatus::Synchronizing),
-        "replaying" => Ok(RuntimeStatus::Replaying),
-        "paused" => Ok(RuntimeStatus::Paused),
-        "running" => Ok(RuntimeStatus::Running),
-        "suspended" => Ok(RuntimeStatus::Suspended),
-        _ => Err(DBError::InvalidRuntimeStatus { value: s }),
-    }
+    s.parse()
+        .map_err(|_| DBError::InvalidRuntimeStatus { value: s.clone() })
 }
 
 /// Converts the `RuntimeDesiredStatus` to its string representation.
@@ -88,14 +75,8 @@ pub fn runtime_desired_status_to_string(runtime_desired_status: RuntimeDesiredSt
 /// Parses the string as a `RuntimeDesiredStatus`.
 /// This is used by the database operations. Upon failure returns a database error.
 pub fn parse_string_as_runtime_desired_status(s: String) -> Result<RuntimeDesiredStatus, DBError> {
-    match s.as_str() {
-        "unavailable" => Ok(RuntimeDesiredStatus::Unavailable),
-        "standby" => Ok(RuntimeDesiredStatus::Standby),
-        "paused" => Ok(RuntimeDesiredStatus::Paused),
-        "running" => Ok(RuntimeDesiredStatus::Running),
-        "suspended" => Ok(RuntimeDesiredStatus::Suspended),
-        _ => Err(DBError::InvalidRuntimeDesiredStatus { value: s }),
-    }
+    s.parse()
+        .map_err(|_| DBError::InvalidRuntimeDesiredStatus { value: s.clone() })
 }
 
 pub fn bootstrap_policy_to_string(bootstrap: BootstrapPolicy) -> String {
@@ -210,10 +191,10 @@ impl ClientMetadata {
         // Destructured so adding a field forces this check to account for it.
         let PatchClientMetadata { description, tags } = patch;
         if let Some(description) = description {
-            self.description = description.clone();
+            self.description.clone_from(description);
         }
         if let Some(tags) = tags {
-            self.tags = tags.clone();
+            self.tags.clone_from(tags);
         }
     }
 
@@ -357,7 +338,8 @@ pub struct ExtendedPipelineDescr {
     /// Pipeline platform version.
     pub platform_version: String,
 
-    /// Pipeline runtime configuration.
+    /// Pipeline runtime configuration, as set by the client through the API. A pipeline start
+    /// copies it into the deployment configuration.
     pub runtime_config: serde_json::Value,
 
     /// Program SQL code.
@@ -404,7 +386,9 @@ pub struct ExtendedPipelineDescr {
     /// Can only be set when `Stopping` or `Stopped`.
     pub deployment_error: Option<ErrorResponse>,
 
-    // Pipeline deployment configuration.
+    /// Configuration of the current or most recent deployment: the runtime configuration at start,
+    /// plus the fields added at start. The runner manages the deployment from it. `None` until the
+    /// pipeline is first started.
     pub deployment_config: Option<serde_json::Value>,
 
     /// Location where the pipeline can be reached at runtime
@@ -505,6 +489,7 @@ pub struct ExtendedPipelineDescrMonitoring {
     pub program_status: ProgramStatus,
     pub program_status_since: DateTime<Utc>,
     pub deployment_error: Option<ErrorResponse>,
+    pub deployment_config: Option<serde_json::Value>,
     pub deployment_location: Option<String>,
     pub refresh_version: Version,
     pub storage_status: StorageStatus,
@@ -553,7 +538,30 @@ pub struct ExtendedPipelineDescrEventInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientMetadata, PatchClientMetadata};
+    use super::{
+        ClientMetadata, PatchClientMetadata, parse_string_as_runtime_desired_status,
+        parse_string_as_runtime_status, runtime_desired_status_to_string, runtime_status_to_string,
+    };
+    use clap::ValueEnum;
+    use feldera_types::runtime_status::{RuntimeDesiredStatus, RuntimeStatus};
+    use proptest::prelude::*;
+
+    #[test]
+    fn runtime_desired_status_round_trips() {
+        for status in RuntimeDesiredStatus::value_variants() {
+            let s = runtime_desired_status_to_string(*status);
+            assert_eq!(parse_string_as_runtime_desired_status(s).unwrap(), *status);
+        }
+    }
+
+    proptest! {
+        // `RuntimeStatus` has no variant list, so sample all variants instead.
+        #[test]
+        fn runtime_status_round_trips(status in any::<RuntimeStatus>()) {
+            let s = runtime_status_to_string(status);
+            prop_assert_eq!(parse_string_as_runtime_status(s).unwrap(), status);
+        }
+    }
 
     /// Builds an always-present [`ClientMetadata`].
     fn meta(description: &str, tags: &[&str]) -> ClientMetadata {

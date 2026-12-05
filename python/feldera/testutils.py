@@ -7,6 +7,7 @@ import re
 import time
 import json
 import unittest
+import warnings
 from pathlib import Path
 from typing import List, Optional, cast
 from datetime import datetime
@@ -243,11 +244,14 @@ PIPELINE_NAME_MAX_LEN = 62
 def unique_pipeline_name(base_name: str) -> str:
     """
     In CI, multiple tests of different runs can run against the same Feldera instance, we
-    make sure the pipeline names they use are unique by appending the first 5 characters
-    of the commit SHA or 'local' if not in CI. The suite tag distinguishes
+    make sure the pipeline names they use are unique by prepending `run_` and the first 5
+    characters of the commit SHA or 'local' if not in CI. The suite tag distinguishes
     test suites of the same commit running concurrently against one instance.
+
+    Tests also name SQL relations and Avro records after the pipeline. The `run_`
+    prefix keeps those names valid when the commit SHA starts with a digit.
     """
-    ci_tag = os.getenv("GITHUB_SHA", "local")[:5] + suite_tag()
+    ci_tag = "run_" + os.getenv("GITHUB_SHA", "local")[:5] + suite_tag()
     name = f"{ci_tag}_{base_name}"
     # Fail here with a clear message rather than letting provisioning hit a
     # cryptic 422.
@@ -316,18 +320,31 @@ def reclaim_pipeline(name: str, delete: bool = False) -> List[str]:
 
 
 def enterprise_only(fn):
+    """Skips a test unless the instance under test is enterprise.
+
+    Uses ``pytest.mark.skipif`` rather than ``unittest.skipUnless``: pytest
+    evaluates a skip mark before setting up the test's fixtures, while a
+    ``unittest`` skip only fires once the (already fixture-filled) test body
+    runs. A test that depends on a fixture which itself needs an enterprise
+    feature (e.g. a shared fixture that builds a fault-tolerant pipeline)
+    would otherwise still run that fixture, and fail, under OSS.
+    """
+    import pytest
+
     fn._enterprise_only = True
-    return unittest.skipUnless(
-        TEST_CLIENT.get_config().edition.is_enterprise(),
-        f"{fn.__name__} is enterprise only, skipping",
+    return pytest.mark.skipif(
+        not TEST_CLIENT.get_config().edition.is_enterprise(),
+        reason=f"{fn.__name__} is enterprise only, skipping",
     )(fn)
 
 
 def single_host_only(fn):
+    import pytest
+
     fn._single_host_only = True
-    return unittest.skipUnless(
-        FELDERA_TEST_NUM_HOSTS == 1,
-        f"multihost not yet supported for {fn.__name__}, skipping",
+    return pytest.mark.skipif(
+        FELDERA_TEST_NUM_HOSTS != 1,
+        reason=f"multihost not yet supported for {fn.__name__}, skipping",
     )(fn)
 
 
@@ -420,15 +437,39 @@ def build_pipeline(
     resources: Optional[Resources] = None,
     dev_tweaks: Optional[dict] = None,
     datafusion_memory_mb: Optional[int] = None,
+    udf_rust: str = "",
+    udf_toml: str = "",
 ) -> Pipeline:
+    """Create or replace a workload test pipeline from its tables and views.
+
+    Workload tests build their pipelines here instead of calling
+    `PipelineBuilder` directly, so that the CI settings it applies, such as
+    the provisioning timeout, reach every one of them.
+
+    :param pipeline_name: Name of the pipeline to create or replace.
+    :param tables: SQL fragments that precede the views, keyed by name; see
+        `generate_program`.
+    :param views: Views to define after the tables.
+    :param resources: Resource requests and limits, or None for the
+        instance's defaults.
+    :param dev_tweaks: Developer tweaks for the runtime, or None.
+    :param datafusion_memory_mb: Size of the pool for ad hoc queries, or None
+        for the default share of the memory budget.
+    :param udf_rust: Rust source of the program's user-defined functions, or
+        "" if it has none.
+    :param udf_toml: Cargo dependencies of those functions, or "" if they
+        need none.
+    :return: The pipeline, created but not yet started.
+    """
     sql = generate_program(tables, views)
 
-    pipeline = PipelineBuilder(
-        TEST_CLIENT,
-        pipeline_name,
-        sql=sql,
-        compilation_profile=CompilationProfile.OPTIMIZED,
-        runtime_config=RuntimeConfig(
+    with warnings.catch_warnings():
+        # The older spelling of the timeout, so that a deployment from before
+        # the current names reads it too; it warns, and the warning is noise
+        # here. TODO: write `provisioning_timeout="5m"` once no such
+        # deployment is tested against any more.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        runtime_config = RuntimeConfig(
             # Covers node auto-provisioning: a pipeline that needs a fresh
             # node shape waits for node boot plus image pull, and parallel
             # test workers can request several fresh nodes at once.
@@ -438,7 +479,16 @@ def build_pipeline(
             hosts=FELDERA_TEST_NUM_HOSTS,
             dev_tweaks=dev_tweaks,
             datafusion_memory_mb=datafusion_memory_mb,
-        ),
+        )
+
+    pipeline = PipelineBuilder(
+        TEST_CLIENT,
+        pipeline_name,
+        sql=sql,
+        udf_rust=udf_rust,
+        udf_toml=udf_toml,
+        compilation_profile=CompilationProfile.OPTIMIZED,
+        runtime_config=runtime_config,
     ).create_or_replace()
 
     return pipeline

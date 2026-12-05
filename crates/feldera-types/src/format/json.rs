@@ -92,34 +92,6 @@ pub enum JsonLines {
 /// {"insert": {"column1": "hello, world!", "column2": 100}}
 /// ```
 ///
-/// ### `Weighted`
-///
-/// Each element in the input stream consists of a record and a weight
-/// which indicates how many times the row appears.
-///
-/// ```json
-/// {"weight": 2, "data": {"column1": "hello, world!", "column2": 100}}
-/// ```
-///
-/// Note that the line above would be equivalent to the following input in the `InsertDelete` format:
-///
-/// ```json
-/// {"insert": {"column1": "hello, world!", "column2": 100}}
-/// {"insert": {"column1": "hello, world!", "column2": 100}}
-/// ```
-///
-/// Similarly, negative weights are equivalent to deletions:
-///
-/// ```json
-/// {"weight": -1, "data": {"column1": "hello, world!", "column2": 100}}
-/// ```
-///
-/// is equivalent to in the `InsertDelete` format:
-///
-/// ```json
-/// {"delete": {"column1": "hello, world!", "column2": 100}}
-/// ```
-///
 /// ### `Debezium`
 ///
 /// Debezium CDC format.  Refer to [Debezium input connector documentation](https://docs.feldera.com/connectors/sources/debezium) for details.
@@ -150,9 +122,6 @@ pub enum JsonUpdateFormat {
     #[serde(rename = "insert_delete")]
     InsertDelete,
 
-    #[serde(rename = "weighted")]
-    Weighted,
-
     #[serde(rename = "debezium")]
     Debezium,
 
@@ -170,7 +139,6 @@ impl Display for JsonUpdateFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             JsonUpdateFormat::InsertDelete => write!(f, "insert_delete"),
-            JsonUpdateFormat::Weighted => write!(f, "weighted"),
             JsonUpdateFormat::Debezium => write!(f, "debezium"),
             JsonUpdateFormat::Snowflake => write!(f, "snowflake"),
             JsonUpdateFormat::Raw => write!(f, "raw"),
@@ -228,8 +196,6 @@ pub enum JsonFlavor {
     Postgres,
 }
 
-// TODO: support multiple update formats, e.g., `WeightedUpdate`
-// supports arbitrary weights beyond `MAX_DUPLICATES`.
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(default)]
 pub struct JsonEncoderConfig {
@@ -246,6 +212,12 @@ pub struct JsonEncoderConfig {
     ///
     /// This option is only valid with the `debezium` update format.
     pub key_fields: Option<Vec<String>>,
+
+    /// When this option is `true`, a `d` event is followed by a tombstone: a message with the
+    /// same key and a null value. Log compaction in Kafka uses tombstones to remove deleted keys.
+    ///
+    /// This option is only valid with an `index`. The default is `true`.
+    pub tombstones_on_delete: Option<bool>,
 }
 
 impl Default for JsonEncoderConfig {
@@ -256,6 +228,61 @@ impl Default for JsonEncoderConfig {
             buffer_size_records: 10_000,
             array: false,
             key_fields: None,
+            tombstones_on_delete: None,
         }
+    }
+}
+
+/// A JSON formatter that writes floats with `ryu`, as `serde_json` 1.0.148
+/// and earlier did, so the JSON text of a float does not change with
+/// `serde_json` updates (1.0.149 writes `1e20` as `1e+20`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JsonFloatFormatter;
+
+impl serde_json::ser::Formatter for JsonFloatFormatter {
+    // `serde_json` writes non-finite values as `null` without calling these.
+    fn write_f32<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f32,
+    ) -> std::io::Result<()> {
+        writer.write_all(ryu::Buffer::new().format_finite(value).as_bytes())
+    }
+
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        writer.write_all(ryu::Buffer::new().format_finite(value).as_bytes())
+    }
+}
+
+/// A `serde_json` serializer that writes floats with [`JsonFloatFormatter`].
+pub fn json_serializer<W: std::io::Write>(
+    writer: W,
+) -> serde_json::Serializer<W, JsonFloatFormatter> {
+    serde_json::Serializer::with_formatter(writer, JsonFloatFormatter)
+}
+
+/// Like `serde_json::to_string`, with floats written by [`JsonFloatFormatter`].
+pub fn to_json_string<T: Serialize + ?Sized>(value: &T) -> serde_json::Result<String> {
+    let mut json = Vec::new();
+    value.serialize(&mut json_serializer(&mut json))?;
+    String::from_utf8(json).map_err(serde::ser::Error::custom)
+}
+
+#[cfg(test)]
+mod float_format_tests {
+    use super::to_json_string;
+
+    #[test]
+    fn floats_keep_their_json_text() {
+        let doubles = [1e20, -3.4e38, 1.5e-7, 123.25, 1e15, f64::NAN];
+        assert_eq!(
+            to_json_string(&doubles).unwrap(),
+            "[1e20,-3.4e38,1.5e-7,123.25,1000000000000000.0,null]"
+        );
+        assert_eq!(to_json_string(&3.4e38f32).unwrap(), "3.4e38");
     }
 }

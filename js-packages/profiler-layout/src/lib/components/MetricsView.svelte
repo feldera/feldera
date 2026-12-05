@@ -3,8 +3,14 @@
 
   export type MetricsMode = 'overview' | 'node' | 'top-nodes'
 
-  /** Node identity attributes shown beside the node title, in display order. `hint` is shown on hover. */
-  const idAttributes: { key: string; label: string; hint?: (isRegion: boolean) => string }[] = [
+  /** Node identity attributes shown beside the node title, in display order. `hint` is shown on hover.
+   *  The attributes with `advanced` are shown only with the advanced metrics. */
+  const idAttributes: {
+    key: string
+    label: string
+    hint?: (isRegion: boolean) => string
+    advanced?: boolean
+  }[] = [
     {
       key: 'consumers',
       label: 'consumers',
@@ -14,7 +20,7 @@
           : 'Count of edges to the operators consuming this operator\'s output.'
     },
     { key: 'parent', label: 'parent ID' },
-    { key: 'persistentId', label: 'persistent ID' }
+    { key: 'persistentId', label: 'persistent ID', advanced: true }
   ]
 
   /** The toplevel node represents the whole circuit (the overview) rather than a single operator.
@@ -45,15 +51,16 @@
   import { buildSearchTargets, matchTargets } from '../functions/metricsSearch'
   import { positiveMod, Tooltip, type SearchDirection } from 'common-ui'
   import { tick } from 'svelte'
+  import TopNodesTable from './TopNodesTable.svelte'
 
   interface Props {
     mode: MetricsMode
     tooltipData: TooltipData | null
     /** The loaded profile's toplevel node id, used to recognise overview data. */
     rootNodeId: string | undefined
-    /** Cumulative pipeline-wide metrics from `stats.json`; shown as a tile atop the overview. */
+    /** Pipeline-wide metrics from `stats.json`. The overview shows them in a tile at the top. */
     globalMetrics?: GlobalMetrics
-    /** When true, metrics flagged `advanced` in the profile metadata are included. */
+    /** When false, only the basic metrics are shown. */
     showAdvanced: boolean
     /** Lookup coordinator; the view registers an imperative handler so each Enter on the
      *  panel's search input re-runs the search even when the query string is unchanged. */
@@ -73,8 +80,8 @@
     onSearchNode
   }: Props = $props()
 
-  // Pipeline-wide totals for the overview's "Global stats" tile. Empty (so the tile is hidden) on
-  // any non-overview view or when the bundle carried no stats.
+  // Rows of the "Global stats" tile in the overview. The list is empty in the other views and when
+  // the bundle has no stats, which hides the tile.
   const globalMetricEntries = $derived(
     mode === 'overview' ? buildGlobalMetrics(globalMetrics) : []
   )
@@ -89,6 +96,9 @@
   const identityRows = $derived(
     nodeAttributes && isNodeView
       ? idAttributes.flatMap((r) => {
+          if (r.advanced && !showAdvanced) {
+            return []
+          }
           const value = nodeAttributes.attributes.get(r.key)
           return value ? [{ ...r, value, hint: r.hint?.(nodeAttributes.isRegion) }] : []
         })
@@ -102,6 +112,7 @@
   const genericTable = $derived(
     tooltipData && 'genericTable' in tooltipData ? tooltipData.genericTable : null
   )
+  let topNodesTable: TopNodesTable | undefined = $state()
 
   // Scroll targets the search can jump to in the current view, in DOM order; each carries a
   // `data-block-id` anchor (see {@link buildSearchTargets}).
@@ -158,6 +169,12 @@
     const n = ids.length
     matchCursor = positiveMod(matchCursor, n)
     const target = ids[matchCursor]
+    if (!showAttributesView) {
+      // The list mounts the row of the hit only after it scrolls to that row.
+      const rowIndex = searchTargets.findIndex((t) => t.id === target)
+      topNodesTable?.scrollToRow(rowIndex)
+      return { current: matchCursor + 1, total: n }
+    }
     // A hit inside a collapsed block would scroll to a hidden row.
     setCollapsed(target, false)
     // Scrolling before the expanded rows are laid out clamps the scroll to the collapsed
@@ -192,7 +209,7 @@
         <button
           type="button"
           title="Show this node in the diagram"
-          class="cursor-pointer text-left font-semibold text-primary-600-400 hover:underline"
+          class="cursor-pointer text-left font-semibold text-secondary-600-400 hover:underline"
           onclick={() => onSearchNode?.(nodeSearchQuery(nodeAttributes))}
         >{nodeAttributes.title}</button>
         {#each identityRows as row (row.key)}
@@ -210,9 +227,8 @@
          otherwise one column. CSS multi-column flow auto-distributes blocks; the column
          count is driven by the ResizeObserver on the scroll container. -->
     <div class="gap-2" style="column-count: {useTwoColumns ? 2 : 1};">
-      <!-- Overview-only cumulative pipeline metrics from `stats.json`, tiled alongside the node
-           blocks. Driven by the bundle's global metrics, not the selected node, so it shows in the
-           overview even when the root node carries no attributes and no node tooltip is produced. -->
+      <!-- The tile shows the bundle's global metrics, not metrics of the selected node. The overview
+           shows the tile even when the root node has no attributes and there is no node tooltip. -->
       {#if globalMetricEntries.length > 0}
         <div class="mb-2 break-inside-avoid">
           <KeyValueBlock id="global-metrics" title="Global stats" entries={globalMetricEntries} />
@@ -224,6 +240,11 @@
         </div>
       {/each}
     </div>
+    {#if nodeAttributes && blocks.length === 0}
+      <div class="text-sm text-surface-600-400">
+        No {showAdvanced ? '' : 'basic '}metrics associated with this node.
+      </div>
+    {/if}
   {/if}
 {/snippet}
 
@@ -233,35 +254,7 @@
       No top-nodes data — select a metric to compute.
     </div>
   {:else}
-    <div class="rounded-base bg-white-dark p-4 shadow-sm">
-      <h3 class="mb-3 text-base font-semibold text-surface-900-100">{genericTable.header}</h3>
-      <table class="w-full border-collapse text-sm">
-        <thead>
-          <tr class="text-left text-xs font-medium uppercase tracking-wide text-surface-600-400">
-            {#each genericTable.columns as col}
-              <th class="px-2 py-1">{col}</th>
-            {/each}
-          </tr>
-        </thead>
-        <tbody>
-          {#each genericTable.rows as row, i}
-            <tr class="border-t border-surface-200-800" data-block-id="top-node-{i}">
-              <td class="px-2 py-1">
-                <button
-                  type="button"
-                  class="cursor-pointer text-primary-600-400 hover:underline"
-                  onclick={() => row.stub.onclick?.()}
-                >{row.stub.text}</button>
-              </td>
-              {#each row.cells as cell}
-                <td class="px-2 py-1 text-right tabular-nums">{cell.text}</td>
-                <td class="px-2 py-1 text-surface-700-300">{cell.operation}</td>
-              {/each}
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+    <TopNodesTable table={genericTable} bind:this={topNodesTable} />
   {/if}
 {/snippet}
 

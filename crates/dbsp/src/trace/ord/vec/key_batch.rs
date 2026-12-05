@@ -1,6 +1,7 @@
 use crate::storage::file::{FilterStats, TouchedWindowCount};
 use crate::trace::BatchLocation;
 use crate::trace::ord::merge_batcher::MergeBatcher;
+use crate::trace::ord::retraction_counter::RetractionCounter;
 use crate::{
     DBData, DBWeight, NumEntries, Timestamp,
     dynamic::{
@@ -18,15 +19,11 @@ use crate::{
     },
     utils::{ConsolidatePairedSlices, Tup2},
 };
-use feldera_storage::FileReader;
 use rand::Rng;
 use rkyv::{Archive, Deserialize, Serialize};
 use size_of::SizeOf;
 use std::any::TypeId;
-use std::{
-    fmt::{self, Debug, Display},
-    sync::Arc,
-};
+use std::fmt::{self, Debug, Display};
 
 pub struct VecKeyBatchFactories<K, T, R>
 where
@@ -160,6 +157,7 @@ where
     pub layer: VecKeyBatchLayer<K, T, R, O>,
     factories: VecKeyBatchFactories<K, T, R>,
     touched_window_count: TouchedWindowCount,
+    retraction_count: u64,
 }
 
 impl<K, T, R, O> SizeOf for VecKeyBatch<K, T, R, O>
@@ -246,6 +244,7 @@ where
             layer: self.layer.clone(),
             factories: self.factories.clone(),
             touched_window_count: self.touched_window_count,
+            retraction_count: self.retraction_count,
         }
     }
 }
@@ -293,6 +292,12 @@ where
     R: WeightTrait + ?Sized,
     O: OrdOffset,
 {
+    fn is_empty(&self) -> bool {
+        // `len_upper_bound` counts a (key, value) pair once per time for this batch
+        // type, so it can exceed the pair count, but it is zero exactly when the
+        // batch is empty.
+        self.len_upper_bound() == 0
+    }
     type Key = K;
     type Val = DynUnit;
     type Time = T;
@@ -319,11 +324,11 @@ where
         todo!()
     }*/
 
-    fn key_count(&self) -> usize {
+    fn key_count_upper_bound(&self) -> usize {
         <VecKeyBatchLayer<K, T, R, O> as Trie>::keys(&self.layer)
     }
 
-    fn len(&self) -> usize {
+    fn len_upper_bound(&self) -> usize {
         <VecKeyBatchLayer<K, T, R, O> as Trie>::tuples(&self.layer)
     }
 
@@ -353,9 +358,6 @@ where
     type Timed<T2: Timestamp> = VecKeyBatch<K, T2, R, O>;
     type Batcher = MergeBatcher<Self>;
     type Builder = VecKeyBuilder<K, T, R, O>;
-    fn file_reader(&self) -> Option<Arc<dyn FileReader>> {
-        unimplemented!()
-    }
 
     fn key_bounds(&self) -> Option<(&Self::Key, &Self::Key)> {
         Some((self.layer.keys.first()?, self.layer.keys.last()?))
@@ -363,6 +365,10 @@ where
 
     fn negative_weight_count(&self) -> Option<u64> {
         None
+    }
+
+    fn retraction_count(&self) -> u64 {
+        self.retraction_count
     }
 
     fn touched_window_count(&self) -> TouchedWindowCount {
@@ -405,6 +411,12 @@ where
     R: WeightTrait + ?Sized,
     O: OrdOffset,
 {
+    fn value_count_upper_bound(&self) -> usize {
+        // A key batch has no values of its own; the times it carries under the
+        // one unit value are not counted here.
+        self.key_valid() as usize
+    }
+
     // fn key_factory(&self) -> &'static Factory<K> {
     //     self.cursor.storage.factories.key
     // }
@@ -582,6 +594,7 @@ where
     offs: Vec<O>,
     times: Box<DynVec<DynDataTyped<T>>>,
     diffs: Box<DynVec<R>>,
+    retractions: RetractionCounter,
 }
 
 impl<K, T, R, O> VecKeyBuilder<K, T, R, O>
@@ -628,6 +641,7 @@ where
             offs,
             times,
             diffs,
+            retractions: RetractionCounter::default(),
         }
     }
 
@@ -641,23 +655,27 @@ where
     fn push_key(&mut self, key: &K) {
         self.keys.push_ref(key);
         self.pushed_key();
+        self.retractions.end_pair();
     }
 
     fn push_key_mut(&mut self, key: &mut K) {
         self.keys.push_val(key);
         self.pushed_key();
+        self.retractions.end_pair();
     }
 
     fn push_val(&mut self, _val: &DynUnit) {}
 
     fn push_time_diff(&mut self, time: &T, weight: &R) {
         debug_assert!(!weight.is_zero());
+        self.retractions.push(weight);
         self.times.push(time.clone());
         self.diffs.push_ref(weight);
     }
 
     fn push_time_diff_mut(&mut self, time: &mut T, weight: &mut R) {
         debug_assert!(!weight.is_zero());
+        self.retractions.push(weight);
         self.times.push(time.clone());
         self.diffs.push_val(weight);
     }
@@ -676,6 +694,7 @@ where
             ),
             factories: self.factories,
             touched_window_count: TouchedWindowCount::default(),
+            retraction_count: self.retractions.tuples(),
         }
     }
 

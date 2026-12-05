@@ -249,6 +249,20 @@ pub async fn copy_file_if_checksum_differs(
     }
 }
 
+/// Writes `content` to the file unless it already holds exactly that, so that an unchanged
+/// file keeps its modification time and cargo does not rebuild what depends on it.
+pub async fn write_file_if_content_differs(
+    target_file_path: &Path,
+    content: &str,
+) -> Result<(), UtilError> {
+    if target_file_path.is_file()
+        && read_file_content_bytes(target_file_path).await? == content.as_bytes()
+    {
+        return Ok(());
+    }
+    write_file(content.as_bytes(), target_file_path).await
+}
+
 /// Removes the directory recursively if it already exists, and then creates the directory anew empty.
 pub async fn recreate_dir(dir_path: &Path) -> Result<(), UtilError> {
     if dir_path.exists() {
@@ -299,6 +313,52 @@ pub fn encode_dir_as_string(dir_path: &Path) -> Result<String, UtilError> {
     // Base-64 encode the raw bytes into a UTF-8 string
     let data_str = BASE64_STANDARD.encode(&data_bytes);
     Ok(data_str)
+}
+
+/// Checksum over the paths and contents of the files in a directory encoded by
+/// [`encode_dir_as_string`], after `normalize` rewrites each path and content.
+/// Unlike a checksum of the encoding, file metadata such as modification times
+/// does not affect it.
+pub fn checksum_encoded_dir_contents(
+    data_str: &str,
+    normalize: impl Fn(&str, &str) -> Result<(String, String), UtilError>,
+) -> Result<String, UtilError> {
+    let data_bytes = BASE64_STANDARD
+        .decode(data_str)
+        .map_err(|e| UtilError::Base64(format!("invalid base64 encoding: {e}")))?;
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data_bytes.as_slice()));
+    let entries = archive
+        .entries()
+        .map_err(|e| UtilError::IoError("reading gzipped tar archive".to_string(), e))?;
+    let mut files = std::collections::BTreeMap::new();
+    for entry in entries {
+        let mut entry = entry
+            .map_err(|e| UtilError::IoError("reading gzipped tar archive entry".to_string(), e))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|e| UtilError::IoError("reading gzipped tar archive path".to_string(), e))?
+            .to_string_lossy()
+            .to_string();
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut content).map_err(|e| {
+            UtilError::IoError(format!("reading '{path}' from gzipped tar archive"), e)
+        })?;
+        let (path, content) = normalize(&path, &content)?;
+        if files.insert(path.clone(), content).is_some() {
+            return Err(UtilError::InvalidContent(format!(
+                "duplicate normalized path in generated program: {path}"
+            )));
+        }
+    }
+    let mut hasher = Sha256::new();
+    for (path, content) in &files {
+        hasher.update(sha256(path.as_bytes()));
+        hasher.update(sha256(content.as_bytes()));
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Decodes the base64-encoded gzipped tar archive into a directory.
@@ -641,6 +701,11 @@ pub fn crate_name_pipeline_globals(pipeline_id: PipelineId) -> String {
         "feldera_pipe_{}_globals",
         crate_name_pipeline_base(pipeline_id)
     )
+}
+
+/// Name of the crate in which the Rust UDFs of a Gen-2 pipeline are compiled.
+pub fn crate_name_pipeline_udf(pipeline_id: PipelineId) -> String {
+    format!("feldera_pipe_{}_udf", crate_name_pipeline_base(pipeline_id))
 }
 
 /// Generate filename for pipeline binary based on pipeline ID, version, and checksums.

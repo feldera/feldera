@@ -1,10 +1,14 @@
 <script lang="ts">
-  import TenantPicker from '$lib/components/auth/TenantPicker.svelte'
-  import AppHeader from '$lib/components/layout/AppHeader.svelte'
+  import TenantPicker from '#lib/components/auth/TenantPicker.svelte'
+  import AppHeader from '#lib/components/layout/AppHeader.svelte'
   import type { PageData } from './$types'
 
   const { data }: { data: PageData } = $props()
 </script>
+
+<svelte:head>
+  <title>Select tenant | Feldera</title>
+</svelte:head>
 
 <!-- Only the header and the picker: no acting tenant means no pipelines, health
      or banners to show, and the header's tenant-scoped items hide themselves

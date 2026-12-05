@@ -3,8 +3,9 @@ use chrono::{DateTime, Utc};
 use dyn_clone::DynClone;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
-use feldera_types::coordination::Completion;
+use feldera_types::coordination::{Completion, InputFloor, InputShard, OrderKey};
 use feldera_types::program_schema::Relation;
+use feldera_types::transaction::TransactionId;
 use rmpv::{Value as RmpValue, ext::Error as RmpDecodeError};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -14,6 +15,7 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::error::TryRecvError;
 use xxhash_rust::xxh3::Xxh3Default;
@@ -22,6 +24,7 @@ use crate::PipelineState;
 use crate::catalog::InputCollectionHandle;
 use crate::format::{BufferSize, InputBuffer, ParseError, Parser};
 use crate::metrics::ConnectorMetrics;
+use crate::utils::long_operation::LongOperationWarning;
 
 /// Step number for fault-tolerant circuits.
 ///
@@ -35,6 +38,10 @@ use crate::metrics::ConnectorMetrics;
 pub type Step = u64;
 
 /// A configured input endpoint.
+///
+/// In a multihost pipeline, an input endpoint must not wait for another host
+/// while it is created or connected, for the reason given in the documentation
+/// of [OutputEndpoint].
 pub trait InputEndpoint: Send {
     /// This endpoint's level of fault tolerance, if any:
     ///
@@ -52,6 +59,19 @@ pub trait InputEndpoint: Send {
     ///   {..})` to [InputConsumer::extended] for every step (see [Resume] for
     ///   details).
     fn fault_tolerance(&self) -> Option<FtModel>;
+
+    /// The features that this endpoint can resume from.
+    ///
+    /// When an endpoint changes the meaning of its resume info, so that an
+    /// older version would resume from it incorrectly, it gives the change a
+    /// feature name and lists it here.  While its resume info depends on the
+    /// change, it records the name in it with [require_resume_features].  The
+    /// controller then refuses to open an endpoint, with an error, if the
+    /// resume info requires a feature that the endpoint does not list (see
+    /// [take_resume_features]).
+    fn resume_features(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 pub trait TransportInputEndpoint: InputEndpoint {
@@ -73,6 +93,19 @@ pub trait TransportInputEndpoint: InputEndpoint {
         schema: Relation,
         resume_info: Option<JsonValue>,
     ) -> AnyResult<Box<dyn InputReader>>;
+}
+
+/// What a host of a distributed integrated input connector needs to know to
+/// read its part of the input.
+#[derive(Clone, Debug)]
+pub struct DistributedInput {
+    /// The part of the input that this host reads.
+    pub shard: InputShard,
+
+    /// The value that host 0 chose for all the hosts to use, if the transport
+    /// needs a choice and this host is not host 0 (see
+    /// `CoordinationActivate::input_choices`).
+    pub choice: Option<JsonValue>,
 }
 
 #[doc(hidden)]
@@ -287,11 +320,27 @@ pub struct InputQueueEntry<A, B> {
     /// unless a transaction is already in progress.
     start_transaction: Option<Option<String>>,
 
+    /// Whether the transaction in `start_transaction` must contain the input of
+    /// every host of a distributed connector (see
+    /// [InputConsumer::start_transaction_on_all_hosts]).
+    on_all_hosts: bool,
+
     /// Commit the transaction after pushing the buffer to the circuit if there is a transaction in progress.
     commit_transaction: bool,
 
     /// Auxiliary data associated with the buffer.
     aux: A,
+
+    /// For a synchronized queue (see [InputQueue::synchronized]), the key at
+    /// which the buffer's range of keys starts, so that every record in the
+    /// buffer has a key of at least this one.  `None` for an entry that has
+    /// no records to order, such as one with only auxiliary data.
+    lower: Option<OrderKey>,
+
+    /// Whether the queue's floor admits the entry.  The queue reports the
+    /// buffer's records to the consumer as buffered only then, so that the
+    /// pipeline does not take steps for records that it may not flush yet.
+    admitted: bool,
 }
 
 impl<A, B> InputQueueEntry<A, B> {
@@ -301,8 +350,11 @@ impl<A, B> InputQueueEntry<A, B> {
             buffer: None,
             timestamp,
             start_transaction: None,
+            on_all_hosts: false,
             commit_transaction: false,
             aux,
+            lower: None,
+            admitted: false,
         }
     }
 
@@ -316,6 +368,18 @@ impl<A, B> InputQueueEntry<A, B> {
     pub fn with_start_transaction(self, start_transaction: Option<Option<String>>) -> Self {
         Self {
             start_transaction,
+            on_all_hosts: false,
+            ..self
+        }
+    }
+
+    /// Like [Self::with_start_transaction], for a transaction that must contain
+    /// the input of every host of a distributed connector (see
+    /// [InputConsumer::start_transaction_on_all_hosts]).
+    pub fn with_start_transaction_on_all_hosts(self, label: Option<String>) -> Self {
+        Self {
+            start_transaction: Some(label),
+            on_all_hosts: true,
             ..self
         }
     }
@@ -329,6 +393,12 @@ impl<A, B> InputQueueEntry<A, B> {
     }
 }
 
+/// Returns true if `floor` admits an entry whose range of keys starts at
+/// `lower`, or that has no records to order if `lower` is `None`.
+fn admits(floor: &InputFloor, lower: Option<&OrderKey>) -> bool {
+    lower.is_none_or(|lower| floor.admits(lower))
+}
+
 /// A thread-safe queue for collecting and flushing input buffers.
 ///
 /// Commonly used by `InputReader` implementations for staging buffers from
@@ -338,6 +408,84 @@ pub struct InputQueue<A = (), B = Box<dyn InputBuffer>> {
     pub queue: Mutex<VecDeque<InputQueueEntry<A, B>>>,
     pub consumer: Box<dyn InputConsumer>,
     pub transaction_in_progress: AtomicBool,
+
+    /// A transaction boundary that the connector requested and the pipeline
+    /// has not reached yet.  The queue flushes nothing until it does.
+    pending_boundary: Mutex<Pending>,
+
+    /// For a synchronized queue (see [Self::synchronized]), the global floor
+    /// `F`.  `None` for a queue that is not synchronized.
+    floor: Mutex<Option<InputFloor>>,
+
+    /// For a synchronized queue, the key that [Self::push_entry] gives the
+    /// entries pushed now as their `lower` key (see [Self::set_push_lower]).
+    push_lower: Mutex<Option<OrderKey>>,
+
+    /// For a synchronized queue, a floor on the keys of the records that the
+    /// connector has not queued yet (see [Self::set_reading_floor]).
+    reading: Mutex<InputFloor>,
+
+    /// For a synchronized queue, the size of the entries that the floor does
+    /// not admit yet (see [InputConsumer::set_held]).
+    held: Mutex<BufferSize>,
+
+    /// For a synchronized queue, the `lower` key of the entry that
+    /// [Self::flush_with_aux_until] has taken off the queue but not flushed
+    /// or put back yet, if any.  It still counts toward the floor of the
+    /// records that are not flushed.
+    in_flight: Mutex<Option<OrderKey>>,
+}
+
+/// How long a connector may wait for a transaction boundary before
+/// [InputQueue] reports it.  It reports it again each time the wait doubles.
+const BOUNDARY_WARNING_THRESHOLD: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+thread_local! {
+    /// The time that [now] returns on this thread, if a test set one.
+    static FAKE_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Returns the current time, which a test can replace with `FAKE_NOW` so that
+/// it does not depend on how fast it runs.
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = FAKE_NOW.with(|now| now.get()) {
+        return now;
+    }
+    Instant::now()
+}
+
+/// A pending transaction boundary, with how long the connector has waited.
+struct Pending {
+    boundary: PendingBoundary,
+    wait: LongOperationWarning,
+}
+
+impl Pending {
+    fn new(boundary: PendingBoundary) -> Self {
+        Self {
+            boundary,
+            wait: LongOperationWarning::new_at(now(), BOUNDARY_WARNING_THRESHOLD),
+        }
+    }
+}
+
+/// A transaction boundary that the pipeline has not reached yet (see
+/// [InputConsumer::open_transaction]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PendingBoundary {
+    /// No boundary is pending.
+    #[default]
+    None,
+
+    /// The connector requested a transaction, which the pipeline has not
+    /// opened yet.
+    Open,
+
+    /// The connector committed transaction `id`, which the pipeline has not
+    /// closed yet.
+    Close(TransactionId),
 }
 
 impl<A, B: InputBuffer> InputQueue<A, B> {
@@ -346,19 +494,280 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
             queue: Mutex::new(VecDeque::new()),
             consumer,
             transaction_in_progress: AtomicBool::new(false),
+            pending_boundary: Mutex::new(Pending::new(PendingBoundary::None)),
+            floor: Mutex::new(None),
+            push_lower: Mutex::new(None),
+            reading: Mutex::new(InputFloor::NotReady),
+            held: Mutex::new(BufferSize::empty()),
+            in_flight: Mutex::new(None),
         }
     }
 
-    pub fn push_entry(&self, entry: InputQueueEntry<A, B>, errors: Vec<ParseError>) {
-        self.consumer.parse_errors(errors);
-        let len = entry
+    /// Returns this queue made synchronized, for a connector that reads its
+    /// input in ranges of keys and orders it across hosts (see
+    /// `TransportConfig::synchronizes_input` and the
+    /// `feldera_types::coordination` module).
+    ///
+    /// A synchronized queue holds back each entry until its floor, initially
+    /// [InputFloor::NotReady], admits the start of the entry's range (see
+    /// [Self::set_input_floor]).  A flush stops at the first entry that the
+    /// floor does not admit.  Otherwise, it works as for a queue that is not
+    /// synchronized.  The entries that the floor holds back still count for
+    /// backpressure (see [InputConsumer::set_held]).
+    pub fn synchronized(self) -> Self {
+        *self.floor.lock().unwrap() = Some(InputFloor::NotReady);
+        self
+    }
+
+    /// Raises the floor of a synchronized queue to `floor`, and reports the
+    /// records that it newly admits as buffered.  Returns true if the floor
+    /// rose.  A floor that is not higher than the queue's does nothing.
+    fn raise_floor(&self, floor: InputFloor) -> bool {
+        let mut queue = self.queue.lock().unwrap();
+        {
+            let mut current = self.floor.lock().unwrap();
+            if current.as_ref().is_none_or(|current| floor <= *current) {
+                return false;
+            }
+            *current = Some(floor.clone());
+        }
+        let mut held = self.held.lock().unwrap();
+        for entry in queue.iter_mut() {
+            if !entry.admitted && admits(&floor, entry.lower.as_ref()) {
+                entry.admitted = true;
+                let len = Self::entry_len(entry);
+                *held = held.saturating_sub(len);
+                self.consumer.buffered(len);
+            }
+        }
+        // Report under the `held` lock, so that the reports reach the
+        // consumer in the order of the changes.  Otherwise, a stale total
+        // could overwrite a newer one and keep the endpoint full.
+        self.consumer.set_held(*held);
+        true
+    }
+
+    /// Raises the floor of a synchronized queue to `floor` (see
+    /// `raise_floor`), and reports the connector's own floor again,
+    /// because the entries that it admits no longer hold it down.
+    pub fn set_input_floor(&self, floor: InputFloor) {
+        if self.raise_floor(floor) {
+            self.report_input_floor();
+        }
+    }
+
+    /// For a synchronized queue, records that every record that the
+    /// connector has not queued yet has a key of at least `floor`, and
+    /// reports the connector's floor (see [Self::report_input_floor]).
+    pub fn set_reading_floor(&self, floor: InputFloor) {
+        *self.reading.lock().unwrap() = floor;
+        self.report_input_floor();
+    }
+
+    /// For a synchronized queue, reports the connector's floors to the
+    /// consumer (see [InputConsumer::report_input_floor]): the lowest key of a
+    /// record that the queue has not flushed, and of one that it has not
+    /// admitted, either queued or not read yet.  If the consumer answers with
+    /// the global floor at once, raises the floor to it, and repeats until the
+    /// floor stays the same.  A queue that is not synchronized does nothing.
+    ///
+    /// The connector queues its ranges in key order, so the lowest key of a
+    /// queued entry is that of the first one that has a key, or of the entry
+    /// that a flush has taken off the queue, if it has one.
+    pub fn report_input_floor(&self) {
+        if self.input_floor().is_none() {
+            return;
+        }
+        loop {
+            let (unflushed, unadmitted) = {
+                let queue = self.queue.lock().unwrap();
+                let reading = self.reading.lock().unwrap().clone();
+                let in_flight = self.in_flight.lock().unwrap().clone();
+                let first = |unadmitted_only: bool| {
+                    queue
+                        .iter()
+                        .filter(|entry| !unadmitted_only || !entry.admitted)
+                        .find_map(|entry| entry.lower.clone())
+                        .map_or(reading.clone(), |lower| {
+                            reading.clone().min(InputFloor::Key(lower))
+                        })
+                };
+                let unflushed = match in_flight {
+                    Some(lower) => first(false).min(InputFloor::Key(lower)),
+                    None => first(false),
+                };
+                (unflushed, first(true))
+            };
+            match self.consumer.report_input_floor(unflushed, unadmitted) {
+                Some(floor) if self.raise_floor(floor.clone()) => (),
+                _ => break,
+            }
+        }
+    }
+
+    /// For a synchronized queue of a connector that reads its input in
+    /// ranges in key order, runs `read`, which queues one range, all of
+    /// whose keys are at least `lower`.
+    ///
+    /// Sets the reading floor to `lower` before reading, because the connector
+    /// has queued all of the ranges before this one, and tags the range's
+    /// entries with `lower`.  Thus, once the global floor reaches `lower`, the
+    /// range's entries are admitted as `read` queues them.
+    ///
+    /// The range must be no wider than the `LATENESS` of the column that
+    /// orders it, so that admitting it at floor `lower` makes none of the
+    /// records that no host has flushed yet late (see the
+    /// `feldera_types::coordination` module).
+    pub async fn read_synchronized_range<T>(
+        &self,
+        lower: OrderKey,
+        read: impl Future<Output = T>,
+    ) -> T {
+        self.set_push_lower(Some(lower.clone()));
+        self.set_reading_floor(InputFloor::Key(lower));
+        let result = read.await;
+        self.set_push_lower(None);
+        result
+    }
+
+    /// Returns the floor of a synchronized queue, or `None` if the queue is
+    /// not synchronized.
+    pub fn input_floor(&self) -> Option<InputFloor> {
+        self.floor.lock().unwrap().clone()
+    }
+
+    /// Gives the entries that [Self::push_entry] pushes from now on the
+    /// `lower` key `lower`, until the next call.
+    pub fn set_push_lower(&self, lower: Option<OrderKey>) {
+        *self.push_lower.lock().unwrap() = lower;
+    }
+
+    fn entry_len(entry: &InputQueueEntry<A, B>) -> BufferSize {
+        entry
             .buffer
             .as_ref()
-            .map_or(BufferSize::empty(), |buffer| buffer.len());
+            .map_or(BufferSize::empty(), |buffer| buffer.len())
+    }
+
+    /// Returns true if the front entry of `queue` may be flushed now: always
+    /// for a queue that is not synchronized, and once the floor admits it for
+    /// one that is.
+    fn front_admitted(&self, queue: &VecDeque<InputQueueEntry<A, B>>) -> bool {
+        queue.front().is_some_and(|entry| entry.admitted)
+    }
+
+    fn set_pending_boundary(&self, boundary: PendingBoundary) {
+        *self.pending_boundary.lock().unwrap() = Pending::new(boundary);
+    }
+
+    /// Returns true if the connector must not flush now, because the pipeline
+    /// has not reached the transaction boundary that the connector requested.
+    ///
+    /// The wait ends without anything here doing more, because:
+    ///
+    /// - The connector's request is already with the pipeline: the queue
+    ///   passes a request to the consumer before it starts to wait.  A
+    ///   multihost host reports its connectors' requests to the coordinator.
+    ///
+    /// - The coordinator opens a transaction whenever a host reports a request,
+    ///   and adds the connector to an open transaction when it sees the
+    ///   request.  It commits the transaction when no host reports a request
+    ///   for it any more.
+    ///
+    /// - After a request, the connector waits until it is in the open
+    ///   transaction (see [InputConsumer::joined_transaction]), not only until
+    ///   a transaction is open.  The coordinator may already have decided to
+    ///   commit that transaction without the connector.
+    ///
+    /// - The records that wait still count as buffered, so the host requests
+    ///   another step, which flushes them once the boundary is reached.
+    ///
+    /// - The coordinator commits a transaction with steps that flush no input,
+    ///   so no records can land in a transaction that is committing.
+    ///
+    fn awaiting_boundary(&self) -> bool {
+        let mut pending = self.pending_boundary.lock().unwrap();
+        if pending.boundary == PendingBoundary::None {
+            return false;
+        }
+        let reached = match pending.boundary {
+            PendingBoundary::None => true,
+            PendingBoundary::Open => self
+                .consumer
+                .joined_transaction()
+                .is_none_or(|joined| joined.is_some()),
+            // A transaction that opens right after the commit is a different
+            // transaction, so its records may land in it.  This checks the open
+            // transaction, not membership: the coordinator may stop counting the
+            // connector in the transaction before it commits.
+            PendingBoundary::Close(id) => self
+                .consumer
+                .open_transaction()
+                .is_none_or(|open| open != Some(id)),
+        };
+        if reached {
+            *pending = Pending::new(PendingBoundary::None);
+        }
+        !reached
+    }
+
+    /// If the connector has input that waits for a transaction boundary, and
+    /// has waited longer than [BOUNDARY_WARNING_THRESHOLD], reports it to the
+    /// consumer as a non-fatal error, and again each time the wait doubles.
+    ///
+    /// A connector with nothing queued holds nothing back, so a long wait is
+    /// normal: for example, a connector that commits its part of a
+    /// transaction early waits for the transaction's other connectors to
+    /// finish theirs.
+    ///
+    /// The caller must not hold the lock on `queue`.
+    fn report_long_wait(&self) {
+        if self.queue.lock().unwrap().is_empty() {
+            return;
+        }
+        let mut pending = self.pending_boundary.lock().unwrap();
+        let boundary = pending.boundary;
+        if boundary == PendingBoundary::None {
+            return;
+        }
+        pending.wait.check_at(now(), |elapsed| {
+            let waiting_for = match boundary {
+                PendingBoundary::Close(id) => format!("to commit transaction {id}"),
+                _ => "to open the transaction that it requested".to_string(),
+            };
+            self.consumer.error(
+                false,
+                anyhow::anyhow!(
+                    "this connector has waited {} seconds for the pipeline {waiting_for}, and it reads no more input until then",
+                    elapsed.as_secs()
+                ),
+                Some("transaction_boundary"),
+            );
+        });
+    }
+
+    pub fn push_entry(&self, mut entry: InputQueueEntry<A, B>, errors: Vec<ParseError>) {
+        self.consumer.parse_errors(errors);
+        let len = Self::entry_len(&entry);
 
         let mut queue = self.queue.lock().unwrap();
+        if entry.lower.is_none() {
+            entry.lower = self.push_lower.lock().unwrap().clone();
+        }
+        entry.admitted = match &*self.floor.lock().unwrap() {
+            None => true,
+            Some(floor) => admits(floor, entry.lower.as_ref()),
+        };
+        let admitted = entry.admitted;
         queue.push_back(entry);
-        self.consumer.buffered(len);
+        if admitted {
+            self.consumer.buffered(len);
+        } else {
+            let mut held = self.held.lock().unwrap();
+            *held += len;
+            // Report under the `held` lock (see [Self::raise_floor]).
+            self.consumer.set_held(*held);
+        }
 
         // The endpoint pushed an empty buffer. This likely indicates that the accompanying aux data
         // needs to be processed by the endpoint after preceding buffers have been flushed. However,
@@ -438,20 +847,53 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
 
         let mut stop = false;
 
-        while !stop && total.records < n {
+        while !stop && total.records < n && !self.awaiting_boundary() {
             let Some(InputQueueEntry {
                 buffer,
                 timestamp,
                 aux,
                 start_transaction,
+                on_all_hosts,
                 commit_transaction,
-            }) = self.queue.lock().unwrap().pop_front()
+                lower,
+                admitted,
+            }) = ({
+                let mut queue = self.queue.lock().unwrap();
+                if self.front_admitted(&queue) {
+                    let entry = queue.pop_front();
+                    // Until the entry is flushed or put back, a report of the
+                    // floor must still see it.
+                    if let Some(entry) = &entry {
+                        self.in_flight.lock().unwrap().clone_from(&entry.lower);
+                    }
+                    entry
+                } else {
+                    None
+                }
+            })
             else {
                 break;
             };
 
             if let Some(label) = start_transaction {
-                self.start_transaction(label.as_deref());
+                self.start_transaction(label.as_deref(), on_all_hosts);
+                if self.awaiting_boundary() {
+                    // Keep the entry, without its request, for when the
+                    // transaction opens.
+                    self.queue.lock().unwrap().push_front(InputQueueEntry {
+                        buffer,
+                        timestamp,
+                        aux,
+                        start_transaction: None,
+                        on_all_hosts: false,
+                        commit_transaction,
+                        lower,
+                        admitted,
+                    });
+                    *self.in_flight.lock().unwrap() = None;
+                    stop = true;
+                    break;
+                }
             }
 
             if let Some(mut buffer) = buffer {
@@ -459,10 +901,11 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
                 if let Some(hasher) = hasher.as_mut() {
                     buffer.hash(hasher);
                 }
-                buffer.flush();
+                stop = !self.consumer.check_flush(buffer.flush());
             }
+            *self.in_flight.lock().unwrap() = None;
 
-            stop = stop_at(&aux);
+            stop |= stop_at(&aux);
             consumed_aux.push((timestamp, aux));
 
             if commit_transaction && self.commit_transaction() {
@@ -473,6 +916,8 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
         // Process any entries with aux data only.
         let mut queue = self.queue.lock().unwrap();
         while !stop
+            && !self.awaiting_boundary()
+            && self.front_admitted(&queue)
             && queue
                 .front()
                 .is_some_and(|InputQueueEntry { buffer, .. }| buffer.is_none())
@@ -481,7 +926,10 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
                 timestamp,
                 aux,
                 start_transaction,
+                on_all_hosts,
                 commit_transaction,
+                lower,
+                admitted,
                 ..
             }) = queue.pop_front()
             else {
@@ -489,7 +937,20 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
             };
 
             if let Some(label) = start_transaction {
-                self.start_transaction(label.as_deref());
+                self.start_transaction(label.as_deref(), on_all_hosts);
+                if self.awaiting_boundary() {
+                    queue.push_front(InputQueueEntry {
+                        buffer: None,
+                        timestamp,
+                        aux,
+                        start_transaction: None,
+                        on_all_hosts: false,
+                        commit_transaction,
+                        lower,
+                        admitted,
+                    });
+                    break;
+                }
             }
 
             stop = stop_at(&aux);
@@ -499,6 +960,10 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
                 break;
             }
         }
+        drop(queue);
+        self.report_long_wait();
+        // Flushing can raise the lowest key that is not flushed.
+        self.report_input_floor();
 
         (total, hasher, consumed_aux)
     }
@@ -511,13 +976,18 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
         self.len() == 0
     }
 
-    fn start_transaction(&self, label: Option<&str>) -> bool {
+    fn start_transaction(&self, label: Option<&str>, on_all_hosts: bool) -> bool {
         if self
             .transaction_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            self.consumer.start_transaction(label);
+            if on_all_hosts {
+                self.consumer.start_transaction_on_all_hosts(label);
+            } else {
+                self.consumer.start_transaction(label);
+            }
+            self.set_pending_boundary(PendingBoundary::Open);
             true
         } else {
             false
@@ -531,10 +1001,20 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
             .is_ok()
         {
             self.consumer.commit_transaction();
+            self.pending_close();
             true
         } else {
             false
         }
+    }
+
+    /// Records that the connector committed the transaction that is open now,
+    /// if any.
+    fn pending_close(&self) {
+        self.set_pending_boundary(match self.consumer.open_transaction() {
+            Some(Some(id)) => PendingBoundary::Close(id),
+            _ => PendingBoundary::None,
+        });
     }
 }
 
@@ -554,15 +1034,23 @@ impl InputQueue<(), Box<dyn InputBuffer>> {
     ///
     /// Only non-fault-tolerant input adapters can use this.
     pub fn queue(&self) {
+        // This does not hold back entries that a synchronized queue's floor
+        // does not admit, so a synchronized queue must use
+        // [InputQueue::flush_with_aux_until].
+        debug_assert!(
+            self.input_floor().is_none(),
+            "a synchronized InputQueue must flush with flush_with_aux_until"
+        );
         let mut total = BufferSize::empty();
         let n = self.consumer.max_batch_size();
         let mut consumed = Vec::new();
 
-        while total.records < n {
+        while total.records < n && !self.awaiting_boundary() {
             let Some(InputQueueEntry {
                 buffer,
                 timestamp,
                 start_transaction,
+                on_all_hosts,
                 commit_transaction,
                 ..
             }) = self.queue.lock().unwrap().pop_front()
@@ -570,44 +1058,54 @@ impl InputQueue<(), Box<dyn InputBuffer>> {
                 break;
             };
 
-            if let Some(label) = start_transaction
-                && self
-                    .transaction_in_progress
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                self.consumer.start_transaction(label.as_deref());
+            if let Some(label) = start_transaction {
+                self.start_transaction(label.as_deref(), on_all_hosts);
+                if self.awaiting_boundary() {
+                    // Keep the entry, without its request, for when the
+                    // transaction opens.
+                    self.queue.lock().unwrap().push_front(InputQueueEntry {
+                        buffer,
+                        timestamp,
+                        start_transaction: None,
+                        on_all_hosts: false,
+                        commit_transaction,
+                        aux: (),
+                        lower: None,
+                        admitted: true,
+                    });
+                    break;
+                }
             }
 
             if let Some(mut buffer) = buffer {
                 let mut taken = buffer.take_some(n - total.records);
                 total += taken.len();
                 consumed.push(Watermark::new(timestamp, None));
-                taken.flush();
+                if !self.consumer.check_flush(taken.flush()) {
+                    break;
+                }
                 drop(taken);
                 if !buffer.is_empty() {
                     self.queue.lock().unwrap().push_front(InputQueueEntry {
                         buffer: Some(buffer),
                         timestamp,
                         start_transaction: None,
+                        on_all_hosts: false,
                         commit_transaction,
                         aux: (),
+                        lower: None,
+                        admitted: true,
                     });
                     break;
                 }
             }
 
             if commit_transaction {
-                if self
-                    .transaction_in_progress
-                    .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    self.consumer.commit_transaction();
-                }
+                self.commit_transaction();
                 break;
             }
         }
+        self.report_long_wait();
         self.consumer.extended(total, None, consumed);
     }
 }
@@ -622,9 +1120,24 @@ pub trait InputReader: Send + Sync {
     fn request(&self, command: InputReaderCommand);
 
     /// Returns true if the endpoint is closed, meaning that it has already
-    /// acted on all of the commands that it ever will. A closed endpoint can be
-    /// one that came to the end of its input (and is not waiting for more to
-    /// arrive) or one that encountered a fatal error and cannot continue.
+    /// acted on all of the commands that it ever will.  An endpoint closes
+    /// after [InputReaderCommand::Disconnect] or after a fatal error.
+    ///
+    /// An endpoint should not close just because it came to the end of its
+    /// input.  An endpoint that calls [InputConsumer::eoi] must keep acting on
+    /// commands until it is told to [InputReaderCommand::Disconnect].
+    /// (Otherwise, the controller removes the endpoint, so it no longer
+    /// appears in statistics, cannot be paused or started or issue completion
+    /// tokens, and is left out of checkpoints.  When the pipeline resumes from
+    /// such a checkpoint, the endpoint appears to be new, so the pipeline
+    /// waits for approval and the endpoint starts reading again from the
+    /// beginning.)
+    ///
+    /// The controller waits for an endpoint to act on a command such as
+    /// [InputReaderCommand::Queue] until it acts on it or closes, even after
+    /// it asks the endpoint to [InputReaderCommand::Disconnect].  An endpoint
+    /// that stops acting on commands without closing makes the controller wait
+    /// forever.
     ///
     /// An endpoint is often implemented in terms of a channel to a thread. In
     /// such a case, this can be implemented in terms of `is_closed` on the
@@ -653,6 +1166,16 @@ pub trait InputReader: Send + Sync {
         self.request(InputReaderCommand::Disconnect);
     }
 
+    /// Takes a future that completes when the reader's worker and cleanup have
+    /// finished. The controller registers it when opening the reader and waits
+    /// for it in blocking shutdown, including for readers removed earlier.
+    ///
+    /// Taking this future must not initiate shutdown or block. Readers without
+    /// asynchronous cleanup need not implement this hook.
+    fn take_completion(&self) -> Option<futures::future::BoxFuture<'static, ()>> {
+        None
+    }
+
     /// Returns the approximate amount of memory used by the connector's
     /// underlying implementation.  For the Kafka connectors, for example, this
     /// is the amount of memory used by librdkafka.  Not all connectors use a
@@ -660,6 +1183,27 @@ pub trait InputReader: Send + Sync {
     fn memory(&self) -> usize {
         0
     }
+
+    /// For a distributed connector whose hosts must all use a value that one
+    /// host chooses before they read input, returns the value that this host
+    /// chose, if this host is the one that chooses it (see
+    /// `TransportConfig::needs_input_choice`).  The reader must choose the
+    /// value before its endpoint's `open` returns.
+    ///
+    /// The default implementation returns `None`.
+    fn startup_choice(&self) -> Option<JsonValue> {
+        None
+    }
+
+    /// For a synchronized input connector (see
+    /// `TransportConfig::synchronizes_input`), raises the global floor `F` to
+    /// the one that the coordinator computed: the reader may admit the records
+    /// that `floor` allows (see the `feldera_types::coordination` module).  A
+    /// floor that is not higher than the reader's does nothing.
+    ///
+    /// A reader that synchronizes its input starts with
+    /// [InputFloor::NotReady].  The default implementation does nothing.
+    fn set_input_floor(&self, _floor: InputFloor) {}
 }
 
 /// Position in an input stream, including the timestamp when the data was ingested
@@ -751,6 +1295,10 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// the controller will request them in future [InputReaderCommand::Queue]
     /// messages. The endpoint must not make further calls to
     /// [InputConsumer::buffered] or [InputConsumer::parse_errors].
+    ///
+    /// The endpoint must keep acting on commands after this call, until
+    /// [InputReaderCommand::Disconnect], because the controller removes an
+    /// endpoint that closes (see [InputReader::is_closed]).
     fn eoi(&self);
 
     /// Request the controller to schedule a step even if the connector hasn't queued
@@ -773,12 +1321,69 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// when all the connectors have committed it.
     fn start_transaction(&self, label: Option<&str>);
 
+    /// Like [`start_transaction`](Self::start_transaction), for a transaction
+    /// that must contain the input of every host of a distributed connector.
+    /// Every host calls this, and the pipeline keeps the transaction open
+    /// until all of the hosts have committed it.
+    ///
+    /// The default implementation calls `start_transaction`, which is right
+    /// for a single-host pipeline.
+    fn start_transaction_on_all_hosts(&self, label: Option<&str>) {
+        self.start_transaction(label);
+    }
+
     /// The connector is committing a transaction started by a previous `start_transaction` call.
     ///
     /// This function can be invoked in response to a `Queue` command after pushing all updates that
     /// belong to the the transaction, immediately before calling `extended`. The connector cannot
     /// queue any more updates after this function is invoked, until the next `Queue` command.
     fn commit_transaction(&self);
+
+    /// Reports which transaction, if any, the records that the connector
+    /// flushes now land in.  [InputQueue] uses this to keep each of a
+    /// connector's records on the side of a transaction boundary that the
+    /// connector requested.
+    ///
+    /// The answer differs between single-host and multihost pipelines:
+    ///
+    /// - A single-host pipeline acts on
+    ///   [`start_transaction`](Self::start_transaction) and
+    ///   [`commit_transaction`](Self::commit_transaction) at once, so records
+    ///   that the connector flushes after a request already land on the
+    ///   requested side of the boundary.  This returns `None`, and
+    ///   [InputQueue] never holds records back.
+    ///
+    /// - A host of a multihost pipeline only reports its connectors' requests
+    ///   to the coordinator, which opens and commits the transaction on every
+    ///   host later, between steps.  Records flushed before then would land on
+    ///   the wrong side of the boundary.  This returns `Some(Some(id))` while
+    ///   transaction `id` is open and `Some(None)` while no transaction is
+    ///   open.  After a request, [InputQueue] holds the connector's records
+    ///   until the coordinator has acted on it: after a start, until a
+    ///   transaction is open; after a commit of transaction `id`, until `id`
+    ///   is no longer open.
+    ///
+    /// The default implementation returns `None`, which is right for a
+    /// single-host pipeline.
+    fn open_transaction(&self) -> Option<Option<TransactionId>> {
+        None
+    }
+
+    /// Like [`open_transaction`](Self::open_transaction), but reports an open
+    /// transaction only if the pipeline counts this connector in it.
+    ///
+    /// In a multihost pipeline, the coordinator decides which connectors are
+    /// in a transaction, from requests that reach it late.  It may already
+    /// have decided to commit the open transaction without the connector, so
+    /// records that the connector flushes into it after a request would leave
+    /// the rest of the connector's transaction for another one, or for none.
+    /// [InputQueue] uses this to wait after a request until the connector is
+    /// in the open transaction.
+    ///
+    /// The default implementation returns the same as `open_transaction`.
+    fn joined_transaction(&self) -> Option<Option<TransactionId>> {
+        self.open_transaction()
+    }
 
     /// Register connector-specific metrics for Prometheus export.
     ///
@@ -787,6 +1392,52 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// will be polled on every scrape.  The default implementation is a no-op,
     /// so connectors that have no custom metrics need not override it.
     fn set_custom_metrics(&self, _metrics: Arc<dyn ConnectorMetrics>) {}
+
+    /// Reports that this host of a distributed connector reads `mine` of the
+    /// `total` units, such as partitions or files, that the hosts divide, so
+    /// that the controller can give this host the same fraction of the
+    /// connector's backpressure thresholds.  A host that reads the rest of the
+    /// input alone, such as the host that follows a table's log after the
+    /// snapshot, reports `(1, 1)`.  The default implementation does nothing.
+    fn set_input_share(&self, _mine: usize, _total: usize) {}
+
+    /// For a synchronized input connector (see
+    /// `TransportConfig::synchronizes_input`), reports this host's floors:
+    ///
+    /// - `unflushed`, the host's floor `f_h`: every record that the reader has
+    ///   not flushed to the circuit yet, including the ones that it has not
+    ///   read yet, has a key of at least `unflushed` (see the
+    ///   `feldera_types::coordination` module).
+    ///
+    /// - `unadmitted`: every record that the reader has not admitted yet has a
+    ///   key of at least `unadmitted`.
+    ///
+    /// Returns the global floor to use from now on, if this host decides it
+    /// alone, because it reads all of the connector's input.  Otherwise,
+    /// returns `None`, and the global floor arrives later through
+    /// [InputReader::set_input_floor].  A host that decides alone flushes its
+    /// records in the order that it admits them, so it may use `unadmitted`.
+    /// Hosts that the coordinator synchronizes flush at their own pace, so
+    /// they report `unflushed`.
+    ///
+    /// The default implementation returns `Some(unadmitted)`, as for a
+    /// connector on a single host.
+    fn report_input_floor(
+        &self,
+        _unflushed: InputFloor,
+        unadmitted: InputFloor,
+    ) -> Option<InputFloor> {
+        Some(unadmitted)
+    }
+
+    /// For a synchronized input connector, reports the size of the records
+    /// that the reader has queued but not admitted yet, because the floor
+    /// holds them back.  They count toward the connector's queue limits, so
+    /// that a host that reads ahead of the others pauses, but not toward the
+    /// records that trigger a step, because a step cannot take them yet.
+    ///
+    /// The default implementation does nothing.
+    fn set_held(&self, _held: BufferSize) {}
 
     /// Returns a watch receiver that fires each time pipeline step processing
     /// completes.  The value is the count of fully-processed steps
@@ -849,6 +1500,20 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// Optional tag that can be used for additional context
     /// e.g. for rate limiting
     fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>);
+
+    /// Checks `result`, the outcome of flushing input to the circuit.
+    ///
+    /// A failed flush is a fatal error of the endpoint: this reports it with
+    /// [`Self::error`] and returns `false`.
+    fn check_flush(&self, result: AnyResult<()>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.error(true, error, None);
+                false
+            }
+        }
+    }
 
     /// Updates the health status of the connector.
     fn update_connector_health(&self, health: ConnectorHealth);
@@ -1014,8 +1679,107 @@ where
             .map_err(|e| anyhow::anyhow!("unable to parse checkpointed connector state (checkpointed state: {metadata}; parse error: {e})"))
 }
 
-#[doc(hidden)]
-pub type AsyncErrorCallback = Box<dyn Fn(bool, AnyError, Option<&'static str>) + Send + Sync>;
+/// The key, in an object of resume info, that lists the features that a
+/// reader of the resume info must support (see
+/// [InputEndpoint::resume_features]).
+pub const REQUIRED_FEATURES_KEY: &str = "required_features";
+
+/// Records in `resume_info`, which must be a JSON object, that resuming from
+/// it requires each of `features` (see [InputEndpoint::resume_features]).
+///
+/// # Panics
+///
+/// If `resume_info` is not an object.
+pub fn require_resume_features(resume_info: &mut JsonValue, features: &[&str]) {
+    let object = resume_info
+        .as_object_mut()
+        .expect("resume info with required features must be a JSON object");
+    let required = object
+        .entry(REQUIRED_FEATURES_KEY)
+        .or_insert_with(|| JsonValue::Array(Vec::new()))
+        .as_array_mut()
+        .expect("required features must be an array");
+    for feature in features {
+        if !required.iter().any(|f| f == feature) {
+            required.push(JsonValue::from(*feature));
+        }
+    }
+}
+
+/// Checks that each feature that `resume_info` requires (see
+/// [require_resume_features]) is in `known`, and returns `resume_info` without
+/// the list.
+///
+/// Returns an error if `resume_info` requires a feature that is not in
+/// `known`, or if the list is not an array of strings.
+pub fn take_resume_features(
+    resume_info: Option<JsonValue>,
+    known: &[&str],
+) -> AnyResult<Option<JsonValue>> {
+    let Some(mut resume_info) = resume_info else {
+        return Ok(None);
+    };
+    let Some(required) = resume_info
+        .as_object_mut()
+        .and_then(|object| object.remove(REQUIRED_FEATURES_KEY))
+    else {
+        return Ok(Some(resume_info));
+    };
+    let required = required
+        .as_array()
+        .and_then(|required| required.iter().map(JsonValue::as_str).collect::<Option<Vec<_>>>())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "the checkpointed connector state has an invalid '{REQUIRED_FEATURES_KEY}': {required}"
+            )
+        })?;
+    let unknown = required
+        .into_iter()
+        .filter(|feature| !known.contains(feature))
+        .collect::<Vec<_>>();
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "the checkpointed connector state requires {}, which this version of Feldera does not support.  A newer version of Feldera wrote the checkpoint.  Resume the pipeline with that version, or a later one.",
+            unknown
+                .iter()
+                .map(|feature| format!("'{feature}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(Some(resume_info))
+}
+
+/// The controller side of an output endpoint.
+///
+/// [`OutputEndpoint::connect`] hands the endpoint one of these. The endpoint
+/// keeps it and calls it from any thread, for example from a delivery callback
+/// that the transport library runs on its own thread, to report what happens
+/// outside the [`OutputEndpoint`] methods. This is the output counterpart of
+/// the reporting methods of [`InputConsumer`].
+pub trait OutputEndpointCallbacks: Send + Sync {
+    /// Reports an asynchronous error, i.e., an error that happens outside the
+    /// context of the [`OutputEndpoint::push_buffer`] method. For instance, a
+    /// reliable message bus like Kafka may notify the endpoint about a failure
+    /// to deliver a previously sent message via an async callback. `fatal`
+    /// indicates an error that the endpoint cannot recover from. The optional
+    /// `tag` groups errors of one kind, e.g., for rate limiting.
+    fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>);
+
+    /// Updates the health status of the connector.
+    ///
+    /// An endpoint that retries an operation for a long time, such as a sink
+    /// that waits for a broker to come back, reports itself unhealthy while it
+    /// waits and healthy again once it succeeds. The status is visible in the
+    /// pipeline statistics.
+    fn update_connector_health(&self, health: ConnectorHealth);
+
+    /// Registers connector-specific metrics for Prometheus export.
+    ///
+    /// An endpoint may call this once to provide an [`Arc<dyn ConnectorMetrics>`]
+    /// whose [`ConnectorMetrics::metrics`] will be polled on every scrape.
+    fn set_custom_metrics(&self, metrics: Arc<dyn ConnectorMetrics>);
+}
 
 /// Command handler API exposed by connectors.
 ///
@@ -1082,6 +1846,16 @@ pub enum OutputBatchType {
 /// A bounded wait is not an exception worth making: "bounded" here has to mean
 /// short enough to sit inside a shutdown, and a retry budget measured in
 /// minutes does not.
+///
+/// # Initialization must not wait for another host
+///
+/// In a multihost pipeline, an endpoint must not wait for another host while
+/// it is created or connected.  The coordinator can hold the other hosts back
+/// until this host has initialized, so such a wait can last until it gives up.
+/// An endpoint that needs another host, such as a part of a distributed
+/// connector that needs its leader, waits for it in a step instead: the
+/// pipeline runs its first step only after the coordinator has activated every
+/// host.
 pub trait OutputEndpoint: Send {
     fn command_handler(&self) -> Option<Arc<dyn CommandHandler>> {
         None
@@ -1089,16 +1863,12 @@ pub trait OutputEndpoint: Send {
 
     /// Finishes establishing the connection to the output endpoint.
     ///
-    /// If the endpoint encounters any errors during output, now or later, it
-    /// invokes `async_error_callback` to notify the client about asynchronous
-    /// errors, i.e., errors that happen outside the context of the
-    /// [`OutputEndpoint::push_buffer`] method. For instance, a reliable message
-    /// bus like Kafka may notify the endpoint about a failure to deliver a
-    /// previously sent message via an async callback. If the endpoint is unable
-    /// to handle this error, it must forward it to the client via the
-    /// `async_error_callback`.  The first argument of the callback is a flag
-    /// that indicates a fatal error that the endpoint cannot recover from.
-    fn connect(&mut self, async_error_callback: AsyncErrorCallback) -> AnyResult<()>;
+    /// `callbacks` is the endpoint's channel back to the controller. If the
+    /// endpoint encounters an error that it cannot handle during output, now or
+    /// later, it must forward it through [`OutputEndpointCallbacks::error`].
+    /// The endpoint may also report its health and register its metrics
+    /// through the other methods, at connect time or later.
+    fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> AnyResult<()>;
 
     /// Maximum buffer size that this transport can transmit.
     /// The encoder should not generate buffers exceeding this size.
@@ -1147,6 +1917,11 @@ pub trait OutputEndpoint: Send {
         Ok(())
     }
 
+    /// Notifies the output endpoint that it has received the output of the
+    /// first `count` steps of the pipeline, which the output thread reports
+    /// before it counts those steps as processed.
+    fn steps_processed(&mut self, _count: Step) {}
+
     /// Whether this endpoint is [fault tolerant](crate#fault-tolerance).
     fn is_fault_tolerant(&self) -> bool;
 
@@ -1171,7 +1946,8 @@ pub trait OutputEndpoint: Send {
 // This is used by Kafka and Nexmark but both of those are optional.
 pub struct InputCommandReceiver<M, D> {
     receiver: UnboundedReceiver<InputReaderCommand>,
-    buffer: Option<InputReaderCommand>,
+    /// Commands given back with [Self::put_back], read before the receiver.
+    buffer: VecDeque<InputReaderCommand>,
     _phantom: PhantomData<(M, D)>,
 }
 
@@ -1214,7 +1990,7 @@ impl<M, D> InputCommandReceiver<M, D> {
     pub fn new(receiver: UnboundedReceiver<InputReaderCommand>) -> Self {
         Self {
             receiver,
-            buffer: None,
+            buffer: VecDeque::new(),
             _phantom: PhantomData,
         }
     }
@@ -1261,7 +2037,7 @@ impl<M, D> InputCommandReceiver<M, D> {
 
     #[doc(hidden)]
     pub async fn recv(&mut self) -> Result<InputReaderCommand, InputCommandReceiverError> {
-        match self.buffer.take() {
+        match self.buffer.pop_front() {
             Some(value) => Ok(value),
             None => self
                 .receiver
@@ -1273,7 +2049,7 @@ impl<M, D> InputCommandReceiver<M, D> {
 
     #[doc(hidden)]
     pub fn blocking_recv(&mut self) -> Result<InputReaderCommand, InputCommandReceiverError> {
-        match self.buffer.take() {
+        match self.buffer.pop_front() {
             Some(value) => Ok(value),
             None => self
                 .receiver
@@ -1284,7 +2060,7 @@ impl<M, D> InputCommandReceiver<M, D> {
 
     #[doc(hidden)]
     pub fn try_recv(&mut self) -> Result<Option<InputReaderCommand>, InputCommandReceiverError> {
-        if let Some(command) = self.buffer.take() {
+        if let Some(command) = self.buffer.pop_front() {
             Ok(Some(command))
         } else {
             match self.receiver.try_recv() {
@@ -1295,10 +2071,11 @@ impl<M, D> InputCommandReceiver<M, D> {
         }
     }
 
+    /// Returns `value` to the front of the command stream. To return several
+    /// commands in their original order, put them back last one first.
     #[doc(hidden)]
     pub fn put_back(&mut self, value: InputReaderCommand) {
-        assert!(self.buffer.is_none());
-        self.buffer = Some(value);
+        self.buffer.push_front(value);
     }
 }
 
@@ -1306,6 +2083,44 @@ impl<M, D> InputCommandReceiver<M, D> {
 mod test {
     use super::*;
     use tokio::sync::mpsc::unbounded_channel;
+
+    /// Resume info keeps its required features through a round trip, and
+    /// passes the check only if every one of them is known.
+    #[test]
+    fn resume_features() {
+        let mut info = serde_json::json!({"cursor": 3});
+        require_resume_features(&mut info, &["a"]);
+        require_resume_features(&mut info, &["a", "b"]);
+        assert_eq!(
+            info,
+            serde_json::json!({"cursor": 3, "required_features": ["a", "b"]})
+        );
+
+        let plain = serde_json::json!({"cursor": 3});
+        assert_eq!(
+            take_resume_features(Some(info.clone()), &["b", "a", "c"]).unwrap(),
+            Some(plain.clone())
+        );
+        let error = take_resume_features(Some(info), &["a"]).unwrap_err();
+        assert!(error.to_string().contains("'b'"), "{error}");
+        assert!(!error.to_string().contains("'a'"), "{error}");
+
+        // Resume info without the list, including resume info that is not an
+        // object, passes unchanged.
+        for info in [plain, serde_json::json!(7), serde_json::Value::Null] {
+            assert_eq!(
+                take_resume_features(Some(info.clone()), &[]).unwrap(),
+                Some(info)
+            );
+        }
+        assert_eq!(take_resume_features(None, &[]).unwrap(), None);
+
+        // A list that is not an array of strings is an error.
+        for required in [serde_json::json!("a"), serde_json::json!([1])] {
+            let info = serde_json::json!({"required_features": required});
+            assert!(take_resume_features(Some(info), &["a"]).is_err());
+        }
+    }
 
     /// A fault-tolerant reader must not abandon an acknowledged replay step
     /// just because a control command arrives while the replay is in progress
@@ -1351,5 +2166,1345 @@ mod test {
         assert!(matches!(replay, InputReaderCommand::Replay { .. }));
         let pause = commands.try_recv().unwrap().unwrap();
         assert!(matches!(pause, InputReaderCommand::Pause));
+    }
+}
+
+/// Tests that a connector's records land inside the transaction that it
+/// requests, when the pipeline opens and closes transactions later than the
+/// connector asks, as a multihost pipeline does.
+#[cfg(test)]
+mod transaction_boundary_tests {
+    use std::hash::Hasher;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use anyhow::Error as AnyError;
+    use chrono::Utc;
+    use feldera_types::adapter_stats::ConnectorHealth;
+    use feldera_types::config::FtModel;
+    use feldera_types::coordination::Completion;
+
+    use feldera_types::transaction::TransactionId;
+
+    use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
+    use crate::format::{BufferSize, InputBuffer, ParseError};
+
+    /// What the pipeline does with the connector's requests.
+    #[derive(Default)]
+    struct PipelineState {
+        /// The transaction that the pipeline has open, if any.  Only the test
+        /// changes this, as the coordinator would, after the connector asks.
+        open: Option<TransactionId>,
+
+        /// True if the pipeline acts on the connector's requests at once, as a
+        /// single-host pipeline does.
+        immediate: bool,
+
+        /// Each record that the connector flushed, with whether a
+        /// transaction was open when it did.
+        flushed: Vec<(u32, bool)>,
+
+        /// Non-fatal errors that the connector reported.
+        errors: Vec<String>,
+
+        /// Fatal errors that the connector reported.
+        fatal_errors: Vec<String>,
+
+        /// The number of requests that every host makes.
+        on_all_hosts: usize,
+
+        /// The number of requests to start a transaction.
+        starts: usize,
+    }
+
+    /// A consumer that, like a host of a multihost pipeline, only records the
+    /// connector's transaction requests.
+    #[derive(Clone, Default)]
+    struct Pipeline(Arc<Mutex<PipelineState>>);
+
+    impl Pipeline {
+        fn set_open(&self, open: Option<TransactionId>) {
+            self.0.lock().unwrap().open = open;
+        }
+
+        /// Returns the records flushed so far, and forgets them.
+        fn take_flushed(&self) -> Vec<(u32, bool)> {
+            std::mem::take(&mut self.0.lock().unwrap().flushed)
+        }
+
+        fn starts(&self) -> usize {
+            self.0.lock().unwrap().starts
+        }
+    }
+
+    impl InputConsumer for Pipeline {
+        fn max_batch_size(&self) -> usize {
+            usize::MAX
+        }
+        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
+            None
+        }
+        fn parse_errors(&self, _errors: Vec<ParseError>) {}
+        fn buffered(&self, _amt: BufferSize) {}
+        fn replayed(&self, _amt: BufferSize, _hash: u64) {}
+        fn extended(&self, _amt: BufferSize, _resume: Option<Resume>, _watermarks: Vec<Watermark>) {
+        }
+        fn eoi(&self) {}
+        fn request_step(&self) {}
+        fn start_transaction(&self, _label: Option<&str>) {
+            let mut state = self.0.lock().unwrap();
+            state.starts += 1;
+            if state.immediate {
+                state.open = Some(1);
+            }
+        }
+        fn start_transaction_on_all_hosts(&self, label: Option<&str>) {
+            self.0.lock().unwrap().on_all_hosts += 1;
+            self.start_transaction(label);
+        }
+        fn commit_transaction(&self) {
+            let mut state = self.0.lock().unwrap();
+            if state.immediate {
+                state.open = None;
+            }
+        }
+        fn open_transaction(&self) -> Option<Option<TransactionId>> {
+            let state = self.0.lock().unwrap();
+            (!state.immediate).then_some(state.open)
+        }
+        fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
+            None
+        }
+        fn error(&self, fatal: bool, error: AnyError, _tag: Option<&'static str>) {
+            let mut state = self.0.lock().unwrap();
+            let errors = if fatal {
+                &mut state.fatal_errors
+            } else {
+                &mut state.errors
+            };
+            errors.push(error.to_string());
+        }
+        fn update_connector_health(&self, _health: ConnectorHealth) {}
+    }
+
+    /// Records with consecutive IDs.
+    struct Records {
+        ids: Vec<u32>,
+        pipeline: Pipeline,
+    }
+
+    impl InputBuffer for Records {
+        fn flush(&mut self) -> anyhow::Result<()> {
+            let mut state = self.pipeline.0.lock().unwrap();
+            let open = state.open.is_some();
+            state
+                .flushed
+                .extend(self.ids.drain(..).map(|id| (id, open)));
+            Ok(())
+        }
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: self.ids.len(),
+                bytes: self.ids.len(),
+            }
+        }
+        fn hash(&self, _hasher: &mut dyn Hasher) {}
+        fn take_some(&mut self, n: usize) -> Option<Box<dyn InputBuffer>> {
+            let n = n.min(self.ids.len());
+            (n > 0).then(|| {
+                Box::new(Records {
+                    ids: self.ids.drain(..n).collect(),
+                    pipeline: self.pipeline.clone(),
+                }) as Box<dyn InputBuffer>
+            })
+        }
+    }
+
+    /// A queue entry with records `ids`.
+    fn records(pipeline: &Pipeline, ids: &[u32]) -> InputQueueEntry<(), Box<dyn InputBuffer>> {
+        InputQueueEntry::new_with_aux(Utc::now(), ()).with_buffer(Some(Box::new(Records {
+            ids: ids.to_vec(),
+            pipeline: pipeline.clone(),
+        })
+            as Box<dyn InputBuffer>))
+    }
+
+    /// Records that the circuit refuses to take.
+    struct Refused(usize);
+
+    impl InputBuffer for Refused {
+        fn flush(&mut self) -> anyhow::Result<()> {
+            anyhow::bail!("the circuit refused {} records", self.0)
+        }
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: self.0,
+                bytes: self.0,
+            }
+        }
+        fn hash(&self, _hasher: &mut dyn Hasher) {}
+        fn take_some(&mut self, n: usize) -> Option<Box<dyn InputBuffer>> {
+            let n = n.min(self.0);
+            self.0 -= n;
+            (n > 0).then(|| Box::new(Refused(n)) as Box<dyn InputBuffer>)
+        }
+    }
+
+    /// A queue entry with `n` records that the circuit refuses.
+    fn refused(n: usize) -> InputQueueEntry<(), Box<dyn InputBuffer>> {
+        InputQueueEntry::new_with_aux(Utc::now(), ())
+            .with_buffer(Some(Box::new(Refused(n)) as Box<dyn InputBuffer>))
+    }
+
+    /// A queue entry with no records.
+    fn marker() -> InputQueueEntry<(), Box<dyn InputBuffer>> {
+        InputQueueEntry::new_with_aux(Utc::now(), ())
+    }
+
+    /// The two ways that a connector flushes its queue.
+    #[derive(Clone, Copy, Debug)]
+    enum Flush {
+        WithAux,
+        Queue,
+    }
+
+    impl Flush {
+        fn flush(self, queue: &InputQueue) {
+            match self {
+                Flush::WithAux => {
+                    queue.flush_with_aux();
+                }
+                Flush::Queue => queue.queue(),
+            }
+        }
+    }
+
+    const FLUSHES: [Flush; 2] = [Flush::WithAux, Flush::Queue];
+
+    /// `check_flush` passes a successful flush and reports a failed one as fatal.
+    #[test]
+    fn check_flush_reports_a_failure_as_fatal() {
+        let pipeline = Pipeline::default();
+        assert!(pipeline.check_flush(Ok(())));
+        assert!(!pipeline.check_flush(Err(anyhow::anyhow!("the circuit is gone"))));
+        let state = pipeline.0.lock().unwrap();
+        assert_eq!(state.fatal_errors, ["the circuit is gone"]);
+        assert!(state.errors.is_empty());
+    }
+
+    /// A failed flush is a fatal error, and the queue flushes nothing after it.
+    #[test]
+    fn a_failed_flush_is_fatal_and_stops_the_queue() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            queue.push_entry(records(&pipeline, &[1]), Vec::new());
+            queue.push_entry(refused(2), Vec::new());
+            queue.push_entry(records(&pipeline, &[3]), Vec::new());
+
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, false)], "{flush:?}");
+            assert_eq!(
+                pipeline.0.lock().unwrap().fatal_errors,
+                ["the circuit refused 2 records"],
+                "{flush:?}"
+            );
+            assert_eq!(queue.len(), 1, "{flush:?}");
+        }
+    }
+
+    /// Records after a request to start a transaction wait until the
+    /// transaction is open.
+    #[test]
+    fn records_wait_for_the_transaction_to_open() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            queue.push_entry(marker().with_start_transaction(Some(None)), Vec::new());
+            queue.push_entry(records(&pipeline, &[1, 2]), Vec::new());
+
+            // The pipeline has not opened the transaction yet.
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [], "{flush:?}");
+
+            pipeline.set_open(Some(1));
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, true), (2, true)], "{flush:?}");
+        }
+    }
+
+    /// Records after a request to commit a transaction wait until the
+    /// transaction is closed.
+    #[test]
+    fn records_wait_for_the_transaction_to_close() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.set_open(Some(1));
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            queue.push_entry(
+                records(&pipeline, &[1]).with_start_transaction(Some(None)),
+                Vec::new(),
+            );
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+            queue.push_entry(records(&pipeline, &[2]), Vec::new());
+
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, true)], "{flush:?}");
+
+            // The pipeline has not committed the transaction yet.
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [], "{flush:?}");
+
+            pipeline.set_open(None);
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(2, false)], "{flush:?}");
+        }
+    }
+
+    /// A transaction that opens right after the connector's commit is a
+    /// different transaction, so the connector's next records may land in it.
+    #[test]
+    fn records_may_land_in_the_next_transaction() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.set_open(Some(1));
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            queue.push_entry(
+                records(&pipeline, &[1]).with_start_transaction(Some(None)),
+                Vec::new(),
+            );
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+            queue.push_entry(records(&pipeline, &[2]), Vec::new());
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, true)], "{flush:?}");
+
+            pipeline.set_open(Some(2));
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(2, true)], "{flush:?}");
+        }
+    }
+
+    /// A connector that commits a transaction and then starts another, while
+    /// the pipeline keeps the first one open for other participants, does not
+    /// request the second one until the first one closes.  A coordinator
+    /// ignores a request from a connector that already joined and committed
+    /// the open transaction, so that the transaction can commit.
+    #[test]
+    fn next_request_waits_for_the_transaction_to_close() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.set_open(Some(1));
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            for id in [1, 2] {
+                queue.push_entry(
+                    records(&pipeline, &[id]).with_start_transaction(Some(None)),
+                    Vec::new(),
+                );
+                queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+            }
+
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, true)], "{flush:?}");
+            assert_eq!(pipeline.starts(), 1, "{flush:?}");
+
+            // Another participant keeps the transaction open.
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [], "{flush:?}");
+            assert_eq!(pipeline.starts(), 1, "{flush:?}");
+
+            // Once it closes, the connector requests the next transaction and
+            // waits for it to open.
+            pipeline.set_open(None);
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [], "{flush:?}");
+            assert_eq!(pipeline.starts(), 2, "{flush:?}");
+
+            pipeline.set_open(Some(2));
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(2, true)], "{flush:?}");
+        }
+    }
+
+    /// A request that every host makes reaches the consumer as one.
+    #[test]
+    fn requests_on_all_hosts_are_marked() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.set_open(Some(1));
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            queue.push_entry(
+                records(&pipeline, &[1]).with_start_transaction_on_all_hosts(None),
+                Vec::new(),
+            );
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+            queue.push_entry(
+                records(&pipeline, &[2]).with_start_transaction(None),
+                Vec::new(),
+            );
+            flush.flush(&queue);
+            pipeline.set_open(Some(2));
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, true), (2, true)], "{flush:?}");
+            assert_eq!(pipeline.0.lock().unwrap().on_all_hosts, 1, "{flush:?}");
+        }
+    }
+
+    /// Makes the queue's clock read `start + elapsed` on this thread.
+    fn set_clock(start: Instant, elapsed: Duration) {
+        super::FAKE_NOW.with(|now| now.set(Some(start + elapsed)));
+    }
+
+    /// A connector that waits a long time for a boundary reports it.
+    #[test]
+    fn long_waits_are_reported() {
+        let threshold = super::BOUNDARY_WARNING_THRESHOLD;
+        let start = Instant::now();
+        set_clock(start, Duration::ZERO);
+        let pipeline = Pipeline::default();
+        let queue = InputQueue::new(Box::new(pipeline.clone()));
+        queue.push_entry(marker().with_start_transaction(Some(None)), Vec::new());
+        queue.flush_with_aux();
+        set_clock(start, threshold - Duration::from_nanos(1));
+        queue.flush_with_aux();
+        assert_eq!(pipeline.0.lock().unwrap().errors.len(), 0);
+
+        set_clock(start, threshold);
+        queue.flush_with_aux();
+        let errors = std::mem::take(&mut pipeline.0.lock().unwrap().errors);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("to open the transaction"), "{errors:?}");
+
+        // Not again until the wait doubles.
+        set_clock(start, threshold * 2 - Duration::from_nanos(1));
+        queue.flush_with_aux();
+        assert_eq!(pipeline.0.lock().unwrap().errors.len(), 0);
+        set_clock(start, threshold * 2);
+        queue.flush_with_aux();
+        assert_eq!(pipeline.0.lock().unwrap().errors.len(), 1);
+    }
+
+    /// A connector that waits for a boundary but holds nothing back does not
+    /// report the wait.
+    #[test]
+    fn waits_without_input_are_not_reported() {
+        let start = Instant::now();
+        set_clock(start, Duration::ZERO);
+        let pipeline = Pipeline::default();
+        pipeline.set_open(Some(1));
+        let queue = InputQueue::new(Box::new(pipeline.clone()));
+        queue.push_entry(
+            records(&pipeline, &[1])
+                .with_start_transaction(Some(None))
+                .with_commit_transaction(true),
+            Vec::new(),
+        );
+        queue.flush_with_aux();
+        assert_eq!(pipeline.take_flushed(), [(1, true)]);
+
+        // The transaction stays open, but nothing waits for it to close.
+        set_clock(start, super::BOUNDARY_WARNING_THRESHOLD);
+        queue.flush_with_aux();
+        assert_eq!(pipeline.0.lock().unwrap().errors.len(), 0);
+    }
+
+    /// A pipeline that acts on requests at once never holds records back.
+    #[test]
+    fn immediate_pipeline_never_waits() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.0.lock().unwrap().immediate = true;
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            queue.push_entry(
+                records(&pipeline, &[1]).with_start_transaction(Some(None)),
+                Vec::new(),
+            );
+            queue.push_entry(records(&pipeline, &[2]), Vec::new());
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+            queue.push_entry(records(&pipeline, &[3]), Vec::new());
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(1, true), (2, true)], "{flush:?}");
+            flush.flush(&queue);
+            assert_eq!(pipeline.take_flushed(), [(3, false)], "{flush:?}");
+        }
+    }
+}
+
+/// A model-based test of transaction boundaries in a multihost pipeline, which
+/// learns of a connector's requests only after a delay.
+///
+/// The model has one or two hosts, each of which runs the real [InputQueue]
+/// for its part of one connector, as for a distributed connector.  A
+/// coordinator sees each host's requests after a random delay.  It opens a
+/// transaction when it sees a request or when another participant needs
+/// one, counts the connector in the open transaction once it sees a host
+/// request it, and commits the transaction once neither the connector nor the
+/// other participant is in it.  It tells each host that the connector is in
+/// the transaction only once it has seen that host's own request.  A random
+/// sequence of actions interleaves the hosts, their queues, the other
+/// participant, and the coordinator, and then a fair drain runs every action
+/// until nothing is left.
+#[cfg(test)]
+mod transaction_boundary_model_tests {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::hash::Hasher;
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Error as AnyError;
+    use chrono::Utc;
+    use feldera_types::adapter_stats::ConnectorHealth;
+    use feldera_types::config::FtModel;
+    use feldera_types::coordination::Completion;
+    use feldera_types::transaction::TransactionId;
+    use proptest::prelude::*;
+
+    use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
+    use crate::format::{BufferSize, InputBuffer, ParseError};
+
+    /// What one host reports, and what the coordinator has seen of it.
+    #[derive(Default)]
+    struct HostWorld {
+        /// Changes to the host's request that the coordinator has not seen yet.
+        updates: VecDeque<bool>,
+
+        /// Whether the coordinator believes that the host requests a
+        /// transaction.
+        seen_request: bool,
+
+        /// Each record that the host flushed, with the transaction it landed
+        /// in.
+        flushed: Vec<(u32, Option<TransactionId>)>,
+    }
+
+    #[derive(Default)]
+    struct World {
+        hosts: Vec<HostWorld>,
+
+        /// The transaction that the coordinator has open on the hosts.
+        open: Option<TransactionId>,
+
+        /// Whether another participant holds a transaction open.
+        other: bool,
+
+        /// Whether the coordinator counts the connector in the open
+        /// transaction.
+        membership: Membership,
+
+        /// The last transaction ID that the coordinator used.
+        last_id: TransactionId,
+
+        /// The number of records that a flush may take.
+        max_batch_size: usize,
+    }
+
+    /// Whether the coordinator counts the connector in the open transaction.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum Membership {
+        /// The coordinator has not seen any host request it.
+        #[default]
+        NotMember,
+
+        /// The coordinator saw a host request it, and has not seen every host
+        /// withdraw.
+        Member,
+
+        /// The connector joined and left, and cannot join again.
+        Left,
+    }
+
+    /// The model's world, shared by all of its hosts.
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<World>>);
+
+    impl Shared {
+        fn world(&self) -> std::sync::MutexGuard<'_, World> {
+            self.0.lock().unwrap()
+        }
+
+        /// The coordinator sees the oldest change to host `host`'s request.
+        fn deliver(&self, host: usize) -> bool {
+            let mut world = self.world();
+            let host = &mut world.hosts[host];
+            match host.updates.pop_front() {
+                Some(request) => {
+                    host.seen_request = request;
+                    true
+                }
+                None => false,
+            }
+        }
+
+        /// The coordinator opens a transaction, updates the connector's
+        /// membership, or commits the transaction, if it should.
+        fn coordinate(&self) -> bool {
+            let mut world = self.world();
+            let requested = world.hosts.iter().any(|host| host.seen_request);
+            if world.open.is_none() {
+                if !requested && !world.other {
+                    return false;
+                }
+                world.last_id += 1;
+                world.open = Some(world.last_id);
+                world.membership = if requested {
+                    Membership::Member
+                } else {
+                    Membership::NotMember
+                };
+                return true;
+            }
+            let membership = match (world.membership, requested) {
+                (Membership::NotMember, true) => Membership::Member,
+                (Membership::Member, false) => Membership::Left,
+                (membership, _) => membership,
+            };
+            let mut changed = membership != world.membership;
+            world.membership = membership;
+            if membership != Membership::Member && !world.other {
+                world.open = None;
+                world.membership = Membership::NotMember;
+                changed = true;
+            }
+            changed
+        }
+    }
+
+    /// One host, as its connector's [InputQueue] sees it.
+    #[derive(Clone)]
+    struct Host {
+        shared: Shared,
+        index: usize,
+    }
+
+    impl InputConsumer for Host {
+        fn max_batch_size(&self) -> usize {
+            self.shared.world().max_batch_size
+        }
+        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
+            None
+        }
+        fn parse_errors(&self, _errors: Vec<ParseError>) {}
+        fn buffered(&self, _amt: BufferSize) {}
+        fn replayed(&self, _amt: BufferSize, _hash: u64) {}
+        fn extended(&self, _amt: BufferSize, _resume: Option<Resume>, _watermarks: Vec<Watermark>) {
+        }
+        fn eoi(&self) {}
+        fn request_step(&self) {}
+        fn start_transaction(&self, _label: Option<&str>) {
+            self.shared.world().hosts[self.index]
+                .updates
+                .push_back(true);
+        }
+        fn commit_transaction(&self) {
+            self.shared.world().hosts[self.index]
+                .updates
+                .push_back(false);
+        }
+        fn open_transaction(&self) -> Option<Option<TransactionId>> {
+            Some(self.shared.world().open)
+        }
+        fn joined_transaction(&self) -> Option<Option<TransactionId>> {
+            let world = self.shared.world();
+            Some(world.open.filter(|_| {
+                world.membership == Membership::Member && world.hosts[self.index].seen_request
+            }))
+        }
+        fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
+            None
+        }
+        fn error(&self, _fatal: bool, _error: AnyError, _tag: Option<&'static str>) {}
+        fn update_connector_health(&self, _health: ConnectorHealth) {}
+    }
+
+    struct Records {
+        ids: Vec<u32>,
+        host: Host,
+    }
+
+    impl InputBuffer for Records {
+        fn flush(&mut self) -> anyhow::Result<()> {
+            let mut world = self.host.shared.world();
+            let open = world.open;
+            world.hosts[self.host.index]
+                .flushed
+                .extend(self.ids.drain(..).map(|id| (id, open)));
+            Ok(())
+        }
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: self.ids.len(),
+                bytes: self.ids.len(),
+            }
+        }
+        fn hash(&self, _hasher: &mut dyn Hasher) {}
+        fn take_some(&mut self, n: usize) -> Option<Box<dyn InputBuffer>> {
+            let n = n.min(self.ids.len());
+            (n > 0).then(|| {
+                Box::new(Records {
+                    ids: self.ids.drain(..n).collect(),
+                    host: self.host.clone(),
+                }) as Box<dyn InputBuffer>
+            })
+        }
+    }
+
+    /// One queue entry that the connector pushes.
+    #[derive(Clone, Debug)]
+    struct Entry {
+        n_records: u32,
+        start: bool,
+        commit: bool,
+    }
+
+    /// Returns a strategy for a connector's entries: plain records, and
+    /// transactions whose start and commit entries may or may not have records.
+    fn entries() -> impl Strategy<Value = Vec<Entry>> {
+        let plain = (1u32..3).prop_map(|n_records| {
+            vec![Entry {
+                n_records,
+                start: false,
+                commit: false,
+            }]
+        });
+        let transaction = (0u32..3, prop::collection::vec(1u32..3, 0..3), 0u32..3).prop_map(
+            |(first, middle, last)| {
+                let mut entries = vec![Entry {
+                    n_records: first,
+                    start: true,
+                    commit: false,
+                }];
+                entries.extend(middle.into_iter().map(|n_records| Entry {
+                    n_records,
+                    start: false,
+                    commit: false,
+                }));
+                entries.push(Entry {
+                    n_records: last,
+                    start: false,
+                    commit: true,
+                });
+                entries
+            },
+        );
+        prop::collection::vec(prop_oneof![plain, transaction], 0..6)
+            .prop_map(|segments| segments.into_iter().flatten().collect())
+    }
+
+    /// An action, for host `usize` if it has one.
+    #[derive(Clone, Copy, Debug)]
+    enum Action {
+        Push(usize),
+        FlushWithAux(usize),
+        Queue(usize),
+        Deliver(usize),
+        Coordinate,
+        /// Another participant starts or stops holding a transaction open.
+        ToggleOther,
+    }
+
+    fn action(n_hosts: usize) -> impl Strategy<Value = Action> {
+        let host = 0..n_hosts;
+        prop_oneof![
+            host.clone().prop_map(Action::Push),
+            host.clone().prop_map(Action::FlushWithAux),
+            host.clone().prop_map(Action::Queue),
+            host.prop_map(Action::Deliver),
+            Just(Action::Coordinate),
+            Just(Action::ToggleOther),
+        ]
+    }
+
+    /// One host's connector, with the records that it has yet to push.
+    struct Connector {
+        host: Host,
+        queue: InputQueue,
+        pending: VecDeque<(Entry, Vec<u32>)>,
+    }
+
+    impl Connector {
+        fn push(&mut self) -> bool {
+            let Some((entry, ids)) = self.pending.pop_front() else {
+                return false;
+            };
+            let buffer = (!ids.is_empty()).then(|| {
+                Box::new(Records {
+                    ids,
+                    host: self.host.clone(),
+                }) as Box<dyn InputBuffer>
+            });
+            self.queue.push_entry(
+                InputQueueEntry::new_with_aux(Utc::now(), ())
+                    .with_buffer(buffer)
+                    .with_start_transaction(entry.start.then_some(None))
+                    .with_commit_transaction(entry.commit),
+                Vec::new(),
+            );
+            true
+        }
+
+        fn flush(&self, queue_flush: bool) -> bool {
+            let n_flushed = || {
+                self.host.shared.world().hosts[self.host.index]
+                    .flushed
+                    .len()
+            };
+            let before = n_flushed();
+            if queue_flush {
+                self.queue.queue();
+            } else {
+                self.queue.flush_with_aux();
+            }
+            n_flushed() > before
+        }
+    }
+
+    /// Runs the model.  `queue_flush` selects [InputQueue::queue] instead of
+    /// [InputQueue::flush_with_aux] for flushes in the drain.
+    fn run(
+        host_entries: Vec<Vec<Entry>>,
+        actions: Vec<Action>,
+        max_batch_size: usize,
+        queue_flush: bool,
+    ) {
+        let shared = Shared::default();
+        {
+            let mut world = shared.world();
+            world.max_batch_size = max_batch_size;
+            world.hosts = host_entries.iter().map(|_| HostWorld::default()).collect();
+        }
+
+        // Assign record IDs, and remember which connector transaction, if
+        // any, each record belongs to.  A connector transaction is a host
+        // and that host's sequence number for it.
+        let mut next_id = 0;
+        let mut owner = BTreeMap::new();
+        let mut connectors = Vec::new();
+        for (index, entries) in host_entries.into_iter().enumerate() {
+            let host = Host {
+                shared: shared.clone(),
+                index,
+            };
+            let mut transaction = None;
+            let mut n_transactions = 0;
+            let mut pending = VecDeque::new();
+            for entry in entries {
+                if entry.start {
+                    transaction = Some((index, n_transactions));
+                    n_transactions += 1;
+                }
+                let ids = (next_id..next_id + entry.n_records).collect::<Vec<_>>();
+                next_id += entry.n_records;
+                for id in &ids {
+                    owner.insert(*id, transaction);
+                }
+                if entry.commit {
+                    transaction = None;
+                }
+                pending.push_back((entry, ids));
+            }
+            connectors.push(Connector {
+                queue: InputQueue::new(Box::new(host.clone())),
+                host,
+                pending,
+            });
+        }
+
+        for action in actions {
+            match action {
+                Action::Push(host) => {
+                    connectors[host].push();
+                }
+                Action::FlushWithAux(host) => {
+                    connectors[host].flush(false);
+                }
+                Action::Queue(host) => {
+                    connectors[host].flush(true);
+                }
+                Action::Deliver(host) => {
+                    shared.deliver(host);
+                }
+                Action::Coordinate => {
+                    shared.coordinate();
+                }
+                Action::ToggleOther => {
+                    let mut world = shared.world();
+                    world.other = !world.other;
+                }
+            }
+        }
+
+        // The other participant finishes, so that every transaction can commit.
+        shared.world().other = false;
+
+        // Drain fairly.  Every round makes progress until nothing is left,
+        // so a round that makes none ends the drain.
+        for _ in 0..10_000 {
+            let mut progress = false;
+            for (index, connector) in connectors.iter_mut().enumerate() {
+                progress |= connector.push();
+                progress |= connector.flush(queue_flush);
+                while shared.deliver(index) {
+                    progress = true;
+                }
+                progress |= !connector.queue.is_empty();
+            }
+            progress |= shared.coordinate();
+            if !progress {
+                break;
+            }
+        }
+
+        // Liveness: everything got through.
+        for connector in &connectors {
+            assert!(connector.queue.is_empty(), "records stuck in the queue");
+        }
+        let world = shared.world();
+        let flushed = world
+            .hosts
+            .iter()
+            .flat_map(|host| host.flushed.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(flushed.len(), next_id as usize, "records lost");
+
+        // Safety: each connector transaction lands in exactly one pipeline
+        // transaction, which no other connector transaction of the same host
+        // shares, and no later record of the same host lands in it.  (Records
+        // before it may: another participant can hold the pipeline transaction
+        // open before the connector joins it.  Different hosts' parts of the
+        // connector may share a pipeline transaction.)
+        let mut landed = BTreeMap::<(usize, usize), BTreeSet<Option<TransactionId>>>::new();
+        let mut last_id = BTreeMap::<(usize, usize), u32>::new();
+        for (id, open) in &flushed {
+            if let Some(transaction) = owner[id] {
+                landed.entry(transaction).or_default().insert(*open);
+                let last = last_id.entry(transaction).or_default();
+                *last = (*last).max(*id);
+            }
+        }
+        let mut used = BTreeSet::new();
+        for (&(host, sequence), opens) in &landed {
+            assert_eq!(
+                opens.len(),
+                1,
+                "connector transaction {sequence} of host {host} landed in {opens:?}"
+            );
+            let open = *opens.first().unwrap();
+            assert!(
+                open.is_some(),
+                "connector transaction {sequence} of host {host} landed outside"
+            );
+            assert!(
+                used.insert((host, open)),
+                "two connector transactions of host {host} shared {open:?}"
+            );
+            for (id, later) in &world.hosts[host].flushed {
+                assert!(
+                    !(*id > last_id[&(host, sequence)] && owner[id].is_none() && *later == open),
+                    "record {id} after connector transaction {sequence} of host {host} landed in {open:?}"
+                );
+            }
+        }
+    }
+
+    /// Returns a strategy for one to `max_hosts` hosts' entries, actions for
+    /// them, a batch size, and the flush to use in the drain.
+    fn scenario(
+        max_hosts: usize,
+    ) -> impl Strategy<Value = (Vec<Vec<Entry>>, Vec<Action>, usize, bool)> {
+        (1..=max_hosts).prop_flat_map(|n_hosts| {
+            (
+                prop::collection::vec(entries(), n_hosts),
+                prop::collection::vec(action(n_hosts), 0..80),
+                1usize..5,
+                any::<bool>(),
+            )
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        #[test]
+        fn boundaries_hold_and_input_drains(
+            (host_entries, actions, max_batch_size, queue_flush) in scenario(2),
+        ) {
+            run(host_entries, actions, max_batch_size, queue_flush);
+        }
+    }
+}
+
+#[cfg(test)]
+mod synchronized_queue_tests {
+    use std::hash::Hasher;
+    use std::sync::{Arc, Mutex};
+
+    use anyhow::Error as AnyError;
+    use chrono::Utc;
+    use feldera_types::adapter_stats::ConnectorHealth;
+    use feldera_types::config::FtModel;
+    use feldera_types::coordination::{Completion, InputFloor, OrderKey};
+
+    use super::{InputConsumer, InputQueue, InputQueueEntry, Resume, Watermark};
+    use crate::format::{BufferSize, InputBuffer, ParseError};
+
+    /// What the connector reported: the records buffered and held, the IDs
+    /// flushed, and the floors reported.
+    #[derive(Default)]
+    struct State {
+        buffered: usize,
+        held: usize,
+        flushed: Vec<u32>,
+        reported: Vec<InputFloor>,
+    }
+
+    /// A consumer with a batch size of 2.  If `coordinated`, a coordinator
+    /// sets the global floor, so reporting a floor does not set it.
+    #[derive(Clone, Default)]
+    struct Consumer {
+        state: Arc<Mutex<State>>,
+        coordinated: bool,
+    }
+
+    impl Consumer {
+        fn coordinated() -> Self {
+            Self {
+                coordinated: true,
+                ..Self::default()
+            }
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.state.lock().unwrap()
+        }
+    }
+
+    impl InputConsumer for Consumer {
+        fn max_batch_size(&self) -> usize {
+            2
+        }
+        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
+            None
+        }
+        fn parse_errors(&self, _errors: Vec<ParseError>) {}
+        fn buffered(&self, amt: BufferSize) {
+            self.state().buffered += amt.records;
+        }
+        fn set_held(&self, held: BufferSize) {
+            self.state().held = held.records;
+        }
+        fn report_input_floor(
+            &self,
+            unflushed: InputFloor,
+            unadmitted: InputFloor,
+        ) -> Option<InputFloor> {
+            self.state().reported.push(unflushed);
+            (!self.coordinated).then_some(unadmitted)
+        }
+        fn replayed(&self, _amt: BufferSize, _hash: u64) {}
+        fn extended(&self, _amt: BufferSize, _resume: Option<Resume>, _watermarks: Vec<Watermark>) {
+        }
+        fn eoi(&self) {}
+        fn request_step(&self) {}
+        fn start_transaction(&self, _label: Option<&str>) {}
+        fn commit_transaction(&self) {}
+        fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
+            None
+        }
+        fn error(&self, _fatal: bool, _error: AnyError, _tag: Option<&'static str>) {}
+        fn update_connector_health(&self, _health: ConnectorHealth) {}
+    }
+
+    struct Records {
+        ids: Vec<u32>,
+        consumer: Consumer,
+        /// Runs at the start of [InputBuffer::flush], while the queue has
+        /// taken the entry off but not flushed it yet.
+        on_flush: Option<Box<dyn FnMut() + Send>>,
+    }
+
+    impl InputBuffer for Records {
+        fn flush(&mut self) -> anyhow::Result<()> {
+            if let Some(on_flush) = &mut self.on_flush {
+                on_flush();
+            }
+            self.consumer.state().flushed.append(&mut self.ids);
+            Ok(())
+        }
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: self.ids.len(),
+                bytes: self.ids.len(),
+            }
+        }
+        fn hash(&self, _hasher: &mut dyn Hasher) {}
+        fn take_some(&mut self, _n: usize) -> Option<Box<dyn InputBuffer>> {
+            unreachable!()
+        }
+    }
+
+    fn key(key: u64) -> OrderKey {
+        OrderKey::U64(key)
+    }
+
+    fn floor(key: u64) -> InputFloor {
+        InputFloor::Key(OrderKey::U64(key))
+    }
+
+    /// Pushes one entry for each of records `ids`, in a range that starts at
+    /// `lower`, to `queue`.
+    fn push(queue: &InputQueue, consumer: &Consumer, lower: u64, ids: &[u32]) {
+        queue.set_push_lower(Some(key(lower)));
+        for id in ids {
+            queue.push_entry(
+                InputQueueEntry::new_with_aux(Utc::now(), ()).with_buffer(Some(Box::new(Records {
+                    ids: vec![*id],
+                    consumer: consumer.clone(),
+                    on_flush: None,
+                })
+                    as Box<dyn InputBuffer>)),
+                Vec::new(),
+            );
+        }
+        queue.set_push_lower(None);
+    }
+
+    /// Pushes an entry without records, as a connector's resume information.
+    fn push_aux(queue: &InputQueue) {
+        queue.push_entry(InputQueueEntry::new_with_aux(Utc::now(), ()), Vec::new());
+    }
+
+    /// A synchronized queue holds back records until its floor admits the
+    /// start of their range.  It reports them as held until then, and as
+    /// buffered after.  It flushes the admitted ones at the pace of the batch
+    /// size.
+    #[test]
+    fn synchronized_queue_follows_its_floor() {
+        let consumer = Consumer::coordinated();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        let state = || {
+            let state = consumer.state();
+            (state.buffered, state.held, state.flushed.clone())
+        };
+
+        // Range 0 has records 1 to 3, and range 10 has records 4 and 5.
+        push(&queue, &consumer, 0, &[1, 2, 3]);
+        push_aux(&queue);
+        push(&queue, &consumer, 10, &[4, 5]);
+        assert_eq!(state(), (0, 5, vec![]));
+        queue.flush_with_aux();
+        assert_eq!(state(), (0, 5, vec![]));
+
+        // Floor 0 admits range 0, which flushes 2 records at a time.
+        queue.set_input_floor(floor(0));
+        assert_eq!(state(), (3, 2, vec![]));
+        queue.flush_with_aux();
+        assert_eq!(state(), (3, 2, vec![1, 2]));
+        queue.flush_with_aux();
+        assert_eq!(state(), (3, 2, vec![1, 2, 3]));
+        assert_eq!(queue.len(), 2);
+
+        // Floor 9 admits nothing more, and floor 10 admits range 10.
+        queue.set_input_floor(floor(9));
+        queue.flush_with_aux();
+        assert_eq!(state(), (3, 2, vec![1, 2, 3]));
+        queue.set_input_floor(floor(10));
+        assert_eq!(state(), (5, 0, vec![1, 2, 3]));
+
+        // Records pushed while the floor admits them count at once.
+        push(&queue, &consumer, 10, &[6]);
+        assert_eq!(state(), (6, 0, vec![1, 2, 3]));
+        queue.flush_with_aux();
+        queue.flush_with_aux();
+        assert_eq!(state(), (6, 0, vec![1, 2, 3, 4, 5, 6]));
+    }
+
+    /// The floor of a synchronized queue never goes down, because the
+    /// entries that it admitted stay admitted.
+    #[test]
+    fn floor_never_goes_down() {
+        let consumer = Consumer::coordinated();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        queue.set_input_floor(floor(20));
+        queue.set_input_floor(floor(5));
+        assert_eq!(queue.input_floor(), Some(floor(20)));
+        push(&queue, &consumer, 10, &[1]);
+        assert_eq!(consumer.state().buffered, 1);
+    }
+
+    /// A synchronized queue that a coordinator synchronizes reports the
+    /// lowest key that it has not flushed, whether admitted, queued, or not
+    /// read yet.  Otherwise, another host could flush higher keys while the
+    /// admitted records here wait for a later step, and the waterline could
+    /// pass them.
+    #[test]
+    fn reports_the_lowest_unflushed_key() {
+        let consumer = Consumer::coordinated();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        let last = || consumer.state().reported.last().cloned();
+        push(&queue, &consumer, 0, &[1, 2, 3]);
+        push(&queue, &consumer, 10, &[4]);
+        queue.set_reading_floor(floor(20));
+        assert_eq!(last(), Some(floor(0)));
+
+        // Admitting range 0 does not raise the floor, and neither does
+        // flushing part of it, with a batch size of 2.
+        queue.set_input_floor(floor(0));
+        assert_eq!(last(), Some(floor(0)));
+        queue.flush_with_aux();
+        assert_eq!(consumer.state().flushed, [1, 2]);
+        assert_eq!(last(), Some(floor(0)));
+
+        // Flushing all of range 0 does.
+        queue.flush_with_aux();
+        assert_eq!(last(), Some(floor(10)));
+        queue.set_input_floor(floor(10));
+        assert_eq!(last(), Some(floor(10)));
+        queue.flush_with_aux();
+        assert_eq!(last(), Some(floor(20)));
+    }
+
+    /// While a flush has taken an entry off the queue but not flushed it yet,
+    /// a report of the floor still sees the entry.  Otherwise, a report from
+    /// another thread at that moment would be too high, and the pipeline
+    /// keeps the highest floor that it receives.
+    #[test]
+    fn an_entry_being_flushed_holds_the_floor() {
+        let consumer = Consumer::coordinated();
+        let queue = Arc::new(InputQueue::new(Box::new(consumer.clone())).synchronized());
+        let seen = Arc::new(Mutex::new(None));
+        queue.set_push_lower(Some(key(0)));
+        queue.push_entry(
+            InputQueueEntry::new_with_aux(Utc::now(), ()).with_buffer(Some(Box::new(Records {
+                ids: vec![1],
+                consumer: consumer.clone(),
+                on_flush: Some(Box::new({
+                    let queue = queue.clone();
+                    let consumer = consumer.clone();
+                    let seen = seen.clone();
+                    move || {
+                        queue.report_input_floor();
+                        *seen.lock().unwrap() = consumer.state().reported.last().cloned();
+                    }
+                })),
+            })
+                as Box<dyn InputBuffer>)),
+            Vec::new(),
+        );
+        queue.set_push_lower(None);
+        push(&queue, &consumer, 10, &[2]);
+        queue.set_reading_floor(floor(20));
+        queue.set_input_floor(floor(0));
+        queue.flush_with_aux();
+        assert_eq!(*seen.lock().unwrap(), Some(floor(0)));
+        assert_eq!(consumer.state().reported.last(), Some(&floor(10)));
+    }
+
+    /// Two hosts whose admitted records drain at different speeds make none
+    /// of their records late.  Each record's ID is its timestamp, the ranges
+    /// are 10 wide, as the LATENESS, and each step flushes up to 2 records
+    /// from each host, as its batch size.  Host A has many records in range
+    /// 0, so it needs several steps to flush them.
+    #[test]
+    fn hosts_that_drain_at_different_speeds_make_no_record_late() {
+        const LATENESS: u32 = 10;
+        let hosts = [
+            (
+                Consumer::coordinated(),
+                vec![(0, vec![0, 2, 4, 6, 8]), (10, vec![10]), (20, vec![20])],
+            ),
+            (
+                Consumer::coordinated(),
+                vec![(0, vec![9]), (10, vec![19]), (20, vec![29])],
+            ),
+        ];
+        let queues = hosts
+            .iter()
+            .map(|(consumer, ranges)| {
+                let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+                // Each host reads all of its ranges at once, as a host that
+                // reads ahead of the floor does.
+                for (lower, ids) in ranges {
+                    queue.set_reading_floor(floor(*lower));
+                    push(&queue, consumer, *lower, ids);
+                }
+                queue.set_reading_floor(InputFloor::Done);
+                queue
+            })
+            .collect::<Vec<_>>();
+
+        let mut waterline = None;
+        for _step in 0..20 {
+            // The coordinator sends the lowest of the hosts' floors.
+            let global = hosts
+                .iter()
+                .map(|(consumer, _)| consumer.state().reported.last().cloned().unwrap())
+                .min()
+                .unwrap();
+            for queue in &queues {
+                queue.set_input_floor(global.clone());
+            }
+
+            // Each host flushes a step's worth, and no record that it flushes
+            // is below the waterline of the steps before.
+            let mut flushed = Vec::new();
+            for ((consumer, _), queue) in hosts.iter().zip(&queues) {
+                let before = consumer.state().flushed.len();
+                queue.flush_with_aux();
+                flushed.extend_from_slice(&consumer.state().flushed[before..]);
+            }
+            for ts in &flushed {
+                assert!(
+                    waterline.is_none_or(|waterline| *ts >= waterline),
+                    "record {ts} is late, below waterline {waterline:?}"
+                );
+            }
+            if let Some(max) = flushed.iter().max() {
+                waterline = waterline.max(Some(max.saturating_sub(LATENESS)));
+            }
+        }
+        for (consumer, ranges) in &hosts {
+            let n = ranges.iter().map(|(_, ids)| ids.len()).sum::<usize>();
+            assert_eq!(consumer.state().flushed.len(), n);
+        }
+    }
+
+    /// On a single host, where the consumer answers with the global floor at
+    /// once, the floor rises to the reading floor and admits every range
+    /// below it.
+    #[test]
+    fn single_host_admits_up_to_the_reading_floor() {
+        let consumer = Consumer::default();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        push(&queue, &consumer, 0, &[1]);
+        push(&queue, &consumer, 10, &[2]);
+        push(&queue, &consumer, 20, &[3]);
+        queue.set_reading_floor(floor(15));
+        assert_eq!(queue.input_floor(), Some(floor(15)));
+        assert_eq!(consumer.state().buffered, 2);
+    }
+
+    /// An entry without a lower key stays behind the entries that the floor
+    /// holds back.
+    #[test]
+    fn order_kept_behind_held_entries() {
+        let consumer = Consumer::coordinated();
+        let queue = InputQueue::new(Box::new(consumer.clone())).synchronized();
+        push(&queue, &consumer, 10, &[1]);
+        push_aux(&queue);
+        queue.flush_with_aux();
+        assert_eq!(queue.len(), 2);
+        queue.set_input_floor(floor(10));
+        queue.flush_with_aux();
+        assert_eq!(queue.len(), 0);
+        assert_eq!(consumer.state().flushed, [1]);
+    }
+
+    /// A queue that is not synchronized ignores lower keys.
+    #[test]
+    fn unsynchronized_queue_ignores_lower_keys() {
+        let consumer = Consumer::default();
+        let queue = InputQueue::new(Box::new(consumer.clone()));
+        push(&queue, &consumer, 10, &[1]);
+        assert_eq!(consumer.state().buffered, 1);
+        queue.flush_with_aux();
+        assert_eq!(consumer.state().flushed, [1]);
     }
 }

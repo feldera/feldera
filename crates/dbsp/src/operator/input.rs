@@ -5,13 +5,14 @@ use crate::{
         metadata::OperatorLocation,
         operator_traits::{Operator, SourceOperator},
     },
-    dynamic::{DowncastTrait, DynData, DynPair, DynPairs, DynUnit, Erase, LeanVec},
+    dynamic::{DowncastTrait, DynData, DynOpt, DynPair, DynPairs, DynUnit, Erase, LeanVec},
     operator::dynamic::{
         input::{
             AddInputIndexedZSetFactories, AddInputMapFactories, AddInputMapWithWaterlineFactories,
             AddInputZSetFactories, CollectionHandle, UpsertHandle,
         },
         input_upsert::DynUpdate,
+        lazy_input_upsert::AddLazyInputMapFactories,
     },
     typed_batch::{OrdIndexedZSet, OrdZSet},
     utils::Tup2,
@@ -205,6 +206,77 @@ impl StagedBuffers for MapStagedBuffers {
             self.input_handle.update_for_worker(worker, |tuples| {
                 tuples.push(vals);
             });
+        }
+    }
+}
+
+pub struct LazyMapStagedBuffers {
+    input_handle: InputHandle<Vec<Box<DynPairs<DynData, DynOpt<DynData>>>>>,
+    vals: Vec<Box<DynPairs<DynData, DynOpt<DynData>>>>,
+}
+
+impl StagedBuffers for LazyMapStagedBuffers {
+    fn flush(&mut self) {
+        for (worker, vals) in self.vals.drain(..).enumerate() {
+            self.input_handle.update_for_worker(worker, |tuples| {
+                tuples.push(vals);
+            });
+        }
+    }
+}
+
+/// A handle to a map that accepts inserts and deletes, but not updates.
+#[repr(transparent)]
+pub struct LazyMapHandle<K, V> {
+    handle: UpsertHandle<DynData, DynOpt<DynData>>,
+    phantom: PhantomData<fn(&K, &V)>,
+}
+
+impl<K, V> Clone for LazyMapHandle<K, V> {
+    fn clone(&self) -> Self {
+        Self {
+            handle: self.handle.clone(),
+            phantom: PhantomData,
+        }
+    }
+}
+
+impl<K, V> LazyMapHandle<K, V>
+where
+    K: DBData,
+    V: DBData,
+{
+    fn new(handle: UpsertHandle<DynData, DynOpt<DynData>>) -> Self {
+        Self {
+            handle,
+            phantom: PhantomData,
+        }
+    }
+
+    pub fn push(&self, mut k: K, mut v: Option<V>) {
+        self.handle.dyn_push(k.erase_mut(), v.erase_mut())
+    }
+
+    pub fn append(&mut self, vals: &mut Vec<Tup2<K, Option<V>>>) {
+        let vals = Box::new(LeanVec::from(take(vals)));
+        self.handle.dyn_append(&mut vals.erase_box())
+    }
+
+    pub fn stage(
+        &self,
+        buffers: impl IntoIterator<Item = VecDeque<Tup2<K, Option<V>>>>,
+    ) -> LazyMapStagedBuffers {
+        let num_partitions = self.handle.num_partitions();
+        let mut partitions = vec![self.handle.pairs_factory.default_box(); num_partitions];
+        for vals in buffers {
+            let vec = Vec::from(vals);
+            let vals = Box::new(LeanVec::from(vec));
+            self.handle
+                .dyn_stage(&mut vals.erase_box(), &mut partitions);
+        }
+        LazyMapStagedBuffers {
+            input_handle: self.handle.input_handle.clone(),
+            vals: partitions,
         }
     }
 }
@@ -488,11 +560,55 @@ impl RootCircuit {
         (stream.typed(), MapHandle::new(handle))
     }
 
+    /// An input map that resolves insert and delete updates when the
+    /// transaction commits.
+    ///
+    /// The same interface and semantics as [`add_input_map`](Self::add_input_map),
+    /// except that it does not accept `Update` commands.  It reads the integral
+    /// once per transaction, in key order, rather than once per key per step.
+    /// See [`dyn_add_lazy_input_map`](RootCircuit::dyn_add_lazy_input_map).
+    ///
+    /// # Returns
+    ///
+    /// The map's delta stream and the handle that writes to it. The handle takes a
+    /// record to insert or `None` to delete.
+    #[track_caller]
+    pub fn add_lazy_input_map<K, V>(
+        &self,
+    ) -> (
+        Stream<RootCircuit, OrdIndexedZSet<K, V>>,
+        LazyMapHandle<K, V>,
+    )
+    where
+        K: DBData,
+        V: DBData,
+    {
+        self.add_lazy_input_map_persistent(None)
+    }
+
+    #[track_caller]
+    pub fn add_lazy_input_map_persistent<K, V>(
+        &self,
+        persistent_id: Option<&str>,
+    ) -> (
+        Stream<RootCircuit, OrdIndexedZSet<K, V>>,
+        LazyMapHandle<K, V>,
+    )
+    where
+        K: DBData,
+        V: DBData,
+    {
+        let factories = AddLazyInputMapFactories::new::<K, V>();
+        let (stream, handle) = self.dyn_add_lazy_input_map_mono(persistent_id, &factories);
+
+        (stream.typed(), LazyMapHandle::new(handle))
+    }
+
     /// Like `add_input_map`, but additionally tracks a waterline of the input collection and
     /// rejects inputs that are below the waterline.
     ///
-    /// An input is rejected if the input record itself is below the waterline or if the existing
-    /// record it replaces is below the waterline.
+    /// An input is rejected if its key is below the waterline, if the input record itself is
+    /// below the waterline, or if the existing record it replaces is below the waterline.
     ///
     /// # Type arguments
     ///
@@ -509,7 +625,11 @@ impl RootCircuit {
     /// - `extract_ts`: A function that extracts the timestamp from the key/value pair.
     /// - `least_upper_bound`: A function that computes the least upper bound of two waterlines.
     /// - `filter_func`: A function that filters out records below the waterline.
+    /// - `key_filter_func`: A function that filters out keys below the waterline.  Every
+    ///   update of a key that fails this filter is rejected.
     /// - `report_func`: A function that reports errors when the waterline is violated.
+    /// - `report_key_func`: A function that reports a rejected deletion (weight -1) or
+    ///   partial update (weight 1) of a key below the waterline.
     ///
     /// # Returns
     ///
@@ -526,15 +646,20 @@ impl RootCircuit {
     /// the output stream returned by this function:
     /// `stream.integrate_trace_retain_keys(&waterline, |key, wl| *key >= *wl)`, where
     /// `waterline` is the stream of waterline values returned by this function.
+    /// The retention condition must retain every key that passes `key_filter_func`, e.g.,
+    /// `|wl, key| *key >= *wl`: the operator does not read the rows of the other keys.
     #[track_caller]
-    pub fn add_input_map_with_waterline<K, V, U, W, E, PF, IF, WF, LB, FF, RF>(
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_input_map_with_waterline<K, V, U, W, E, PF, IF, WF, LB, FF, KF, RF, RK>(
         &self,
         patch_func: PF,
         init: IF,
         extract_ts: WF,
         least_upper_bound: LB,
         filter_func: FF,
+        key_filter_func: KF,
         report_func: RF,
+        report_key_func: RK,
     ) -> (
         Stream<RootCircuit, OrdIndexedZSet<K, V>>,
         Stream<RootCircuit, OrdZSet<E>>,
@@ -552,7 +677,9 @@ impl RootCircuit {
         WF: Fn(&K, &V) -> W + 'static,
         LB: Fn(&W, &W) -> W + Clone + 'static,
         FF: Fn(&W, &K, &V) -> bool + 'static,
+        KF: Fn(&W, &K) -> bool + 'static,
         RF: Fn(&W, &K, &V, ZWeight) -> E + 'static,
+        RK: Fn(&W, &K, ZWeight) -> E + 'static,
     {
         self.add_input_map_with_waterline_persistent(
             None,
@@ -561,13 +688,15 @@ impl RootCircuit {
             extract_ts,
             least_upper_bound,
             filter_func,
+            key_filter_func,
             report_func,
+            report_key_func,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[track_caller]
-    pub fn add_input_map_with_waterline_persistent<K, V, U, W, E, PF, IF, WF, LB, FF, RF>(
+    pub fn add_input_map_with_waterline_persistent<K, V, U, W, E, PF, IF, WF, LB, FF, KF, RF, RK>(
         &self,
         persistent_id: Option<&str>,
         patch_func: PF,
@@ -575,7 +704,9 @@ impl RootCircuit {
         extract_ts: WF,
         least_upper_bound: LB,
         filter_func: FF,
+        key_filter_func: KF,
         report_func: RF,
+        report_key_func: RK,
     ) -> (
         Stream<RootCircuit, OrdIndexedZSet<K, V>>,
         Stream<RootCircuit, OrdZSet<E>>,
@@ -593,9 +724,15 @@ impl RootCircuit {
         WF: Fn(&K, &V) -> W + 'static,
         LB: Fn(&W, &W) -> W + Clone + 'static,
         FF: Fn(&W, &K, &V) -> bool + 'static,
+        KF: Fn(&W, &K) -> bool + 'static,
         RF: Fn(&W, &K, &V, ZWeight) -> E + 'static,
+        RK: Fn(&W, &K, ZWeight) -> E + 'static,
     {
         let factories = AddInputMapWithWaterlineFactories::new::<K, V, U, E>();
+        // SAFETY: the operator calls the closures below only with keys, values,
+        // updates, and errors that `factories` creates, which have the types `K`,
+        // `V`, `U`, and `E`, and with waterlines that `init` and
+        // `least_upper_bound` create, which have the type `W`.
         let (stream, errors, waterline, handle) = self.dyn_add_input_map_with_waterline_mono(
             persistent_id,
             &factories,
@@ -623,6 +760,12 @@ impl RootCircuit {
 
                 filter_func(wl, k, v)
             }),
+            Box::new(move |wl: &DynData, k: &DynData| {
+                let wl = unsafe { wl.downcast::<W>() };
+                let k = unsafe { k.downcast::<K>() };
+
+                key_filter_func(wl, k)
+            }),
             Box::new(
                 move |wl: &DynData, k: &DynData, v: &DynData, w: ZWeight, err: &mut DynData| {
                     let wl = unsafe { wl.downcast::<W>() };
@@ -631,6 +774,15 @@ impl RootCircuit {
                     let err = unsafe { err.downcast_mut::<E>() };
 
                     *err = report_func(wl, k, v, w);
+                },
+            ),
+            Box::new(
+                move |wl: &DynData, k: &DynData, w: ZWeight, err: &mut DynData| {
+                    let wl = unsafe { wl.downcast::<W>() };
+                    let k = unsafe { k.downcast::<K>() };
+                    let err = unsafe { err.downcast_mut::<E>() };
+
+                    *err = report_key_func(wl, k, w);
                 },
             ),
         );
@@ -748,7 +900,6 @@ where
         assert!(!workers.is_empty());
         Self {
             mailbox: workers
-                .clone()
                 .map(move |_| Mailbox::new(empty_val.clone()))
                 .collect(),
         }

@@ -6,7 +6,7 @@ use crate::{
     circuit::{
         Circuit, GlobalNodeId, Scope, Stream,
         metadata::{BatchSizeStats, INPUT_BATCHES_STATS, OUTPUT_BATCHES_STATS, OperatorMeta},
-        operator_traits::Operator,
+        operator_traits::{FileOperatorCheckpoint, Operator, OperatorCheckpoint},
         splitter_output_chunk_size,
     },
     dynamic::{
@@ -25,7 +25,7 @@ use crate::{
     },
 };
 use async_stream::stream;
-use feldera_storage::{FileCommitter, StoragePath};
+use feldera_storage::StoragePath;
 use futures::Stream as AsyncStream;
 use rkyv::Deserialize;
 use rkyv::bytecheck;
@@ -34,7 +34,6 @@ use std::{
     cell::{Cell, RefCell},
     marker::PhantomData,
     rc::Rc,
-    sync::Arc,
 };
 
 impl Stream<RootCircuit, MonoIndexedZSet> {
@@ -61,26 +60,24 @@ where
         inclusive: (bool, bool),
         bounds: &Stream<C, (Box<B::Key>, Box<B::Key>)>,
     ) -> Stream<C, B> {
-        self.circuit()
-            .region("window", || {
-                let bound = TraceBound::new();
-                let bound_clone = bound.clone();
-                bounds.apply(move |(lower, _upper)| {
-                    bound_clone.set(lower.clone());
-                });
-                let trace = self
-                    .dyn_accumulate_integrate_trace_with_bound(factories, bound, TraceBound::new())
-                    .accumulate_delay_trace();
-                self.circuit().add_ternary_operator(
-                    StreamingTernaryWrapper::new(<Window<B, SpineSnapshot<B>>>::new(
-                        factories, inclusive,
-                    )),
-                    &trace,
-                    &self.dyn_accumulate(factories).into_enabled_stream(),
-                    bounds,
-                )
-            })
-            .clone()
+        self.circuit().region("window", || {
+            let bound = TraceBound::new();
+            let bound_clone = bound.clone();
+            bounds.apply(move |(lower, _upper)| {
+                bound_clone.set(lower.clone());
+            });
+            let trace = self
+                .dyn_accumulate_integrate_trace_with_bound(factories, bound, TraceBound::new())
+                .accumulate_delay_trace();
+            self.circuit().add_ternary_operator(
+                StreamingTernaryWrapper::new(<Window<B, SpineSnapshot<B>>>::new(
+                    factories, inclusive,
+                )),
+                &trace,
+                &self.dyn_accumulate(factories).into_enabled_stream(),
+                bounds,
+            )
+        })
     }
 }
 
@@ -157,8 +154,8 @@ where
     }
 
     /// Return the absolute path of the file for a checkpointed Window.
-    fn checkpoint_file(base: &StoragePath, persistent_id: &str) -> StoragePath {
-        base.clone().join(format!("window-{}.dat", persistent_id))
+    fn checkpoint_file(persistent_id: &str) -> String {
+        format!("window-{}.dat", persistent_id)
     }
 }
 
@@ -194,27 +191,21 @@ where
 
     fn checkpoint(
         &mut self,
-        base: &StoragePath,
         persistent_id: Option<&str>,
-        files: &mut Vec<Arc<dyn FileCommitter>>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Box<dyn OperatorCheckpoint>>, Error> {
         let persistent_id = require_persistent_id(persistent_id, &self.global_id)?;
-        let window_path = Self::checkpoint_file(base, persistent_id);
-
         let committed: CommittedWindow = (self as &Self).into();
-        let as_bytes = to_bytes(&committed).expect("Serializing CommittedWindow should work.");
-        files.push(
-            Runtime::storage_backend()
-                .unwrap()
-                .write(&window_path, as_bytes)?,
-        );
-        Ok(())
+        let content = to_bytes(&committed).expect("Serializing CommittedWindow should work.");
+        Ok(Some(Box::new(FileOperatorCheckpoint {
+            name: Self::checkpoint_file(persistent_id),
+            content,
+        })))
     }
 
     fn restore(&mut self, base: &StoragePath, persistent_id: Option<&str>) -> Result<(), Error> {
         let persistent_id = require_persistent_id(persistent_id, &self.global_id)?;
 
-        let window_path = Self::checkpoint_file(base, persistent_id);
+        let window_path = base.clone().join(Self::checkpoint_file(persistent_id));
         let content = Runtime::storage_backend().unwrap().read(&window_path)?;
         let archived = rkyv::check_archived_root::<CommittedWindow>(&content).map_err(|e| {
             crate::circuit::checkpointer::checkpoint_invalid_data_error(
@@ -230,15 +221,20 @@ where
                 )
             })?;
 
-        *self.window.borrow_mut() = committed.window.map(|(a, b)| {
-            // Serialize the window bounds back into the key.
-            let mut boxed_a = self.factories.key_factory().default_box();
-            let mut boxed_b = self.factories.key_factory().default_box();
-            unsafe { boxed_a.deserialize_from_bytes(&a, 0) };
-            unsafe { boxed_b.deserialize_from_bytes(&b, 0) };
-
-            (boxed_a, boxed_b)
-        });
+        *self.window.borrow_mut() = committed
+            .window
+            .map(|(a, b)| {
+                // Deserialize the window bounds back into keys.
+                let mut boxed_a = self.factories.key_factory().default_box();
+                let mut boxed_b = self.factories.key_factory().default_box();
+                // SAFETY: `checkpoint` wrote `a` and `b` from keys of this
+                // type, and DBSP trusts its storage to give back the bytes
+                // that it wrote (see `aligned_deserialize`).
+                unsafe { boxed_a.deserialize_root(&a) }?;
+                unsafe { boxed_b.deserialize_root(&b) }?;
+                Ok::<_, Error>((boxed_a, boxed_b))
+            })
+            .transpose()?;
 
         Ok(())
     }
@@ -365,7 +361,7 @@ where
                 return;
             };
 
-            self.input_batch_stats.borrow_mut().add_batch(delta.len());
+            self.input_batch_stats.borrow_mut().add_batch(delta.len_upper_bound());
 
             //           ┌────────────────────────────────────────┐
             //           │       previous window                  │
@@ -411,7 +407,7 @@ where
 
                         if tuples.len() >= chunk_size {
                             let result = B::dyn_from_tuples(&self.factories, (), &mut tuples);
-                            self.output_batch_stats.borrow_mut().add_batch(result.len());
+                            self.output_batch_stats.borrow_mut().add_batch(result.len_upper_bound());
                             yield (result, false, None);
                             tuples = self.factories.weighted_items_factory().default_box();
                             tuples.reserve(chunk_size);
@@ -442,7 +438,7 @@ where
 
                             if tuples.len() >= chunk_size {
                                 let result = B::dyn_from_tuples(&self.factories, (), &mut tuples);
-                                self.output_batch_stats.borrow_mut().add_batch(result.len());
+                                self.output_batch_stats.borrow_mut().add_batch(result.len_upper_bound());
                                 yield (result, false, None);
                                 tuples = self.factories.weighted_items_factory().default_box();
                                 tuples.reserve(chunk_size);
@@ -474,7 +470,7 @@ where
 
                         if tuples.len() >= chunk_size {
                             let result = B::dyn_from_tuples(&self.factories, (), &mut tuples);
-                            self.output_batch_stats.borrow_mut().add_batch(result.len());
+                            self.output_batch_stats.borrow_mut().add_batch(result.len_upper_bound());
                             yield (result, false, None);
                             tuples = self.factories.weighted_items_factory().default_box();
                             tuples.reserve(chunk_size);
@@ -502,7 +498,7 @@ where
 
                     if tuples.len() >= chunk_size {
                         let result = B::dyn_from_tuples(&self.factories, (), &mut tuples);
-                        self.output_batch_stats.borrow_mut().add_batch(result.len());
+                        self.output_batch_stats.borrow_mut().add_batch(result.len_upper_bound());
                         yield (result, false, None);
                         tuples = self.factories.weighted_items_factory().default_box();
                         tuples.reserve(chunk_size);
@@ -516,7 +512,7 @@ where
             *self.window.borrow_mut() = Some((start1, end1));
 
             let result = B::dyn_from_tuples(&self.factories, (), &mut tuples);
-            self.output_batch_stats.borrow_mut().add_batch(result.len());
+            self.output_batch_stats.borrow_mut().add_batch(result.len_upper_bound());
             yield (result, true, None);
         }
     }
@@ -708,7 +704,7 @@ mod test {
             .into_iter();
 
         let (mut circuit, (bounds_handle, index1_handle, output_handle)) =
-            Runtime::init_circuit(1, move |circuit| window_test_circuit(circuit)).unwrap();
+            Runtime::init_circuit(1, window_test_circuit).unwrap();
 
         for clock in 1000..1006 {
             bounds_handle.set_for_all(((clock - 100), clock));
@@ -776,7 +772,7 @@ mod test {
         const WINDOW_SIZE: Time = 5;
 
         let (mut circuit, (bounds_handle, index1_handle, output_handle)) =
-            Runtime::init_circuit(1, move |circuit| window_test_circuit(circuit)).unwrap();
+            Runtime::init_circuit(1, window_test_circuit).unwrap();
 
         for clock in 1000..1011 {
             bounds_handle.set_for_all((
@@ -862,7 +858,7 @@ mod test {
         .into_iter();
 
         let (mut circuit, (bounds_handle, index1_handle, output_handle)) =
-            Runtime::init_circuit(1, move |circuit| window_test_circuit(circuit)).unwrap();
+            Runtime::init_circuit(1, window_test_circuit).unwrap();
 
         for _ in 1000..1006 {
             bounds_handle.set_for_all(windows.next().unwrap());
@@ -1091,6 +1087,66 @@ mod test {
                 output.iter().collect::<Vec<_>>(),
                 expected_outputs.next().unwrap().iter().collect::<Vec<_>>()
             );
+
+            let cpm = circuit.checkpoint().run().unwrap();
+            checkpoint = Some(cpm.uuid);
+            circuit.kill().unwrap();
+        }
+    }
+
+    /// Checkpoints and restores a window whose bounds have out-of-line data,
+    /// so that the restore must read each bound's root object from the end of
+    /// its buffer.
+    #[test]
+    fn window_checkpointing_long_keys() {
+        let _temp = tempdir().expect("Can't create temp dir for storage");
+
+        // Keys longer than the inline capacity of rkyv strings.
+        fn key(n: u64) -> String {
+            format!("a window key that is too long to store inline {n:04}")
+        }
+
+        let mut input = vec![(0..20).map(|n| Tup2(key(n), Tup2(n, 1i64))).collect()];
+
+        // The window at clock `c` is `[key(c - 2), key(c))`.  The output is
+        // the change in the window from the previous clock.
+        let expected_outputs = [
+            vec![(key(8), 8, 1), (key(9), 9, 1)],
+            vec![(key(8), 8, -1), (key(10), 10, 1)],
+            vec![(key(9), 9, -1), (key(11), 11, 1)],
+            vec![(key(10), 10, -1), (key(12), 12, 1)],
+        ];
+
+        let mut checkpoint = None;
+        for (clock, expected) in (10..).zip(expected_outputs) {
+            let mut cconf = mkconfig(_temp.path());
+            cconf.storage.as_mut().unwrap().init_checkpoint = checkpoint;
+
+            let (mut circuit, (bounds_handle, index1_handle, output_handle)) =
+                Runtime::init_circuit(cconf, move |circuit| {
+                    let (bounds, bounds_handle) = circuit.add_input_stream::<(String, String)>();
+                    let (index1, index1_handle) = circuit.add_input_indexed_zset::<String, Time>();
+
+                    let bounds = &bounds.apply(|(start, end)| {
+                        (TypedBox::new(start.clone()), TypedBox::new(end.clone()))
+                    });
+                    let output_handle = index1.window((true, false), bounds).accumulate_output();
+
+                    Ok((bounds_handle, index1_handle, output_handle))
+                })
+                .unwrap();
+
+            bounds_handle.set_for_all((key(clock - 2), key(clock)));
+            if let Some(mut tuples) = input.pop() {
+                index1_handle.append(&mut tuples);
+            }
+
+            circuit.transaction().unwrap();
+
+            let output = SpineSnapshot::<OrdIndexedZSet<String, Time>>::concat(
+                &output_handle.take_from_all(),
+            );
+            assert_eq!(output.iter().collect::<Vec<_>>(), expected);
 
             let cpm = circuit.checkpoint().run().unwrap();
             checkpoint = Some(cpm.uuid);

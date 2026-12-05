@@ -43,9 +43,10 @@ def _max_rss_bytes_metric(pipeline_name: str) -> int | None:
     assert r.status_code == HTTPStatus.OK, r.text
     for metric in json.loads(r.text):
         if metric.get("key") == "max_rss_bytes":
-            values = metric.get("values", [])
+            # A multihost pipeline reports one value per host.
+            values = {v.get("value") for v in metric.get("values", [])}
             assert len(values) == 1, metric
-            return values[0].get("value")
+            return values.pop()
     return None
 
 
@@ -138,12 +139,15 @@ def test_suspend_enterprise(pipeline_name):
       5. Start c2 -> c2 runs, triggers start_after dependency for c3 -> data from both.
       6. Suspend/resume again -> all connectors in EOI, verify no new data arrives.
     """
-    before_max_rss_mb = 64_000
-    after_max_rss_mb = 65_000
+    # The circuit's memory limit is the smaller of `max_rss_mb` and the memory
+    # available to the process, so keep `max_rss_mb` well below any realistic
+    # host or container memory limit for it to be the binding one.
+    before_max_rss_mb = 2_000
+    after_max_rss_mb = 2_100
     # The pipeline carves the DataFusion pool out of `max_rss_mb` before sizing
-    # the circuit (`Controller::circuit_config` in crates/adapters); pinning the
+    # the circuit (`Controller::circuit_config` in crates/connectors); pinning the
     # pool makes the expected circuit RSS exact.
-    datafusion_memory_mb = 1_000
+    datafusion_memory_mb = 500
 
     def runtime_config(max_rss_mb: int) -> dict:
         return {
@@ -314,7 +318,7 @@ def test_suspend_failure_enterprise(pipeline_name):
 
     Regression: the adapter used to report the terminated circuit as a clean
     `Suspended` whenever a suspend was desired (see `terminated_status` in
-    `crates/adapters/src/server.rs`), so a failed suspend reached `Stopped`
+    `crates/connectors/src/server.rs`), so a failed suspend reached `Stopped`
     with no `deployment_error`. With the fix, a failed suspend leaves the
     circuit running and the `/suspend` handler reports `PipelinePhase::Failed`,
     so the failure surfaces as a `deployment_error`.

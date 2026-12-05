@@ -1,5 +1,6 @@
 package org.dbsp.sqlCompiler.compiler.visitors.outer;
 
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.apache.calcite.util.Pair;
 import org.dbsp.sqlCompiler.circuit.annotation.IsProjection;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateZeroOperator;
@@ -394,8 +395,8 @@ public class OptimizeProjections extends CircuitCloneWithGraphsVisitor {
         }
 
         @Override
-        public VisitDecision preorder(DBSPType type) {
-            return VisitDecision.STOP;
+        protected boolean rewritesTypes() {
+            return false;
         }
 
         @Override
@@ -419,8 +420,22 @@ public class OptimizeProjections extends CircuitCloneWithGraphsVisitor {
     public void postorder(DBSPDeindexOperator operator) {
         OutputPort source = this.mapped(operator.input());
         if (source.node().is(DBSPMapIndexOperator.class)) {
-            // deindex(mapindex) = nothing
-            this.map(operator, source.node().inputs.get(0).node().to(DBSPSimpleOperator.class));
+            DBSPMapIndexOperator index = source.node().to(DBSPMapIndexOperator.class);
+            OutputPort input = index.input();
+            DBSPClosureExpression function = index.getClosureFunction();
+            // The function that computes only the value of the index
+            DBSPClosureExpression value = function.body.field(1)
+                    .reduce(this.compiler)
+                    .closure(function.parameters);
+            if (input.outputType().is(DBSPTypeZSet.class) &&
+                    RemoveIdentityOperators.isIdentityFunction(value)) {
+                // deindex(mapindex) = nothing
+                this.map(operator, input.node().to(DBSPSimpleOperator.class));
+                return;
+            }
+            // deindex(mapindex(f)) = map(value of f)
+            DBSPSimpleOperator result = new DBSPMapOperator(operator.getRelNode(), value, input);
+            this.map(operator, result);
             return;
         }
         super.postorder(operator);
@@ -537,11 +552,8 @@ public class OptimizeProjections extends CircuitCloneWithGraphsVisitor {
         List<Integer> keptOutputs = useMap.field(1).deref().getUsedFields();
         List<DBSPExpression> kept = Linq.map(keptOutputs, i -> produced.fields[i].deepCopy());
         DBSPClosureExpression newProducer = new DBSPTupleExpression(kept, false).closure(topKClosure.parameters);
-        // Dropping the rank column may let rows of a group repeat
-        boolean isMultiset = topK.isMultiset ||
-                !DBSPIndexedTopKOperator.emitsDistinctRows(topK.numbering, topK.limit, newProducer);
         DBSPSimpleOperator newTopK = new DBSPIndexedTopKOperator(topK.getRelNode(), topK.numbering,
-                topK.getFunction(), topK.limit, topK.equalityComparator, newProducer, isMultiset, topK.input())
+                topK.getFunction(), topK.limit, topK.equalityComparator, newProducer, topK.input())
                 .copyAnnotations(topK).to(DBSPSimpleOperator.class);
         this.addOperator(newTopK);
 
@@ -579,7 +591,7 @@ public class OptimizeProjections extends CircuitCloneWithGraphsVisitor {
                 }
                 DBSPSimpleOperator result = new DBSPJoinFilterMapOperator(
                         jfm.getRelNode(), operator.getOutputZSetType(), jfm.getFunction(),
-                        jfm.filter, newMap, operator.isMultiset, jfm.left(), jfm.right(), jfm.balanced)
+                        jfm.filter, newMap, jfm.left(), jfm.right(), jfm.balanced)
                         .copyAnnotations(operator).copyAnnotations(source.node()).to(DBSPSimpleOperator.class);
                 this.map(operator, result);
                 return;
@@ -600,7 +612,7 @@ public class OptimizeProjections extends CircuitCloneWithGraphsVisitor {
                 }
                 DBSPSimpleOperator result = new DBSPStarJoinFilterMapOperator(
                         jfm.getRelNode(), operator.getOutputZSetType(), jfm.getClosureFunction(),
-                        jfm.filter, newMap, operator.isMultiset, jfm.inputs)
+                        jfm.filter, newMap, jfm.inputs)
                         .copyAnnotations(operator).copyAnnotations(source.node()).to(DBSPSimpleOperator.class);
                 this.map(operator, result);
                 return;

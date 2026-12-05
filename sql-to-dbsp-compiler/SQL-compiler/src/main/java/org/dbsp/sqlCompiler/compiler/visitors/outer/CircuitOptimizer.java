@@ -29,36 +29,80 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.compiler.AnalyzedSet;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
-import org.dbsp.sqlCompiler.compiler.backend.MerkleOuter;
+import org.dbsp.sqlCompiler.compiler.ProgramMetadata;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.CanonicalForm;
-import org.dbsp.sqlCompiler.compiler.visitors.inner.EliminateDump;
-import org.dbsp.sqlCompiler.compiler.visitors.inner.SimplifyConditionals;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.expandCasts.ExpandCasts;
-import org.dbsp.sqlCompiler.compiler.visitors.inner.ExpandWriteLog;
-import org.dbsp.sqlCompiler.compiler.visitors.inner.ImplementStatics;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.CreateRuntimeErrorWrappers;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.ImplementStatics;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Simplify;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.SimplifyConditionals;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.SimplifyWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.expandCasts.ExpandCasts;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing.ShareIndexes;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.LeftJoinChains;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.windowSharing.ShareWindowIntegrals;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing.ShareOutputIntegrators;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.intern.Intern;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.LeftJoinChains;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.merkle.MerkleHashes;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.MonotoneAnalyzer;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.RecursiveComponents;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.ValidateRecursiveOperators;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.temporal.ImplementNow;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.windowSharing.ShareWindowIntegrals;
 import org.dbsp.sqlCompiler.compiler.visitors.unusedFields.UnusedFields;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.MonotoneAnalyzer;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
 import org.dbsp.util.Utilities;
 
+import java.util.HashSet;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+
 /** All optimizations applied to circuits. */
 public class CircuitOptimizer extends Passes {
+    /** Names of the passes that {@link ProgramMetadata#DISABLE_OPTIMIZATIONS} lists. */
+    final Set<String> disabled;
+    /** Names of all the passes, sorted. */
+    final Set<String> passNames;
+
     public CircuitOptimizer(DBSPCompiler compiler) {
         super("Optimizer", compiler);
+        this.disabled = new HashSet<>(compiler.metadata.disabledOptimizations());
+        this.passNames = new TreeSet<>();
         this.createOptimizer();
+        this.checkDisabled();
+    }
+
+    /** Add {@code pass} unless {@link ProgramMetadata#DISABLE_OPTIMIZATIONS} lists its name. */
+    @Override
+    public void add(CircuitTransform pass) {
+        String name = pass.getName();
+        this.passNames.add(name);
+        if (!this.disabled.contains(name))
+            super.add(pass);
+    }
+
+    /** Warn about each name in {@link ProgramMetadata#DISABLE_OPTIMIZATIONS} that is not
+     * the name of a pass. */
+    void checkDisabled() {
+        for (String name : this.compiler.metadata.disabledOptimizations()) {
+            if (this.passNames.contains(name))
+                continue;
+            this.compiler.reportWarning(
+                    this.compiler.metadata.getPosition(ProgramMetadata.DISABLE_OPTIMIZATIONS),
+                    "Unknown optimization", Utilities.singleQuote(name) +
+                            " is not the name of a compiler pass; the passes are: " +
+                            String.join(", ", this.passNames));
+        }
+    }
+
+    /** Add a pass created ny {@code create} preceded by {@link MultisetAnalysis}. */
+    void addWithMultisets(Function<MultisetAnalysis, CircuitTransform> create) {
+        MultisetAnalysis multisets = new MultisetAnalysis(this.compiler);
+        CircuitTransform pass = create.apply(multisets);
+        this.add(new Passes(pass.getName(), this.compiler, multisets, pass));
     }
 
     static class StopOnError extends CircuitVisitor {
@@ -91,8 +135,8 @@ public class CircuitOptimizer extends Passes {
         this.add(new RecursiveComponents(compiler));
         this.add(new DeadCode(compiler, options.languageOptions.generateInputForEveryTable));
         if (options.languageOptions.outputsAreSets)
-            this.add(new EnsureDistinctOutputs(compiler));
-        this.add(new PropagateConstants(compiler));
+            this.addWithMultisets(multisets -> new EnsureDistinctOutputs(compiler, multisets));
+        this.addWithMultisets(multisets -> new PropagateConstants(compiler, multisets));
         this.add(new PropagateEmptySources(compiler));
         this.add(new MergeSums(compiler));
         this.add(new Conditional(compiler, new CreateStarJoins(compiler), () -> !this.compiler.metadata.noStarJoins()));
@@ -105,14 +149,15 @@ public class CircuitOptimizer extends Passes {
         this.add(new LeftJoinChains(compiler));
         this.add(new UnusedFields(compiler));
         this.add(new RemoveUselessLeftJoins(compiler));
-        this.add(new Intern(compiler));
         this.add(new CSE(compiler));
+        // First invocation, fuses aggregates and maps
+        this.add(new FuseIntoArrayAgg(compiler));
         this.add(new ExpandAggregates(compiler, compiler.weightVar));
         this.add(new ExpandAggregateZero(compiler));
         this.add(new Conditional(compiler, new RemoveStarJoins(compiler), this.compiler.metadata::noStarJoins));
         this.add(new DeadCode(compiler, true));
         this.add(new PropagateEmptySources(compiler));
-        this.add(new OptimizeDistinctVisitor(compiler));
+        this.addWithMultisets(multisets -> new OptimizeDistinctVisitor(compiler, multisets));
         // This is useful even without incrementalization if we have recursion
         this.add(new OptimizeIncrementalVisitor(compiler));
         this.add(new DeadCode(compiler, true));
@@ -149,8 +194,11 @@ public class CircuitOptimizer extends Passes {
         this.add(new OptimizeWithGraph(compiler, g -> new CloneOperatorsWithFanout(compiler, g)));
         this.add(new LinearPostprocessRetainKeys(compiler));
         this.add(new ExpandIndexedInputs(compiler));
-        // Needs the GC operators of MonotoneAnalyzer and the primary-key indexes of ExpandIndexedInputs
-        this.add(new FindUnboundedState(compiler));
+        // Needs the GC operators of MonotoneAnalyzer and the primary-key indexes of ExpandIndexedInputs.
+        // Only an incremental compilation reports unbounded state
+        if (options.languageOptions.incrementalize) {
+            this.add(new FindUnboundedState(compiler));
+        }
         this.add(new Conditional(compiler, new InsertWeightValidation(compiler),
                 this.compiler.metadata::enforcePositiveInputs));
         this.add(new OptimizeWithGraph(compiler, g -> new FilterJoinVisitor(compiler, g)));
@@ -166,11 +214,11 @@ public class CircuitOptimizer extends Passes {
         this.add(new OptimizeWithGraph(compiler, g -> new ChainVisitor(compiler, g)));
         this.add(new OptimizeWithGraph(compiler,
                 g -> new OptimizeProjections(compiler, false, g, operatorsAnalyzed)));
+        // Second invocation, fuses aggregates and joins
+        this.add(new FuseIntoArrayAgg(compiler));
         this.add(new SimplifyWaterline(compiler)
                 .circuitRewriter(node -> node.hasAnnotation(a -> a.is(Waterline.class))));
-        this.add(new EliminateDump(compiler).circuitRewriter(false));
         this.add(new Simplify(compiler).circuitRewriter(true));
-        this.add(new ExpandWriteLog(compiler).circuitRewriter(false));
         this.add(new CSE(compiler));
         this.add(new ValidateRecursiveOperators(compiler));
         this.add(new LowerAsof(compiler));
@@ -192,17 +240,28 @@ public class CircuitOptimizer extends Passes {
         // The canonical form is needed if we want the Merkle hashes to be "stable".
         this.add(new CanonicalForm(compiler).getCircuitRewriter(false));
         this.add(new ConstantViews(compiler));
-        this.add(new StaticDeclarations(compiler, new ImplementStatics(compiler, !compiler.options.ioOptions.multiCrates())));
+        // A static spares the Rust code from rebuilding a constant on every call; the Gen-2 engine
+        // evaluates a closure over a whole batch, and a constant kept inline leaves the closure
+        // self-contained.
+        this.add(new Conditional(compiler,
+                new StaticDeclarations(compiler, new ImplementStatics(compiler, !options.ioOptions.multiCrates())),
+                () -> !options.ioOptions.gen2));
         // From now on we cannot really change the graph anymore.
 
         // this.add(new TestSerialize(compiler));
         this.add(new CheckHints(compiler));
         this.add(new ComparatorDeclarations(compiler, new DeclareComparators(compiler)));
+        // Before the Merkle hashes, so that they hash the circuit the Gen-2 engine reads
+        this.add(new Conditional(compiler, new Gen2Passes(compiler), () -> options.ioOptions.gen2));
         this.add(new CompactNames(compiler));
-        this.add(new MerkleOuter(compiler, true));
-        this.add(new MerkleOuter(compiler, false));
+        this.add(new MerkleHashes(compiler));
         this.add(new TagRegions(compiler));
         this.add(new CircuitStatistics(compiler));
+        // The Gen-2 engine runs the chain aggregates and joins that Gen2Lowering replaces with
+        // primitives, so the compiler does not lower its circuits yet; PrimitivesTests adds the
+        // pass back.
+        // TODO: re-enable once the Gen-2 engine runs the primitives.
+        // this.add(new Conditional(compiler, new Gen2Lowering(compiler), () -> options.ioOptions.gen2));
     }
 
     /** Every pass must leave a circuit with consistent stream kinds; when the testing option
@@ -214,8 +273,10 @@ public class CircuitOptimizer extends Passes {
             new TestSerialize(this.compiler).apply(circuit);
     }
 
-    public DBSPCircuit optimize(DBSPCircuit input) {
-        DBSPCircuit result = this.apply(input);
+    /** Optimize the circuit in {@code input}.  Takes the circuit out of {@code input} and keeps
+     * no other reference, so the input circuit can be freed while the passes run. */
+    public DBSPCircuit optimize(AtomicReference<DBSPCircuit> input) {
+        DBSPCircuit result = this.apply(Objects.requireNonNull(input.getAndSet(null)));
         boolean requested = this.compiler.options.languageOptions.incrementalize;
         Utilities.enforce(result.incremental == requested, () -> "The circuit is " +
                 (result.incremental ? "" : "not ") + "incremental, but the compilation " +

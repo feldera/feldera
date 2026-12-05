@@ -16,7 +16,7 @@ use chrono::{
 use chrono_tz::Tz;
 use core::fmt::Formatter;
 use dbsp::{algebra::HasZero, num_entries_scalar};
-use feldera_macros::IsNone;
+use feldera_macros::{IsNone, OrdRepr};
 use feldera_types::serde_with_context::{
     DateFormat, DeserializeWithContext, SerializeWithContext, SqlSerdeConfig, TimeFormat,
     TimestampFormat,
@@ -27,7 +27,7 @@ use size_of::SizeOf;
 use std::{
     borrow::Cow,
     fmt::{self, Debug},
-    ops::{Add, Deref, Sub},
+    ops::{Add, Deref, RangeInclusive, Sub},
 };
 
 use crate::{
@@ -54,6 +54,7 @@ use crate::{
     rkyv::Serialize,
     serde::Serialize,
     IsNone,
+    OrdRepr,
 )]
 #[archive_attr(derive(Clone, Ord, Eq, PartialEq, PartialOrd))]
 #[archive(compare(PartialEq, PartialOrd))]
@@ -103,14 +104,18 @@ impl From<TimestampTz> for Timestamp {
 
 impl Debug for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let datetime = DateTime::from_timestamp_micros(self.microseconds).ok_or(fmt::Error)?;
-        f.write_str(&datetime.format("%F %T%.f").to_string())
+        match DateTime::from_timestamp_micros(self.microseconds) {
+            Some(datetime) => f.write_str(&datetime.format("%F %T%.f").to_string()),
+            None => write!(f, "timestamp value '{}' out of range", self.microseconds),
+        }
     }
 }
 
 impl fmt::Display for Timestamp {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let dt = self.to_dateTime();
+        let Some(dt) = DateTime::from_timestamp_micros(self.microseconds) else {
+            return Debug::fmt(self, f);
+        };
         let month = dt.month();
         let day = dt.day();
         let year = dt.year();
@@ -121,16 +126,55 @@ impl fmt::Display for Timestamp {
         if micro == 0 {
             write!(
                 f,
-                "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
                 year, month, day, hr, min, sec
             )
         } else {
             write!(
                 f,
-                "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06}",
                 year, month, day, hr, min, sec, micro
             )
         }
+    }
+}
+
+/// Reads microseconds since the epoch from an integer, or from a string in a
+/// `chrono` format. The result is not checked against the timestamp range.
+struct MicrosOrStringVisitor(&'static str);
+
+impl serde::de::Visitor<'_> for MicrosOrStringVisitor {
+    type Value = i64;
+
+    fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
+        write!(
+            formatter,
+            "microseconds since 1970-01-01 or a timestamp string in the format '{}'",
+            self.0
+        )
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, micros: i64) -> Result<i64, E> {
+        Ok(micros)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, micros: u64) -> Result<i64, E> {
+        i64::try_from(micros).map_err(|_| {
+            E::custom(format!(
+                "{micros} microseconds since 1970-01-01 is not a valid timestamp"
+            ))
+        })
+    }
+
+    fn visit_str<E: serde::de::Error>(self, timestamp_str: &str) -> Result<i64, E> {
+        let format = self.0;
+        let timestamp =
+            NaiveDateTime::parse_from_str(timestamp_str.trim(), format).map_err(|e| {
+                E::custom(format!(
+                    "invalid timestamp string '{timestamp_str}': {e} (expected format: '{format}')"
+                ))
+            })?;
+        Ok(without_leap_second(timestamp).and_utc().timestamp_micros())
     }
 }
 
@@ -178,9 +222,39 @@ impl SerializeWithContext<SqlSerdeConfig> for Timestamp {
                 serializer.serialize_str(&datetime.format(format_string).to_string())
             }
             TimestampFormat::MillisSinceEpoch => serializer.serialize_i64(self.milliseconds()),
-            TimestampFormat::MicrosSinceEpoch => serializer.serialize_i64(self.microseconds),
+            TimestampFormat::MicrosSinceEpoch | TimestampFormat::MicrosSinceEpochOrString(_) => {
+                serializer.serialize_i64(self.microseconds)
+            }
         }
     }
+}
+
+/// The text of an error for a TIMESTAMP outside the legal range.
+pub(crate) const TIMESTAMP_RANGE: &str =
+    "outside the range 0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999";
+/// The text of an error for a DATE outside the legal range.
+pub(crate) const DATE_RANGE: &str = "outside the range 0001-01-01 to 9999-12-31";
+/// The text of an error for a TIME outside the legal range.
+const TIME_RANGE: &str = "outside the range 00:00:00 to 23:59:59.999999999";
+
+/// The deserialization error for a `type_name` `value` that is `range`.
+fn decoded_out_of_range<E: serde::de::Error>(
+    type_name: &str,
+    value: fmt::Arguments<'_>,
+    range: &str,
+) -> E {
+    E::custom(format!("{type_name} {value} is {range}"))
+}
+
+/// `datetime`, with a leap second moved back to the last microsecond of the
+/// second before it.
+pub(crate) fn without_leap_second<T: Timelike>(datetime: T) -> T {
+    if datetime.nanosecond() < 1_000_000_000 {
+        return datetime;
+    }
+    datetime
+        .with_nanosecond(999_999_000)
+        .expect("the second before a leap second has a last microsecond")
 }
 
 impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for Timestamp {
@@ -202,7 +276,14 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for Timestamp {
                         ))
                     })?;
 
-                Ok(Self::from_microseconds(timestamp.timestamp_micros()))
+                Self::legal_from_microseconds(without_leap_second(timestamp).timestamp_micros())
+                    .ok_or_else(|| {
+                        decoded_out_of_range(
+                            "timestamp",
+                            format_args!("'{timestamp_str}'"),
+                            TIMESTAMP_RANGE,
+                        )
+                    })
             }
             TimestampFormat::String(format) => {
                 // `timestamp_str: &'de` doesn't work for JSON, which escapes strings
@@ -214,17 +295,41 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for Timestamp {
                         D::Error::custom(format!("invalid timestamp string '{timestamp_str}': {e} (expected format: '{format}')"))
                     })?;
 
-                Ok(Self::from_microseconds(
-                    timestamp.and_utc().timestamp_micros(),
-                ))
+                Self::legal_from_microseconds(
+                    without_leap_second(timestamp).and_utc().timestamp_micros(),
+                )
+                .ok_or_else(|| {
+                    decoded_out_of_range(
+                        "timestamp",
+                        format_args!("'{timestamp_str}'"),
+                        TIMESTAMP_RANGE,
+                    )
+                })
             }
             TimestampFormat::MillisSinceEpoch => {
                 let millis: i64 = Deserialize::deserialize(deserializer)?;
-                Ok(Self::from_milliseconds(millis))
+                Self::legal_from_milliseconds(millis).ok_or_else(|| {
+                    decoded_out_of_range(
+                        "timestamp",
+                        format_args!("{millis} milliseconds since 1970-01-01"),
+                        TIMESTAMP_RANGE,
+                    )
+                })
             }
-            TimestampFormat::MicrosSinceEpoch => {
-                let micros: i64 = Deserialize::deserialize(deserializer)?;
-                Ok(Self::from_microseconds(micros))
+            TimestampFormat::MicrosSinceEpoch | TimestampFormat::MicrosSinceEpochOrString(_) => {
+                let micros: i64 = match config.timestamp_format {
+                    TimestampFormat::MicrosSinceEpochOrString(format) => {
+                        deserializer.deserialize_any(MicrosOrStringVisitor(format))?
+                    }
+                    _ => Deserialize::deserialize(deserializer)?,
+                };
+                Self::legal_from_microseconds(micros).ok_or_else(|| {
+                    decoded_out_of_range(
+                        "timestamp",
+                        format_args!("{micros} microseconds since 1970-01-01"),
+                        TIMESTAMP_RANGE,
+                    )
+                })
             }
         }
     }
@@ -248,9 +353,14 @@ impl<'de> Deserialize<'de> for Timestamp {
                 ))
             })?;
 
-        Ok(Self::from_microseconds(
-            timestamp.and_utc().timestamp_micros(),
-        ))
+        Self::legal_from_microseconds(without_leap_second(timestamp).and_utc().timestamp_micros())
+            .ok_or_else(|| {
+                decoded_out_of_range(
+                    "timestamp",
+                    format_args!("'{timestamp_str}'"),
+                    TIMESTAMP_RANGE,
+                )
+            })
     }
 }
 
@@ -270,9 +380,9 @@ impl Timestamp {
     }
 
     /// Return the number of millliseconds elapsed since the Unix
-    /// epoch (January 1st, 1970)
+    /// epoch (January 1st, 1970), rounded down
     pub fn milliseconds(&self) -> i64 {
-        self.microseconds / 1000
+        self.microseconds.div_euclid(1000)
     }
 
     /// Return the number of microseconds elapsed since the Unix
@@ -286,14 +396,14 @@ impl Timestamp {
     pub fn to_dateTime(&self) -> DateTime<Utc> {
         Utc.timestamp_micros(self.microseconds)
             .single()
-            .unwrap_or_else(|| panic!("Could not convert timestamp {:?} to DateTime", self))
+            .unwrap_or_else(|| panic!("Could not convert {:?} to DateTime", self))
     }
 
     /// Convert a [Timestamp] to a chrono [NaiveDateTime]
     pub fn to_naiveDateTime(&self) -> NaiveDateTime {
         Utc.timestamp_micros(self.microseconds)
             .single()
-            .unwrap_or_else(|| panic!("Could not convert timestamp {:?} to DateTime", self))
+            .unwrap_or_else(|| panic!("Could not convert {:?} to NaiveDateTime", self))
             .naive_utc()
     }
 
@@ -340,12 +450,45 @@ impl Timestamp {
         Date::from_date(dt.date_naive())
     }
 
-    /// Check if the timestamp is legal; panic if it isn't
-    pub fn check_legal(&self) {
-        let date = self.to_naiveDateTime();
-        if date.year() < 1 || date.year() > 9999 {
-            panic!("Timestamp out of range {}", self);
-        }
+    /// The [Timestamp] `microseconds` after the Unix epoch, or `None` if it
+    /// is outside the range 0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999.
+    pub fn legal_from_microseconds(microseconds: i64) -> Option<Self> {
+        let dt = DateTime::from_timestamp_micros(microseconds)?;
+        (1..=9999)
+            .contains(&dt.year())
+            .then_some(Self { microseconds })
+    }
+
+    /// The [Timestamp] `milliseconds` after the Unix epoch, or `None` if it
+    /// is outside the legal range.
+    pub fn legal_from_milliseconds(milliseconds: i64) -> Option<Self> {
+        Self::legal_from_microseconds(milliseconds.checked_mul(1000)?)
+    }
+
+    /// The first legal [Timestamp], 0001-01-01 00:00:00.
+    pub const FIRST_LEGAL: Self = Self {
+        microseconds: -62_135_596_800_000_000,
+    };
+
+    /// The last legal [Timestamp], 9999-12-31 23:59:59.999999.
+    pub const LAST_LEGAL: Self = Self {
+        microseconds: 253_402_300_799_999_999,
+    };
+
+    /// The [Timestamp] `microseconds` after the Unix epoch, clamped to the
+    /// range 0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999.
+    pub fn clamped_from_microseconds(microseconds: i64) -> Self {
+        let microseconds = microseconds.clamp(
+            Self::FIRST_LEGAL.microseconds,
+            Self::LAST_LEGAL.microseconds,
+        );
+        Self { microseconds }
+    }
+
+    /// The [Timestamp] for `dt`, or `None` if it is outside the legal range.
+    /// The range check follows the rounding of `dt` to microseconds.
+    pub fn legal_from_naiveDateTime(dt: NaiveDateTime) -> Option<Self> {
+        Self::legal_from_microseconds(Self::from_naiveDateTime(dt).microseconds)
     }
 }
 
@@ -366,6 +509,7 @@ impl Timestamp {
     rkyv::Serialize,
     serde::Serialize,
     IsNone,
+    OrdRepr,
 )]
 #[archive_attr(derive(Clone, Ord, Eq, PartialEq, PartialOrd))]
 #[archive(compare(PartialEq, PartialOrd))]
@@ -415,18 +559,25 @@ impl FromInteger<i64> for TimestampTz {
 
 impl Debug for TimestampTz {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let datetime = match Utc.timestamp_micros(self.microseconds) {
-            LocalResult::Single(v) => v,
-            LocalResult::None | LocalResult::Ambiguous(_, _) => Err(fmt::Error)?,
-        };
-        f.write_str(&datetime.format("%F %T%.f%:z").to_string())
+        match Utc.timestamp_micros(self.microseconds) {
+            LocalResult::Single(datetime) => {
+                f.write_str(&datetime.format("%F %T%.f%:z").to_string())
+            }
+            LocalResult::None | LocalResult::Ambiguous(_, _) => write!(
+                f,
+                "timestamp with time zone value '{}' out of range",
+                self.microseconds
+            ),
+        }
     }
 }
 
 impl fmt::Display for TimestampTz {
     // The format is chosen so that CAST(CAST(ts AS VARCHAR) AS TIMESTAMP WITH TIME ZONE) = ts
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let dt = self.to_dateTime();
+        let Some(dt) = DateTime::from_timestamp_micros(self.microseconds) else {
+            return Debug::fmt(self, f);
+        };
         let month = dt.month();
         let day = dt.day();
         let year = dt.year();
@@ -437,13 +588,13 @@ impl fmt::Display for TimestampTz {
         if micro == 0 {
             write!(
                 f,
-                "{}-{:02}-{:02} {:02}:{:02}:{:02} +00:00",
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} +00:00",
                 year, month, day, hr, min, sec
             )
         } else {
             write!(
                 f,
-                "{}-{:02}-{:02} {:02}:{:02}:{:02}.{:06} +00:00",
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:06} +00:00",
                 year, month, day, hr, min, sec, micro
             )
         }
@@ -459,21 +610,26 @@ impl SerializeWithContext<SqlSerdeConfig> for TimestampTz {
     where
         S: Serializer,
     {
+        let datetime = || {
+            DateTime::from_timestamp_micros(self.microseconds).ok_or_else(|| {
+                S::Error::custom(format!(
+                    "timestamp with time zone value '{}' out of range",
+                    self.microseconds
+                ))
+            })
+        };
         match context.timestamp_tz_format {
             TimestampFormat::Default => {
-                let datetime = self.to_dateTime();
-                serializer.serialize_str(&datetime.format("%F %T%.f%:z").to_string())
+                serializer.serialize_str(&datetime()?.format("%F %T%.f%:z").to_string())
             }
-            TimestampFormat::Rfc3339 => {
-                let datetime = self.to_dateTime();
-                serializer.serialize_str(&datetime.to_rfc3339())
-            }
+            TimestampFormat::Rfc3339 => serializer.serialize_str(&datetime()?.to_rfc3339()),
             TimestampFormat::String(format_string) => {
-                let datetime = self.to_dateTime();
-                serializer.serialize_str(&datetime.format(format_string).to_string())
+                serializer.serialize_str(&datetime()?.format(format_string).to_string())
             }
             TimestampFormat::MillisSinceEpoch => serializer.serialize_i64(self.milliseconds()),
-            TimestampFormat::MicrosSinceEpoch => serializer.serialize_i64(self.microseconds),
+            TimestampFormat::MicrosSinceEpoch | TimestampFormat::MicrosSinceEpochOrString(_) => {
+                serializer.serialize_i64(self.microseconds)
+            }
         }
     }
 }
@@ -496,7 +652,14 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for TimestampTz 
                     ))
                 })?;
 
-                Ok(Self::from_dateTime(dateTime.to_utc()))
+                Self::legal_from_microseconds(without_leap_second(dateTime).timestamp_micros())
+                    .ok_or_else(|| {
+                        decoded_out_of_range(
+                            "timestamp with time zone",
+                            format_args!("'{timestamp_str}'"),
+                            TIMESTAMP_RANGE,
+                        )
+                    })
             }
             TimestampFormat::String(format) => {
                 // `timestamp_str: &'de` doesn't work for JSON, which escapes strings
@@ -507,17 +670,44 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for TimestampTz 
                         D::Error::custom(format!("invalid timestamp string '{timestamp_str}': {e} (expected format: '{format}')"))
                     })?;
 
-                Ok(Self::from_microseconds(
-                    timestamp.and_utc().timestamp_micros(),
-                ))
+                Self::legal_from_microseconds(
+                    without_leap_second(timestamp).and_utc().timestamp_micros(),
+                )
+                .ok_or_else(|| {
+                    decoded_out_of_range(
+                        "timestamp with time zone",
+                        format_args!("'{timestamp_str}'"),
+                        TIMESTAMP_RANGE,
+                    )
+                })
             }
             TimestampFormat::MillisSinceEpoch => {
                 let millis: i64 = Deserialize::deserialize(deserializer)?;
-                Ok(Self::from_milliseconds(millis))
+                millis
+                    .checked_mul(1000)
+                    .and_then(Self::legal_from_microseconds)
+                    .ok_or_else(|| {
+                        decoded_out_of_range(
+                            "timestamp with time zone",
+                            format_args!("{millis} milliseconds since 1970-01-01"),
+                            TIMESTAMP_RANGE,
+                        )
+                    })
             }
-            TimestampFormat::MicrosSinceEpoch => {
-                let micros: i64 = Deserialize::deserialize(deserializer)?;
-                Ok(Self::from_microseconds(micros))
+            TimestampFormat::MicrosSinceEpoch | TimestampFormat::MicrosSinceEpochOrString(_) => {
+                let micros: i64 = match config.timestamp_tz_format {
+                    TimestampFormat::MicrosSinceEpochOrString(format) => {
+                        deserializer.deserialize_any(MicrosOrStringVisitor(format))?
+                    }
+                    _ => Deserialize::deserialize(deserializer)?,
+                };
+                Self::legal_from_microseconds(micros).ok_or_else(|| {
+                    decoded_out_of_range(
+                        "timestamp with time zone",
+                        format_args!("{micros} microseconds since 1970-01-01"),
+                        TIMESTAMP_RANGE,
+                    )
+                })
             }
         }
     }
@@ -541,7 +731,15 @@ impl<'de> Deserialize<'de> for TimestampTz {
                 ))
             })?;
 
-        Ok(Self::from_dateTime(datetime.to_utc()))
+        Self::legal_from_microseconds(without_leap_second(datetime).timestamp_micros()).ok_or_else(
+            || {
+                decoded_out_of_range(
+                    "timestamp with time zone",
+                    format_args!("'{timestamp_str}'"),
+                    TIMESTAMP_RANGE,
+                )
+            },
+        )
     }
 }
 
@@ -561,9 +759,9 @@ impl TimestampTz {
     }
 
     /// Return the number of millliseconds elapsed since the Unix
-    /// epoch (January 1st, 1970)
+    /// epoch (January 1st, 1970), rounded down
     pub fn milliseconds(&self) -> i64 {
-        self.microseconds / 1000
+        self.microseconds.div_euclid(1000)
     }
 
     /// Return the number of microseconds elapsed since the Unix
@@ -577,7 +775,7 @@ impl TimestampTz {
     pub fn to_dateTime(&self) -> DateTime<Utc> {
         Utc.timestamp_micros(self.microseconds)
             .single()
-            .unwrap_or_else(|| panic!("Could not convert timestamp {:?} to DateTime", self))
+            .unwrap_or_else(|| panic!("Could not convert {:?} to DateTime", self))
     }
 
     /// Create a [TimestampTz] from a chrono [DateTime] in the [Utc]
@@ -598,21 +796,20 @@ impl TimestampTz {
     pub fn to_naiveDateTime(&self) -> NaiveDateTime {
         Utc.timestamp_micros(self.microseconds)
             .single()
-            .unwrap_or_else(|| {
-                panic!(
-                    "Could not convert timestamp with time zone {:?} to DateTime",
-                    self
-                )
-            })
+            .unwrap_or_else(|| panic!("Could not convert {:?} to NaiveDateTime", self))
             .naive_utc()
     }
 
-    /// Check if the timestamp is legal; panic if it isn't
-    pub fn check_legal(&self) {
-        let date = self.to_naiveDateTime();
-        if date.year() < 1 || date.year() > 9999 {
-            panic!("TIMESTAMP WITH TIME ZONE out of range {}", self);
-        }
+    /// The [TimestampTz] `microseconds` after the Unix epoch, or `None` if
+    /// it is outside the range 0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999 UTC.
+    pub fn legal_from_microseconds(microseconds: i64) -> Option<Self> {
+        Timestamp::legal_from_microseconds(microseconds).map(|_| Self { microseconds })
+    }
+
+    /// The [TimestampTz] `microseconds` after the Unix epoch, clamped to the
+    /// range 0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999 UTC.
+    pub fn clamped_from_microseconds(microseconds: i64) -> Self {
+        Self::from_timestamp(Timestamp::clamped_from_microseconds(microseconds))
     }
 }
 
@@ -651,8 +848,12 @@ pub fn parse_timestamp_tz(st: &str) -> SqlResult<TimestampTz> {
         ))
     })?;
 
-    let result = zone.local_to_utc(dt)?;
-    Ok(TimestampTz::from_dateTime(result))
+    let result = zone.local_to_utc(without_leap_second(dt))?;
+    TimestampTz::legal_from_microseconds(result.timestamp_micros()).ok_or_else(|| {
+        SqlRuntimeError::from_string(format!(
+            "Failed to parse '{st}' as a TIMESTAMP WITH TIME ZONE: the result is {TIMESTAMP_RANGE}"
+        ))
+    })
 }
 
 #[doc(hidden)]
@@ -886,7 +1087,7 @@ pub fn convert_timezone___(src_tz: Zone, dst_tz: Zone, ts: Timestamp) -> Option<
     let naive = ts.to_naiveDateTime();
     let utc = src_tz.local_to_utc(naive).ok()?;
     let result = dst_tz.to_local(utc).ok()?;
-    Some(Timestamp::from_naiveDateTime(result))
+    Timestamp::legal_from_naiveDateTime(result)
 }
 
 some_nullable_function3!(convert_timezone, Zone, Zone, Timestamp, Timestamp);
@@ -910,9 +1111,10 @@ pub fn plus_Timestamp_Timestamp_ShortInterval__(
     left: Timestamp,
     right: ShortInterval,
 ) -> Timestamp {
-    Timestamp {
-        microseconds: left.microseconds + right.microseconds(),
-    }
+    left.microseconds
+        .checked_add(right.microseconds())
+        .and_then(Timestamp::legal_from_microseconds)
+        .unwrap_or_else(|| panic!("Cannot add interval '{right:?}' to timestamp '{left}'"))
 }
 
 some_function2!(
@@ -927,9 +1129,10 @@ pub fn plus_TimestampTz_TimestampTz_ShortInterval__(
     left: TimestampTz,
     right: ShortInterval,
 ) -> TimestampTz {
-    TimestampTz {
-        microseconds: left.microseconds + right.microseconds(),
-    }
+    left.microseconds
+        .checked_add(right.microseconds())
+        .and_then(TimestampTz::legal_from_microseconds)
+        .unwrap_or_else(|| panic!("Cannot add interval '{right:?}' to timestamp '{left}'"))
 }
 
 some_function2!(
@@ -942,13 +1145,14 @@ some_function2!(
 #[doc(hidden)]
 pub fn plus_Timestamp_Timestamp_LongInterval__(left: Timestamp, right: LongInterval) -> Timestamp {
     let dt = left.to_naiveDateTime();
-    let months = right.months();
-    let ndt = if months < 0 {
-        dt.checked_sub_months(Months::new(-months as u32))
+    let months = Months::new(right.months().unsigned_abs());
+    let ndt = if right.months() < 0 {
+        dt.checked_sub_months(months)
     } else {
-        dt.checked_add_months(Months::new(months as u32))
+        dt.checked_add_months(months)
     };
-    Timestamp::from_naiveDateTime(ndt.unwrap())
+    ndt.and_then(Timestamp::legal_from_naiveDateTime)
+        .unwrap_or_else(|| panic!("Cannot add interval '{right:?}' to timestamp '{left}'"))
 }
 
 some_function2!(
@@ -977,13 +1181,14 @@ some_function2!(
 #[doc(hidden)]
 pub fn minus_Timestamp_Timestamp_LongInterval__(left: Timestamp, right: LongInterval) -> Timestamp {
     let dt = left.to_naiveDateTime();
-    let months = right.months();
-    let ndt = if months < 0 {
-        dt.checked_add_months(Months::new(-months as u32))
+    let months = Months::new(right.months().unsigned_abs());
+    let ndt = if right.months() < 0 {
+        dt.checked_add_months(months)
     } else {
-        dt.checked_sub_months(Months::new(months as u32))
+        dt.checked_sub_months(months)
     };
-    Timestamp::from_naiveDateTime(ndt.unwrap())
+    ndt.and_then(Timestamp::legal_from_naiveDateTime)
+        .unwrap_or_else(|| panic!("Cannot subtract interval '{right:?}' from timestamp '{left}'"))
 }
 
 some_function2!(
@@ -1065,7 +1270,10 @@ pub fn minus_Timestamp_Timestamp_ShortInterval__(
     left: Timestamp,
     right: ShortInterval,
 ) -> Timestamp {
-    Timestamp::from_microseconds(left.microseconds() - right.microseconds())
+    left.microseconds()
+        .checked_sub(right.microseconds())
+        .and_then(Timestamp::legal_from_microseconds)
+        .unwrap_or_else(|| panic!("Cannot subtract interval '{right:?}' from timestamp '{left}'"))
 }
 
 some_function2!(
@@ -1080,7 +1288,10 @@ pub fn minus_TimestampTz_TimestampTz_ShortInterval__(
     left: TimestampTz,
     right: ShortInterval,
 ) -> TimestampTz {
-    TimestampTz::from_microseconds(left.microseconds() - right.microseconds())
+    left.microseconds()
+        .checked_sub(right.microseconds())
+        .and_then(TimestampTz::legal_from_microseconds)
+        .unwrap_or_else(|| panic!("Cannot subtract interval '{right:?}' from timestamp '{left}'"))
 }
 
 some_function2!(
@@ -1104,18 +1315,28 @@ some_function2!(
 
 #[doc(hidden)]
 pub fn plus_Date_Date_ShortInterval__(left: Date, right: ShortInterval) -> Date {
-    let days = (right.microseconds() / (86400i64 * 1000 * 1000)) as i32;
-    let diff = left.days() + days;
-    Date::from_days(diff)
+    let days = right.microseconds() / (86400i64 * 1000 * 1000);
+    Date::legal_from_days(left.days() as i64 + days).unwrap_or_else(|| {
+        panic!(
+            "Cannot add interval '{:?}' to date '{:?}'",
+            right,
+            left.to_date()
+        )
+    })
 }
 
 some_function2!(plus_Date_Date_ShortInterval, Date, ShortInterval, Date);
 
 #[doc(hidden)]
 pub fn minus_Date_Date_ShortInterval__(left: Date, right: ShortInterval) -> Date {
-    let days = (right.microseconds() / (86400i64 * 1000 * 1000)) as i32;
-    let diff = left.days() - days;
-    Date::from_days(diff)
+    let days = right.microseconds() / (86400i64 * 1000 * 1000);
+    Date::legal_from_days(left.days() as i64 - days).unwrap_or_else(|| {
+        panic!(
+            "Cannot subtract interval '{:?}' from date '{:?}'",
+            right,
+            left.to_date()
+        )
+    })
 }
 
 some_function2!(minus_Date_Date_ShortInterval, Date, ShortInterval, Date);
@@ -1123,17 +1344,15 @@ some_function2!(minus_Date_Date_ShortInterval, Date, ShortInterval, Date);
 #[doc(hidden)]
 pub fn plus_Date_Date_LongInterval__(left: Date, right: LongInterval) -> Date {
     let date = left.to_date();
-    if right.months() < 0 {
-        let result = date
-            .checked_sub_months(Months::new(-right.months() as u32))
-            .unwrap_or_else(|| panic!("Cannot add interval '{:?}' to date '{:?}'", right, date));
-        Date::from_date(result)
+    let months = Months::new(right.months().unsigned_abs());
+    let result = if right.months() < 0 {
+        date.checked_sub_months(months)
     } else {
-        let result = date
-            .checked_add_months(Months::new(right.months() as u32))
-            .unwrap_or_else(|| panic!("Cannot add interval '{:?}' to date '{:?}'", right, date));
-        Date::from_date(result)
-    }
+        date.checked_add_months(months)
+    };
+    result
+        .and_then(Date::legal_from_date)
+        .unwrap_or_else(|| panic!("Cannot add interval '{:?}' to date '{:?}'", right, date))
 }
 
 some_function2!(plus_Date_Date_LongInterval, Date, LongInterval, Date);
@@ -1141,30 +1360,164 @@ some_function2!(plus_Date_Date_LongInterval, Date, LongInterval, Date);
 #[doc(hidden)]
 pub fn minus_Date_Date_LongInterval__(left: Date, right: LongInterval) -> Date {
     let date = left.to_date();
-    if right.months() < 0 {
-        let result = date
-            .checked_add_months(Months::new(-right.months() as u32))
-            .unwrap_or_else(|| {
-                panic!(
-                    "Cannot subtract interval '{:?}' from date '{:?}'",
-                    right, date
-                )
-            });
-        Date::from_date(result)
+    let months = Months::new(right.months().unsigned_abs());
+    let result = if right.months() < 0 {
+        date.checked_add_months(months)
     } else {
-        let result = date
-            .checked_sub_months(Months::new(right.months() as u32))
-            .unwrap_or_else(|| {
-                panic!(
-                    "Cannot subtract interval '{:?}' from date '{:?}'",
-                    right, date
-                )
-            });
-        Date::from_date(result)
-    }
+        date.checked_sub_months(months)
+    };
+    result.and_then(Date::legal_from_date).unwrap_or_else(|| {
+        panic!(
+            "Cannot subtract interval '{:?}' from date '{:?}'",
+            right, date
+        )
+    })
 }
 
 some_function2!(minus_Date_Date_LongInterval, Date, LongInterval, Date);
+
+// Saturating forms of the TIMESTAMP and DATE arithmetic.  A result after 9999-12-31 is the
+// last legal value, and a result before 0001-01-01 the first one.
+
+#[doc(hidden)]
+pub fn plus_saturating_Timestamp_Timestamp_ShortInterval__(
+    left: Timestamp,
+    right: ShortInterval,
+) -> Timestamp {
+    Timestamp::clamped_from_microseconds(left.microseconds().saturating_add(right.microseconds()))
+}
+
+#[doc(hidden)]
+pub fn minus_saturating_Timestamp_Timestamp_ShortInterval__(
+    left: Timestamp,
+    right: ShortInterval,
+) -> Timestamp {
+    Timestamp::clamped_from_microseconds(left.microseconds().saturating_sub(right.microseconds()))
+}
+
+#[doc(hidden)]
+pub fn plus_saturating_TimestampTz_TimestampTz_ShortInterval__(
+    left: TimestampTz,
+    right: ShortInterval,
+) -> TimestampTz {
+    TimestampTz::clamped_from_microseconds(left.microseconds().saturating_add(right.microseconds()))
+}
+
+#[doc(hidden)]
+pub fn minus_saturating_TimestampTz_TimestampTz_ShortInterval__(
+    left: TimestampTz,
+    right: ShortInterval,
+) -> TimestampTz {
+    TimestampTz::clamped_from_microseconds(left.microseconds().saturating_sub(right.microseconds()))
+}
+
+#[doc(hidden)]
+pub fn plus_saturating_Timestamp_Date_ShortInterval__(
+    left: Date,
+    right: ShortInterval,
+) -> Timestamp {
+    plus_saturating_Timestamp_Timestamp_ShortInterval__(left.to_timestamp(), right)
+}
+
+#[doc(hidden)]
+pub fn minus_saturating_Timestamp_Date_ShortInterval__(
+    left: Date,
+    right: ShortInterval,
+) -> Timestamp {
+    minus_saturating_Timestamp_Timestamp_ShortInterval__(left.to_timestamp(), right)
+}
+
+/// `left` moved by `months`, or the legal [Timestamp] closest to the result when the result is
+/// outside the legal range, which is in the direction of the move.
+fn timestamp_plus_months_saturating(left: Timestamp, months: i64) -> Timestamp {
+    let dt = left.to_naiveDateTime();
+    let shift = Months::new(months.unsigned_abs() as u32);
+    let moved = if months < 0 {
+        dt.checked_sub_months(shift)
+    } else {
+        dt.checked_add_months(shift)
+    };
+    let bound = if months < 0 {
+        Timestamp::FIRST_LEGAL
+    } else {
+        Timestamp::LAST_LEGAL
+    };
+    moved
+        .and_then(Timestamp::legal_from_naiveDateTime)
+        .unwrap_or(bound)
+}
+
+#[doc(hidden)]
+pub fn plus_saturating_Timestamp_Timestamp_LongInterval__(
+    left: Timestamp,
+    right: LongInterval,
+) -> Timestamp {
+    timestamp_plus_months_saturating(left, right.months() as i64)
+}
+
+#[doc(hidden)]
+pub fn minus_saturating_Timestamp_Timestamp_LongInterval__(
+    left: Timestamp,
+    right: LongInterval,
+) -> Timestamp {
+    timestamp_plus_months_saturating(left, -(right.months() as i64))
+}
+
+#[doc(hidden)]
+pub fn plus_saturating_TimestampTz_TimestampTz_LongInterval__(
+    left: TimestampTz,
+    right: LongInterval,
+) -> TimestampTz {
+    timestamp_plus_months_saturating(left.into(), right.months() as i64).into()
+}
+
+#[doc(hidden)]
+pub fn minus_saturating_TimestampTz_TimestampTz_LongInterval__(
+    left: TimestampTz,
+    right: LongInterval,
+) -> TimestampTz {
+    timestamp_plus_months_saturating(left.into(), -(right.months() as i64)).into()
+}
+
+#[doc(hidden)]
+pub fn plus_saturating_Date_Date_ShortInterval__(left: Date, right: ShortInterval) -> Date {
+    let days = right.microseconds() / (86400i64 * 1000 * 1000);
+    Date::clamped_from_days(left.days() as i64 + days)
+}
+
+#[doc(hidden)]
+pub fn minus_saturating_Date_Date_ShortInterval__(left: Date, right: ShortInterval) -> Date {
+    let days = right.microseconds() / (86400i64 * 1000 * 1000);
+    Date::clamped_from_days(left.days() as i64 - days)
+}
+
+/// `left` moved by `months`, or the legal [Date] closest to the result when the result is
+/// outside the legal range, which is in the direction of the move.
+fn date_plus_months_saturating(left: Date, months: i64) -> Date {
+    let date = left.to_date();
+    let shift = Months::new(months.unsigned_abs() as u32);
+    let moved = if months < 0 {
+        date.checked_sub_months(shift)
+    } else {
+        date.checked_add_months(shift)
+    };
+    let bound = if months < 0 {
+        Date::FIRST_LEGAL
+    } else {
+        Date::LAST_LEGAL
+    };
+    moved.and_then(Date::legal_from_date).unwrap_or(bound)
+}
+
+#[doc(hidden)]
+pub fn plus_saturating_Date_Date_LongInterval__(left: Date, right: LongInterval) -> Date {
+    date_plus_months_saturating(left, right.months() as i64)
+}
+
+#[doc(hidden)]
+pub fn minus_saturating_Date_Date_LongInterval__(left: Date, right: LongInterval) -> Date {
+    date_plus_months_saturating(left, -(right.months() as i64))
+}
 
 #[doc(hidden)]
 pub fn minus_LongInterval_Timestamp_Timestamp__(left: Timestamp, right: Timestamp) -> LongInterval {
@@ -1479,12 +1832,46 @@ some_operator!(neq, TimestampTz, TimestampTz, bool);
 some_operator!(gte, TimestampTz, TimestampTz, bool);
 some_operator!(lte, TimestampTz, TimestampTz, bool);
 
-#[doc(hidden)]
-pub fn floor_millennium_Timestamp(value: Timestamp) -> Timestamp {
+/// The timestamp `rounded`, the result of rounding `value` to a `unit`;
+/// panics if the result is outside the legal range.
+fn legal_timestamp_rounding(value: Timestamp, unit: &str, rounded: Timestamp) -> Timestamp {
+    Timestamp::legal_from_microseconds(rounded.microseconds()).unwrap_or_else(|| {
+        panic!("Rounding timestamp '{value}' to a {unit} produces a timestamp {TIMESTAMP_RANGE}")
+    })
+}
+
+/// Defines the rounding `$name` of a [Timestamp] to a `$unit` from `[<$name _Timestamp_rounded>]`,
+/// whose result may be outside the legal range.  `[<$name _Timestamp>]` panics for such a
+/// result, and `[<$name _Timestamp_saturating>]` returns the closest legal timestamp.
+macro_rules! timestamp_rounding {
+    ($name: ident, $unit: literal) => {
+        ::paste::paste! {
+            #[doc(hidden)]
+            pub fn [<$name _Timestamp>](value: Timestamp) -> Timestamp {
+                legal_timestamp_rounding(value, $unit, [<$name _Timestamp_rounded>](value))
+            }
+
+            #[doc(hidden)]
+            pub fn [<$name _Timestamp_saturating>](value: Timestamp) -> Timestamp {
+                let rounded = [<$name _Timestamp_rounded>](value);
+                Timestamp::clamped_from_microseconds(rounded.microseconds())
+            }
+
+            #[doc(hidden)]
+            pub fn [<$name _TimestampTz_saturating>](value: TimestampTz) -> TimestampTz {
+                [<$name _Timestamp_saturating>](value.into()).into()
+            }
+        }
+    };
+}
+
+fn floor_millennium_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     let naive = NaiveDate::from_ymd_opt((ts.year() / 1000) * 1000, 1, 1).unwrap();
     Timestamp::from_naiveDate(naive)
 }
+
+timestamp_rounding!(floor_millennium, "millennium");
 
 some_polymorphic_function1!(floor_millennium, Timestamp, Timestamp, Timestamp);
 
@@ -1495,12 +1882,13 @@ pub fn floor_millennium_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(floor_millennium, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn floor_century_Timestamp(value: Timestamp) -> Timestamp {
+fn floor_century_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     let naive = NaiveDate::from_ymd_opt((ts.year() / 100) * 100, 1, 1).unwrap();
     Timestamp::from_naiveDate(naive)
 }
+
+timestamp_rounding!(floor_century, "century");
 
 some_polymorphic_function1!(floor_century, Timestamp, Timestamp, Timestamp);
 
@@ -1511,12 +1899,13 @@ pub fn floor_century_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(floor_century, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn floor_decade_Timestamp(value: Timestamp) -> Timestamp {
+fn floor_decade_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     let naive = NaiveDate::from_ymd_opt((ts.year() / 10) * 10, 1, 1).unwrap();
     Timestamp::from_naiveDate(naive)
 }
+
+timestamp_rounding!(floor_decade, "decade");
 
 some_polymorphic_function1!(floor_decade, Timestamp, Timestamp, Timestamp);
 
@@ -1575,13 +1964,14 @@ pub fn floor_month_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(floor_month, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn floor_week_Timestamp(value: Timestamp) -> Timestamp {
+fn floor_week_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let wd = extract_dow_Timestamp(value) - Date::first_day_of_week();
     let notimeTs = floor_day_Timestamp(value);
     let interval = ShortInterval::from_seconds(wd * 86400);
-    minus_Timestamp_Timestamp_ShortInterval__(notimeTs, interval)
+    Timestamp::from_microseconds(notimeTs.microseconds() - interval.microseconds())
 }
+
+timestamp_rounding!(floor_week, "week");
 
 some_polymorphic_function1!(floor_week, Timestamp, Timestamp, Timestamp);
 
@@ -1724,8 +2114,7 @@ fn is_midnight(value: DateTime<Utc>) -> bool {
     value.hour() == 0 && value.minute() == 0 && value.second() == 0 && value.nanosecond() == 0
 }
 
-#[doc(hidden)]
-pub fn ceil_millennium_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_millennium_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     if ts.year() % 1000 == 0 && ts.month() == 1 && ts.day() == 1 && is_midnight(ts) {
         return value;
@@ -1733,6 +2122,8 @@ pub fn ceil_millennium_Timestamp(value: Timestamp) -> Timestamp {
     let naive = NaiveDate::from_ymd_opt((ts.year() / 1000 + 1) * 1000, 1, 1).unwrap();
     Timestamp::from_naiveDate(naive)
 }
+
+timestamp_rounding!(ceil_millennium, "millennium");
 
 some_polymorphic_function1!(ceil_millennium, Timestamp, Timestamp, Timestamp);
 
@@ -1743,8 +2134,7 @@ pub fn ceil_millennium_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_millennium, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_century_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_century_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     if ts.year() % 100 == 0 && ts.month() == 1 && ts.day() == 1 && is_midnight(ts) {
         return value;
@@ -1752,6 +2142,8 @@ pub fn ceil_century_Timestamp(value: Timestamp) -> Timestamp {
     let naive = NaiveDate::from_ymd_opt((ts.year() / 100 + 1) * 100, 1, 1).unwrap();
     Timestamp::from_naiveDate(naive)
 }
+
+timestamp_rounding!(ceil_century, "century");
 
 some_polymorphic_function1!(ceil_century, Timestamp, Timestamp, Timestamp);
 
@@ -1762,8 +2154,7 @@ pub fn ceil_century_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_century, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_decade_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_decade_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     if ts.year() % 10 == 0 && ts.month() == 1 && ts.day() == 1 && is_midnight(ts) {
         return value;
@@ -1771,6 +2162,8 @@ pub fn ceil_decade_Timestamp(value: Timestamp) -> Timestamp {
     let naive = NaiveDate::from_ymd_opt((ts.year() / 10 + 1) * 10, 1, 1).unwrap();
     Timestamp::from_naiveDate(naive)
 }
+
+timestamp_rounding!(ceil_decade, "decade");
 
 some_polymorphic_function1!(ceil_decade, Timestamp, Timestamp, Timestamp);
 
@@ -1781,8 +2174,7 @@ pub fn ceil_decade_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_decade, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_year_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_year_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     if ts.month() == 1 && ts.day() == 1 && is_midnight(ts) {
         return value;
@@ -1790,6 +2182,8 @@ pub fn ceil_year_Timestamp(value: Timestamp) -> Timestamp {
     let naive = NaiveDate::from_ymd_opt(ts.year() + 1, 1, 1).unwrap();
     Timestamp::from_naiveDate(naive)
 }
+
+timestamp_rounding!(ceil_year, "year");
 
 some_polymorphic_function1!(ceil_year, Timestamp, Timestamp, Timestamp);
 
@@ -1800,8 +2194,7 @@ pub fn ceil_year_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_year, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_quarter_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_quarter_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     if (ts.month() - 1).is_multiple_of(3) && ts.day() == 1 && is_midnight(ts) {
         return value;
@@ -1822,6 +2215,8 @@ pub fn ceil_quarter_Timestamp(value: Timestamp) -> Timestamp {
     Timestamp::from_naiveDate(naive)
 }
 
+timestamp_rounding!(ceil_quarter, "quarter");
+
 some_polymorphic_function1!(ceil_quarter, Timestamp, Timestamp, Timestamp);
 
 #[doc(hidden)]
@@ -1831,8 +2226,7 @@ pub fn ceil_quarter_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_quarter, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_month_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_month_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     if ts.day() == 1 && is_midnight(ts) {
         return value;
@@ -1843,6 +2237,8 @@ pub fn ceil_month_Timestamp(value: Timestamp) -> Timestamp {
     Timestamp::from_naiveDate(naive)
 }
 
+timestamp_rounding!(ceil_month, "month");
+
 some_polymorphic_function1!(ceil_month, Timestamp, Timestamp, Timestamp);
 
 #[doc(hidden)]
@@ -1852,8 +2248,7 @@ pub fn ceil_month_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_month, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_week_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_week_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let wd = extract_dow_Timestamp(value) - Date::first_day_of_week();
     let ts = value.to_dateTime();
     if wd == 0 && is_midnight(ts) {
@@ -1861,8 +2256,10 @@ pub fn ceil_week_Timestamp(value: Timestamp) -> Timestamp {
     }
     let notimeTs = floor_day_Timestamp(value);
     let interval = ShortInterval::from_seconds((7 - wd) * 86400);
-    plus_Timestamp_Timestamp_ShortInterval__(notimeTs, interval)
+    Timestamp::from_microseconds(notimeTs.microseconds() + interval.microseconds())
 }
+
+timestamp_rounding!(ceil_week, "week");
 
 some_polymorphic_function1!(ceil_week, Timestamp, Timestamp, Timestamp);
 
@@ -1873,16 +2270,17 @@ pub fn ceil_week_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_week, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_day_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_day_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_dateTime();
     if is_midnight(ts) {
         return value;
     }
     let notimeTs = floor_day_Timestamp(value);
     let day = ShortInterval::from_seconds(86400);
-    plus_Timestamp_Timestamp_ShortInterval__(notimeTs, day)
+    Timestamp::from_microseconds(notimeTs.microseconds() + day.microseconds())
 }
+
+timestamp_rounding!(ceil_day, "day");
 
 some_polymorphic_function1!(ceil_day, Timestamp, Timestamp, Timestamp);
 
@@ -1893,16 +2291,17 @@ pub fn ceil_day_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_day, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_hour_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_hour_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_naiveDateTime();
     if ts.minute() == 0 && ts.second() == 0 && ts.nanosecond() == 0 {
         return value;
     }
     let floored = floor_hour_Timestamp(value);
     let hour = ShortInterval::from_seconds(3600);
-    plus_Timestamp_Timestamp_ShortInterval__(floored, hour)
+    Timestamp::from_microseconds(floored.microseconds() + hour.microseconds())
 }
+
+timestamp_rounding!(ceil_hour, "hour");
 
 some_polymorphic_function1!(ceil_hour, Timestamp, Timestamp, Timestamp);
 
@@ -1913,16 +2312,17 @@ pub fn ceil_hour_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_hour, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_minute_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_minute_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_naiveDateTime();
     if ts.second() == 0 && ts.nanosecond() == 0 {
         return value;
     }
     let floored = floor_minute_Timestamp(value);
     let minute = ShortInterval::from_seconds(60);
-    plus_Timestamp_Timestamp_ShortInterval__(floored, minute)
+    Timestamp::from_microseconds(floored.microseconds() + minute.microseconds())
 }
+
+timestamp_rounding!(ceil_minute, "minute");
 
 some_polymorphic_function1!(ceil_minute, Timestamp, Timestamp, Timestamp);
 
@@ -1933,16 +2333,17 @@ pub fn ceil_minute_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_minute, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_second_Timestamp(value: Timestamp) -> Timestamp {
+fn ceil_second_Timestamp_rounded(value: Timestamp) -> Timestamp {
     let ts = value.to_naiveDateTime();
     if ts.nanosecond() == 0 {
         return value;
     }
     let floored = floor_second_Timestamp(value);
     let second = ShortInterval::from_seconds(1);
-    plus_Timestamp_Timestamp_ShortInterval__(floored, second)
+    Timestamp::from_microseconds(floored.microseconds() + second.microseconds())
 }
+
+timestamp_rounding!(ceil_second, "second");
 
 some_polymorphic_function1!(ceil_second, Timestamp, Timestamp, Timestamp);
 
@@ -1953,10 +2354,14 @@ pub fn ceil_second_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_second, TimestampTz, TimestampTz, TimestampTz);
 
-#[doc(hidden)]
-pub fn ceil_millisecond_Timestamp(value: Timestamp) -> Timestamp {
-    Timestamp::from_milliseconds((value.microseconds + 999) / 1000)
+fn ceil_millisecond_Timestamp_rounded(value: Timestamp) -> Timestamp {
+    // Euclidean division also rounds up timestamps before 1970
+    let partial = value.microseconds.rem_euclid(1000) != 0;
+    let millis = value.microseconds.div_euclid(1000) + i64::from(partial);
+    Timestamp::from_milliseconds(millis)
 }
+
+timestamp_rounding!(ceil_millisecond, "millisecond");
 
 some_polymorphic_function1!(ceil_millisecond, Timestamp, Timestamp, Timestamp);
 
@@ -1997,12 +2402,25 @@ pub fn ceil_nanosecond_TimestampTz(value: TimestampTz) -> TimestampTz {
 
 some_polymorphic_function1!(ceil_nanosecond, TimestampTz, TimestampTz, TimestampTz);
 
+/// The start of the TUMBLE window of size `i_us` microseconds and offset `t_us` microseconds
+/// that contains `ts`.  The start may be outside the legal range.
+fn tumble_start(ts: Timestamp, i_us: i64, t_us: i64) -> Timestamp {
+    let shifted = ts.microseconds() as i128 - t_us as i128;
+    let start = shifted - shifted.rem_euclid(i_us as i128) + t_us as i128;
+    Timestamp::from_microseconds(start.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
+}
+
 #[doc(hidden)]
 pub fn tumble_Timestamp_ShortInterval(ts: Timestamp, i: ShortInterval) -> Timestamp {
-    let ts_us = ts.microseconds();
-    let i_us = i.microseconds();
-    let round = ts_us - ts_us % i_us;
-    Timestamp::from_microseconds(round)
+    let start = tumble_start(ts, i.microseconds(), 0);
+    legal_timestamp_rounding(ts, "TUMBLE window", start)
+}
+
+/// Saturating form of `tumble_Timestamp_ShortInterval`.
+#[doc(hidden)]
+pub fn tumble_Timestamp_ShortInterval_saturating(ts: Timestamp, i: ShortInterval) -> Timestamp {
+    let start = tumble_start(ts, i.microseconds(), 0);
+    Timestamp::clamped_from_microseconds(start.microseconds())
 }
 
 some_polymorphic_function2!(
@@ -2019,6 +2437,15 @@ pub fn tumble_TimestampTz_ShortInterval(ts: TimestampTz, i: ShortInterval) -> Ti
     tumble_Timestamp_ShortInterval(ts.into(), i).into()
 }
 
+/// Saturating form of `tumble_TimestampTz_ShortInterval`.
+#[doc(hidden)]
+pub fn tumble_TimestampTz_ShortInterval_saturating(
+    ts: TimestampTz,
+    i: ShortInterval,
+) -> TimestampTz {
+    tumble_Timestamp_ShortInterval_saturating(ts.into(), i).into()
+}
+
 some_polymorphic_function2!(
     tumble,
     TimestampTz,
@@ -2031,10 +2458,20 @@ some_polymorphic_function2!(
 #[doc(hidden)]
 pub fn tumble_Timestamp_ShortInterval_Time(ts: Timestamp, i: ShortInterval, t: Time) -> Timestamp {
     let t_us = (t.nanoseconds() / 1000) as i64;
-    let ts_us = ts.microseconds() - t_us;
-    let i_us = i.microseconds();
-    let round = ts_us - ts_us % i_us;
-    Timestamp::from_microseconds(round + t_us)
+    let start = tumble_start(ts, i.microseconds(), t_us);
+    legal_timestamp_rounding(ts, "TUMBLE window", start)
+}
+
+/// Saturating form of `tumble_Timestamp_ShortInterval_Time`.
+#[doc(hidden)]
+pub fn tumble_Timestamp_ShortInterval_Time_saturating(
+    ts: Timestamp,
+    i: ShortInterval,
+    t: Time,
+) -> Timestamp {
+    let t_us = (t.nanoseconds() / 1000) as i64;
+    let start = tumble_start(ts, i.microseconds(), t_us);
+    Timestamp::clamped_from_microseconds(start.microseconds())
 }
 
 some_polymorphic_function3!(
@@ -2057,6 +2494,16 @@ pub fn tumble_TimestampTz_ShortInterval_Time(
     tumble_Timestamp_ShortInterval_Time(ts.into(), i, t).into()
 }
 
+/// Saturating form of `tumble_TimestampTz_ShortInterval_Time`.
+#[doc(hidden)]
+pub fn tumble_TimestampTz_ShortInterval_Time_saturating(
+    ts: TimestampTz,
+    i: ShortInterval,
+    t: Time,
+) -> TimestampTz {
+    tumble_Timestamp_ShortInterval_Time_saturating(ts.into(), i, t).into()
+}
+
 some_polymorphic_function3!(
     tumble,
     TimestampTz,
@@ -2074,11 +2521,19 @@ pub fn tumble_Timestamp_ShortInterval_ShortInterval(
     i: ShortInterval,
     t: ShortInterval,
 ) -> Timestamp {
-    let t_us = t.microseconds();
-    let ts_us = ts.microseconds() - t_us;
-    let i_us = i.microseconds();
-    let round = ts_us - ts_us % i_us;
-    Timestamp::from_microseconds(round + t_us)
+    let start = tumble_start(ts, i.microseconds(), t.microseconds());
+    legal_timestamp_rounding(ts, "TUMBLE window", start)
+}
+
+/// Saturating form of `tumble_Timestamp_ShortInterval_ShortInterval`.
+#[doc(hidden)]
+pub fn tumble_Timestamp_ShortInterval_ShortInterval_saturating(
+    ts: Timestamp,
+    i: ShortInterval,
+    t: ShortInterval,
+) -> Timestamp {
+    let start = tumble_start(ts, i.microseconds(), t.microseconds());
+    Timestamp::clamped_from_microseconds(start.microseconds())
 }
 
 some_polymorphic_function3!(
@@ -2099,6 +2554,16 @@ pub fn tumble_TimestampTz_ShortInterval_ShortInterval(
     t: ShortInterval,
 ) -> TimestampTz {
     tumble_Timestamp_ShortInterval_ShortInterval(ts.into(), i, t).into()
+}
+
+/// Saturating form of `tumble_TimestampTz_ShortInterval_ShortInterval`.
+#[doc(hidden)]
+pub fn tumble_TimestampTz_ShortInterval_ShortInterval_saturating(
+    ts: TimestampTz,
+    i: ShortInterval,
+    t: ShortInterval,
+) -> TimestampTz {
+    tumble_Timestamp_ShortInterval_ShortInterval_saturating(ts.into(), i, t).into()
 }
 
 some_polymorphic_function3!(
@@ -2124,10 +2589,12 @@ pub fn hop_start(
     let size_us = size.microseconds();
     let period_us = period.microseconds();
     let start_us = start.microseconds();
-    ts_us - ((ts_us - start_us) % period_us) + period_us - size_us
+    ts_us - (ts_us - start_us).rem_euclid(period_us) + period_us - size_us
 }
 
-// Helper function used by the monotonicity analysis for hop table functions
+// Helper function used by the monotonicity analysis for hop table functions.
+// The result is a lower bound for garbage collection, which may be below the
+// legal range of Timestamps, so it is not checked.
 #[doc(hidden)]
 pub fn hop_start_timestamp(
     ts: Timestamp,
@@ -2149,7 +2616,8 @@ pub fn hop_Timestamp_ShortInterval_ShortInterval_ShortInterval(
     let round = hop_start(ts, period, size, start);
     let mut add = 0;
     while add < size.microseconds() {
-        result.push(Timestamp::from_microseconds(round + add));
+        let window = Timestamp::from_microseconds(round + add);
+        result.push(legal_timestamp_rounding(ts, "HOP window", window));
         add += period.microseconds();
     }
     result.into()
@@ -2204,7 +2672,7 @@ pub fn hop_TimestampTzN_ShortInterval_ShortInterval_ShortInterval(
 pub fn parse_timestamp__(format: SqlString, st: SqlString) -> Option<Timestamp> {
     let nt = NaiveDateTime::parse_from_str(st.str(), format.str());
     match nt {
-        Ok(nt) => Some(Timestamp::from_naiveDateTime(nt)),
+        Ok(nt) => Timestamp::legal_from_naiveDateTime(without_leap_second(nt)),
         Err(e) => match e.kind() {
             ParseErrorKind::BadFormat | ParseErrorKind::NotEnough | ParseErrorKind::Impossible => {
                 panic!(
@@ -2224,7 +2692,7 @@ some_nullable_function2!(parse_timestamp, SqlString, SqlString, Timestamp);
 // Date
 
 /// A representation of a Date in the Gregorian calendar.
-/// The range of legal dates is 0001-01-01 to 9999-12-12.
+/// The range of legal dates is 0001-01-01 to 9999-12-31.
 #[derive(
     Default,
     Clone,
@@ -2240,6 +2708,7 @@ some_nullable_function2!(parse_timestamp, SqlString, SqlString, Timestamp);
     rkyv::Deserialize,
     serde::Serialize,
     IsNone,
+    OrdRepr,
 )]
 #[archive_attr(derive(Clone, Ord, Eq, PartialEq, PartialOrd))]
 #[archive(compare(PartialEq, PartialOrd))]
@@ -2249,11 +2718,52 @@ pub struct Date {
     days: i32,
 }
 
+/// The number of days from the Unix epoch to `date`.
+const fn days_since_epoch(date: NaiveDate) -> i64 {
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+    date.signed_duration_since(epoch).num_days()
+}
+
+/// The day numbers of the legal dates, 0001-01-01 to 9999-12-31.
+static LEGAL_DAYS: RangeInclusive<i64> = days_since_epoch(NaiveDate::from_ymd_opt(1, 1, 1).unwrap())
+    ..=days_since_epoch(NaiveDate::from_ymd_opt(9999, 12, 31).unwrap());
+
 impl Date {
     /// Create a [Date] from a number of days since the Unix epoch
     /// (January 1st, 1970).
     pub const fn from_days(days: i32) -> Self {
         Self { days }
+    }
+
+    /// Create a [Date] from a number of days since the Unix epoch, or
+    /// `None` if the date is outside the legal range.
+    pub fn legal_from_days(days: i64) -> Option<Self> {
+        LEGAL_DAYS
+            .contains(&days)
+            .then(|| Self::from_days(days as i32))
+    }
+
+    /// Create a [Date] from a chrono [NaiveDate], or `None` if the date
+    /// is outside the years 1 to 9999.
+    pub fn legal_from_date(date: NaiveDate) -> Option<Self> {
+        (1..=9999)
+            .contains(&date.year())
+            .then(|| Self::from_date(date))
+    }
+
+    /// The first legal [Date], 0001-01-01.
+    pub const FIRST_LEGAL: Self =
+        Self::from_days(days_since_epoch(NaiveDate::from_ymd_opt(1, 1, 1).unwrap()) as i32);
+
+    /// The last legal [Date], 9999-12-31.
+    pub const LAST_LEGAL: Self =
+        Self::from_days(days_since_epoch(NaiveDate::from_ymd_opt(9999, 12, 31).unwrap()) as i32);
+
+    /// The [Date] `days` after the Unix epoch, clamped to the range 0001-01-01 to 9999-12-31.
+    pub fn clamped_from_days(days: i64) -> Self {
+        let first = Self::FIRST_LEGAL.days as i64;
+        let last = Self::LAST_LEGAL.days as i64;
+        Self::from_days(days.clamp(first, last) as i32)
     }
 
     /// Create a [Date] from a chrono [NaiveDate]
@@ -2315,11 +2825,13 @@ impl fmt::Debug for Date {
 
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let dt = self.to_date();
+        let Some(dt) = NaiveDate::from_epoch_days(self.days) else {
+            return Debug::fmt(self, f);
+        };
         let month = dt.month();
         let day = dt.day();
         let year = dt.year();
-        write!(f, "{}-{:02}-{:02}", year, month, day)
+        write!(f, "{:04}-{:02}-{:02}", year, month, day)
     }
 }
 
@@ -2379,13 +2891,20 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for Date {
                         "invalid date string '{str}': {e} (expected format: '{format}')"
                     ))
                 })?;
-                Ok(Self::from_days(
-                    (date.and_time(NaiveTime::default()).and_utc().timestamp() / 86400) as i32,
-                ))
+                Self::legal_from_date(date).ok_or_else(|| {
+                    decoded_out_of_range("date", format_args!("'{str}'"), DATE_RANGE)
+                })
             }
-            DateFormat::DaysSinceEpoch => Ok(Self {
-                days: i32::deserialize(deserializer)?,
-            }),
+            DateFormat::DaysSinceEpoch => {
+                let days = i32::deserialize(deserializer)?;
+                Self::legal_from_days(days as i64).ok_or_else(|| {
+                    decoded_out_of_range(
+                        "date",
+                        format_args!("{days} days since 1970-01-01"),
+                        DATE_RANGE,
+                    )
+                })
+            }
         }
     }
 }
@@ -2402,9 +2921,8 @@ impl<'de> Deserialize<'de> for Date {
                 "invalid date string '{str}': {e} (expected format: '%Y-%m-%d')"
             ))
         })?;
-        Ok(Self::from_days(
-            (date.and_time(NaiveTime::default()).and_utc().timestamp() / 86400) as i32,
-        ))
+        Self::legal_from_date(date)
+            .ok_or_else(|| decoded_out_of_range("date", format_args!("'{str}'"), DATE_RANGE))
     }
 }
 
@@ -2415,12 +2933,51 @@ some_operator!(neq, Date, Date, bool);
 some_operator!(gte, Date, Date, bool);
 some_operator!(lte, Date, Date, bool);
 
-#[doc(hidden)]
-pub fn floor_millennium_Date(value: Date) -> Date {
-    let d = value.to_date();
-    let naive = NaiveDate::from_ymd_opt((d.year() / 1000) * 1000, 1, 1).unwrap();
-    Date::from_date(naive)
+/// The date `rounded`, the result of rounding `date` to a `unit`; panics
+/// if the result is outside the legal range.
+fn legal_rounding(date: NaiveDate, unit: &str, rounded: NaiveDate) -> Date {
+    Date::legal_from_date(rounded).unwrap_or_else(|| {
+        panic!(
+            "Rounding date '{date}' to a {unit} produces a date outside the range 0001-01-01 to 9999-12-31"
+        )
+    })
 }
+
+/// `rounded` if it is a legal date, otherwise the closest legal date.
+fn clamped_rounding(rounded: NaiveDate) -> Date {
+    let bound = if rounded.year() < 1 {
+        Date::FIRST_LEGAL
+    } else {
+        Date::LAST_LEGAL
+    };
+    Date::legal_from_date(rounded).unwrap_or(bound)
+}
+
+/// Defines the rounding `$name` of a [Date] to a `$unit` from `[<$name _Date_rounded>]`, whose
+/// result may be outside the legal range.  `[<$name _Date>]` panics for such a result, and
+/// `[<$name _Date_saturating>]` returns the closest legal date.
+macro_rules! date_rounding {
+    ($name: ident, $unit: literal) => {
+        ::paste::paste! {
+            #[doc(hidden)]
+            pub fn [<$name _Date>](value: Date) -> Date {
+                legal_rounding(value.to_date(), $unit, [<$name _Date_rounded>](value))
+            }
+
+            #[doc(hidden)]
+            pub fn [<$name _Date_saturating>](value: Date) -> Date {
+                clamped_rounding([<$name _Date_rounded>](value))
+            }
+        }
+    };
+}
+
+fn floor_millennium_Date_rounded(value: Date) -> NaiveDate {
+    let d = value.to_date();
+    NaiveDate::from_ymd_opt((d.year() / 1000) * 1000, 1, 1).unwrap()
+}
+
+date_rounding!(floor_millennium, "millennium");
 
 some_polymorphic_function1!(floor_millennium, Date, Date, Date);
 
@@ -2438,21 +2995,21 @@ pub fn make_date___(year: i32, month: i32, day: i32) -> Option<Date> {
 
 some_nullable_function3!(make_date, i32, i32, i32, Date);
 
-#[doc(hidden)]
-pub fn floor_century_Date(value: Date) -> Date {
+fn floor_century_Date_rounded(value: Date) -> NaiveDate {
     let d = value.to_date();
-    let naive = NaiveDate::from_ymd_opt((d.year() / 100) * 100, 1, 1).unwrap();
-    Date::from_date(naive)
+    NaiveDate::from_ymd_opt((d.year() / 100) * 100, 1, 1).unwrap()
 }
+
+date_rounding!(floor_century, "century");
 
 some_polymorphic_function1!(floor_century, Date, Date, Date);
 
-#[doc(hidden)]
-pub fn floor_decade_Date(value: Date) -> Date {
+fn floor_decade_Date_rounded(value: Date) -> NaiveDate {
     let d = value.to_date();
-    let naive = NaiveDate::from_ymd_opt((d.year() / 10) * 10, 1, 1).unwrap();
-    Date::from_date(naive)
+    NaiveDate::from_ymd_opt((d.year() / 10) * 10, 1, 1).unwrap()
 }
+
+date_rounding!(floor_decade, "decade");
 
 some_polymorphic_function1!(floor_decade, Date, Date, Date);
 
@@ -2491,6 +3048,14 @@ pub fn floor_week_Date(value: Date) -> Date {
 }
 
 some_polymorphic_function1!(floor_week, Date, Date, Date);
+
+/// Saturating form of `floor_week_Date`.
+#[doc(hidden)]
+pub fn floor_week_Date_saturating(value: Date) -> Date {
+    let wd = extract_dow_Date(value) - Date::first_day_of_week();
+    let interval = ShortInterval::from_seconds(wd * 86400);
+    minus_saturating_Date_Date_ShortInterval__(value, interval)
+}
 
 #[doc(hidden)]
 pub fn floor_day_Date(value: Date) -> Date {
@@ -2541,59 +3106,58 @@ pub fn floor_nanosecond_Date(value: Date) -> Date {
 
 some_polymorphic_function1!(floor_nanosecond, Date, Date, Date);
 
-#[doc(hidden)]
-pub fn ceil_millennium_Date(value: Date) -> Date {
+fn ceil_millennium_Date_rounded(value: Date) -> NaiveDate {
     let d = value.to_date();
     if d.year() % 1000 == 0 && d.month() == 1 && d.day() == 1 {
-        return value;
+        return d;
     }
-    let naive = NaiveDate::from_ymd_opt((d.year() / 1000 + 1) * 1000, 1, 1).unwrap();
-    Date::from_date(naive)
+    NaiveDate::from_ymd_opt((d.year() / 1000 + 1) * 1000, 1, 1).unwrap()
 }
+
+date_rounding!(ceil_millennium, "millennium");
 
 some_polymorphic_function1!(ceil_millennium, Date, Date, Date);
 
-#[doc(hidden)]
-pub fn ceil_century_Date(value: Date) -> Date {
+fn ceil_century_Date_rounded(value: Date) -> NaiveDate {
     let d = value.to_date();
     if d.year() % 100 == 0 && d.month() == 1 && d.day() == 1 {
-        return value;
+        return d;
     }
-    let naive = NaiveDate::from_ymd_opt((d.year() / 100 + 1) * 100, 1, 1).unwrap();
-    Date::from_date(naive)
+    NaiveDate::from_ymd_opt((d.year() / 100 + 1) * 100, 1, 1).unwrap()
 }
+
+date_rounding!(ceil_century, "century");
 
 some_polymorphic_function1!(ceil_century, Date, Date, Date);
 
-#[doc(hidden)]
-pub fn ceil_decade_Date(value: Date) -> Date {
+fn ceil_decade_Date_rounded(value: Date) -> NaiveDate {
     let d = value.to_date();
     if d.year() % 10 == 0 && d.month() == 1 && d.day() == 1 {
-        return value;
+        return d;
     }
-    let naive = NaiveDate::from_ymd_opt((d.year() / 10 + 1) * 10, 1, 1).unwrap();
-    Date::from_date(naive)
+    NaiveDate::from_ymd_opt((d.year() / 10 + 1) * 10, 1, 1).unwrap()
 }
+
+date_rounding!(ceil_decade, "decade");
 
 some_polymorphic_function1!(ceil_decade, Date, Date, Date);
 
-#[doc(hidden)]
-pub fn ceil_year_Date(value: Date) -> Date {
+fn ceil_year_Date_rounded(value: Date) -> NaiveDate {
     let d = value.to_date();
     if d.month() == 1 && d.day() == 1 {
-        return value;
+        return d;
     }
-    let naive = NaiveDate::from_ymd_opt(d.year() + 1, 1, 1).unwrap();
-    Date::from_date(naive)
+    NaiveDate::from_ymd_opt(d.year() + 1, 1, 1).unwrap()
 }
+
+date_rounding!(ceil_year, "year");
 
 some_polymorphic_function1!(ceil_year, Date, Date, Date);
 
-#[doc(hidden)]
-pub fn ceil_quarter_Date(value: Date) -> Date {
+fn ceil_quarter_Date_rounded(value: Date) -> NaiveDate {
     let d = value.to_date();
     if (d.month() - 1).is_multiple_of(3) && d.day() == 1 {
-        return value;
+        return d;
     }
     let next_quarter_month = match d.month() {
         1..=3 => 4,
@@ -2607,17 +3171,17 @@ pub fn ceil_quarter_Date(value: Date) -> Date {
     } else {
         d.year()
     };
-    let naive = NaiveDate::from_ymd_opt(year, next_quarter_month, 1).unwrap();
-    Date::from_date(naive)
+    NaiveDate::from_ymd_opt(year, next_quarter_month, 1).unwrap()
 }
+
+date_rounding!(ceil_quarter, "quarter");
 
 some_polymorphic_function1!(ceil_quarter, Date, Date, Date);
 
-#[doc(hidden)]
-pub fn ceil_month_Date(value: Date) -> Date {
+fn ceil_month_Date_rounded(value: Date) -> NaiveDate {
     let d = value.to_date();
     if d.day() == 1 {
-        return value;
+        return d;
     }
     let next_month = if d.month() == 12 { 1 } else { d.month() + 1 };
     let next_year = if next_month == 1 {
@@ -2625,9 +3189,10 @@ pub fn ceil_month_Date(value: Date) -> Date {
     } else {
         d.year()
     };
-    let naive = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap();
-    Date::from_date(naive)
+    NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap()
 }
+
+date_rounding!(ceil_month, "month");
 
 some_polymorphic_function1!(ceil_month, Date, Date, Date);
 
@@ -2642,6 +3207,17 @@ pub fn ceil_week_Date(value: Date) -> Date {
 }
 
 some_polymorphic_function1!(ceil_week, Date, Date, Date);
+
+/// Saturating form of `ceil_week_Date`.
+#[doc(hidden)]
+pub fn ceil_week_Date_saturating(value: Date) -> Date {
+    let wd = extract_dow_Date(value) - Date::first_day_of_week();
+    if wd == 0 {
+        return value;
+    }
+    let interval = ShortInterval::from_seconds((7 - wd) * 86400);
+    plus_saturating_Date_Date_ShortInterval__(value, interval)
+}
 
 #[doc(hidden)]
 pub fn ceil_day_Date(value: Date) -> Date {
@@ -2897,8 +3473,8 @@ some_polymorphic_function2!(datediff_month, Date, Date, Date, Date, i32);
 
 #[doc(hidden)]
 pub fn datediff_quarter_Date_Date(left: Date, right: Date) -> i32 {
-    datediff_year_Date_Date(left, right) * 4
-        + (extract_quarter_Date(right) - extract_quarter_Date(left)) as i32
+    // Elapsed months divided by 3, truncated toward zero, like TIMESTAMPDIFF(QUARTER)
+    datediff_month_Date_Date(left, right) / 3
 }
 
 some_polymorphic_function2!(datediff_quarter, Date, Date, Date, Date, i32);
@@ -2936,7 +3512,7 @@ some_function2!(format_timestamp, SqlString, Timestamp, SqlString);
 pub fn parse_date__(format: SqlString, st: SqlString) -> Option<Date> {
     let nd = NaiveDate::parse_from_str(st.str(), format.str());
     match nd {
-        Ok(nd) => Some(Date::from_date(nd)),
+        Ok(nd) => Date::legal_from_date(nd),
         Err(e) => match e.kind() {
             ParseErrorKind::BadFormat | ParseErrorKind::NotEnough | ParseErrorKind::Impossible => {
                 panic!("Invalid format in PARSE_DATE: {}\n{}", format.str(), e)
@@ -2998,6 +3574,18 @@ pub fn date_trunc_decade_TimestampTz(timestamp: TimestampTz) -> TimestampTz {
     date_trunc_decade_Timestamp(timestamp.into()).into()
 }
 
+/// Saturating form of `date_trunc_decade_Timestamp`.
+#[doc(hidden)]
+pub fn date_trunc_decade_Timestamp_saturating(timestamp: Timestamp) -> Timestamp {
+    Timestamp::from_date(date_trunc_decade_Date_saturating(timestamp.get_date()))
+}
+
+/// Saturating form of `date_trunc_decade_TimestampTz`.
+#[doc(hidden)]
+pub fn date_trunc_decade_TimestampTz_saturating(timestamp: TimestampTz) -> TimestampTz {
+    date_trunc_decade_Timestamp_saturating(timestamp.into()).into()
+}
+
 #[doc(hidden)]
 pub fn date_trunc_year_Timestamp(timestamp: Timestamp) -> Timestamp {
     let dt = timestamp.get_date();
@@ -3044,6 +3632,18 @@ pub fn date_trunc_week_Timestamp(timestamp: Timestamp) -> Timestamp {
 #[doc(hidden)]
 pub fn date_trunc_week_TimestampTz(timestamp: TimestampTz) -> TimestampTz {
     date_trunc_week_Timestamp(timestamp.into()).into()
+}
+
+/// Saturating form of `date_trunc_week_Timestamp`.
+#[doc(hidden)]
+pub fn date_trunc_week_Timestamp_saturating(timestamp: Timestamp) -> Timestamp {
+    Timestamp::from_date(date_trunc_week_Date_saturating(timestamp.get_date()))
+}
+
+/// Saturating form of `date_trunc_week_TimestampTz`.
+#[doc(hidden)]
+pub fn date_trunc_week_TimestampTz_saturating(timestamp: TimestampTz) -> TimestampTz {
+    date_trunc_week_Timestamp_saturating(timestamp.into()).into()
 }
 
 #[doc(hidden)]
@@ -3131,6 +3731,18 @@ pub fn timestamp_trunc_decade_TimestampTz(timestamp: TimestampTz) -> TimestampTz
     date_trunc_decade_Timestamp(timestamp.into()).into()
 }
 
+/// Saturating form of `timestamp_trunc_decade_Timestamp`.
+#[doc(hidden)]
+pub fn timestamp_trunc_decade_Timestamp_saturating(timestamp: Timestamp) -> Timestamp {
+    date_trunc_decade_Timestamp_saturating(timestamp)
+}
+
+/// Saturating form of `timestamp_trunc_decade_TimestampTz`.
+#[doc(hidden)]
+pub fn timestamp_trunc_decade_TimestampTz_saturating(timestamp: TimestampTz) -> TimestampTz {
+    date_trunc_decade_Timestamp_saturating(timestamp.into()).into()
+}
+
 #[doc(hidden)]
 pub fn timestamp_trunc_year_TimestampTz(timestamp: TimestampTz) -> TimestampTz {
     date_trunc_year_Timestamp(timestamp.into()).into()
@@ -3149,6 +3761,18 @@ pub fn timestamp_trunc_month_TimestampTz(timestamp: TimestampTz) -> TimestampTz 
 #[doc(hidden)]
 pub fn timestamp_trunc_week_TimestampTz(timestamp: TimestampTz) -> TimestampTz {
     date_trunc_week_Timestamp(timestamp.into()).into()
+}
+
+/// Saturating form of `timestamp_trunc_week_Timestamp`.
+#[doc(hidden)]
+pub fn timestamp_trunc_week_Timestamp_saturating(timestamp: Timestamp) -> Timestamp {
+    date_trunc_week_Timestamp_saturating(timestamp)
+}
+
+/// Saturating form of `timestamp_trunc_week_TimestampTz`.
+#[doc(hidden)]
+pub fn timestamp_trunc_week_TimestampTz_saturating(timestamp: TimestampTz) -> TimestampTz {
+    date_trunc_week_Timestamp_saturating(timestamp.into()).into()
 }
 
 #[doc(hidden)]
@@ -3262,12 +3886,12 @@ pub fn date_trunc_century_Date(date: Date) -> Date {
     Date::from_date(rounded)
 }
 
-#[doc(hidden)]
-pub fn date_trunc_decade_Date(date: Date) -> Date {
+fn date_trunc_decade_Date_rounded(date: Date) -> NaiveDate {
     let date = date.to_dateTime();
-    let rounded = NaiveDate::from_ymd_opt((date.year() / 10) * 10, 1, 1).unwrap();
-    Date::from_date(rounded)
+    NaiveDate::from_ymd_opt((date.year() / 10) * 10, 1, 1).unwrap()
 }
+
+date_rounding!(date_trunc_decade, "decade");
 
 #[doc(hidden)]
 pub fn date_trunc_year_Date(date: Date) -> Date {
@@ -3297,13 +3921,13 @@ pub fn date_trunc_month_Date(date: Date) -> Date {
     Date::from_date(rounded)
 }
 
-#[doc(hidden)]
-pub fn date_trunc_week_Date(date: Date) -> Date {
+fn date_trunc_week_Date_rounded(date: Date) -> NaiveDate {
     let naive = date.to_date();
     let weekday = naive.weekday().num_days_from_sunday();
-    let rounded = naive - Duration::days(weekday.into());
-    Date::from_date(rounded)
+    naive - Duration::days(weekday.into())
 }
+
+date_rounding!(date_trunc_week, "week");
 
 #[doc(hidden)]
 pub fn date_trunc_day_Date(date: Date) -> Date {
@@ -3341,6 +3965,7 @@ some_polymorphic_function1!(date_trunc_day, Date, Date, Date);
     rkyv::Deserialize,
     serde::Serialize,
     IsNone,
+    OrdRepr,
 )]
 #[archive_attr(derive(Clone, Ord, Eq, PartialEq, PartialOrd))]
 #[archive(compare(PartialEq, PartialOrd))]
@@ -3351,6 +3976,9 @@ pub struct Time {
 
 impl fmt::Display for Time {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if *self >= Time::ONE_DAY {
+            return write!(f, "time value '{}' out of range", self.nanoseconds);
+        }
         let dt = self.to_time();
         let hr = dt.hour();
         let min = dt.minute();
@@ -3406,26 +4034,37 @@ impl Time {
         Self { nanoseconds }
     }
 
+    /// Create a [Time] from a number of nanoseconds since midnight, or
+    /// `None` if it is outside the range 00:00:00 to 23:59:59.999999999.
+    pub fn legal_from_nanoseconds(nanoseconds: u64) -> Option<Self> {
+        (nanoseconds < Self::ONE_DAY.nanoseconds).then_some(Self { nanoseconds })
+    }
+
     #[doc(hidden)]
     pub fn nanoseconds(&self) -> u64 {
         self.nanoseconds
     }
 
-    /// Create a [Time] from a chrono [NaiveTime].
+    /// Create a [Time] from a chrono [NaiveTime].  A leap second becomes
+    /// the last nanosecond of the second before it.
     pub fn from_time(time: NaiveTime) -> Self {
+        let nanosecond = time.nanosecond().min(BILLION as u32 - 1);
         Self {
-            nanoseconds: (time.num_seconds_from_midnight() as u64) * BILLION
-                + (time.nanosecond() as u64),
+            nanoseconds: (time.num_seconds_from_midnight() as u64) * BILLION + (nanosecond as u64),
         }
     }
 
     /// Convert a [Time] to a chrono [NaiveTime].
     pub fn to_time(&self) -> NaiveTime {
-        NaiveTime::from_num_seconds_from_midnight_opt(
-            (self.nanoseconds / BILLION) as u32,
-            (self.nanoseconds % BILLION) as u32,
-        )
-        .unwrap()
+        u32::try_from(self.nanoseconds / BILLION)
+            .ok()
+            .and_then(|seconds| {
+                NaiveTime::from_num_seconds_from_midnight_opt(
+                    seconds,
+                    (self.nanoseconds % BILLION) as u32,
+                )
+            })
+            .unwrap_or_else(|| panic!("Could not convert {self} to NaiveTime"))
     }
 
     /// Time that represents the duration of a day
@@ -3442,7 +4081,8 @@ impl Add<ShortInterval> for Time {
         let nanos_in_day = Time::ONE_DAY.nanoseconds() as i64;
 
         let time = self.nanoseconds() as i64 + nanos_in_day;
-        let int = rhs.nanoseconds() % nanos_in_day;
+        // The interval modulo 24 hours, which fits in an i64 in nanoseconds
+        let int = (rhs.microseconds() % (nanos_in_day / 1_000)) * 1_000;
 
         let rem = (time + int) % nanos_in_day;
 
@@ -3455,7 +4095,9 @@ impl Sub<ShortInterval> for Time {
 
     #[doc(hidden)]
     fn sub(self, rhs: ShortInterval) -> Self::Output {
-        self + (ShortInterval::from_microseconds(-rhs.microseconds()))
+        // The interval modulo 24 hours, which can be negated
+        let micros_in_day = Time::ONE_DAY.nanoseconds() as i64 / 1_000;
+        self + (ShortInterval::from_microseconds(-(rhs.microseconds() % micros_in_day)))
     }
 }
 
@@ -3470,12 +4112,19 @@ impl SerializeWithContext<SqlSerdeConfig> for Time {
     {
         match context.time_format {
             TimeFormat::String(format_string) => {
+                if *self >= Self::ONE_DAY {
+                    return Err(S::Error::custom(format!(
+                        "time value '{}' out of range",
+                        self.nanoseconds
+                    )));
+                }
                 let time = self.to_time();
                 serializer.serialize_str(&time.format(format_string).to_string())
             }
             TimeFormat::Nanos => serializer.serialize_u64(self.nanoseconds),
             TimeFormat::NanosSigned => serializer.serialize_i64(self.nanoseconds as i64),
             TimeFormat::Micros => serializer.serialize_u64(self.nanoseconds / 1_000),
+            TimeFormat::MicrosSigned => serializer.serialize_i64((self.nanoseconds / 1_000) as i64),
             TimeFormat::Millis => serializer.serialize_u64(self.nanoseconds / 1_000_000),
         }
     }
@@ -3499,18 +4148,69 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for Time {
                 })?;
                 Ok(Self::from_time(time))
             }
-            TimeFormat::Nanos => Ok(Self {
-                nanoseconds: u64::deserialize(deserializer)?,
-            }),
-            TimeFormat::NanosSigned => Ok(Self {
-                nanoseconds: i64::deserialize(deserializer)? as u64,
-            }),
-            TimeFormat::Micros => Ok(Self {
-                nanoseconds: u64::deserialize(deserializer)? * 1_000,
-            }),
-            TimeFormat::Millis => Ok(Self {
-                nanoseconds: u64::deserialize(deserializer)? * 1_000_000,
-            }),
+            TimeFormat::Nanos => {
+                let nanos = u64::deserialize(deserializer)?;
+                Self::legal_from_nanoseconds(nanos).ok_or_else(|| {
+                    decoded_out_of_range(
+                        "time",
+                        format_args!("{nanos} nanoseconds since midnight"),
+                        TIME_RANGE,
+                    )
+                })
+            }
+            TimeFormat::NanosSigned => {
+                let nanos = i64::deserialize(deserializer)?;
+                u64::try_from(nanos)
+                    .ok()
+                    .and_then(Self::legal_from_nanoseconds)
+                    .ok_or_else(|| {
+                        decoded_out_of_range(
+                            "time",
+                            format_args!("{nanos} nanoseconds since midnight"),
+                            TIME_RANGE,
+                        )
+                    })
+            }
+            TimeFormat::Micros => {
+                let micros = u64::deserialize(deserializer)?;
+                micros
+                    .checked_mul(1_000)
+                    .and_then(Self::legal_from_nanoseconds)
+                    .ok_or_else(|| {
+                        decoded_out_of_range(
+                            "time",
+                            format_args!("{micros} microseconds since midnight"),
+                            TIME_RANGE,
+                        )
+                    })
+            }
+            TimeFormat::MicrosSigned => {
+                let micros = i64::deserialize(deserializer)?;
+                u64::try_from(micros)
+                    .ok()
+                    .and_then(|micros| micros.checked_mul(1_000))
+                    .and_then(Self::legal_from_nanoseconds)
+                    .ok_or_else(|| {
+                        decoded_out_of_range(
+                            "time",
+                            format_args!("{micros} microseconds since midnight"),
+                            TIME_RANGE,
+                        )
+                    })
+            }
+            TimeFormat::Millis => {
+                let millis = u64::deserialize(deserializer)?;
+                millis
+                    .checked_mul(1_000_000)
+                    .and_then(Self::legal_from_nanoseconds)
+                    .ok_or_else(|| {
+                        decoded_out_of_range(
+                            "time",
+                            format_args!("{millis} milliseconds since midnight"),
+                            TIME_RANGE,
+                        )
+                    })
+            }
         }
     }
 }
@@ -3961,11 +4661,17 @@ mod test {
     use std::sync::LazyLock;
 
     use super::{Date, Time, Timestamp, TimestampTz};
+    use crate::{LongInterval, ShortInterval, SqlString};
     use feldera_types::format::json::JsonFlavor;
     use feldera_types::serde_with_context::{
-        DeserializeWithContext, SerializeWithContext, SqlSerdeConfig,
+        DateFormat, DeserializeWithContext, SerializeWithContext, SqlSerdeConfig, TimeFormat,
+        TimestampFormat,
     };
     use feldera_types::{deserialize_table_record, serialize_table_record};
+    use serde::Deserialize;
+    use serde::de::IntoDeserializer;
+    use serde::de::value::{BorrowedStrDeserializer, Error as ValueError};
+    use std::fmt::Debug;
 
     #[derive(Debug, Eq, PartialEq, serde::Serialize)]
     #[allow(non_snake_case)]
@@ -4113,6 +4819,603 @@ mod test {
             r#"{"date":"2023-09-28","time":"23:21:15.123","timestamp":"2018-06-20 13:37:03","timestampTz":"2018-06-20 13:37:03+00:00"}"#
         );
     }
+
+    #[test]
+    fn legal_dates() {
+        use chrono::NaiveDate;
+
+        let first = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+        let last = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+        let first_days = Date::from_date(first).days() as i64;
+        let last_days = Date::from_date(last).days() as i64;
+        assert_eq!(Date::legal_from_days(first_days).unwrap().to_date(), first);
+        assert_eq!(Date::legal_from_days(last_days).unwrap().to_date(), last);
+        assert!(Date::legal_from_days(first_days - 1).is_none());
+        assert!(Date::legal_from_days(last_days + 1).is_none());
+        assert!(Date::legal_from_days(i64::MAX).is_none());
+        assert!(Date::legal_from_date(last.succ_opt().unwrap()).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot add interval")]
+    fn date_plus_days_out_of_range() {
+        use super::{ShortInterval, plus_Date_Date_ShortInterval__};
+
+        let last = Date::from_date(chrono::NaiveDate::from_ymd_opt(9999, 12, 31).unwrap());
+        plus_Date_Date_ShortInterval__(last, ShortInterval::from_seconds(86400));
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot subtract interval")]
+    fn date_minus_months_out_of_range() {
+        use super::{LongInterval, minus_Date_Date_LongInterval__};
+
+        let first = Date::from_date(chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap());
+        minus_Date_Date_LongInterval__(first, LongInterval::from_months(1));
+    }
+
+    fn date(year: i32, month: u32, day: u32) -> Date {
+        Date::from_date(chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap())
+    }
+
+    #[test]
+    fn rounding_to_legal_dates() {
+        use super::{ceil_month_Date, floor_decade_Date};
+
+        assert_eq!(ceil_month_Date(date(9999, 11, 2)), date(9999, 12, 1));
+        assert_eq!(floor_decade_Date(date(10, 5, 5)), date(10, 1, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "Rounding date '9999-12-02' to a month")]
+    fn ceil_out_of_range() {
+        super::ceil_month_Date(date(9999, 12, 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "Rounding date '0005-05-05' to a decade")]
+    fn floor_out_of_range() {
+        super::floor_decade_Date(date(5, 5, 5));
+    }
+
+    /// Whether `f` panics.
+    fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> bool {
+        std::panic::catch_unwind(f).is_err()
+    }
+
+    #[test]
+    fn date_rounding_at_the_edges() {
+        use super::*;
+
+        // 0001-01-01 is a Monday, and weeks start on Sunday
+        assert!(panics(|| _ = date_trunc_week_Date(date(1, 1, 1))));
+        assert!(panics(|| _ = date_trunc_decade_Date(date(5, 1, 1))));
+        assert!(panics(|| _ = floor_millennium_Date(date(500, 6, 1))));
+        assert!(panics(|| _ = floor_century_Date(date(50, 6, 1))));
+        assert!(panics(|| _ = ceil_quarter_Date(date(9999, 11, 2))));
+        assert!(panics(|| _ = ceil_year_Date(date(9999, 6, 1))));
+        assert!(panics(|| _ = ceil_millennium_Date(date(9999, 6, 1))));
+        assert_eq!(date_trunc_week_Date(date(1, 1, 7)), date(1, 1, 7));
+        assert_eq!(floor_millennium_Date(date(1500, 6, 1)), date(1000, 1, 1));
+        assert_eq!(ceil_quarter_Date(date(9999, 8, 2)), date(9999, 10, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot add interval")]
+    fn date_plus_most_negative_months() {
+        super::plus_Date_Date_LongInterval__(date(2000, 1, 1), LongInterval::from_months(i32::MIN));
+    }
+
+    fn timestamp(text: &str) -> Timestamp {
+        let dt = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap();
+        Timestamp::from_naiveDateTime(dt)
+    }
+
+    #[test]
+    fn legal_timestamps() {
+        let first = timestamp("0001-01-01 00:00:00");
+        let last = timestamp("9999-12-31 23:59:59.999999");
+        assert_eq!(
+            Timestamp::legal_from_microseconds(first.microseconds()),
+            Some(first)
+        );
+        assert_eq!(
+            Timestamp::legal_from_microseconds(last.microseconds()),
+            Some(last)
+        );
+        assert!(Timestamp::legal_from_microseconds(first.microseconds() - 1).is_none());
+        assert!(Timestamp::legal_from_microseconds(last.microseconds() + 1).is_none());
+        assert!(Timestamp::legal_from_microseconds(i64::MIN).is_none());
+        assert!(Timestamp::legal_from_milliseconds(i64::MAX).is_none());
+        // Rounding to microseconds carries this value into the year 10000
+        let carried = chrono::NaiveDateTime::parse_from_str(
+            "9999-12-31 23:59:59.9999995",
+            "%Y-%m-%d %H:%M:%S%.f",
+        )
+        .unwrap();
+        assert!(Timestamp::legal_from_naiveDateTime(carried).is_none());
+        assert!(TimestampTz::legal_from_microseconds(last.microseconds() + 1).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot add interval")]
+    fn timestamp_plus_seconds_out_of_range() {
+        let last = timestamp("9999-12-31 23:59:59");
+        super::plus_Timestamp_Timestamp_ShortInterval__(last, ShortInterval::from_seconds(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot subtract interval")]
+    fn timestamp_minus_months_out_of_range() {
+        let first = timestamp("0001-01-15 00:00:00");
+        super::minus_Timestamp_Timestamp_LongInterval__(first, LongInterval::from_months(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot add interval")]
+    fn timestamp_plus_most_negative_months() {
+        let ts = timestamp("2000-01-01 00:00:00");
+        super::plus_Timestamp_Timestamp_LongInterval__(ts, LongInterval::from_months(i32::MIN));
+    }
+
+    #[test]
+    #[should_panic(expected = "Rounding timestamp '9999-12-31 23:59:59.500000' to a second")]
+    fn timestamp_ceil_out_of_range() {
+        super::ceil_second_Timestamp(timestamp("9999-12-31 23:59:59.5"));
+    }
+
+    #[test]
+    fn format_beyond_chrono_range() {
+        let ts = Timestamp::from_microseconds(i64::MAX);
+        let ts_text = "timestamp value '9223372036854775807' out of range";
+        assert_eq!(format!("{ts:?}"), ts_text);
+        assert_eq!(ts.to_string(), ts_text);
+        let tstz = TimestampTz::from_microseconds(i64::MIN);
+        let tstz_text = "timestamp with time zone value '-9223372036854775808' out of range";
+        assert_eq!(format!("{tstz:?}"), tstz_text);
+        assert_eq!(tstz.to_string(), tstz_text);
+        let date = Date::from_days(i32::MAX);
+        let date_text = "date value '2147483647' out of range";
+        assert_eq!(format!("{date:?}"), date_text);
+        assert_eq!(date.to_string(), date_text);
+        assert_eq!(
+            Time::ONE_DAY.to_string(),
+            "time value '86400000000000' out of range"
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Could not convert timestamp value '9223372036854775807' out of range to DateTime"
+    )]
+    fn to_dateTime_beyond_chrono_range() {
+        Timestamp::from_microseconds(i64::MAX).to_dateTime();
+    }
+
+    /// The error from serializing `value` with the default configuration.
+    fn serialize_error<T: SerializeWithContext<SqlSerdeConfig>>(value: T) -> String {
+        let mut data = Vec::new();
+        value
+            .serialize_with_context(&mut serde_json::Serializer::new(&mut data), &DEFAULT_CONFIG)
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn serialize_beyond_range() {
+        assert_eq!(
+            serialize_error(Timestamp::from_microseconds(i64::MAX)),
+            "timestamp value '9223372036854775807' out of range"
+        );
+        assert_eq!(
+            serialize_error(TimestampTz::from_microseconds(i64::MAX)),
+            "timestamp with time zone value '9223372036854775807' out of range"
+        );
+        assert_eq!(
+            serialize_error(Date::from_days(i32::MAX)),
+            "date value '2147483647' out of range"
+        );
+        assert_eq!(
+            serialize_error(Time::ONE_DAY),
+            "time value '86400000000000' out of range"
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Could not convert time value '4294967301000000000' out of range to NaiveTime"
+    )]
+    fn to_time_beyond_u32_seconds() {
+        // 2^32 + 5 seconds
+        Time::from_nanoseconds(4_294_967_301_000_000_000).to_time();
+    }
+
+    /// The error from decoding `value` as a `T` with `config`.
+    fn decode_error<'de, T: DeserializeWithContext<'de, SqlSerdeConfig, ()> + Debug>(
+        value: impl IntoDeserializer<'de, ValueError>,
+        config: &'de SqlSerdeConfig,
+    ) -> String {
+        T::deserialize_with_context(value.into_deserializer(), config)
+            .unwrap_err()
+            .to_string()
+    }
+
+    /// The value decoded from `value` as a `T` with `config`.
+    fn decode<'de, T: DeserializeWithContext<'de, SqlSerdeConfig, ()>>(
+        value: impl IntoDeserializer<'de, ValueError>,
+        config: &'de SqlSerdeConfig,
+    ) -> T {
+        T::deserialize_with_context(value.into_deserializer(), config).unwrap()
+    }
+
+    /// The error from decoding `text` as a `T` without a configuration.
+    fn plain_decode_error<'de, T: Deserialize<'de> + Debug>(text: &'de str) -> String {
+        T::deserialize(BorrowedStrDeserializer::<ValueError>::new(text))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn decode_micros_or_string() {
+        let config = SqlSerdeConfig::default()
+            .with_timestamp_format(TimestampFormat::MicrosSinceEpochOrString(
+                "%Y-%m-%dT%H:%M:%S%.f%Z",
+            ))
+            .with_timestamp_tz_format(TimestampFormat::MicrosSinceEpochOrString("%F %T"));
+        let micros = 1_704_103_200_000_000;
+
+        assert_eq!(
+            decode::<Timestamp>(micros, &config),
+            Timestamp::from_microseconds(micros)
+        );
+        assert_eq!(
+            decode::<Timestamp>("2024-01-01T10:00:00Z", &config),
+            Timestamp::from_microseconds(micros)
+        );
+        assert_eq!(
+            decode::<TimestampTz>(micros, &config),
+            TimestampTz::from_microseconds(micros)
+        );
+        assert_eq!(
+            decode::<TimestampTz>("2024-01-01 10:00:00", &config),
+            TimestampTz::from_microseconds(micros)
+        );
+        assert!(
+            decode_error::<Timestamp>("2024-01-01 10:00:00", &config)
+                .starts_with("invalid timestamp string '2024-01-01 10:00:00'")
+        );
+        assert!(decode_error::<Timestamp>(i64::MAX, &config).contains("outside the range"));
+    }
+
+    #[test]
+    fn decode_timestamp_range() {
+        let range = "outside the range 0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999";
+        let config = SqlSerdeConfig::default();
+        let format = config
+            .clone()
+            .with_timestamp_format(TimestampFormat::String("%F %T"));
+        let millis = config
+            .clone()
+            .with_timestamp_format(TimestampFormat::MillisSinceEpoch);
+        let micros = config
+            .clone()
+            .with_timestamp_format(TimestampFormat::MicrosSinceEpoch);
+        assert_eq!(
+            decode_error::<Timestamp>("0000-12-31 23:59:59", &config),
+            format!("timestamp '0000-12-31 23:59:59' is {range}")
+        );
+        assert_eq!(
+            decode_error::<Timestamp>("+10000-01-01 00:00:00", &format),
+            format!("timestamp '+10000-01-01 00:00:00' is {range}")
+        );
+        assert_eq!(
+            decode_error::<Timestamp>(i64::MAX, &millis),
+            format!("timestamp 9223372036854775807 milliseconds since 1970-01-01 is {range}")
+        );
+        assert_eq!(
+            decode_error::<Timestamp>(253402300800000000i64, &micros),
+            format!("timestamp 253402300800000000 microseconds since 1970-01-01 is {range}")
+        );
+        assert_eq!(
+            plain_decode_error::<Timestamp>("+10000-01-01 00:00:00"),
+            format!("timestamp '+10000-01-01 00:00:00' is {range}")
+        );
+        // The limits are legal
+        let first = timestamp("0001-01-01 00:00:00");
+        let last = timestamp("9999-12-31 23:59:59.999999");
+        assert_eq!(
+            decode::<Timestamp>("9999-12-31 23:59:59.999999", &config),
+            last
+        );
+        assert_eq!(decode::<Timestamp>("0001-01-01 00:00:00", &format), first);
+        assert_eq!(
+            decode::<Timestamp>(253402300799999i64, &millis),
+            timestamp("9999-12-31 23:59:59.999")
+        );
+        assert_eq!(decode::<Timestamp>(253402300799999999i64, &micros), last);
+    }
+
+    #[test]
+    fn decode_timestamp_tz_range() {
+        let range = "outside the range 0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999";
+        let config = SqlSerdeConfig::default();
+        let format = config
+            .clone()
+            .with_timestamp_tz_format(TimestampFormat::String("%F %T"));
+        let millis = config
+            .clone()
+            .with_timestamp_tz_format(TimestampFormat::MillisSinceEpoch);
+        let micros = config
+            .clone()
+            .with_timestamp_tz_format(TimestampFormat::MicrosSinceEpoch);
+        // The year 10000 in UTC
+        assert_eq!(
+            decode_error::<TimestampTz>("9999-12-31T23:00:00-05:00", &config),
+            format!("timestamp with time zone '9999-12-31T23:00:00-05:00' is {range}")
+        );
+        assert_eq!(
+            decode_error::<TimestampTz>("0000-12-31 23:59:59", &format),
+            format!("timestamp with time zone '0000-12-31 23:59:59' is {range}")
+        );
+        assert_eq!(
+            decode_error::<TimestampTz>(i64::MIN, &millis),
+            format!(
+                "timestamp with time zone -9223372036854775808 milliseconds since 1970-01-01 is {range}"
+            )
+        );
+        assert_eq!(
+            decode_error::<TimestampTz>(-62135596800000001i64, &micros),
+            format!(
+                "timestamp with time zone -62135596800000001 microseconds since 1970-01-01 is {range}"
+            )
+        );
+        assert_eq!(
+            plain_decode_error::<TimestampTz>("9999-12-31 23:00:00-05:00"),
+            format!("timestamp with time zone '9999-12-31 23:00:00-05:00' is {range}")
+        );
+        // The limits are legal
+        let first = TimestampTz::from_microseconds(-62135596800000000);
+        let last = TimestampTz::from_microseconds(253402300799999999);
+        assert_eq!(
+            decode::<TimestampTz>("9999-12-31T18:59:59.999999-05:00", &config),
+            last
+        );
+        assert_eq!(decode::<TimestampTz>("0001-01-01 00:00:00", &format), first);
+        assert_eq!(decode::<TimestampTz>(-62135596800000i64, &millis), first);
+        assert_eq!(decode::<TimestampTz>(-62135596800000000i64, &micros), first);
+    }
+
+    #[test]
+    fn decode_date_range() {
+        let range = "outside the range 0001-01-01 to 9999-12-31";
+        let config = SqlSerdeConfig::default();
+        let days = config.clone().with_date_format(DateFormat::DaysSinceEpoch);
+        assert_eq!(
+            decode_error::<Date>("0000-12-31", &config),
+            format!("date '0000-12-31' is {range}")
+        );
+        // 10000-01-01
+        assert_eq!(
+            decode_error::<Date>(2932897, &days),
+            format!("date 2932897 days since 1970-01-01 is {range}")
+        );
+        assert_eq!(
+            plain_decode_error::<Date>("+10000-01-01"),
+            format!("date '+10000-01-01' is {range}")
+        );
+        // The limits are legal: 0001-01-01 and 9999-12-31
+        assert_eq!(
+            decode::<Date>("0001-01-01", &config),
+            Date::from_days(-719162)
+        );
+        assert_eq!(decode::<Date>(2932896, &days), Date::from_days(2932896));
+    }
+
+    #[test]
+    fn leap_seconds() {
+        // A leap second is the last instant of the second before it
+        let config = SqlSerdeConfig::default();
+        let last_of_day = Time::from_nanoseconds(86_399_999_999_999);
+        let last_of_year = timestamp("2024-12-31 23:59:59.999999");
+        assert_eq!(
+            decode::<Time>("12:30:60", &config),
+            decode::<Time>("12:30:59.999999999", &config)
+        );
+        assert_eq!(decode::<Time>("23:59:60", &config), last_of_day);
+        assert_eq!(
+            decode::<Timestamp>("2024-12-31 23:59:60", &config),
+            last_of_year
+        );
+        assert_eq!(
+            decode::<TimestampTz>("2024-12-31T23:59:60+00:00", &config),
+            TimestampTz::from(last_of_year)
+        );
+        assert_eq!(
+            super::parse_time__(
+                SqlString::from_ref("%H:%M:%S"),
+                SqlString::from_ref("23:59:60")
+            ),
+            Some(last_of_day)
+        );
+        assert_eq!(
+            super::parse_timestamp__(
+                SqlString::from_ref("%Y-%m-%d %H:%M:%S"),
+                SqlString::from_ref("2024-12-31 23:59:60")
+            ),
+            Some(last_of_year)
+        );
+    }
+
+    #[test]
+    fn decode_time_range() {
+        let range = "outside the range 00:00:00 to 23:59:59.999999999";
+        let config = SqlSerdeConfig::default();
+        let nanos = config.clone().with_time_format(TimeFormat::Nanos);
+        let signed = config.clone().with_time_format(TimeFormat::NanosSigned);
+        let micros = config.clone().with_time_format(TimeFormat::Micros);
+        let micros_signed = config.clone().with_time_format(TimeFormat::MicrosSigned);
+        let millis = config.clone().with_time_format(TimeFormat::Millis);
+        assert_eq!(
+            decode_error::<Time>(86400000000000u64, &nanos),
+            format!("time 86400000000000 nanoseconds since midnight is {range}")
+        );
+        assert_eq!(
+            decode_error::<Time>(-1i64, &signed),
+            format!("time -1 nanoseconds since midnight is {range}")
+        );
+        assert_eq!(
+            decode_error::<Time>(u64::MAX, &micros),
+            format!("time 18446744073709551615 microseconds since midnight is {range}")
+        );
+        assert_eq!(
+            decode_error::<Time>(86400000u64, &millis),
+            format!("time 86400000 milliseconds since midnight is {range}")
+        );
+        for out_of_range in [-1i64, 86400000000, i64::MAX] {
+            assert_eq!(
+                decode_error::<Time>(out_of_range, &micros_signed),
+                format!("time {out_of_range} microseconds since midnight is {range}")
+            );
+        }
+        // The limits are legal
+        let last = Time::from_nanoseconds(86399999999999);
+        assert_eq!(decode::<Time>("23:59:59.999999999", &config), last);
+        assert_eq!(decode::<Time>(86399999999999u64, &nanos), last);
+        assert_eq!(decode::<Time>(86399999999999i64, &signed), last);
+        assert_eq!(
+            decode::<Time>(86399999999u64, &micros),
+            Time::from_nanoseconds(86399999999000)
+        );
+        assert_eq!(
+            decode::<Time>(86399999999i64, &micros_signed),
+            Time::from_nanoseconds(86399999999000)
+        );
+        assert_eq!(
+            decode::<Time>(86399999u64, &millis),
+            Time::from_nanoseconds(86399999000000)
+        );
+    }
+
+    #[test]
+    fn millisecond_rounding_before_1970() {
+        use super::{ceil_millisecond_Timestamp, floor_millisecond_Timestamp};
+
+        let exact = Timestamp::from_microseconds(-2000);
+        let partial = Timestamp::from_microseconds(-1500);
+        assert_eq!(ceil_millisecond_Timestamp(exact), exact);
+        assert_eq!(
+            ceil_millisecond_Timestamp(partial),
+            Timestamp::from_microseconds(-1000)
+        );
+        assert_eq!(floor_millisecond_Timestamp(partial), exact);
+        assert_eq!(partial.milliseconds(), -2);
+        assert_eq!(TimestampTz::from_microseconds(-1500).milliseconds(), -2);
+    }
+
+    #[test]
+    fn window_starts_at_the_edges() {
+        use super::{
+            hop_Timestamp_ShortInterval_ShortInterval_ShortInterval as hop,
+            tumble_Timestamp_ShortInterval as tumble,
+        };
+
+        // Windows are aligned to 1970-01-01, a Thursday; 0001-01-01 is a Monday
+        let week = ShortInterval::from_seconds(7 * 86400);
+        assert!(panics(|| _ = tumble(timestamp("0001-01-01 12:00:00"), week)));
+        assert_eq!(
+            tumble(timestamp("0001-01-05 12:00:00"), week),
+            timestamp("0001-01-04 00:00:00")
+        );
+        let hour = ShortInterval::from_seconds(3600);
+        let two_days = ShortInterval::from_seconds(2 * 86400);
+        let zero = ShortInterval::from_seconds(0);
+        assert!(panics(
+            || _ = hop(timestamp("0001-01-01 12:00:00"), hour, two_days, zero)
+        ));
+        assert_eq!(
+            hop(timestamp("0001-01-10 12:00:00"), hour, two_days, zero).len(),
+            48
+        );
+    }
+
+    #[test]
+    fn timestamp_rounding_at_the_edges() {
+        use super::*;
+
+        assert!(panics(
+            || _ = floor_millennium_Timestamp(timestamp("0500-06-01 00:00:00"))
+        ));
+        assert!(panics(
+            || _ = floor_century_Timestamp(timestamp("0050-06-01 00:00:00"))
+        ));
+        assert!(panics(
+            || _ = floor_decade_Timestamp(timestamp("0005-06-01 00:00:00"))
+        ));
+        // 0001-01-01 is a Monday, and weeks start on Sunday
+        assert!(panics(
+            || _ = floor_week_Timestamp(timestamp("0001-01-01 12:00:00"))
+        ));
+        let late = timestamp("9999-12-15 12:00:00");
+        assert!(panics(|| _ = ceil_millennium_Timestamp(late)));
+        assert!(panics(|| _ = ceil_century_Timestamp(late)));
+        assert!(panics(|| _ = ceil_decade_Timestamp(late)));
+        assert!(panics(|| _ = ceil_year_Timestamp(late)));
+        assert!(panics(|| _ = ceil_quarter_Timestamp(late)));
+        assert!(panics(|| _ = ceil_month_Timestamp(late)));
+        assert!(panics(
+            || _ = ceil_week_Timestamp(timestamp("9999-12-31 12:00:00"))
+        ));
+        assert!(panics(
+            || _ = ceil_day_Timestamp(timestamp("9999-12-31 12:00:00"))
+        ));
+        assert!(panics(
+            || _ = ceil_hour_Timestamp(timestamp("9999-12-31 23:30:00"))
+        ));
+        assert!(panics(
+            || _ = ceil_minute_Timestamp(timestamp("9999-12-31 23:59:30"))
+        ));
+        assert!(panics(|| _ = ceil_millisecond_Timestamp(timestamp(
+            "9999-12-31 23:59:59.9995"
+        ))));
+        assert!(panics(|| _ = ceil_year_TimestampTz(late.into())));
+        assert_eq!(
+            floor_millennium_Timestamp(timestamp("1500-06-01 00:00:00")),
+            timestamp("1000-01-01 00:00:00")
+        );
+        assert_eq!(
+            ceil_hour_Timestamp(timestamp("9999-12-31 22:30:00")),
+            timestamp("9999-12-31 23:00:00")
+        );
+    }
+
+    #[test]
+    fn parse_date_out_of_range() {
+        let format = SqlString::from_ref("%Y-%m-%d");
+        assert!(super::parse_date__(format.clone(), SqlString::from_ref("0000-01-01")).is_none());
+        assert!(super::parse_date__(format, SqlString::from_ref("0001-01-01")).is_some());
+    }
+
+    #[test]
+    fn parse_timestamp_out_of_range() {
+        let format = SqlString::from_ref("%Y-%m-%d %H:%M:%S");
+        let parsed = super::parse_timestamp__(format, SqlString::from_ref("0000-12-31 23:59:59"));
+        assert!(parsed.is_none());
+    }
+
+    /// TIME plus or minus an interval whose length in nanoseconds does not fit in an `i64`.
+    #[test]
+    fn time_plus_large_interval() {
+        let ten = Time::from_nanoseconds(36_000_000_000_000);
+        let days = ShortInterval::from_microseconds(200_000 * 86_400_000_000);
+        assert_eq!(ten + days, ten);
+        assert_eq!(ten - days, ten);
+        // i64::MIN microseconds is -106751991 days and 4:00:54.775808
+        let min = ShortInterval::from_microseconds(i64::MIN);
+        assert_eq!(
+            Time::from_nanoseconds(0) - min,
+            Time::from_nanoseconds(14_454_775_808_000)
+        );
+    }
 }
 
 num_entries_scalar! {
@@ -4197,6 +5500,15 @@ pub fn minus_Time_Time_ShortInterval__(left: Time, right: ShortInterval) -> Time
 
 some_function2!(minus_Time_Time_ShortInterval, Time, ShortInterval, Time);
 
+/// Saturating form of `minus_Time_Time_ShortInterval__`: a result before 00:00:00 is 00:00:00,
+/// and a result after the last nanosecond of the day is that nanosecond.
+#[doc(hidden)]
+pub fn minus_saturating_Time_Time_ShortInterval__(left: Time, right: ShortInterval) -> Time {
+    const LAST_NANOSECOND: i128 = 86_400_000_000_000 - 1;
+    let nanoseconds = left.nanoseconds() as i128 - right.microseconds() as i128 * 1000;
+    Time::from_nanoseconds(nanoseconds.clamp(0, LAST_NANOSECOND) as u64)
+}
+
 #[doc(hidden)]
 #[inline(always)]
 pub fn plus_Time_Time_LongInterval__(left: Time, _: LongInterval) -> Time {
@@ -4220,4 +5532,168 @@ crate::hash_repr::hash_repr_struct! {
     Time => ArchivedTime { nanoseconds: u64 },
     Timestamp => ArchivedTimestamp { microseconds: i64 },
     TimestampTz => ArchivedTimestampTz { microseconds: i64 },
+}
+
+#[cfg(test)]
+mod saturating_test {
+    use super::*;
+
+    fn timestamp(year: i32, month: u32, day: u32) -> Timestamp {
+        Timestamp::from_naiveDate(NaiveDate::from_ymd_opt(year, month, day).unwrap())
+    }
+
+    fn date(year: i32, month: u32, day: u32) -> Date {
+        Date::from_date(NaiveDate::from_ymd_opt(year, month, day).unwrap())
+    }
+
+    #[test]
+    fn saturating_arithmetic() {
+        let first = Timestamp::FIRST_LEGAL;
+        let last = Timestamp::LAST_LEGAL;
+        let micro = ShortInterval::from_microseconds(1);
+        let month = LongInterval::from_months(1);
+        let most_months = LongInterval::from_months(i32::MIN);
+        assert_eq!(
+            plus_saturating_Timestamp_Timestamp_ShortInterval__(last, micro),
+            last
+        );
+        assert_eq!(
+            minus_saturating_Timestamp_Timestamp_ShortInterval__(first, micro),
+            first
+        );
+        let max = ShortInterval::from_microseconds(i64::MAX);
+        assert_eq!(
+            plus_saturating_Timestamp_Timestamp_ShortInterval__(last, max),
+            last
+        );
+        assert_eq!(
+            plus_saturating_Timestamp_Timestamp_LongInterval__(last, month),
+            last
+        );
+        assert_eq!(
+            minus_saturating_Timestamp_Timestamp_LongInterval__(first, month),
+            first
+        );
+        // Subtracting the most negative interval moves forward
+        assert_eq!(
+            minus_saturating_Timestamp_Timestamp_LongInterval__(first, most_months),
+            last
+        );
+        assert_eq!(
+            plus_saturating_Timestamp_Timestamp_LongInterval__(timestamp(2000, 1, 31), month),
+            timestamp(2000, 2, 29)
+        );
+        let day = ShortInterval::from_seconds(86400);
+        assert_eq!(
+            plus_saturating_Date_Date_ShortInterval__(Date::LAST_LEGAL, day),
+            Date::LAST_LEGAL
+        );
+        assert_eq!(
+            minus_saturating_Date_Date_ShortInterval__(Date::FIRST_LEGAL, day),
+            Date::FIRST_LEGAL
+        );
+        assert_eq!(
+            minus_saturating_Date_Date_LongInterval__(Date::FIRST_LEGAL, month),
+            Date::FIRST_LEGAL
+        );
+        assert_eq!(
+            plus_saturating_Date_Date_LongInterval__(Date::LAST_LEGAL, month),
+            Date::LAST_LEGAL
+        );
+        assert_eq!(
+            plus_saturating_TimestampTz_TimestampTz_ShortInterval__(last.into(), micro),
+            TimestampTz::from(last)
+        );
+    }
+
+    #[test]
+    fn saturating_rounding() {
+        let first = Timestamp::FIRST_LEGAL;
+        let last = Timestamp::LAST_LEGAL;
+        // The decade of the year 9 starts in the year 0
+        assert_eq!(floor_decade_Timestamp_saturating(timestamp(9, 6, 1)), first);
+        assert_eq!(
+            floor_decade_Timestamp_saturating(timestamp(15, 6, 1)),
+            timestamp(10, 1, 1)
+        );
+        assert_eq!(
+            ceil_millennium_Timestamp_saturating(timestamp(9500, 6, 1)),
+            last
+        );
+        assert_eq!(
+            ceil_day_Timestamp_saturating(timestamp(9999, 12, 31)),
+            timestamp(9999, 12, 31)
+        );
+        assert_eq!(
+            floor_decade_TimestampTz_saturating(timestamp(9, 6, 1).into()),
+            TimestampTz::from(first)
+        );
+        assert_eq!(
+            floor_millennium_Date_saturating(date(500, 1, 1)),
+            Date::FIRST_LEGAL
+        );
+        assert_eq!(
+            ceil_month_Date_saturating(date(9999, 12, 15)),
+            Date::LAST_LEGAL
+        );
+        assert_eq!(
+            ceil_month_Date_saturating(date(2024, 1, 15)),
+            date(2024, 2, 1)
+        );
+        // 0001-01-01 is a Monday; its week starts in the year 0
+        assert_eq!(
+            date_trunc_week_Date_saturating(Date::FIRST_LEGAL),
+            Date::FIRST_LEGAL
+        );
+        assert_eq!(date_trunc_week_Timestamp_saturating(first), first);
+        assert_eq!(
+            timestamp_trunc_decade_Timestamp_saturating(timestamp(5, 1, 1)),
+            first
+        );
+    }
+
+    #[test]
+    fn saturating_time_subtraction() {
+        let half_past = Time::from_nanoseconds(30 * 60 * 1_000_000_000);
+        let hour = ShortInterval::from_seconds(3600);
+        assert_eq!(
+            minus_saturating_Time_Time_ShortInterval__(half_past, hour),
+            Time::from_nanoseconds(0)
+        );
+        assert_eq!(
+            minus_saturating_Time_Time_ShortInterval__(half_past, ShortInterval::from_seconds(60)),
+            Time::from_nanoseconds(29 * 60 * 1_000_000_000)
+        );
+        assert_eq!(
+            minus_saturating_Time_Time_ShortInterval__(
+                half_past,
+                ShortInterval::from_seconds(-86400)
+            ),
+            Time::from_nanoseconds(86_400_000_000_000 - 1)
+        );
+    }
+
+    #[test]
+    fn saturating_tumble() {
+        let first = Timestamp::FIRST_LEGAL;
+        let week = ShortInterval::from_seconds(7 * 86400);
+        // The week of 0001-01-01 counted from the Unix epoch starts in the year 0
+        assert_eq!(
+            tumble_Timestamp_ShortInterval_saturating(first, week),
+            first
+        );
+        let day = ShortInterval::from_seconds(86400);
+        let noon =
+            Timestamp::from_microseconds(timestamp(2024, 3, 1).microseconds() + 43_200_000_000);
+        assert_eq!(
+            tumble_Timestamp_ShortInterval_saturating(noon, day),
+            timestamp(2024, 3, 1)
+        );
+        // An offset that overflows i64 in the shifted timestamp
+        let offset = ShortInterval::from_microseconds(i64::MAX);
+        assert_eq!(
+            tumble_Timestamp_ShortInterval_ShortInterval_saturating(first, day, offset),
+            first
+        );
+    }
 }

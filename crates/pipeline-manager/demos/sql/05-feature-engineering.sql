@@ -23,6 +23,9 @@ Try it!
 */
 
 SET FELDERA_IGNORE_WARNING_UNUSED_COLUMN = 1;
+-- The aggregates in user_stats keep one row for each customer: their state grows with
+-- the number of customers, not with the number of transactions.
+SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = 1;
 
 -- Customers.
 CREATE TABLE customer (
@@ -58,7 +61,7 @@ CREATE TABLE customer (
 -- Credit card transactions.
 CREATE TABLE transaction (
     -- Lateness annotation: transactions cannot arrive more than 1 day out of order.
-    ts TIMESTAMP LATENESS INTERVAL 1 DAYS,
+    ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 DAYS,
     amt DECIMAL(38, 2),
     customer_id BIGINT NOT NULL,
     state VARCHAR

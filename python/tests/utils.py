@@ -1,10 +1,14 @@
 import contextlib
+import dataclasses
 import fcntl
+import hashlib
+import json
 import logging
 import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -40,6 +44,9 @@ KAFKA_BOOTSTRAP = os.environ.get(
     "KAFKA_BOOTSTRAP_SERVERS", "ci-kafka-bootstrap.kafka:9092"
 )
 LOCAL_FIXTURE_ROOT = pathlib.Path("/tmp/feldera_fixtures")
+# The CI bucket deletes objects 7 days after creation; rebuild fixtures well before.
+FIXTURE_MAX_AGE_S = 5 * 24 * 3600
+DELTA_SPARK_SPEC = "delta-spark>=4.2,<5"
 
 
 def fixture_suite_dir() -> str:
@@ -73,6 +80,12 @@ def required_env(name: str) -> str:
 def runs_in_ci() -> bool:
     """Return True when the test suite is running under CI."""
     return env_truthy("CI")
+
+
+def runs_on_gen2() -> bool:
+    """Return True when ``FELDERA_RUNTIME_VERSION`` pins the test pipelines to the
+    Gen-2 engine, which runs Rust UDFs written against the ``feldera-udf`` SDK."""
+    return os.environ.get("FELDERA_RUNTIME_VERSION") == "gen2"
 
 
 @dataclass(frozen=True)
@@ -268,9 +281,11 @@ class DeltaTestLocation:
     # The remote store behind ``uri``; None for a local directory.
     store: ObjectStore | None = None
 
-    # Written last by ``_place_tree``: a builder killed mid-upload leaves a
-    # tree that already satisfies ``delta_log_exists``.
+    # Local fixtures only. Written last by ``_place_tree``: a builder killed
+    # mid-copy leaves a tree that already satisfies ``delta_log_exists``.
     READY_MARKER = "_fixture_ready"
+    # Remote fixtures only. Names the current build; written last by ``_place_build``.
+    BUILD_POINTER = "CURRENT"
 
     @classmethod
     def create(
@@ -285,7 +300,7 @@ class DeltaTestLocation:
         :param mode: Value of the connector's ``mode`` field. Output
             connectors use ``"truncate"`` (the default); input connectors
             should pass ``"snapshot"``.
-        :param stable_subpath: When set, locates the table at a fixed path
+        :param stable_subpath: When set, locates the table under a fixed path
             (``_fixtures/<suite>/<stable_subpath>``) that is *not* namespaced
             by the pipeline name or commit SHA, so every test needing that
             fixture shares one build of it. When unset, a fresh random subpath
@@ -293,10 +308,10 @@ class DeltaTestLocation:
             stable path only for fixtures whose contents are deterministic
             across runs.
 
-            The cache spans runs locally, but not in CI: MinIO and its volume
-            are created fresh per integration-test run, so each suite rebuilds
-            every fixture once per run. See :func:`fixture_suite_dir` for why
-            suites must not share the path.
+            The cache spans runs, also in CI, where the bucket deletes objects
+            7 days after creation. :func:`ensure_delta_spark_fixture` rebuilds
+            before that and moves the location to the build it returns; a
+            caller that skips it gets no such protection.
         """
 
         if runs_in_ci():
@@ -449,14 +464,12 @@ class DeltaTestLocation:
         both local-filesystem and S3-backed (MinIO) tables; avoids the
         ``deltalake`` Python package, whose wheel aborts on aarch64 hosts.
         """
-        import json as _json
-
         import pyarrow as pa
 
         active: dict[str, None] = {}
         for log_path in self.log_json_paths():
             for line in self._read_text(log_path).splitlines():
-                action = _json.loads(line)
+                action = json.loads(line)
                 if (add := action.get("add")) is not None:
                     active[add["path"]] = None
                 if (remove := action.get("remove")) is not None:
@@ -474,6 +487,47 @@ class DeltaTestLocation:
             }
             for row in pa.concat_tables(tables).to_pylist()
         ]
+
+    def live_row_count(self) -> int:
+        """Rows a reader sees, counting deletion vectors.
+
+        Replays ``_delta_log/*.json`` to find the current ``add`` per path, then
+        sums each file's ``numRecords`` less the cardinality of its deletion
+        vector. That is the arithmetic the Delta protocol defines for a live row
+        count, and it is what :meth:`row_count` gets wrong on a table written by
+        the merge-mode output connector, which supersedes rows with vectors
+        rather than by rewriting files.
+
+        Reads the log rather than the data because no Python Delta reader
+        available here applies deletion vectors: the pinned ``deltalake`` wheel
+        refuses a table that advertises the ``deletionVectors`` reader feature
+        outright. Row-level cross-engine checks live in the Rust tests, which
+        drive Delta Spark.
+        """
+        # Keyed by path: within one commit the connector emits the `remove` and
+        # then the `add` for a file whose vector changed, so last write wins and
+        # leaves the current `add`.
+        active: dict[str, dict] = {}
+        for log_path in self.log_json_paths():
+            for line in self._read_text(log_path).splitlines():
+                action = json.loads(line)
+                if (add := action.get("add")) is not None:
+                    active[add["path"]] = add
+                elif (remove := action.get("remove")) is not None:
+                    active.pop(remove["path"], None)
+
+        total = 0
+        for add in active.values():
+            stats = add.get("stats")
+            if stats is None:
+                raise AssertionError(
+                    f"data file {add['path']!r} has no statistics, so its rows "
+                    "cannot be counted from the log"
+                )
+            rows = json.loads(stats)["numRecords"]
+            vector = add.get("deletionVector")
+            total += rows - (vector["cardinality"] if vector else 0)
+        return total
 
     def row_count(self, missing_ok: bool = False) -> int:
         """Return the row count of the current Delta snapshot.
@@ -508,53 +562,108 @@ class DeltaTestLocation:
         except FileNotFoundError:
             return False
 
+    def _subdir(self, rel: str) -> "DeltaTestLocation":
+        """This location moved down to its subdirectory ``rel``."""
+        uri = f"{self.uri}/{rel}"
+        return dataclasses.replace(
+            self,
+            uri=uri,
+            connector_config={**self.connector_config, "uri": uri},
+            root_path=f"{self.root_path}/{rel}",
+            local_dir=None if self.local_dir is None else self.local_dir / rel,
+        )
+
+    def _retarget(self, other: "DeltaTestLocation") -> None:
+        """Point this location at ``other``'s table, in place for callers."""
+        self.uri = other.uri
+        self.connector_config = other.connector_config
+        self.root_path = other.root_path
+        self.local_dir = other.local_dir
+
     def fixture_is_complete(self) -> bool:
-        """Return True when a fully placed fixture tree is present here.
+        """Return True when a fully placed local fixture tree is present here.
 
         A half-placed tree lacks the ``READY_MARKER`` and so reads as absent.
         """
+        assert self.local_dir is not None, "remote fixtures use _current_build"
+        return (self.local_dir / self.READY_MARKER).is_file()
+
+    def _place_tree(self, staging: pathlib.Path) -> None:
+        """Replace the local fixture tree with the one built in ``staging``.
+
+        The ``READY_MARKER`` is written last, so a reader that finds it knows
+        the whole tree landed.
+        """
+        assert self.local_dir is not None, "remote fixtures use _place_build"
+        if self.local_dir.exists():
+            shutil.rmtree(self.local_dir)
+        # `dirs_exist_ok`: an unlocked `create()` elsewhere may have
+        # recreated the directory between the rmtree and here.
+        shutil.copytree(staging, self.local_dir, dirs_exist_ok=True)
+        (self.local_dir / self.READY_MARKER).write_text("", encoding="utf-8")
+
+    def _current_build(self) -> str | None:
+        """Name of the remote build ``BUILD_POINTER`` names, or None when the
+        pointer is missing, damaged, or older than ``FIXTURE_MAX_AGE_S``."""
+        try:
+            with self._filesystem().open_input_file(
+                f"{self.root_path}/{self.BUILD_POINTER}"
+            ) as handle:
+                pointer = json.loads(handle.readall())
+            created_s, build = pointer["created_s"], pointer["build"]
+        except FileNotFoundError:
+            return None
+        except (json.JSONDecodeError, KeyError, TypeError):
+            # E.g. an old pointer format: rebuild instead of failing every test.
+            logging.warning("damaged fixture pointer at %s; rebuilding", self.root_path)
+            return None
+        if time.time() - created_s > FIXTURE_MAX_AGE_S:
+            return None
+        return build
+
+    def _place_build(self, staging: pathlib.Path) -> str:
+        """Upload ``staging`` as a new remote build and point readers at it.
+
+        Each build gets its own directory and is never modified, so a run still
+        reading an older build is unaffected. The pointer is written last, so
+        it only ever names a complete build. Returns the build's name.
+        """
+        fs = self._filesystem()
+        build = uuid.uuid4().hex
+        for path in staging.rglob("*"):
+            if path.is_file():
+                rel = path.relative_to(staging).as_posix()
+                with fs.open_output_stream(f"{self.root_path}/{build}/{rel}") as out:
+                    out.write(path.read_bytes())
+        pointer = {"build": build, "created_s": time.time()}
+        with fs.open_output_stream(f"{self.root_path}/{self.BUILD_POINTER}") as out:
+            out.write(json.dumps(pointer).encode())
+        return build
+
+    def fetch_tree(self, dest: pathlib.Path) -> pathlib.Path:
+        """Copy this location's Delta table to a local directory and return it.
+
+        The inverse of placing a fixture, for a tool that speaks only the
+        local filesystem. Spark reading S3 would need an S3A stack on top of the
+        Delta JARs, and the bytes are the same either way.
+        """
+        dest.mkdir(parents=True, exist_ok=True)
         if self.local_dir is not None:
-            return (self.local_dir / self.READY_MARKER).is_file()
+            shutil.copytree(self.local_dir, dest, dirs_exist_ok=True)
+            return dest
 
         import pyarrow.fs as pafs
 
-        info = self._filesystem().get_file_info(f"{self.root_path}/{self.READY_MARKER}")
-        return info.type == pafs.FileType.File
-
-    def _place_tree(self, staging: pathlib.Path) -> None:
-        """Copy a locally-built Delta table tree to where this location stores
-        its data: the local directory, or the S3/MinIO bucket, depending on
-        how this location was created.
-
-        Some fixtures can only be produced on the local filesystem (e.g. a
-        PySpark-written table). For a local target, any existing content at
-        ``self.local_dir`` is deleted before the copy. S3/MinIO targets get
-        the data files first and ``_delta_log`` last, so a reader observing
-        the upload mid-flight never sees a log referencing a missing parquet.
-        The ``READY_MARKER`` is removed before the first write and written
-        last of all, so a reader that finds it knows the whole tree landed.
-        """
-        if self.local_dir is not None:
-            if self.local_dir.exists():
-                shutil.rmtree(self.local_dir)
-            # `dirs_exist_ok`: an unlocked `create()` elsewhere may have
-            # recreated the directory between the rmtree and here.
-            shutil.copytree(staging, self.local_dir, dirs_exist_ok=True)
-            (self.local_dir / self.READY_MARKER).write_text("", encoding="utf-8")
-            return
-
         fs = self._filesystem()
-        # Marker off before the first byte lands, on after the last, so a
-        # reader that finds it never sees a half-replaced tree.
-        with contextlib.suppress(FileNotFoundError):
-            fs.delete_file(f"{self.root_path}/{self.READY_MARKER}")
-        files = [path for path in sorted(staging.rglob("*")) if path.is_file()]
-        for path in sorted(files, key=lambda p: ("_delta_log" in p.parts, p.name)):
-            rel = path.relative_to(staging).as_posix()
-            with fs.open_output_stream(f"{self.root_path}/{rel}") as out:
-                out.write(path.read_bytes())
-        with fs.open_output_stream(f"{self.root_path}/{self.READY_MARKER}") as out:
-            out.write(b"")
+        infos = fs.get_file_info(pafs.FileSelector(self.root_path, recursive=True))
+        for info in infos:
+            if info.type != pafs.FileType.File:
+                continue
+            target = dest / pathlib.PurePosixPath(info.path).relative_to(self.root_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with fs.open_input_file(info.path) as handle:
+                target.write_bytes(handle.readall())
+        return dest
 
     def cleanup(self) -> None:
         """Remove the local temp directory, if any.
@@ -730,9 +839,9 @@ class IcebergTestLocation:
 def _fixture_build_lock(key: str) -> Iterator[None]:
     """Serialize the check-then-build of the fixture at ``key`` across processes.
 
-    :func:`fixture_suite_dir` keeps the other suite off this path, so every
-    contender is an xdist worker on this host and a local ``flock`` suffices
-    even for a remote fixture. The kernel drops it if a builder dies.
+    Only xdist workers on this host share the lock. Builders on other hosts
+    are safe without it: each remote build gets its own directory. The kernel
+    drops the lock if a builder dies.
     """
     lock_dir = LOCAL_FIXTURE_ROOT / ".locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
@@ -745,12 +854,119 @@ def _fixture_build_lock(key: str) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+# Maven Central can refuse CI with a 4xx, which Spark reports as "not found":
+# resolve from Google's mirror of Central first, then from Central.
+SPARK_ENV = {
+    "DEFAULT_ARTIFACT_REPOSITORY": "https://maven-central.storage-download.googleapis.com/maven2/",
+    "PYSPARK_SUBMIT_ARGS": "--repositories https://repo1.maven.org/maven2/ pyspark-shell",
+}
+
+
+def _run_spark_subprocess(
+    command: Sequence[str], *, capture_output: bool, timeout_s: float
+) -> subprocess.CompletedProcess:
+    """Run ``command`` in its own process group; the whole group dies with it.
+
+    ``uv run`` starts ``python`` which starts the JVM. A plain
+    ``subprocess.run(timeout=...)`` SIGKILLs only ``uv``, which cannot forward
+    the signal, so a hung Spark would survive and overlap the retry.
+
+    :raises subprocess.CalledProcessError: On a non-zero exit, like ``check=True``.
+    :raises subprocess.TimeoutExpired: After ``timeout_s`` seconds.
+    """
+    pipe = subprocess.PIPE if capture_output else None
+    proc = subprocess.Popen(
+        command,
+        stdout=pipe,
+        stderr=pipe,
+        text=True,
+        start_new_session=True,
+        env={**os.environ, **SPARK_ENV},
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    finally:
+        # Also after a clean exit: a leftover child is never wanted. Only
+        # ``proc`` itself is reaped; orphans in the group fall to init.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, command, stdout, stderr)
+    return subprocess.CompletedProcess(command, 0, stdout, stderr)
+
+
+def run_delta_spark(
+    script: str | os.PathLike[str],
+    args: Sequence[object] = (),
+    *,
+    delta_spark_spec: str = DELTA_SPARK_SPEC,
+    max_attempts: int = 3,
+    capture_output: bool = True,
+    timeout_s: float = 300,
+) -> str:
+    """Run a standalone Delta Spark script and return its stdout.
+
+    Runs under ``uv run --no-project --with <delta_spark_spec>``, so the PySpark
+    and JVM stack is pulled only when a test needs it. Retries because Spark
+    resolves delta-spark from Maven Central here, which fails transiently or
+    hangs; a run exceeding ``timeout_s`` is killed and retried like a failure.
+
+    :param args: Positional arguments after the script path, each stringified.
+    :param capture_output: ``False`` lets output through to the test log.
+    """
+    if shutil.which("uv") is None:
+        raise RuntimeError(
+            "`uv` is required on PATH to run a Delta Spark script "
+            f"(runs via `uv run --with {delta_spark_spec}`)."
+        )
+
+    command = [
+        "uv",
+        "run",
+        "--no-project",
+        "--with",
+        delta_spark_spec,
+        "python",
+        str(script),
+        *(str(arg) for arg in args),
+    ]
+    for attempt in range(1, max_attempts + 1):
+        try:
+            # Every run shares uv's package cache and Spark's Ivy cache, and
+            # neither tolerates concurrent writers: uv times out on its lock
+            # and Ivy leaves truncated jars. Runs are rare, so serialize them.
+            with _fixture_build_lock("delta-spark"):
+                completed = _run_spark_subprocess(
+                    command, capture_output=capture_output, timeout_s=timeout_s
+                )
+            return completed.stdout if capture_output else ""
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            if attempt == max_attempts:
+                raise
+            # TimeoutExpired carries the partial output as bytes even in text mode.
+            stderr = e.stderr
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors="replace")
+            logging.warning(
+                "Delta Spark script %s failed (attempt %d/%d); retrying. "
+                "Usually a transient Maven/Ivy download failure.\n%s\n%s",
+                script,
+                attempt,
+                max_attempts,
+                e,
+                stderr,
+            )
+            time.sleep(5 * attempt)
+    raise AssertionError("unreachable")
+
+
 def ensure_delta_spark_fixture(
     loc: DeltaTestLocation,
     builder_script: str | os.PathLike[str],
     builder_args: Sequence[object] = (),
     *,
-    delta_spark_spec: str = "delta-spark>=4.2,<5",
+    delta_spark_spec: str = DELTA_SPARK_SPEC,
     is_present: Callable[[DeltaTestLocation], bool] | None = None,
     max_attempts: int = 3,
 ) -> None:
@@ -760,15 +976,21 @@ def ensure_delta_spark_fixture(
     can only be written by Delta Spark, not by delta-rs or the ``deltalake``
     wheel. This builds such a fixture once and reuses it:
 
-    * If the fixture is already present (the completion marker is there and
-      ``is_present``, defaulting to :meth:`DeltaTestLocation.delta_log_exists`,
-      agrees), do nothing, so every test needing it shares one build.
+    * If a usable build is present, do nothing, so every test needing it
+      shares one build. Usable means ``is_present`` (default
+      :meth:`DeltaTestLocation.delta_log_exists`) agrees and the build is
+      complete: locally the ``READY_MARKER`` is there; remotely the
+      ``BUILD_POINTER`` names it and is under ``FIXTURE_MAX_AGE_S`` old.
     * Otherwise run ``builder_script`` in an isolated environment
       (``uv run --no-project --with <delta_spark_spec> python <builder_script>
       <staging> *builder_args``), staging into a temp dir so a half-finished
       build can never leak into the upload, then place the tree onto ``loc``'s
       backend. ``--no-project`` keeps the builder hermetic: it depends only on
       ``delta_spark_spec``, never on building the enclosing project.
+
+    The cache path includes a hash of the builder, its arguments and
+    ``delta_spark_spec``, so a changed builder never reads a stale build.
+    On return ``loc`` points at the build to read.
 
     The heavy PySpark + JVM stack is pulled only on this rare rebuild path.
 
@@ -778,9 +1000,7 @@ def ensure_delta_spark_fixture(
         directory. Each is stringified verbatim with ``str()`` — pass
         primitives; ``None`` would become the literal string ``"None"``.
     :param is_present: Predicate deciding whether the fixture already holds the
-        content this caller wants; also re-checked after upload. It is ANDed
-        with :meth:`DeltaTestLocation.fixture_is_complete`, which is what rules
-        out a partially placed tree.
+        content this caller wants; also re-checked after upload.
     :param max_attempts: How many times to run the builder before giving up.
         Spark resolves the delta-spark dependency tree from Maven Central on
         this path; that download is prone to transient failures (0-byte
@@ -790,28 +1010,52 @@ def ensure_delta_spark_fixture(
     matches = (
         is_present if is_present is not None else DeltaTestLocation.delta_log_exists
     )
+    loc._retarget(
+        loc._subdir(_fixture_key(builder_script, builder_args, delta_spark_spec))
+    )
 
-    def present(location: DeltaTestLocation) -> bool:
-        return location.fixture_is_complete() and matches(location)
+    def find_build() -> DeltaTestLocation | None:
+        if loc.store is None:
+            complete = loc.fixture_is_complete() and matches(loc)
+            return loc if complete else None
+        build = loc._current_build()
+        if build is None:
+            return None
+        candidate = loc._subdir(build)
+        return candidate if matches(candidate) else None
 
-    if present(loc):
-        return
+    found = find_build()
+    if found is None:
+        if shutil.which("uv") is None:
+            raise RuntimeError(
+                "`uv` is required on PATH to build the PySpark Delta fixture "
+                f"(builder runs via `uv run --with {delta_spark_spec}`)."
+            )
+        with _fixture_build_lock(loc.root_path):
+            # Whoever held the lock before us may have built it already.
+            found = find_build() or _build_delta_spark_fixture(
+                loc,
+                builder_script,
+                builder_args,
+                delta_spark_spec=delta_spark_spec,
+                matches=matches,
+                max_attempts=max_attempts,
+            )
+    loc._retarget(found)
 
-    if shutil.which("uv") is None:
-        raise RuntimeError(
-            "`uv` is required on PATH to build the PySpark Delta fixture "
-            f"(builder runs via `uv run --with {delta_spark_spec}`)."
-        )
 
-    with _fixture_build_lock(loc.root_path):
-        _build_delta_spark_fixture(
-            loc,
-            builder_script,
-            builder_args,
-            delta_spark_spec=delta_spark_spec,
-            present=present,
-            max_attempts=max_attempts,
-        )
+def _fixture_key(
+    builder_script: str | os.PathLike[str],
+    builder_args: Sequence[object],
+    delta_spark_spec: str,
+) -> str:
+    """Cache subdirectory for one builder version, its arguments and Spark."""
+    inputs = [
+        pathlib.Path(builder_script).read_text(encoding="utf-8"),
+        [str(arg) for arg in builder_args],
+        delta_spark_spec,
+    ]
+    return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:16]
 
 
 def _build_delta_spark_fixture(
@@ -820,53 +1064,49 @@ def _build_delta_spark_fixture(
     builder_args: Sequence[object],
     *,
     delta_spark_spec: str,
-    present: Callable[[DeltaTestLocation], bool],
+    matches: Callable[[DeltaTestLocation], bool],
     max_attempts: int,
-) -> None:
-    """Build and place the fixture at ``loc``. Call under the build lock."""
-    # Whoever held the lock before us may have built it already.
-    if present(loc):
-        return
-
+) -> DeltaTestLocation:
+    """Build the fixture under ``loc`` and return where it landed. Call under
+    the build lock."""
     for attempt in range(1, max_attempts + 1):
         # Fresh staging each attempt: a builder that died mid-write must not
         # leak a partial tree into the next attempt or the upload.
         staging = pathlib.Path(tempfile.mkdtemp(prefix="feldera_delta_fixture_"))
         try:
-            subprocess.run(
-                [
-                    "uv",
-                    "run",
-                    "--no-project",
-                    "--with",
-                    delta_spark_spec,
-                    "python",
-                    str(builder_script),
-                    str(staging),
-                    *(str(arg) for arg in builder_args),
-                ],
-                check=True,
+            run_delta_spark(
+                builder_script,
+                [staging, *builder_args],
+                delta_spark_spec=delta_spark_spec,
+                max_attempts=1,
+                capture_output=False,
             )
-            loc._place_tree(staging)
+            if loc.store is None:
+                loc._place_tree(staging)
+                built = loc
+            else:
+                built = loc._subdir(loc._place_build(staging))
             break
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             if attempt == max_attempts:
                 raise
             logging.warning(
                 "PySpark Delta fixture build failed (attempt %d/%d); retrying. "
-                "Usually a transient Maven/Ivy download failure.",
+                "Usually a transient Maven/Ivy download failure.\n%s",
                 attempt,
                 max_attempts,
+                e,
             )
             time.sleep(5 * attempt)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
-    if not present(loc):
+    if not matches(built):
         raise RuntimeError(
-            f"Delta fixture at {loc.uri} is still absent after the builder "
+            f"Delta fixture at {built.uri} is still absent after the builder "
             "ran and the tree was uploaded."
         )
+    return built
 
 
 def wait_for_condition(

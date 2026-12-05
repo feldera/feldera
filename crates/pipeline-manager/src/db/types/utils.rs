@@ -1,7 +1,7 @@
 use crate::db::error::DBError;
 use crate::db::types::program::{ProgramConfig, ProgramInfo};
 use crate::pipeline_env::validate_pipeline_env;
-use feldera_types::config::{PipelineConfig, RuntimeConfig};
+use feldera_types::config::{FtModel, PipelineConfig, RuntimeConfig};
 use feldera_types::runtime_status::StorageStatusDetails;
 use regex::Regex;
 use serde::Serialize;
@@ -187,6 +187,12 @@ pub enum ValidationError {
     InvalidPipelineEnv(String),
     #[error("invalid dev_tweaks: {0}")]
     InvalidDevTweaks(String),
+    #[error("unsupported storage: {0}")]
+    UnsupportedStorage(String),
+    #[error("unsupported memory: {0}")]
+    UnsupportedMemory(String),
+    #[error("unsupported fault tolerance: {0}")]
+    UnsupportedFaultTolerance(String),
 }
 
 /// Deserializes generic JSON value into [`RuntimeConfig`] and performs any additional validation.
@@ -207,6 +213,20 @@ pub(crate) fn validate_runtime_config(
                         "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid runtime configuration due to: {e}"
                     );
                 }
+                return Err(e);
+            }
+            // Exactly-once replay does not work across hosts.  No log here:
+            // a stored config can have this combination from before the
+            // check, and every read of its row would log it again.  The
+            // runner reports it when the pipeline starts.
+            if runtime_config.hosts > 1
+                && runtime_config.fault_tolerance.model == Some(FtModel::ExactlyOnce)
+            {
+                let e = ValidationError::UnsupportedFaultTolerance(format!(
+                    "multihost pipelines (hosts = {}) do not support exactly-once fault tolerance; \
+                     set 'fault_tolerance.model' to 'at_least_once' or 'none', or set 'hosts' to 1",
+                    runtime_config.hosts
+                ));
                 return Err(e);
             }
             if let Err(e) = validate_pipeline_env(&runtime_config.env) {
@@ -622,6 +642,34 @@ mod tests {
             Err(ValidationError::EnterpriseFeature(s)) if s == "fault tolerance"
         ));
 
+        // Multihost pipelines reject exactly-once fault tolerance, including
+        // the default model, but accept at-least-once.
+        #[cfg(feature = "feldera-enterprise")]
+        {
+            // The legacy strings both select the default model.
+            for ft in [
+                json!({ "model": "exactly_once" }),
+                json!({}),
+                json!("latest_checkpoint"),
+                json!("initial_state"),
+            ] {
+                assert!(matches!(
+                    validate_runtime_config(&json!({ "hosts": 2, "fault_tolerance": ft }), true),
+                    Err(ValidationError::UnsupportedFaultTolerance(s))
+                        if s.contains("do not support exactly-once")
+                ));
+            }
+            for config in [
+                json!({ "hosts": 2, "fault_tolerance": { "model": "at_least_once" } }),
+                json!({ "hosts": 1, "fault_tolerance": { "model": "exactly_once" } }),
+                json!({ "hosts": 2, "fault_tolerance": { "model": "none" } }),
+                json!({ "hosts": 2, "fault_tolerance": null }),
+                json!({ "hosts": 2 }),
+            ] {
+                validate_runtime_config(&config, true).unwrap();
+            }
+        }
+
         assert!(matches!(
             validate_runtime_config(&json!({ "env": { "TOKIO_WORKER_THREADS": "1" } }), true),
             Err(ValidationError::InvalidPipelineEnv(_))
@@ -631,19 +679,19 @@ mod tests {
         // accepted.
         assert!(matches!(
             validate_runtime_config(
-                &json!({ "dev_tweaks": { "min_integral_merge_batches": 16 } }),
+                &json!({ "dev_tweaks": { "integral_merge_threshold_batches": 16 } }),
                 true
             ),
-            Err(ValidationError::InvalidDevTweaks(s)) if s.contains("min_integral_merge_batches")
+            Err(ValidationError::InvalidDevTweaks(s)) if s.contains("integral_merge_threshold_batches")
         ));
         assert_eq!(
             validate_runtime_config(
-                &json!({ "dev_tweaks": { "min_accumulator_merge_batches": 15 } }),
+                &json!({ "dev_tweaks": { "accumulator_merge_threshold_batches": 15 } }),
                 true
             )
             .unwrap()
             .dev_tweaks
-            .min_accumulator_merge_batches,
+            .accumulator_merge_threshold_batches,
             Some(15)
         );
     }

@@ -46,7 +46,7 @@ state is tracked by the storage status.
 
 **Relevant API fields:**
 - `deployment_id` (set becoming `Provisioning`, unset becoming `Stopping`)
-- `deployment_config` (set becoming `Provisioning`, unset becoming `Stopping`)
+- `deployment_config` (set becoming `Provisioning`, kept afterwards as the configuration of the most recent deployment)
 - `deployment_error` (set becoming `Stopping` or `Stopped` (if error), must be unset to have desired status
    become `Provisioned` (either via `/start?dismiss_error=true` (default) or `/dismiss_error`))
 - `deployment_initial` (set when desired status becomes `Provisioned`, unset becoming `Stopping`
@@ -172,9 +172,11 @@ The one exception to this is `/stop?force=false`, which will result in a forcefu
 | **Initializing**      | The input and output connectors are establishing connections to their data sources and sinks respectively.                                                                                                                                                                                                                                                   |
 | **Bootstrapping**     | The pipeline was modified since the last time it was started, and is currently computing modified views. See [Modifying a Pipeline](/pipelines/modifying) for details.                                                                                                                                                                                       |
 | **Replaying**         | Input records that were stored in the journal but were not yet processed, are being processed first.                                                                                                                                                                                                                                                         |
-| **Paused***           | The input connectors are paused.                                                                                                                                                                                                                                                                                                                             |
+| **Paused***           | The input connectors are paused, and the pipeline does not process the input that they buffered. The exception is input in the HTTP input connectors, which accept new input while paused only with `force=true`. For other exceptions, such as a transaction commit or a checkpoint, see [Pausing a pipeline](/tutorials/testing#pausing-a-pipeline). |
 | **Running***          | The input connectors are running.                                                                                                                                                                                                                                                                                                                            |
 | **Suspended***        | The circuit is terminated and a final checkpoint has been made. This status is normally not observed as the resources (desired) status will become Stopped once it is detected.                                                                                                                                                                              |
+| **ConcurrentBootstrapping** | The pipeline was modified, and it computes the modified views in the background while the views that did not change keep running. See [Concurrent bootstrapping](/pipelines/modifying#concurrent-bootstrapping). |
+| **Synchronizing**     | The last phase of a concurrent bootstrap. Inputs are paused for a short time while the computed views are brought online. |
 (*) Also a possible desired status
 
 ### Runtime status diagram
@@ -186,7 +188,70 @@ There are several transition restrictions:
 - **Suspended can only be cleared by stop-and-start:** Once a pipeline has been suspended, it can only again become
   `Paused` or `Running` again by stopping (which will happen automatically) and starting the pipeline.
 
-The diagram will be added in the future.
+![Runtime status diagram](runtime_status.png)
+
+**Runtime status diagram notes:**
+
+- **Start:** a new pipeline process starts in `Initializing`.  The
+  edges out of `Initializing` depend on the desired status and on
+  the state in storage:
+  - `standby`: the initial desired status is `Standby`.
+  - `needs approval`: the program changed since the checkpoint, and
+    the changes need the user's approval.
+  - `changed`: the program changed since the checkpoint, and no
+    approval is needed.  With `concurrent_bootstrap=true` on `/start`,
+    the pipeline goes to `ConcurrentBootstrapping` instead.
+  - `journal`: the journal has input that was not processed yet.
+  - Otherwise, the pipeline goes directly to the desired status,
+    `Paused` or `Running`.
+- **Stop, edit and start:** the runtime status exists only while the
+  resources status is `Provisioned`.  Stopping a pipeline ends its
+  runtime status, and a pipeline can be edited only while it is
+  stopped.  See the [resources status
+  diagram](#resources-status-diagram).  When the pipeline starts again,
+  a new process starts at `Initializing`.
+- **Restart:** if the pipeline process restarts, for example after a
+  crash, the runtime status starts again at `Initializing`, and the
+  pipeline goes through the statuses above again.
+- **Unavailable:** the runner reports `Unavailable` from any status
+  when it cannot get the status from the pipeline in time.  When the
+  pipeline answers again, the runner reports the status that the
+  pipeline gives.
+- **Errors:** if the pipeline fails in any status, the runner stops
+  the pipeline, and the resources status becomes `Stopping`.
+- **Suspended:** `/stop?force=false` writes a checkpoint and
+  suspends the pipeline.  The runner then stops the pipeline.
+- **Multihost:** each host of a multihost pipeline is in
+  `Coordination` until the coordinator tells it what to do.  The user
+  does not see this status.
+
+### Multihost pipeline startup
+
+A multihost pipeline runs one pipeline process on each host, and a
+coordinator in front of them.  While it starts, its runtime status is
+`Initializing`, except while it waits for the user's approval
+(`AwaitingApproval`) or computes modified views (`Bootstrapping`).  The
+`reason` in `deployment_runtime_status_details` tells which stage of
+startup it is in.  The stages happen in this order, but a pipeline skips
+those that do not apply to it:
+
+| Reason | What is happening | If it lasts a long time |
+|--------|-------------------|-------------------------|
+| Looking up pipeline hosts | The coordinator decides which host runs which connectors and views. | This stage is normally instant. |
+| Waiting for pipelines to arrive at Coordination state | The coordinator waits for the pipeline process on every host to start.  A process left over from an earlier run is restarted. | A host has not started, for example because the cluster cannot schedule it. |
+| Waiting in standby mode | The pipeline is in standby, and waits to be activated. | The pipeline waits for `/activate`. |
+| Pulling latest checkpoint from object storage | Every host downloads the latest checkpoint. | The checkpoint is large, or object storage is slow. |
+| Obtaining checkpoint lists from pipelines | The coordinator chooses the latest checkpoint that every host has. | This stage is normally quick. |
+| Initializing input connectors on host 0, before activating the other hosts | A [distributed input connector](/connectors#distributed) needs host 0 to choose a value before the other hosts start, such as the version of a Delta Lake table.  Host 0 restores its checkpoint and initializes its connectors; the other hosts wait. | Host 0 restores a large checkpoint, or one of its connectors is slow to connect to its source. |
+| Activating pipelines | The coordinator tells every host to start. | This stage is normally quick. |
+| Waiting for pipelines to arrive at Paused state | Every host restores its checkpoint and initializes its connectors. | A host restores a large checkpoint, or a connector is slow to connect to its source or sink. |
+
+If the pipeline needs approval for changes, the status becomes
+`AwaitingApproval` during the stages in which hosts initialize, and the
+pipeline continues after one approval, even when it starts host 0 first.
+
+If the pipeline process on any host restarts, the whole pipeline restarts
+from the beginning of this sequence.
 
 ## Program status (compilation status)
 

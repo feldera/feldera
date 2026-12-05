@@ -1,16 +1,16 @@
 <script lang="ts">
-  import { SegmentedControl } from 'common-ui'
-  import AppHeader from '$lib/components/layout/AppHeader.svelte'
-  import Footer from '$lib/components/layout/Footer.svelte'
-  import NavigationExtras from '$lib/components/layout/NavigationExtras.svelte'
-  import PipelineBreadcrumbs from '$lib/components/layout/PipelineBreadcrumbs.svelte'
-  import BookADemo from '$lib/components/other/BookADemo.svelte'
-  import DemoTile from '$lib/components/other/DemoTile.svelte'
-  import CreatePipelineButton from '$lib/components/pipelines/CreatePipelineButton.svelte'
-  import { useAdaptiveDrawer } from '$lib/compositions/layout/useAdaptiveDrawer.svelte'
-  import { useDemos } from '$lib/compositions/useDemos.svelte'
-  import { nubLast } from '$lib/functions/common/array'
-  import { resolve } from '$lib/functions/svelte'
+  import { nubLast } from 'common-lib/array'
+  import { TabsPanel } from 'common-ui'
+  import { createRawSnippet } from 'svelte'
+  import AppHeader from '#lib/components/layout/AppHeader.svelte'
+  import NavigationExtras from '#lib/components/layout/NavigationExtras.svelte'
+  import PipelineBreadcrumbs from '#lib/components/layout/PipelineBreadcrumbs.svelte'
+  import BookADemo from '#lib/components/other/BookADemo.svelte'
+  import DemosGrid from '#lib/components/other/DemosGrid.svelte'
+  import CreatePipelineButton from '#lib/components/pipelines/CreatePipelineButton.svelte'
+  import { useAdaptiveDrawer } from '#lib/compositions/layout/useAdaptiveDrawer.svelte.ts'
+  import { useDemos } from '#lib/compositions/useDemos.svelte.ts'
+  import { resolve } from '#lib/functions/svelte.ts'
 
   let demosType = $state('All')
   const drawer = useAdaptiveDrawer('right')
@@ -35,8 +35,31 @@
     Tutorial: 'Tutorials',
     Example: 'Examples'
   }
-  const items = $derived(types.map((type) => ({ value: type, label: plurals[type] ?? type })))
+  // Set the label as text, so a demo type from the server cannot inject markup.
+  const textSnippet = (text: string) =>
+    createRawSnippet(() => ({
+      render: () => '<span></span>',
+      setup: (span) => {
+        span.textContent = text
+      }
+    }))
+  // Every tab shows the same grid, filtered by the current tab.
+  const tabs = $derived(
+    types.map((type) => ({
+      id: type,
+      label: textSnippet(plurals[type] ?? type),
+      panel: DemosGrid,
+      keepAlive: false
+    }))
+  )
+  const filteredDemos = $derived(
+    demos.current.filter((demo) => !demo || demosType === 'All' || demo.type === demosType)
+  )
 </script>
+
+<svelte:head>
+  <title>Demos | Feldera</title>
+</svelte:head>
 
 <AppHeader>
   {#snippet afterStart()}
@@ -46,7 +69,7 @@
     {#if drawer.isMobileDrawer}
       <button
         onclick={() => (drawer.value = !drawer.value)}
-        class="fd fd-book-open btn-icon flex preset-tonal-surface text-[20px]"
+        class="fd fd-book-open btn-icon flex preset-tonal-surface text-[16px]"
         aria-label="Open the right navigation drawer"
       >
       </button>
@@ -60,18 +83,11 @@
     {/if}
   {/snippet}
 </AppHeader>
-<div class="flex px-2 pb-5 md:px-8">
-  <SegmentedControl value={demosType} onValueChange={(v) => (demosType = v)} {items} />
-</div>
-<div class="scrollbar flex h-full flex-col justify-between overflow-y-auto">
-  <div
-    class="grid grid-cols-1 gap-x-6 gap-y-5 px-2 sm:grid-cols-2 md:px-8 lg:grid-cols-3 2xl:grid-cols-5"
-  >
-    {#each demos.current.filter((demo) => {
-      return !demo || demosType === 'All' || demo.type === demosType
-    }) as demo}
-      <DemoTile {demo} placement="demos"></DemoTile>
-    {/each}
-  </div>
-  <Footer></Footer>
-</div>
+<TabsPanel
+  {tabs}
+  bind:currentTab={demosType}
+  tabProps={{ demos: filteredDemos }}
+  tabLabelVariant="underline"
+  framed={false}
+  headerClass="md:px-8"
+/>

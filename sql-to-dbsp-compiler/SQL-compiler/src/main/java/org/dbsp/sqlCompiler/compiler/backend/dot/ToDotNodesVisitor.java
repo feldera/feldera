@@ -6,7 +6,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPInputMapWithWaterlineOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPInternOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
@@ -19,6 +18,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPViewBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IGCOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IStateful;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.backend.rust.ToRustInnerVisitor;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
@@ -46,10 +46,6 @@ public class ToDotNodesVisitor extends CircuitVisitor {
         this.details = details;
     }
 
-    static String isMultiset(DBSPSimpleOperator operator) {
-        return operator.isMultiset ? "" : "*";
-    }
-
     static String annotations(DBSPOperator operator) {
         return operator.annotations.toDotString();
     }
@@ -74,7 +70,6 @@ public class ToDotNodesVisitor extends CircuitVisitor {
         this.stream.append(node.getNodeName(false))
                 .append(" [ shape=box " + color + " label=\"")
                 .append(node.getIdString())
-                .append(isMultiset(node))
                 .append(annotations(node))
                 .append(" ")
                 .append(name)
@@ -88,7 +83,6 @@ public class ToDotNodesVisitor extends CircuitVisitor {
         this.stream.append(node.getNodeName(false))
                 .append(" [ shape=box,label=\"")
                 .append(node.getIdString())
-                .append(isMultiset(node))
                 .append(annotations(node))
                 .append(" ");
         if (this.details >= 2)
@@ -105,24 +99,8 @@ public class ToDotNodesVisitor extends CircuitVisitor {
         this.stream.append(node.getNodeName(false))
                 .append(" [ shape=box,label=\"")
                 .append(node.getIdString())
-                .append(isMultiset(node))
                 .append(annotations(node))
                 .append(this.details > 0 ? " " + node.viewName.name() : "")
-                .append("\"")
-                .append(" style=filled fillcolor=lightgrey")
-                .append("]")
-                .newline();
-        return VisitDecision.STOP;
-    }
-
-    @Override
-    public VisitDecision preorder(DBSPInternOperator node) {
-        this.stream.append(node.getNodeName(false))
-                .append(" [ shape=box,label=\"")
-                .append(node.getIdString())
-                .append(" ")
-                .append(node.operation)
-                .append(" ")
                 .append("\"")
                 .append(" style=filled fillcolor=lightgrey")
                 .append("]")
@@ -255,10 +233,12 @@ public class ToDotNodesVisitor extends CircuitVisitor {
         }
         if (operator.is(IStateful.class)) {
             // There are more of these every day
-            return " style=filled fillcolor=orangered";
+            return STATEFUL_COLOR;
         }
         return "";
     }
+
+    static final String STATEFUL_COLOR = " style=filled fillcolor=orangered";
 
     String shorten(String operation) {
         if (operation.startsWith("accumulate_integrate_trace"))
@@ -275,7 +255,6 @@ public class ToDotNodesVisitor extends CircuitVisitor {
                 .append(this.getColor(node))
                 .append(" label=\"")
                 .append(node.getIdString())
-                .append(isMultiset(node))
                 .append(annotations(node))
                 .append(" ")
                 .append(shorten(node.operation))
@@ -298,7 +277,6 @@ public class ToDotNodesVisitor extends CircuitVisitor {
                 .append(this.getColor(node))
                 .append(" label=\"")
                 .append(node.getIdString())
-                .append(isMultiset(node))
                 .append(annotations(node))
                 .append(" ")
                 .append(shorten(node.operation))
@@ -376,6 +354,22 @@ public class ToDotNodesVisitor extends CircuitVisitor {
         return VisitDecision.STOP;
     }
 
+    /** Port 0, spine, holds the changes of the step folded into one spine; port 1, changes, is a
+     * snapshot of that spine. */
+    @Override
+    public VisitDecision preorder(DBSPAccumulatorOperator node) {
+        this.stream.append(node.getNodeName(false))
+                .append(" [ shape=record")
+                .append(" label=\"<pN>")
+                .append(node.getIdString())
+                .append(" ")
+                .append(DBSPAccumulatorOperator.OPERATION)
+                .append(annotations(node))
+                .append("|<p0> spine|<p1> changes\" ]")
+                .newline();
+        return VisitDecision.STOP;
+    }
+
     @Override
     public VisitDecision preorder(DBSPWaterlineOperator node) {
         this.stream.append(node.getNodeName(false))
@@ -383,7 +377,6 @@ public class ToDotNodesVisitor extends CircuitVisitor {
                 .append(this.getColor(node))
                 .append(" label=\"")
                 .append(node.getIdString())
-                .append(isMultiset(node))
                 .append(annotations(node))
                 .append(" ")
                 .append(shorten(node.operation))

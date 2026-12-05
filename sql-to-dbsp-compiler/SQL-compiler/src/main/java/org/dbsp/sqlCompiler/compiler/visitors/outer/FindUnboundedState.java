@@ -12,15 +12,16 @@ import org.apache.calcite.rel.core.Window;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.ICircuit;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
+import org.dbsp.sqlCompiler.circuit.annotation.NullsFirstPreventsGC;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessRetainKeysOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperatorBase;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPBinaryDistinctOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPBinaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIncrementalConstantOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPrimitiveAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
@@ -31,6 +32,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLagOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLagWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinOperator;
@@ -46,6 +48,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPUnaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPUpsertFeedbackOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewDeclarationOperator;
@@ -84,9 +87,11 @@ import java.util.Set;
  *
  * <p>The analysis computes two properties:
  * <ul>
- * <li>"bounded", a property of streams: the integral of
- * the stream is bounded.</li>
- * <li>"bounded state", a property of operators.  An operator may internally
+ * <li>"bounded", a property of streams: the integral of the stream is bounded by its data.
+ * A GC operator does not make a stream bounded: it prunes the integral that the operator
+ * reading the stream keeps, while the stream itself can still accumulate without bound.</li>
+ * <li>"bounded state", a property of operators: every integral the operator keeps is bounded,
+ * because its stream is bounded or because a GC operator prunes it.  An operator may internally
  * contain multiple integrators.</li>
  * </ul>
  * Note that a join of a bounded stream with an unbounded table over a key of the
@@ -114,9 +119,11 @@ public class FindUnboundedState extends Passes {
      */
     public record UnboundedOperator(DBSPOperator operator, ICircuit circuit, List<Integer> unboundedInputs) { }
 
-    /** Streams whose integral is bounded */
+    /** Streams whose integral is bounded by their data; a GC operator never adds a stream */
     final Set<OutputPort> bounded = new HashSet<>();
-    /** Streams whose trace is pruned by a GC operator */
+    /** Streams whose integral, kept by the operators that read the stream, a GC operator prunes.
+     * A noop makes a new stream: a GC operator of its input does not prune the integral of its
+     * output. */
     final Set<OutputPort> gcedStreams = new HashSet<>();
     /** Operators whose state may grow without bound */
     public final List<UnboundedOperator> unbounded = new ArrayList<>();
@@ -131,7 +138,7 @@ public class FindUnboundedState extends Passes {
         this.add(new FindGCedStreams(compiler));
         this.keys = new LosslessCastKeyAnalysis(compiler);
         this.add(this.keys);
-        FindBounded findBounded = new FindBounded(compiler);
+        FindBoundedIntegrals findBounded = new FindBoundedIntegrals(compiler);
         this.add(findBounded);
         // Second run for recursive circuits
         this.add(findBounded);
@@ -150,12 +157,17 @@ public class FindUnboundedState extends Passes {
         return super.apply(circuit);
     }
 
-    /** True if the integral of the stream is bounded */
+    /** True if the integral of the stream is bounded by its data */
     boolean isBounded(OutputPort port) {
         // A waterline stream carries one scalar per step, whichever operator computes it,
         // so integrating it keeps a single value.
-        return port.kind() == StreamKind.WATERLINE
-                || this.bounded.contains(port) || this.gcedStreams.contains(port);
+        return port.kind() == StreamKind.WATERLINE || this.bounded.contains(port);
+    }
+
+    /** True if the integral of the stream, kept by the operator that reads the stream, is bounded:
+     * the stream is bounded, or a GC operator prunes the integral */
+    boolean isIntegralBounded(OutputPort port) {
+        return this.isBounded(port) || this.gcedStreams.contains(port);
     }
 
     /** True if some output stream of the operator has its stream pruned by a GC operator */
@@ -171,6 +183,7 @@ public class FindUnboundedState extends Passes {
         if (operator.is(ILinear.class))
             return !operator.is(DBSPIntegrateOperator.class);
         return operator.is(INonLinearAggregate.class)
+                || operator.is(ILinearAggregate.class)
                 || operator.is(DBSPDistinctOperator.class)
                 || operator.is(DBSPStreamDistinctOperator.class)
                 || operator.is(DBSPBinaryDistinctOperator.class)
@@ -281,13 +294,15 @@ public class FindUnboundedState extends Passes {
         @Override
         public void postorder(DBSPOperator node) {
             if (node.is(IGCOperator.class))
-                FindUnboundedState.this.gcedStreams.add(node.to(DBSPBinaryOperator.class).left());
+                FindUnboundedState.this.gcedStreams.add(node.to(IGCOperator.class).data());
         }
     }
 
-    /** Compute the "bounded" stream property. */
-    class FindBounded extends CircuitVisitor {
-        FindBounded(DBSPCompiler compiler) {
+    /** Find the streams whose integral is bounded by their data.  An operator whose state a GC
+     * operator bounds can still produce a stream that accumulates without bound: an aggregate
+     * pruned by a waterline keeps few groups, but its output has a row for every group. */
+    class FindBoundedIntegrals extends CircuitVisitor {
+        FindBoundedIntegrals(DBSPCompiler compiler) {
             super(compiler);
         }
 
@@ -335,10 +350,16 @@ public class FindUnboundedState extends Passes {
             this.markBounded(node);
         }
 
-        /** Prunes its state and its output using its waterline input */
+        @Override
+        public void postorder(DBSPIncrementalConstantOperator node) {
+            this.markBounded(node);
+        }
+
+        /** A rolling aggregate produces one row per input row; the waterline prunes its state,
+         * not its output */
         @Override
         public void postorder(DBSPPartitionedRollingAggregateWithWaterlineOperator node) {
-            this.markBounded(node);
+            this.postorder((DBSPOperator) node);
         }
 
         /** A table is bounded when its declaration says so; the NOW system table holds one row */
@@ -571,6 +592,13 @@ public class FindUnboundedState extends Passes {
                 super.postorder(node);
         }
 
+        /** The waterline prunes the traces of the operator, as a GC operator would */
+        @Override
+        public void postorder(DBSPLagWithWaterlineOperator node) {
+            if (this.insideRecursive())
+                super.postorder(node);
+        }
+
         @Override
         public void postorder(DBSPWindowOperator node) {
             if (node.lowerUnbounded || this.insideRecursive())
@@ -582,6 +610,34 @@ public class FindUnboundedState extends Passes {
             FindUnboundedState.this.unbounded.add(ub);
         }
 
+        /** The runtime LAG, top-k, rank and row-number operators keep their input and their output
+         * in traces of their own, which no GC operator reaches, so the state of such an operator
+         * is bounded only when its input is bounded. */
+        void ownTraces(DBSPUnaryOperator node) {
+            if (!FindUnboundedState.this.isBounded(node.input()))
+                this.markUnbounded(node, List.of(0));
+        }
+
+        @Override
+        public void postorder(DBSPLagOperator node) {
+            this.ownTraces(node);
+        }
+
+        @Override
+        public void postorder(DBSPIndexedTopKOperator node) {
+            this.ownTraces(node);
+        }
+
+        @Override
+        public void postorder(DBSPRankOperator node) {
+            this.ownTraces(node);
+        }
+
+        @Override
+        public void postorder(DBSPRowNumberOperator node) {
+            this.ownTraces(node);
+        }
+
         @Override
         public void postorder(DBSPOperator node) {
             if (!node.is(IStateful.class))
@@ -591,13 +647,13 @@ public class FindUnboundedState extends Passes {
                 return;
             List<Integer> unbounded = new ArrayList<>();
             for (int input = 0; input < node.inputs.size(); input++) {
-                if (!FindUnboundedState.this.isBounded(node.inputs.get(input)))
+                if (!FindUnboundedState.this.isIntegralBounded(node.inputs.get(input)))
                     unbounded.add(input);
             }
             if (node.inputs.isEmpty()) {
                 // A stateful input operator stores the table; the table is bounded
                 // only when the declaration promises a bounded size
-                if (!FindUnboundedState.this.isBounded(node.getOutput(0)))
+                if (!FindUnboundedState.this.isIntegralBounded(node.getOutput(0)))
                     this.markUnbounded(node, unbounded);
                 return;
             }
@@ -661,7 +717,8 @@ public class FindUnboundedState extends Passes {
                     || operator.is(DBSPPartitionedRollingAggregateWithWaterlineOperator.class)
                     || operator.is(DBSPRankOperator.class)
                     || operator.is(DBSPRowNumberOperator.class)
-                    || operator.is(DBSPLagOperator.class))
+                    || operator.is(DBSPLagOperator.class)
+                    || operator.is(DBSPLagWithWaterlineOperator.class))
                 return "a window function";
             if (operator.is(ILinearAggregate.class)
                     || operator.is(INonLinearAggregate.class)
@@ -737,6 +794,9 @@ public class FindUnboundedState extends Passes {
                 String where = view == null ? "" :
                         " in the code implementing view " + view.view().singleQuote();
                 message = "The state of " + sqlName(operator) + where + " may grow without bound";
+                if (operator.hasAnnotation(NullsFirstPreventsGC.class))
+                    message += ", because the first ORDER BY column is nullable and NULL values sort first; " +
+                            "with NULLS LAST or a NOT NULL column the state is bounded";
             }
             return position.isValid() ? message : message + "; " + internalDescription(ub);
         }

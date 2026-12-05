@@ -174,7 +174,8 @@ public class Utilities {
     }
 
     /** Escape special characters in a string.
-     * @param unicodeBraces If true write Unicode characters as \\u{}, otherwise just \\u */
+     * @param unicodeBraces If true write each Unicode character as one Rust \\u{} escape,
+     *                      otherwise write each UTF-16 code unit as one JSON \\u escape */
     public static String escape(String value, boolean unicodeBraces) {
         StringBuilder builder = new StringBuilder();
         final int length = value.length();
@@ -188,28 +189,14 @@ public class Utilities {
             else if (c == '\n' ) builder.append("\\n");
             else if (c == '\t' ) builder.append("\\t");
             else if (c < 32 || c >= 127) {
-                builder.append("\\u");
-                if (unicodeBraces)
-                    builder.append("{");
-                builder.append(String.format("%04x", c));
-                if (unicodeBraces)
-                    builder.append("}");
+                if (unicodeBraces) {
+                    builder.append(String.format("\\u{%04x}", c));
+                } else {
+                    // JSON writes a character above U+FFFF as a surrogate pair
+                    for (char unit: Character.toChars(c))
+                        builder.append(String.format("\\u%04x", (int) unit));
+                }
             } else
-                builder.append((char)c);
-            offset += Character.charCount(c);
-        }
-        return builder.toString();
-    }
-
-    /** Escape special characters in a string. */
-    public static String escapeDoubleQuotes(String value) {
-        StringBuilder builder = new StringBuilder();
-        final int length = value.length();
-        for (int offset = 0; offset < length; ) {
-            final int c = value.codePointAt(offset);
-            if (c == '\"' )
-                builder.append("\\\"");
-            else
                 builder.append((char)c);
             offset += Character.charCount(c);
         }
@@ -259,6 +246,30 @@ public class Utilities {
          return "\"" + escape(value, unicodeBraces) + "\"";
     }
 
+    /** Rust raw string literal for value.  The # delimiter is longer than every
+     * run of # that follows a quote in value, so value cannot end the literal.
+     * Returns an escaped literal when a raw string cannot hold value. */
+    public static String rustRawString(String value) {
+        // Rust allows at most 255 # and no bare CR in a raw string
+        final int maxHashes = 255;
+        String hashes = "#";
+        while (hashes.length() <= maxHashes && value.contains("\"" + hashes))
+            hashes += "#";
+        if (hashes.length() > maxHashes || value.indexOf('\r') >= 0)
+            return doubleQuote(value, true);
+        return "r" + hashes + "\"" + value + "\"" + hashes;
+    }
+
+    /** Jackson quotes a bad token in full, and the token can be an inline credential */
+    static String withoutRejectedToken(String message) {
+        final String prefix = "Unrecognized token '";
+        final String suffix = "': was expecting";
+        int end = message.lastIndexOf(suffix);
+        if (!message.startsWith(prefix) || end < prefix.length())
+            return message;
+        return "Unrecognized token: was expecting" + message.substring(end + suffix.length());
+    }
+
     /** Parse and validate a JSON text string, returning either the parsed object or an error to show to the user */
     public static Result<JsonNode> validateJson(String body) {
         try {
@@ -273,13 +284,13 @@ public class Utilities {
                 int errorLineIdx = location.getLineNr() - 1; // getLineNr() is 1-based
                 if (errorLineIdx < 0 || errorLineIdx >= lines.length) {
                     // Check if the position is within the document.
-                    return Result.err(new ErrorWithPosition(e.getMessage(), SourcePositionRange.INVALID));
+                    return Result.err(new ErrorWithPosition(withoutRejectedToken(e.getMessage()), SourcePositionRange.INVALID));
                 }
 
                 SourcePosition pos = new SourcePosition(location);
-                return Result.err(new ErrorWithPosition(e.getOriginalMessage(), pos.asRange()));
+                return Result.err(new ErrorWithPosition(withoutRejectedToken(e.getOriginalMessage()), pos.asRange()));
             } else {
-                return Result.err(new ErrorWithPosition(e.getMessage(), SourcePositionRange.INVALID));
+                return Result.err(new ErrorWithPosition(withoutRejectedToken(e.getMessage()), SourcePositionRange.INVALID));
             }
         }
     }
@@ -475,7 +486,7 @@ public class Utilities {
     }
 
     /** Number of cargo jobs to use when testing locally */
-    static final int LOCAL_CARGO_JOBS = 6;
+    static final int LOCAL_CARGO_JOBS = 8;
 
     static final HashMap<String, String> STACK = new HashMap<>() {{ put("RUST_MIN_STACK", "8388608"); }};
 
@@ -562,8 +573,22 @@ public class Utilities {
         return data.get(data.size() - 1);
     }
 
+    /** Strict and reserved Rust keywords of editions 2021 and 2024, and '_'. */
+    private static final Set<String> RUST_RESERVED = Set.of(
+            "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn",
+            "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+            "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe",
+            "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do",
+            "final", "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try",
+            "gen", "_");
+
+    /** True if Rust does not accept the identifier as a name. */
+    public static boolean isRustReserved(String identifier) {
+        return RUST_RESERVED.contains(identifier);
+    }
+
     public static boolean isLegalRustIdentifier(String identifier) {
-        if (identifier.isEmpty())
+        if (identifier.isEmpty() || isRustReserved(identifier))
             return false;
         boolean first = true;
         final int length = identifier.length();
@@ -644,6 +669,20 @@ public class Utilities {
         return prop;
     }
 
+    /** True if {@code node} is present and is not the JSON {@code null}. */
+    public static boolean isNotNull(@Nullable JsonNode node) {
+        return node != null && !node.isNull();
+    }
+
+    /**
+     * True if both fields appear in a parsed document, even with a JSON {@code null}
+     * value.  Jackson reads an explicit {@code null} as a {@code NullNode} and leaves an
+     * absent field {@code null}, so the two are told apart.
+     */
+    public static boolean bothNonNull(@Nullable JsonNode first, @Nullable JsonNode second) {
+        return first != null && second != null;
+    }
+
     public static boolean getBooleanProperty(JsonNode node, String property) {
         JsonNode prop = Utilities.getProperty(node, property);
         return prop.asBoolean();
@@ -720,5 +759,23 @@ public class Utilities {
     /** Return the number of times 'pattern' occurs in 'string' (non-overlapping matches) */
     public static int countMatches(String string, String pattern) {
         return string.split(Pattern.quote(pattern), -1).length - 1;
+    }
+
+    /** The number of digits after the last period in {@code value}, or 0 if the characters
+     * after the period are not all digits. */
+    public static int fractionalDigits(String value) {
+        int period = value.lastIndexOf('.');
+        if (period < 0)
+            return 0;
+        String fraction = value.substring(period + 1);
+        if (fraction.isEmpty() || !fraction.chars().allMatch(Character::isDigit))
+            return 0;
+        return fraction.length();
+    }
+
+    /** True if the TIME or TIMESTAMP string {@code value} has a fraction of a second that is not zero */
+    public static boolean hasFraction(String value) {
+        int period = value.indexOf('.');
+        return period >= 0 && value.substring(period + 1).chars().anyMatch(c -> c != '0');
     }
 }

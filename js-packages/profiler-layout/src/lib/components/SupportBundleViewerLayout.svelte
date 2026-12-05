@@ -4,65 +4,95 @@
   import {
     isFindShortcut,
     PersistentContent,
+    PointerTooltip,
     SearchBar,
     type SearchDirection,
     SegmentedControl,
     Select,
+    statusCounterClass,
+    statusToneColors,
     type TabSpec,
     TabsPanel,
     usePersistentRect,
     useShortcut
   } from 'common-ui'
+  import {
+    countConnectorErrors,
+    type ConnectorMetrics,
+    type ConnectorStatus
+  } from 'common-ui/connectorMetrics'
+  import type { PipelineMonitorEvent } from 'common-ui/pipelineHealth'
   import { Pane, PaneGroup, PaneResizer } from 'paneforge'
-  import { measurementLabel } from 'profiler-lib'
   import type {
-    Dataflow,
-    JsonProfiles,
+    CircuitProfile,
+    DiagramTheme,
     MetricOption,
     NodeAttributes,
     ProfilerCallbacks,
     SourcePositionRange,
     WorkerOption
   } from 'profiler-lib'
-  import { type Snippet, untrack } from 'svelte'
+  import { MetricDescriptions } from 'profiler-lib'
+  import { createRawSnippet, type Snippet, untrack } from 'svelte'
   import type { TriageResults } from 'triage-types'
-  import type { GlobalMetrics } from '../functions/globalMetrics'
+  import { buildGlobalMetrics, type GlobalMetrics } from '../functions/globalMetrics'
   import { createLookupCoordinator, type SearchProgress } from '../functions/lookup'
+  import { levelMetrics, metricToSelect } from '../functions/metricLevel'
   import { type AnalysisView, isNodeView, metricsModeOf } from '../functions/metricsMode'
+  import type { SourceFile } from '../functions/processZipBundle'
   import { severityLabel, uniqueCategories, uniqueSeverities } from '../functions/triage'
+  import MetricSelect from './MetricSelect.svelte'
   import type { MetricsMode } from './MetricsView.svelte'
   import ProfilerDiagram from './ProfilerDiagram.svelte'
   import type { TooltipData } from './ProfilerTooltip.svelte'
   import ProfileTimestampSelector from './ProfileTimestampSelector.svelte'
   import ConfigTab from './tabs/ConfigTab.svelte'
+  import ConnectorsTab from './tabs/ConnectorsTab.svelte'
+  import HealthTab from './tabs/HealthTab.svelte'
   import IssuesTab from './tabs/IssuesTab.svelte'
   import LogsTab from './tabs/LogsTab.svelte'
   import MetricsTab, { type AnalysisTabProps } from './tabs/MetricsTab.svelte'
-  import SqlTab, { type SqlTabProps } from './tabs/SqlTab.svelte'
+  import SourceTab, { type SourceTabProps } from './tabs/SourceTab.svelte'
 
-  const TABS = ['Metrics', 'Logs', 'Config', 'Issues'] as const
+  const TABS = ['Metrics', 'Connectors', 'Health', 'Logs', 'Config', 'Issues'] as const
   type AnalysisTab = (typeof TABS)[number]
 
   interface Props {
-    /** Parsed circuit profile */
-    profileData?: JsonProfiles
-    dataflowData: Dataflow | undefined
-    programCode: string[] | undefined
+    /** The circuit profile to draw. It must not be a deep `$state` object, because reads through
+     *  its proxies make the diagram much slower on a large profile. */
+    profile?: CircuitProfile
+    /** The reason why `processProfileFiles` could not read the circuit profile of the bundle. The
+     *  header notice shows this reason on hover. */
+    profileError?: string
     logText?: string
     /** Cumulative pipeline-wide metrics from the bundle's `stats.json`; shown in the overview. */
     globalMetrics?: GlobalMetrics
+    /** Input and output connector statistics from the bundle's `stats.json`, grouped by table and
+     *  view, shown in the Connectors tab. Absent when the bundle has no connector statistics. */
+    connectorMetrics?: ConnectorMetrics
+    /** The `connectorMetrics` source. The Connectors tab reads the error lists of the connectors
+     *  from it. */
+    connectorStatus?: ConnectorStatus
     /** Pipeline runtime configuration from the bundle's `pipeline_config.json`; shown in the Config
      *  tab. Absent when the bundle carried no config. */
     runtimeConfig?: unknown
+    /** Pipeline monitor events from the bundle's `pipeline_events.json`, shown in the Health tab.
+     *  Absent when the bundle has no events file. The tab is disabled when this is absent or empty. */
+    pipelineEvents?: PipelineMonitorEvent[]
+    /** Pipeline source files from the bundle's `pipeline_config.json`, `program.sql` first. Each
+     *  file gets a tab in the code panel. */
+    sourceFiles?: SourceFile[]
     triageResults: TriageResults
+    /** Palette the circuit diagram is drawn with; follows the application theme */
+    theme?: DiagramTheme
     profileFiles: [Date, ZipItem[]][]
     selectedTimestamp: Date | null
     onSelectTimestamp: (timestamp: Date) => void
     sqlPanelFullHeight: boolean
     /** Snippet for the "Load profile" button and timestamp selector in graph-panel header */
     loadProfileControl?: Snippet
-    /** Optional slot for a richer SQL panel; receives current highlight ranges */
-    sqlPanel?: Snippet<[highlightRanges: SourcePositionRange[]]>
+    /** Snippet for controls at the right end of the graph-panel header */
+    headerEnd?: Snippet
     /** Ranges of the SQL that the selected node came from. Their `end` names the last character of
      *  the range, not the position after it. */
     onHighlightSourceRanges?: (ranges: SourcePositionRange[]) => void
@@ -72,27 +102,69 @@
   }
 
   let {
-    profileData,
-    dataflowData,
-    programCode,
+    profile,
+    profileError,
     logText,
     globalMetrics,
+    connectorMetrics,
+    connectorStatus,
     runtimeConfig,
+    pipelineEvents,
+    sourceFiles = [],
     triageResults,
+    theme = 'light',
     profileFiles,
     selectedTimestamp,
     onSelectTimestamp,
     sqlPanelFullHeight = $bindable(),
     loadProfileControl,
-    sqlPanel,
+    headerEnd,
     onHighlightSourceRanges,
     onRenderingChange
   }: Props = $props()
 
-  const hasProfile = $derived(profileData !== undefined)
+  const hasProfile = $derived(profile !== undefined)
+  // Without a profile, the Metrics tab can only show the global stats from `stats.json`.
+  const hasMetrics = $derived(hasProfile || buildGlobalMetrics(globalMetrics).length > 0)
+  // `processProfileFiles` also gives a tab to an empty `program.sql`, so a bundle has code only if
+  // a source file has text.
+  const hasSourceCode = $derived(sourceFiles.some((f) => f.code.trim() !== ''))
+  // An unreadable profile collapses the graph panel as a missing profile does. The header notice
+  // tells the two cases apart.
+  const profileGap = $derived(profileError ? 'an unreadable circuit profile' : 'no circuit profile')
+  // The header notice about the missing parts of the bundle. The first matching row gives the text.
+  const missingDataNotice = $derived(
+    [
+      {
+        matches: !hasProfile && !hasMetrics && !hasSourceCode,
+        text: `This bundle has ${profileGap} and no pipeline code, so the dataflow graph, metrics and code are unavailable.`
+      },
+      {
+        matches: !hasProfile && !hasSourceCode,
+        text: `This bundle has ${profileGap} and no pipeline code, so the dataflow graph and code are unavailable.`
+      },
+      {
+        matches: !hasProfile && !hasMetrics,
+        text: `This bundle has ${profileGap}, so the dataflow graph and metrics are unavailable.`
+      },
+      {
+        matches: !hasProfile,
+        text: `This bundle has ${profileGap}, so the dataflow graph is unavailable.`
+      },
+      {
+        matches: !hasSourceCode,
+        text: 'This bundle has no pipeline code, so the code panel is unavailable.'
+      }
+    ].find((row) => row.matches)?.text
+  )
+  const connectorErrorCount = $derived(
+    connectorMetrics ? countConnectorErrors(connectorMetrics) : 0
+  )
 
   const graphPaneDefaultSize = 55
   const graphPaneMinSize = 20
+  // In percent. This minimum keeps the resizers from hiding the code panel.
+  const codePaneMinSize = 15
   const belowGraphPaneDefaultSize = 100 - graphPaneDefaultSize
 
   let profilerDiagram: ProfilerDiagram | undefined = $state()
@@ -111,6 +183,8 @@
   let analysisView = $state<AnalysisView>('overview')
   const metricsMode = $derived<MetricsMode>(metricsModeOf(analysisView))
   let showAdvancedMetrics = $state(false)
+  // The metric selector lists only the metrics that the tables show.
+  const levelMetricOptions = $derived(levelMetrics(metrics, showAdvancedMetrics))
   let issueSeverityFilter = $state<'all' | 'error' | 'warning' | 'info'>('all')
   let issueCategoryFilter = $state<string>('all')
   const issueCategories = $derived(uniqueCategories(triageResults.results))
@@ -128,7 +202,8 @@
   let nodeSearchInput: HTMLInputElement | undefined = $state()
 
   // Ctrl/Cmd-F targets the "Search node" input while focused on the circuit diagram, otherwise the
-  // active tab's search. Inactive on Config (no in-tab search), so native find runs there.
+  // active tab's search. Inactive on Connectors, Health and Config (no in-tab search), so the
+  // browser's native find popup appears there.
   useShortcut(
     isFindShortcut,
     () => {
@@ -139,22 +214,24 @@
         searchBar?.activate()
       }
     },
-    () => currentTab !== 'Config'
+    () => currentTab !== 'Connectors' && currentTab !== 'Health' && currentTab !== 'Config'
   )
   let highlightRanges: SourcePositionRange[] = $state([])
 
-  // The graph panel's diagram is hoisted to a <PersistentContent> overlay so it survives the
-  // sqlPanelFullHeight layout toggle (which would otherwise unmount/remount the snippet's
-  // <ProfilerDiagram>, discarding the Visualizer's state). The graphPanel snippet renders a
-  // <PersistentPlaceholder> that mirrors its bounding rect onto this shared handle.
+  // The <ProfilerDiagram> is not rendered inside the graphPanel snippet. It is rendered once, at
+  // the root of this component, in a <PersistentContent> overlay with a fixed position. The overlay
+  // follows the position and size of an empty placeholder div in the graphPanel snippet. Thus the
+  // sqlPanelFullHeight layout toggle moves only the placeholder, and the diagram keeps the
+  // Visualizer's state. The placeholder div uses `diagramRect.placeholder` to report its bounding
+  // rect to this shared handle.
   const diagramRect = usePersistentRect()
 
-  // The whole SQL panel is hoisted the same way. The layout toggle swaps which {#if} branch
-  // renders the panel, and Svelte mounts the new branch before tearing down the old — so an
-  // inline SQL panel would briefly have two Monaco editors fighting over one model URI on every
-  // expand/collapse. Hoisting keeps a single editor instance (and a single, simply-disposed
-  // model) alive across the toggle; each layout branch only renders a placeholder.
-  const sqlPanelRect = usePersistentRect()
+  // The code panel is also rendered once in an overlay at the root, not inside the layout branches.
+  // The layout toggle swaps the {#if} branch that renders the panel, and Svelte mounts the new
+  // branch before it destroys the old branch. A panel inside each branch would then create a second
+  // Monaco model with the same URI, which Monaco rejects. Each layout branch renders only a
+  // placeholder.
+  const sourcePanelRect = usePersistentRect()
 
   const lookup = createLookupCoordinator()
 
@@ -188,7 +265,7 @@
       tooltipData = data.match({
         some: (topNodes) => ({
           genericTable: {
-            header: `Nodes with highest values for "${measurementLabel(selectedMetricId)}"`,
+            header: `Nodes with highest values for "${MetricDescriptions.label(selectedMetricId)}"`,
             columns: ['Node', 'Value', 'Operation'],
             rows: topNodes.map((n) => ({
               stub: { text: n.nodeId, onclick: () => profilerDiagram?.search(n.nodeId) },
@@ -201,7 +278,13 @@
     },
     onMetricsChanged: (newMetrics, newSelectedMetricId) => {
       metrics = newMetrics
-      selectedMetricId = newSelectedMetricId
+      // The diagram can call this callback in an effect. `untrack` keeps `showAdvancedMetrics`
+      // out of the dependencies of that effect.
+      const listed = levelMetrics(
+        newMetrics,
+        untrack(() => showAdvancedMetrics)
+      )
+      selectedMetricId = metricToSelect(newSelectedMetricId, listed)
     },
     displayMessage: (msg) => {
       message = msg.unwrapOr('')
@@ -214,7 +297,15 @@
     }
   }
 
-  /** Show the SQL the node was compiled from, selected and scrolled into view in the SQL panel.
+  /** Shows or hides the advanced metrics. If the metric selector does not list the selected metric
+   *  after the change, the function selects a listed metric. The selected metric is then always
+   *  listed, so the next toggle keeps the diagram metric. */
+  function setShowAdvancedMetrics(show: boolean) {
+    showAdvancedMetrics = show
+    selectedMetricId = metricToSelect(selectedMetricId, levelMetrics(metrics, show))
+  }
+
+  /** Show the SQL the node was compiled from, selected and scrolled into view in the code panel.
    *  A node compiled from no SQL selects nothing, so the two panels never show different nodes. */
   function highlightSource(nodeId: string) {
     // A region's double click expands it, so a single click is the only gesture left to reach
@@ -222,6 +313,9 @@
     // `CircuitProfile.getSourceRanges`), so the same call serves regions and operators alike.
     const ranges = profilerDiagram?.getProfile()?.getSourceRanges(nodeId) ?? []
     highlightRanges = ranges
+    if (ranges.length > 0) {
+      sourceCurrentTab = 'program.sql'
+    }
     onHighlightSourceRanges?.(ranges)
   }
 
@@ -237,7 +331,7 @@
   // that `showGlobalMetrics` triggers sees a non-node view and can't overwrite `lastNodeData`
   // with the overview payload.
   $effect(() => {
-    void profileData
+    void profile
     const diagram = profilerDiagram
     queueMicrotask(() => {
       analysisView = 'overview'
@@ -286,24 +380,47 @@
     lookupProgress = null
   })
 
-  // SQL panel tab state. Single-tab; bound state is required by TabsPanel.
-  let sqlCurrentTab = $state('SQL')
-  const sqlTabProps = $derived<SqlTabProps>({
-    sqlPanel,
-    code: programCode?.join('\n') ?? '',
-    highlightRanges
+  let sourceCurrentTab = $state('program.sql')
+  // The file of the selected tab. It is `undefined` when the bundle has no source files.
+  // It defaults to the first file of the bundle when the bundle does not have the selected file.
+  const currentFile = $derived(
+    sourceFiles.find((f) => f.name === sourceCurrentTab) ?? sourceFiles.at(0)
+  )
+  // All tabs share these props, so only the active tab can be mounted (`keepAlive: false`).
+  const sourceTabProps = $derived<SourceTabProps | undefined>(
+    currentFile && {
+      file: currentFile,
+      // Only the SQL program has node ranges to select.
+      highlightRanges: currentFile.name === 'program.sql' ? highlightRanges : []
+    }
+  )
+  const sourceTabs = $derived<TabSpec<SourceTabProps>[]>(
+    sourceFiles.map((file) => ({
+      id: file.name,
+      label: createRawSnippet(() => ({ render: () => `<span>${file.name}</span>` })),
+      panel: SourceTab,
+      keepAlive: false,
+      tabBarEnd: sourceTabBarEnd
+    }))
+  )
+  // Select the tab of the file that the panel shows, also when `currentFile` is a fallback.
+  $effect(() => {
+    if (currentFile) {
+      sourceCurrentTab = currentFile.name
+    }
   })
-  const sqlTabs = $derived<TabSpec<SqlTabProps>[]>([
-    { id: 'SQL', label: sqlLabel, panel: SqlTab, keepAlive: false, tabBarEnd: sqlTabBarEnd }
-  ])
 
-  // Analysis panel (Metrics / Logs / Issues) tab spec.
+  // Analysis panel (Metrics / Connectors / Health / Logs / Config / Issues) tab spec.
   const analysisTabProps = $derived<AnalysisTabProps>({
     metricsMode,
     tooltipData,
     rootNodeId: diagramRootNodeId,
     globalMetrics,
+    connectorMetrics,
+    connectorStatus,
     runtimeConfig,
+    pipelineEvents,
+    collectedAt: selectedTimestamp,
     showAdvancedMetrics,
     lookup,
     logText,
@@ -316,13 +433,34 @@
     {
       id: 'Metrics',
       label: metricsLabel,
+      title: 'Show the measurements of the pipeline, of the current node, or of the top nodes',
       panel: MetricsTab,
       keepAlive: true,
-      tabBarEnd: metricsTabBarEnd
+      tabBarEnd: metricsTabBarEnd,
+      disabled: !hasMetrics
+    },
+    {
+      id: 'Connectors',
+      label: connectorsLabel,
+      title: 'Show the statistics and errors of the input and output connectors',
+      panel: ConnectorsTab,
+      keepAlive: true,
+      // The tab stays visible, but is disabled when the bundle has no connector statistics.
+      disabled: connectorMetrics === undefined
+    },
+    {
+      id: 'Health',
+      label: healthLabel,
+      title: 'Show the history of the pipeline status: program, storage and deployment',
+      panel: HealthTab,
+      keepAlive: true,
+      // A pipeline with no monitor history gives an empty list. There is nothing to show then.
+      disabled: !pipelineEvents?.length
     },
     {
       id: 'Logs',
       label: logsLabel,
+      title: 'Show the pipeline log from the bundle',
       panel: LogsTab,
       keepAlive: true,
       tabBarEnd: commonTabBarEnd
@@ -330,6 +468,7 @@
     {
       id: 'Config',
       label: configLabel,
+      title: 'Show the pipeline configuration from the bundle',
       panel: ConfigTab,
       keepAlive: true,
       // No runtime config in the bundle → nothing to show, so the tab is present but unselectable.
@@ -338,11 +477,19 @@
     {
       id: 'Issues',
       label: issuesLabel,
+      title: 'Show the problems that the triage rules found in the bundle',
       panel: IssuesTab,
       keepAlive: true,
       tabBarEnd: issuesTabBarEnd
     }
   ])
+  // A disabled tab cannot stay selected. For example, the default Metrics tab is disabled for a
+  // bundle with no metrics.
+  $effect.pre(() => {
+    if (analysisTabs.find((t) => t.id === currentTab)?.disabled) {
+      currentTab = (analysisTabs.find((t) => !t.disabled)?.id as AnalysisTab) ?? currentTab
+    }
+  })
 </script>
 
 <!-- ── Graph panel (dataflow graph) ────────────────────────────────────────── -->
@@ -358,6 +505,9 @@
     <div class="flex flex-shrink-0 flex-wrap items-center gap-2 p-4">
       {@render loadProfileControl?.()}
       <ProfileTimestampSelector {profileFiles} {selectedTimestamp} {onSelectTimestamp} />
+      {#if missingDataNotice}
+        <p class="text-surface-800-200" title={profileError}>{missingDataNotice}</p>
+      {/if}
       {#if hasProfile}
         <div class="ml-auto">
           <input
@@ -376,10 +526,11 @@
             class="input h-6 w-36 text-sm"
           />
         </div>
-      {:else}
-        <p class="text-surface-800-200">
-          This bundle has no circuit profile, so the dataflow graph is unavailable.
-        </p>
+      {/if}
+      {#if headerEnd}
+        <div class="flex items-center {hasProfile ? '' : 'ml-auto'}">
+          {@render headerEnd()}
+        </div>
       {/if}
     </div>
     <!-- Diagram slot. The actual <ProfilerDiagram> is rendered once outside the layout-
@@ -395,42 +546,46 @@
             {error}
           </div>
         {/if}
-        {#if message}
-          <div
-            class="absolute left-2 top-2 z-10 rounded bg-white/90 px-2 py-1 font-mono text-sm shadow"
-          >
-            {message}
-          </div>
-        {/if}
       </div>
     {/if}
   </div>
 {/snippet}
 
-<!-- ── SQL panel label, tab-bar-end, and tab spec ───────────────────────── -->
-{#snippet sqlLabel()}
-  <span class="">program.sql</span>
-{/snippet}
-
-{#snippet sqlTabBarEnd()}
+<!-- ── Code panel tab-bar-end ──────────────────────────────────────────────── -->
+{#snippet sourceTabBarEnd()}
   <button
-    class="btn-icon ml-auto text-[20px] hover:preset-tonal-surface fd {sqlPanelFullHeight
+    class="btn-icon ml-auto text-[20px] fd {sqlPanelFullHeight
       ? 'fd-layout-panel-top'
       : 'fd-layout-panel-left'}"
-    title={sqlPanelFullHeight ? 'Collapse SQL panel' : 'Expand SQL panel to full height'}
+    title={sqlPanelFullHeight ? 'Collapse code panel' : 'Expand code panel to full height'}
     onclick={() => (sqlPanelFullHeight = !sqlPanelFullHeight)}
-    aria-label={sqlPanelFullHeight ? 'Collapse SQL panel' : 'Expand SQL panel'}
+    aria-label={sqlPanelFullHeight ? 'Collapse code panel' : 'Expand code panel'}
   ></button>
 {/snippet}
 
 <!-- ── Analysis panel labels and tab-bar-end snippets ────────────────────────── -->
 {#snippet metricsLabel()}Metrics{/snippet}
+{#snippet connectorsLabel()}
+  Connectors
+  {#if connectorErrorCount > 0}
+    <span
+      class="ml-1 {statusCounterClass} {statusToneColors.error.chip}"
+      title="Total parse, encode and transport errors of all the connectors"
+    >
+      {connectorErrorCount}
+    </span>
+  {/if}
+{/snippet}
+{#snippet healthLabel()}Health{/snippet}
 {#snippet logsLabel()}Logs{/snippet}
 {#snippet configLabel()}Config{/snippet}
 {#snippet issuesLabel()}
   Issues &amp; Suggestions
   {#if triageResults.results.length > 0}
-    <span class="ml-1 inline-block min-w-5 rounded px-1 font-medium preset-filled-warning-200-800">
+    <span
+      class="ml-1 inline-block min-w-5 rounded px-1 font-medium preset-filled-warning-200-800"
+      title="Number of issues and suggestions that the triage rules found"
+    >
       {triageResults.results.length}
     </span>
   {/if}
@@ -438,16 +593,13 @@
 
 {#snippet commonTabBarEnd()}
   <div class="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
-    {#if metrics.length > 0}
-      <Select
+    {#if levelMetricOptions.length > 0}
+      <MetricSelect
         bind:value={selectedMetricId}
-        class="px-2 w-42"
+        metrics={levelMetricOptions}
+        class="w-42"
         title="Select metric"
-      >
-        {#each metrics as metric (metric.id)}
-          <option class="text-base" value={metric.id}>{metric.label}</option>
-        {/each}
-      </Select>
+      />
     {/if}
     <SearchBar
       bind:this={searchBar}
@@ -498,37 +650,56 @@
     value={metricsMode}
     onValueChange={setMetricsMode}
     items={[
-      { value: 'overview', label: 'Overview' },
-      { value: 'node', label: 'Node', disabled: !lastNodeData },
-      { value: 'top-nodes', label: 'Top nodes', disabled: !hasProfile }
+      {
+        value: 'overview',
+        label: 'Overview',
+        title: 'Show the global statistics of the pipeline and the totals of all nodes'
+      },
+      {
+        value: 'node',
+        label: 'Node',
+        title: 'Show the measurements of the current node',
+        disabled: !lastNodeData
+      },
+      {
+        value: 'top-nodes',
+        label: 'Top nodes',
+        title: 'Show the nodes with the highest values of the current metric',
+        disabled: !hasProfile
+      }
     ]}
     class="px-2"
   />
-  {#if metricsMode !== 'top-nodes'}
-    <label class="flex h-6 cursor-pointer items-center gap-2 text-sm">
-      <Switch
-        name="showAdvancedMetrics"
-        checked={showAdvancedMetrics}
-        onCheckedChange={(e) => (showAdvancedMetrics = e.checked)}
-      >
-        <Switch.Control class="h-5 w-9">
-          <Switch.Thumb />
-        </Switch.Control>
-        <Switch.HiddenInput />
-      </Switch>
-      Show advanced
-    </label>
-  {/if}
+  <!-- Also in Top nodes: the switch picks the metrics that the metric selector lists. -->
+  <label
+    class="flex h-6 cursor-pointer items-center gap-2 text-sm"
+    title="Show all the metrics. When off, show only the operator runtime, input record count, storage size and memory size."
+  >
+    <Switch
+      name="showAdvancedMetrics"
+      checked={showAdvancedMetrics}
+      onCheckedChange={(e) => setShowAdvancedMetrics(e.checked)}
+    >
+      <Switch.Control class="h-5 w-9">
+        <Switch.Thumb />
+      </Switch.Control>
+      <Switch.HiddenInput />
+    </Switch>
+    Show advanced
+  </label>
   {@render commonTabBarEnd()}
 {/snippet}
 
-<!-- ── SQL panel (SQL code view via TabsPanel) ──────────────────────────── -->
-{#snippet sqlCodePanel()}
-  <TabsPanel
-    tabs={sqlTabs}
-    bind:currentTab={sqlCurrentTab}
-    tabProps={sqlTabProps}
-  />
+<!-- ── Code panel (source files via TabsPanel) ───────────────────────────── -->
+{#snippet sourcePanel()}
+  {#if sourceTabProps}
+    <TabsPanel
+      tabs={sourceTabs}
+      bind:currentTab={sourceCurrentTab}
+      tabProps={sourceTabProps}
+      tabLabelVariant="file"
+    />
+  {/if}
 {/snippet}
 
 <!-- ── Analysis panel (tabbed analysis via TabsPanel) ────────────────────────── -->
@@ -538,12 +709,13 @@
     bind:currentTab
     tabProps={analysisTabProps}
     tabLabelVariant="segment"
-    headerClass="pt-1 pb-2.5"
+    headerClass="p-2 bg-toolbar"
   />
 {/snippet}
 
-<!-- ══ Layout: normal (graph top, SQL + tabs bottom) ══════════════════════ -->
-{#if !sqlPanelFullHeight}
+<!-- ══ Layout: normal (graph top, SQL + tabs bottom) ══════════════════════
+     A bundle without code also uses this layout when sqlPanelFullHeight is set. -->
+{#if !sqlPanelFullHeight || !hasSourceCode}
   <PaneGroup direction="vertical" class="!overflow-visible h-full">
     {#if hasProfile}
       <Pane
@@ -561,22 +733,26 @@
       </div>
     {/if}
     <Pane order={2} defaultSize={belowGraphPaneDefaultSize} minSize={15} class="!overflow-visible">
-      <PaneGroup direction="horizontal" class="!overflow-visible h-full">
-        <Pane defaultSize={50} minSize={0} class="!overflow-visible">
-          <div use:sqlPanelRect.placeholder class="h-full"></div>
-        </Pane>
-        <PaneResizer class="pane-divider-vertical mx-1.5" />
-        <Pane minSize={20} class="!overflow-visible">
-          {@render analysisPanel()}
-        </Pane>
-      </PaneGroup>
+      {#if hasSourceCode}
+        <PaneGroup direction="horizontal" class="!overflow-visible h-full">
+          <Pane defaultSize={50} minSize={codePaneMinSize} class="!overflow-visible">
+            <div use:sourcePanelRect.placeholder class="h-full"></div>
+          </Pane>
+          <PaneResizer class="pane-divider-vertical mx-1.5" />
+          <Pane minSize={20} class="!overflow-visible">
+            {@render analysisPanel()}
+          </Pane>
+        </PaneGroup>
+      {:else}
+        {@render analysisPanel()}
+      {/if}
     </Pane>
   </PaneGroup>
 {:else}
   <!-- ══ Layout: SQL full-height (SQL left, graph + tabs right) ═══════════ -->
   <PaneGroup direction="horizontal" class="!overflow-visible h-full">
-    <Pane defaultSize={40} minSize={15} class="!overflow-visible">
-      <div use:sqlPanelRect.placeholder class="h-full"></div>
+    <Pane defaultSize={40} minSize={codePaneMinSize} class="!overflow-visible">
+      <div use:sourcePanelRect.placeholder class="h-full"></div>
     </Pane>
     <PaneResizer class="pane-divider-vertical mx-1.5" />
     <Pane minSize={20} class="!overflow-visible">
@@ -607,22 +783,30 @@
 <!-- Persistent ProfilerDiagram overlay. Always mounted at root, sized to mirror the
      <PersistentPlaceholder> in graphPanel. Surviving the layout toggle (and any other
      conditional re-render of graphPanel) is what keeps the Visualizer's internal state intact
-     instead of being torn down and re-created from `profileData` each time. -->
-{#if profileData}
+     instead of being torn down and re-created from `profile` each time. -->
+{#if profile}
   <PersistentContent persistent={diagramRect} class="overflow-hidden bg-white-dark">
     <ProfilerDiagram
       bind:this={profilerDiagram}
-      {profileData}
-      {dataflowData}
-      {programCode}
+      {profile}
       {callbacks}
+      {theme}
     />
   </PersistentContent>
 {/if}
 
-<!-- Persistent SQL panel overlay. Hoisted out of the layout branches for the same reason as the
-     diagram: rendered once, it mirrors the placeholder in whichever {#if} branch is active, so the
-     Monaco editor and its model are created once and survive the sqlPanelFullHeight toggle. -->
-<PersistentContent persistent={sqlPanelRect} class="overflow-visible">
-  {@render sqlCodePanel()}
-</PersistentContent>
+<!-- The progress message ("Computing layout...") next to the pointer, where the user looks. -->
+<PointerTooltip
+  show={message !== ''}
+  class="rounded preset-filled-error-500 px-2 py-1 font-mono text-sm shadow"
+>
+  {message}
+</PointerTooltip>
+
+<!-- Persistent code panel overlay. It renders once and follows the placeholder of the active {#if}
+     branch, so the Monaco editor survives the sqlPanelFullHeight toggle. -->
+{#if hasSourceCode}
+  <PersistentContent persistent={sourcePanelRect} class="overflow-visible">
+    {@render sourcePanel()}
+  </PersistentContent>
+{/if}

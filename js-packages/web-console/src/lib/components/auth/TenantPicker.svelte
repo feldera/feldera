@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { switchTenant } from '$lib/compositions/switchTenant'
-  import { takeRedirectTarget } from '$lib/services/redirectTarget'
-  import type { TenantMembership } from '$lib/types/auth'
+  import { switchTenant } from '#lib/compositions/switchTenant.ts'
+  import { takeRedirectTarget } from '#lib/services/redirectTarget.ts'
+  import type { TenantMembership } from '#lib/types/auth.ts'
 
   const { memberships }: { memberships: TenantMembership[] } = $props()
 
@@ -33,7 +33,7 @@
       <div class="flex flex-col gap-2">
         {#each memberships as membership (membership.tenantId)}
           <button
-            class="btn flex justify-between preset-outlined-surface-200-800 hover:preset-tonal-surface"
+            class="btn flex justify-between preset-outlined-surface-200-800"
             disabled={selecting}
             onclick={() => select(membership)}
           >

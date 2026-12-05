@@ -1,32 +1,36 @@
 <script lang="ts">
   import { Progress } from '@skeletonlabs/skeleton-svelte'
+  import { partition } from 'common-lib/array'
+  import { ceilToHour, dateMax } from 'common-lib/date'
+  import {
+    Drawer,
+    EventLogList,
+    HealthEventList,
+    StatusTimeline,
+    type TimelineGroup
+  } from 'common-ui'
   import { match } from 'ts-pattern'
-  import EventLogList from '$lib/components/health/EventLogList.svelte'
-  import HealthEventList from '$lib/components/health/HealthEventList.svelte'
-  import StatusTimeline, { type TimelineGroup } from '$lib/components/health/StatusTimeline.svelte'
-  import AppHeader from '$lib/components/layout/AppHeader.svelte'
-  import Drawer from '$lib/components/layout/Drawer.svelte'
-  import NavigationExtras from '$lib/components/layout/NavigationExtras.svelte'
-  import PipelineBreadcrumbs from '$lib/components/layout/PipelineBreadcrumbs.svelte'
-  import BookADemo from '$lib/components/other/BookADemo.svelte'
-  import CreatePipelineButton from '$lib/components/pipelines/CreatePipelineButton.svelte'
-  import WarningBanner from '$lib/components/pipelines/editor/WarningBanner.svelte'
-  import { useClusterHealth } from '$lib/compositions/health/useClusterHealth.svelte'
-  import { useAdaptiveDrawer } from '$lib/compositions/layout/useAdaptiveDrawer.svelte'
-  import { ServerDate } from '$lib/compositions/serverTime'
-  import { useIsEnterprise } from '$lib/compositions/useEdition.svelte'
-  import { usePipelineManager } from '$lib/compositions/usePipelineManager.svelte'
-  import { partition } from '$lib/functions/common/array'
-  import { ceilToHour, dateMax } from '$lib/functions/common/date'
+  import AppHeader from '#lib/components/layout/AppHeader.svelte'
+  import NavigationExtras from '#lib/components/layout/NavigationExtras.svelte'
+  import PipelineBreadcrumbs from '#lib/components/layout/PipelineBreadcrumbs.svelte'
+  import BookADemo from '#lib/components/other/BookADemo.svelte'
+  import CreatePipelineButton from '#lib/components/pipelines/CreatePipelineButton.svelte'
+  import WarningBanner from '#lib/components/pipelines/editor/WarningBanner.svelte'
+  import { useElapsedTime } from '#lib/compositions/common/useElapsedTime.ts'
+  import { useClusterHealth } from '#lib/compositions/health/useClusterHealth.svelte.ts'
+  import { useAdaptiveDrawer } from '#lib/compositions/layout/useAdaptiveDrawer.svelte.ts'
+  import { ServerDate } from '#lib/compositions/serverTime.ts'
+  import { useIsEnterprise } from '#lib/compositions/useEdition.svelte.ts'
+  import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
   import {
     type ClusterBucket,
     type ClusterEventType,
     groupHealthEvents,
     staleMonitoringMessage,
     unpackCombinedEvent
-  } from '$lib/functions/pipelines/health'
-  import { resolve } from '$lib/functions/svelte'
-  import type { ClusterMonitorEventSelectedInfo } from '$lib/services/manager'
+  } from '#lib/functions/pipelines/health.ts'
+  import { resolve } from '#lib/functions/svelte.ts'
+  import type { ClusterMonitorEventSelectedInfo } from '#lib/services/manager/index.ts'
 
   type EventTag = 'api' | 'compiler' | 'runner'
 
@@ -66,6 +70,7 @@
     clusterHealth.current?.stale ? clusterHealth.current.recordedAt : null
   )
   const isEnterprise = useIsEnterprise()
+  const { formatUpdatedAgo } = useElapsedTime()
 
   const healthWindowHours = 72
 
@@ -87,31 +92,6 @@
     const [unresolved, previous] = partition(groupedClusterEvents, (es) => es.active)
     return { unresolved, previous }
   })
-
-  const clusterStatus = (type: ClusterEventType) =>
-    match(type)
-      .with('major_issue', () => ({
-        iconClass: 'fd fd-circle-x text-error-500',
-        statusColor: 'bg-red-500',
-        severity: 3,
-        barColor: (h: boolean) => (h ? 'fill-red-600' : 'fill-red-500'),
-        statusStyle: { bg: 'bg-red-500', text: 'text-red-500', label: 'Major Issue' }
-      }))
-      .with('unhealthy', () => ({
-        iconClass: 'fd fd-triangle-alert text-warning-500',
-        statusColor: 'bg-yellow-500',
-        severity: 2,
-        barColor: (h: boolean) => (h ? 'fill-yellow-600' : 'fill-yellow-500'),
-        statusStyle: { bg: 'bg-yellow-500', text: 'text-yellow-500', label: 'Service degradation' }
-      }))
-      .with('healthy', () => ({
-        iconClass: 'fd fd-circle-check-big text-success-500',
-        statusColor: 'bg-green-500',
-        severity: 0,
-        barColor: (h: boolean) => (h ? 'fill-green-600' : 'fill-green-500'),
-        statusStyle: { bg: 'bg-green-500', text: 'text-green-500', label: 'Operational' }
-      }))
-      .exhaustive()
 
   $effect(() => {
     refreshEvents()
@@ -251,6 +231,10 @@
   }
 </script>
 
+<svelte:head>
+  <title>Health | Feldera</title>
+</svelte:head>
+
 <AppHeader>
   {#snippet afterStart()}
     <PipelineBreadcrumbs {breadcrumbs}></PipelineBreadcrumbs>
@@ -259,7 +243,7 @@
     {#if drawer.isMobileDrawer}
       <button
         onclick={() => (drawer.value = !drawer.value)}
-        class="fd fd-book-open btn-icon flex preset-tonal-surface text-[20px]"
+        class="fd fd-book-open btn-icon flex preset-tonal-surface text-[16px]"
         aria-label="Open the right navigation drawer"
       >
       </button>
@@ -299,7 +283,7 @@
               endAt={lastTimestamp(events)}
               unitDurationMs={60 * 60 * 1000}
               stale={!!staleSince}
-              updatedAt={clusterHealth.current?.recordedAt}
+              updatedText={formatUpdatedAgo(clusterHealth.current?.recordedAt)}
               class="flex flex-col gap-2"
               onBarClick={(group) => handleBarClick(tag as EventTag, group)}
               legend={i === 2
@@ -308,16 +292,13 @@
               selectedBars={selectedEventTimestamp?.tag === tag
                 ? { from: selectedEventTimestamp.from, to: selectedEventTimestamp.to }
                 : null}
-              getSeverity={(type) => clusterStatus(type).severity}
-              getBarColor={(type, h) => clusterStatus(type).barColor(h)}
-              getStatusStyle={(type) => clusterStatus(type).statusStyle}
             ></StatusTimeline>
           {/each}
         </div>
         {#if !events}
           <Progress class="h-1" value={null} max={100}>
             <Progress.Track>
-              <Progress.Range class="bg-primary-500" />
+              <Progress.Range class="bg-secondary-500" />
             </Progress.Track>
           </Progress>
         {/if}
@@ -327,7 +308,6 @@
           unresolvedEvents={splitClusterEvents.unresolved}
           onEventSelected={handleEventSelected}
           selectedEvents={selectedEventTimestamp}
-          getIconClass={(type) => clusterStatus(type).iconClass}
         >
           {#snippet noIssues()}
             {#if events}
@@ -344,7 +324,6 @@
         onClose={onCloseDrawer}
         onNavigatePrevious={canNavigatePrevious ? navigatePrevious : undefined}
         onNavigateNext={canNavigateNext ? navigateNext : undefined}
-        getStatusColor={(type) => clusterStatus(type).statusColor}
       ></HealthEventList>
     {/if}
   </Drawer>

@@ -10,6 +10,7 @@ use feldera_types::config::{
     ConnectorConfig, InputEndpointConfig, MultihostConfig, OutputEndpointConfig, PipelineConfig,
     PipelineConfigProgramInfo, ProgramIr, RuntimeConfig, TransportConfig,
 };
+use feldera_types::display_url::REDACTED;
 use feldera_types::program_schema::{
     ProgramSchemaPropertiesOnly, PropertyValue, SourcePosition, SqlIdentifier,
 };
@@ -127,21 +128,6 @@ impl Display for SqlCompilerMessage {
 }
 
 impl SqlCompilerMessage {
-    /// An error no span in the SQL explains: an unsupported combination of the program and
-    /// its configuration. Positions are zero, as they are for a connector-generation error.
-    pub(crate) fn without_position(error_type: &str, message: String) -> Self {
-        SqlCompilerMessage {
-            start_line_number: 0,
-            start_column: 0,
-            end_line_number: 0,
-            end_column: 0,
-            warning: false,
-            error_type: error_type.to_string(),
-            message,
-            snippet: None,
-        }
-    }
-
     pub(crate) fn new_from_connector_generation_error(error: ConnectorGenerationError) -> Self {
         let position = match error {
             ConnectorGenerationError::PropertyDoesNotExist { position, .. } => position,
@@ -249,20 +235,47 @@ impl SqlCompilationInfo {
             messages: vec![],
         }
     }
+}
 
-    /// A single error, shaped as the compiler would have reported it. For a refusal the
-    /// manager makes instead of invoking the compiler, so the user sees a program error
-    /// rather than a system error.
-    pub(crate) fn from_error(error_type: &str, message: String) -> Self {
-        Self {
-            exit_code: 1,
-            messages: vec![SqlCompilerMessage::without_position(error_type, message)],
-        }
+/// One rustc diagnostic (error or warning).
+#[derive(Debug, Deserialize, Serialize, Eq, PartialEq, ToSchema, Clone)]
+pub struct RustCompilerMessage {
+    pub(crate) file: Option<String>,
+    pub(crate) start_line_number: usize,
+    pub(crate) start_column: usize,
+    pub(crate) end_line_number: usize,
+    pub(crate) end_column: usize,
+    pub(crate) warning: bool,
+    pub(crate) error_type: String,
+    pub(crate) message: String,
+    pub(crate) rendered: Option<String>,
+}
+
+impl Display for RustCompilerMessage {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{error_type}: {message} (line {start_line_number}, column {start_column})",
+            error_type = self.error_type,
+            message = self.message,
+            start_line_number = self.start_line_number,
+            start_column = self.start_column
+        )
     }
 }
 
+/// Why a pipeline with Rust UDFs is refused when the instance does not allow them.
+pub const RUST_UDFS_NOT_ALLOWED: &str = "Rust UDFs are not allowed on this Feldera instance. \
+    Remove udf_rust and udf_toml from the pipeline, or ask an operator to allow Rust UDFs \
+    with `pipeline.allowRustUdfs: true` in the Helm chart.";
+
+/// Whether a pipeline has Rust UDF code or UDF dependencies; either compiles to native code.
+pub fn has_rust_udfs(udf_rust: &str, udf_toml: &str) -> bool {
+    !udf_rust.trim().is_empty() || !udf_toml.trim().is_empty()
+}
+
 /// Rust compilation information.
-#[derive(Debug, Deserialize, Serialize, Eq, PartialEq, ToSchema, Clone)]
+#[derive(Debug, Deserialize, Serialize, Eq, PartialEq, ToSchema, Clone, Default)]
 pub struct RustCompilationInfo {
     /// Exit code of the `cargo` compilation command.
     pub exit_code: i32,
@@ -270,15 +283,23 @@ pub struct RustCompilationInfo {
     pub stdout: String,
     /// Output printed to stderr by the `cargo` compilation command.
     pub stderr: String,
+    /// Parsed rustc diagnostics. Older stored JSON omits this field.
+    #[serde(default)]
+    pub messages: Vec<RustCompilerMessage>,
 }
 
 impl RustCompilationInfo {
     #[cfg(test)]
-    pub(crate) fn success() -> Self {
+    pub(crate) fn from_process_output_streams(
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+    ) -> Self {
         Self {
-            exit_code: 0,
-            stdout: "".to_string(),
-            stderr: "".to_string(),
+            exit_code,
+            stdout,
+            stderr,
+            ..Self::default()
         }
     }
 }
@@ -363,15 +384,17 @@ pub struct PipelineProgramArtifacts {
     /// artifact yet, or to a previous version, so cleanup must not name a file from them.
     pub program_status: ProgramStatus,
     /// Checksum of the sources the binary was built from. `None` while `CompilingRust`, and
-    /// for a Gen-2 program, which builds no binary.
+    /// for a Gen-2 program without Rust UDFs, which builds nothing. For a Gen-2 program with
+    /// Rust UDFs, it describes the UDF library.
     pub program_binary_source_checksum: Option<String>,
-    /// Checksum of the binary itself. `None` while `CompilingRust`, and for a Gen-2 program.
+    /// Checksum of the binary itself. `None` while `CompilingRust`, and for a Gen-2 program
+    /// without Rust UDFs.
     pub program_binary_integrity_checksum: Option<String>,
     /// Checksum of the delivered program info.
     pub program_info_integrity_checksum: Option<String>,
-    /// Whether the Gen-2 engine runs this program. A Gen-2 program delivers program info and
-    /// no binary, so its artifact is named by the program-info checksum on both halves; the
-    /// flag is what lets cleanup rebuild that name rather than fall back to a prefix.
+    /// Whether the Gen-2 engine runs this program. A Gen-2 program's program info is named by
+    /// the program-info checksum on both halves; the flag is what lets cleanup rebuild that
+    /// name rather than fall back to a prefix.
     pub is_gen2: bool,
 }
 
@@ -392,9 +415,11 @@ pub enum RuntimeSelector {
     /// The string corresponds to the git SHA of feldera/feldera at the time of the build.
     Platform(String),
     /// The Gen-2 engine runs the pipeline. The SQL compiler captures the JIT
-    /// circuit IR into the program info; the Rust half compiles against the
-    /// platform sources, so no runtime commit is selected.
-    Gen2,
+    /// circuit IR into the program info, and the Rust half compiles only the
+    /// Rust UDFs, into a shared library, so no runtime commit is selected.
+    ///
+    /// The optional git SHA (`gen2:<sha>`) selects the engine build of that commit.
+    Gen2(Option<String>),
 }
 
 impl From<RuntimeSelector> for Option<String> {
@@ -403,7 +428,8 @@ impl From<RuntimeSelector> for Option<String> {
             RuntimeSelector::Sha(sha) => Some(sha),
             RuntimeSelector::Version(version) => Some(version),
             RuntimeSelector::Platform(_platform_sha) => None,
-            RuntimeSelector::Gen2 => Some("gen2".to_string()),
+            RuntimeSelector::Gen2(None) => Some("gen2".to_string()),
+            RuntimeSelector::Gen2(Some(sha)) => Some(format!("gen2:{sha}")),
         }
     }
 }
@@ -428,7 +454,15 @@ impl RuntimeSelector {
 
     /// Is the Gen-2 engine selected?
     pub fn is_gen2(&self) -> bool {
-        matches!(self, RuntimeSelector::Gen2)
+        matches!(self, RuntimeSelector::Gen2(_))
+    }
+
+    /// The git SHA of the Gen2 engine build that `gen2:<sha>` selects.
+    pub fn gen2_engine_sha(&self) -> Option<&str> {
+        match self {
+            RuntimeSelector::Gen2(sha) => sha.as_deref(),
+            _ => None,
+        }
     }
 
     /// Bytes representation of the runtime selector (for hashing).
@@ -437,7 +471,8 @@ impl RuntimeSelector {
             RuntimeSelector::Sha(sha) => sha.as_bytes(),
             RuntimeSelector::Version(version) => version.as_bytes(),
             RuntimeSelector::Platform(platform_sha) => platform_sha.as_bytes(),
-            RuntimeSelector::Gen2 => b"gen2",
+            // Compilation does not depend on the engine build.
+            RuntimeSelector::Gen2(_) => b"gen2",
         }
     }
 
@@ -447,7 +482,7 @@ impl RuntimeSelector {
             RuntimeSelector::Sha(sha) => sha,
             RuntimeSelector::Version(version) => version,
             RuntimeSelector::Platform(platform_sha) => platform_sha,
-            RuntimeSelector::Gen2 => {
+            RuntimeSelector::Gen2(_) => {
                 unreachable!("the Gen-2 engine selects no runtime commit; no git operation applies")
             }
         }
@@ -460,7 +495,8 @@ impl Display for RuntimeSelector {
             RuntimeSelector::Sha(sha) => write!(f, "{sha}"),
             RuntimeSelector::Version(version) => write!(f, "{version}"),
             RuntimeSelector::Platform(platform_sha) => write!(f, "{platform_sha}"),
-            RuntimeSelector::Gen2 => write!(f, "gen2"),
+            RuntimeSelector::Gen2(None) => write!(f, "gen2"),
+            RuntimeSelector::Gen2(Some(sha)) => write!(f, "gen2:{sha}"),
         }
     }
 }
@@ -486,7 +522,15 @@ impl TryFrom<String> for RuntimeSelector {
         }
 
         if value == "gen2" {
-            Ok(RuntimeSelector::Gen2)
+            Ok(RuntimeSelector::Gen2(None))
+        } else if let Some(sha) = value.strip_prefix("gen2:") {
+            if is_valid_git_sha(sha) {
+                Ok(RuntimeSelector::Gen2(Some(sha.to_string())))
+            } else {
+                Err(format!(
+                    "The requested runtime version '{value}' does not name a valid git hash after 'gen2:'.",
+                ))
+            }
         } else if is_valid_git_sha(&value) {
             Ok(RuntimeSelector::Sha(value))
         } else if is_version_tag(&value) {
@@ -527,7 +571,8 @@ pub struct ProgramConfig {
     ///
     /// The value `gen2` names an engine rather than a runtime commit: the SQL
     /// compiler captures the circuit IR and the runner launches the Gen-2
-    /// engine, so no pipeline binary is compiled.
+    /// engine, so no pipeline binary is compiled. `gen2:<sha>` selects the
+    /// engine build of that commit, where the runner supports it.
     ///
     /// A platform of version `0.x.y` may be capable of running future and past
     /// runtimes with versions `>=0.x.y` and `<=0.x.y` until breaking API changes happen,
@@ -604,6 +649,8 @@ pub enum ConnectorGenerationError {
         position: SourcePosition,
         relation: String,
         key: String,
+        /// `[REDACTED]` for the `connectors` property, which can hold inline
+        /// credentials.
         value: String,
         reason: Box<String>, // Put into a Box because else the error type becomes too large according to clippy
     },
@@ -658,9 +705,13 @@ fn parse_named_connectors(
                         position: value.value_position,
                         relation: relation.sql_name(),
                         key: "connectors".to_string(),
-                        value: value.value.clone(),
+                        // Both the value and serde's rejected token can hold credentials.
+                        value: REDACTED.to_string(),
                         reason: Box::new(format!(
-                            "deserialization failed: {e} (position is within the string itself)"
+                            "{} at line {}, column {} within the connectors property",
+                            feldera_types::config_diagnostics::deserialization_error(&e),
+                            e.line(),
+                            e.column(),
                         )),
                     }
                 })?;
@@ -671,11 +722,21 @@ fn parse_named_connectors(
                             position: value.value_position,
                             relation: relation.sql_name(),
                             key: "connectors".to_string(),
-                            value: value.value.clone(),
+                            // The value can hold inline credentials.
+                            value: REDACTED.to_string(),
                             reason: Box::new(format!("connector name '{name}' is not valid: {e}")),
                         }
                     })?;
                 }
+                connector.config.validate_queue_limits().map_err(|e| {
+                    ConnectorGenerationError::InvalidPropertyValue {
+                        position: value.value_position,
+                        relation: relation.sql_name(),
+                        key: "connectors".to_string(),
+                        value: value.value.clone(),
+                        reason: Box::new(e),
+                    }
+                })?;
             }
             Ok((connectors, Some(value.clone())))
         }
@@ -717,7 +778,7 @@ fn determine_connector_endpoint_names(
         if existing_endpoints.contains(&endpoint_name) {
             return Err(ConnectorGenerationError::RelationConnectorNameCollision {
                 position: origin_value.value_position,
-                relation: stream.clone(),
+                relation: stream,
                 connector_name,
             });
         }
@@ -781,6 +842,7 @@ impl ProgramInfo {
                     .unwrap_or_default(),
                 program_schema: self.schema.clone(),
                 circuit_ir: self.circuit_ir.clone(),
+                udf_library: None,
             });
 
         PipelineConfigProgramInfo {
@@ -825,6 +887,7 @@ pub fn generate_program_info(
                 | TransportConfig::PostgresInput(_)
                 | TransportConfig::PostgresCdcInput(_)
                 | TransportConfig::IcebergInput(_)
+                | TransportConfig::S2Input(_)
                 | TransportConfig::Datagen(_)
                 | TransportConfig::Nexmark(_)
                 | TransportConfig::EmptyInput => {}
@@ -874,8 +937,11 @@ pub fn generate_program_info(
                 | TransportConfig::PostgresOutput(_)
                 | TransportConfig::KafkaOutput(_)
                 | TransportConfig::DeltaTableOutput(_)
+                | TransportConfig::IcebergOutput(_)
                 | TransportConfig::DynamoDBOutput(_)
+                | TransportConfig::NatsOutput(_)
                 | TransportConfig::RedisOutput(_)
+                | TransportConfig::S2Output(_)
                 | TransportConfig::NullOutput => {}
                 _ => {
                     return Err(ConnectorGenerationError::ExpectedOutputConnector {
@@ -956,11 +1022,16 @@ pub fn generate_pipeline_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{RuntimeSelector, determine_connector_endpoint_names};
+    use super::{
+        RuntimeSelector, determine_connector_endpoint_names, generate_program_info, has_rust_udfs,
+    };
     use crate::db::types::program::ConnectorGenerationError::RelationConnectorNameCollision;
     use feldera_types::config::{ConnectorConfig, TransportConfig};
-    use feldera_types::program_schema::{PropertyValue, SourcePosition};
+    use feldera_types::program_schema::{
+        ProgramSchema, PropertyValue, Relation, SourcePosition, SqlIdentifier,
+    };
     use feldera_types::transport::datagen::DatagenInputConfig;
+    use std::collections::BTreeMap;
 
     #[test]
     fn test_runtime_version_validation() {
@@ -986,11 +1057,39 @@ mod tests {
         );
     }
 
+    /// `gen2` and `gen2:<sha>` both select the Gen2 engine, and both round-trip as strings.
+    #[test]
+    fn gen2_runtime_version_selects_an_engine_build() {
+        let sha = "d0b45d8f87056c9d2c89c6f63b2531b0c5905f9b";
+        for (value, engine_sha) in [
+            ("gen2".to_string(), None),
+            (format!("gen2:{sha}"), Some(sha)),
+        ] {
+            let selector = RuntimeSelector::try_from(value.clone()).unwrap();
+            assert!(selector.is_gen2());
+            assert_eq!(selector.gen2_engine_sha(), engine_sha);
+            assert_eq!(selector.to_string(), value);
+            assert_eq!(Option::<String>::from(selector), Some(value));
+        }
+        for invalid in ["gen2:", "gen2:main", "gen2:d0b45d8", "gen2:v0.1.0"] {
+            assert!(
+                RuntimeSelector::try_from(invalid.to_string()).is_err(),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            RuntimeSelector::try_from(sha.to_string())
+                .unwrap()
+                .gen2_engine_sha(),
+            None
+        );
+    }
+
     #[test]
     fn gen2_sql_stage_reaches_success_directly() {
         use super::{ProgramStatus, validate_program_status_transition};
-        // The Gen-2 engine skips Rust compilation: the SQL compiler moves the program from
-        // CompilingSql straight to Success.
+        // A Gen-2 program without Rust UDFs skips Rust compilation: the SQL compiler moves
+        // the program from CompilingSql straight to Success.
         assert!(
             validate_program_status_transition(ProgramStatus::CompilingSql, ProgramStatus::Success)
                 .is_ok()
@@ -1019,10 +1118,11 @@ mod tests {
             max_batch_size: Some(0),
             max_worker_batch_size: None,
             max_queued_records: 0,
-            max_queued_bytes: None,
+            max_queued_size: None,
             paused: false,
             labels: vec![],
             start_after: None,
+            distributed: false,
         };
 
         // Reuse property value as it is only used in the errors
@@ -1100,5 +1200,189 @@ mod tests {
                 connector_name: "example".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn test_generate_program_info_accepts_s2_input() {
+        let connectors = serde_json::json!([{
+            "transport": {
+                "name": "s2_input",
+                "config": {
+                    "basin": "my-basin",
+                    "stream": "my-stream",
+                    "auth_token": "token",
+                    "start_from": "Beginning"
+                }
+            },
+            "format": {
+                "name": "json",
+                "config": {
+                    "update_format": "raw"
+                }
+            }
+        }])
+        .to_string();
+
+        let property_value = PropertyValue {
+            value: connectors,
+            key_position: SourcePosition {
+                start_line_number: 1,
+                start_column: 1,
+                end_line_number: 1,
+                end_column: 10,
+            },
+            value_position: SourcePosition {
+                start_line_number: 1,
+                start_column: 11,
+                end_line_number: 1,
+                end_column: 100,
+            },
+        };
+
+        let mut properties = BTreeMap::new();
+        properties.insert("connectors".to_string(), property_value);
+
+        let schema = ProgramSchema {
+            inputs: vec![Relation::new(
+                SqlIdentifier::from("events"),
+                vec![],
+                false,
+                properties,
+            )],
+            outputs: vec![],
+        };
+
+        let program_info = generate_program_info(
+            serde_json::to_value(schema).unwrap(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            program_info
+                .input_connectors
+                .contains_key("events.unnamed-0")
+        );
+    }
+
+    /// A connector with a backpressure threshold of 0 never runs, so
+    /// program info generation rejects it.
+    #[test]
+    fn zero_max_queued_records_is_rejected() {
+        let program_info = |connector: serde_json::Value, input: bool| {
+            let property_value = PropertyValue {
+                value: serde_json::json!([connector]).to_string(),
+                key_position: SourcePosition {
+                    start_line_number: 1,
+                    start_column: 1,
+                    end_line_number: 1,
+                    end_column: 10,
+                },
+                value_position: SourcePosition {
+                    start_line_number: 1,
+                    start_column: 11,
+                    end_line_number: 1,
+                    end_column: 100,
+                },
+            };
+            let mut properties = BTreeMap::new();
+            properties.insert("connectors".to_string(), property_value);
+            let relation = Relation::new(SqlIdentifier::from("t"), vec![], false, properties);
+            let schema = if input {
+                ProgramSchema {
+                    inputs: vec![relation],
+                    outputs: vec![],
+                }
+            } else {
+                ProgramSchema {
+                    inputs: vec![],
+                    outputs: vec![relation],
+                }
+            };
+            generate_program_info(
+                serde_json::to_value(schema).unwrap(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+            )
+        };
+
+        let input = serde_json::json!({
+            "transport": {"name": "datagen", "config": {}},
+            "max_queued_records": 0
+        });
+        let err = program_info(input, true).unwrap_err().to_string();
+        assert!(
+            err.contains("'max_queued_records' must be greater than 0"),
+            "{err}"
+        );
+
+        let output = serde_json::json!({
+            "transport": {"name": "null_output"},
+            "max_queued_records": 0
+        });
+        let err = program_info(output, false).unwrap_err().to_string();
+        assert!(
+            err.contains("'max_queued_records' must be greater than 0"),
+            "{err}"
+        );
+
+        let input = serde_json::json!({
+            "transport": {"name": "datagen", "config": {}},
+            "max_queued_records": 1
+        });
+        program_info(input, true).unwrap();
+    }
+
+    /// Rust code or dependencies count as Rust UDFs; whitespace does not.
+    #[test]
+    fn rust_udfs_detection() {
+        assert!(!has_rust_udfs("", ""));
+        assert!(!has_rust_udfs(" \n", "\t"));
+        assert!(has_rust_udfs("pub fn f() {}", ""));
+        assert!(has_rust_udfs("", "openssl-sys = \"0.9\""));
+    }
+
+    /// A malformed `connectors` property is reported without its value,
+    /// which can hold inline credentials.
+    #[test]
+    fn malformed_connectors_property_error_omits_the_value() {
+        use feldera_types::program_schema::{PropertyValue, SourcePosition, SqlIdentifier};
+        let value = r#"[{"transport": {"name": "kafka_input", "config": {"kafka_options": {"sasl.password": "hunter2"}}}"#;
+        let properties = std::collections::BTreeMap::from([(
+            "connectors".to_string(),
+            PropertyValue {
+                value: value.to_string(),
+                key_position: SourcePosition::default(),
+                value_position: SourcePosition::default(),
+            },
+        )]);
+        let error = super::parse_named_connectors(SqlIdentifier::new("t", false), &properties)
+            .expect_err("the JSON is malformed");
+        let text = error.to_string();
+        assert!(!text.contains("hunter2"), "value in error: {text}");
+        assert!(text.contains("connectors"), "property missing: {text}");
+    }
+
+    #[test]
+    fn connectors_type_error_omits_rejected_scalar() {
+        let properties = BTreeMap::from([(
+            "connectors".to_string(),
+            PropertyValue {
+                value: "\"hunter2\"".to_string(),
+                key_position: SourcePosition::default(),
+                value_position: SourcePosition::default(),
+            },
+        )]);
+        let error = super::parse_named_connectors(SqlIdentifier::new("t", false), &properties)
+            .expect_err("a string is not a connector list");
+        for text in [error.to_string(), serde_json::to_string(&error).unwrap()] {
+            assert!(!text.contains("hunter2"), "{text}");
+            assert!(text.contains("wrong type"), "{text}");
+            assert!(text.contains("line 1"), "{text}");
+        }
     }
 }

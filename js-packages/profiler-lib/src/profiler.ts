@@ -3,9 +3,10 @@
 
 import { CircuitProfile, NodeAndMetric, PropertyValue } from "./profile.js";
 import { Cytograph, CytographRendering } from "./cytograph.js";
-import { CircuitSelector } from "./selection.js";
+import { CircuitSelection, CircuitSelector } from "./selection.js";
 import { MetadataSelector } from './metadataSelection.js';
-import { Option, shadeOfRed } from "./util.js";
+import type { DiagramTheme } from './diagramTheme.js';
+import { afterNextPaint, Option, shadeOfRed } from "./util.js";
 
 export { NodeAndMetric, shadeOfRed };
 
@@ -101,6 +102,10 @@ export interface VisualizerConfig {
 
     /** Callbacks for UI updates */
     callbacks: ProfilerCallbacks;
+
+    /** Palette the diagram is drawn with; defaults to 'light'. Change it later with
+     *  `setTheme()` rather than by re-creating the visualizer. */
+    theme?: DiagramTheme;
 }
 
 /**
@@ -113,9 +118,18 @@ export class Visualizer {
     private rendering: CytographRendering | null = null;
     private profile: CircuitProfile | null = null;
     private onRefreshTooltip: (() => void) | null = null;
+    private theme: DiagramTheme;
 
     constructor(private readonly config: VisualizerConfig) {
         this.config = config;
+        this.theme = config.theme ?? 'light';
+    }
+
+    /** Switch the diagram palette. Cheap: the graph is restyled and repainted, not laid out
+     *  again, so nothing moves and no state is lost. */
+    setTheme(theme: DiagramTheme): void {
+        this.theme = theme;
+        this.rendering?.setTheme(theme);
     }
 
     /** Display an error message */
@@ -132,6 +146,20 @@ export class Visualizer {
     /** Clear the status message */
     clearMessage(): void {
         this.config.callbacks.displayMessage(Option.none());
+    }
+
+    /** Rebuild the graph after the expanded regions change. Show the layout message and wait for a
+     *  paint first, so that the message is on screen while the rebuild and the layout run. */
+    private async rebuildGraph(profile: CircuitProfile, selection: CircuitSelection): Promise<void> {
+        this.message(CytographRendering.LAYOUT_MESSAGE);
+        await afterNextPaint();
+        if (this.rendering === null || this.metadataSelector === null) {
+            // `dispose()` ran during the wait.
+            return;
+        }
+        const graph = Cytograph.fromProfile(profile, selection);
+        this.rendering.updateGraph(graph);
+        this.rendering.updateMetadata(profile, this.metadataSelector.getSelection());
     }
 
     /**
@@ -165,7 +193,8 @@ export class Visualizer {
                 MetadataSelector.getFullSelection(),
                 this.message.bind(this),
                 this.clearMessage.bind(this),
-                () => this.onRefreshTooltip = null
+                () => this.onRefreshTooltip = null,
+                this.theme
             );
             this.rendering.setEvents({
                 onNodeDoubleClick: (node, type) => {
@@ -173,18 +202,13 @@ export class Visualizer {
                         this.circuitSelector!.toggleExpand(node)
                     }
                     this.config.callbacks.onNodeDoubleClick?.(node, type)
-                }
+                },
+                onShowSource: (node) => this.config.callbacks.onNodeDoubleClick?.(node, 'leaf')
             });
 
             // Wire up event handlers
-            this.circuitSelector.setOnChange(() => {
-                // Called when the circuit has been modified to display changes
-                this.message("Recomputing profile graph")
-                const graph = Cytograph.fromProfile(profile, selection);
-                this.message("Computing graph changes")
-                this.rendering!.updateGraph(graph);
-                this.rendering!.updateMetadata(profile, this.metadataSelector!.getSelection());
-            });
+            // Called when the circuit has been modified to display changes
+            this.circuitSelector.setOnChange(() => void this.rebuildGraph(profile, selection));
 
             this.metadataSelector.setOnChange(() => {
                 this.rendering!.updateMetadata(profile, this.metadataSelector!.getSelection());

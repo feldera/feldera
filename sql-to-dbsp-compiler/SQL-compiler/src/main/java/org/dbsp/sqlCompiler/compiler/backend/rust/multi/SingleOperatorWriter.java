@@ -7,7 +7,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPControlledKeyFilterOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeltaOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPInputMapWithWaterlineOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPInternOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
@@ -30,7 +29,9 @@ import org.dbsp.sqlCompiler.ir.statement.DBSPStaticItem;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeStruct;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
 
+import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
@@ -42,6 +43,9 @@ public final class SingleOperatorWriter extends BaseRustCodeGenerator {
     final ICircuit parent;
     final boolean topLevel;
     final CircuitPostfix materializations;
+    final MultisetAnalysis multisets;
+    /** Key is a view name, value is the view and its indexes */
+    final Map<String, ToRustVisitor.ViewAndIndexes> indexes;
 
     /* Example output:
      * ... preamble ...
@@ -55,12 +59,15 @@ public final class SingleOperatorWriter extends BaseRustCodeGenerator {
      *    return xxx;
      * } */
     public SingleOperatorWriter(DBSPOperator operator, DBSPCircuit circuit,
-                                ICircuit parent, CircuitPostfix materializations) {
+                                ICircuit parent, CircuitPostfix materializations,
+                                MultisetAnalysis multisets, Map<String, ToRustVisitor.ViewAndIndexes> indexes) {
         this.circuit = circuit;
         this.parent = parent;
         this.operator = operator;
         this.topLevel = circuit == parent;
         this.materializations = materializations;
+        this.multisets = multisets;
+        this.indexes = indexes;
     }
 
     /** Collects all {@link DBSPStaticExpression}s that appear in an expression */
@@ -106,6 +113,7 @@ public final class SingleOperatorWriter extends BaseRustCodeGenerator {
 
         this.builder()
                 .append(RustWriter.COMMON_PREAMBLE)
+                .append(RustWriter.allowDeprecatedPreamble())
                 .append(RustWriter.STANDARD_PREAMBLE);
         if (!useHandles)
             this.builder().append(RustWriter.CATALOG_PREAMBLE);
@@ -115,10 +123,11 @@ public final class SingleOperatorWriter extends BaseRustCodeGenerator {
                     use readers::*;""").newline();
         }
         ToRustVisitor visitor = new ToRustVisitor(
-                compiler, this.builder(), this.circuit.metadata, new ProjectDeclarations(), this.materializations)
-                .withPreferHash(true);
+                compiler, this.builder(), this.circuit.metadata, new ProjectDeclarations(),
+                this.materializations, this.multisets)
+                .withPreferHash(true)
+                .withIndexes(this.indexes);
         visitor.innerVisitor.setOperatorContext(this.operator);
-        visitor.discoverIndexes(circuit);
 
         final String name = this.operator.getNodeName(true);
         this.builder().newline();
@@ -135,8 +144,7 @@ public final class SingleOperatorWriter extends BaseRustCodeGenerator {
         }
 
         boolean hasOutput = (!this.operator.is(DBSPViewBaseOperator.class) || useHandles) &&
-                !this.operator.is(IGCOperator.class) &&
-                !this.operator.is(DBSPInternOperator.class);
+                !this.operator.is(IGCOperator.class);
         this.builder().append("pub fn create_")
                 .append(name)
                 .append("(circuit: &")

@@ -46,7 +46,7 @@
 //! pipeline manager side, we store a hash of the API key in the database along
 //! with the permissions.
 
-use std::{collections::HashMap, env, sync::Arc};
+use std::{collections::HashMap, env, sync::Arc, time::Duration};
 
 use actix_web::HttpMessage;
 use actix_web::body::MessageBody;
@@ -62,14 +62,13 @@ use actix_web_httpauth::extractors::{
     bearer::{BearerAuth, Config},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use cached::{Cached, TimedCache};
 use jsonwebtoken::{Algorithm, DecodingKey, TokenData, Validation, decode, decode_header};
 use rand::rngs::ThreadRng;
 use rand::{Rng, distributions::Alphanumeric};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use static_assertions::assert_impl_any;
-use tracing::{debug, error};
+use tracing::{debug, error, info, warn};
 use url::Url;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -103,7 +102,7 @@ pub(crate) struct AuthenticatedPrincipal {
     pub acting_tenant: TenantId,
     /// The principal's effective role in the acting tenant.
     pub role: Role,
-    /// Human-readable identity for audit logging (email, sub, or "apikey:<name>").
+    /// Human-readable identity for audit logging (email, sub, or `apikey:<name>`).
     pub label: String,
 }
 
@@ -339,6 +338,17 @@ fn audiences_from_claim(aud: Option<&serde_json::Value>) -> Vec<String> {
     }
 }
 
+const FEDERATED_TOKEN_REJECTED: &str = "Federated token rejected: the token is invalid or \
+     expired, or no OIDC trust relationship matches it. Retry after a few seconds. If the \
+     error continues, make sure that the token is current and that a trust relationship \
+     matches its issuer, subject and audience";
+
+/// The time of every federated rejection. A request also waits for a JWKS fetch
+/// only this long, so the fetch does not show in the response time. Any client
+/// can already hold a connection for 5 s, the actix request timeout, so this
+/// adds no new load.
+const FEDERATED_REJECTION_FLOOR: Duration = Duration::from_secs(2);
+
 /// Verify a JWT against the issuer named in its `iss` claim, then resolve
 /// the request to a tenant via a registered trust relationship.
 async fn oidc_trust_auth(
@@ -380,40 +390,67 @@ async fn oidc_trust_auth(
 
     let state = req.app_data::<Data<ServerState>>().unwrap().clone();
 
+    // All rejections after this point use the same reply and the same minimum
+    // time. Thus a caller cannot find out if a tenant trusts `iss`.
+    let started = tokio::time::Instant::now();
+    let rejected = async |req: ServiceRequest| {
+        tokio::time::sleep_until(started + FEDERATED_REJECTION_FLOOR).await;
+        unauthorized(FEDERATED_TOKEN_REJECTED.to_string(), req)
+    };
+
     // SSRF/DoS gate: only fetch discovery/JWKS for an issuer that at least one
     // trust names, whether configured at launch or registered in a tenant. The
     // two sources earn different destination policies, because the operator
     // picked one and a tenant administrator picked the other.
+    // The query runs for all issuers. Thus a database outage gives the same
+    // error for an operator issuer and for an unknown issuer.
+    let tenant_trusted = match state.db.lock().await.is_trusted_issuer(&iss).await {
+        Ok(trusted) => trusted,
+        Err(e) => {
+            error!("Trusted-issuer check failed for '{iss}': {e}");
+            return unavailable(e, req);
+        }
+    };
     let destination = if state.config.owner_trusts.names_issuer(&iss) {
         Some(OidcDestination::OperatorConfigured)
+    } else if tenant_trusted {
+        Some(OidcDestination::TenantRegistered(
+            state.config.tenant_issuer_policy(),
+        ))
     } else {
-        match state.db.lock().await.is_trusted_issuer(&iss).await {
-            Ok(true) => Some(OidcDestination::TenantRegistered(
-                state.config.tenant_issuer_policy(),
-            )),
-            Ok(false) => None,
-            Err(e) => {
-                error!("Trusted-issuer check failed for '{iss}': {e}");
-                return unavailable(e, req);
-            }
-        }
+        None
     };
     let Some(destination) = destination else {
         debug!("Federated token from unregistered issuer '{iss}' rejected");
-        return unauthorized(
-            "No OIDC trust relationship matches this token".to_string(),
-            req,
-        );
+        return rejected(req).await;
     };
 
-    let jwk = match resolve_issuer_jwk(&state, &iss, &kid, destination).await {
-        Ok(k) => k,
-        Err(e) => {
+    let fetch = || {
+        let (iss, clients) = (iss.clone(), state.oidc_clients.clone());
+        async move { fetch_issuer_jwks(&iss, destination, &clients).await }
+    };
+    let cooldown = ISSUER_REFRESH_COOLDOWN;
+    // The fetch continues in its own task and fills the cache, so a login that
+    // times out here can try again.
+    let lookup = resolve_issuer_jwk(&state.issuer_jwk_cache, &iss, &kid, fetch, cooldown);
+    let jwk = match tokio::time::timeout_at(started + FEDERATED_REJECTION_FLOOR, lookup).await {
+        Ok(Ok(k)) => k,
+        Err(_) => {
+            warn!("Federated JWKS fetch for issuer '{iss}' did not complete in time");
+            // A slow refresh keeps the earlier keys, as a failed refresh does.
+            let usable = state.issuer_jwk_cache.lock().await.usable(&iss, &kid);
+            match usable {
+                Some(k) => k,
+                None => return rejected(req).await,
+            }
+        }
+        Ok(Err(e)) => {
             // The detail stays in the log. The caller chose this fetch's
             // destination, so echoing the outcome would report whether an
             // internal address answered.
-            error!("Federated JWKS fetch for issuer '{iss}' failed: {e}");
-            return unauthorized("Could not verify the token's signing key".to_string(), req);
+            // Debug escapes the client-chosen `kid` in the message.
+            error!("Federated JWKS fetch for issuer '{iss}' failed: {e:?}");
+            return rejected(req).await;
         }
     };
 
@@ -427,12 +464,15 @@ async fn oidc_trust_auth(
     let token_data = match decode::<OidcClaim>(token, &jwk, &validation) {
         Ok(td) => td,
         Err(e) => {
-            debug!("Federated token verification failed: {:?}", e.kind());
-            return unauthorized(format!("JWT verification failed: {}", e), req);
+            info!(
+                "Federated token for issuer '{iss}' failed verification: {:?}",
+                e.kind()
+            );
+            return rejected(req).await;
         }
     };
     if token_data.claims.iss != iss {
-        return unauthorized("iss mismatch between header peek and body".to_string(), req);
+        return rejected(req).await;
     }
 
     let audiences = audiences_from_claim(token_data.claims.aud.as_ref());
@@ -461,10 +501,7 @@ async fn oidc_trust_auth(
             "Federated JWT rejected: no trust relationship matches iss='{iss}' sub='{}' from {ip}",
             token_data.claims.sub
         );
-        return unauthorized(
-            "No OIDC trust relationship matches this token".to_string(),
-            req,
-        );
+        return rejected(req).await;
     }
 
     let label = format!("oidc:{}", token_data.claims.sub);
@@ -899,7 +936,7 @@ async fn bearer_auth(
             let memberships = {
                 let db = state.db.lock().await;
                 match db.list_user_memberships(&provider, &subject).await {
-                    Ok(memberships) => memberships,
+                    Ok((memberships, _)) => memberships,
                     Err(e) => {
                         return Err((crate::error::ManagerError::from(e).into(), req));
                     }
@@ -1052,7 +1089,7 @@ impl TenantRecord {
     }
 }
 
-/// Extension trait for TokenData<OidcClaim> to provide unified claim handling
+/// Extension trait for `TokenData<OidcClaim>` to provide unified claim handling
 trait OidcClaimExt {
     /// Get the list of authorized tenants for this claim.
     /// Returns None if tenants should be resolved via other means (issuer/sub).
@@ -1225,50 +1262,79 @@ pub(crate) struct ProviderGenericOidc {
     pub(crate) jwk_uri: String,
 }
 
-/// Resolve the RSA decoding key for `(issuer, kid)` from the federated JWKS
-/// cache, fetching on a miss. The network fetch runs without holding the cache
-/// lock, so a slow issuer endpoint cannot serialize all federated auth.
+/// Resolve the RSA decoding key for `(issuer, kid)` from the JWKS cache, calling
+/// `fetch` on a miss. Serves both the login provider and federated issuers.
 ///
 /// An unverified token chooses the `kid`, so a miss must not cost a fetch per
-/// request. Refreshes for one issuer serialize on a gate, and a refresh that
-/// did not produce the requested `kid` blocks further fetches for
-/// [`ISSUER_REFRESH_COOLDOWN_SECONDS`]. A genuine key rollover still resolves on
-/// its first miss, because the cooldown only starts once a refresh has run.
-async fn resolve_issuer_jwk(
-    state: &ServerState,
+/// request. Refreshes for one issuer serialize on a gate, and each finished
+/// refresh, success or failure, starts a `cooldown` that rejects further misses
+/// without a fetch. A key rollover resolves on its first miss after the cooldown.
+///
+/// Keys older than [`JWK_FRESH_FOR`] are refreshed on use, but while a refresh
+/// fails or cools down they stay in use for up to [`JWK_STALE_LIMIT`]. Else one
+/// failed fetch would reject every token of the issuer for the whole cooldown.
+///
+/// The refresh runs in its own task, without the cache lock. A slow issuer then
+/// delays only the misses for that issuer, and a request dropped mid-fetch
+/// cannot leave the refresh half done.
+async fn resolve_issuer_jwk<F>(
+    jwk_cache: &Arc<tokio::sync::Mutex<IssuerJwkCache>>,
     issuer: &str,
     kid: &str,
-    destination: OidcDestination,
-) -> Result<DecodingKey, AuthError> {
-    if let Some(key) = state.issuer_jwk_cache.lock().await.cached(issuer, kid) {
+    fetch: impl FnOnce() -> F,
+    cooldown: Duration,
+) -> Result<DecodingKey, AuthError>
+where
+    F: Future<Output = Result<HashMap<String, DecodingKey>, AuthError>> + Send + 'static,
+{
+    let not_found = || AuthError::JwkShape(format!("kid '{kid}' not in the JWKS of '{issuer}'"));
+    if let Some(key) = jwk_cache.lock().await.fresh(issuer, kid) {
         return Ok(key);
     }
 
-    let gate = state.issuer_jwk_cache.lock().await.refresh_gate(issuer);
-    let _refreshing = gate.lock().await;
-
+    let gate = jwk_cache.lock().await.refresh_gate(issuer);
+    let refreshing = gate.lock_owned().await;
     {
-        let mut cache = state.issuer_jwk_cache.lock().await;
+        let cache = jwk_cache.lock().await;
         // A refresh may have completed while this request waited on the gate.
-        if let Some(key) = cache.cached(issuer, kid) {
+        if let Some(key) = cache.fresh(issuer, kid) {
             return Ok(key);
         }
-        if cache.refreshed_recently(issuer) {
-            return Err(AuthError::JwkShape(
-                "kid not present in issuer JWKS".to_string(),
-            ));
+        if cache.cooling_down(issuer) {
+            return cache.usable(issuer, kid).ok_or_else(|| {
+                AuthError::JwkShape(format!(
+                    "kid '{kid}' not in the cached JWKS of '{issuer}', which was refreshed \
+                     or failed to refresh less than {cooldown:?} ago"
+                ))
+            });
         }
-        // Marked before the fetch, so that a failing issuer is retried on the
-        // cooldown rather than on every request.
-        cache.mark_refreshed(issuer);
     }
 
-    let keys = fetch_issuer_jwks(issuer, destination, &state.oidc_clients).await?;
-    let mut cache = state.issuer_jwk_cache.lock().await;
-    cache.insert(issuer, keys);
-    cache
-        .cached(issuer, kid)
-        .ok_or_else(|| AuthError::JwkShape("kid not present in issuer JWKS".to_string()))
+    let fetch = fetch();
+    let task_cache = jwk_cache.clone();
+    let task_issuer = issuer.to_string();
+    let refresh = tokio::spawn(async move {
+        // Held until the keys and the cooldown are in place.
+        let _refreshing = refreshing;
+        let keys = fetch.await;
+        let mut cache = task_cache.lock().await;
+        cache.start_cooldown(&task_issuer, cooldown);
+        cache.insert(&task_issuer, keys?);
+        Ok::<(), AuthError>(())
+    });
+    let refreshed = refresh
+        .await
+        .map_err(|e| AuthError::JwkShape(format!("JWKS refresh task failed: {e}")))?;
+    // After a successful refresh, only the keys it fetched are usable.
+    match (jwk_cache.lock().await.usable(issuer, kid), refreshed) {
+        (Some(key), Ok(())) => Ok(key),
+        (Some(key), Err(e)) => {
+            warn!("JWKS refresh for issuer '{issuer}' failed, keeping its cached keys: {e:?}");
+            Ok(key)
+        }
+        (None, Err(e)) => Err(e),
+        (None, Ok(())) => Err(not_found()),
+    }
 }
 
 #[derive(Clone, Serialize, ToSchema)]
@@ -1315,7 +1381,7 @@ pub(crate) fn aws_auth_config() -> AuthConfiguration {
     let validation = login_validation(&iss, None);
     AuthConfiguration {
         provider: AuthProvider::AwsCognito(ProviderAwsCognito {
-            issuer: iss.clone(),
+            issuer: iss,
             login_url: env::var("AWS_COGNITO_LOGIN_URL")
                 .expect("Missing environment variable AWS_COGNITO_LOGIN_URL"),
             logout_url: env::var("AWS_COGNITO_LOGOUT_URL")
@@ -1532,10 +1598,19 @@ async fn decode_oidc_token(
                     let kid = header.kid.unwrap();
 
                     let state = req.app_data::<Data<ServerState>>().unwrap();
-                    let cache = &mut state.jwk_cache.lock().await;
-                    let jwk = cache
-                        .get(&kid, &configuration.provider, &state.oidc_clients)
-                        .await?;
+                    let provider = &configuration.provider;
+                    let fetch = || {
+                        let (provider, clients) = (provider.clone(), state.oidc_clients.clone());
+                        async move { fetch_jwk_keys(&provider, &clients).await }
+                    };
+                    let jwk = resolve_issuer_jwk(
+                        &state.issuer_jwk_cache,
+                        provider.issuer(),
+                        &kid,
+                        fetch,
+                        LOGIN_REFRESH_COOLDOWN,
+                    )
+                    .await?;
 
                     let token_data = decode::<OidcClaim>(token, &jwk, &configuration.validation);
                     match token_data {
@@ -1590,12 +1665,8 @@ async fn decode_token_with_validation(
     Ok(token_data)
 }
 
-pub struct JwkCache {
-    cache: TimedCache<String, DecodingKey>,
-}
-
-/// JWKS cache keyed by (issuer, kid) for federated tokens whose issuer is
-/// dynamically discovered from a registered trust relationship.
+/// JWKS cache keyed by (issuer, kid), shared by the login provider and the
+/// federated issuers discovered from registered trust relationships.
 ///
 /// Lock order is always gate before cache. Take an issuer's gate first, then
 /// the lock around this struct, and release that lock before awaiting anything.
@@ -1604,117 +1675,96 @@ pub struct JwkCache {
 /// why that function reads the gate out of a temporary rather than holding the
 /// cache across the two.
 pub struct IssuerJwkCache {
-    cache: TimedCache<(String, String), DecodingKey>,
-    /// Issuers refreshed within the cooldown. Membership is the whole value:
-    /// entries expire after [`ISSUER_REFRESH_COOLDOWN_SECONDS`].
-    recent_refresh: TimedCache<String, ()>,
-    /// One gate per issuer, so concurrent misses cost a single fetch.
-    refresh_gates: TimedCache<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Each issuer's keys from its last successful refresh.
+    issuers: HashMap<String, IssuerKeys>,
+    /// When each issuer's refresh cooldown ends.
+    cooldown_until: HashMap<String, tokio::time::Instant>,
+    /// One gate per issuer, so concurrent misses cost a single fetch. Never
+    /// replaced, so a refresh in flight always holds the issuer's only gate.
+    refresh_gates: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
-const DEFAULT_JWK_CACHE_LIFETIME_SECONDS: u64 = 120;
-const DEFAULT_JWK_CACHE_CAPACITY: usize = 10;
-const ISSUER_JWK_CACHE_CAPACITY: usize = 64;
+/// An issuer's keys, keyed by `kid`, and when they were fetched.
+struct IssuerKeys {
+    fetched_at: tokio::time::Instant,
+    keys: HashMap<String, DecodingKey>,
+}
 
-/// Minimum gap between JWKS refreshes for one issuer. An unverified token
-/// chooses the `kid`, so without this gap every unknown `kid` would cost a
-/// discovery fetch and a JWKS fetch.
-const ISSUER_REFRESH_COOLDOWN_SECONDS: u64 = 30;
+/// How long fetched keys are fresh. A request after that refreshes them.
+const JWK_FRESH_FOR: Duration = Duration::from_secs(120);
+
+/// How long keys stay in use while their refreshes fail. Bounds how long a key
+/// that the issuer removed stays valid while the issuer is unreachable.
+const JWK_STALE_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// Minimum gap between JWKS refreshes for a federated issuer. A tenant runs
+/// that issuer, so it is long: each refresh costs a discovery and a JWKS fetch.
+const ISSUER_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Minimum gap between JWKS refreshes for the login provider. Short, so a new
+/// signing key or a failed fetch blocks logins for at most this long.
+const LOGIN_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 
 impl IssuerJwkCache {
     pub(crate) fn new() -> Self {
         Self {
-            cache: TimedCache::with_lifespan_and_capacity(
-                DEFAULT_JWK_CACHE_LIFETIME_SECONDS,
-                ISSUER_JWK_CACHE_CAPACITY,
-            ),
-            recent_refresh: TimedCache::with_lifespan_and_capacity(
-                ISSUER_REFRESH_COOLDOWN_SECONDS,
-                ISSUER_JWK_CACHE_CAPACITY,
-            ),
-            refresh_gates: TimedCache::with_lifespan_and_capacity(
-                DEFAULT_JWK_CACHE_LIFETIME_SECONDS,
-                ISSUER_JWK_CACHE_CAPACITY,
-            ),
+            issuers: HashMap::new(),
+            cooldown_until: HashMap::new(),
+            refresh_gates: HashMap::new(),
         }
     }
 
-    /// Return the cached decoding key for `(issuer, kid)`, if present. No I/O,
-    /// so the caller holds the lock only briefly (see [`resolve_issuer_jwk`]).
-    fn cached(&mut self, issuer: &str, kid: &str) -> Option<DecodingKey> {
-        self.cache
-            .cache_get(&(issuer.to_string(), kid.to_string()))
-            .cloned()
+    /// The cached key for `(issuer, kid)` if its keys are younger than
+    /// `max_age`. No I/O, so the caller holds the lock only briefly (see
+    /// [`resolve_issuer_jwk`]).
+    fn cached(&self, issuer: &str, kid: &str, max_age: Duration) -> Option<DecodingKey> {
+        let entry = self.issuers.get(issuer)?;
+        if entry.fetched_at.elapsed() >= max_age {
+            return None;
+        }
+        entry.keys.get(kid).cloned()
     }
 
-    /// Insert freshly fetched keys for `issuer`, keyed by `kid`.
+    /// The key for `(issuer, kid)` if it needs no refresh.
+    fn fresh(&self, issuer: &str, kid: &str) -> Option<DecodingKey> {
+        self.cached(issuer, kid, JWK_FRESH_FOR)
+    }
+
+    /// The key for `(issuer, kid)` if it may still be used, fresh or not.
+    fn usable(&self, issuer: &str, kid: &str) -> Option<DecodingKey> {
+        self.cached(issuer, kid, JWK_STALE_LIMIT)
+    }
+
+    /// Replace the keys of `issuer` with freshly fetched ones, keyed by `kid`.
+    /// Drops every issuer's keys past [`JWK_STALE_LIMIT`], else keys never
+    /// asked for again would stay forever.
     fn insert(&mut self, issuer: &str, keys: HashMap<String, DecodingKey>) {
-        for (kid, decoding_key) in keys {
-            self.cache
-                .cache_set((issuer.to_string(), kid), decoding_key);
-        }
+        self.issuers
+            .retain(|_, entry| entry.fetched_at.elapsed() < JWK_STALE_LIMIT);
+        let fetched_at = tokio::time::Instant::now();
+        self.issuers
+            .insert(issuer.to_string(), IssuerKeys { fetched_at, keys });
     }
 
-    /// Whether `issuer` was refreshed within the cooldown.
-    fn refreshed_recently(&mut self, issuer: &str) -> bool {
-        self.recent_refresh.cache_get(&issuer.to_string()).is_some()
+    /// Whether `issuer` is within a refresh cooldown.
+    fn cooling_down(&self, issuer: &str) -> bool {
+        self.cooldown_until
+            .get(issuer)
+            .is_some_and(|until| tokio::time::Instant::now() < *until)
     }
 
-    /// Start `issuer`'s cooldown.
-    fn mark_refreshed(&mut self, issuer: &str) {
-        self.recent_refresh.cache_set(issuer.to_string(), ());
+    /// Start a cooldown of `duration` for `issuer`.
+    fn start_cooldown(&mut self, issuer: &str, duration: Duration) {
+        self.cooldown_until
+            .insert(issuer.to_string(), tokio::time::Instant::now() + duration);
     }
 
     /// The gate that serializes refreshes for `issuer`.
     fn refresh_gate(&mut self, issuer: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let key = issuer.to_string();
-        if let Some(gate) = self.refresh_gates.cache_get(&key) {
-            return gate.clone();
-        }
-        let gate = Arc::new(tokio::sync::Mutex::new(()));
-        self.refresh_gates.cache_set(key, gate.clone());
-        gate
-    }
-}
-
-impl JwkCache {
-    pub(crate) fn new() -> JwkCache {
-        Self {
-            cache: TimedCache::with_lifespan_and_capacity(
-                DEFAULT_JWK_CACHE_LIFETIME_SECONDS,
-                DEFAULT_JWK_CACHE_CAPACITY,
-            ),
-        }
-    }
-
-    async fn get(
-        &mut self,
-        key: &String,
-        provider: &AuthProvider,
-        clients: &OidcClients,
-    ) -> Result<DecodingKey, AuthError> {
-        let cache = &mut self.cache;
-        let val = &cache.cache_get(key);
-        match val {
-            Some(dk) => Ok((*dk).clone()),
-            None => {
-                // TODO: Introduce a minimum delay between refreshes
-                let fetched = fetch_jwk_keys(provider, clients).await;
-                match fetched {
-                    Ok(map) => {
-                        for (key_id, decoding_key) in map {
-                            cache.cache_set(key_id, decoding_key);
-                        }
-                        let val_retry = cache.cache_get(key);
-                        match val_retry {
-                            Some(val_retry) => Ok(val_retry.clone()),
-                            None => Err(AuthError::JwkShape("Invalid kid".to_owned())),
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-        }
+        self.refresh_gates
+            .entry(issuer.to_string())
+            .or_default()
+            .clone()
     }
 }
 
@@ -1854,10 +1904,12 @@ mod test {
     };
     use actix_web_httpauth::middleware::HttpAuthentication;
     use base64::Engine;
-    use cached::Cached;
     use chrono::Utc;
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, encode};
-    use tokio::sync::{Mutex, RwLock};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::{Mutex, RwLock, oneshot};
     use uuid::Uuid;
 
     use super::{AuthError, AuthenticatedPrincipal};
@@ -1960,6 +2012,15 @@ mod test {
             first_user_role: Role::Admin,
             provision_on_login: true,
             http_base_path: String::new(),
+            enable_pipeline_resize: false,
+            enable_storage_classes_allowlist: false,
+            storage_classes: vec![],
+            enable_volume_attributes_classes_allowlist: false,
+            volume_attributes_classes: vec![],
+            upper_limit_storage_megabyte: None,
+            upper_limit_memory_megabyte: None,
+            enable_storage_autoscaling: None,
+            max_json_body_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -2022,6 +2083,35 @@ mod test {
         api_key: Option<String>,
         validation: Validation,
     ) -> ServiceResponse<EitherBody<BoxBody>> {
+        let (app, _, _db) = login_app(
+            decoding_key,
+            api_key,
+            validation,
+            "some-url",
+            default_manager_test_config(),
+        )
+        .await;
+        test::call_service(&app, req).await
+    }
+
+    /// The auth middleware over one route, with the login provider's JWKS at
+    /// `jwk_uri`, and its server state. The last value keeps the test database
+    /// alive.
+    async fn login_app(
+        decoding_key: Option<DecodingKey>,
+        api_key: Option<String>,
+        validation: Validation,
+        jwk_uri: &str,
+        manager_config: ApiServerConfig,
+    ) -> (
+        impl actix_web::dev::Service<
+            actix_http::Request,
+            Response = ServiceResponse<EitherBody<BoxBody>>,
+            Error = actix_web::Error,
+        >,
+        actix_web::web::Data<ServerState>,
+        impl Sized,
+    ) {
         let client_id = validation
             .aud
             .as_ref()
@@ -2033,7 +2123,7 @@ mod test {
         let config = AuthConfiguration {
             provider: AuthProvider::AwsCognito(auth::ProviderAwsCognito {
                 issuer: "some-iss".to_string(),
-                jwk_uri: "some-url".to_string(),
+                jwk_uri: jwk_uri.to_string(),
                 login_url: "some".to_string(),
                 logout_url: "some".to_string(),
             }),
@@ -2059,13 +2149,15 @@ mod test {
             https_tls_cert_path: None,
             https_tls_key_path: None,
             private_ca_cert_path: None,
+            https_client_cert_path: None,
+            https_client_key_path: None,
+            require_client_certificates: false,
             pipeline_monitor_events_retention: 720,
             disable_cluster_monitor_resources: false,
+            allow_rust_udfs: true,
         };
 
-        let manager_config = default_manager_test_config();
-
-        let (conn, _temp) = crate::db::test::setup_pg().await;
+        let (conn, db_guard) = crate::db::test::setup_pg().await;
         if let Some(api_key) = api_key {
             let tenant_id = conn
                 .get_or_create_tenant_id(
@@ -2097,15 +2189,13 @@ mod test {
             .unwrap(),
         );
         if let Some(decoding_key) = decoding_key {
-            state
-                .jwk_cache
-                .lock()
-                .await
-                .cache
-                .cache_set("rsa01".to_owned(), decoding_key);
+            state.issuer_jwk_cache.lock().await.insert(
+                "some-iss",
+                HashMap::from([("rsa01".to_owned(), decoding_key)]),
+            );
         }
         let app = App::new()
-            .app_data(state)
+            .app_data(state.clone())
             .app_data(config)
             .wrap(auth_middleware)
             .route(
@@ -2122,9 +2212,7 @@ mod test {
                     HttpResponse::build(StatusCode::OK).await
                 }),
             );
-        let app = test::init_service(app).await;
-
-        test::call_service(&app, req).await
+        (test::init_service(app).await, state, db_guard)
     }
 
     #[actix_web::test]
@@ -2196,6 +2284,146 @@ mod test {
             .to_request();
         let res = run_test(req, Some(decoding_key), None, validation).await;
         assert_eq!(200, res.status());
+    }
+
+    /// A JWKS endpoint at the returned URL. It signals the first request, and
+    /// answers each with `body` only after the release fires.
+    async fn held_jwks_server(
+        body: &'static str,
+    ) -> (String, oneshot::Receiver<()>, oneshot::Sender<()>) {
+        use futures_util::FutureExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release = release_rx.shared();
+        tokio::spawn(async move {
+            let mut started = Some(started_tx);
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                if let Some(started) = started.take() {
+                    let _ = started.send(());
+                }
+                let release = release.clone();
+                tokio::spawn(async move {
+                    let _ = socket.read(&mut [0; 4096]).await;
+                    let _ = release.await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (url, started_rx, release_tx)
+    }
+
+    /// An unverified token picks the `kid`. On the login path, its JWKS fetch
+    /// must not block a valid login whose key is cached.
+    #[tokio::test]
+    async fn an_unknown_login_kid_does_not_block_a_valid_login() {
+        let (jwk_uri, fetching, release) = held_jwks_server(r#"{"keys":[]}"#).await;
+        let (token, decoding_key) = setup(default_claim()).await;
+        let validation = validation("some-client", "some-iss");
+        let (app, _, _db) = login_app(
+            Some(decoding_key),
+            None,
+            validation,
+            &jwk_uri,
+            default_manager_test_config(),
+        )
+        .await;
+
+        let call = |token: String| {
+            let req = test::TestRequest::get()
+                .uri("/")
+                .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
+                .to_request();
+            test::call_service(&app, req)
+        };
+        // Same claims, unsigned, with a `kid` the provider never issued.
+        let unknown_kid = |kid: &str| {
+            let header = format!(r#"{{"alg":"RS256","kid":"{kid}"}}"#);
+            let claims = token.split('.').nth(1).unwrap();
+            format!("{}.{claims}.AAAA", super::URL_SAFE_NO_PAD.encode(header))
+        };
+
+        let unknown_done = AtomicUsize::new(0);
+        let unknown_call = |kid: &str| {
+            let call = call(unknown_kid(kid));
+            async {
+                let res = call.await;
+                unknown_done.fetch_add(1, Ordering::SeqCst);
+                res
+            }
+        };
+        // Bounds a broken build to a failure instead of a hang.
+        let guard = Duration::from_secs(60);
+        let (unknown, (valid, unknown_done_first)) = tokio::join!(unknown_call("unknown"), async {
+            // The JWKS server holds its answer until this login is done, so
+            // the unknown-kid request finishes first only if the login waited
+            // for its fetch to time out.
+            tokio::time::timeout(guard, fetching)
+                .await
+                .unwrap()
+                .unwrap();
+            let valid = tokio::time::timeout(guard, call(token.clone()))
+                .await
+                .unwrap();
+            let unknown_done_first = unknown_done.load(Ordering::SeqCst);
+            release.send(()).unwrap();
+            (valid, unknown_done_first)
+        },);
+
+        assert_eq!(200, valid.status());
+        assert_eq!(
+            0, unknown_done_first,
+            "a valid login waited behind a JWKS fetch"
+        );
+        assert_eq!(401, unknown.status());
+    }
+
+    /// A failed login JWKS fetch starts the one second login cooldown, so a
+    /// provider outage costs at most one fetch a second.
+    #[tokio::test]
+    async fn a_failed_login_jwks_fetch_starts_a_one_second_cooldown() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let jwks = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&jwks)
+            .await;
+        let jwk_uri = format!("{}/jwks", jwks.uri());
+        let validation = validation("some-client", "some-iss");
+        let (app, state, _db) = login_app(
+            None,
+            None,
+            validation,
+            &jwk_uri,
+            default_manager_test_config(),
+        )
+        .await;
+        let (token, _) = setup(default_claim()).await;
+        let req = test::TestRequest::get()
+            .uri("/")
+            .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
+            .to_request();
+
+        let before = tokio::time::Instant::now();
+        assert_eq!(401, test::call_service(&app, req).await.status());
+        // Bounds instead of a timed retry, so a stalled machine cannot change
+        // the result.
+        let second = Duration::from_secs(1);
+        let until = state.issuer_jwk_cache.lock().await.cooldown_until["some-iss"];
+        assert!(before + second <= until && until <= tokio::time::Instant::now() + second);
     }
 
     #[tokio::test]
@@ -2380,6 +2608,275 @@ mod test {
         );
     }
 
+    /// A caller cannot find out if a tenant trusts the issuer of a token. All
+    /// rejections give the same reply and take the minimum time. This includes
+    /// tokens with a valid signature, because anyone can get such a token from
+    /// a public issuer, for example GitHub Actions.
+    #[tokio::test]
+    async fn federated_rejections_do_not_reveal_trusted_issuers() {
+        const TRUSTED: &str = "https://trusted.example.com";
+        const SLOW: &str = "https://slow.example.com";
+        const OPERATOR: &str = "https://operator.example.com";
+        let pem = |rsa: &RsaPrivateKey| {
+            EncodingKey::from_rsa_pem(rsa.to_pkcs1_pem(LineEnding::LF).unwrap().as_bytes()).unwrap()
+        };
+        let issuer_rsa = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let issuer_key = pem(&issuer_rsa);
+        let forged_key = pem(&RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap());
+        let public_key = DecodingKey::from_rsa_pem(
+            RsaPublicKey::from(&issuer_rsa)
+                .to_public_key_pem(LineEnding::LF)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let mut config = default_manager_test_config();
+        config.owner_trusts = crate::config::OwnerTrusts(vec![crate::config::OwnerTrust {
+            issuer: OPERATOR.to_string(),
+            subject: "repo:x".to_string(),
+            audience: None,
+        }]);
+        let (app, state, _db) = login_app(
+            None,
+            None,
+            validation("some-client", "some-iss"),
+            "some-url",
+            config,
+        )
+        .await;
+        {
+            let db = state.db.lock().await;
+            let tenant = db
+                .get_or_create_tenant_id(Uuid::now_v7(), "t".to_string(), "p".to_string())
+                .await
+                .unwrap();
+            for (name, issuer) in [("ci", TRUSTED), ("slow", SLOW)] {
+                db.create_oidc_trust(
+                    tenant,
+                    Uuid::now_v7(),
+                    name,
+                    None,
+                    issuer,
+                    "repo:x",
+                    None,
+                    Role::Write,
+                    crate::oidc::destination::TenantIssuerPolicy::PublicHttpsOnly,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        {
+            // The cooldown stops a JWKS fetch for an unknown kid.
+            let mut cache = state.issuer_jwk_cache.lock().await;
+            for issuer in [TRUSTED, OPERATOR] {
+                let keys = HashMap::from([("rsa01".to_owned(), public_key.clone())]);
+                cache.insert(issuer, keys);
+                cache.start_cooldown(issuer, Duration::from_secs(600));
+            }
+        }
+        // A held refresh gate makes a JWKS fetch for SLOW wait forever.
+        let gate = state.issuer_jwk_cache.lock().await.refresh_gate(SLOW);
+        let _slow_fetch = gate.lock().await;
+        let token = |iss: &str, kid: &str, key: &EncodingKey, exp: i64| {
+            let mut claim = default_claim();
+            claim.iss = iss.to_string();
+            claim.exp = exp;
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = Some(kid.to_string());
+            encode(&header, &claim, key).unwrap()
+        };
+        let reply = async |token: String| {
+            let req = test::TestRequest::get()
+                .uri("/")
+                .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
+                .to_request();
+            let sent = std::time::Instant::now();
+            let res = test::call_service(&app, req).await;
+            assert_eq!(401, res.status());
+            assert!(sent.elapsed() >= super::FEDERATED_REJECTION_FLOOR);
+            let header = res.headers().get("www-authenticate").cloned().unwrap();
+            (header, test::read_body(res).await)
+        };
+        let valid = Utc::now().timestamp() + 1000;
+
+        let cases = [
+            (
+                "untrusted issuer",
+                token("https://other.example.com", "rsa01", &forged_key, valid),
+            ),
+            ("unknown kid", token(TRUSTED, "unknown", &forged_key, valid)),
+            (
+                "forged signature",
+                token(TRUSTED, "rsa01", &forged_key, valid),
+            ),
+            // The subject of default_claim does not match "repo:x".
+            (
+                "subject unmatched",
+                token(TRUSTED, "rsa01", &issuer_key, valid),
+            ),
+            (
+                "expired",
+                token(TRUSTED, "rsa01", &issuer_key, valid - 10_000),
+            ),
+            (
+                "operator issuer",
+                token(OPERATOR, "rsa01", &forged_key, valid),
+            ),
+            ("slow issuer", token(SLOW, "rsa01", &forged_key, valid)),
+        ];
+        // Concurrent, so the test sleeps the minimum time once.
+        let reply = &reply;
+        let replies = futures_util::future::join_all(
+            cases.map(|(case, token)| async move { (case, reply(token).await) }),
+        );
+        let replies = tokio::time::timeout(10 * super::FEDERATED_REJECTION_FLOOR, replies)
+            .await
+            .expect("a rejection must not wait for a JWKS fetch");
+        assert_eq!(
+            format!(
+                "Bearer error_description=\"{}\"",
+                super::FEDERATED_TOKEN_REJECTED
+            ),
+            replies[0].1.0
+        );
+        for (case, reply) in &replies {
+            assert_eq!(&replies[0].1, reply, "{case}");
+        }
+
+        // A matching token from a tenant trust does not wait for the minimum time.
+        let mut claim = default_claim();
+        claim.iss = TRUSTED.to_string();
+        claim.sub = "repo:x".to_string();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("rsa01".to_string());
+        let req = test::TestRequest::get()
+            .uri("/")
+            .insert_header((
+                http::header::AUTHORIZATION,
+                format!("Bearer {}", encode(&header, &claim, &issuer_key).unwrap()),
+            ))
+            .to_request();
+        let sent = std::time::Instant::now();
+        assert_eq!(200, test::call_service(&app, req).await.status());
+        assert!(sent.elapsed() < super::FEDERATED_REJECTION_FLOOR);
+
+        // A database outage gives the same reply for an operator issuer.
+        state.db.lock().await.pool.close();
+        let mut outage = vec![];
+        for iss in ["https://other.example.com", OPERATOR] {
+            let req = test::TestRequest::get()
+                .uri("/")
+                .insert_header((
+                    http::header::AUTHORIZATION,
+                    format!("Bearer {}", token(iss, "rsa01", &forged_key, valid)),
+                ))
+                .to_request();
+            let res = test::call_service(&app, req).await;
+            outage.push((res.status(), test::read_body(res).await));
+        }
+        assert_eq!(outage[0], outage[1]);
+        assert!(outage[0].0.is_server_error());
+    }
+
+    /// A login whose key fetch takes longer than the minimum time is rejected,
+    /// but the fetch fills the cache, so the next login succeeds without delay.
+    /// A slow refresh of old keys does not reject a login.
+    #[tokio::test]
+    async fn federated_login_after_slow_key_fetch_succeeds_on_retry() {
+        use rsa::traits::PublicKeyParts;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let rsa = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let issuer = MockServer::start().await;
+        let floor = super::FEDERATED_REJECTION_FLOOR;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/openid-configuration"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(
+                        serde_json::json!({ "jwks_uri": format!("{}/jwks", issuer.uri()) }),
+                    )
+                    .set_delay(floor + Duration::from_secs(1)),
+            )
+            .mount(&issuer)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "keys": [{
+                "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rsa01",
+                "n": b64(rsa.n().to_bytes_be()), "e": b64(rsa.e().to_bytes_be()),
+            }] })),
+            )
+            .mount(&issuer)
+            .await;
+
+        let mut config = default_manager_test_config();
+        config.owner_trusts = crate::config::OwnerTrusts(vec![crate::config::OwnerTrust {
+            issuer: issuer.uri(),
+            subject: "some-sub".to_string(),
+            audience: None,
+        }]);
+        let (app, state, _db) = login_app(
+            None,
+            None,
+            validation("some-client", "some-iss"),
+            "some-url",
+            config,
+        )
+        .await;
+        let mut claim = default_claim();
+        claim.iss = issuer.uri();
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("rsa01".to_string());
+        let pem = rsa.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let token = encode(
+            &header,
+            &claim,
+            &EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let login = async || {
+            let req = test::TestRequest::get()
+                .uri("/")
+                .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
+                .to_request();
+            let sent = std::time::Instant::now();
+            let status = test::call_service(&app, req).await.status();
+            (status, sent.elapsed())
+        };
+
+        let (status, _) = login().await;
+        assert_eq!(401, status, "the key fetch is slower than the minimum time");
+        // The fetch holds the issuer's refresh gate until the cache is filled.
+        let gate = state
+            .issuer_jwk_cache
+            .lock()
+            .await
+            .refresh_gate(&issuer.uri());
+        drop(gate.lock().await);
+        let (status, elapsed) = login().await;
+        assert_eq!(200, status);
+        assert!(
+            elapsed < floor,
+            "a successful login does not wait: {elapsed:?}"
+        );
+
+        // When the keys are old and the refresh is slow, the old keys are used.
+        {
+            let mut cache = state.issuer_jwk_cache.lock().await;
+            cache.issuers.get_mut(&issuer.uri()).unwrap().fetched_at -= super::JWK_FRESH_FOR;
+            cache.cooldown_until.clear();
+        }
+        let (status, elapsed) = login().await;
+        assert_eq!(200, status);
+        assert!(elapsed >= floor, "the refresh was started: {elapsed:?}");
+    }
+
     #[tokio::test]
     async fn valid_api_key() {
         let validation = validation("some-client", "some-iss");
@@ -2517,17 +3014,255 @@ mod test {
         }
     }
 
-    /// An unverified token picks the `kid`, so a refresh that did not produce it
-    /// must not let the next request fetch again.
-    #[tokio::test]
-    async fn an_issuer_refresh_starts_a_cooldown() {
-        let mut cache = super::IssuerJwkCache::new();
-        assert!(!cache.refreshed_recently("https://idp.example.com"));
+    const COOLDOWN: Duration = Duration::from_secs(1);
 
-        cache.mark_refreshed("https://idp.example.com");
-        assert!(cache.refreshed_recently("https://idp.example.com"));
-        // The cooldown is per issuer, so one slow provider cannot block others.
-        assert!(!cache.refreshed_recently("https://other.example.com"));
+    fn one_key() -> HashMap<String, DecodingKey> {
+        HashMap::from([("real".to_string(), DecodingKey::from_secret(b"k"))])
+    }
+
+    /// Resolve `kid` for issuer "iss", counting fetches. The fetch succeeds
+    /// with [`one_key`] when `ok`, else fails.
+    async fn resolve_counting(
+        cache: &Arc<Mutex<super::IssuerJwkCache>>,
+        fetches: &Arc<AtomicUsize>,
+        kid: &str,
+        ok: bool,
+    ) -> Result<DecodingKey, AuthError> {
+        let fetches = fetches.clone();
+        let fetch = move || async move {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            if ok {
+                Ok(one_key())
+            } else {
+                Err(AuthError::JwkShape("issuer down".to_string()))
+            }
+        };
+        super::resolve_issuer_jwk(cache, "iss", kid, fetch, COOLDOWN).await
+    }
+
+    /// A finished refresh, success or failure, starts the cooldown, and a miss
+    /// within it costs no fetch.
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_refresh_starts_the_cooldown() {
+        let cache = Arc::new(Mutex::new(super::IssuerJwkCache::new()));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let count = || fetches.load(Ordering::SeqCst);
+        let tick = Duration::from_millis(1);
+
+        // After a failure.
+        assert!(
+            resolve_counting(&cache, &fetches, "real", false)
+                .await
+                .is_err()
+        );
+        tokio::time::advance(COOLDOWN - tick).await;
+        assert!(
+            resolve_counting(&cache, &fetches, "real", true)
+                .await
+                .is_err()
+        );
+        assert_eq!(1, count());
+        tokio::time::advance(tick).await;
+        assert!(
+            resolve_counting(&cache, &fetches, "real", true)
+                .await
+                .is_ok()
+        );
+        assert_eq!(2, count());
+
+        // After a success, also for a kid it did not return.
+        tokio::time::advance(COOLDOWN - tick).await;
+        assert!(
+            resolve_counting(&cache, &fetches, "unknown", true)
+                .await
+                .is_err()
+        );
+        assert_eq!(2, count());
+        tokio::time::advance(tick).await;
+        assert!(
+            resolve_counting(&cache, &fetches, "unknown", true)
+                .await
+                .is_err()
+        );
+        assert_eq!(3, count());
+
+        // The cooldown is per issuer, and a cached kid never fetches.
+        assert!(!cache.lock().await.cooling_down("other"));
+        assert!(
+            resolve_counting(&cache, &fetches, "real", true)
+                .await
+                .is_ok()
+        );
+        assert_eq!(3, count());
+    }
+
+    /// Misses that queue behind a refresh find the keys it fetched, rather
+    /// than the cooldown it started.
+    #[tokio::test]
+    async fn concurrent_misses_share_one_refresh() {
+        let cache = Arc::new(Mutex::new(super::IssuerJwkCache::new()));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let (first, second) = tokio::join!(
+            resolve_counting(&cache, &fetches, "real", true),
+            resolve_counting(&cache, &fetches, "real", true),
+        );
+        assert!(first.is_ok() && second.is_ok());
+        assert_eq!(1, fetches.load(Ordering::SeqCst));
+    }
+
+    /// A client can drop its request mid-fetch. The refresh must still finish,
+    /// or the cooldown would stay armed with no keys fetched.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_request_still_finishes_its_refresh() {
+        let cache = Arc::new(Mutex::new(super::IssuerJwkCache::new()));
+        let (started_tx, started) = oneshot::channel();
+        let (release, released) = oneshot::channel::<()>();
+        let fetch = move || async move {
+            started_tx.send(()).unwrap();
+            released.await.unwrap();
+            Ok(one_key())
+        };
+
+        let request = super::resolve_issuer_jwk(&cache, "iss", "real", fetch, COOLDOWN);
+        tokio::select! {
+            _ = request => panic!("the fetch has not been released yet"),
+            // Dropping `request` here is the client resetting the connection.
+            _ = started => {}
+        }
+        release.send(()).unwrap();
+        // The refresh holds the issuer's gate until it is done.
+        let gate = cache.lock().await.refresh_gate("iss");
+        let _done = gate.lock().await;
+
+        let cache = cache.lock().await;
+        assert!(cache.fresh("iss", "real").is_some());
+        assert!(cache.cooling_down("iss"));
+    }
+
+    /// Keys past the stale limit go on the next refresh of any issuer, so keys
+    /// nobody asks for again do not stay forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_drops_expired_keys() {
+        let mut cache = super::IssuerJwkCache::new();
+        cache.insert("a", one_key());
+        tokio::time::advance(super::JWK_STALE_LIMIT).await;
+        cache.insert("b", one_key());
+        assert_eq!(vec!["b"], cache.issuers.keys().collect::<Vec<_>>());
+    }
+
+    /// A failed refresh keeps the cached keys in use, through the cooldown it
+    /// starts, until they pass the stale limit.  Regression test for #7048,
+    /// where one failed fetch rejected every CI token for the cooldown.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_refresh_keeps_the_cached_keys() {
+        let cache = Arc::new(Mutex::new(super::IssuerJwkCache::new()));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let count = || fetches.load(Ordering::SeqCst);
+        assert!(
+            resolve_counting(&cache, &fetches, "real", true)
+                .await
+                .is_ok()
+        );
+
+        // Past freshness, the failed refresh and the cooldown keep the key.
+        tokio::time::advance(super::JWK_FRESH_FOR).await;
+        assert!(
+            resolve_counting(&cache, &fetches, "real", false)
+                .await
+                .is_ok()
+        );
+        assert_eq!(2, count());
+        assert!(
+            resolve_counting(&cache, &fetches, "real", false)
+                .await
+                .is_ok()
+        );
+        assert_eq!(2, count());
+
+        // Only the fetched keys are kept, not the kids a token asks for.
+        assert!(
+            resolve_counting(&cache, &fetches, "unknown", false)
+                .await
+                .is_err()
+        );
+
+        // Past the stale limit, the key is gone.
+        tokio::time::advance(super::JWK_STALE_LIMIT).await;
+        assert!(
+            resolve_counting(&cache, &fetches, "real", false)
+                .await
+                .is_err()
+        );
+        assert_eq!(3, count());
+    }
+
+    /// A successful refresh replaces the issuer's keys, so a key that the
+    /// issuer removed is not used again.
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_drops_keys_the_issuer_removed() {
+        let cache = Arc::new(Mutex::new(super::IssuerJwkCache::new()));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        assert!(
+            resolve_counting(&cache, &fetches, "real", true)
+                .await
+                .is_ok()
+        );
+
+        tokio::time::advance(super::JWK_FRESH_FOR).await;
+        let rotated = || async {
+            Ok(HashMap::from([(
+                "new".to_string(),
+                DecodingKey::from_secret(b"n"),
+            )]))
+        };
+        let result = super::resolve_issuer_jwk(&cache, "iss", "real", rotated, COOLDOWN).await;
+        assert!(result.is_err());
+        let cache = cache.lock().await;
+        assert!(cache.usable("iss", "real").is_none());
+        assert!(cache.fresh("iss", "new").is_some());
+    }
+
+    /// Concurrent requests with a stale key share one failed fetch, and the
+    /// request that waited on the gate still gets the cached key. This is the
+    /// case of #7048: many CI workers at once while the issuer is unreachable.
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_stale_hits_survive_a_failed_refresh() {
+        let cache = Arc::new(Mutex::new(super::IssuerJwkCache::new()));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let count = || fetches.load(Ordering::SeqCst);
+        assert!(
+            resolve_counting(&cache, &fetches, "real", true)
+                .await
+                .is_ok()
+        );
+
+        tokio::time::advance(super::JWK_FRESH_FOR).await;
+        let (first, second) = tokio::join!(
+            resolve_counting(&cache, &fetches, "real", false),
+            resolve_counting(&cache, &fetches, "real", false),
+        );
+        assert!(first.is_ok() && second.is_ok());
+        assert_eq!(2, count());
+
+        // Just inside the stale limit, after the cooldown: a failed fetch,
+        // and the key is still usable.
+        let tick = Duration::from_millis(1);
+        tokio::time::advance(super::JWK_STALE_LIMIT - super::JWK_FRESH_FOR - tick).await;
+        assert!(
+            resolve_counting(&cache, &fetches, "real", false)
+                .await
+                .is_ok()
+        );
+        assert_eq!(3, count());
+
+        // At the stale limit, within that fetch's cooldown: no fetch, no key.
+        tokio::time::advance(tick).await;
+        assert!(
+            resolve_counting(&cache, &fetches, "real", false)
+                .await
+                .is_err()
+        );
+        assert_eq!(3, count());
     }
 
     /// Concurrent misses for one issuer share a gate, so they cost one fetch.

@@ -43,7 +43,7 @@ use std::rc::Rc;
 use std::{
     borrow::Cow,
     cmp::{Ordering, min},
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     marker::PhantomData,
     ops::Deref,
     panic::Location,
@@ -1091,7 +1091,7 @@ where
 
         // Choose capacity heuristically.
         let mut batch = self.output_factories.weighted_items_factory().default_box();
-        batch.reserve(min(i1.len(), i2.len()));
+        batch.reserve(min(i1.len_upper_bound(), i2.len_upper_bound()));
 
         while cursor1.key_valid() && cursor2.key_valid() {
             match cursor1.key().cmp(cursor2.key()) {
@@ -1197,8 +1197,8 @@ where
         // Choose capacity heuristically.
         let mut builder = Z::Builder::with_capacity(
             &self.output_factories,
-            min(i1.key_count(), i2.key_count()),
-            min(i1.len(), i2.len()),
+            min(i1.key_count_upper_bound(), i2.key_count_upper_bound()),
+            min(i1.len_upper_bound(), i2.len_upper_bound()),
         );
 
         let mut output = output_key_factory.default_box();
@@ -1262,7 +1262,7 @@ impl JoinStats {
     }
 
     pub fn add_output_batch<Z: ZBatch>(&mut self, batch: &Z) {
-        self.output_batch_stats.add_batch(batch.len())
+        self.output_batch_stats.add_batch(batch.len_upper_bound())
     }
 }
 
@@ -1433,7 +1433,7 @@ where
 
         // Find the percentage of consolidated outputs
         let output_redundancy = MetaItem::Percent {
-            numerator: (stats.output_tuples - stats.output_batch_stats.total_size()) as u64,
+            numerator: stats.output_tuples as i64 - stats.output_batch_stats.total_size() as i64,
             denominator: stats.output_tuples as u64,
         };
 
@@ -1496,7 +1496,7 @@ where
 
 /// Estimates the key counts used to choose which side the joint cursor drives.
 ///
-/// [`BatchReader::key_count`] reports the sum of key counts across all batches,
+/// [`BatchReader::key_count_upper_bound`] reports the sum of key counts across all batches,
 /// which overstates what a cursor yields in two ways: a key held by several
 /// batches is counted once per batch, and keys whose weights add up to zero are
 /// counted even though the cursor skips them.
@@ -1510,13 +1510,22 @@ where
 ///
 /// Sampling is skipped when the smaller input is below [`MIN_KEYS_TO_SAMPLE`]:
 /// at that size neither side is expensive to drive.
+///
+/// # Arguments
+///
+/// * `delta` - this step's delta, the smaller input in the usual case.
+/// * `trace` - the trace to join it against.
+///
+/// # Returns
+///
+/// An upper bound on the keys each cursor will yield, `delta` first.
 fn estimate_input_key_counts<D, T>(delta: &D, trace: &T) -> (usize, usize)
 where
     D: BatchReader,
     T: BatchReader,
 {
-    let delta_key_count = delta.key_count();
-    let trace_key_count = trace.key_count();
+    let delta_key_count = delta.key_count_upper_bound();
+    let trace_key_count = trace.key_count_upper_bound();
 
     if min(delta_key_count, trace_key_count) < MIN_KEYS_TO_SAMPLE {
         return (delta_key_count, trace_key_count);
@@ -1613,10 +1622,10 @@ where
 
 impl<I, B, T, Z, Clk> StreamingBinaryOperator<Option<I>, T, Z> for JoinTrace<I, B, T, Z, Clk>
 where
-    I: WithSnapshot + 'static,
+    I: WithSnapshot + Clone + 'static,
     I::Batch: ZBatchReader<Time = ()>,
     B: ZBatch<Key = <<I as WithSnapshot>::Batch as BatchReader>::Key>,
-    T: ZBatchReader<Key = B::Key, Val = B::Val, Time = B::Time> + WithSnapshot<Batch = B>,
+    T: ZBatchReader<Key = B::Key, Val = B::Val, Time = B::Time> + WithSnapshot<Batch = B> + Clone,
     Z: IndexedZSet,
     Clk: WithClock<Time = T::Time> + 'static,
 {
@@ -1625,12 +1634,12 @@ where
     #[allow(clippy::await_holding_refcell_ref)]
     fn eval(
         self: Rc<Self>,
-        delta: &Option<I>,
-        trace: &T,
+        delta: Cow<'_, Option<I>>,
+        trace: Cow<'_, T>,
     ) -> impl futures::Stream<Item = (Z, bool, Option<Position>)> + 'static {
         let chunk_size = splitter_output_chunk_size();
 
-        let delta = delta.as_ref().map(|b| b.ro_snapshot());
+        let delta = (*delta).as_ref().map(|b| b.ro_snapshot());
 
         let trace = if self.flush.get() {
             Some(trace.ro_snapshot())
@@ -1655,8 +1664,8 @@ where
 
             self.empty_input.set(delta.is_empty());
             self.empty_output.set(true);
-            self.stats.borrow_mut().lhs_tuples += delta.len();
-            self.stats.borrow_mut().rhs_tuples = trace.len();
+            self.stats.borrow_mut().lhs_tuples += delta.len_upper_bound();
+            self.stats.borrow_mut().rhs_tuples = trace.len_upper_bound();
 
             let fetched = if Runtime::with_dev_tweaks(|dev_tweaks| dev_tweaks.fetch_join == Some(true)) {
                 trace.fetch(&delta).await
@@ -1772,17 +1781,23 @@ where
 
                     start += run_length;
 
-                    if let Entry::Vacant(vacant) = self.future_outputs.borrow_mut().entry(batch_time) {
-                        // Nothing searches this spine until it is output by the
-                        // operator, so it merges as an accumulator does.
-                        let mut spine = <Spine<Z> as Trace>::new(
-                            &self.output_factories,
-                            self.name.get(),
-                            TraceRole::Accumulator,
-                        );
-                        spine.insert(Z::dyn_from_tuples(&self.output_factories, (), &mut batch)).await;
-                        vacant.insert(spine);
-                    };
+                    // An earlier clock cycle may already have computed updates
+                    // for `batch_time`; add these to them.
+                    let updates = Z::dyn_from_tuples(&self.output_factories, (), &mut batch);
+                    self.future_outputs
+                        .borrow_mut()
+                        .entry(batch_time)
+                        .or_insert_with(|| {
+                            // Nothing searches this spine until it is output by
+                            // the operator, so it merges as an accumulator does.
+                            <Spine<Z> as Trace>::new(
+                                &self.output_factories,
+                                self.name.get(),
+                                TraceRole::Accumulator,
+                            )
+                        })
+                        .insert(updates)
+                        .await;
                     batch.clear();
                 }
 
@@ -1809,12 +1824,10 @@ where
                         //println!("v1: {}, w1: {}", v1, w1);
 
                         while joint_cursor.trace_cursor.val_valid() {
-                            // FIXME: this clone is only needed to avoid borrow checker error due to
-                            // borrowing `trace_cursor` below.
-                            joint_cursor.trace_cursor.val().clone_to(val.as_mut());
+                            let total_weight = **joint_cursor.trace_cursor.weight_checked();
+                            let v2 = joint_cursor.trace_cursor.val();
 
-                            (self.join_func.borrow_mut())(joint_cursor.delta_cursor.key(), v1, &val, &mut |k, v| {
-                                let total_weight = **joint_cursor.trace_cursor.weight_checked();
+                            (self.join_func.borrow_mut())(joint_cursor.delta_cursor.key(), v1, v2, &mut |k, v| {
                                 let (kv, w) = output_tuple.split_mut();
                                 let (key, val) = kv.split_mut();
 
@@ -1937,7 +1950,7 @@ mod key_count_estimate_test {
         let delta = snapshot(vec![rows(0..N, -1), rows(0..N, 1)]);
         let trace = snapshot(vec![rows(0..N, 1)]);
 
-        assert_eq!(delta.key_count(), 2 * N as usize);
+        assert_eq!(delta.key_count_upper_bound(), 2 * N as usize);
 
         let (delta_keys, _) = estimate_input_key_counts(&delta, &trace);
         assert_eq!(delta_keys, 0);
@@ -1958,7 +1971,7 @@ mod key_count_estimate_test {
         let trace = snapshot(vec![rows(0..N, 1)]);
 
         // Two thirds of the stored key slots belong to keys that cancel.
-        assert_eq!(delta.key_count(), (N + N / 2) as usize);
+        assert_eq!(delta.key_count_upper_bound(), (N + N / 2) as usize);
 
         const DRAWS: usize = 50;
         let mean = (0..DRAWS)
@@ -1986,7 +1999,7 @@ mod key_count_estimate_test {
                     .collect(),
             );
 
-            assert_eq!(delta.key_count(), N as usize);
+            assert_eq!(delta.key_count_upper_bound(), N as usize);
 
             let (delta_keys, _) = estimate_input_key_counts(&delta, &trace);
             assert_eq!(delta_keys, N as usize, "batch_count={batch_count}");
@@ -2008,7 +2021,7 @@ mod key_count_estimate_test {
             // Every batch holds the same live keys, so the cursor yields N / 2.
             let delta = snapshot(vec![rows(0..N / 2, 1); batch_count]);
 
-            let key_count = delta.key_count();
+            let key_count = delta.key_count_upper_bound();
             assert_eq!(key_count, batch_count * (N / 2) as usize);
 
             let (delta_keys, _) = estimate_input_key_counts(&delta, &trace);
@@ -2035,10 +2048,10 @@ mod key_count_estimate_test {
 pub(crate) mod test {
     use crate::utils::test::CIRCUIT_CASES;
     use crate::{
-        DBData, Runtime, Stream, ZWeight,
+        DBData, NestedCircuit, Runtime, Stream, ZWeight,
         circuit::CircuitConfig,
         indexed_zset,
-        typed_batch::{OrdZSet, TypedBatch},
+        typed_batch::{OrdIndexedZSet, OrdZSet, TypedBatch},
         utils::Tup2,
         zset,
     };
@@ -2394,6 +2407,104 @@ pub(crate) mod test {
                 expected_outputs.next().unwrap()
             );
         }
+    }
+
+    /// A level of a seed in [`check_join_across_iterations`]: `(seed, level)`.
+    pub(crate) type Level = Tup2<u64, u64>;
+
+    /// Checks that a join in a recursive scope keeps every update it computes
+    /// for a later iteration, including updates that several iterations
+    /// compute for the same one.
+    ///
+    /// Each seed derives its level `n` in iteration `n`, and the recursion
+    /// pairs up all levels with `join`.  In the second transaction, every
+    /// level of the new seed meets the levels that the first transaction
+    /// derived in later iterations, so consecutive iterations compute pairs
+    /// for the same later iterations.
+    ///
+    /// # Arguments
+    ///
+    /// * `join` - joins a stream of levels, all under the same key, with
+    ///   itself, returning every pair of levels.
+    pub(crate) fn check_join_across_iterations<F>(join: F)
+    where
+        F: Fn(
+                &Stream<NestedCircuit, OrdIndexedZSet<u64, Level>>,
+            ) -> Stream<NestedCircuit, OrdZSet<Tup2<Level, Level>>>
+            + Clone
+            + Send
+            + 'static,
+    {
+        const MAX_LEVEL: u64 = 3;
+
+        for workers in [1, 4] {
+            let join = join.clone();
+            let (mut circuit, (seeds_handle, pairs_handle)) =
+                Runtime::init_circuit(workers, move |circuit| {
+                    let (seeds, seeds_handle) = circuit.add_input_zset::<u64>();
+
+                    let (_levels, pairs) = circuit
+                        .recursive(
+                            |child,
+                             (levels, _pairs): (
+                                Stream<_, OrdZSet<Level>>,
+                                Stream<_, OrdZSet<Tup2<Level, Level>>>,
+                            )| {
+                                let seeds = seeds.delta0(child);
+
+                                let next_levels = seeds.map(|seed| Tup2(*seed, 0)).plus(
+                                    &levels.flat_map(|Tup2(seed, level)| {
+                                        (*level < MAX_LEVEL).then(|| Tup2(*seed, level + 1))
+                                    }),
+                                );
+
+                                // A single key, so that every level meets
+                                // every other level.
+                                let pairs = join(&levels.map_index(|level| (0, *level)));
+
+                                Ok((next_levels, pairs))
+                            },
+                        )
+                        .unwrap();
+
+                    Ok((
+                        seeds_handle,
+                        pairs.accumulate_integrate().accumulate_output(),
+                    ))
+                })
+                .unwrap();
+
+            for seeds in 1..=2 {
+                seeds_handle.push(seeds, 1);
+                circuit.transaction().unwrap();
+
+                let levels = (1..=seeds)
+                    .flat_map(|seed| (0..=MAX_LEVEL).map(move |level| Tup2(seed, level)))
+                    .collect::<Vec<_>>();
+                let expected = levels
+                    .iter()
+                    .flat_map(|level1| {
+                        levels
+                            .iter()
+                            .map(move |level2| Tup2(Tup2(*level1, *level2), 1))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    pairs_handle.concat().consolidate(),
+                    OrdZSet::from_keys((), expected),
+                    "workers: {workers}, seeds: {seeds}"
+                );
+            }
+
+            circuit.kill().unwrap();
+        }
+    }
+
+    #[test]
+    fn join_trace_accumulates_future_updates() {
+        check_join_across_iterations(|levels| {
+            levels.join(levels, |_key, level1, level2| Tup2(*level1, *level2))
+        });
     }
 
     fn antijoin_test(transaction: bool) {

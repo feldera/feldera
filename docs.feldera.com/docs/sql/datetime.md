@@ -39,6 +39,10 @@ The date type represents a Gregorian calendar date, independent of
 time zone.  This extends to dates before the Gregorian calendar was
 introduced, effectively meaning that the dates use a <a href="https://en.wikipedia.org/wiki/Proleptic_Gregorian_calendar">Proleptic calendar</a>.
 
+The legal dates are `0001-01-01` to `9999-12-31`.  A computation whose
+result is outside this range stops the pipeline with an error.  An input
+value outside this range is a parse error.
+
 ### Date literals
 
 `DATE` literals have the form `DATE 'YYYY-MM-DD'`.  Trailing spaces
@@ -78,8 +82,13 @@ Values of type `DATE` can be compared using `=`, `<>`, `!=`, `<`, `>`,
 ## Times
 
 A time represents the time of day, a value between 0 and 24 hours
-(excluding the latter).  Time values are stored to a precision of
-nanoseconds -- 9 subsecond digits.  Leap seconds are not supported.
+(excluding the latter).  An input value outside this range is a parse
+error.  Time values are stored to a precision of
+nanoseconds -- 9 subsecond digits.  Leap seconds are not supported:
+when a string is converted to a `TIME`, by a cast, by `PARSE_TIME`, or
+when reading input data, a time with 60 seconds is read as the last
+nanosecond before the next minute.  For example, `'12:30:60'` is
+`12:30:59.999999999`.
 The specified scale for the `TIME` data type is ignored, and it is
 always assumed to be `TIME(9)`.
 
@@ -145,6 +154,12 @@ precision of microseconds (6 digits for fractions of second).  The
 specified scale for the `TIMESTAMP` data type is ignored, and it is
 always assumed to be `TIMESTAMP(6)`.
 
+The legal timestamps are `0001-01-01 00:00:00` to `9999-12-31
+23:59:59.999999` (in UTC for `TIMESTAMP WITH TIME ZONE`).  Values
+outside this range behave as for [dates](#dates).  Leap seconds are
+handled as for [times](#times), to microsecond precision: for example,
+`'2024-12-31 23:59:60'` is `2024-12-31 23:59:59.999999`.
+
 ### Timestamp literals
 
 `TIMESTAMP` literals have the form `TIMESTAMP 'YYYY-MM-DD
@@ -160,9 +175,11 @@ In general any operation that is available on a `TIMESTAMP` value can
 also be applied on a `TIMESTAMP WITH TIME ZONE` value.
 
 A cast from a numeric value to a `TIMESTAMP` interprets the numeric
-value as an (big integer) number of milliseconds since the Unix epoch.
-Conversely, a cast from a `TIMESTAMP` to a numeric value retrieves the
-number of milliseconds since the Unix epoch from the timestamp.
+value as a number of milliseconds since the Unix epoch; a fraction of a
+millisecond is rounded to the nearest microsecond.  Conversely, a cast
+from a `TIMESTAMP` to a numeric value retrieves the number of
+milliseconds since the Unix epoch from the timestamp; a cast to an
+integer or floating point type rounds down to whole milliseconds.
 
 <table>
   <tr>
@@ -269,7 +286,35 @@ they can appear in the computed views.
 There are two kinds of intervals: short (from `DAY` to `SECOND`), and
 long (`YEAR` to `MONTH`).  Short intervals are represented with a
 precision of microseconds.  Long intervals are represented with a
-precision of an integer number of months.
+precision of an integer number of months.  A short interval can be at
+most about 106 million days (about 292,000 years), positive or
+negative.  A long interval can be at most about 179 million years,
+positive or negative.
+
+As the SQL standard specifies, an interval value holds whole numbers
+in every field except `SECOND`: an `INTERVAL YEAR` holds a whole number of years, and an `INTERVAL DAY
+TO HOUR` holds whole days and hours.  An operation that produces an
+interval truncates the value toward zero to the last field of the
+result type:
+
+- a cast between interval types: `CAST(INTERVAL '19' MONTH AS INTERVAL
+  YEAR)` is `INTERVAL '1' YEAR`, and `CAST(INTERVAL '-25' HOUR AS
+  INTERVAL DAY)` is `INTERVAL '-1' DAY`;
+- the product or the quotient of an interval and a number, which has
+  the type of the interval: `INTERVAL '1' YEAR * 1.5` is `INTERVAL '1'
+  YEAR`, and `INTERVAL '1' DAY / 2` is `INTERVAL '0' DAY`;
+- the difference of two dates, times or timestamps, which has the type
+  of its qualifier, and counts the boundaries of its last field between
+  the two values: `(DATE '2021-01-01' - DATE '2020-12-31') YEAR` is
+  `INTERVAL '1' YEAR`, and `(TIMESTAMP '2020-01-02 01:00:00' - TIMESTAMP
+  '2020-01-01 23:00:00') DAY` is `INTERVAL '1' DAY`.  `TIMESTAMPDIFF`
+  counts the elapsed units instead: `TIMESTAMPDIFF(YEAR, DATE
+  '2020-12-31', DATE '2021-01-01')` is 0;
+- a cast of a number: `CAST(-1.5 AS INTERVAL DAY)` is `INTERVAL '-1'
+  DAY`.
+
+Seconds can have fractions, with the standard's default precision of
+microseconds: `INTERVAL '1' SECOND * 1.5` is `INTERVAL '1.5' SECOND`.
 
 ### Interval literals
 
@@ -335,6 +380,10 @@ The following arithmetic operations are supported:
 | _interval_ `*` _double_           | `INTERVAL`         | Multiply an interval by a scalar                                 |
 | _interval_ `/` _double_           | `INTERVAL`         | Divide an interval by a scalar                                   |
 
+An interval computation whose result is too large for the interval
+type stops the pipeline with an error.  This includes multiplication
+by a `NaN` or infinite `DOUBLE`.
+
 Arithmetic involving a `TIME` value always produces a (positive)
 `TIME` value, between `00:00:00` (inclusive) and `24:00:00`
 (exclusive).  One can think of the computation as being performed in
@@ -397,8 +446,8 @@ is a `TIMESTAMP WITHOUT TIMEZONE` returning the current time in the UTC
 timezone, and thus is guaranteed to always be increasing.
 
 By default, in the absence of new inputs, a step is triggered every
-100 milliseconds.  This behavior is controlled by the
-`clock_resolution_usecs` pipeline configuration setting.
+second.  This behavior is controlled by the
+`clock_resolution` pipeline configuration setting.
 
 ### Clock timezone offset
 
@@ -492,7 +541,7 @@ https://docs.rs/chrono/latest/chrono/format/strftime/index.html
 
 |Spec. | Example | Description |
 |------|---------|-------------|
-| %Y   |2001     |The full proleptic Gregorian year, zero-padded to 4 digits. chrono supports years from -262144 to 262143. Note: years before 1 BCE or after 9999 CE, require an initial sign (+/-). |
+| %Y   |2001     |The full proleptic Gregorian year, zero-padded to 4 digits. Legal years are 1 to 9999. |
 | %C   |20       |The proleptic Gregorian year divided by 100, zero-padded to 2 digits. |
 | %y   |01       |The proleptic Gregorian year modulo 100, zero-padded to 2 digits. |
 | %m   |07       |Month number (01–12), zero-padded to 2 digits. |

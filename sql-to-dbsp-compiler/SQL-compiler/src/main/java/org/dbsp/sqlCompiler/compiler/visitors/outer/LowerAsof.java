@@ -35,6 +35,7 @@ import org.dbsp.util.graph.Port;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -54,8 +55,10 @@ public class LowerAsof implements CircuitTransform {
         // Maps an integrate trace node in the original graph to the asof join operator that it should be moved to
         Map<IGCOperator, DBSPConcreteAsofJoinOperator> leftGces = new HashMap<>();
         Map<IGCOperator, DBSPConcreteAsofJoinOperator> rightGces = new HashMap<>();
-        // Maps an integrate trace operator in the new graph to the original one
-        Map<IGCOperator, IGCOperator> original = new HashMap<>();
+        // Maps an integrate trace operator in the new graph to the original one.
+        // The dependency edges below are added in the iteration order of this map, and that
+        // order breaks ties when the circuit is sorted, so it must be the insertion order.
+        Map<IGCOperator, IGCOperator> original = new LinkedHashMap<>();
 
         Graph graph = new Graph(this.compiler);
         graph.apply(circuit);
@@ -63,7 +66,7 @@ public class LowerAsof implements CircuitTransform {
         // First scan the circuit, populate the maps, and replace asof operators
         var lower = new LowerAsofInner(compiler, graph.graphs, leftGces, rightGces, original);
         circuit = lower.apply(circuit);
-        if (leftGces.isEmpty()) {
+        if (leftGces.isEmpty() && rightGces.isEmpty()) {
             return circuit;
         }
 
@@ -226,8 +229,7 @@ public class LowerAsof implements CircuitTransform {
                             .closure(l);
             DBSPMapIndexOperator leftIndex = new DBSPMapIndexOperator(
                     node, toLeftKey,
-                    TypeCompiler.makeIndexedZSet(keyType, wrapper.getType()),
-                    false, this.mapped(join.left()));
+                    TypeCompiler.makeIndexedZSet(keyType, wrapper.getType()), this.mapped(join.left()));
             this.addOperator(leftIndex);
 
             DBSPComparatorExpression rightComparator =
@@ -241,8 +243,7 @@ public class LowerAsof implements CircuitTransform {
                             .closure(r);
             DBSPMapIndexOperator rightIndex = new DBSPMapIndexOperator(
                     node, toRightKey,
-                    TypeCompiler.makeIndexedZSet(keyType, wrapper.getType()),
-                    false, this.mapped(join.right()));
+                    TypeCompiler.makeIndexedZSet(keyType, wrapper.getType()), this.mapped(join.right()));
             this.addOperator(rightIndex);
 
             DBSPType wrappedLeftType = new DBSPTypeWithCustomOrd(node, leftElementType, leftComparatorType);
@@ -290,24 +291,25 @@ public class LowerAsof implements CircuitTransform {
 
             DBSPConcreteAsofJoinOperator result = new DBSPConcreteAsofJoinOperator(node, join.getOutputZSetType(),
                     function, leftTimestamp, rightTimestamp, join.comparator,
-                    join.isMultiset, join.isLeft,
+                    join.isLeft,
                     leftIndex.outputPort(), rightIndex.outputPort())
                     .copyAnnotations(join)
                     .to(DBSPConcreteAsofJoinOperator.class);
             this.map(join, result);
 
             // If there is an IntegrateTraceRetainValues operator on the left input, it needs to be moved.
+            // The graph has edges per operator, so a successor can read another output of the input.
             CircuitGraph graph = this.getGraph();
             for (Port<DBSPOperator> port : graph.getSuccessors(join.left().operator)) {
                 IGCOperator op = port.node().as(DBSPIntegrateTraceRetainValuesOperator.class);
-                if (op != null)
+                if (op != null && op.garbageCollects(join.left()))
                     Utilities.putNew(this.leftGces, op, result);
             }
 
             // Similar procedure for the right input
             for (Port<DBSPOperator> port : graph.getSuccessors(join.right().operator)) {
                 IGCOperator op = port.node().as(DBSPIntegrateTraceRetainNValuesOperator.class);
-                if (op != null)
+                if (op != null && op.garbageCollects(join.right()))
                     Utilities.putNew(this.rightGces, op, result);
             }
         }

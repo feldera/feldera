@@ -1,9 +1,9 @@
 <script lang="ts">
   import type { Loadable } from '@square/svelte-store'
+  import { InlineDropdown } from 'common-ui'
   import { slide } from 'svelte/transition'
-  import InlineDropdown from '$lib/components/common/InlineDropdown.svelte'
-  import ErrorTile from '$lib/components/health/ErrorTile.svelte'
-  import type { SystemError } from '$lib/compositions/health/systemErrors'
+  import ErrorTile from '#lib/components/health/ErrorTile.svelte'
+  import type { SystemError } from '#lib/compositions/health/systemErrors.ts'
 
   const { systemErrors, close }: { systemErrors: Loadable<SystemError[]>; close?: () => void } =
     $props()
@@ -28,7 +28,7 @@
                 ></div>
                 <a
                   href={systemError.cause.source}
-                  class="text-primary-500"
+                  class="text-secondary-600-400"
                   onclick={(e) => {
                     close?.()
                   }}

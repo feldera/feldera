@@ -25,7 +25,7 @@ import { render } from 'vitest-browser-svelte'
 // browser is computed from `window.location` — here the vitest dev-server
 // origin, not the Feldera manager. Point it at the same origin the API client
 // uses (configureTestClient) so the WebSocket reaches the running instance.
-vi.mock('$lib/functions/configs/felderaEndpoint', () => {
+vi.mock('#lib/functions/configs/felderaEndpoint.ts', () => {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env ?? {}
   const felderaEndpoint = (
     env.FELDERA_TEST_API_ORIGIN ??
@@ -45,7 +45,7 @@ vi.mock('$app/state', () => ({
   }
 }))
 
-import { getExtendedPipeline, putPipeline } from '$lib/services/pipelineManager'
+import { getExtendedPipeline, putPipeline } from '#lib/services/pipelineManager.ts'
 import {
   cleanupPipeline,
   configureTestClient,
@@ -53,7 +53,7 @@ import {
   startPipelineAndWaitForRunning,
   TEST_COMPILATION_PROFILE,
   waitForCompilation
-} from '$lib/services/testPipelineHelpers'
+} from '#lib/services/testPipelineHelpers.ts'
 import TabAdHocQuery from './TabAdHocQuery.svelte'
 
 const PIPELINE_NAME = 'test-adhoc-query-errors'
@@ -83,10 +83,13 @@ describe('TabAdHocQuery — runtime error propagation over WebSocket', () => {
 
   // Render the tab against the running pipeline, type `sql`, and run it.
   const runQuery = async (sql: string) => {
-    const { unmount } = render(TabAdHocQuery, {
+    const { unmount, container } = render(TabAdHocQuery, {
       pipeline: { current: pipeline },
       deleted: false
     })
+    // The results scroll box is at most 80% of the tab's height, and the virtual list renders
+    // only the rows that fit. The tab fills its parent, so the parent needs a height.
+    container.style.height = '600px'
     await page.getByRole('textbox').first().fill(sql)
     await page.getByRole('button', { name: 'Run query' }).first().click()
     return unmount

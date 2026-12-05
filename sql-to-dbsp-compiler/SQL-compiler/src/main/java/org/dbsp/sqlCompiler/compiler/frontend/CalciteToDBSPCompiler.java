@@ -64,6 +64,7 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexOver;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlInsert;
@@ -71,7 +72,7 @@ import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlNodeList;
 import org.apache.calcite.sql.SqlUserDefinedTypeNameSpec;
-import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.annotation.Annotations;
@@ -129,7 +130,7 @@ import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.RelColumnMetadata;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
-import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlUserDefinedAggregationFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlUserDefinedAggregationFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
@@ -150,6 +151,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateViewStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.DeclareViewStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.DropTableStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.RelStatement;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlRemove;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.SetOptionStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.TableModifyStatement;
@@ -204,7 +206,6 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeShortInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeLongInterval;
-import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeUSize;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVoid;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
@@ -224,6 +225,8 @@ import org.dbsp.util.Shuffle;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -250,7 +253,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
     // Result is deposited here
     @Nullable private DBSPCircuit circuit;
     // Map each compiled RelNode operator to its DBSP implementation.
-    final Map<RelNode, DBSPSimpleOperator> nodeOperator;
+    Map<RelNode, DBSPSimpleOperator> nodeOperator;
     final TableContents tableContents;
     final CompilerOptions options;
     final DBSPCompiler compiler;
@@ -259,6 +262,13 @@ public class CalciteToDBSPCompiler extends RelVisitor
     final ProgramMetadata metadata;
     /** Recursive views, indexed by actual view name (not rewritten name) */
     final Map<ProgramIdentifier, DeclareViewStatement> recursiveViews = new HashMap<>();
+    /** Finds which operators of the circuit under construction may produce multisets.\
+     * This is a visitor which will be used on an incomplete circuit.
+     * However, the visitor is read-only and is safe to be used, 
+     * since operators are created in topological order, and whenever
+     * this visitor is invoked it will produce a result for a 
+     * "prefix" of the final circuit. */
+    MultisetAnalysis multisets;
 
     /**
      * Create a compiler that translated from calcite to DBSP circuits.
@@ -274,6 +284,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
         this.options = options;
         this.ancestors = new ArrayList<>();
         this.metadata = metadata;
+        this.multisets = new MultisetAnalysis(compiler);
     }
 
     private DBSPCircuit getCircuit() {
@@ -305,6 +316,9 @@ public class CalciteToDBSPCompiler extends RelVisitor
         }
         DBSPCircuit result = this.circuit;
         this.circuit = null;
+        // Both reference every operator of the circuit, and nothing reads them after this point
+        this.nodeOperator = new HashMap<>();
+        this.multisets = new MultisetAnalysis(this.compiler);
         return result;
     }
 
@@ -313,7 +327,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
      * a distinct operator is introduced in the circuit. */
     private DBSPSimpleOperator getInputAs(RelNode input, boolean asMultiset) {
         DBSPSimpleOperator op = this.getOperator(input);
-        if (op.isMultiset && !asMultiset) {
+        if (!asMultiset && this.multisets.isMultiset(op.outputPort())) {
             op = new DBSPStreamDistinctOperator(CalciteObject.create(input), op.outputPort());
             this.addOperator(op);
         }
@@ -409,50 +423,21 @@ public class CalciteToDBSPCompiler extends RelVisitor
     }
 
     void visitCorrelate(LogicalCorrelate correlate) {
-        /*
-         We decorrelate queries using Calcite's optimizer, which doesn't always work.
-         In particular, it won't decorrelate queries with unnest.
-         Here we check for unnest-type queries.  We assume that unnest queries
-         have a restricted plan of this form:
-         LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{...}])
-            LeftSubquery (arbitrary)
-            Uncollect
-              LogicalProject(COL=[$cor0.ARRAY])  // uncollectInput
-                LogicalValues(tuples=[[{ 0 }]])
-         or
-         LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{...}])
-            LeftSubquery
-            LogicalFilter // rightFilter
-              Uncollect
-                LogicalProject(COL=[$cor0.ARRAY])  // uncollectInput
-                  LogicalValues(tuples=[[{ 0 }]])
-         or
-         LogicalCorrelate(correlation=[$cor0], joinType=[inner], requiredColumns=[{...}])
-            LeftSubquery
-            LogicalProject // rightProject
-              Uncollect
-                LogicalProject(COL=[$cor0.ARRAY])  // uncollectInput
-                  LogicalValues(tuples=[[{ 0 }]])
-         Instead of projecting and joining again we directly apply flatmap.
-         The translation for this is:
-         stream.flat_map({
-           move |x: &Tuple2<Vec<i32>, Option<i32>>, | -> _ {
-             let xA: Vec<i32> = x.0.clone();
-             let xB: x.1.clone();
-             x.0.clone().into_iter().map({
-                move |e: i32, | -> Tuple3<Vec<i32>, Option<i32>, i32> {
-                    Tuple3::new(xA.clone(), xB.clone(), e)
-                }
-             })
-         }});
-         */
         CalciteObject node = CalciteObject.create(correlate);
         DBSPTypeTuple type = this.convertType(
                 node.getPositionRange(), correlate.getRowType(), false).to(DBSPTypeTuple.class);
 
         if (!isImplementableCorrelate(correlate)) {
-            if (correlate.getJoinType() != JoinRelType.INNER)
-                throw new UnimplementedException("LEFT JOIN UNNEST");
+            // The node under the Project and Filter nodes of the right input
+            RelNode rightBase = correlate.getRight();
+            while (rightBase instanceof Project || rightBase instanceof Filter)
+                rightBase = rightBase.getInput(0);
+            if (correlate.getJoinType() != JoinRelType.INNER && rightBase instanceof Uncollect)
+                // CORRELATE_UNCOLLECT_MERGE turns a LEFT correlate directly over UNNEST into an
+                // outer Uncollect; a filter or projection between them must run before the NULL padding.
+                throw new UnimplementedException(
+                        "LEFT JOIN UNNEST with a join condition other than TRUE, " +
+                        "or LEFT JOIN with a subquery over UNNEST", node);
             throw this.decorrelateError(node);
         }
         this.visit(correlate.getLeft(), 0, correlate);
@@ -532,7 +517,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
         DBSPFlatmap flatmap = new DBSPFlatmap(node,
                 leftElementType, arrayExpression,
                 Linq.range(0, leftElementType.size()),
-                rightProjections, ordinalityIndexType, new IdShuffle(shuffleSize));
+                rightProjections, ordinalityIndexType, uncollect.isOuter, new IdShuffle(shuffleSize));
 
         DBSPTypeFunction functionType = new DBSPTypeFunction(type, leftElementType.ref());
         Utilities.enforce(flatmap.getType().sameType(functionType),
@@ -709,49 +694,78 @@ public class CalciteToDBSPCompiler extends RelVisitor
     }
 
     void visitUncollect(Uncollect uncollect) {
-        // This represents an unnest:
-        // flat_map(move |x| { x.0.into_iter().map(move |e| Tup1::new(e)) })
-        // or, with ordinality:
-        // flat_map(move |x| { x.0.into_iter().map(move |e, i| Tup2::new(e, i+1)) })
-        IntermediateRel node = CalciteObject.create(uncollect);
-        DBSPType type = this.convertType(node.getPositionRange(), uncollect.getRowType(), false);
-        RelNode input = uncollect.getInput();
-        DBSPTypeTuple inputRowType = this.convertType(node.getPositionRange(), input.getRowType(), false).to(DBSPTypeTuple.class);
-        // We expect this to be a single-element tuple whose type is a vector.
-        DBSPSimpleOperator opInput = this.getInputAs(input, true);
-        DBSPType indexType = null;
-        if (uncollect.withOrdinality) {
-            DBSPTypeTuple tuple = type.to(DBSPTypeTuple.class);
-            indexType = tuple.getFieldType(tuple.size() - 1);
-        }
-        if (inputRowType.size() > 1) {
+        /*
+        This represents an unnest:
+        The translation for this is:
+        stream.flat_map({
+                move |x: &Tuple2<Vec<i32>, Option<i32>>, | -> _ {
+            let xA: Vec<i32> = x.0.clone();
+            let xB: x.1.clone();
+            x.0.clone().into_iter().map({
+                    move |e: i32, | -> Tuple3<Vec<i32>, Option<i32>, i32> {
+                Tuple3::new(xA.clone(), xB.clone(), e)
+            }
+             })
+        }});
+         */
+        CalciteObject node = CalciteObject.create(uncollect);
+        DBSPTypeTuple type = this.convertType(
+                node.getPositionRange(), uncollect.getRowType(), false).to(DBSPTypeTuple.class);
+        if (uncollect.getCollectionFieldIndices().cardinality() != 1)
             throw new UnimplementedException("UNNEST of multiple collections", node);
-        }
-        DBSPVariablePath data = new DBSPVariablePath(inputRowType.ref());
-        DBSPType arrayType = data.deref().field(0).getType();
-        DBSPType collectionElementType = arrayType.to(ICollectionType.class).getElementType();
-        DBSPClosureExpression getField0 = data.deref().field(0).closure(data);
+        int collectionField = uncollect.getCollectionFieldIndices().stream().iterator().next();
 
-        int shuffleSize = 0;
-        if (indexType != null) {
-            if (indexType.is(DBSPTypeTupleBase.class))
-                shuffleSize += indexType.to(DBSPTypeTupleBase.class).size();
-            else
-                shuffleSize += 1;
-        }
-        if (collectionElementType.is(DBSPTypeTupleBase.class)) {
-            shuffleSize += collectionElementType.to(DBSPTypeTupleBase.class).size();
-        } else {
-            shuffleSize += 1;
+        RelNode input = uncollect.getInput();
+        DBSPTypeTuple inputRowType = this.convertType(node.getPositionRange(), input.getRowType(), false)
+                .to(DBSPTypeTuple.class);
+        DBSPSimpleOperator inputOperator = this.getInputAs(input, true);
+
+        DBSPVariablePath dataVar = new DBSPVariablePath(inputRowType.ref());
+        DBSPClosureExpression arrayExpression = dataVar.deref().field(collectionField).closure(dataVar);
+        DBSPTypeTuple uncollectElementType = this.convertType(
+                node.getPositionRange(), uncollect.getRowType(), false).to(DBSPTypeTuple.class);
+        DBSPType collectionElementType = arrayExpression.getResultType().to(ICollectionType.class).getElementType();
+        if (collectionElementType.mayBeNull) {
+            // This seems to be a bug in Calcite, we should not need to do this adjustment
+            if (uncollect.withOrdinality) {
+                List<DBSPType> fieldTypes = new ArrayList<>();
+                DBSPTypeTuple tuple = uncollectElementType.to(DBSPTypeTuple.class);
+                for (int i = 0; i < tuple.size(); i++) {
+                    DBSPType ft = tuple.getFieldType(i);
+                    if (i < tuple.size() - 1)
+                        // skip the ordinality field
+                        ft = ft.withMayBeNull(true);
+                    fieldTypes.add(ft);
+                }
+                uncollectElementType = new DBSPTypeTuple(fieldTypes);
+            } else {
+                uncollectElementType = uncollectElementType.withMayBeNull(true).to(DBSPTypeTuple.class);
+            }
         }
 
-        DBSPFlatmap function = new DBSPFlatmap(node, inputRowType, getField0,
-                Linq.list(), null, indexType, new IdShuffle(shuffleSize));
+        DBSPType ordinalityIndexType = null;
+        if (uncollect.withOrdinality) {
+            // Index field is always last.
+            ordinalityIndexType = uncollectElementType.getFieldType(uncollectElementType.size() - 1);
+            // This should really be a BIGINT
+            Utilities.enforce(ordinalityIndexType.is(DBSPTypeBaseType.class));
+        }
+
+        int shuffleSize = type.size();
+        DBSPFlatmap flatmap = new DBSPFlatmap(node,
+                inputRowType, arrayExpression,
+                Linq.list(uncollect.getPassthroughFieldIndices()),
+                null, ordinalityIndexType, uncollect.isOuter, new IdShuffle(shuffleSize));
+
         DBSPTypeFunction functionType = new DBSPTypeFunction(type, inputRowType.ref());
-        Utilities.enforce(function.getType().sameType(functionType));
-        DBSPFlatMapOperator flatMap = new DBSPFlatMapOperator(node.getFinal(), function,
-                TypeCompiler.makeZSet(type), opInput.outputPort());
-        this.assignOperator(uncollect, flatMap);
+        Utilities.enforce(flatmap.getType().sameType(functionType),
+                () -> "Expected type to be\n" + functionType + "\nbut it is\n" + flatmap.getType());
+        DBSPSimpleOperator result = new DBSPFlatMapOperator(
+                new LastRel(uncollect, SourcePositionRange.INVALID),
+                flatmap, TypeCompiler.makeZSet(type), inputOperator.outputPort());
+
+        Utilities.enforce(type.sameType(result.getOutputZSetElementType()));
+        this.assignOperator(uncollect, result);
     }
 
     /** Generate a list of the groupings that have to be evaluated for all aggregates */
@@ -847,15 +861,14 @@ public class CalciteToDBSPCompiler extends RelVisitor
             }
 
             DBSPSimpleOperator join = new DBSPStarJoinIndexOperator(
-                    node, resultType, function,
-                    false, differentiators);
+                    node, resultType, function, differentiators);
             addOperator.accept(join);
             result = new DBSPIntegrateOperator(node, join.outputPort());
         } else {
             Utilities.enforce(aggregates.size() == 2);
             // use a standard binary join
             result = new DBSPStreamJoinIndexOperator(
-                    node, resultType, function, false,
+                    node, resultType, function,
                     aggregates.get(0).outputPort(), aggregates.get(1).outputPort(), false);
         }
         addOperator.accept(result);
@@ -864,10 +877,12 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
     /** Implement one list of aggregates (possibly from a rollup) described by a LogicalAggregate. */
     OutputPort implementAggregateList(LogicalAggregate aggregate, ImmutableBitSet localKeys) {
-        CalciteRelNode node = CalciteObject.create(aggregate);
+        List<AggregateCall> aggregateCalls = aggregate.getAggCallList();
+        // The operators that implement the aggregate get the source positions of its calls
+        CalciteRelNode node = CalciteObject.create(aggregate).addSourcePositions(
+                Linq.map(aggregateCalls, call -> new SourcePositionRange(call.getParserPosition())));
         RelNode input = aggregate.getInput();
         DBSPSimpleOperator opInput = this.getInputAs(input, true);
-        List<AggregateCall> aggregateCalls = aggregate.getAggCallList();
 
         DBSPType type = this.convertType(node.getPositionRange(), aggregate.getRowType(), false);
         DBSPTypeTuple tuple = type.to(DBSPTypeTuple.class);
@@ -924,7 +939,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
             int i = 0;
             for (int globalIndex : aggregate.getGroupSet()) {
                 if (localKeys.get(globalIndex)) {
-                    reindexFields[globalIndex] = reindexVar
+                    reindexFields[i] = reindexVar
                             .field(0)
                             .deref()
                             .field(localIndex)
@@ -966,13 +981,27 @@ public class CalciteToDBSPCompiler extends RelVisitor
         DBSPExpression mapper = new DBSPTupleExpression(node, tuple, flattenFields).closure(kv);
         DBSPSimpleOperator map = new DBSPMapOperator(node, mapper, TypeCompiler.makeZSet(tuple), result.outputPort());
         this.addOperator(map);
-        if (aggregate.getGroupCount() != 0 || aggregateCalls.isEmpty()) {
+        if (!localKeys.isEmpty()) {
             return map.outputPort();
         }
 
-        DBSPExpression emptyResults = Objects.requireNonNull(aggregates).getEmptySetResult();
-        DBSPBaseTupleExpression emptySetResult = DBSPTupleExpression.flatten(emptyResults);
-        DBSPAggregateZeroOperator zero = new DBSPAggregateZeroOperator(node, emptySetResult, map.outputPort());
+        // The grouping set () produces one row also for an empty input:
+        // NULL for each key, followed by the aggregates of the empty set
+        DBSPExpression[] zeroFields = new DBSPExpression[flattenFields.length];
+        for (int i = 0; i < aggregate.getGroupCount(); i++) {
+            zeroFields[i] = DBSPLiteral.none(tuple.getFieldType(i));
+        }
+        if (aggregates != null) {
+            DBSPBaseTupleExpression emptySetResult = DBSPTupleExpression.flatten(aggregates.getEmptySetResult());
+            for (int i = 0; i < aggType.size(); i++) {
+                CalciteObject aggNode = CalciteObject.create(aggregate, aggregate.getAggCallList().get(i));
+                DBSPExpression emptyAggregate = Objects.requireNonNull(emptySetResult.fields)[i];
+                zeroFields[aggregate.getGroupCount() + i] =
+                        emptyAggregate.cast(aggNode, aggTypes[i], DBSPCastExpression.CastType.SqlUnsafe);
+            }
+        }
+        DBSPTupleExpression zeroRow = new DBSPTupleExpression(node, tuple, zeroFields);
+        DBSPAggregateZeroOperator zero = new DBSPAggregateZeroOperator(node, zeroRow, map.outputPort());
         this.addOperator(zero);
         return zero.outputPort();
     }
@@ -1046,6 +1075,11 @@ public class CalciteToDBSPCompiler extends RelVisitor
             // Try a view if no table with this name exists.
             DBSPViewOperator sourceView = this.getCircuit().getView(tableName);
             if (sourceView != null) {
+                if (sourceView.metadata.emitFinalColumn >= 0)
+                    throw new UnsupportedException("View " + tableName.singleQuote() +
+                            " has an 'emit_final' property, so it cannot be used as a source for a query. " +
+                            "Define an additional view without 'emit_final' instead.",
+                            node.getPositionRange());
                 Utilities.putNew(this.nodeOperator, scan, sourceView);
             } else {
                 if (!create)
@@ -1107,21 +1141,17 @@ public class CalciteToDBSPCompiler extends RelVisitor
      *
      * @param source            Output of this operator is converted.
      * @param outputElementType Type to convert to.
-     * @param preservesDistinct If true and input is not a multiset, the output is not a multiset either.
      * @return                  The operator inserting the cast.
      */
-    @SuppressWarnings("SameParameterValue")
     DBSPSimpleOperator castOutput(CalciteRelNode node, DBSPSimpleOperator source,
-                                  DBSPType outputElementType, boolean preservesDistinct) {
+                                  DBSPType outputElementType) {
         DBSPType inputElementType = source.getOutputZSetElementType();
         if (inputElementType.sameType(outputElementType))
             return source;
         DBSPClosureExpression caster = inputElementType.caster(outputElementType, DBSPCastExpression.CastType.SqlUnsafe);
         DBSPExpression function = caster.reduce(this.compiler);
         DBSPSimpleOperator map = new DBSPMapOperator(
-                node, function, TypeCompiler.makeZSet(outputElementType),
-                source.isMultiset || !preservesDistinct,
-                source.outputPort());
+                node, function, TypeCompiler.makeZSet(outputElementType), source.outputPort());
         this.addOperator(map);
         return map;
     }
@@ -1196,7 +1226,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
         // input type nullability may not match
         List<OutputPort> ports = Linq.map(inputs,
-                o -> this.castOutput(node, o, outputType, true).outputPort());
+                o -> this.castOutput(node, o, outputType).outputPort());
         if (union.all) {
             DBSPSumOperator sum = new DBSPSumOperator(node.getFinal(), ports);
             Utilities.enforce(sum.getOutputZSetElementType().sameType(outputType));
@@ -1232,10 +1262,10 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
                 DBSPSimpleOperator filter =
                         this.filterNonNullFields(node, CalciteObject.EMPTY, filterIndexes, neg, false);
-                neg = this.castOutput(node, filter, outputType, true);
+                neg = this.castOutput(node, filter, outputType);
                 inputs.add(neg.outputPort());
             } else {
-                opInput = this.castOutput(node, opInput, outputType, true);
+                opInput = this.castOutput(node, opInput, outputType);
                 inputs.add(opInput.outputPort());
             }
             first = false;
@@ -1296,7 +1326,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
             else {
                 // result is empty
                 var constant = new DBSPConstantOperator(
-                        relNode, DBSPZSetExpression.emptyWithElementType(rowType), false);
+                        relNode, DBSPZSetExpression.emptyWithElementType(rowType));
                 this.addOperator(constant);
                 return constant;
             }
@@ -1536,7 +1566,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     .closure(l);
             leftNonNullIndex = new DBSPMapIndexOperator(
                     node, toLeftKey,
-                    makeIndexedZSet(leftKey.getType(), leftTuple.getType()), false, filteredLeft.outputPort());
+                    makeIndexedZSet(leftKey.getType(), leftTuple.getType()), filteredLeft.outputPort());
             this.addOperator(leftNonNullIndex);
 
             final DBSPExpression rightKey = new DBSPTupleExpression(node, rightKeyFields);
@@ -1544,7 +1574,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     .closure(r);
             rightNonNullIndex = new DBSPMapIndexOperator(
                     node, toRightKey,
-                    makeIndexedZSet(rightKey.getType(), rightTuple.getType()), false, filteredRight.outputPort());
+                    makeIndexedZSet(rightKey.getType(), rightTuple.getType()), filteredRight.outputPort());
             this.addOperator(rightNonNullIndex);
         }
 
@@ -1586,8 +1616,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
             final DBSPClosureExpression makeTuple = lr.closure(k, l0, r0);
             joinResult = new DBSPStreamJoinOperator(node, TypeCompiler.makeZSet(lr.getType()),
-                    makeTuple, left.isMultiset || right.isMultiset,
-                    leftNonNullIndex.outputPort(), rightNonNullIndex.outputPort(), false);
+                    makeTuple, leftNonNullIndex.outputPort(), rightNonNullIndex.outputPort(), false);
             joinResult.addAnnotations(strategies, DBSPSimpleOperator.class);
             inner = joinResult;
 
@@ -1631,8 +1660,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
                 final DBSPLeftJoinOperator lj = new DBSPLeftJoinOperator(
                         node, TypeCompiler.makeZSet(makeLeftTuple.getResultType()),
-                        makeLeftTuple, left.isMultiset || right.isMultiset,
-                        leftDiff.outputPort(), rightDiff.outputPort(), false);
+                        makeLeftTuple, leftDiff.outputPort(), rightDiff.outputPort(), false);
                 lj.addAnnotations(strategies, DBSPSimpleOperator.class);
                 this.addOperator(lj);
                 final DBSPIntegrateOperator integrate = new DBSPIntegrateOperator(node, lj.outputPort());
@@ -1738,7 +1766,6 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     extendedLeft.addAllUsed(leftConditionFields);
                 }
                 extendedLeft.addAllUsed(leftPulledFields);
-                extendedLeft.addAllUsed(rightPulledFields);
 
                 final DBSPTypeTuple leftSubKeyType = extendedLeft.keyType(leftResultType);
 
@@ -1855,7 +1882,6 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     FieldUseMap rightConditionFields = conditionFields.deref().slice(leftColumns, totalColumns);
                     extendedRight.addAllUsed(rightConditionFields);
                 }
-                extendedRight.addAllUsed(leftPulledFields);
                 extendedRight.addAllUsed(rightPulledFields);
                 final DBSPTypeTuple rightSubKeyType = extendedRight.keyType(rightResultType);
 
@@ -2058,7 +2084,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     .closure(l);
             leftIndex = new DBSPMapIndexOperator(
                     node, toLeftKey,
-                    makeIndexedZSet(leftKey.getType(), tuple.getType()), false, left.outputPort());
+                    makeIndexedZSet(leftKey.getType(), tuple.getType()), left.outputPort());
             this.addOperator(leftIndex);
 
             // Index right input
@@ -2067,8 +2093,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     .closure(r);
             rightIndex = new DBSPMapIndexOperator(
                     node, toRightKey,
-                    makeIndexedZSet(rightKey.getType(), tuple.getType()),
-                    false, filteredRight.outputPort());
+                    makeIndexedZSet(rightKey.getType(), tuple.getType()), filteredRight.outputPort());
             this.addOperator(rightIndex);
 
             // ASOF joins are only incremental, so need to differentiate the inputs
@@ -2115,7 +2140,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
         DBSPClosureExpression makeTuple = lr.closure(k, l0, r0);
         DBSPSimpleOperator result = new DBSPAsofJoinOperator(node, TypeCompiler.makeZSet(resultType),
                 makeTuple, leftTsIndex, rightTsIndex, comparator,
-                left.isMultiset || right.isMultiset, isLeft,
+                isLeft,
                 leftIndex.outputPort(), rightIndex.outputPort());
         this.addOperator(result);
 
@@ -2289,7 +2314,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
         if (this.modifyTableTranslation != null) {
             this.modifyTableTranslation.setResult(result);
         } else {
-            DBSPSimpleOperator constant = new DBSPConstantOperator(node.getFinal(), result, !result.isCertainlyDistinct());
+            DBSPSimpleOperator constant = new DBSPConstantOperator(node.getFinal(), result);
             this.assignOperator(values, constant);
         }
     }
@@ -2344,7 +2369,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
             DBSPSimpleOperator filter =
                     this.filterNonNullFields(node, CalciteObject.EMPTY, filterIndexes, opInput, false);
-            DBSPSimpleOperator next = this.castOutput(node, filter, outputType, true);
+            DBSPSimpleOperator next = this.castOutput(node, filter, outputType);
             if (current == null)
                 current = next;
             else {
@@ -2402,29 +2427,39 @@ public class CalciteToDBSPCompiler extends RelVisitor
 
     /**
      * Helper function for isLimit.  Check to see if an expression is a comparison with a constant.
-     * @param compared  Expression that is compared.  Check if it is a RexInputRef with the expectedIndex.
-     * @param limit     Expression compared against.  Check if it is a RexLiteral with an integer value.
-     * @param eq        True if comparison is for equality.
-     * @return          -1 if the operands don't have the expected shape.  The limit value otherwise.
+     * @param compared  Expression that is compared.  Check if it is a RexInputRef with the expectedIndex,
+     *                  possibly under lossless casts, as in CAST(rn AS DECIMAL(20, 1)) = 1.0.
+     * @param limit     Expression compared against.  Check if it is an exact numeric RexLiteral.
+     * @param comparison The comparison 'compared comparison limit': EQUALS, LESS_THAN, or LESS_THAN_OR_EQUAL.
+     * @return          -1 if the operands don't have the expected shape, or if the limit is negative
+     *                  or does not fit in an int.
+     *                  The largest value of 'compared' that satisfies the comparison otherwise.
      */
-    int limitValue(RexNode compared, int expectedIndex, RexNode limit, boolean eq) {
+    int limitValue(RexNode compared, int expectedIndex, RexNode limit, SqlKind comparison) {
+        while (RexUtil.isLosslessCast(compared))
+            compared = ((RexCall) compared).getOperands().get(0);
         if (compared instanceof RexInputRef ri) {
             if (ri.getIndex() != expectedIndex)
                 return -1;
         } else {
             return -1;
         }
-        if (limit instanceof RexLiteral literal) {
-            SqlTypeName type = literal.getType().getSqlTypeName();
-            if (SqlTypeName.INT_TYPES.contains(type)) {
-                Integer value = literal.getValueAs(Integer.class);
-                Objects.requireNonNull(value);
-                if (!eq)
-                    value--;
-                return value;
-            }
-        }
-        return -1;
+        if (!(limit instanceof RexLiteral literal) || !SqlTypeUtil.isExactNumeric(literal.getType()))
+            return -1;
+        BigDecimal value = Objects.requireNonNull(literal.getValueAs(BigDecimal.class));
+        // 'compared' is an integer: rn <= 1.5 is rn <= 1, rn < 1.5 is rn <= 1, rn < 2 is rn <= 1
+        BigDecimal largest = switch (comparison) {
+            case EQUALS -> value;
+            case LESS_THAN_OR_EQUAL -> value.setScale(0, RoundingMode.FLOOR);
+            case LESS_THAN -> value.setScale(0, RoundingMode.CEILING).subtract(BigDecimal.ONE);
+            default -> throw new InternalCompilerError("Unexpected comparison " + comparison);
+        };
+        // rn = 1.5 never holds
+        boolean isInteger = largest.stripTrailingZeros().scale() <= 0;
+        boolean inRange = largest.signum() >= 0 && largest.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) <= 0;
+        if (!isInteger || !inRange)
+            return -1;
+        return largest.intValueExact();
     }
 
     /**
@@ -2442,22 +2477,22 @@ public class CalciteToDBSPCompiler extends RelVisitor
         RexNode right = node.operands.get(1);
         switch (node.getKind()) {
             case EQUALS: {
-                // Treat 'a == 1' like 'a <= 1'.
+                // Treat 'a == 1' and '1 == a' like 'a <= 1'.
                 // This works because the smallest legal limit is 1.
-                int leftLimit = limitValue(left, variableIndex, right, true);
-                int rightLimit = limitValue(left, variableIndex, right, true);
+                int leftLimit = limitValue(left, variableIndex, right, SqlKind.EQUALS);
+                int rightLimit = limitValue(right, variableIndex, left, SqlKind.EQUALS);
                 if (leftLimit == 1 || rightLimit == 1)
                     return 1;
                 return -1;
             }
             case LESS_THAN:
-                return limitValue(left, variableIndex, right, false);
+                return limitValue(left, variableIndex, right, SqlKind.LESS_THAN);
             case LESS_THAN_OR_EQUAL:
-                return limitValue(left, variableIndex, right, true);
+                return limitValue(left, variableIndex, right, SqlKind.LESS_THAN_OR_EQUAL);
             case GREATER_THAN:
-                return limitValue(right, variableIndex, left, false);
+                return limitValue(right, variableIndex, left, SqlKind.LESS_THAN);
             case GREATER_THAN_OR_EQUAL:
-                return limitValue(right, variableIndex, left, true);
+                return limitValue(right, variableIndex, left, SqlKind.LESS_THAN_OR_EQUAL);
             default:
                 return -1;
         }
@@ -2554,23 +2589,21 @@ public class CalciteToDBSPCompiler extends RelVisitor
         TopKAggregate topKAggregate = null;
 
         // We have to process multiple Groups, and each group has multiple aggregates.
+        // shuffle[i] is the position in the window's output row of the i-th field that the operators produce.
         List<Integer> shuffle = new ArrayList<>();
         List<Integer> later = new ArrayList<>();
         DBSPSimpleOperator lastOperator = input;
         int index = 0;
-        int elementIndex = 0;
 
         for (int i = 0; i < inputRowType.size(); i++)
             shuffle.add(i);
 
-        // If the parent node in the Rel tree is a LogicalFilter, extract the condition here.
+        // Condition of the parent LogicalFilter, if any; a TopK aggregate can implement part of it.
+        RexNode parentCondition = null;
+        if (!this.ancestors.isEmpty() && this.getParent() instanceof LogicalFilter filter)
+            parentCondition = filter.getCondition();
+        // Part of the parent condition that the TopK aggregate does not implement.
         RexNode remainingCondition = null;
-        if (!this.ancestors.isEmpty()) {
-            RelNode parent = this.getParent();
-            if (parent instanceof LogicalFilter filter) {
-                remainingCondition = filter.getCondition();
-            }
-        }
 
         List<Integer> previousPartitionKeys = null;
         for (WindowAggregates ga: toProcess) {
@@ -2580,14 +2613,13 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 //   LogicalWindow(window#0=[window(partition ... order by ... aggs [RANK()])])
                 // There is no way this can be expressed otherwise in SQL or using RelNode.
                 // This works for RANK, DENSE_RANK, and ROW_NUMBER.
-                if (remainingCondition != null && topKAggregate == null) {
+                if (parentCondition != null && topKAggregate == null) {
                     // We can have only one TopK aggregate
-                    WindowCondition winCondition = this.findTopKCondition(remainingCondition, ga.windowFieldIndex);
+                    WindowCondition winCondition = this.findTopKCondition(parentCondition, ga.windowFieldIndex);
                     if (winCondition != null) {
                         remainingCondition = winCondition.remaining;
                         topKAggregate = new TopKAggregate(ga.to(RankAggregate.class), winCondition.limit);
-                        later.add(inputRowType.size() + elementIndex);
-                        elementIndex++;
+                        later.add(ga.windowFieldIndex);
                         continue;
                     }
                 }
@@ -2597,8 +2629,9 @@ public class CalciteToDBSPCompiler extends RelVisitor
             if (lastOperator != input)
                 this.addOperator(lastOperator);
             lastOperator = ga.implement(input, lastOperator, previousPartitionKeys, index == toProcess.size() - 1);
-            shuffle.add(inputRowType.size() + elementIndex);
-            elementIndex++;
+            // A group produces one field for each of its aggregates
+            for (int i = 0; i < ga.aggregateCount(); i++)
+                shuffle.add(ga.windowFieldIndex + i);
             index++;
             previousPartitionKeys = ga.partitionKeyIndexes();
         }
@@ -2659,7 +2692,11 @@ public class CalciteToDBSPCompiler extends RelVisitor
             if (this.filterImplementation != null)
                 throw new InternalCompilerError("Unexpected filter implementation ",
                         CalciteObject.create(window));
+            // The result implements the parent filter, so it is not registered for the window:
+            // another parent of the window compiles the window again.
+            this.addOperator(lastOperator);
             this.filterImplementation = lastOperator;
+            return;
         }
         this.assignOperator(window, lastOperator);
     }
@@ -2830,9 +2867,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
     }
 
     @Override
-    public void visit(
-            RelNode node, int ordinal,
-            @Nullable RelNode parent) {
+    public void visit(RelNode node, int ordinal, @Nullable RelNode parent) {
         Logger.INSTANCE.belowLevel(this, 3)
                 .append("Visiting ")
                 .appendSupplier(node::toString)
@@ -2842,7 +2877,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
             // plan can be a DAG, not just a tree.
             return;
 
-        // logical correlates are not done in postorder.
+        // Give up if the plan is not decorrelated
         if (this.visitIfMatches(node, LogicalCorrelate.class, this::visitCorrelate))
             return;
 
@@ -2895,15 +2930,8 @@ public class CalciteToDBSPCompiler extends RelVisitor
                                 metadata.getName().singleQuote());
             defaultValue = defaultValue.cast(defaultValue.getNode(), type, DBSPCastExpression.CastType.SqlUnsafe);
         }
-        if (metadata.interned) {
-            if (!type.is(DBSPTypeString.class))
-                this.compiler.reportWarning(metadata.node.getPositionRange(), "Illegal type interned",
-                        "INTERNED is only applicable to CHAR/VARCHAR types " +
-                                metadata.getName().singleQuote() +
-                        ", hint will be ignored");
-        }
         return new InputColumnMetadata(metadata.getNode(), metadata.getName(), type,
-                metadata.isPrimaryKey, lateness, defaultValue, metadata.defaultValuePosition, metadata.interned);
+                metadata.isPrimaryKey, lateness, defaultValue, metadata.defaultValuePosition);
     }
 
     private DBSPNode compileCreateView(CreateViewStatement view) {
@@ -3040,7 +3068,10 @@ public class CalciteToDBSPCompiler extends RelVisitor
             // A VALUES with several rows becomes a union: a row that Calcite can represent
             // as a literal is a LogicalValues, any other row needs a LogicalProject.
             // Every input must contribute, otherwise rows are lost silently.
-            result = null;
+            // The inputs can differ in nullability; the union has the least restrictive type.
+            DBSPType unionType = this.convertType(
+                    CalciteObject.create(union).getPositionRange(), union.getRowType(), false);
+            result = DBSPZSetExpression.emptyWithElementType(unionType);
             for (RelNode node: union.getInputs()) {
                 DBSPZSetExpression lit;
                 if (node instanceof LogicalProject project) {
@@ -3055,16 +3086,15 @@ public class CalciteToDBSPCompiler extends RelVisitor
                     throw new UnimplementedException("statement of this form not supported",
                             modify.getCalciteObject());
                 }
-                if (result == null)
-                    result = lit;
-                else
-                    result.append(lit);
+                result.addUsingCast(lit);
             }
-            Utilities.enforce(result != null);
         } else {
             throw new UnimplementedException("statement of this form not supported",
                     modify.getCalciteObject());
         }
+        // Every input is in target-list order until all rows have been collected.
+        if (result != null)
+            result = this.modifyTableTranslation.permuteColumns(result);
         this.modifyTableTranslation = null;
         if (result == null)
             return result;

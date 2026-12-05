@@ -15,7 +15,7 @@ tolerance](/pipelines/fault-tolerance).
 | `start_from`                   | variant          | latest  | The starting point for reading from the topic, one of `"earliest"`, `"latest"`, `{"offsets": [1, 2, 3, ...]}`, where `[1, 2, 3, ...]` are particular offsets within each partition in the topic, or `{"timestamp": <timestamp>}` where `<timestamp>` is a Kafka timestamp as an integer number of milliseconds since the epoch. |
 | <a name="partitions">`partitions`</a> | integer list     |         | <p> The list of Kafka partitions to read from. </p> <p> Only the specified partitions will be consumed. If this field is not set, the connector will consume from all available partitions. </p><p> If `start_from` is set to `offsets` and this field is provided, the number of partitions must exactly match the number of offsets, and the order of partitions must correspond to the order of offsets. </p><p> If offsets are provided for all partitions, this field can be omitted. </p> |
 | `log_level`                    | string           |         | The log level for the Kafka client. |
-| `group_join_timeout_secs`      | seconds          | 10      | Maximum timeout (in seconds) for the endpoint to join the Kafka consumer group during initialization. |
+| `group_join_timeout` | duration | `10s` | Maximum time for the endpoint to join the Kafka consumer group during initialization, for example `10s`. Replaces the deprecated `group_join_timeout_secs`. |
 | `poller_threads`               | positive integer | 3       | Number of threads used to poll Kafka messages. Setting it to multiple threads can improve performance with small messages. Default is 3. Each partition being read is assigned to one of the threads, so the connector automatically caps the thread count at the partition count. |
 | `resume_earliest_if_data_expires` | boolean       | false   | See [Tolerating missing data on resume](#tolerating-missing-data-on-resume). |
 | `include_headers`              | boolean          | false   | Whether to include Kafka headers in connector metadata (see [Accessing Kafka metadata](#metadata)). |
@@ -24,6 +24,7 @@ tolerance](/pipelines/fault-tolerance).
 | `include_offset`               | boolean          | false   | Whether to include Kafka offset name in connector metadata (see [Accessing Kafka metadata](#metadata)). |
 | `include_timestamp`            | boolean          | false   | Whether to include Kafka timestamp in connector metadata (see [Accessing Kafka metadata](#metadata)). |
 | <a name="synchronize_partitions">`synchronize_partitions`</a> | boolean          | false   | Whether to read records in order of Kafka timestamp across partitions (see [Synchronizing partitions](#synchronizing-partitions)) |
+| `lateness_unit_ms`             | integer          |         | With `synchronize_partitions`, the number of milliseconds in one unit of an integer column with `LATENESS`, so that the connector can use the column's `LATENESS` (see [Synchronizing partitions](#synchronizing-partitions)) |
 | `header_filter`                | filter           |         | Drop messages whose Kafka headers do not match a boolean expression of regular expressions (see [Filtering messages by header](#header-filter)). |
 
 The connector passes additional options directly to [**librdkafka**](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).  Some of the relevant options:
@@ -44,6 +45,26 @@ The connector passes additional options directly to [**librdkafka**](https://git
     for example if the first read from the connector is delayed by
     [input connector orchestration](/connectors/orchestration) or if
     the pipeline starts paused.
+
+* `queued.max.messages.kbytes`: The maximum size, in kilobytes, of the
+  messages that librdkafka prefetches for each partition.  The connector
+  default is 4096 (about 4 MB), not the librdkafka default of 65536.
+  Each partition that the connector reads can use this much memory,
+  plus one fetch (`max.partition.fetch.bytes`, 1 MiB by default).
+  If your messages are several MB or larger, increase this option to
+  read them faster.  Each partition then uses more memory.
+
+* `fetch.max.bytes`: If you do not set `queued.max.messages.kbytes`,
+  the connector sets this option to 52428800 (50 MiB), or to
+  `message.max.bytes` if that is larger.  Without this default,
+  librdkafka lowers this option to the `queued.max.messages.kbytes`
+  limit (about 4 MB), which reduces throughput.
+
+* `fetch.queue.backoff.ms`: The connector default is 10, not the
+  librdkafka default of 1000.  When the prefetch for a partition reaches
+  `queued.max.messages.kbytes`, librdkafka waits this many milliseconds
+  before it fetches again.  With 1000, messages larger than
+  `queued.max.messages.kbytes` are read slowly.
 
 ## Example usage
 
@@ -342,6 +363,10 @@ Kafka messages include several metadata attributes in addition to the payload. T
 | Message offset     | `BIGINT`                 | `kafka_offset`               |`include_offset`     |
 | Timestamp          | `TIMESTAMP`              | `kafka_timestamp`            |`include_timestamp`  |
 
+A Kafka timestamp outside the legal [`TIMESTAMP` range](/sql/datetime#timestamps)
+is clamped to that range: an earlier timestamp becomes `0001-01-01 00:00:00`,
+and a later one becomes `9999-12-31 23:59:59.999999`.
+
 Some applications need to ingest and store these attributes alongside the message payload.
 The steps below describe how to extract and use Kafka metadata in SQL tables.
 
@@ -525,7 +550,30 @@ multiple partitions:
 
 Set `synchronize_partitions` to `true` to address the issue by
 synchronizing ingestion across partitions, ingesting records in order
-of their Kafka event timestamps.
+of their Kafka event timestamps.  The connector keeps track of the
+latest timestamp that it has received in each partition.  A partition
+can still receive records with timestamps from its latest one onward,
+so no record can become late if the connector ingests only the records
+whose timestamps are less than the earliest of these plus the table's
+`LATENESS`.  The connector uses the shortest `LATENESS` of the table's
+`TIMESTAMP` and `DATE` columns.  An integer column's `LATENESS` is in the
+column's own units, so the connector uses it only if `lateness_unit_ms`
+gives the number of milliseconds in one unit, for example 1 for a column
+of milliseconds or 1000 for a column of seconds.  If the table has no
+such column, the connector ingests the records whose timestamps are no
+later than the earliest latest timestamp.
+A [distributed connector](#distributed-connectors) does the same
+across all of its hosts.
+
+Synchronized input can be slower than input that is not synchronized,
+because the slowest partition sets the pace for all of them.  A
+distributed connector also waits for the multihost coordinator each
+time that the earliest timestamp moves forward, so it is fastest when
+the table has a column with a `LATENESS` that the connector uses, as
+described above, and that `LATENESS` is long compared with the time
+between records.  Without such a column, it ingests about one timestamp
+per step, and each step waits for a round trip to the coordinator, which
+can be very slow.
 
 Pitfalls of this solution include:
 
@@ -535,6 +583,14 @@ Pitfalls of this solution include:
 
   (This can be avoided by keeping clocks on Kafka producers and brokers
   synchronized.)
+
+- The connector orders records by their Kafka timestamps, but the table
+  drops late records by its `LATENESS` column.  Differences between the
+  clocks of producers (or of brokers, with `LogAppendTime`) therefore add
+  to the disorder of the `LATENESS` column.  To drop no records, make the
+  `LATENESS` larger than the largest clock difference, plus the largest
+  delay between the time in the `LATENESS` column and the time that the
+  record is produced.
 
 - If an event with a timestamp far in the future is added to a
   partition, that event, and all those that follow it, will never be
@@ -546,47 +602,91 @@ Pitfalls of this solution include:
 
 - One or more empty partitions will prevent any data from being
   processed at all, because there is no way to know the timestamp for
-  the first event that will be added to that partition.
+  the first event that will be added to that partition.  This also
+  applies to a partition that has not received an event since the
+  connector started, for example after a restart from a checkpoint or
+  with `start_from` set to `latest`, even if it had events before.
 
-- In a topic with `N` nonempty partitions, at least `N - 1` events
-  will always be left unprocessed (one in each of `N - 1` partitions),
-  because there is no way to know the timestamp for the next event to
-  be added to the partition whose events have been completely
-  processed.
+- An event without a timestamp counts as no later than the events
+  before it in its partition.  A partition that has received only events
+  without timestamps holds back the events of all the other partitions.
 
-## Optimizing multihost performance for unbalanced large data
+- A partition that stops receiving events holds back the events of the
+  other partitions that are later than its latest event.
 
-In a multihost pipeline, Feldera currently assigns each input
-connector to one host.  All of the work related to reading data from
-that input connector then takes place on that host.  When a pipeline
-has several input connectors that read comparable amounts of data,
-this spreads the network and CPU load related to them across the
-hosts.
+- With `enable.partition.eof`, a partition that reaches its end holds
+  back nothing from then on.  Events that are added to it later can be
+  late.
 
-On the other hand, if a pipeline that has one input connector that
-reads most of the pipeline's data, only a single host does all the
-work.  In such a case, it makes sense to divide the connector into
-multiple connectors, one per host.  Feldera places input connectors on
-hosts "round robin" in alphabetical order, which means that using the
-default connector names or names with the same prefix and a sequential
-suffix will ensure that they are spread as evenly as possible across
-the hosts.
+## Distributed connectors
 
-A Kafka input connector can be divided into multiple connectors by
-specifying different [`partitions`](#partitions) for each one.  For
-example, if the Kafka topic has 6 partitions, and there are 3 hosts,
-one might use 3 copies of the input connector, one with `"partitions":
-[0, 1]`, one with `"partitions": [2, 3]`, and one with `"partitions":
-[4, 5]`.
+In a multihost pipeline, Feldera assigns each input connector to one
+host by default.  That host does all of the work to read the
+connector's data.  When a pipeline has several input connectors that
+read comparable amounts of data, this spreads the network and CPU
+load across the hosts.  But when one input connector reads most of
+the pipeline's data, one host does most of the work.
 
-> ⚠️ The [synchronize_partitions] feature does not work across
-> connectors, only within a single connector.  Therefore, [tables with
-> LATENESS] cannot correctly be divided into multiple connectors this
-> way, because the different connectors can read data "out of sync"
-> from one another.
+To spread the work of one Kafka input connector across the hosts, set
+the generic [`distributed`](/connectors#distributed) attribute to
+`true`.  Then the connector runs on every host, and each host reads a
+different subset of the topic's partitions.  Together, the hosts read
+each partition exactly once.
 
-[tables with LATENESS]: /sql/streaming/#lateness-expressions
-[synchronize_partitions]: #synchronize_partitions
+```json
+{
+  "transport": {
+    "name": "kafka_input",
+    "config": {
+      "bootstrap.servers": "redpanda:9092",
+      "topic": "big_topic"
+    }
+  },
+  "format": {"name": "json"},
+  "distributed": true
+}
+```
+
+The hosts divide the partitions as follows:
+
+- Each partition goes to exactly one host.  In order by partition
+  number, consecutive partitions go to consecutive hosts.
+- If [`partitions`](#partitions) is set, then the hosts divide only
+  the listed partitions, evenly even if their numbers are not
+  consecutive.  If `start_from` lists offsets, then each host uses the
+  offsets of its own partitions.
+- If the topic has fewer partitions than the pipeline has hosts, then
+  some hosts read no partitions.  Such a host ends its input as soon
+  as the connector runs.  Different distributed connectors
+  start their partitions at different hosts, so that several small
+  topics still use different hosts.
+- If partitions are added to the topic, then the pipeline reads them
+  after it restarts, as for a connector that is not distributed.
+- When the pipeline resumes from a checkpoint, each host reads the same
+  partitions as before, even if input connectors were added or removed.
+  A host that would read different partitions refuses to resume,
+  because its checkpoint has offsets only for its old partitions.
+  As for any multihost pipeline, the pipeline must have the same number
+  of hosts as when it took the checkpoint (see [checkpoint
+  sync](/pipelines/checkpoint-sync#how-sync-works)).
+
+Limits:
+
+- A distributed connector that feeds a [table with LATENESS] must set
+  [`synchronize_partitions`](#synchronize_partitions).  Otherwise, a
+  host that reads ahead of the others could make their records late,
+  so the pipeline refuses to start.  With `synchronize_partitions`, the
+  hosts ingest their partitions in timestamp order together, through
+  the multihost coordinator, which can make ingestion slower (see
+  [Synchronizing partitions](#synchronizing-partitions)).
+- To change `distributed` changes the connector's configuration.  A
+  pipeline that resumes from a checkpoint treats the connector like
+  any other connector whose configuration changed.
+- The pipeline and its multihost coordinator must both support
+  distributed connectors.  If a host runs a version that does not, the
+  pipeline fails to start, instead of reading each record once per host.
+
+[table with LATENESS]: /sql/streaming/#lateness-expressions
 
 ## Additional resources
 

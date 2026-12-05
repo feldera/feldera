@@ -1,9 +1,11 @@
+use crate::secret_redaction::secret_redactor;
 use actix_web::ResponseError;
 use actix_web::http::StatusCode;
 use log::{error, info};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{borrow::Cow, error::Error as StdError};
+use tracing::Level;
 use utoipa::ToSchema;
 pub const MAX_REPORTED_PARSE_ERRORS: usize = 1_000;
 
@@ -24,14 +26,37 @@ pub struct ErrorResponse {
 
 /// Error trait which internal errors must implement such that it
 /// can be transformed to a complete JSON error response.
-pub trait DetailedError: StdError + ResponseError + Serialize {
+///
+/// An error that is also an HTTP response, an actix `ResponseError`, converts to an
+/// [`ErrorResponse`] that is logged by its status code.
+pub trait DetailedError: StdError + Serialize {
     /// Identifying name of the error.
     fn error_code(&self) -> Cow<'static, str>;
+
+    /// The level to log the error at.
+    fn log_level(&self) -> Level {
+        Level::ERROR
+    }
 }
+
+/// An error from the engine that runs a pipeline's circuit, where the engine's own error type
+/// is unknown: inside the pipeline controller's errors. It reports what a [`DetailedError`]
+/// reports, and it serializes behind a pointer.
+pub trait EngineError: StdError + erased_serde::Serialize + Send + Sync + 'static {
+    /// Identifying name of the error, as [`DetailedError::error_code`] gives it.
+    fn error_code(&self) -> Cow<'static, str>;
+
+    /// The kind of the I/O error that caused this error, if an I/O error did.
+    fn io_error_kind(&self) -> Option<std::io::ErrorKind> {
+        None
+    }
+}
+
+erased_serde::serialize_trait_object!(EngineError);
 
 impl<E> From<&E> for ErrorResponse
 where
-    E: DetailedError,
+    E: DetailedError + ResponseError,
 {
     /// Transform the detailed error to a complete JSON error response.
     /// - The message is retrieved using `to_string()` (available due to trait `StdError`)
@@ -46,7 +71,7 @@ where
 impl ErrorResponse {
     pub fn from_error<E>(error: &E) -> Self
     where
-        E: DetailedError,
+        E: DetailedError + ResponseError,
     {
         // Transform the error into a response
         let response = Self::from_error_nolog(error);
@@ -104,16 +129,62 @@ impl ErrorResponse {
     where
         E: DetailedError,
     {
-        let message = error.to_string();
+        // A resolved secret value that the error copied shows as its reference.
+        let redactor = secret_redactor();
+        let message = redactor.redact(&error.to_string()).into_owned();
         let error_code = error.error_code();
-        let details = serde_json::to_value(error).unwrap_or_else(|e| {
+        let mut details = serde_json::to_value(error).unwrap_or_else(|e| {
             JsonValue::String(format!("Failed to serialize error. Details: '{e}'"))
         });
+        redactor.redact_json(&mut details);
 
         Self {
             message,
             error_code,
             details,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DetailedError, ErrorResponse};
+    use crate::secret_redaction::secret_redactor;
+    use serde::Serialize;
+    use serde_json::json;
+    use std::borrow::Cow;
+    use thiserror::Error as ThisError;
+
+    #[derive(Debug, Serialize, ThisError)]
+    #[error("connection to {uri} refused")]
+    struct ConnectError {
+        uri: String,
+    }
+
+    impl DetailedError for ConnectError {
+        fn error_code(&self) -> Cow<'static, str> {
+            Cow::from("ConnectError")
+        }
+    }
+
+    /// The message and the details of a response show a resolved secret as
+    /// its reference.
+    #[test]
+    fn response_shows_the_secret_reference_not_the_value() {
+        let uri = "postgres://feldera:response-test-secret@db:5432/app";
+        secret_redactor().register("${secret:kubernetes:pg/uri}", uri);
+
+        let response = ErrorResponse::from_error_nolog(&ConnectError {
+            uri: uri.to_string(),
+        });
+
+        assert_eq!(
+            response.message,
+            "connection to ${secret:kubernetes:pg/uri} refused"
+        );
+        assert_eq!(
+            response.details,
+            json!({"uri": "${secret:kubernetes:pg/uri}"})
+        );
     }
 }

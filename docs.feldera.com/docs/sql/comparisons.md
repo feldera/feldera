@@ -27,32 +27,32 @@ but always return a Boolean value (sometimes nullable):
   <tr>
     <td><a id="gt"></a><code>&gt;</code></td>
     <td>greater than</td>
-    <td></td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a></td>
   </tr>
   <tr>
     <td><a id="lt"></a><code>&lt;</code></td>
     <td>less than</td>
-    <td></td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a></td>
   </tr>
   <tr>
     <td><a id="gte"></a><code>&gt;=</code></td>
     <td>greater or equal</td>
-    <td></td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a></td>
   </tr>
   <tr>
     <td><a id="lte"></a><code>&lt;=</code></td>
     <td>less or equal</td>
-    <td></td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a></td>
   </tr>
   <tr>
     <td><a id="isnull"></a><code>IS NULL</code></td>
     <td>true if operand is <code>NULL</code></td>
-    <td></td>
+    <td><a href="#row-is-null">differs from the SQL standard</a> for <code>ROW</code> values</td>
   </tr>
   <tr>
     <td><a id="isnotnull"></a><code>IS NOT NULL</code></td>
     <td>true if operand is not <code>NULL</code></td>
-    <td></td>
+    <td><a href="#row-is-null">differs from the SQL standard</a> for <code>ROW</code> values</td>
   </tr>
   <tr>
     <td><a id="nne"></a><code>&lt;=&gt;</code></td>
@@ -92,19 +92,34 @@ but always return a Boolean value (sometimes nullable):
   <tr>
     <td><a id="in"></a><code>... [NOT] IN ...</code></td>
     <td>checks whether value appears/does not appear in a list or set</td>
-    <td></td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a></td>
+  </tr>
+  <tr>
+    <td><a id="any"></a><code>value &lt;OP&gt; ANY (query)</code></td>
+    <td><code>true</code> if the comparison holds for some row of the query; <code>NULL</code> if it holds for no row and some comparison is <code>NULL</code>; <code>false</code> otherwise, also when the query has no rows.  <code>&lt;OP&gt;</code> is one of <code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, and <code>&gt;=</code>; the query can be a <code>VALUES</code> list</td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>; example: <code>10 &lt;= ANY (VALUES 10, 20, 30)</code> is <code>true</code></td>
+  </tr>
+  <tr>
+    <td><a id="some"></a><code>value &lt;OP&gt; SOME (query)</code></td>
+    <td>A synonym for <code>ANY</code></td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>; example: <code>10 &lt;= SOME (VALUES 10, 20, 30)</code> is <code>true</code></td>
+  </tr>
+  <tr>
+    <td><a id="all"></a><code>value &lt;OP&gt; ALL (query)</code></td>
+    <td><code>true</code> if the comparison holds for every row of the query, also when the query has no rows; <code>NULL</code> if it fails for no row and some comparison is <code>NULL</code>; <code>false</code> otherwise</td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>; example: <code>10 &lt;= ALL (VALUES 10, 20, 30)</code> is <code>true</code></td>
   </tr>
   <tr>
     <td><a id="exists"></a><code>EXISTS query</code></td>
     <td>check whether query results have at least one row</td>
     <td></td>
   </tr>
+  <tr>
+    <td><a id="unique"></a><code>UNIQUE query</code></td>
+    <td><code>true</code> unless two rows of the query have no <code>NULL</code> column and are not distinct, compared column by column with <a href="#notdistinct"><code>IS NOT DISTINCT FROM</code></a></td>
+    <td>a row with a <code>NULL</code> column is never a duplicate; a <code>ROW</code> value with <code>NULL</code> fields <a href="#row-is-null">is not <code>NULL</code></a></td>
+  </tr>
 </table>
-
-Note that the SQL standard mandates `IS NULL` to return `true` for a
-`ROW` object where all fields are `NULL` (similarly, `IS NOT NULL` is
-required to return `false`).  Our compiler diverges from the standard,
-returning `false` for `ROW(null) is null`.
 
 ## Comparing floating point values {#comparing-floating-point-values}
 
@@ -123,15 +138,16 @@ values:
 | Construct | What is compared |
 |-----------|------------------|
 | `=`, `<>`, `!=`, `<=>`, `IS [NOT] DISTINCT FROM`, `NULLIF` | the two operands |
-| `IN`, `NOT IN`, `CASE x WHEN v` | the value and each candidate |
-| `GROUP BY`, `PARTITION BY` | the grouping keys |
-| `DISTINCT`, `UNION`, `INTERSECT [ALL]`, `EXCEPT [ALL]` | whole rows |
+| `IN`, `NOT IN`, `=` or `<>` with `SOME`, `ANY`, or `ALL`, `CASE x WHEN v` | the value and each candidate |
+| `GROUP BY`, `PARTITION BY`, `DISTINCT ON` | the grouping keys |
+| `DISTINCT`, `UNION`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, `UNIQUE` | whole rows |
 | `COUNT(DISTINCT x)` and other `DISTINCT` aggregates, `MODE` | the aggregated values |
 | `NATURAL JOIN`, `JOIN ... USING` | the shared columns |
 | `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST` | the `ORDER BY` keys, to detect ties |
 | `PIVOT` | the `FOR` columns and the pivot values |
 | `ARRAY_CONTAINS`, `ARRAY_POSITION`, `ARRAY_REMOVE`, `ARRAY_DISTINCT`, `ARRAY_EXCEPT`, `ARRAY_UNION`, `ARRAY_INTERSECT`, `ARRAYS_OVERLAP` | the array elements |
 | `map[key]`, `MAP_CONTAINS_KEY` | the map keys |
+| `PRIMARY KEY`, `CREATE INDEX` | the key columns |
 
 The analysis inspects declared types only, so it does not report a
 `VARIANT` value that holds a floating point number at run time.
@@ -152,8 +168,10 @@ silences the warning for the whole program; see the
 Comparison operations (`=`, `<>`, `!=`, `<`, `>`, `<=`, `>=`, `<=>`,
 `IS NULL`, `IS NOT NULL`) are defined on all data types, even generic
 and recursive data types (including `ARRAY`, `MAP`, `ROW`, `VARIANT`,
-user-defined types).  The one exception is that `=`, `<>`, and `!=`
-are [rejected on `ROW` values](#comparing-row-values).
+user-defined types).  The exceptions are that `=`, `<>`, `!=`, `<`,
+`>`, `<=`, and `>=` are [rejected on `ROW` values](#comparing-row-values),
+and that `<`, `>`, `<=`, and `>=` are [rejected on `ARRAY` and `MAP`
+values that contain `ROW` values](#comparing-array-and-map-values).
 
 Equality needs no notion of order.  Two `ARRAY` values are equal when
 they have the same length and equal elements at each index; two `MAP`
@@ -180,6 +198,12 @@ insides of a value.  For example, `ARRAY[NULL] < ARRAY[1]` is `true`.
 Map keys are never `NULL`, so this affects fields, array elements, and
 map values.
 
+`ORDER BY`, including the `ORDER BY` of a window, and `SORT_ARRAY`
+sort values in the same order, and `MIN`, `MAX`, `ARG_MIN`, `ARG_MAX`,
+`ARRAY_MIN`, and `ARRAY_MAX` choose values in the same order.  These
+accept `ROW` values: for example, `MIN` over `ROW(1, NULL)` and
+`ROW(1, 2)` is `ROW(1, NULL)`.
+
 ### Comparing `ARRAY` and `MAP` values
 
 For `ARRAY` and `MAP` values `=` is equivalent to `IS NOT DISTINCT
@@ -194,16 +218,31 @@ When one operand is a `NULL` array or a `NULL` map, `=` produces
 `NULL` as any other comparison does, while `IS NOT DISTINCT FROM`
 produces `false`.
 
+Elements, keys, and values that are [`ROW` values](#comparing-row-values)
+are compared using `IS NOT DISTINCT FROM` as well, so `=`, `<>`, and
+`!=` are accepted on arrays and maps that contain `ROW` values.
+The ordering comparisons are rejected on `ROW` values, so `<`, `<=`,
+`>`, `>=`, `BETWEEN`, `GREATEST`, `LEAST`, `GREATEST_IGNORE_NULLS`,
+and `LEAST_IGNORE_NULLS` are also rejected on arrays and maps that
+contain `ROW` values at any depth, such as values of type
+`ROW(x INT) ARRAY`, `ROW(x INT) ARRAY ARRAY`, `MAP<VARCHAR, ROW(x INT)>`,
+or `MAP<ROW(x INT), INT>`.
+
 ### Comparing `ROW` values {#comparing-row-values}
 
-Feldera rejects `=`, `<>`, and `!=` between `ROW` values.
+Feldera rejects `=`, `<>`, `!=`, `<`, `<=`, `>`, and `>=` between
+`ROW` values, and `IN`, `NOT IN`, and comparisons with `SOME`, `ANY`,
+or `ALL` with a `ROW` value on the left.
 
 The reason is that the standard meaning of these operators on `ROW`
 values surprises most users.  The standard compares the fields
-pairwise under three-valued logic: the result is `false` as soon as
-one pair of fields differs, `true` when every pair is equal, and
-`NULL` otherwise.  A `NULL` field therefore does not simply make the
-whole comparison `NULL`:
+under three-valued logic.  For `=` and `<>`, the fields are compared
+pairwise: `=` is `false` as soon as one pair of fields differs, `true`
+when every pair is equal, and `NULL` otherwise.  For `<`, `<=`, `>`,
+and `>=`, the fields are compared in order, and the first pair that is
+not known to be equal decides the result; when that pair contains a
+`NULL`, the result is `NULL`.  A `NULL` field therefore does not
+simply make the whole comparison `NULL`:
 
 <table>
   <tr>
@@ -226,13 +265,29 @@ whole comparison `NULL`:
     <td><code>true</code></td>
     <td>one pair differs, so the two rows are known to differ</td>
   </tr>
+  <tr>
+    <td><code>ROW(1, NULL) &lt; ROW(2, NULL)</code></td>
+    <td><code>true</code></td>
+    <td>the first fields decide</td>
+  </tr>
+  <tr>
+    <td><code>ROW(1, NULL) &lt; ROW(1, 2)</code></td>
+    <td><code>NULL</code></td>
+    <td>the first fields are equal, the second pair is unknown</td>
+  </tr>
+  <tr>
+    <td><code>ROW(1, NULL) &lt;= ROW(1, NULL)</code></td>
+    <td><code>NULL</code></td>
+    <td>the first fields are equal, the second pair is unknown</td>
+  </tr>
 </table>
 
 Two different values thus compare as `false`, while two identical ones
-compare as `NULL`: a `ROW` value is not equal to itself once any field
-is `NULL`.  A query that gets this wrong silently drops or keeps the
-wrong rows, because `WHERE` treats `NULL` as `false`.  Rejecting the
-comparison forces the choice to be explicit.
+compare as `NULL`: a `ROW` value is not equal to itself, and not `<=`
+itself, once any field is `NULL`.  A query that gets this wrong
+silently drops or keeps the wrong rows, because `WHERE` treats `NULL`
+as `false`.  Rejecting the comparison forces the choice to be
+explicit.
 
 Write [`IS NOT DISTINCT FROM`](#notdistinct) in place of `=`, and [`IS
 DISTINCT FROM`](#distinct) in place of `<>` and `!=`.  Both treat
@@ -249,13 +304,24 @@ CREATE VIEW v AS SELECT p IS NOT DISTINCT FROM q, p IS DISTINCT FROM q FROM T;
 CREATE VIEW w AS SELECT p <=> q FROM T;
 ```
 
+No operator replaces `<`, `<=`, `>`, and `>=`; compare the fields
+instead:
+
+```sql
+CREATE TYPE point AS (x INT, y INT);
+CREATE TABLE T(p point, q point);
+-- Rejected:
+--   CREATE VIEW v AS SELECT p < q FROM T;
+CREATE VIEW v AS SELECT T.p.x < T.q.x OR (T.p.x = T.q.x AND T.p.y < T.q.y) FROM T;
+```
+
 A user-defined type declared with `CREATE TYPE ... AS (...)` is a
 `ROW` type (see [user-defined types](types.md#user-defined-types)), so
 the restriction applies to values of such types as well.
 
-A program can request `ROW` equality without writing `=`.  The
-compiler rejects each of the following forms; the last column gives
-the accepted rewrite:
+A program can also compare `ROW` values without writing one of these
+operators.  The compiler rejects each of the following forms; the last
+column gives the accepted rewrite:
 
 <table>
   <tr>
@@ -294,6 +360,26 @@ the accepted rewrite:
     <td><code>EXISTS (SELECT 1 FROM s WHERE s.p IS NOT DISTINCT FROM r)</code></td>
   </tr>
   <tr>
+    <td><code>r NOT IN (SELECT p FROM s)</code></td>
+    <td>expands to an equality test</td>
+    <td><code>NOT EXISTS (SELECT 1 FROM s WHERE s.p IS NOT DISTINCT FROM r)</code></td>
+  </tr>
+  <tr>
+    <td><code>(a, b) IN (SELECT x, y FROM s)</code></td>
+    <td>a row constructor builds a <code>ROW</code> value</td>
+    <td><code>EXISTS (SELECT 1 FROM s WHERE (a, b) IS NOT DISTINCT FROM (s.x, s.y))</code></td>
+  </tr>
+  <tr>
+    <td><code>r &lt; SOME (SELECT p FROM s)</code>, and the same with <code>ANY</code> or another comparison</td>
+    <td>quantified comparisons do not support <code>ROW</code> values</td>
+    <td><code>EXISTS (SELECT 1 FROM s WHERE c)</code>, where <code>c</code> compares the fields of <code>r</code> and <code>s.p</code>; for <code>=</code> and <code>&lt;&gt;</code> use <code>IS [NOT] DISTINCT FROM</code></td>
+  </tr>
+  <tr>
+    <td><code>r &lt; ALL (SELECT p FROM s)</code>, and the same with another comparison</td>
+    <td>quantified comparisons do not support <code>ROW</code> values</td>
+    <td><code>NOT EXISTS (SELECT 1 FROM s WHERE (c) IS NOT TRUE)</code>, where <code>c</code> compares the fields of <code>r</code> and <code>s.p</code>; for <code>=</code> and <code>&lt;&gt;</code> use <code>IS [NOT] DISTINCT FROM</code></td>
+  </tr>
+  <tr>
     <td><code>CASE r WHEN v THEN a ELSE b END</code></td>
     <td>expands to <code>r = v</code></td>
     <td><code>CASE WHEN r IS NOT DISTINCT FROM v THEN a ELSE b END</code></td>
@@ -304,9 +390,29 @@ the accepted rewrite:
     <td><code>CASE WHEN r IS NOT DISTINCT FROM v THEN NULL ELSE r END</code></td>
   </tr>
   <tr>
-    <td><code>(a, b) = (c, d)</code>, <code>(a, b) &lt;&gt; (c, d)</code></td>
+    <td><code>r &lt; s</code>, <code>r &lt;= s</code>, <code>r &gt; s</code>, <code>r &gt;= s</code></td>
+    <td>explicit ordering comparison</td>
+    <td>compare the fields: <code>r.x &lt; s.x OR (r.x = s.x AND r.y &lt; s.y)</code></td>
+  </tr>
+  <tr>
+    <td><code>r BETWEEN a AND b</code></td>
+    <td>expands to <code>r &gt;= a AND r &lt;= b</code></td>
+    <td>compare the fields of <code>r</code> with those of <code>a</code> and <code>b</code></td>
+  </tr>
+  <tr>
+    <td><code>GREATEST(r, s)</code>, <code>LEAST(r, s)</code>, <code>GREATEST_IGNORE_NULLS(r, s)</code>, <code>LEAST_IGNORE_NULLS(r, s)</code></td>
+    <td>the result is chosen by comparing the arguments</td>
+    <td>a <code>CASE</code> expression that compares the fields</td>
+  </tr>
+  <tr>
+    <td><code>a &lt; b</code> where <code>a</code> and <code>b</code> are arrays or maps that contain <code>ROW</code> values</td>
+    <td>the <code>ROW</code> values inside are ordered</td>
+    <td>compare the fields of the elements</td>
+  </tr>
+  <tr>
+    <td><code>(a, b) = (c, d)</code>, <code>(a, b) &lt;&gt; (c, d)</code>, <code>(a, b) &lt; (c, d)</code></td>
     <td>a row constructor builds a <code>ROW</code> value</td>
-    <td><code>(a, b) IS [NOT] DISTINCT FROM (c, d)</code></td>
+    <td><code>(a, b) IS [NOT] DISTINCT FROM (c, d)</code>, <code>a &lt; c OR (a = c AND b &lt; d)</code></td>
   </tr>
 </table>
 
@@ -332,16 +438,74 @@ WHERE EXISTS (SELECT 1 FROM r WHERE r.p IS NOT DISTINCT FROM l.p);
 
 The following remain legal on `ROW` values:
 
-- the ordering comparisons `<`, `<=`, `>`, `>=`;
-- `IS [NOT] DISTINCT FROM`, `<=>`, and `IS [NOT] NULL`;
+- `IS [NOT] DISTINCT FROM`, `<=>`, and `IS [NOT] NULL`, which
+  [differs from the SQL standard](#row-is-null);
 - constructs that group values rather than compare them, because they
   use distinctness and not equality: `GROUP BY`, `SELECT DISTINCT`,
-  `PARTITION BY`, `UNION`, `INTERSECT`, and `EXCEPT`.
+  `PARTITION BY`, `UNION`, `INTERSECT`, `EXCEPT`, and `UNIQUE`;
+- constructs that sort or choose values in the order described in
+  [comparing complex values](#comparing-complex-values): `ORDER BY`,
+  `MIN`, `MAX`, `ARG_MIN`, `ARG_MAX`, `SORT_ARRAY`, `ARRAY_MIN`, and
+  `ARRAY_MAX`;
+- `=`, `<>`, and `!=` between `ARRAY` or `MAP` values that contain
+  `ROW` values, which [compare the `ROW` values using `IS NOT DISTINCT
+  FROM`](#comparing-array-and-map-values).
 
-The restriction covers a comparison written directly between two row
-constructors, such as `(a, b) = (c, d)`: a row constructor builds a
-`ROW` value like any other.  Compare the fields, `a = c AND b = d`, if
-that is what you mean.
+The restriction covers row constructors, such as `(a, b)` in
+`(a, b) = (c, d)` or in `(a, b) IN (SELECT x, y FROM s)`: a row
+constructor builds a `ROW` value like any other.  Compare the fields,
+`a = c AND b = d` or `a < c OR (a = c AND b < d)`, if that is what you
+mean.
+
+<a id="row-is-null"></a>`IS NULL` and `IS NOT NULL` on `ROW` values do not follow the SQL
+standard.  In Feldera, `r IS NULL` is `true` only when the `ROW` value
+`r` is itself `NULL`, whatever its fields hold, and `r IS NOT NULL` is
+always the negation of `r IS NULL`.  A row constructor such as `(a, b)`
+is never `NULL`.  The standard looks at the fields instead: `r IS NULL`
+is `true` when every field is `NULL`, and `r IS NOT NULL` is `true` when
+no field is `NULL`, so a `ROW` value with some `NULL` fields is neither.
+
+<table>
+  <tr>
+    <th><code>r</code></th>
+    <th>Feldera <code>r IS NULL</code></th>
+    <th>Feldera <code>r IS NOT NULL</code></th>
+    <th>Standard <code>r IS NULL</code></th>
+    <th>Standard <code>r IS NOT NULL</code></th>
+  </tr>
+  <tr>
+    <td><code>NULL</code></td>
+    <td><code>true</code></td>
+    <td><code>false</code></td>
+    <td><code>true</code></td>
+    <td><code>false</code></td>
+  </tr>
+  <tr>
+    <td><code>ROW(NULL, NULL)</code></td>
+    <td><code>false</code></td>
+    <td><code>true</code></td>
+    <td><code>true</code></td>
+    <td><code>false</code></td>
+  </tr>
+  <tr>
+    <td><code>ROW(1, NULL)</code></td>
+    <td><code>false</code></td>
+    <td><code>true</code></td>
+    <td><code>false</code></td>
+    <td><code>false</code></td>
+  </tr>
+  <tr>
+    <td><code>ROW(1, 2)</code></td>
+    <td><code>false</code></td>
+    <td><code>true</code></td>
+    <td><code>false</code></td>
+    <td><code>true</code></td>
+  </tr>
+</table>
+
+To test the fields as the standard does, write the condition on the
+fields, such as `r.a IS NULL AND r.b IS NULL`.  The same rule decides
+which rows [`UNIQUE`](#unique) treats as having a `NULL` column.
 
 ## Other conditional operators
 
@@ -360,11 +524,11 @@ that is what you mean.
   </tr>
   <tr>
     <td><a id="greatest"></a><code>GREATEST( expr [, expr ]* )</code></td>
-    <td>The largest of a number of expressions; if any argument is <code>NULL</code>, the result is <code>NULL</code>.</td>
+    <td>The largest of a number of expressions; if any argument is <code>NULL</code>, the result is <code>NULL</code>.  Rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>.</td>
   </tr>
   <tr>
     <td><a id="greatest_ignore_nulls"></a><code>GREATEST_IGNORE_NULLS( expr [, expr ]* )</code></td>
-    <td>The largest of a number of expressions; only if all arguments are <code>NULL</code>, the result is <code>NULL</code>; otherwise <code>NULL</code> values are ignored.</td>
+    <td>The largest of a number of expressions; only if all arguments are <code>NULL</code>, the result is <code>NULL</code>; otherwise <code>NULL</code> values are ignored.  Rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>.</td>
   </tr>
   <tr>
     <td><a id="if"></a><code>IF( condition, ifTrue, ifFalse )</code></td>
@@ -376,11 +540,11 @@ that is what you mean.
   </tr>
   <tr>
     <td><a id="least"></a><code>LEAST( expr [, expr ]* )</code></td>
-    <td>The smallest of a number of expressions; if any argument is <code>NULL</code>, the result is <code>NULL</code>.</td>
+    <td>The smallest of a number of expressions; if any argument is <code>NULL</code>, the result is <code>NULL</code>.  Rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>.</td>
   </tr>
   <tr>
     <td><a id="least_ignore_nulls"></a><code>LEAST_IGNORE_NULLS( expr [, expr ]* )</code></td>
-    <td>The smallest of a number of expressions; only if all arguments are <code>NULL</code>, the result is <code>NULL</code>; otherwise <code>NULL</code> values are ignored.</td>
+    <td>The smallest of a number of expressions; only if all arguments are <code>NULL</code>, the result is <code>NULL</code>; otherwise <code>NULL</code> values are ignored.  Rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>.</td>
   </tr>
   <tr>
     <td><a id="nullif"></a><code>NULLIF(value0, value1)</code></td>

@@ -1,7 +1,7 @@
 // Selector tool to decide which circuit metadata to use for visualizations
 
 import { SubList } from "./util.js";
-import { CircuitProfile, compareMetrics, measurementLabel } from "./profile.js";
+import { CircuitProfile, MetricDescriptions } from "./profile.js";
 import type { ProfilerCallbacks, MetricOption, WorkerOption } from "./profiler.js";
 
 /** Describes which metadata from a circuit to display. */
@@ -15,6 +15,14 @@ export class MetadataSelection {
 }
 
 /** UI elements and state for selecting the profile metadata to display. */
+/** The name of a metric in the selector. If the id has `key:value` labels, the name starts at the
+ *  first label: `input_batches_stats.input:0.avg_size` becomes "Input:0 avg size". */
+export function optionLabel(metric: string): string {
+    const parts = metric.split(".");
+    const firstLabel = parts.findIndex(part => part.includes(":"));
+    return MetricDescriptions.label(firstLabel > 0 ? parts.slice(firstLabel).join(".") : metric);
+}
+
 export class MetadataSelector {
     private workersVisible: Array<boolean>;
     private readonly allMetrics: Set<string>;
@@ -33,10 +41,7 @@ export class MetadataSelector {
         }
 
         // Initial metric value
-        if (this.allMetrics.has("time%")) {
-            // Legacy metrics support, to be removed
-            this.selectedMetric = "time%";
-        } else if (this.allMetrics.has("runtime_percent")) {
+        if (this.allMetrics.has("runtime_percent")) {
             this.selectedMetric = "runtime_percent";
         } else {
             this.selectedMetric = this.allMetrics.values().next().value || "";
@@ -66,8 +71,8 @@ export class MetadataSelector {
         // Ordered the way the metrics tables order their rows: by the name shown, and by id
         // where two ids spell the same name.
         const metrics: MetricOption[] = Array.from(this.allMetrics)
-            .map(metric => ({ id: metric, label: measurementLabel(metric) }))
-            .sort(compareMetrics);
+            .map(metric => ({ id: metric, label: optionLabel(metric) }))
+            .sort(MetricDescriptions.compare);
         this.callbacks.onMetricsChanged(metrics, this.selectedMetric);
     }
 
@@ -87,10 +92,10 @@ export class MetadataSelector {
     }
 
     /**
-     * Select a metric by ID
+     * Selects the metric with the id `metricId`. Does nothing if the metric is already selected or unknown.
      */
     selectMetric(metricId: string): void {
-        if (this.allMetrics.has(metricId)) {
+        if (metricId !== this.selectedMetric && this.allMetrics.has(metricId)) {
             this.selectedMetric = metricId;
             this.onChange();
         }

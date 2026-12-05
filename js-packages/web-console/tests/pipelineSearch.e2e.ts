@@ -1,13 +1,10 @@
 import { expect, test } from '@playwright/test'
-import { putPipeline } from '$lib/services/pipelineManager'
+import { putPipeline } from '#lib/services/pipelineManager.ts'
 import {
   cleanupPipeline,
-  configureTestClient,
   TEST_COMPILATION_PROFILE,
   waitForPipeline
-} from '$lib/services/testPipelineHelpers'
-
-configureTestClient()
+} from '#lib/services/testPipelineHelpers.ts'
 
 const PREFIX = `test-search-${Date.now()}`
 const PIPELINES = [`${PREFIX}-alpha`, `${PREFIX}-beta`, `${PREFIX}-gamma`] as const
@@ -103,7 +100,12 @@ test.describe('Pipeline search', () => {
 
     // All test pipelines should be in "Stopped" (Ready To Start) status
     const statusSelect = page.getByTestId('select-pipeline-status')
-    await statusSelect.selectOption('Ready To Start')
+    const selectStatus = async (status: string) => {
+      await statusSelect.click()
+      // Each option's name ends with its count, e.g. "Ready To Start 3".
+      await page.getByRole('option', { name: new RegExp(`^${status} \\d+$`) }).click()
+    }
+    await selectStatus('Ready To Start')
 
     const searchInput = page.getByTestId('input-pipeline-search')
     await searchInput.fill('beta')
@@ -112,7 +114,7 @@ test.describe('Pipeline search', () => {
     await expect(page.getByTestId(`box-row-${PREFIX}-alpha`)).not.toBeVisible()
 
     // Switching to a non-matching status should hide everything
-    await statusSelect.selectOption('Running')
+    await selectStatus('Running')
     await expect(page.getByTestId(`box-row-${PREFIX}-beta`)).not.toBeVisible()
   })
 })

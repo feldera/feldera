@@ -23,7 +23,7 @@ import java.util.Objects;
  * The operator is eventually lowered to a join_flatmap,
  * where the synthesized function returns None when filter(function) is false, and Some(map(function))
  * otherwise.  So the type of the function does NOT always match the output type of the operator. */
-public final class DBSPJoinFilterMapOperator extends DBSPJoinBaseOperator implements IIncremental {
+public final class DBSPJoinFilterMapOperator extends DBSPJoinBaseOperator implements IHasInputIntegrator, IIncremental {
     // If the following is null, the function represents the combined function/filter
     // and the function returns Option.
     @Nullable
@@ -34,9 +34,8 @@ public final class DBSPJoinFilterMapOperator extends DBSPJoinBaseOperator implem
     public DBSPJoinFilterMapOperator(
             CalciteRelNode node, DBSPTypeZSet outputType,
             DBSPExpression function, @Nullable DBSPClosureExpression filter, @Nullable DBSPClosureExpression map,
-            boolean isMultiset,
             OutputPort left, OutputPort right, boolean balanced) {
-        super(node, joinOperationName("join_flatmap", balanced), function, outputType, isMultiset, left, right, balanced);
+        super(node, joinOperationName("join_flatmap", balanced), function, outputType, left, right, balanced);
         this.filter = filter;
         this.map = map;
         Utilities.enforce(left.getOutputIndexedZSetType().keyType.sameType(right.getOutputIndexedZSetType().keyType));
@@ -54,7 +53,7 @@ public final class DBSPJoinFilterMapOperator extends DBSPJoinBaseOperator implem
             return new DBSPJoinFilterMapOperator(
                     this.getRelNode(), outputType.to(DBSPTypeZSet.class),
                     Objects.requireNonNull(function), this.filter, this.map,
-                    this.isMultiset, newInputs.get(0), newInputs.get(1), this.balanced).copyAnnotations(this);
+                    newInputs.get(0), newInputs.get(1), this.balanced).copyAnnotations(this);
         }
         return this;
     }
@@ -105,7 +104,7 @@ public final class DBSPJoinFilterMapOperator extends DBSPJoinBaseOperator implem
         return new DBSPJoinFilterMapOperator(
                 CalciteEmptyRel.INSTANCE, info.getZsetType(), info.getFunction(),
                 filter, map,
-                info.isMultiset(), info.getInput(0), info.getInput(1), balanced)
+                info.getInput(0), info.getInput(1), balanced)
                 .addAnnotations(info.annotations(), DBSPJoinFilterMapOperator.class);
     }
 }

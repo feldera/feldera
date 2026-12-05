@@ -1,7 +1,7 @@
 /**
  * Real-wiring tests for the Logs-tab search experience in MonitoringPanel:
  *
- *   SearchBar (popup overlay, owned by TabLogs)
+ *   SearchBar (inline field above the logs, owned by MonitoringPanel)
  *        ↳ logSearch ────▶ LogsStreamList ▶ LogList (virtualised)
  *        ↳ focusInput() ◀── Ctrl/Cmd-F handler in LogList
  *
@@ -10,14 +10,13 @@
  * 42, 142, 242, ...) through a mocked `pipelineLogsStream`. Every component in the
  * SearchBar → LogList chain is the real one — nothing is re-wired in the test file itself.
  *
- * The search is a popup: collapsed it is just a search-icon button, so tests open it first
- * (click the button, or trigger Ctrl/Cmd-F which opens + focuses it).
+ * The search field is always shown above the logs; Ctrl/Cmd-F focuses it and Esc clears it.
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
-import { permissionsOf } from '$lib/services/rbac'
+import { permissionsOf } from '#lib/services/rbac.ts'
 
 // The Ad-Hoc Queries and Changes Stream tabs are gated on `exec:pipeline_data`.
 // Default the mocked role to `write` so the log-search tests (which already hide
@@ -48,8 +47,17 @@ type FakeLogsStream = {
 
 const pipelineLogsStreamMock = vi.fn<(...args: unknown[]) => Promise<FakeLogsStream>>()
 
-vi.mock('$lib/compositions/usePipelineManager.svelte', () => ({
-  usePipelineManager: () => ({ pipelineLogsStream: pipelineLogsStreamMock })
+vi.mock('#lib/compositions/usePipelineManager.svelte.ts', () => ({
+  usePipelineManager: () => ({
+    pipelineLogsStream: pipelineLogsStreamMock,
+    // The Runtime tab polls these as soon as it mounts. Leave the metrics
+    // stream pending so the test does not spin on reconnects.
+    silence: () => ({
+      pipelineTimeSeriesStream: () => new Promise(() => {}),
+      getPipelineCheckpoints: async () => [],
+      getCheckpointStatus: async () => null
+    })
+  })
 }))
 
 // Imported AFTER vi.mock so the mock takes effect.
@@ -85,14 +93,15 @@ const buildFakeLogsStream = (): FakeLogsStream => ({
 let testCounter = 0
 const nextPipelineName = () => `logsearch-test-${++testCounter}`
 
-// The minimal `pipeline` prop MonitoringPanel needs to render the Logs tab: a name (used as
-// the localStorage / log-stream key), a status, and an empty `compilerOutput` so the error
+// The minimal `pipeline` prop MonitoringPanel needs to render the Logs tab: an id (the
+// log-stream key), a name, a status, and an empty `compilerOutput` so the error
 // extraction it runs on mount finds nothing to report.
-const pipelineProp = (name: string) =>
+const pipelineProp = (name: string, status: 'Running' | 'Stopped' | 'Paused' = 'Stopped') =>
   ({
     current: {
+      id: name,
       name,
-      status: 'Stopped',
+      status,
       compilerOutput: {}
     }
   }) as any
@@ -152,10 +161,8 @@ async function expectRowMounted(rowIndex: number) {
     .toBeTruthy()
 }
 
-// The search bar is collapsed to an icon button by default; open its popup and wait for the
-// query input to appear.
+// The search field is always shown above the logs; wait for it to appear.
 async function openSearch() {
-  ;(page.getByRole('button', { name: 'Search' }).element() as HTMLButtonElement).click()
   await expect.element(page.getByPlaceholder('Search logs')).toBeInTheDocument()
 }
 
@@ -209,10 +216,14 @@ describe('MonitoringPanel — log-search wiring', () => {
     await userEvent.keyboard('7')
     await expect.poll(() => CSS.highlights.has('feldera-log-list-search')).toBe(false)
     await expect.element(page.getByText(/\d+ of \d+/)).not.toBeInTheDocument()
-    await expect.poll(() => (next.element() as HTMLButtonElement).disabled).toBe(true)
+    // The nav buttons hide until the next search runs, so look them up directly.
+    const hiddenNext = () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Next match"]')
+    await expect.poll(() => hiddenNext()?.disabled).toBe(true)
+    expect(hiddenNext()?.checkVisibility()).toBe(false)
   })
 
-  it('Escape closes the popup and removes the highlight', async () => {
+  it('Escape clears the query and removes the highlight', async () => {
     await mountLogsTab()
     await openSearch()
 
@@ -226,18 +237,18 @@ describe('MonitoringPanel — log-search wiring', () => {
       .toBe(true)
 
     await userEvent.keyboard('{Escape}')
-    await expect.element(page.getByPlaceholder('Search logs')).not.toBeInTheDocument()
+    await expect.element(page.getByPlaceholder('Search logs')).toHaveValue('')
     await expect.poll(() => CSS.highlights.has('feldera-log-list-search')).toBe(false)
   })
 
-  it('Ctrl+F opens, Esc closes and returns focus to the container, Ctrl+F reopens', async () => {
+  it('Ctrl+F focuses, Esc clears and returns focus to the container, Ctrl+F refocuses', async () => {
     await mountLogsTab()
 
     // The reported flow: focus the log container, then drive the search entirely by keyboard.
     const scrollContainer = document.querySelector<HTMLElement>('.log-list-scroll')!
     scrollContainer.focus()
 
-    // Ctrl+F opens the search (handled at the window level, so it works regardless of focus).
+    // Ctrl+F focuses the search (handled at the window level, so it works regardless of focus).
     await userEvent.keyboard('{Control>}f{/Control}')
     const input = page.getByPlaceholder('Search logs')
     expect(document.activeElement).toBe(input.element())
@@ -246,37 +257,37 @@ describe('MonitoringPanel — log-search wiring', () => {
     await userEvent.keyboard('{Enter}')
     await expectRowMounted(41)
 
-    // Esc closes the popup and hands focus back to the log container (so Arrow keys scroll it).
+    // Esc clears the query and hands focus back to the log container (so Arrow keys scroll it).
     await userEvent.keyboard('{Escape}')
-    await expect.element(page.getByPlaceholder('Search logs')).not.toBeInTheDocument()
+    await expect.element(page.getByPlaceholder('Search logs')).toHaveValue('')
     expect(document.activeElement).toBe(scrollContainer)
 
-    // Ctrl+F reopens — the whole point of the fix.
+    // Ctrl+F focuses the search again.
     await userEvent.keyboard('{Control>}f{/Control}')
-    await expect.element(page.getByPlaceholder('Search logs')).toBeInTheDocument()
+    expect(document.activeElement).toBe(input.element())
   })
 
-  it('Ctrl+F reopens the search even when focus is not on the log container', async () => {
+  it('Ctrl+F focuses the search even when focus is not on the log container', async () => {
     // Regression guard for the Chrome failure: reopening must not depend on where focus sits. The
     // window-level shortcut handler makes Ctrl+F reach the search bar wherever focus landed (e.g.
     // on the toolbar trigger button after a mouse-open, which Chrome focuses on click).
     await mountLogsTab()
 
-    // Open via the toolbar search button (real mouse click, so Chrome's focus-on-click applies).
-    await userEvent.click(page.getByRole('button', { name: 'Search', exact: true }))
+    // Click into the field (real mouse click, so Chrome's focus-on-click applies).
     const input = page.getByPlaceholder('Search logs')
-    await expect.element(input).toBeInTheDocument()
+    await userEvent.click(input)
 
     await input.fill('42')
     await userEvent.keyboard('{Enter}')
     await expectRowMounted(41)
 
     await userEvent.keyboard('{Escape}')
-    await expect.element(page.getByPlaceholder('Search logs')).not.toBeInTheDocument()
+    await expect.element(input).toHaveValue('')
+    ;(document.activeElement as HTMLElement | null)?.blur()
 
-    // Regardless of what holds focus now, Ctrl+F reopens the search.
+    // Regardless of what holds focus now, Ctrl+F focuses the search.
     await userEvent.keyboard('{Control>}f{/Control}')
-    await expect.element(page.getByPlaceholder('Search logs')).toBeInTheDocument()
+    expect(document.activeElement).toBe(input.element())
   })
 
   it('Ctrl+F from the log list focuses the search input; typing + Enter searches', async () => {
@@ -325,25 +336,19 @@ describe('MonitoringPanel — log-search wiring', () => {
 //
 // Ad-Hoc Queries and Changes Stream read/stream live pipeline data and must not
 // be reachable without `exec:pipeline_data`. Their tab triggers are hidden, and
-// a saved selection pointing at one of them is dropped to the first visible tab
-// on init (so a `read` caller never lands on a blank panel).
+// a selection that points at one of them is dropped to the first visible tab
+// (so a `read` caller never lands on a blank panel).
 
-// Mount MonitoringPanel with an explicit role and, optionally, a pre-seeded
-// saved-tab in localStorage. Returns once the Logs tab has rendered a row, which
-// proves a visible tab is active.
+// Mount MonitoringPanel with an explicit role.
 async function mountGatingPanel(opts: {
   role: 'read' | 'write'
   hiddenTabs: string[]
-  currentTab: 'Logs' | null
-  seedTab?: string
+  currentTab?: 'Ad-Hoc Queries'
 }) {
   roleState.current = opts.role
   pipelineLogsStreamMock.mockImplementation(async () => buildFakeLogsStream())
 
   const name = nextPipelineName()
-  if (opts.seedTab) {
-    localStorage.setItem(`pipelines/${name}/currentMonitoringTab`, JSON.stringify(opts.seedTab))
-  }
 
   mountTarget = document.createElement('div')
   mountTarget.style.cssText = 'height: 800px; width: 1200px; display: flex; flex-direction: column;'
@@ -355,13 +360,20 @@ async function mountGatingPanel(opts: {
       pipeline: pipelineProp(name),
       // The Performance tab label counts connector problems, so `inputs`/`outputs`
       // must be iterable even when empty.
-      metrics: { current: { inputs: [], outputs: [] } } as any,
+      metrics: metricsWithConnectors(),
       deleted: false,
       hiddenTabs: opts.hiddenTabs,
-      currentTab: opts.currentTab
+      currentTab: opts.currentTab ?? null
     }
   } as any)
 }
+
+const metricsWithConnectors = () => ({ current: { inputs: [], outputs: [] } }) as any
+
+const selectedTabText = () =>
+  document.querySelector(
+    '[role="tab"][aria-selected="true"], [role="tab"][data-selected], [role="tab"][data-state="active"]'
+  )?.textContent ?? ''
 
 const tabTexts = () =>
   Array.from(document.querySelectorAll('[role="tab"]')).map((t) => t.textContent ?? '')
@@ -378,8 +390,8 @@ describe('MonitoringPanel — exec:pipeline_data tab gating', () => {
   })
 
   it('shows the Ad-Hoc Queries and Changes Stream tabs for a write caller', async () => {
-    await mountGatingPanel({ role: 'write', hiddenTabs: [], currentTab: 'Logs' })
-    await expectRowMounted(0)
+    await mountGatingPanel({ role: 'write', hiddenTabs: [] })
+    await expect.poll(() => tabTexts().length).toBeGreaterThan(0)
 
     const labels = tabTexts()
     expect(labels.some((t) => t.includes('Ad-Hoc'))).toBe(true)
@@ -387,8 +399,8 @@ describe('MonitoringPanel — exec:pipeline_data tab gating', () => {
   })
 
   it('hides both tabs for a read-only caller', async () => {
-    await mountGatingPanel({ role: 'read', hiddenTabs: [], currentTab: 'Logs' })
-    await expectRowMounted(0)
+    await mountGatingPanel({ role: 'read', hiddenTabs: [] })
+    await expect.poll(() => tabTexts().length).toBeGreaterThan(0)
 
     // Reverting the gate (dropping the exec:pipeline_data check in the tabs
     // filter) renders these triggers and fails this test.
@@ -397,19 +409,83 @@ describe('MonitoringPanel — exec:pipeline_data tab gating', () => {
     expect(labels.some((t) => t.includes('Change'))).toBe(false)
   })
 
-  it('switches away from a saved forbidden tab to the first visible tab', async () => {
-    // A caller who once had access saved 'Ad-Hoc Queries'; on init as `read`, all
-    // other tabs but Logs are hidden, so the panel must land on Logs, not blank.
+  it('switches away from a hidden tab to the first visible tab', async () => {
+    // Ad-Hoc Queries is not available to a read caller, and every other tab but
+    // Logs is hidden, so the panel must land on Logs, not a blank panel.
     await mountGatingPanel({
       role: 'read',
       hiddenTabs: ['Errors', 'Performance', 'Samply', 'Health'],
-      currentTab: null,
-      seedTab: 'Ad-Hoc Queries'
+      currentTab: 'Ad-Hoc Queries'
     })
 
-    // Logs rows render → the saved 'Ad-Hoc Queries' was replaced by a visible tab.
+    // Logs rows render → the unavailable tab was replaced by a visible one.
     await expectRowMounted(0)
     expect(tabTexts().some((t) => t.includes('Ad-Hoc'))).toBe(false)
+  })
+})
+
+describe('MonitoringPanel — tab opened with a pipeline', () => {
+  afterEach(async () => {
+    await mounted?.unmount()
+    mounted = undefined
+    mountTarget?.remove()
+    mountTarget = undefined
+    localStorage.clear()
+    roleState.current = 'write'
+    vi.clearAllMocks()
+  })
+
+  const mountWithStatus = (status: 'Running' | 'Stopped' | 'Paused') => {
+    const name = nextPipelineName()
+    mountTarget = document.createElement('div')
+    mountTarget.style.cssText =
+      'height: 800px; width: 1200px; display: flex; flex-direction: column;'
+    document.body.appendChild(mountTarget)
+    mounted = render(MonitoringPanel, {
+      target: mountTarget,
+      props: {
+        pipeline: pipelineProp(name, status),
+        metrics: metricsWithConnectors(),
+        deleted: false,
+        hiddenTabs: [],
+        currentTab: null
+      }
+    } as any)
+  }
+
+  it('opens Runtime when the pipeline has live stats', async () => {
+    const name = nextPipelineName()
+    localStorage.setItem(`pipelines/${name}/currentMonitoringTab`, JSON.stringify('Errors'))
+    mountTarget = document.createElement('div')
+    mountTarget.style.cssText =
+      'height: 800px; width: 1200px; display: flex; flex-direction: column;'
+    document.body.appendChild(mountTarget)
+    mounted = render(MonitoringPanel, {
+      target: mountTarget,
+      props: {
+        pipeline: pipelineProp(name, 'Running'),
+        metrics: metricsWithConnectors(),
+        deleted: false,
+        hiddenTabs: [],
+        currentTab: null
+      }
+    } as any)
+
+    await expect.poll(() => selectedTabText()).toContain('Runtime')
+    // The old key is left untouched. The panel neither reads it nor writes the new tab.
+    expect(localStorage.getItem(`pipelines/${name}/currentMonitoringTab`)).toBe(
+      JSON.stringify('Errors')
+    )
+  })
+
+  it('opens Runtime for a paused pipeline', async () => {
+    mountWithStatus('Paused')
+    await expect.poll(() => selectedTabText()).toContain('Runtime')
+  })
+
+  it('opens Compiler when the pipeline is stopped', async () => {
+    mountWithStatus('Stopped')
+    await expect.poll(() => selectedTabText()).toContain('Compiler')
   })
 })
 

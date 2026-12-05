@@ -1,7 +1,12 @@
+use super::prebuilt::GeneratedCrateNames;
+use super::rustc_diagnostics::parse_cargo_json_messages;
+use crate::compiler::gen2_udf_compiler::{
+    cleanup_gen2_udf_compilation, perform_gen2_udf_compilation,
+};
 use crate::compiler::util::{
     CleanupDecision, DirectoryContent, DiskSpace, ProcessGroupTerminator, UtilError,
-    checksum_buffer, checksum_file, cleanup_specific_directories, cleanup_specific_files,
-    copy_file, copy_file_if_checksum_differs, crate_name_pipeline_globals,
+    checksum_buffer, checksum_encoded_dir_contents, checksum_file, cleanup_specific_directories,
+    cleanup_specific_files, copy_file, copy_file_if_checksum_differs, crate_name_pipeline_globals,
     crate_name_pipeline_main, create_dir_if_not_exists, create_new_file, decode_string_as_dir,
     pipeline_binary_filename, program_info_filename, read_file_content, recreate_dir,
     recreate_file_with_content, sha256, truncate_sha256_checksum, write_file,
@@ -12,8 +17,8 @@ use crate::db::storage::Storage;
 use crate::db::storage_postgres::StoragePostgres;
 use crate::db::types::pipeline::PipelineId;
 use crate::db::types::program::{
-    CompilationProfile, PipelineProgramArtifacts, ProgramStatus, RuntimeSelector,
-    RustCompilationInfo,
+    CompilationProfile, PipelineProgramArtifacts, ProgramStatus, RUST_UDFS_NOT_ALLOWED,
+    RuntimeSelector, RustCompilationInfo, has_rust_udfs,
 };
 use crate::db::types::tenant::TenantId;
 use crate::db::types::utils::{validate_program_config, validate_program_info};
@@ -190,7 +195,7 @@ pub async fn rust_compiler_task(
 /// 2. Queries the database for a pipeline which has `program_status` of `SqlCompiled` the longest
 /// 3. Updates pipeline database `program_status` to `CompilingRust`
 /// 4. Performs Rust compilation on `program_info.main`, `udf_rust` and `udf_toml`, configured
-///    with `program_config`
+///    with `program_config`; a Gen-2 program compiles only `udf_rust` and `udf_toml`
 /// 5. Upon completion, the compilation status is set to `Success`
 ///
 /// Note that this function assumes it runs in isolation, and as such at the beginning resets
@@ -271,6 +276,7 @@ async fn attempt_end_to_end_rust_compilation(
             profile,
             duration,
             rustc_result,
+            prebuilt_binary_key: _,
         }) => {
             info!(
                 pipeline_id = %pipeline.id,
@@ -450,9 +456,8 @@ fn calculate_source_checksum(
     udf_rust: &str,
     udf_toml: &str,
 ) -> String {
-    let mut hasher = digest::Context::new(&digest::SHA256);
     let profile = profile.to_string();
-    let to_hash = vec![
+    checksum_fields(&[
         ("platform_version", platform_version.as_bytes()),
         ("runtime_version", runtime_version.as_bytes()),
         ("profile", profile.as_bytes()),
@@ -460,9 +465,15 @@ fn calculate_source_checksum(
         ("program_info.udf_stubs", udf_stubs.as_bytes()),
         ("udf_rust", udf_rust.as_bytes()),
         ("udf_toml", udf_toml.as_bytes()),
-    ];
+    ])
+}
 
-    for (name, data) in to_hash {
+/// Hex-encoded `H(H(field1) || H(field2) || ...)` over the named fields in the given order,
+/// with `H` sha256. Hashing each field first keeps two field lists from colliding by
+/// shifting bytes from one field into its neighbor.
+pub(super) fn checksum_fields(fields: &[(&str, &[u8])]) -> String {
+    let mut hasher = digest::Context::new(&digest::SHA256);
+    for (name, data) in fields {
         let checksum = sha256(data);
         hasher.update(&checksum);
         trace!(
@@ -471,6 +482,37 @@ fn calculate_source_checksum(
         );
     }
     hex::encode(hasher.finish())
+}
+
+/// Name of the prebuilt binary of a program: its source checksum, except that
+/// the generated Rust code counts by file contents with the crate names of the
+/// nil pipeline. The encoded generated code carries file modification times,
+/// and its crate names embed the pipeline id, so the plain source checksum
+/// differs on every compilation. `--precompile` builds as the nil pipeline.
+#[allow(clippy::too_many_arguments)]
+fn prebuilt_binary_key(
+    platform_version: &str,
+    runtime_version: &RuntimeSelector,
+    profile: &CompilationProfile,
+    pipeline_id: PipelineId,
+    main_rust: &str,
+    udf_stubs: &str,
+    udf_rust: &str,
+    udf_toml: &str,
+) -> Result<String, RustCompilationError> {
+    let names = GeneratedCrateNames::new(pipeline_id);
+    let generated_rust_checksum = checksum_encoded_dir_contents(main_rust, |path, content| {
+        names.normalize_file(path, content)
+    })?;
+    Ok(calculate_source_checksum(
+        platform_version,
+        runtime_version,
+        profile,
+        &generated_rust_checksum,
+        &names.normalize_rust(udf_stubs)?,
+        udf_rust,
+        udf_toml,
+    ))
 }
 
 /// Metadata for a compiler output file (binary or program info)
@@ -576,7 +618,7 @@ impl From<UtilError> for RustCompilationError {
 /// For HTTP upload mode, the binary is uploaded to the configured endpoint as multipart/form-data.
 ///
 /// Returns the final binary location/identifier.
-async fn deliver_binary(
+pub(super) async fn deliver_binary(
     common_config: &CommonConfig,
     delivery_mode: &FileDeliveryMode,
     source_file_path: &Path,
@@ -998,12 +1040,16 @@ pub(super) struct RustCompilationResult {
     pub(super) profile: CompilationProfile,
     pub(super) duration: Duration,
     pub(super) rustc_result: RustCompilationInfo,
+    /// Name of the program's prebuilt binary, set when the configuration has a
+    /// prebuilt binaries directory.
+    pub(super) prebuilt_binary_key: Option<String>,
 }
 
 /// Performs the Rust compilation.
 ///
 /// Returns the program binary URL, source checksum, integrity checksum,
-/// duration, and compilation information.
+/// duration, and compilation information. For a Gen-2 program, the binary checksums
+/// describe its UDF library.
 #[allow(clippy::too_many_arguments)]
 pub async fn perform_rust_compilation(
     common_config: &CommonConfig,
@@ -1030,6 +1076,15 @@ pub async fn perform_rust_compilation(
         )));
     }
 
+    // Checked before the binary cache, which could hold a binary built while UDFs were allowed.
+    if !common_config.allow_rust_udfs && has_rust_udfs(udf_rust, udf_toml) {
+        return Err(RustCompilationError::RustError(RustCompilationInfo {
+            exit_code: 1,
+            stderr: RUST_UDFS_NOT_ALLOWED.to_string(),
+            ..Default::default()
+        }));
+    }
+
     // Program configuration
     let program_config = validate_program_config(program_config, true).map_err(|error| {
         RustCompilationError::SystemError(formatdoc! {"
@@ -1044,15 +1099,6 @@ pub async fn perform_rust_compilation(
     })?;
     let runtime_selector = program_config.runtime_version();
     assert!(has_unstable_feature("runtime_version") || runtime_selector.is_platform());
-    // The Gen-2 engine needs no Rust compilation: the SQL compiler completes it, so it never
-    // enters the Rust compilation queue. Reaching here means the claim predicate is
-    // wrong; fail loudly rather than build a binary the Gen-2 engine does not use.
-    if runtime_selector.is_gen2() {
-        return Err(RustCompilationError::SystemError(
-            "Gen-2 programs are completed by the SQL compiler and must not reach Rust compilation"
-                .to_string(),
-        ));
-    }
     let pipeline_name_for_log = pipeline_name.clone().unwrap_or_else(|| "N/A".to_string());
     info!(
         pipeline_id = %pipeline_id,
@@ -1086,8 +1132,6 @@ pub async fn perform_rust_compilation(
                 Recompile the pipeline to resolve this.
             "})
     })?;
-    let main_rust = program_info.main_rust.clone();
-    let udf_stubs = program_info.udf_stubs.clone();
 
     // Compilation profile is the one specified by the program configuration,
     // and if it is not, defaults to the one provided in the compiler arguments.
@@ -1095,6 +1139,26 @@ pub async fn perform_rust_compilation(
         .profile
         .clone()
         .unwrap_or(config.compilation_profile.clone());
+
+    // The Gen-2 engine runs SQL directly, only the program's UDFs are compiled.
+    if runtime_selector.is_gen2() {
+        return perform_gen2_udf_compilation(
+            common_config,
+            config,
+            db,
+            tenant_id,
+            pipeline_id,
+            &pipeline_name_for_log,
+            program_version,
+            &program_info,
+            &profile,
+            udf_rust,
+            udf_toml,
+        )
+        .await;
+    }
+    let main_rust = program_info.main_rust.clone();
+    let udf_stubs = program_info.udf_stubs.clone();
 
     // Calculate source checksum across fields
     let source_checksum = calculate_source_checksum(
@@ -1107,6 +1171,58 @@ pub async fn perform_rust_compilation(
         udf_toml,
     );
     trace!("Rust compilation: calculated source checksum: {source_checksum}");
+
+    let prebuilt_binary_key = match config.prebuilt_binaries_directory {
+        None => None,
+        Some(_) => Some(prebuilt_binary_key(
+            platform_version,
+            &runtime_selector,
+            &profile,
+            pipeline_id,
+            &main_rust,
+            &udf_stubs,
+            udf_rust,
+            udf_toml,
+        )?),
+    };
+    let prebuilt_binary_path = match &prebuilt_binary_key {
+        None => None,
+        Some(prebuilt_binary_key) => find_prebuilt_binary(config, prebuilt_binary_key).await,
+    };
+    if let Some(prebuilt_binary_path) = prebuilt_binary_path {
+        info!(
+            pipeline_id = %pipeline_id,
+            pipeline = pipeline_name_for_log.as_str(),
+            "Rust compilation skipped: delivering prebuilt binary {}",
+            prebuilt_binary_path.display()
+        );
+        let (binary_integrity_checksum, binary_size, program_info_integrity_checksum) =
+            deliver_compilation_output(
+                common_config,
+                config,
+                pipeline_id,
+                program_version,
+                &source_checksum,
+                &prebuilt_binary_path,
+                &program_info.to_pipeline_config_program_info(),
+            )
+            .await?;
+        return Ok(RustCompilationResult {
+            source_checksum,
+            binary_integrity_checksum,
+            binary_size,
+            program_info_integrity_checksum,
+            profile,
+            duration: start.elapsed(),
+            rustc_result: RustCompilationInfo {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: format!("Used prebuilt binary {}", prebuilt_binary_path.display()),
+                messages: vec![],
+            },
+            prebuilt_binary_key,
+        });
+    }
 
     // Prepare the workspace for the compilation of this specific pipeline
     prepare_workspace(
@@ -1144,6 +1260,7 @@ pub async fn perform_rust_compilation(
         profile,
         duration: start.elapsed(),
         rustc_result: compilation_info,
+        prebuilt_binary_key,
     })
 }
 
@@ -1346,8 +1463,8 @@ pub async fn resolve_runtime_sha(
     match runtime_version {
         RuntimeSelector::Sha(sha) => Ok(sha.clone()),
         RuntimeSelector::Platform(platform_sha) => Ok(platform_sha.clone()),
-        RuntimeSelector::Gen2 => unreachable!(
-            "the Gen-2 engine compiles against the platform sources; no runtime SHA is resolved"
+        RuntimeSelector::Gen2(_) => unreachable!(
+            "a Gen2 program builds its UDF library against the UDF SDK; no runtime SHA is resolved"
         ),
         RuntimeSelector::Version(version) => {
             let repo_location = runtime_version.runtime_sources(config);
@@ -1634,48 +1751,17 @@ async fn call_compiler(
         )));
     }
 
-    // Create pipeline-binaries directory if it does not yet exist
-    let pipeline_binaries_dir = workspace_dir.join("pipeline-binaries");
-    create_dir_if_not_exists(&pipeline_binaries_dir).await?;
-
     let pipeline_name_for_log = pipeline_name.unwrap_or_else(|| "N/A".to_string());
 
-    // Create file where stdout will be written to
-    let stdout_file_path = pipeline_main_crate_dir.join("stdout.log");
-    let stdout_file = create_new_file(&stdout_file_path).await?;
-
-    // Create file where stderr will be written to
-    let stderr_file_path = pipeline_main_crate_dir.join("stderr.log");
-    let stderr_file = create_new_file(&stderr_file_path).await?;
-
-    // By default, the command inherits all environment variables
-    // from the originating process. This is fine when the compiler
-    // server is run directly using its executable, but in the case
-    // of being run from source using `cargo run`, this will result
-    // in all kinds of cargo-related environment variables being set
-    // such as `CARGO_PKG_VERSION`. This can cause unnecessary
-    // recompilation for some dependency crates if they use
-    // for example `cargo::rerun-if-env-changed=CARGO_PKG_VERSION`
-    // in their build.rs, even if the actual `CARGO_PKG_VERSION`
-    // they read does not change (as it is overwritten by cargo).
-    //
-    // Only a select number of environment variables are inherited
-    // explicitly. All other inherited environment variables are cleared.
-    let env_path = std::env::var_os("PATH").ok_or(RustCompilationError::SystemError(
-        "The PATH environment variable is not set, which is needed to locate `cargo`".to_string(),
-    ))?;
-    let optional_env_rustflags = std::env::var_os("RUSTFLAGS");
-
     // Formulate command
-    let mut command = Command::new("cargo");
+    let mut command = cargo_command_with_minimal_env()?;
+    // An explicit build target keeps RUSTFLAGS away from build scripts and
+    // proc macros, which instrumentation flags (e.g., sanitizer coverage)
+    // would otherwise fail to link.
+    if let Some(cargo_build_target) = std::env::var_os("CARGO_BUILD_TARGET") {
+        command.env("CARGO_BUILD_TARGET", cargo_build_target);
+    }
 
-    // get env vars that start with SCCACHE
-    let preserved_env_vars: Vec<(String, String)> = std::env::vars()
-        .filter(|(key, _)| key.starts_with("SCCACHE"))
-        .collect();
-
-    command.env_clear();
-    command.env("PATH", env_path);
     command.env("FELDERA_PLATFORM_VERSION", &common_config.platform_version);
     // The platform's own runtime has the platform version; an override is a tag or SHA
     let runtime_version = if runtime_selector.is_platform() {
@@ -1690,9 +1776,104 @@ async fn call_compiler(
             resolve_runtime_sha(runtime_selector, config).await?,
         );
     }
-    if let Some(env_rustflags) = optional_env_rustflags {
+    if let Some(env_rustflags) = std::env::var_os("RUSTFLAGS") {
         command.env("RUSTFLAGS", env_rustflags);
     }
+    command
+        .current_dir(&workspace_dir)
+        .arg("build")
+        .arg("--workspace")
+        .arg("--profile")
+        .arg(profile.to_string())
+        // rustc diagnostics as JSON on stdout; `human` cannot be combined with `json`.
+        .arg("--message-format=json");
+
+    let compilation_info = run_cargo_build(
+        command,
+        &pipeline_main_crate_dir.join("stdout.log"),
+        &pipeline_main_crate_dir.join("stderr.log"),
+        db,
+        tenant_id,
+        pipeline_id,
+        &pipeline_name_for_log,
+        program_version,
+    )
+    .await?;
+
+    let source_file_path =
+        cargo_profile_dir(&workspace_dir, profile).join(crate_name_pipeline_main(pipeline_id));
+    if !source_file_path.is_file() {
+        return Err(RustCompilationError::SystemError(format!(
+            "Rust compilation was successful but no binary was generated at '{}'",
+            source_file_path.display()
+        )));
+    }
+    let (binary_integrity_checksum, binary_size, program_info_integrity_checksum) =
+        deliver_compilation_output(
+            common_config,
+            config,
+            pipeline_id,
+            program_version,
+            source_checksum,
+            &source_file_path,
+            program_info,
+        )
+        .await?;
+    Ok((
+        compilation_info,
+        binary_integrity_checksum,
+        binary_size,
+        program_info_integrity_checksum,
+    ))
+}
+
+/// AWS variables that `cargo` inherits so that sccache can assume the IRSA role of the pod.
+///
+/// sccache reads the role and the token file only from the environment. None of these
+/// variables is a credential, and a build script can already read the same values from
+/// the AWS config file. Never add a variable that holds a key or a token.
+const SCCACHE_AWS_ENV_VARS: [&str; 5] = [
+    "AWS_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_REGION",
+    "AWS_STS_REGIONAL_ENDPOINTS",
+];
+
+/// Returns the variables of `env` that `cargo` inherits for sccache.
+fn sccache_env_vars(env: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    env.filter(|(name, _)| {
+        name.starts_with("SCCACHE") || SCCACHE_AWS_ENV_VARS.contains(&name.as_str())
+    })
+    .collect()
+}
+
+/// A `cargo` command whose environment holds only what a build needs.
+///
+/// By default, the command inherits all environment variables
+/// from the originating process. This is fine when the compiler
+/// server is run directly using its executable, but in the case
+/// of being run from source using `cargo run`, this will result
+/// in all kinds of cargo-related environment variables being set
+/// such as `CARGO_PKG_VERSION`. This can cause unnecessary
+/// recompilation for some dependency crates if they use
+/// for example `cargo::rerun-if-env-changed=CARGO_PKG_VERSION`
+/// in their build.rs, even if the actual `CARGO_PKG_VERSION`
+/// they read does not change (as it is overwritten by cargo).
+///
+/// Only a select number of environment variables are inherited
+/// explicitly. All other inherited environment variables are cleared.
+pub(super) fn cargo_command_with_minimal_env() -> Result<Command, RustCompilationError> {
+    let env_path = std::env::var_os("PATH").ok_or(RustCompilationError::SystemError(
+        "The PATH environment variable is not set, which is needed to locate `cargo`".to_string(),
+    ))?;
+
+    let mut command = Command::new("cargo");
+
+    let inherited_env_vars = sccache_env_vars(std::env::vars());
+
+    command.env_clear();
+    command.env("PATH", env_path);
 
     if let Some(rustc_wrapper) = std::env::var_os("RUSTC_WRAPPER") {
         command.env("RUSTC_WRAPPER", rustc_wrapper);
@@ -1703,27 +1884,38 @@ async fn call_compiler(
         command.env("CARGO_INCREMENTAL", cargo_incremental);
     }
 
-    // Preserve AWS_PROFILE if set, to allow sccache to use
-    // credentials from there.
-    // we avoid passing all AWS_* env vars to prevent leaking
-    // credentials from the malicious build scripts.
-    if let Some(aws_profile) = std::env::var_os("AWS_PROFILE") {
-        command.env("AWS_PROFILE", aws_profile);
+    // Other AWS variables stay out, so that a malicious build script cannot read
+    // credentials from the environment.
+    for (name, value) in inherited_env_vars {
+        command.env(name, value);
     }
 
-    for (key, value) in preserved_env_vars {
-        command.env(key, value);
-    }
+    // Set compiler stack size to 20MB (10x the default) to prevent
+    // SIGSEGV when the compiler runs out of stack on large programs.
+    command.env("RUST_MIN_STACK", "20971520");
+    Ok(command)
+}
 
+/// Runs a `cargo build` with `--message-format=json` to completion with its stdout and
+/// stderr captured in `stdout_file_path` and `stderr_file_path`, which must not exist yet.
+/// While it runs, the pipeline is checked regularly, so that the build is canceled once the
+/// pipeline no longer exists or its program is updated.
+///
+/// Returns the captured output when cargo succeeds, and a `RustError` carrying it when not.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_cargo_build(
+    mut command: Command,
+    stdout_file_path: &Path,
+    stderr_file_path: &Path,
+    db: Option<Arc<Mutex<StoragePostgres>>>,
+    tenant_id: TenantId,
+    pipeline_id: PipelineId,
+    pipeline_name_for_log: &str,
+    program_version: Version,
+) -> Result<RustCompilationInfo, RustCompilationError> {
+    let stdout_file = create_new_file(stdout_file_path).await?;
+    let stderr_file = create_new_file(stderr_file_path).await?;
     command
-        // Set compiler stack size to 20MB (10x the default) to prevent
-        // SIGSEGV when the compiler runs out of stack on large programs.
-        .env("RUST_MIN_STACK", "20971520")
-        .current_dir(&workspace_dir)
-        .arg("build")
-        .arg("--workspace")
-        .arg("--profile")
-        .arg(profile.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file.into_std().await))
         .stderr(Stdio::from(stderr_file.into_std().await))
@@ -1771,7 +1963,7 @@ async fn call_compiler(
                             Err(e) => {
                                 error!(
                                     pipeline_id = %pipeline_id,
-                                    pipeline = pipeline_name_for_log.as_str(),
+                                    pipeline = pipeline_name_for_log,
                                     "Rust compilation outdated check failed due to database error: {e}"
                                 )
                                 // As preemption check failing is not fatal, compilation will continue
@@ -1799,88 +1991,109 @@ async fn call_compiler(
         return Err(RustCompilationError::TerminatedBySignal);
     };
 
-    // Read stdout and stderr
-    let stdout = read_file_content(&stdout_file_path).await?;
-    let stderr = read_file_content(&stderr_file_path).await?;
+    // Parse JSON stdout into `messages`; leave `stdout` empty so FDA/Python do not print NDJSON.
+    let stdout_json = read_file_content(stdout_file_path).await?;
+    let stderr = read_file_content(stderr_file_path).await?;
     let compilation_info = RustCompilationInfo {
         exit_code,
-        stdout,
+        stdout: String::new(),
         stderr,
+        messages: parse_cargo_json_messages(&stdout_json),
     };
 
     // Compilation is successful if the return exit code is present and zero
     if exit_status.success() {
-        // Source file
-        let source_file_path = workspace_dir
-            .join("target")
-            .join(profile.to_target_folder())
-            .join(crate_name_pipeline_main(pipeline_id));
-        if !source_file_path.is_file() {
-            return Err(RustCompilationError::SystemError(format!(
-                "Rust compilation was successful but no binary was generated at '{}'",
-                source_file_path.display()
-            )));
-        }
-
-        // Integrity checksum of the source file
-        let (file_size, binary_integrity_checksum) = checksum_file(&source_file_path).await?;
-
-        // Create binary metadata
-        let binary_metadata = FileUploadMetadata {
-            pipeline_id,
-            program_version,
-            source_checksum: source_checksum.to_string(),
-            integrity_checksum: binary_integrity_checksum.clone(),
-        };
-
-        // Determine binary delivery mode from configuration
-        let delivery_mode = FileDeliveryMode::from_config(config);
-
-        // Deliver binary according to the configured mode
-        let _binary_location = deliver_binary(
-            common_config,
-            &delivery_mode,
-            &source_file_path,
-            &binary_metadata,
-            &pipeline_binaries_dir,
-        )
-        .await?;
-
-        let program_info_str = serde_json::to_string(&program_info).map_err(|e| {
-            RustCompilationError::SystemError(format!("failed to serialize program info: {e}"))
-        })?;
-        // Integrity checksum of the source file
-        let program_info_integrity_checksum = checksum_buffer(program_info_str.as_bytes()).await?;
-
-        // Create binary metadata
-        let program_info_metadata = FileUploadMetadata {
-            pipeline_id,
-            program_version,
-            source_checksum: source_checksum.to_string(),
-            integrity_checksum: program_info_integrity_checksum.clone(),
-        };
-
-        deliver_program_info(
-            common_config,
-            &delivery_mode,
-            &program_info_str,
-            &program_info_metadata,
-            &pipeline_binaries_dir,
-        )
-        .await?;
-
-        // Success
-        Ok((
-            compilation_info,
-            binary_integrity_checksum,
-            file_size,
-            program_info_integrity_checksum,
-        ))
+        Ok(compilation_info)
     } else {
         Err(RustCompilationError::RustError(compilation_info))
     }
 }
 
+/// Directory cargo writes the artifacts of `profile` to. Cargo nests it under
+/// the target triple when `CARGO_BUILD_TARGET` selects one explicitly.
+pub(crate) fn cargo_profile_dir(workspace_dir: &Path, profile: &CompilationProfile) -> PathBuf {
+    let target_dir = workspace_dir.join("target");
+    let target_dir = match std::env::var_os("CARGO_BUILD_TARGET") {
+        Some(target_triple) => target_dir.join(target_triple),
+        None => target_dir,
+    };
+    target_dir.join(profile.to_target_folder())
+}
+
+/// Prebuilt binary named by `prebuilt_binary_key`, if the configuration has a
+/// prebuilt binaries directory and it contains one.
+async fn find_prebuilt_binary(
+    config: &CompilerConfig,
+    prebuilt_binary_key: &str,
+) -> Option<PathBuf> {
+    let prebuilt_binaries_directory = config.prebuilt_binaries_directory.as_ref()?;
+    let prebuilt_binary_path = Path::new(prebuilt_binaries_directory).join(prebuilt_binary_key);
+    match fs::metadata(&prebuilt_binary_path).await {
+        Ok(metadata) if metadata.is_file() => Some(prebuilt_binary_path),
+        _ => None,
+    }
+}
+
+/// Delivers the pipeline binary at `binary_path` and the program info as the
+/// compilation output of the program, returning the binary integrity checksum,
+/// the binary size and the program info integrity checksum.
+async fn deliver_compilation_output(
+    common_config: &CommonConfig,
+    config: &CompilerConfig,
+    pipeline_id: PipelineId,
+    program_version: Version,
+    source_checksum: &str,
+    binary_path: &Path,
+    program_info: &PipelineConfigProgramInfo,
+) -> Result<(String, usize, String), RustCompilationError> {
+    let pipeline_binaries_dir = config
+        .working_dir()
+        .join("rust-compilation")
+        .join("pipeline-binaries");
+    create_dir_if_not_exists(&pipeline_binaries_dir).await?;
+    let delivery_mode = FileDeliveryMode::from_config(config);
+
+    let (binary_size, binary_integrity_checksum) = checksum_file(binary_path).await?;
+    let binary_metadata = FileUploadMetadata {
+        pipeline_id,
+        program_version,
+        source_checksum: source_checksum.to_string(),
+        integrity_checksum: binary_integrity_checksum.clone(),
+    };
+    deliver_binary(
+        common_config,
+        &delivery_mode,
+        binary_path,
+        &binary_metadata,
+        &pipeline_binaries_dir,
+    )
+    .await?;
+
+    let program_info_str = serde_json::to_string(program_info).map_err(|e| {
+        RustCompilationError::SystemError(format!("failed to serialize program info: {e}"))
+    })?;
+    let program_info_integrity_checksum = checksum_buffer(program_info_str.as_bytes()).await?;
+    let program_info_metadata = FileUploadMetadata {
+        pipeline_id,
+        program_version,
+        source_checksum: source_checksum.to_string(),
+        integrity_checksum: program_info_integrity_checksum.clone(),
+    };
+    deliver_program_info(
+        common_config,
+        &delivery_mode,
+        &program_info_str,
+        &program_info_metadata,
+        &pipeline_binaries_dir,
+    )
+    .await?;
+
+    Ok((
+        binary_integrity_checksum,
+        binary_size,
+        program_info_integrity_checksum,
+    ))
+}
 /// Rust compilation cleanup possible error outcomes.
 pub(crate) enum RustCompilationCleanupError {
     /// Database error occurred (e.g., lost connectivity).
@@ -1914,6 +2127,94 @@ impl std::fmt::Display for RustCompilationCleanupError {
                 write!(f, "target directory was cleared")
             }
         }
+    }
+}
+
+/// Removes `target_dir` if the disk it resides on is used beyond
+/// `THRESHOLD_COMPILATION_TARGET_CLEAR`. There is no cleaner way currently to more
+/// fine-grained clean up old dependencies. Returns whether it was removed.
+pub(super) async fn clear_target_dir_if_disk_full(target_dir: &Path) -> bool {
+    if !target_dir.is_dir() {
+        return false;
+    }
+    let Some(disk_space) = DiskSpace::new_from_path(target_dir) else {
+        warn!(
+            "Unable to determine disk space remaining: unable to find disk corresponding to '{}'",
+            target_dir.display()
+        );
+        return false;
+    };
+    if disk_space.used_fraction >= THRESHOLD_COMPILATION_TARGET_CLEAR {
+        error!(
+            "Disk space status: {} / {} used ({:.1}%) exceeds clear threshold of {:.0}%",
+            disk_space.used_byte,
+            disk_space.total_byte,
+            disk_space.used_fraction * 100.0,
+            THRESHOLD_COMPILATION_TARGET_CLEAR * 100.0,
+        );
+        let target_dir_clone = target_dir.to_path_buf();
+        let target_size_byte =
+            tokio::task::spawn_blocking(move || fs_extra::dir::get_size(&target_dir_clone)).await;
+        match target_size_byte {
+            Ok(Ok(target_size_byte)) => {
+                if target_size_byte < disk_space.total_byte / 20 {
+                    error!(
+                        "Not clearing `target` directory because its size ({target_size_byte} byte) is less than 5%. Please reduce disk usage in another way."
+                    );
+                    false
+                } else {
+                    error!(
+                        "Removing `target` directory to make space (should clear up {target_size_byte} byte)..."
+                    );
+                    if let Err(e) = fs::remove_dir_all(target_dir).await {
+                        error!("Unable to remove `target` directory to make space due to: {e}");
+                        false
+                    } else {
+                        let new_disk_space = DiskSpace::new_from_path(target_dir);
+                        if let Some(new_disk_space) = new_disk_space {
+                            info!(
+                                "New disk space status: {} / {} used ({:.1}%)",
+                                new_disk_space.used_byte,
+                                new_disk_space.total_byte,
+                                new_disk_space.used_fraction * 100.0
+                            );
+                        } else {
+                            error!("Unable to determine new disk space status");
+                        }
+                        true
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                error!(
+                    "Not clearing `target` directory because its size cannot be determined. Reduce disk usage in another way. Due to error: {e}"
+                );
+                false
+            }
+            Err(e) => {
+                error!(
+                    "Not clearing `target` directory because its size cannot be determined due to a thread join error: {e}"
+                );
+                false
+            }
+        }
+    } else if disk_space.used_fraction >= THRESHOLD_COMPILATION_TARGET_WARNING {
+        warn!(
+            "Disk space status: {} / {} used ({:.1}%) exceeds warning threshold of {:.0}%",
+            disk_space.used_byte,
+            disk_space.total_byte,
+            disk_space.used_fraction * 100.0,
+            THRESHOLD_COMPILATION_TARGET_WARNING * 100.0,
+        );
+        false
+    } else {
+        info!(
+            "Disk space status: {} / {} used ({:.1}%)",
+            disk_space.used_byte,
+            disk_space.total_byte,
+            disk_space.used_fraction * 100.0
+        );
+        false
     }
 }
 
@@ -2006,10 +2307,8 @@ fn valid_program_info_filenames(programs: &[PipelineProgramArtifacts]) -> Vec<St
                 &program.program_binary_source_checksum,
                 &program.program_info_integrity_checksum,
             ) {
-                // A Gen-2 program builds no binary, so it has no binary source checksum;
-                // its artifact is named by the program-info checksum on both halves (see
-                // `deliver_gen2_program_info`). Naming it exactly is what keeps a running
-                // Gen-2 pipeline's only artifact off the checksum-less fallback below.
+                // A Gen-2 program names its program info by the program-info checksum on
+                // both halves.
                 (ProgramStatus::Success, true, _, Some(program_info_integrity_checksum)) => {
                     program_info_filename(
                         pipeline_id,
@@ -2145,6 +2444,10 @@ async fn cleanup_rust_compilation(
     db: Arc<Mutex<StoragePostgres>>,
 ) -> Result<(), RustCompilationCleanupError> {
     trace!("Performing Rust cleanup...");
+
+    // The Gen-2 UDF workspace lies outside the Rust compilation directory, which may not
+    // exist yet when it does.
+    cleanup_gen2_udf_compilation(config, db.clone()).await?;
 
     // Rust compilation directory
     let rust_compilation_dir = config.working_dir().join("rust-compilation");
@@ -2295,102 +2598,9 @@ async fn cleanup_rust_compilation(
     }
 
     // (2) If the disk that the target directory resides on has reached a certain threshold
-    //     the entire target directory will get removed. There is no cleaner way currently to
-    //     more fine-grained clean up old dependencies.
-    let removed_target_dir = if has_unstable_feature("rust_compiler_full_cleanup") {
-        let target_dir = rust_compilation_dir.join("target");
-        if target_dir.is_dir() {
-            let disk_space = DiskSpace::new_from_path(&target_dir);
-            if let Some(disk_space) = disk_space {
-                if disk_space.used_fraction >= THRESHOLD_COMPILATION_TARGET_CLEAR {
-                    error!(
-                        "Disk space status: {} / {} used ({:.1}%) exceeds clear threshold of {:.0}%",
-                        disk_space.used_byte,
-                        disk_space.total_byte,
-                        disk_space.used_fraction * 100.0,
-                        THRESHOLD_COMPILATION_TARGET_CLEAR * 100.0,
-                    );
-                    let target_dir_clone = target_dir.clone();
-                    let target_size_byte = tokio::task::spawn_blocking(move || {
-                        fs_extra::dir::get_size(&target_dir_clone)
-                    })
-                    .await;
-                    match target_size_byte {
-                        Ok(Ok(target_size_byte)) => {
-                            if target_size_byte < disk_space.total_byte / 20 {
-                                error!(
-                                    "Not clearing `target` directory because its size ({target_size_byte} byte) is less than 5%. Please reduce disk usage in another way."
-                                );
-                                false
-                            } else {
-                                error!(
-                                    "Removing `target` directory to make space (should clear up {target_size_byte} byte)..."
-                                );
-                                if let Err(e) = fs::remove_dir_all(&target_dir).await {
-                                    error!(
-                                        "Unable to remove `target` directory to make space due to: {e}"
-                                    );
-                                    false
-                                } else {
-                                    let new_disk_space = DiskSpace::new_from_path(&target_dir);
-                                    if let Some(new_disk_space) = new_disk_space {
-                                        info!(
-                                            "New disk space status: {} / {} used ({:.1}%)",
-                                            new_disk_space.used_byte,
-                                            new_disk_space.total_byte,
-                                            new_disk_space.used_fraction * 100.0
-                                        );
-                                    } else {
-                                        error!("Unable to determine new disk space status");
-                                    }
-                                    true
-                                }
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            error!(
-                                "Not clearing `target` directory because its size cannot be determined. Reduce disk usage in another way. Due to error: {e}"
-                            );
-                            false
-                        }
-                        Err(e) => {
-                            error!(
-                                "Not clearing `target` directory because its size cannot be determined due to a thread join error: {e}"
-                            );
-                            false
-                        }
-                    }
-                } else if disk_space.used_fraction >= THRESHOLD_COMPILATION_TARGET_WARNING {
-                    warn!(
-                        "Disk space status: {} / {} used ({:.1}%) exceeds warning threshold of {:.0}%",
-                        disk_space.used_byte,
-                        disk_space.total_byte,
-                        disk_space.used_fraction * 100.0,
-                        THRESHOLD_COMPILATION_TARGET_WARNING * 100.0,
-                    );
-                    false
-                } else {
-                    info!(
-                        "Disk space status: {} / {} used ({:.1}%)",
-                        disk_space.used_byte,
-                        disk_space.total_byte,
-                        disk_space.used_fraction * 100.0
-                    );
-                    false
-                }
-            } else {
-                warn!(
-                    "Unable to determine disk space remaining: unable to find disk corresponding to '{}'",
-                    target_dir.display()
-                );
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    //     the entire target directory will get removed.
+    let removed_target_dir = has_unstable_feature("rust_compiler_full_cleanup")
+        && clear_target_dir_if_disk_full(&rust_compilation_dir.join("target")).await;
 
     // (3) For each possible compilation profile, clean up their target artifacts
     for profile in [
@@ -2399,9 +2609,7 @@ async fn cleanup_rust_compilation(
         CompilationProfile::Optimized,
     ] {
         let target_profile_folder = profile.to_target_folder();
-        let target_subdir = rust_compilation_dir
-            .join("target")
-            .join(target_profile_folder);
+        let target_subdir = cargo_profile_dir(&rust_compilation_dir, &profile);
         if target_subdir.is_dir() {
             // target/<folder>: "<artifact name>.<other>" or else "<artifact name>"
             let deletion_clone = deletion.clone();
@@ -2529,10 +2737,12 @@ async fn cleanup_rust_compilation(
 mod test {
     use crate::auth::TenantRecord;
     use crate::compiler::rust_compiler::prepare_workspace;
+    use crate::compiler::rust_compiler::{RustCompilationError, perform_rust_compilation};
     use crate::compiler::rust_compiler::{
         STALE_TEMP_UPLOAD_MAX_AGE, calculate_source_checksum, decide_cleanup,
-        decide_pipeline_binary_cleanup, is_permanent_upload_rejection, program_info_filename,
-        sccache_message, valid_pipeline_binary_filenames, valid_program_info_filenames,
+        decide_pipeline_binary_cleanup, is_permanent_upload_rejection, pipeline_binary_filename,
+        program_info_filename, sccache_env_vars, sccache_message, valid_pipeline_binary_filenames,
+        valid_program_info_filenames,
     };
     use crate::compiler::test::{CompilerTest, list_content_as_sorted_names};
     use crate::compiler::util::{
@@ -2540,12 +2750,72 @@ mod test {
     };
     use crate::db::types::pipeline::PipelineId;
     use crate::db::types::program::{
-        CompilationProfile, PipelineProgramArtifacts, ProgramStatus, RuntimeSelector,
-        RustCompilationInfo,
+        CompilationProfile, PipelineProgramArtifacts, ProgramStatus, RUST_UDFS_NOT_ALLOWED,
+        RuntimeSelector, RustCompilationInfo,
     };
     use crate::db::types::utils::validate_program_info;
     use crate::db::types::version::Version;
     use std::collections::HashSet;
+
+    /// A pipeline with Rust UDFs fails to compile when the instance does not allow them.
+    #[tokio::test]
+    async fn rust_udfs_refused_when_not_allowed() {
+        let mut test = CompilerTest::new().await;
+        test.common_config.allow_rust_udfs = false;
+        let result = perform_rust_compilation(
+            &test.common_config,
+            &test.compiler_config,
+            None,
+            TenantRecord::default().id,
+            PipelineId(uuid::Uuid::now_v7()),
+            None,
+            &test.common_config.platform_version,
+            Version(1),
+            &serde_json::json!({}),
+            &None,
+            "pub fn f() {}",
+            "",
+        )
+        .await;
+        let Err(RustCompilationError::RustError(info)) = result else {
+            panic!("expected a Rust compilation error");
+        };
+        assert_eq!(info.stderr, RUST_UDFS_NOT_ALLOWED);
+    }
+
+    /// Tests that cargo inherits the variables that sccache needs for IRSA, and no
+    /// AWS credentials.
+    #[test]
+    fn cargo_inherits_irsa_variables_but_no_credentials() {
+        let env = [
+            ("HOME", "/home/ubuntu"),
+            ("SCCACHE_IDLE_TIMEOUT", "0"),
+            ("AWS_PROFILE", "sccache"),
+            ("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/compiler"),
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/secrets/token"),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_STS_REGIONAL_ENDPOINTS", "regional"),
+            ("AWS_ACCESS_KEY_ID", "key-id"),
+            ("AWS_SECRET_ACCESS_KEY", "key"),
+            ("AWS_SESSION_TOKEN", "token"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        let inherited_names: Vec<String> = sccache_env_vars(env.into_iter())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            inherited_names,
+            [
+                "SCCACHE_IDLE_TIMEOUT",
+                "AWS_PROFILE",
+                "AWS_ROLE_ARN",
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "AWS_REGION",
+                "AWS_STS_REGIONAL_ENDPOINTS",
+            ]
+        );
+    }
 
     /// Tests that sccache's report is picked out of real `cargo build` output, that the
     /// diagnostics quoting the user's program are left out of it, and that a compilation
@@ -2554,10 +2824,10 @@ mod test {
     fn extract_sccache_message() {
         // Captured from `cargo build` with RUSTC_WRAPPER=sccache and a config sccache
         // rejects. Cargo echoes the failing subprocess stderr below `--- stderr`.
-        let bad_config = RustCompilationInfo {
-            exit_code: 101,
-            stdout: "".to_string(),
-            stderr: indoc::indoc! {r#"
+        let bad_config = RustCompilationInfo::from_process_output_streams(
+            101,
+            "".to_string(),
+            indoc::indoc! {r#"
                 error: process didn't exit successfully: `sccache /rustc -vV` (exit status: 2)
                 --- stderr
                 sccache: error: Failed to load config file
@@ -2568,7 +2838,7 @@ mod test {
                 unknown field `server_side_encryption_bogus`
             "#}
             .to_string(),
-        };
+        );
         assert_eq!(
             sccache_message(&bad_config).as_deref(),
             Some(indoc::indoc! {r#"
@@ -2582,10 +2852,10 @@ mod test {
 
         // Same, with an unreachable S3 endpoint: sccache checks the bucket at startup, so
         // its message continues past a blank line into a context block.
-        let unreachable_bucket = RustCompilationInfo {
-            exit_code: 101,
-            stdout: "".to_string(),
-            stderr: indoc::indoc! {r#"
+        let unreachable_bucket = RustCompilationInfo::from_process_output_streams(
+            101,
+            "".to_string(),
+            indoc::indoc! {r#"
                 error: process didn't exit successfully: `sccache /rustc -vV` (exit status: 2)
                 --- stderr
                 sccache: error: Server startup failed: cache storage failed to read
@@ -2595,7 +2865,7 @@ mod test {
                    service: s3
             "#}
             .to_string(),
-        };
+        );
         assert_eq!(
             sccache_message(&unreachable_bucket).as_deref(),
             Some(indoc::indoc! {r#"
@@ -2608,10 +2878,10 @@ mod test {
 
         // The user's program must stay out of the compiler server log: cargo diagnostics
         // quote its source, and they start where sccache's message ends.
-        let sccache_and_user_error = RustCompilationInfo {
-            exit_code: 101,
-            stdout: "".to_string(),
-            stderr: indoc::indoc! {r#"
+        let sccache_and_user_error = RustCompilationInfo::from_process_output_streams(
+            101,
+            "".to_string(),
+            indoc::indoc! {r#"
                 sccache: warning: failed to read from cache
                 error[E0433]: failed to resolve: use of undeclared crate or module `chrnoo`
                  --> src/udf.rs:3:5
@@ -2619,7 +2889,7 @@ mod test {
                 3 |     chrnoo::Utc::now();
             "#}
             .to_string(),
-        };
+        );
         assert_eq!(
             sccache_message(&sccache_and_user_error).as_deref(),
             Some("sccache: warning: failed to read from cache")
@@ -2627,10 +2897,10 @@ mod test {
 
         // Under IRSA, sccache reports the STS request it could not sign, and the query string
         // of that request holds the web identity token.
-        let irsa_failure = RustCompilationInfo {
-            exit_code: 101,
-            stdout: "".to_string(),
-            stderr: indoc::indoc! {"
+        let irsa_failure = RustCompilationInfo::from_process_output_streams(
+            101,
+            "".to_string(),
+            indoc::indoc! {"
                 error: process didn't exit successfully: `sccache /rustc -vV` (exit status: 2)
                 --- stderr
                 sccache: error: Server startup failed: cache storage failed to read: \
@@ -2651,7 +2921,7 @@ mod test {
                    ): client error (Connect)
             "}
             .to_string(),
-        };
+        );
         let message = sccache_message(&irsa_failure).expect("sccache message");
         assert!(!message.contains("TOKENLEAKCANARY123456"), "{message}");
         // The cause an operator needs survives the redaction.
@@ -2661,15 +2931,15 @@ mod test {
              loading credential to sign http request"
         ));
 
-        let user_error = RustCompilationInfo {
-            exit_code: 101,
-            stdout: "".to_string(),
-            stderr: indoc::indoc! {r#"
+        let user_error = RustCompilationInfo::from_process_output_streams(
+            101,
+            "".to_string(),
+            indoc::indoc! {r#"
                 error[E0433]: failed to resolve: use of undeclared crate or module `chrnoo`
                  --> src/udf.rs:3:5
             "#}
             .to_string(),
-        };
+        );
         assert_eq!(sccache_message(&user_error), None);
     }
 
@@ -2832,6 +3102,151 @@ mod test {
         );
     }
 
+    /// A program has the same prebuilt binary key in every pipeline and every compilation,
+    /// and a different program has a different key.
+    #[test]
+    fn prebuilt_binary_key_depends_only_on_program() {
+        use crate::compiler::rust_compiler::prebuilt_binary_key;
+        use crate::compiler::util::{crate_name_pipeline_base, encode_dir_as_string};
+        use crate::db::types::program::{CompilationProfile, RuntimeSelector};
+        use std::time::{Duration, SystemTime};
+
+        // Generated code as the SQL compiler writes it for `pipeline_id`
+        let generate = |pipeline_id: PipelineId, extra_code: &str, modified: SystemTime| {
+            let crate_base = crate_name_pipeline_base(pipeline_id);
+            let dir = tempfile::tempdir().unwrap();
+            let crate_dir = dir.path().join(format!("feldera_pipe_{crate_base}_main"));
+            std::fs::create_dir(&crate_dir).unwrap();
+            let main_rs = crate_dir.join("main.rs");
+            std::fs::write(
+                &main_rs,
+                format!("use feldera_pipe_{crate_base}_globals::*;{extra_code}"),
+            )
+            .unwrap();
+            std::fs::write(
+                crate_dir.join("Cargo.toml"),
+                format!("[package]\nname = \"feldera_pipe_{crate_base}_main\"\n[dependencies]\nfeldera_pipe_{crate_base}_globals = {{ path = \"../feldera_pipe_{crate_base}_globals\" }}\n"),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&main_rs)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            encode_dir_as_string(dir.path()).unwrap()
+        };
+        let key = |pipeline_id: PipelineId, main_rust: &str| {
+            prebuilt_binary_key(
+                "1.0.0",
+                &RuntimeSelector::Platform("abc".to_string()),
+                &CompilationProfile::Optimized,
+                pipeline_id,
+                main_rust,
+                "",
+                "",
+                "",
+            )
+            .unwrap()
+        };
+
+        let first_compilation = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let later_compilation = first_compilation + Duration::from_secs(3600);
+        let nil_pipeline_id = PipelineId(uuid::Uuid::nil());
+        let nil_key = key(
+            nil_pipeline_id,
+            &generate(nil_pipeline_id, "", first_compilation),
+        );
+        for pipeline_id in [
+            PipelineId(uuid::Uuid::now_v7()),
+            PipelineId(uuid::Uuid::now_v7()),
+        ] {
+            assert_eq!(
+                key(pipeline_id, &generate(pipeline_id, "", later_compilation)),
+                nil_key
+            );
+        }
+        let pipeline_id = PipelineId(uuid::Uuid::now_v7());
+        // A SQL literal equal to its own pipeline namespace must not collide
+        // with a different literal in the nil pipeline's prebuilt program.
+        let literal = format!(
+            "const S: &str = \"{}\";",
+            crate_name_pipeline_base(pipeline_id)
+        );
+        let nil_literal = format!(
+            "const S: &str = \"{}\";",
+            crate_name_pipeline_base(nil_pipeline_id)
+        );
+        assert_eq!(
+            key(
+                pipeline_id,
+                &generate(pipeline_id, &literal, first_compilation)
+            ),
+            key(
+                nil_pipeline_id,
+                &generate(nil_pipeline_id, &literal, later_compilation)
+            ),
+        );
+        assert_ne!(
+            key(
+                pipeline_id,
+                &generate(pipeline_id, &literal, first_compilation)
+            ),
+            key(
+                nil_pipeline_id,
+                &generate(nil_pipeline_id, &nil_literal, first_compilation)
+            ),
+        );
+        assert_ne!(
+            key(
+                pipeline_id,
+                &generate(pipeline_id, "fn f() {}", first_compilation)
+            ),
+            nil_key
+        );
+    }
+
+    /// Only a regular file named by the key in the configured directory is a hit.
+    #[tokio::test]
+    async fn find_prebuilt_binary_by_key() {
+        use crate::compiler::rust_compiler::find_prebuilt_binary;
+        use crate::config::CompilerConfig;
+        use crate::db::types::program::CompilationProfile;
+
+        let prebuilt_dir = tempfile::tempdir().unwrap();
+        std::fs::write(prebuilt_dir.path().join("abc123"), b"binary").unwrap();
+        std::fs::create_dir(prebuilt_dir.path().join("def456")).unwrap();
+        let config = CompilerConfig {
+            compiler_working_directory: "/tmp".to_string(),
+            compilation_profile: CompilationProfile::Optimized,
+            sql_compiler_path: "test.jar".to_string(),
+            sql_compiler_cache_url: "http://test.com".to_string(),
+            compilation_cargo_lock_path: "Cargo.lock".to_string(),
+            dbsp_override_path: ".".to_string(),
+            binary_upload_endpoint: None,
+            binary_upload_timeout_secs: 300,
+            binary_upload_max_retries: 3,
+            binary_upload_retry_delay_ms: 1000,
+            gen2_udf_sdk_path: None,
+            gen2_udf_sdk_version: None,
+            precompile: false,
+            prebuilt_binaries_directory: Some(prebuilt_dir.path().to_string_lossy().to_string()),
+            prebuild_sql_program: vec![],
+        };
+
+        assert_eq!(
+            find_prebuilt_binary(&config, "abc123").await,
+            Some(prebuilt_dir.path().join("abc123"))
+        );
+        assert_eq!(find_prebuilt_binary(&config, "def456").await, None);
+        assert_eq!(find_prebuilt_binary(&config, "missing").await, None);
+        let config = CompilerConfig {
+            prebuilt_binaries_directory: None,
+            ..config
+        };
+        assert_eq!(find_prebuilt_binary(&config, "abc123").await, None);
+    }
+
     /// Tests the binary delivery mode configuration.
     #[tokio::test]
     async fn binary_delivery_mode_from_config() {
@@ -2851,7 +3266,11 @@ mod test {
             binary_upload_timeout_secs: 300,
             binary_upload_max_retries: 3,
             binary_upload_retry_delay_ms: 1000,
+            gen2_udf_sdk_path: None,
+            gen2_udf_sdk_version: None,
             precompile: false,
+            prebuilt_binaries_directory: None,
+            prebuild_sql_program: vec![],
         };
 
         let delivery_mode = FileDeliveryMode::from_config(&config);
@@ -2993,6 +3412,47 @@ mod test {
         assert_eq!(
             valid_program_info_filenames(std::slice::from_ref(&compiling)),
             vec![format!("program_info_{pipeline_id}_v3_")]
+        );
+    }
+
+    /// A Gen-2 program with Rust UDFs keeps its UDF library and its program info.
+    #[test]
+    fn gen2_program_with_a_udf_library_keeps_its_artifacts() {
+        let pipeline_id = PipelineId(uuid::Uuid::nil());
+        let checksum = "c0ffee";
+        let program_info = program_info_filename(&pipeline_id, Version(3), checksum, checksum);
+        let udf_library = pipeline_binary_filename(&pipeline_id, Version(3), "50a1ce", "ab0d1e");
+        let with_library = PipelineProgramArtifacts {
+            pipeline_id,
+            program_version: Version(3),
+            program_status: ProgramStatus::Success,
+            program_binary_source_checksum: Some("50a1ce".to_string()),
+            program_binary_integrity_checksum: Some("ab0d1e".to_string()),
+            program_info_integrity_checksum: Some(checksum.to_string()),
+            is_gen2: true,
+        };
+        let programs = std::slice::from_ref(&with_library);
+        let valid_binaries = valid_pipeline_binary_filenames(programs);
+        let valid_program_infos = valid_program_info_filenames(programs);
+        assert_eq!(valid_program_infos, vec![program_info.clone()]);
+        for kept in [&program_info, &udf_library] {
+            assert_eq!(
+                decide_pipeline_binary_cleanup(kept, None, &valid_binaries, &valid_program_infos),
+                CleanupDecision::Keep {
+                    motivation: kept.clone()
+                }
+            );
+        }
+        let previous_library =
+            pipeline_binary_filename(&pipeline_id, Version(2), "50a1ce", "ab0d1e");
+        assert_eq!(
+            decide_pipeline_binary_cleanup(
+                &previous_library,
+                None,
+                &valid_binaries,
+                &valid_program_infos
+            ),
+            CleanupDecision::Remove
         );
     }
 

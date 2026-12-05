@@ -9,14 +9,14 @@
   import { asyncReadable } from '@square/svelte-store'
   import { onDestroy, onMount, tick } from 'svelte'
   import { page } from '$app/state'
-  import GenericDialog from '$lib/components/dialogs/GenericDialog.svelte'
-  import NewOidcTrustForm from '$lib/components/oidcTrust/NewOidcTrustForm.svelte'
-  import { useGlobalDialog } from '$lib/compositions/layout/useGlobalDialog.svelte'
+  import GenericDialog from '#lib/components/dialogs/GenericDialog.svelte'
+  import NewOidcTrustForm from '#lib/components/oidcTrust/NewOidcTrustForm.svelte'
+  import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
   import {
     deleteOidcTrust,
     getOidcTrustList,
     type OidcTrustDescr
-  } from '$lib/services/pipelineManager'
+  } from '#lib/services/pipelineManager.ts'
 
   const tenantName = $derived(page.data.feldera?.tenantName ?? 'current tenant')
   const trusts = asyncReadable<OidcTrustDescr[]>([], getOidcTrustList, { reloadable: true })
@@ -119,13 +119,13 @@
             {/if}
           </div>
           <button
-            class="fd fd-copy-plus btn-icon text-[20px] hover:bg-surface-50-950"
+            class="fd fd-copy-plus btn-icon text-[20px]"
             aria-label="Duplicate {trust.name} trust relationship"
             title="Copy these fields into the form below to create a similar trust"
             onclick={() => duplicate(trust)}
           ></button>
           <button
-            class="fd fd-trash-2 btn-icon text-[20px] hover:bg-surface-50-950"
+            class="fd fd-trash-2 btn-icon text-[20px]"
             aria-label="Delete {trust.name} trust relationship"
             onclick={() => {
               globalDialog.dialog = deleteDialog

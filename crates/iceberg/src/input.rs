@@ -1,72 +1,78 @@
+use crate::catalog::{apply_fileio_defaults, storage_factory, CatalogConfig};
 use crate::iceberg_input_serde_config;
+use crate::share::{IcebergShareTableProvider, ShareReporter};
 use anyhow::{anyhow, bail, Error as AnyError, Result as AnyResult};
 use atomic::Atomic;
 use bytemuck::NoUninit;
 use chrono::{DateTime, Utc};
-use datafusion::arrow::datatypes::Schema as ArrowSchema;
+use datafusion::arrow::array::{AsArray, BooleanArray};
+use datafusion::arrow::compute::{cast, filter_record_batch};
+use datafusion::arrow::datatypes::{DataType, Int64Type, Schema as ArrowSchema};
 use datafusion::catalog::TableProvider;
 use datafusion::common::arrow::array::RecordBatch;
+use datafusion::common::DataFusionError;
 use datafusion::prelude::{DataFrame, SQLOptions, SessionContext};
-use dbsp::circuit::tokio::TOKIO;
 use feldera_adapterlib::{
     catalog::{ArrowStream, InputCollectionHandle},
     errors::journal::ControllerError,
     format::{InputBuffer, ParseError, StagedInputBuffer},
     metrics::{ConnectorMetrics, ValueType},
     transport::{
-        parse_resume_info, InputConsumer, InputEndpoint, InputQueue, InputQueueEntry, InputReader,
-        InputReaderCommand, IntegratedInputEndpoint, Resume, Watermark,
+        parse_resume_info, DistributedInput, InputConsumer, InputEndpoint, InputQueue,
+        InputQueueEntry, InputReader, InputReaderCommand, IntegratedInputEndpoint, Resume,
+        Watermark,
     },
+    utils::arrow_layout::order_columns,
+    utils::arrow_timestamps::{check_timestamp_columns, timestamps_to_micros},
     utils::backoff::calculate_backoff_delay,
     utils::datafusion::{
-        array_to_string, columns_referenced_by_expression, create_session_context,
-        execute_query_collect, execute_singleton_query, quote_sql_identifier,
+        array_to_string, columns_referenced_by_expression, create_session_context_with,
+        execute_query_collect, execute_singleton_query, quote_sql_identifier, timestamp_order_key,
         timestamp_to_sql_expression, validate_sql_expression, validate_timestamp_column,
         ColumnNameSet,
     },
     utils::job_queue::JobQueue,
     PipelineState,
 };
+use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
+use feldera_types::coordination::InputFloor;
 use feldera_types::{
     config::{FtModel, PipelineConfig},
     program_schema::{Field, Relation},
-    transport::iceberg::{IcebergCatalogType, IcebergReaderConfig, IcebergTransactionMode},
+    transport::iceberg::{
+        IcebergCatalogType, IcebergIngestMode, IcebergReaderConfig, IcebergTransactionMode,
+    },
 };
-use futures_util::{stream, StreamExt};
-use iceberg::CatalogBuilder;
+use futures_util::{stream, StreamExt, TryStreamExt};
 use iceberg::{
     arrow::ArrowReaderBuilder,
-    io::{FileIO, FileIOBuilder, StorageFactory},
-    scan::{FileScanTask, FileScanTaskStream},
+    delete_vector::DeleteVector,
+    io::{FileIO, FileIOBuilder, FileRead as _},
+    metadata_columns::{RESERVED_FIELD_ID_FILE, RESERVED_FIELD_ID_POS},
+    scan::{FileScanTask, FileScanTaskDeleteFile, FileScanTaskStream},
     spec::{
-        DataContentType, DataFile, ManifestStatus, NameMapping, Operation,
-        SchemaRef as IcebergSchemaRef, SnapshotRef, TableMetadata, DEFAULT_SCHEMA_NAME_MAPPING,
+        DataContentType, DataFile, DataFileFormat, Manifest, ManifestContentType, ManifestEntryRef,
+        ManifestFile, ManifestList, ManifestStatus, NameMapping, Operation,
+        SchemaRef as IcebergSchemaRef, SnapshotRef, Struct, TableMetadata,
     },
     table::{StaticTable, Table as IcebergTable},
-    Catalog, Runtime, TableIdent,
-};
-use iceberg_catalog_glue::{
-    GlueCatalogBuilder, AWS_ACCESS_KEY_ID, AWS_PROFILE_NAME, AWS_REGION_NAME,
-    AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, GLUE_CATALOG_PROP_CATALOG_ID, GLUE_CATALOG_PROP_URI,
-    GLUE_CATALOG_PROP_WAREHOUSE,
-};
-use iceberg_catalog_rest::{
-    RestCatalogBuilder, REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE,
-};
-use iceberg_catalog_s3tables::{
-    S3TablesCatalogBuilder, S3TABLES_CATALOG_PROP_ENDPOINT_URL,
-    S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN,
+    Runtime, TableIdent,
 };
 use iceberg_datafusion::IcebergStaticTableProvider;
-use iceberg_storage_opendal::OpenDalResolvingStorageFactory;
 use log::{debug, info, trace, warn};
+use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{collections::BTreeSet, sync::Arc, thread};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+    thread,
+};
 use tokio::{
     select,
     sync::{
@@ -76,22 +82,6 @@ use tokio::{
     time::sleep,
 };
 use url::Url;
-
-/// Storage backend for object stores, picked per path from its scheme
-/// (`s3`/`s3a`/`gs`/`memory`/...). Used for catalogs and remote tables.
-fn storage_factory() -> Arc<dyn StorageFactory> {
-    Arc::new(OpenDalResolvingStorageFactory::new())
-}
-
-// `iceberg-catalog-s3tables` reads AWS credentials for its S3 Tables API client
-// from these property keys but does not re-export them (they live in the crate's
-// private `utils` module). Mirror them here. See
-// crates/catalog/s3tables/src/utils.rs in the iceberg-rust fork.
-const S3TABLES_PROP_ACCESS_KEY_ID: &str = "aws_access_key_id";
-const S3TABLES_PROP_SECRET_ACCESS_KEY: &str = "aws_secret_access_key";
-const S3TABLES_PROP_SESSION_TOKEN: &str = "aws_session_token";
-const S3TABLES_PROP_PROFILE_NAME: &str = "profile_name";
-const S3TABLES_PROP_REGION_NAME: &str = "region_name";
 
 /// SQL columns named by the connector's own `snapshot_filter` expression,
 /// case-folded for matching. These are kept even when marked unused, so the
@@ -167,6 +157,24 @@ fn used_columns(
         .collect()
 }
 
+/// Checks the TIMESTAMP columns that the connector reads, see
+/// [`check_timestamp_columns`]. The connector does not read an unused column
+/// that `skip_unused_columns` skips, so its type in the table does not matter.
+fn check_used_timestamp_columns(
+    table_schema: &ArrowSchema,
+    schema: &Relation,
+    config: &IcebergReaderConfig,
+) -> Result<(), String> {
+    let used = used_sql_columns(schema, config);
+    let fields: Vec<Field> = schema
+        .fields
+        .iter()
+        .filter(|f| used.contains(&f.name.name()))
+        .cloned()
+        .collect();
+    check_timestamp_columns(&fields, table_schema)
+}
+
 /// Quoted, comma-separated column list for `select {} from snapshot` queries.
 fn used_column_list(columns: &[String]) -> String {
     columns
@@ -177,15 +185,10 @@ fn used_column_list(columns: &[String]) -> String {
 }
 
 /// Current phase of an Iceberg table input connector.
-// repr(u64) so the phase can live in an `Atomic<IcebergPhase>` gauge and read
-// out as an f64 metric.
 #[derive(Copy, Clone, NoUninit)]
-#[repr(u64)]
+#[repr(u8)]
 enum IcebergPhase {
     LoadingSnapshot = 0,
-    // Reserved so the gauge encoding stays stable when follow mode adds a
-    // streaming phase; see #6165.
-    #[allow(dead_code)]
     Follow = 1,
     Completed = 2,
 }
@@ -194,9 +197,10 @@ enum IcebergPhase {
 struct IcebergMetrics {
     /// Current phase of the connector (see [`IcebergPhase`]).
     phase: Atomic<IcebergPhase>,
-    /// Unix epoch seconds when the snapshot phase finished; 0 if not yet complete.
+    /// Unix epoch seconds when this run finished reading the snapshot; 0 if
+    /// it has not, including after a resume past the snapshot.
     snapshot_completed_ts: AtomicU64,
-    /// Total records loaded during the snapshot phase.
+    /// Total records this run loaded from the snapshot.
     snapshot_records_total: AtomicU64,
     /// Number of Feldera snapshot transactions started by this connector.
     snapshot_transaction_starts: AtomicU64,
@@ -279,19 +283,19 @@ impl ConnectorMetrics for IcebergMetrics {
         vec![
             (
                 "input_connector_iceberg_phase",
-                "Current phase: 0=loading_snapshot, 2=completed (1 reserved for follow mode).",
+                "Current phase: 0=loading_snapshot, 1=follow, 2=completed.",
                 ValueType::Gauge,
-                self.phase.load(Ordering::Relaxed) as u64 as f64,
+                self.phase.load(Ordering::Relaxed) as u8 as f64,
             ),
             (
                 "input_connector_iceberg_snapshot_completed_seconds",
-                "Unix epoch seconds when the snapshot phase finished (0 if not yet complete).",
+                "Unix epoch seconds when this run finished reading the snapshot (0 if it has not, including after a resume past the snapshot).",
                 ValueType::Gauge,
                 self.snapshot_completed_ts.load(Ordering::Relaxed) as f64,
             ),
             (
                 "input_connector_iceberg_snapshot_records_total",
-                "Total records loaded during the snapshot phase.",
+                "Total records this run loaded from the snapshot (0 after a resume past the snapshot).",
                 ValueType::Counter,
                 self.snapshot_records_total.load(Ordering::Relaxed) as f64,
             ),
@@ -362,6 +366,51 @@ fn is_retryable_open_error(message: &str) -> bool {
     SIGNALS.iter().any(|signal| message.contains(signal))
 }
 
+/// Whether a failed read can never succeed on a retry: an unsupported feature
+/// (e.g. a VARIANT column), invalid data, or a missing file. Iceberg files never
+/// change, so the last two stay that way. Checks the error types in the source
+/// chain, never the text, which holds file paths. `typed_io` is false when an
+/// I/O error can look like invalid data.
+fn is_permanent_read_error(error: &AnyError, typed_io: bool) -> bool {
+    use iceberg::ErrorKind::{DataInvalid, FeatureUnsupported};
+    let permanent = |kind| kind == FeatureUnsupported || (typed_io && kind == DataInvalid);
+    error.chain().any(|cause| {
+        if let Some(e) = cause.downcast_ref::<iceberg::Error>() {
+            permanent(e.kind())
+        } else if let Some(e) = cause.downcast_ref::<opendal::Error>() {
+            e.kind() == opendal::ErrorKind::NotFound
+        } else if let Some(DataFusionError::Context(label, _)) = cause.downcast_ref() {
+            // iceberg-datafusion keeps only the kind of an Iceberg error, as this label.
+            [FeatureUnsupported, DataInvalid]
+                .into_iter()
+                .any(|kind| permanent(kind) && *label == format!("IcebergError({kind})"))
+        } else {
+            false
+        }
+    })
+}
+
+/// Whether a table at `metadata_location` is on the local disk, not an object store.
+fn is_local_location(metadata_location: &str) -> bool {
+    Url::parse(metadata_location).map_or(true, |url| url.scheme() == "file")
+}
+
+/// A DataFusion error, with the debug text that the snapshot path reports.
+fn datafusion_read_error(error: DataFusionError) -> AnyError {
+    let message = format!("{error:?}");
+    AnyError::new(error).context(message)
+}
+
+/// `error` with `context`. The message is `context: error`, as before, and the
+/// typed error stays in the chain for [`is_permanent_read_error`].
+fn read_error<E>(error: E, context: impl std::fmt::Display) -> AnyError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let message = format!("{context}: {error}");
+    AnyError::new(error).context(message)
+}
+
 enum SnapshotDescr {
     /// Open the latest snapshot (default)
     Latest,
@@ -395,6 +444,28 @@ struct IcebergResumeInfo {
 
     /// True once the pinned snapshot has been fully read.
     eoi: bool,
+
+    /// True if the connector has read its initial snapshot, if any, and
+    /// follows the table after `snapshot_id`, or from the table's first
+    /// snapshot if `snapshot_id` is `None`.  On resume, it continues to follow
+    /// the table without reading a snapshot.
+    ///
+    /// Without this, the state after following snapshot `snapshot_id` would
+    /// look the same as a pinned snapshot that the connector has not read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    following: bool,
+
+    /// True if a distributed connector had requested the transaction for its
+    /// share of the snapshot, which every host joins (see
+    /// [`IcebergInputEndpointInner::start_distributed_snapshot_transaction`]).
+    ///
+    /// A host saves this state only if that transaction committed without its
+    /// share, for example because the host failed.  The other hosts may then
+    /// have finished their shares, and they will not join a new such
+    /// transaction, so on resume this host reads its share in a transaction of
+    /// its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapshot_started: bool,
 }
 
 impl IcebergResumeInfo {
@@ -404,6 +475,8 @@ impl IcebergResumeInfo {
             snapshot_id: None,
             snapshot_timestamp: None,
             eoi: false,
+            following: false,
+            snapshot_started: false,
         }
     }
 
@@ -413,6 +486,8 @@ impl IcebergResumeInfo {
             snapshot_id,
             snapshot_timestamp: None,
             eoi: true,
+            following: false,
+            snapshot_started: false,
         }
     }
 
@@ -424,6 +499,8 @@ impl IcebergResumeInfo {
             snapshot_id: Some(snapshot_id),
             snapshot_timestamp: Some(timestamp.to_string()),
             eoi: false,
+            following: false,
+            snapshot_started: false,
         }
     }
 
@@ -434,6 +511,20 @@ impl IcebergResumeInfo {
             snapshot_id: Some(snapshot_id),
             snapshot_timestamp: None,
             eoi: false,
+            following: true,
+            snapshot_started: false,
+        }
+    }
+
+    /// Resume point for a connector that follows a table that had no snapshot
+    /// when it started: resume by following the table from its first snapshot.
+    fn follow_from_start() -> Self {
+        Self {
+            snapshot_id: None,
+            snapshot_timestamp: None,
+            eoi: false,
+            following: true,
+            snapshot_started: false,
         }
     }
 
@@ -455,33 +546,441 @@ enum QueueEntry {
 
     /// Pushed after a failed read, before retrying or declaring a fatal error,
     /// so the connector stays checkpointable between retries. Any in-progress
-    /// transaction is committed (not rolled back), so a retry may re-emit rows
-    /// (at-least-once).
+    /// transaction is committed (not rolled back), so a snapshot retry, or a
+    /// restart from this point, may re-emit rows (at-least-once).  A
+    /// distributed snapshot's transaction stays open instead.
     Rollback,
 }
 
 /// How often follow mode polls the catalog for new snapshots.
 const FOLLOW_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// A data file a snapshot added or removed. `DataFile` omits its partition-spec
-/// id, so carry it from the manifest: the Arrow reader needs it to fill in
-/// identity-partition columns kept in partition metadata, not in the data file.
-struct ChangedFile {
+/// A manifest entry's file, with the partition-spec id that `DataFile` lacks.
+/// The reader needs it to fill in identity-partition columns.
+#[derive(Debug)]
+struct EntryFile {
     data_file: DataFile,
     partition_spec_id: i32,
+    /// The data sequence number of the manifest entry.
+    sequence_number: Option<i64>,
 }
 
-/// One snapshot's changelog versus its predecessor: files it added (rows to
-/// insert) and files it removed (rows to delete).
+/// The files one snapshot added and removed, from its own manifest entries.
+#[derive(Default)]
+struct SnapshotFiles {
+    added: Vec<EntryFile>,
+    removed: Vec<EntryFile>,
+    added_dvs: Vec<EntryFile>,
+    removed_dvs: Vec<EntryFile>,
+}
+
+impl SnapshotFiles {
+    /// The data files whose vector this snapshot removes on its own: it neither
+    /// removes the data file nor adds a new vector for it.
+    fn lone_removed_dv_files(&self) -> HashSet<String> {
+        let removed: HashSet<&str> = self
+            .removed
+            .iter()
+            .map(|f| f.data_file.file_path())
+            .collect();
+        let replaced: HashSet<String> = self
+            .added_dvs
+            .iter()
+            .filter_map(|dv| dv.data_file.referenced_data_file())
+            .collect();
+        self.removed_dvs
+            .iter()
+            .filter_map(|dv| dv.data_file.referenced_data_file())
+            .filter(|path| !removed.contains(path.as_str()) && !replaced.contains(path))
+            .collect()
+    }
+
+    /// Forgets each vector removed on its own whose data file is not `live`:
+    /// it changes no rows, because its data file is gone.
+    fn drop_dangling_dvs(&mut self, lone: &HashSet<String>, live: &HashSet<String>) {
+        self.removed_dvs.retain(|dv| {
+            dv.data_file
+                .referenced_data_file()
+                .is_none_or(|path| !lone.contains(&path) || live.contains(&path))
+        });
+    }
+}
+
+/// Whether `manifest` can hold a live data file that a vector with sequence
+/// number `dv_sequence_number` applies to: one no newer than the vector.
+fn may_hold_files_for(manifest: &ManifestFile, dv_sequence_number: i64) -> bool {
+    manifest.content == ManifestContentType::Data
+        && (manifest.has_added_files() || manifest.has_existing_files())
+        && manifest.min_sequence_number <= dv_sequence_number
+}
+
+/// The paths in `data_files` that a live entry of `entries` names.
+fn live_paths(entries: &[ManifestEntryRef], data_files: &HashSet<String>) -> HashSet<String> {
+    entries
+        .iter()
+        .filter(|entry| entry.is_alive())
+        .map(|entry| entry.data_file().file_path())
+        .filter(|path| data_files.contains(*path))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A kept data file with a new deletion vector. Its newly deleted rows are
+/// `added` minus `replaced`.
+#[derive(Debug)]
+struct NewDeletes {
+    data_file_path: String,
+    added: EntryFile,
+    replaced: Option<EntryFile>,
+}
+
+/// A snapshot's files with each deletion vector matched to its data file.
+struct PairedFiles {
+    removed: Vec<FileRead>,
+    added: Vec<FileRead>,
+    new_deletes: Vec<NewDeletes>,
+}
+
+/// A data-file read: all its rows, or only the rows at `selected_positions`.
+struct FileRead {
+    path: String,
+    file_format: DataFileFormat,
+    file_size_in_bytes: u64,
+    record_count: Option<u64>,
+    partition: Struct,
+    partition_spec_id: i32,
+    deletion_vector: Option<FileScanTaskDeleteFile>,
+    selected_positions: Option<Arc<RoaringTreemap>>,
+}
+
+/// Deletes that are live in a snapshot, from [`IcebergInputEndpointInner::live_deletes`].
+#[derive(Default)]
+struct LiveDeletes {
+    deletion_vectors: Vec<EntryFile>,
+    v2_delete_file: Option<DataFile>,
+}
+
+/// What later snapshots need from one delete manifest. Manifests never change,
+/// so the follow loop keeps this by manifest path.
+#[derive(Default)]
+struct DeleteManifestSummary {
+    /// Hashes of the data files that its live deletion vectors name.
+    dv_file_hashes: HashSet<u64>,
+    v2_delete_file: Option<DataFile>,
+}
+
+/// Delete manifests that the follow loop already read.
+#[derive(Default)]
+struct DeleteManifests {
+    summaries: HashMap<String, DeleteManifestSummary>,
+    checked_for_v2_deletes: bool,
+}
+
+fn path_hash(path: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The live delete manifests to read: new ones, and those whose summary may name
+/// a file in `data_files`. Forgets the summaries of manifests no longer live, and
+/// returns a V2 delete file that a skipped manifest holds.
+fn delete_manifests_to_read<'a>(
+    manifests: &'a [ManifestFile],
+    data_files: &HashSet<&str>,
+    summaries: &mut HashMap<String, DeleteManifestSummary>,
+) -> (Vec<&'a ManifestFile>, Option<DataFile>) {
+    let live: Vec<&ManifestFile> = manifests
+        .iter()
+        .filter(|manifest| {
+            manifest.content == ManifestContentType::Deletes
+                && (manifest.has_added_files() || manifest.has_existing_files())
+        })
+        .collect();
+    let live_paths: HashSet<&str> = live.iter().map(|m| m.manifest_path.as_str()).collect();
+    summaries.retain(|path, _| live_paths.contains(path.as_str()));
+
+    let hashes: Vec<u64> = data_files.iter().map(|path| path_hash(path)).collect();
+    let mut to_read = Vec::new();
+    let mut v2_delete_file = None;
+    for manifest in live {
+        match summaries.get(&manifest.manifest_path) {
+            // A hash match can be a collision, so the read compares paths.
+            Some(summary) if !hashes.iter().any(|h| summary.dv_file_hashes.contains(h)) => {
+                if v2_delete_file.is_none() {
+                    v2_delete_file = summary.v2_delete_file.clone();
+                }
+            }
+            _ => to_read.push(manifest),
+        }
+    }
+    (to_read, v2_delete_file)
+}
+
+/// One snapshot's changes: rows to delete and rows to insert.
 struct SnapshotDelta {
-    added: Vec<ChangedFile>,
-    removed: Vec<ChangedFile>,
+    deletes: Vec<FileRead>,
+    inserts: Vec<FileRead>,
+}
+
+impl FileRead {
+    /// A read of all rows of `file` that `deletion_vector` does not delete.
+    fn whole(file: EntryFile, deletion_vector: Option<EntryFile>) -> AnyResult<Self> {
+        Ok(Self {
+            path: file.data_file.file_path().to_string(),
+            file_format: file.data_file.file_format(),
+            file_size_in_bytes: file.data_file.file_size_in_bytes(),
+            record_count: Some(file.data_file.record_count()),
+            partition: file.data_file.partition().clone(),
+            partition_spec_id: file.partition_spec_id,
+            deletion_vector: deletion_vector
+                .as_ref()
+                .map(deletion_vector_task)
+                .transpose()?,
+            selected_positions: None,
+        })
+    }
+}
+
+/// The reader's view of a deletion vector.
+fn deletion_vector_task(dv: &EntryFile) -> AnyResult<FileScanTaskDeleteFile> {
+    let file = &dv.data_file;
+    let offset = |value: Option<i64>| {
+        value.map(u64::try_from).transpose().map_err(|_| {
+            anyhow!(
+                "deletion vector '{}' has no valid content offset and size",
+                file.file_path()
+            )
+        })
+    };
+    Ok(FileScanTaskDeleteFile::builder()
+        .with_file_path(file.file_path().to_string())
+        .with_file_size_in_bytes(file.file_size_in_bytes())
+        .with_file_type(DataContentType::PositionDeletes)
+        .with_file_format(DataFileFormat::Puffin)
+        .with_partition_spec_id(dv.partition_spec_id)
+        .with_referenced_data_file(file.referenced_data_file())
+        .with_content_offset(offset(file.content_offset())?)
+        .with_content_size_in_bytes(offset(file.content_size_in_bytes())?)
+        .with_record_count(Some(file.record_count()))
+        .with_key_metadata(file.key_metadata().map(Box::from))
+        .build()?)
 }
 
 impl SnapshotDelta {
     fn is_empty(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty()
+        self.deletes.is_empty() && self.inserts.is_empty()
     }
+}
+
+/// Whether `file` is a V3 deletion vector, not a V2 delete file.
+fn is_deletion_vector(file: &DataFile) -> bool {
+    file.content_type() == DataContentType::PositionDeletes
+        && file.file_format() == DataFileFormat::Puffin
+}
+
+/// Match each deletion vector of a snapshot to its data file. The spec allows
+/// one vector per data file, and the snapshot that replaces a vector must
+/// remove the old one. A removed data file's vector is the one the snapshot
+/// removes, or else a live one from `live_dvs`: before Iceberg 1.10, writers
+/// left it in the table.
+fn pair_deletion_vectors(
+    snapshot_id: i64,
+    files: SnapshotFiles,
+    live_dvs: Vec<EntryFile>,
+) -> AnyResult<PairedFiles> {
+    let referenced = |dv: &EntryFile| {
+        dv.data_file.referenced_data_file().ok_or_else(|| {
+            anyhow!(
+                "deletion vector '{}' names no data file",
+                dv.data_file.file_path()
+            )
+        })
+    };
+    let mut added_dvs = HashMap::new();
+    for dv in files.added_dvs {
+        let path = referenced(&dv)?;
+        if added_dvs.insert(path.clone(), dv).is_some() {
+            bail!("snapshot {snapshot_id} adds two deletion vectors for data file '{path}'");
+        }
+    }
+    let mut removed_dvs = HashMap::new();
+    for dv in files.removed_dvs {
+        let path = referenced(&dv)?;
+        if removed_dvs.insert(path.clone(), dv).is_some() {
+            bail!("snapshot {snapshot_id} removes two deletion vectors for data file '{path}'");
+        }
+    }
+    let mut live_dvs_by_file = HashMap::new();
+    for dv in live_dvs {
+        let path = referenced(&dv)?;
+        if live_dvs_by_file.insert(path.clone(), dv).is_some() {
+            bail!("snapshot {snapshot_id} has two deletion vectors for data file '{path}'");
+        }
+    }
+
+    let removed: Vec<FileRead> = files
+        .removed
+        .into_iter()
+        .map(|file| {
+            let path = file.data_file.file_path();
+            if added_dvs.contains_key(path) {
+                bail!("snapshot {snapshot_id} removes data file '{path}' and adds a deletion vector for it");
+            }
+            let deletion_vector = removed_dvs
+                .remove(path)
+                .or_else(|| live_dvs_by_file.remove(path));
+            if let Some(dv) = &deletion_vector {
+                check_sequence_numbers(dv, &file)?;
+            }
+            FileRead::whole(file, deletion_vector)
+        })
+        .collect::<AnyResult<_>>()?;
+    let added = files
+        .added
+        .into_iter()
+        .map(|file| {
+            let deletion_vector = added_dvs.remove(file.data_file.file_path());
+            FileRead::whole(file, deletion_vector)
+        })
+        .collect::<AnyResult<_>>()?;
+    let new_deletes = added_dvs
+        .into_iter()
+        .map(|(data_file_path, added)| NewDeletes {
+            replaced: removed_dvs.remove(&data_file_path),
+            data_file_path,
+            added,
+        })
+        .collect();
+
+    // Removing the vector of a live file would bring deleted rows back. The
+    // caller drops removed vectors whose data file is gone.
+    if let Some(path) = removed_dvs.keys().next() {
+        bail!("snapshot {snapshot_id} removes the deletion vector of data file '{path}' without replacing it, and the data file stays in the table");
+    }
+
+    Ok(PairedFiles {
+        removed,
+        added,
+        new_deletes,
+    })
+}
+
+/// Fails if `dv`, which names `file`, is older than it, as Iceberg Java's
+/// reader does: a vector applies only to files no newer than itself.
+fn check_sequence_numbers(dv: &EntryFile, file: &EntryFile) -> AnyResult<()> {
+    if let (Some(dv_seq), Some(file_seq)) = (dv.sequence_number, file.sequence_number) {
+        if dv_seq < file_seq {
+            bail!(
+                "deletion vector '{}' (sequence number {dv_seq}) is older than its data file '{}' (sequence number {file_seq})",
+                dv.data_file.file_path(),
+                file.data_file.file_path()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The byte range of a deletion vector's blob in its Puffin file.
+fn deletion_vector_range(dv: &DataFile) -> AnyResult<std::ops::Range<u64>> {
+    let path = dv.file_path();
+    if dv.key_metadata().is_some() {
+        bail!("deletion vector '{path}' is encrypted; encrypted tables are not supported");
+    }
+    let range = dv
+        .content_offset()
+        .zip(dv.content_size_in_bytes())
+        .and_then(|(offset, size)| {
+            let start = u64::try_from(offset).ok()?;
+            Some(start..start + u64::try_from(size).ok()?)
+        });
+    range.ok_or_else(|| {
+        spec_error(anyhow!(
+            "deletion vector '{path}' has no valid content offset and size"
+        ))
+    })
+}
+
+/// The positions in `new` that `old` did not delete, or `None` if none.
+fn newly_deleted(
+    data_file_path: &str,
+    mut new: RoaringTreemap,
+    old: Option<RoaringTreemap>,
+) -> AnyResult<Option<RoaringTreemap>> {
+    if let Some(old) = old {
+        if !old.is_subset(&new) {
+            bail!("the new deletion vector of data file '{data_file_path}' does not keep all rows its old one deleted");
+        }
+        new -= old;
+    }
+    Ok((!new.is_empty()).then_some(new))
+}
+
+/// Decode a deletion vector's blob and check it against its manifest entry.
+fn decode_deletion_vector(dv: &DataFile, blob: &[u8]) -> AnyResult<RoaringTreemap> {
+    let path = dv.file_path();
+    let dv_positions = DeleteVector::deserialize(blob)
+        .map_err(|e| anyhow!("error decoding deletion vector '{path}': {e}"))?;
+    let positions = RoaringTreemap::from_sorted_iter(dv_positions.iter())?;
+    if positions.len() != dv.record_count() {
+        bail!(
+            "deletion vector '{path}' holds {} positions, but its manifest entry says {}",
+            positions.len(),
+            dv.record_count()
+        );
+    }
+    Ok(positions)
+}
+
+const V2_DELETE_FIX: &str = "To follow this table, configure the writer to use copy-on-write or deletion vectors (format version 3), rewrite the table to remove its V2 delete files (a rewrite can leave delete files that apply to no row: Spark `rewrite_data_files` removes them with the option `remove-dangling-deletes`), and start the connector without a checkpoint, in `snapshot_and_follow` mode.";
+
+/// Adds the next step to an error about deletion vectors that break the spec.
+fn spec_error(e: AnyError) -> AnyError {
+    anyhow!("{e}; the table breaks the Iceberg spec, so follow mode cannot read it. Fix the writer and rewrite the table, then start the connector without a checkpoint, in `snapshot_and_follow` mode.")
+}
+
+/// The error for a delete file that follow mode does not support yet.
+fn v2_delete_file_error(file: &DataFile) -> AnyError {
+    let path = file.file_path();
+    if file.content_type() == DataContentType::EqualityDeletes {
+        anyhow!("the Iceberg table has an equality delete file ('{path}'); follow mode does not support equality deletes yet. {V2_DELETE_FIX}")
+    } else {
+        anyhow!("the Iceberg table has a V2 position delete file ('{path}'); follow mode does not support V2 position deletes yet, only V3 deletion vectors. {V2_DELETE_FIX}")
+    }
+}
+
+/// The data file of a non-empty `batch`, from its `_file` column at `column`.
+fn batch_file(batch: &RecordBatch, column: usize) -> AnyResult<String> {
+    // `_file` is a run-end encoded constant, so cast one value only.
+    let file = cast(&batch.column(column).slice(0, 1), &DataType::Utf8)?;
+    Ok(file.as_string::<i32>().value(0).to_string())
+}
+
+/// Keep the rows of `batch` whose last column, `_pos`, is in `positions`.
+fn select_positions(batch: &RecordBatch, positions: &RoaringTreemap) -> AnyResult<RecordBatch> {
+    let pos = batch
+        .column(batch.num_columns() - 1)
+        .as_primitive_opt::<Int64Type>()
+        .ok_or_else(|| anyhow!("the '_pos' column is not Int64"))?;
+    let keep: BooleanArray = pos
+        .values()
+        .iter()
+        .map(|&pos| Some(positions.contains(pos as u64)))
+        .collect();
+    Ok(filter_record_batch(batch, &keep)?)
+}
+
+/// A batch and, for a follow read, the data file that it comes from.
+type FileBatch = (RecordBatch, Option<String>);
+
+/// The rows of `batch` after the first `queued` rows of its file, which earlier
+/// attempts queued. A file reads in the same order every time, and `read`
+/// counts this attempt's rows of the file so far.
+fn skip_queued(batch: RecordBatch, read: &mut u64, queued: u64) -> RecordBatch {
+    let start = *read;
+    *read += batch.num_rows() as u64;
+    let skip = queued.saturating_sub(start).min(batch.num_rows() as u64) as usize;
+    batch.slice(skip, batch.num_rows() - skip)
 }
 
 /// Snapshots committed after `after_id`, oldest first, found by walking the
@@ -529,14 +1028,10 @@ fn is_noop_operation(snapshot: &SnapshotRef) -> bool {
 fn table_name_mapping(table: &IcebergTable) -> Result<Option<Arc<NameMapping>>, AnyError> {
     table
         .metadata()
-        .properties()
-        .get(DEFAULT_SCHEMA_NAME_MAPPING)
-        .map(|json| serde_json::from_str::<NameMapping>(json))
-        .transpose()
+        .table_properties()
+        .default_name_mapping()
         .map(|mapping| mapping.map(Arc::new))
-        .map_err(|e| {
-            anyhow!("error parsing the table's '{DEFAULT_SCHEMA_NAME_MAPPING}' property: {e}")
-        })
+        .map_err(|e| anyhow!("error parsing the table's default name mapping: {e}"))
 }
 
 /// Integrated input connector that reads from an Iceberg table.
@@ -551,14 +1046,18 @@ impl IcebergInputEndpoint {
         pipeline_config: &PipelineConfig,
         runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         consumer: Box<dyn InputConsumer>,
+        distributed: Option<DistributedInput>,
     ) -> Self {
+        let mut config = config.clone();
+        apply_fileio_defaults(&mut config.fileio_config);
         Self {
             inner: Arc::new(IcebergInputEndpointInner::new(
                 endpoint_name,
-                config.clone(),
+                config,
                 pipeline_config,
                 runtime_env,
                 consumer,
+                distributed,
             )),
         }
     }
@@ -588,6 +1087,33 @@ impl IntegratedInputEndpoint for IcebergInputEndpoint {
     }
 }
 
+/// Returns an error if a distributed connector cannot honor `config`.
+fn validate_distributed(config: &IcebergReaderConfig) -> AnyResult<()> {
+    // A distributed connector divides the snapshot's files among the hosts,
+    // which read their parts in timestamp order together, through the
+    // coordinator.  Each range of timestamps would need a transaction that
+    // every host joins, which is not supported yet.
+    if config.timestamp_column.is_some() && config.transaction_mode != IcebergTransactionMode::None
+    {
+        bail!(
+            "a distributed Iceberg connector with 'timestamp_column' requires 'transaction_mode' to be 'none'"
+        );
+    }
+    // Only the home host follows the table, and it starts as soon as it has
+    // read its own part of the snapshot.  The changes that it reads could then
+    // reach the pipeline before the rows that they change, which other hosts
+    // are still reading, unless the snapshot's transaction across the hosts
+    // holds them back.
+    if matches!(config.mode, IcebergIngestMode::SnapshotAndFollow)
+        && config.transaction_mode == IcebergTransactionMode::None
+    {
+        bail!(
+            "a distributed Iceberg connector in 'snapshot_and_follow' mode requires a 'transaction_mode' other than 'none', so that the host that follows the table does not read changes to rows before the other hosts read those rows from the snapshot"
+        );
+    }
+    Ok(())
+}
+
 struct IcebergInputReader {
     sender: Sender<PipelineState>,
     inner: Arc<IcebergInputEndpointInner>,
@@ -605,7 +1131,7 @@ impl IcebergInputReader {
             .validate_catalog_config()
             .map_err(|e| anyhow!(e))?;
 
-        if endpoint.config.num_parsers == 0 {
+        if endpoint.config.num_parsers == Some(0) {
             bail!("invalid Iceberg connector configuration: 'num_parsers' must be greater than 0");
         }
 
@@ -614,6 +1140,10 @@ impl IcebergInputReader {
                 "'{}' mode requires an Iceberg catalog: set the 'catalog_type' property. The 'metadata_location' property points at a fixed table snapshot and cannot observe new commits.",
                 endpoint.config.mode
             );
+        }
+
+        if endpoint.distributed.is_some() {
+            validate_distributed(&endpoint.config)?;
         }
 
         if endpoint.config.end_snapshot_id.is_some() && !endpoint.config.follow() {
@@ -640,6 +1170,20 @@ impl IcebergInputReader {
                         "iceberg {}: resuming in the end-of-input state; nothing left to read",
                         endpoint.endpoint_name
                     ),
+                    IcebergResumeInfo {
+                        following: true,
+                        snapshot_id,
+                        ..
+                    } => match snapshot_id {
+                        Some(snapshot_id) => info!(
+                            "iceberg {}: resuming by following the table after snapshot {snapshot_id}",
+                            endpoint.endpoint_name
+                        ),
+                        None => info!(
+                            "iceberg {}: resuming by following the table from its first snapshot",
+                            endpoint.endpoint_name
+                        ),
+                    },
                     IcebergResumeInfo {
                         snapshot_id: Some(snapshot_id),
                         snapshot_timestamp: Some(ts),
@@ -697,7 +1241,6 @@ impl IcebergInputReader {
         }
 
         let endpoint_clone = endpoint.clone();
-        let receiver_clone = receiver.clone();
 
         // Used to communicate the status of connector initialization.
         let (init_status_sender, mut init_status_receiver) =
@@ -713,7 +1256,7 @@ impl IcebergInputReader {
             .spawn(move || {
                 TOKIO.block_on(async {
                     let _ = endpoint_clone
-                        .worker_task(input_stream, schema, receiver_clone, init_status_sender)
+                        .worker_task(input_stream, schema, receiver, init_status_sender)
                         .await;
                 })
             })
@@ -733,6 +1276,14 @@ impl IcebergInputReader {
 impl InputReader for IcebergInputReader {
     fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self
+    }
+
+    fn startup_choice(&self) -> Option<JsonValue> {
+        self.inner.startup_choice.lock().unwrap().clone()
+    }
+
+    fn set_input_floor(&self, floor: InputFloor) {
+        self.inner.queue.set_input_floor(floor);
     }
 
     fn request(&self, command: InputReaderCommand) {
@@ -756,67 +1307,20 @@ impl InputReader for IcebergInputReader {
     }
 
     fn is_closed(&self) -> bool {
+        // This reports the reader as closed once its worker exits, which also
+        // happens after the end of input.  [InputReader::is_closed] does not
+        // allow that, but here it does no harm: [Self::request] answers
+        // [InputReaderCommand::Queue] itself, without the worker, so the
+        // controller never finds the reader closed without an answer, and so
+        // never removes it.
         self.inner.queue.is_empty() && self.sender.is_closed()
     }
 }
 
 impl IcebergInputReader {
-    /// Flush queued records to the circuit and, when a checkpoint is requested,
-    /// stop at a snapshot read boundary so the reported resume point is
-    /// consistent with the data flushed.
+    /// See [`IcebergInputEndpointInner::queue`].
     fn queue(&self, checkpoint_requested: bool) {
-        let stop_at: &dyn Fn(&QueueEntry) -> bool = if checkpoint_requested {
-            &|entry: &QueueEntry| {
-                matches!(
-                    entry,
-                    QueueEntry::ResumeInfo(Some(_)) | QueueEntry::Rollback
-                )
-            }
-        } else {
-            &|_: &QueueEntry| false
-        };
-
-        let (total, _, consumed_aux) = self.inner.queue.flush_with_aux_until(stop_at);
-
-        // The resume point is that of the last checkpointable boundary consumed;
-        // if none was consumed, keep the previously reported status.
-        let resume_status = match consumed_aux.last() {
-            None => self.inner.last_resume_status.lock().unwrap().clone(),
-            Some((_ts, QueueEntry::ResumeInfo(resume_info))) => resume_info.clone(),
-            Some((_ts, QueueEntry::Rollback)) => Some(
-                self.inner
-                    .last_checkpointable_status
-                    .lock()
-                    .unwrap()
-                    .clone(),
-            ),
-        };
-
-        *self.inner.last_resume_status.lock().unwrap() = resume_status.clone();
-        if let Some(resume_status) = &resume_status {
-            *self.inner.last_checkpointable_status.lock().unwrap() = resume_status.clone();
-        }
-
-        let resume = match resume_status {
-            None => Resume::Barrier,
-            Some(resume_info) => resume_info.to_resume(),
-        };
-
-        // Resume info and watermark metadata share the `IcebergResumeInfo` format.
-        self.inner.consumer.extended(
-            total,
-            Some(resume),
-            consumed_aux
-                .into_iter()
-                .filter_map(|(timestamp, aux)| match aux {
-                    QueueEntry::ResumeInfo(resume_info) => Some(Watermark::new(
-                        timestamp,
-                        resume_info.map(|m| serde_json::to_value(m).unwrap()),
-                    )),
-                    QueueEntry::Rollback => None,
-                })
-                .collect(),
-        );
+        self.inner.queue(checkpoint_requested);
     }
 }
 
@@ -829,6 +1333,8 @@ impl Drop for IcebergInputReader {
 struct IcebergInputEndpointInner {
     endpoint_name: String,
     config: IcebergReaderConfig,
+    /// The columns of the SQL table, set when the worker task starts.
+    sql_fields: OnceLock<Arc<Vec<Field>>>,
     consumer: Box<dyn InputConsumer>,
     datafusion: SessionContext,
     queue: Arc<InputQueue<QueueEntry, StagedInputBuffer>>,
@@ -848,6 +1354,21 @@ struct IcebergInputEndpointInner {
     /// In-flight `catchup` transaction, shared so a mid-window `Rollback` in the
     /// retry path can abandon it and continue under a fresh label.
     catchup_state: Mutex<CatchupFollowState>,
+
+    /// For a distributed connector, this host's part of the input and the
+    /// snapshot that host 0 chose.
+    distributed: Option<DistributedInput>,
+
+    /// On host 0 of a distributed connector, the ID of the snapshot that it
+    /// reads, for the other hosts to read too (see
+    /// [`InputReader::startup_choice`]).  JSON `null` for a table without a
+    /// snapshot.
+    startup_choice: Mutex<Option<JsonValue>>,
+
+    /// The label of the snapshot transaction that
+    /// [`Self::start_distributed_snapshot_transaction`] requested, until the
+    /// snapshot query takes it.
+    started_snapshot_transaction: Mutex<Option<Option<Option<String>>>>,
 }
 
 #[derive(Default)]
@@ -866,12 +1387,23 @@ impl IcebergInputEndpointInner {
         pipeline_config: &PipelineConfig,
         runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         consumer: Box<dyn InputConsumer>,
+        distributed: Option<DistributedInput>,
     ) -> Self {
-        let queue = Arc::new(InputQueue::new(consumer.clone()));
+        // A distributed connector that reads its snapshot in timestamp order
+        // on more than one host orders its input with the other hosts.
+        let mut queue = InputQueue::new(consumer.clone());
+        if config.timestamp_column.is_some()
+            && distributed
+                .as_ref()
+                .is_some_and(|distributed| distributed.shard.n_hosts() > 1)
+        {
+            queue = queue.synchronized();
+        }
+        let queue = Arc::new(queue);
         // Share the pipeline-wide `RuntimeEnv` so that scans against the
         // iceberg table spill to the bounded memory pool and on-disk scratch
         // dir alongside every other datafusion user in the pipeline.
-        let datafusion = create_session_context(pipeline_config, runtime_env);
+        let datafusion = create_session_context_with(pipeline_config, runtime_env, |cfg| cfg);
 
         // Note: metrics are registered with the consumer in `IcebergInputReader::new`
         // (the `open` path), not here. The controller inserts this endpoint's status
@@ -883,6 +1415,7 @@ impl IcebergInputEndpointInner {
         Self {
             endpoint_name: endpoint_name.to_string(),
             config,
+            sql_fields: OnceLock::new(),
             consumer,
             datafusion,
             queue,
@@ -891,7 +1424,209 @@ impl IcebergInputEndpointInner {
             last_resume_status: Mutex::new(Some(IcebergResumeInfo::initial())),
             last_checkpointable_status: Mutex::new(IcebergResumeInfo::initial()),
             catchup_state: Mutex::new(CatchupFollowState::default()),
+            distributed,
+            startup_choice: Mutex::new(None),
+            started_snapshot_transaction: Mutex::new(None),
         }
+    }
+
+    /// The columns of the SQL table. The worker task sets them when it starts.
+    fn sql_fields(&self) -> Arc<Vec<Field>> {
+        self.sql_fields
+            .get()
+            .cloned()
+            .expect("the worker task sets the SQL columns before it reads a batch")
+    }
+
+    /// Returns true if this host follows the table after the snapshot.
+    ///
+    /// The table's snapshots form a single sequence, so only one host of a
+    /// distributed connector follows them: the home host.  The other hosts
+    /// stop after their part of the snapshot.
+    fn follows(&self) -> bool {
+        self.config.follow()
+            && self
+                .distributed
+                .as_ref()
+                .is_none_or(|distributed| distributed.shard.is_home())
+    }
+
+    /// On a host other than host 0 of a distributed connector, returns
+    /// `Some` with the ID of the snapshot that host 0 chose, which this host
+    /// must read too, or `Some(None)` if the table had no snapshot.  Returns
+    /// `None` on host 0 and for a connector that is not distributed.
+    ///
+    /// Only a host that has no snapshot to resume from may call this: a host
+    /// that resumes uses its own snapshot, and host 0 may then have chosen
+    /// none.
+    fn chosen_snapshot_id(&self) -> Result<Option<Option<i64>>, ControllerError> {
+        let Some(distributed) = &self.distributed else {
+            return Ok(None);
+        };
+        if distributed.shard.is_leader() {
+            return Ok(None);
+        }
+        let Some(choice) = &distributed.choice else {
+            return Err(ControllerError::invalid_transport_configuration(
+                &self.endpoint_name,
+                "the coordinator did not provide the snapshot that host 0 chose for this distributed connector",
+            ));
+        };
+        serde_json::from_value::<Option<i64>>(choice.clone())
+            .map(Some)
+            .map_err(|e| {
+                ControllerError::invalid_transport_configuration(
+                    &self.endpoint_name,
+                    &format!(
+                        "invalid snapshot ID {choice} from host 0 for this distributed connector: {e}"
+                    ),
+                )
+            })
+    }
+
+    /// Flush queued records to the circuit and, when a checkpoint is requested,
+    /// stop at a snapshot read boundary so the reported resume point is
+    /// consistent with the data flushed.
+    fn queue(&self, checkpoint_requested: bool) {
+        let stop_at: &dyn Fn(&QueueEntry) -> bool = if checkpoint_requested {
+            &|entry: &QueueEntry| {
+                matches!(
+                    entry,
+                    QueueEntry::ResumeInfo(Some(_)) | QueueEntry::Rollback
+                )
+            }
+        } else {
+            &|_: &QueueEntry| false
+        };
+
+        let (total, _, consumed_aux) = self.queue.flush_with_aux_until(stop_at);
+
+        // The resume point is that of the last checkpointable boundary consumed;
+        // if none was consumed, keep the previously reported status.
+        let resume_status = match consumed_aux.last() {
+            None => self.last_resume_status.lock().unwrap().clone(),
+            Some((_ts, QueueEntry::ResumeInfo(resume_info))) => resume_info.clone(),
+            Some((_ts, QueueEntry::Rollback)) => {
+                Some(self.last_checkpointable_status.lock().unwrap().clone())
+            }
+        };
+
+        self.last_resume_status
+            .lock()
+            .unwrap()
+            .clone_from(&resume_status);
+        if let Some(resume_status) = &resume_status {
+            self.last_checkpointable_status
+                .lock()
+                .unwrap()
+                .clone_from(resume_status);
+        }
+
+        let resume = match resume_status {
+            None => Resume::Barrier,
+            Some(resume_info) => resume_info.to_resume(),
+        };
+
+        // Resume info and watermark metadata share the `IcebergResumeInfo` format.
+        self.consumer.extended(
+            total,
+            Some(resume),
+            consumed_aux
+                .into_iter()
+                .filter_map(|(timestamp, aux)| match aux {
+                    QueueEntry::ResumeInfo(resume_info) => Some(Watermark::new(
+                        timestamp,
+                        resume_info.map(|m| serde_json::to_value(m).unwrap()),
+                    )),
+                    QueueEntry::Rollback => None,
+                })
+                .collect(),
+        );
+    }
+
+    /// Returns true if this host has not started its share of the snapshot, so
+    /// that it reads it in the transaction that every host joins: it does not
+    /// follow the table yet, and it has not requested that transaction (see
+    /// [`IcebergResumeInfo::snapshot_started`]).  This holds whether or not a
+    /// checkpoint pinned the snapshot, because a checkpoint can be taken while
+    /// the connector waits to run.
+    fn snapshot_unstarted(&self) -> bool {
+        self.last_resume_status
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|status| {
+                !status.following
+                    && !status.eoi
+                    && !status.snapshot_started
+                    && status.snapshot_timestamp.is_none()
+            })
+    }
+
+    /// For a distributed connector that reads its snapshot in a transaction,
+    /// waits until the connector runs, through `receiver`, and then requests
+    /// the transaction, before this host reads.  A paused connector does not
+    /// request it, because the transaction would stay open, holding back
+    /// output and checkpoints, until the connector reads its part.
+    ///
+    /// Otherwise, a host requests the transaction only when it reads its first
+    /// records, and a host whose part of the snapshot has no files never
+    /// requests it.  The request marks the transaction as one that every host
+    /// requests, so the coordinator commits it only after every host has
+    /// committed its part of the snapshot.  The snapshot query reuses the
+    /// label (see [`Self::snapshot_transaction_label`]), and the snapshot's
+    /// final queue entry commits the transaction as usual.
+    ///
+    /// `unstarted` must be true only if this host has not started its share
+    /// of the snapshot (see [`Self::snapshot_unstarted`]).  A host that
+    /// resumes after it started its share might be the only host that reads
+    /// the snapshot again, so it uses an ordinary transaction.
+    async fn start_distributed_snapshot_transaction(
+        &self,
+        unstarted: bool,
+        receiver: &mut Receiver<PipelineState>,
+    ) {
+        if self.distributed.is_none() || !self.config.snapshot() || !unstarted {
+            return;
+        }
+        wait_running(receiver).await;
+        let Some(label) = self.allocate_snapshot_transaction() else {
+            return;
+        };
+        // A checkpoint taken after the transaction commits without this
+        // host's share records that this host started it.  Both copies of the
+        // status get the flag: a flush that consumes nothing, because the
+        // queue holds this request until the host joins the transaction,
+        // copies the last status over the checkpointable one.
+        let mark_started = |status: &mut IcebergResumeInfo| {
+            if !status.following && !status.eoi {
+                status.snapshot_started = true;
+            }
+        };
+        mark_started(&mut self.last_checkpointable_status.lock().unwrap());
+        if let Some(status) = self.last_resume_status.lock().unwrap().as_mut() {
+            mark_started(status);
+        }
+        // Every host makes this request, so the coordinator keeps the
+        // transaction open until every host has committed its part.  During a
+        // snapshot, every queue entry's resume info is `None`.
+        self.queue.push_entry(
+            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None))
+                .with_start_transaction_on_all_hosts(label.clone()),
+            Vec::new(),
+        );
+        *self.started_snapshot_transaction.lock().unwrap() = Some(Some(label));
+    }
+
+    /// Returns the label of the transaction for a snapshot query: the one that
+    /// [`Self::start_distributed_snapshot_transaction`] requested, if any, or a
+    /// new one.
+    fn snapshot_transaction_label(&self) -> Option<Option<String>> {
+        self.started_snapshot_transaction
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| self.allocate_snapshot_transaction())
     }
 
     /// Allocate a transaction for the next snapshot chunk.
@@ -987,7 +1722,7 @@ impl IcebergInputEndpointInner {
     }
 
     /// Load the entire table snapshot as a single
-    /// "select <used_columns> where <filter>" query.
+    /// `select <used_columns> where <filter>` query.
     async fn read_unordered_snapshot(
         &self,
         used_columns: &[String],
@@ -1125,6 +1860,7 @@ impl IcebergInputEndpointInner {
         // `start` is the wrapped SQL expression fed into range queries; the raw
         // string version is what we record as the resume point.
         let mut start = timestamp_to_sql_expression(&timestamp_field.columntype, &min_raw);
+        let mut start_raw = min_raw.clone();
 
         loop {
             // Evaluate SQL expression for the new end of the interval.
@@ -1142,23 +1878,39 @@ impl IcebergInputEndpointInner {
                 range_query = format!("{range_query} and {filter}");
             }
 
-            self.execute_snapshot_query(&range_query, "range", input_stream, receiver)
-                .await;
-
-            start = end.clone();
-
             let done = execute_singleton_query(
                 &self.datafusion,
-                &format!("select cast({start} > {max} as string)"),
+                &format!("select cast({end} > {max} as string)"),
             )
             .await?
                 == "true";
 
-            // Commit the range's transaction and record a checkpointable resume
-            // point: every record with timestamp < `end_raw` has been ingested,
-            // so a resumed read starts from `end_raw`. Recording the raw
-            // (unwrapped) timestamp lets the resume path wrap it exactly once.
-            self.push_snapshot_boundary(snapshot_id, &end_raw);
+            // A synchronized connector tags the range's records with the
+            // range's start (see `InputQueue::read_synchronized_range`).  The
+            // range is no wider than the column's `LATENESS`, as the
+            // synchronization requires.
+            let read = async {
+                self.execute_snapshot_query(&range_query, "range", input_stream, receiver)
+                    .await;
+                // Commit the range's transaction and record a checkpointable
+                // resume point: every record with timestamp < `end_raw` has been
+                // ingested, so a resumed read starts from `end_raw`. Recording
+                // the raw (unwrapped) timestamp lets the resume path wrap it
+                // exactly once.
+                //
+                // Queue it as part of the range, so that a synchronized
+                // connector admits it with the range's records.
+                self.push_snapshot_boundary(snapshot_id, &end_raw);
+            };
+            if self.queue.input_floor().is_some() {
+                let lower = timestamp_order_key(timestamp_field, &start_raw)?;
+                self.queue.read_synchronized_range(lower, read).await;
+            } else {
+                read.await;
+            }
+
+            start = end.clone();
+            start_raw = end_raw.clone();
 
             if done {
                 break;
@@ -1301,28 +2053,110 @@ impl IcebergInputEndpointInner {
     }
 
     /// Compute the data-file changelog of `snapshot` relative to its parent by
-    /// diffing manifests. Reads only the manifests this snapshot added, so the
-    /// cost is proportional to the change, not the table size.
-    ///
-    /// Rejects merge-on-read delete files (position or equality deletes) with a
-    /// clear error: v1 follow mode handles copy-on-write changes only.
+    /// diffing manifests. Reads the manifests this snapshot added. A snapshot
+    /// that removes a data file without its deletion vector also looks in the
+    /// live delete manifests for a vector left in the table; the first such
+    /// look also rejects V2 position and equality delete files.
     async fn snapshot_delta(
         &self,
         table: &IcebergTable,
         snapshot: &SnapshotRef,
+        delete_manifests: &mut DeleteManifests,
     ) -> Result<SnapshotDelta, AnyError> {
-        let file_io = table.file_io();
-        let metadata = table.metadata();
         let snapshot_id = snapshot.snapshot_id();
+        let (mut files, manifest_list) = self.snapshot_files(table, snapshot).await?;
 
-        let manifest_list = snapshot
-            .load_manifest_list(file_io, metadata)
-            .await
-            .map_err(|e| anyhow!("error reading manifest list of snapshot {snapshot_id}: {e}"))?;
+        let removed_dv_files: HashSet<String> = files
+            .removed_dvs
+            .iter()
+            .filter_map(|dv| dv.data_file.referenced_data_file())
+            .collect();
+        let removed_files: HashSet<&str> = files
+            .removed
+            .iter()
+            .map(|file| file.data_file.file_path())
+            .collect();
 
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
+        // A data file removed without its vector may still have one, because
+        // writers before Iceberg 1.10 left it in the table.
+        let unpaired_removed: HashSet<&str> = removed_files
+            .iter()
+            .copied()
+            .filter(|path| !removed_dv_files.contains(*path))
+            .collect();
 
+        // An old V2 delete file may have deleted rows we would delete again.
+        // `snapshot_files` rejects new ones, so one check is enough.
+        let needs_prior_deletes = !files.removed.is_empty() || !files.added_dvs.is_empty();
+        let find_v2 = needs_prior_deletes && !delete_manifests.checked_for_v2_deletes;
+        let LiveDeletes {
+            deletion_vectors: live_dvs,
+            v2_delete_file,
+        } = self
+            .live_deletes(
+                table,
+                &manifest_list,
+                &unpaired_removed,
+                find_v2,
+                &mut delete_manifests.summaries,
+            )
+            .await?;
+        if let Some(file) = v2_delete_file {
+            return Err(v2_delete_file_error(&file));
+        }
+        if find_v2 {
+            delete_manifests.checked_for_v2_deletes = true;
+        }
+
+        // Iceberg drops a leftover vector without its data file in a later commit.
+        let lone = files.lone_removed_dv_files();
+        if !lone.is_empty() {
+            // An unknown sequence number reads every data manifest.
+            let newest_dv = files
+                .removed_dvs
+                .iter()
+                .filter(|dv| {
+                    dv.data_file
+                        .referenced_data_file()
+                        .is_some_and(|path| lone.contains(&path))
+                })
+                .map(|dv| dv.sequence_number.unwrap_or(i64::MAX))
+                .max()
+                .unwrap_or(i64::MAX);
+            let live = self
+                .live_data_files(table, &manifest_list, &lone, newest_dv)
+                .await?;
+            files.drop_dangling_dvs(&lone, &live);
+        }
+
+        let PairedFiles {
+            removed: mut deletes,
+            added: inserts,
+            new_deletes,
+        } = pair_deletion_vectors(snapshot_id, files, live_dvs).map_err(spec_error)?;
+
+        // One DELETE can touch thousands of files, so read them concurrently.
+        let new_deletes: Vec<Option<FileRead>> = stream::iter(new_deletes)
+            .map(|new_deletes| self.new_deletes_read(table.file_io(), new_deletes))
+            .buffer_unordered(self.config.read_concurrency())
+            .try_collect()
+            .await?;
+        deletes.extend(new_deletes.into_iter().flatten());
+
+        Ok(SnapshotDelta { deletes, inserts })
+    }
+
+    /// The data files and deletion vectors `snapshot` added or removed, and its
+    /// manifest list.
+    async fn snapshot_files(
+        &self,
+        table: &IcebergTable,
+        snapshot: &SnapshotRef,
+    ) -> Result<(SnapshotFiles, ManifestList), AnyError> {
+        let snapshot_id = snapshot.snapshot_id();
+        let manifest_list = self.read_manifest_list(table, snapshot).await?;
+
+        let mut files = SnapshotFiles::default();
         for manifest_file in manifest_list.entries() {
             // Only manifests this snapshot wrote carry its ADDED/DELETED
             // entries; the rest are inherited unchanged. Skipping them keeps the
@@ -1331,12 +2165,7 @@ impl IcebergInputEndpointInner {
                 continue;
             }
 
-            let manifest = manifest_file.load_manifest(file_io).await.map_err(|e| {
-                anyhow!(
-                    "error reading manifest '{}': {e}",
-                    manifest_file.manifest_path
-                )
-            })?;
+            let manifest = self.read_manifest(table, manifest_file).await?;
 
             for entry in manifest.entries() {
                 // Skip entries carried into this manifest from earlier snapshots
@@ -1345,66 +2174,318 @@ impl IcebergInputEndpointInner {
                     continue;
                 }
 
-                if entry.content_type() != DataContentType::Data {
-                    bail!(
-                        "snapshot {snapshot_id} of the Iceberg table adds a merge-on-read delete file ('{}'); follow mode does not yet support merge-on-read deletes (position or equality delete files). Configure the writer to use copy-on-write, or track merge-on-read support in issue #6165.",
-                        entry.file_path()
-                    );
+                let is_data = entry.content_type() == DataContentType::Data;
+                if !is_data && !is_deletion_vector(entry.data_file()) {
+                    return Err(v2_delete_file_error(entry.data_file()));
                 }
 
-                let changed = ChangedFile {
+                let file = EntryFile {
                     data_file: entry.data_file().clone(),
                     partition_spec_id: manifest_file.partition_spec_id,
+                    sequence_number: entry.sequence_number(),
                 };
-                match entry.status() {
-                    ManifestStatus::Added => added.push(changed),
-                    ManifestStatus::Deleted => removed.push(changed),
-                    ManifestStatus::Existing => {}
-                }
+                let list = match (entry.status(), is_data) {
+                    (ManifestStatus::Added, true) => &mut files.added,
+                    (ManifestStatus::Deleted, true) => &mut files.removed,
+                    (ManifestStatus::Added, false) => &mut files.added_dvs,
+                    (ManifestStatus::Deleted, false) => &mut files.removed_dvs,
+                    (ManifestStatus::Existing, _) => continue,
+                };
+                list.push(file);
             }
         }
 
-        Ok(SnapshotDelta { added, removed })
+        Ok((files, manifest_list))
     }
 
-    /// Build an Arrow record-batch stream over `files`, projecting `field_ids`.
+    /// The live deletion vectors that name a file in `data_files`, and a live
+    /// V2 delete file if `find_v2`. Reads only the delete manifests that are
+    /// not in `summaries` or whose summary names a file in `data_files`.
+    async fn live_deletes(
+        &self,
+        table: &IcebergTable,
+        manifest_list: &ManifestList,
+        data_files: &HashSet<&str>,
+        find_v2: bool,
+        summaries: &mut HashMap<String, DeleteManifestSummary>,
+    ) -> Result<LiveDeletes, AnyError> {
+        let mut live = LiveDeletes::default();
+        if data_files.is_empty() && !find_v2 {
+            return Ok(live);
+        }
+        let (to_read, cached_v2_delete_file) =
+            delete_manifests_to_read(manifest_list.entries(), data_files, summaries);
+        if find_v2 {
+            live.v2_delete_file = cached_v2_delete_file;
+        }
+
+        // A large table has many delete manifests, so read them concurrently.
+        let mut manifests = stream::iter(to_read)
+            .map(|manifest_file| async move {
+                let manifest = self.read_manifest(table, manifest_file).await?;
+                Ok::<_, AnyError>((manifest_file, manifest))
+            })
+            .buffer_unordered(self.config.read_concurrency());
+        while let Some((manifest_file, manifest)) = manifests.try_next().await? {
+            let mut summary = DeleteManifestSummary::default();
+            for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
+                let file = entry.data_file();
+                if !is_deletion_vector(file) {
+                    summary.v2_delete_file.get_or_insert_with(|| file.clone());
+                    continue;
+                }
+                let Some(path) = file.referenced_data_file() else {
+                    continue;
+                };
+                summary.dv_file_hashes.insert(path_hash(&path));
+                if data_files.contains(path.as_str()) {
+                    live.deletion_vectors.push(EntryFile {
+                        data_file: file.clone(),
+                        partition_spec_id: manifest_file.partition_spec_id,
+                        sequence_number: entry.sequence_number(),
+                    });
+                }
+            }
+            if find_v2 && live.v2_delete_file.is_none() {
+                live.v2_delete_file = summary.v2_delete_file.clone();
+            }
+            summaries.insert(manifest_file.manifest_path.clone(), summary);
+        }
+        Ok(live)
+    }
+
+    /// The paths in `data_files` that are live data files of `manifest_list`,
+    /// where each file has a vector no newer than `newest_dv`.
+    async fn live_data_files(
+        &self,
+        table: &IcebergTable,
+        manifest_list: &ManifestList,
+        data_files: &HashSet<String>,
+        newest_dv: i64,
+    ) -> Result<HashSet<String>, AnyError> {
+        let manifests = manifest_list
+            .entries()
+            .iter()
+            .filter(|manifest_file| may_hold_files_for(manifest_file, newest_dv));
+        let mut manifests = stream::iter(manifests)
+            .map(|manifest_file| self.read_manifest(table, manifest_file))
+            .buffer_unordered(self.config.read_concurrency());
+        let mut live = HashSet::new();
+        while let Some(manifest) = manifests.try_next().await? {
+            live.extend(live_paths(manifest.entries(), data_files));
+        }
+        Ok(live)
+    }
+
+    /// Whether a failed read of this table can never succeed on a retry.
+    fn is_permanent(&self, error: &AnyError) -> bool {
+        // iceberg-rust's local reader reports every I/O error as invalid data.
+        let local = self
+            .config
+            .metadata_location
+            .as_deref()
+            .is_some_and(is_local_location);
+        is_permanent_read_error(error, !local)
+    }
+
+    /// Runs `read` with the retry policy of data-file reads.
+    async fn retry<T, F, Fut>(&self, read: F) -> AnyResult<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = AnyResult<T>>,
+    {
+        let mut retry_count = 0;
+        loop {
+            // The follow loop reports healthy again once the snapshot is read.
+            let e = match read().await {
+                Ok(value) => return Ok(value),
+                Err(e) => e,
+            };
+            retry_count += 1;
+            let message = format!("{e} (attempt {retry_count})");
+            self.consumer
+                .update_connector_health(ConnectorHealth::unhealthy(&message));
+            if retry_count > self.config.max_retries() || self.is_permanent(&e) {
+                return Err(anyhow!(message));
+            }
+            let backoff_delay = calculate_backoff_delay(retry_count - 1);
+            warn!(
+                "iceberg {}: {message}; retrying in {backoff_delay:?}",
+                self.endpoint_name
+            );
+            sleep(backoff_delay).await;
+        }
+    }
+
+    async fn read_manifest_list(
+        &self,
+        table: &IcebergTable,
+        snapshot: &SnapshotRef,
+    ) -> AnyResult<ManifestList> {
+        let snapshot_id = snapshot.snapshot_id();
+        self.retry(|| async {
+            table
+                .manifest_list_reader(snapshot)
+                .load()
+                .await
+                .map_err(|e| {
+                    read_error(
+                        e,
+                        format!("error reading manifest list of snapshot {snapshot_id}"),
+                    )
+                })
+        })
+        .await
+    }
+
+    async fn read_manifest(
+        &self,
+        table: &IcebergTable,
+        manifest_file: &ManifestFile,
+    ) -> AnyResult<Manifest> {
+        let path = &manifest_file.manifest_path;
+        self.retry(|| async {
+            table
+                .manifest_reader()
+                .read(manifest_file)
+                .await
+                .map_err(|e| read_error(e, format!("error reading manifest '{path}'")))
+        })
+        .await
+    }
+
+    /// Read a deletion vector's positions from its Puffin file.
+    async fn read_deletion_vector(
+        &self,
+        file_io: &FileIO,
+        dv: &DataFile,
+    ) -> AnyResult<RoaringTreemap> {
+        let path = dv.file_path();
+        let range = deletion_vector_range(dv)?;
+        let blob = self
+            .retry(|| async {
+                let read = async {
+                    file_io
+                        .new_input(path)?
+                        .reader()
+                        .await?
+                        .read(range.clone())
+                        .await
+                };
+                read.await.map_err(|e: iceberg::Error| {
+                    read_error(e, format!("error reading deletion vector '{path}'"))
+                })
+            })
+            .await?;
+        decode_deletion_vector(dv, &blob).map_err(spec_error)
+    }
+
+    /// A read of the rows `new_deletes` newly deletes, or `None` if there are
+    /// none.
+    async fn new_deletes_read(
+        &self,
+        file_io: &FileIO,
+        new_deletes: NewDeletes,
+    ) -> Result<Option<FileRead>, AnyError> {
+        let NewDeletes {
+            data_file_path: path,
+            added,
+            replaced,
+        } = new_deletes;
+
+        let old = match &replaced {
+            Some(old) => Some(self.read_deletion_vector(file_io, &old.data_file).await?),
+            None => None,
+        };
+        let new = self.read_deletion_vector(file_io, &added.data_file).await?;
+        let Some(positions) = newly_deleted(&path, new, old).map_err(spec_error)? else {
+            return Ok(None);
+        };
+
+        // The reader needs the data file's size, which the vector's entry lacks.
+        let file_size_in_bytes = self
+            .retry(|| async {
+                let metadata = async { file_io.new_input(&path)?.metadata().await };
+                metadata.await.map_err(|e: iceberg::Error| {
+                    read_error(e, format!("error reading the size of data file '{path}'"))
+                })
+            })
+            .await?
+            .size;
+
+        // A deletion vector has the partition of the data file it applies to.
+        Ok(Some(FileRead {
+            path,
+            // The reader reads only Parquet data files.
+            file_format: DataFileFormat::Parquet,
+            file_size_in_bytes,
+            record_count: None,
+            partition: added.data_file.partition().clone(),
+            partition_spec_id: added.partition_spec_id,
+            deletion_vector: None,
+            selected_positions: Some(Arc::new(positions)),
+        }))
+    }
+
+    /// Build an Arrow record-batch stream over `reads`, projecting `field_ids`.
     ///
     /// Uses the iceberg core reader so field-id projection, name mapping, and
-    /// identity-partition constants are handled correctly. `deletes` is empty:
-    /// merge-on-read is rejected earlier in [`snapshot_delta`].
+    /// identity-partition constants are handled correctly. A read with
+    /// selected positions reads the whole file and keeps only those rows.
     fn read_changed_files_stream(
         &self,
         table: &IcebergTable,
         schema: &IcebergSchemaRef,
         field_ids: &[i32],
         name_mapping: &Option<Arc<NameMapping>>,
-        files: &[ChangedFile],
-    ) -> Result<stream::BoxStream<'static, Result<RecordBatch, String>>, AnyError> {
+        reads: &[FileRead],
+        queued: HashMap<String, u64>,
+    ) -> Result<stream::BoxStream<'static, AnyResult<FileBatch>>, AnyError> {
         let metadata = table.metadata();
-        let tasks: Vec<Result<FileScanTask, iceberg::Error>> = files
+        let selected: HashMap<String, Arc<RoaringTreemap>> = reads
             .iter()
-            .map(|file| {
-                let data_file = &file.data_file;
-                Ok(FileScanTask {
-                    file_size_in_bytes: data_file.file_size_in_bytes(),
-                    start: 0,
-                    length: data_file.file_size_in_bytes(),
-                    record_count: Some(data_file.record_count()),
-                    data_file_path: data_file.file_path().to_string(),
-                    data_file_format: data_file.file_format(),
-                    schema: schema.clone(),
-                    project_field_ids: field_ids.to_vec(),
-                    predicate: None,
-                    deletes: vec![],
+            .filter_map(|read| Some((read.path.clone(), read.selected_positions.clone()?)))
+            .collect();
+        // `_file` tells which file a batch is from; `_pos` is for selected reads.
+        let whole_field_ids: Vec<i32> = field_ids
+            .iter()
+            .copied()
+            .chain([RESERVED_FIELD_ID_FILE])
+            .collect();
+        let selected_field_ids: Vec<i32> = whole_field_ids
+            .iter()
+            .copied()
+            .chain([RESERVED_FIELD_ID_POS])
+            .collect();
+        let tasks: Vec<Result<FileScanTask, iceberg::Error>> = reads
+            .iter()
+            .map(|read| {
+                let field_ids = match read.selected_positions {
+                    Some(_) => &selected_field_ids,
+                    None => &whole_field_ids,
+                };
+                FileScanTask::builder()
+                    .with_file_size_in_bytes(read.file_size_in_bytes)
+                    .with_start(0)
+                    .with_length(read.file_size_in_bytes)
+                    .with_record_count(read.record_count)
+                    .with_data_file_path(read.path.clone())
+                    .with_data_file_format(read.file_format)
+                    .with_schema(schema.clone())
+                    .with_project_field_ids(field_ids.to_vec())
+                    .with_predicate(None)
+                    .with_deletes(read.deletion_vector.iter().cloned().collect())
                     // Both `partition` and `partition_spec` must be set for the
                     // reader to materialize identity-partition column constants.
-                    partition: Some(data_file.partition().clone()),
-                    partition_spec: metadata
-                        .partition_spec_by_id(file.partition_spec_id)
-                        .cloned(),
-                    name_mapping: name_mapping.clone(),
-                    case_sensitive: false,
-                })
+                    .with_partition(Some(read.partition.clone()))
+                    .with_partition_spec(
+                        metadata
+                            .partition_spec_by_id(read.partition_spec_id)
+                            .cloned(),
+                    )
+                    .with_name_mapping(name_mapping.clone())
+                    .with_case_sensitive(false)
+                    .build()
             })
             .collect();
 
@@ -1413,22 +2494,47 @@ impl IcebergInputEndpointInner {
         let runtime = Runtime::try_current()
             .map_err(|e| anyhow!("no tokio runtime available for the Iceberg reader: {e}"))?;
         let reader = ArrowReaderBuilder::new(table.file_io().clone(), runtime)
-            .with_data_file_concurrency_limit(self.config.num_parsers as usize)
+            .with_data_file_concurrency_limit(self.config.read_concurrency())
             .build();
 
+        let data_columns: Vec<usize> = (0..field_ids.len()).collect();
+        // Rows of each file that this attempt read so far.
+        let mut read_rows: HashMap<String, u64> = HashMap::new();
         let batch_stream = reader
             .read(task_stream)
-            .map_err(|e| anyhow!("error starting Iceberg data-file read: {e}"))?
+            .map_err(|e| read_error(e, "error starting Iceberg data-file read"))?
             .stream()
-            .map(|batch| batch.map_err(|e| format!("error reading Iceberg data file: {e}")))
+            .map(move |batch| {
+                let batch = batch.map_err(|e| read_error(e, "error reading Iceberg data file"))?;
+                if batch.num_rows() == 0 {
+                    return Ok((batch.project(&data_columns)?, None));
+                }
+                let file = batch_file(&batch, data_columns.len())?;
+                // Only reads with selected positions add `_pos` after `_file`.
+                let batch = if batch.num_columns() > data_columns.len() + 1 {
+                    let positions = selected.get(&file).ok_or_else(|| {
+                        anyhow!("internal error: no selected positions for data file '{file}'")
+                    })?;
+                    select_positions(&batch, positions).map_err(|e| {
+                        let message = format!("error selecting deleted rows: {e}");
+                        e.context(message)
+                    })?
+                } else {
+                    batch
+                };
+                let batch = batch.project(&data_columns)?;
+                let queued = queued.get(&file).copied().unwrap_or_default();
+                let read = read_rows.entry(file.clone()).or_default();
+                Ok((skip_queued(batch, read, queued), Some(file)))
+            })
             .boxed();
 
         Ok(batch_stream)
     }
 
-    /// Read `files` and push their rows to the circuit with `polarity`, wrapped
-    /// in `transaction`. Retries the whole read on transient failure, mirroring
-    /// [`execute_df`].
+    /// Read `reads` and push their rows to the circuit with `polarity`, wrapped
+    /// in `transaction`. Retries a transient failure, and the retry skips the
+    /// rows that earlier attempts queued.
     #[allow(clippy::too_many_arguments)]
     async fn push_changed_files(
         &self,
@@ -1436,49 +2542,61 @@ impl IcebergInputEndpointInner {
         schema: &IcebergSchemaRef,
         field_ids: &[i32],
         name_mapping: &Option<Arc<NameMapping>>,
-        files: &[ChangedFile],
+        reads: &[FileRead],
         polarity: bool,
         mut transaction: Option<Option<String>>,
         descr: &str,
         input_stream: &mut dyn ArrowStream,
         receiver: &mut Receiver<PipelineState>,
     ) -> Result<usize, AnyError> {
-        if files.is_empty() {
+        if reads.is_empty() {
             return Ok(0);
         }
 
+        // Rows of each file that earlier attempts queued, which a retry skips.
+        let queued = Arc::new(Mutex::new(HashMap::new()));
         let max_retries = self.config.max_retries();
         let mut retry_count = 0;
         loop {
-            let result =
-                match self.read_changed_files_stream(table, schema, field_ids, name_mapping, files)
-                {
-                    Ok(stream) => self
-                        .drain_batch_stream(
-                            stream,
-                            polarity,
-                            transaction.clone(),
-                            input_stream,
-                            receiver,
-                        )
-                        .await
-                        .map_err(|e| anyhow!(e)),
-                    Err(e) => Err(e),
-                };
+            let queued_before = queued.lock().unwrap().clone();
+            let result = match self.read_changed_files_stream(
+                table,
+                schema,
+                field_ids,
+                name_mapping,
+                reads,
+                queued_before,
+            ) {
+                Ok(stream) => {
+                    self.drain_batch_stream(
+                        stream,
+                        polarity,
+                        transaction.clone(),
+                        Some(queued.clone()),
+                        input_stream,
+                        receiver,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
 
             match result {
-                Ok(total) => {
+                Ok(_) => {
+                    // Count the rows of every attempt, each once.
+                    let total: u64 = queued.lock().unwrap().values().sum();
                     self.metrics
                         .follow_records_total
-                        .fetch_add(total as u64, Ordering::Relaxed);
+                        .fetch_add(total, Ordering::Relaxed);
                     self.consumer
                         .update_connector_health(ConnectorHealth::healthy());
-                    return Ok(total);
+                    return Ok(total as usize);
                 }
                 Err(e) => {
                     // Commit any open transaction and mark a checkpointable
-                    // boundary between retries; rows already queued are not
-                    // rolled back, so a retry may re-emit them (at-least-once).
+                    // boundary between retries. The retry skips the rows
+                    // already queued, but a restart from this boundary reads
+                    // them again (at-least-once).
                     self.queue.push_entry(
                         InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Rollback)
                             .with_commit_transaction(true),
@@ -1494,16 +2612,16 @@ impl IcebergInputEndpointInner {
                     }
 
                     retry_count += 1;
-                    if retry_count > max_retries {
-                        let message =
-                            format!("error reading {descr} after {retry_count} attempt(s): {e}");
-                        self.consumer
-                            .update_connector_health(ConnectorHealth::unhealthy(&message));
+                    let message =
+                        format!("error reading {descr} after {retry_count} attempt(s): {e}");
+                    self.consumer
+                        .update_connector_health(ConnectorHealth::unhealthy(&message));
+                    if retry_count > max_retries || self.is_permanent(&e) {
                         return Err(anyhow!(message));
                     }
                     let backoff_delay = calculate_backoff_delay(retry_count - 1);
                     warn!(
-                        "iceberg {}: error reading {descr}: {e}; retrying in {backoff_delay:?} (attempt {retry_count})",
+                        "iceberg {}: {message}; retrying in {backoff_delay:?}",
                         self.endpoint_name
                     );
                     sleep(backoff_delay).await;
@@ -1538,6 +2656,7 @@ impl IcebergInputEndpointInner {
         receiver: &mut Receiver<PipelineState>,
     ) -> Result<(), AnyError> {
         let mut last_snapshot_id = start_snapshot_id;
+        let mut delete_manifests = DeleteManifests::default();
 
         loop {
             wait_running(receiver).await;
@@ -1582,7 +2701,11 @@ impl IcebergInputEndpointInner {
                 // change; skip reading but still treat the snapshot as a
                 // boundary below.
                 if !is_noop_operation(&snapshot) {
-                    let delta = self.snapshot_delta(&table, &snapshot).await?;
+                    let delta = self
+                        .snapshot_delta(&table, &snapshot, &mut delete_manifests)
+                        .await?;
+                    self.consumer
+                        .update_connector_health(ConnectorHealth::healthy());
 
                     if !delta.is_empty() {
                         let transaction = self.follow_data_transaction();
@@ -1594,7 +2717,7 @@ impl IcebergInputEndpointInner {
                             &schema,
                             &field_ids,
                             &name_mapping,
-                            &delta.removed,
+                            &delta.deletes,
                             false,
                             transaction.clone(),
                             &format!("snapshot {snapshot_id} deletes"),
@@ -1607,7 +2730,7 @@ impl IcebergInputEndpointInner {
                             &schema,
                             &field_ids,
                             &name_mapping,
-                            &delta.added,
+                            &delta.inserts,
                             true,
                             transaction,
                             &format!("snapshot {snapshot_id} inserts"),
@@ -1657,6 +2780,7 @@ impl IcebergInputEndpointInner {
         mut receiver: Receiver<PipelineState>,
         init_status_sender: mpsc::Sender<Result<(), ControllerError>>,
     ) {
+        let _ = self.sql_fields.set(Arc::new(schema.fields.clone()));
         let table = match self.open_table_with_retries().await {
             Err(e) => {
                 let _ = init_status_sender.send(Err(e)).await;
@@ -1666,6 +2790,15 @@ impl IcebergInputEndpointInner {
         };
 
         let table = Arc::new(table);
+
+        // A connector that resumes may follow the table.
+        let following = self
+            .last_resume_status
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|status| status.following);
+        let unstarted = self.snapshot_unstarted();
 
         // Pin the snapshot the connector reads (resolving `latest` to a concrete
         // id) and record it in the reported resume state, so every checkpoint
@@ -1682,11 +2815,24 @@ impl IcebergInputEndpointInner {
             let snapshot_timestamp = status
                 .as_ref()
                 .and_then(|status| status.snapshot_timestamp.clone());
+            let snapshot_started = status
+                .as_ref()
+                .is_some_and(|status| status.snapshot_started);
             *status = Some(IcebergResumeInfo {
                 snapshot_id: Some(snapshot_id),
                 snapshot_timestamp,
                 eoi: false,
+                following,
+                snapshot_started,
             });
+        }
+
+        if self
+            .distributed
+            .as_ref()
+            .is_some_and(|distributed| distributed.shard.is_leader())
+        {
+            *self.startup_choice.lock().unwrap() = Some(JsonValue::from(snapshot_id));
         }
 
         if let Err(e) = self.validate_end_snapshot(&table, snapshot_id) {
@@ -1710,14 +2856,20 @@ impl IcebergInputEndpointInner {
         // shutdown command from the controller.
         let _ = init_status_sender.send(Ok(())).await;
 
-        if self.config.snapshot() && self.config.timestamp_column.is_none() {
+        self.start_distributed_snapshot_transaction(unstarted, &mut receiver)
+            .await;
+
+        // A connector that resumes while it follows the table already read its
+        // snapshot.
+        let reads_snapshot = self.config.snapshot() && !following;
+        if reads_snapshot && self.config.timestamp_column.is_none() {
             // Unordered read: the whole snapshot is one query with no seekable
             // interior boundary, so a checkpoint taken mid-read resumes by
             // re-reading the whole snapshot. Set `timestamp_column` for
             // incremental, bounded-re-read checkpointing on large tables.
             self.read_unordered_snapshot(&used_columns, input_stream.as_mut(), &mut receiver)
                 .await;
-        } else if self.config.snapshot() {
+        } else if reads_snapshot {
             // Ordered read: one lateness range per Feldera transaction, each a
             // checkpointable resume point.
             self.read_ordered_snapshot(
@@ -1730,7 +2882,11 @@ impl IcebergInputEndpointInner {
             .await;
         };
 
-        if self.config.snapshot() {
+        // A synchronized connector orders only its snapshot, so after the
+        // snapshot it holds back none of the other hosts.
+        self.queue.set_reading_floor(InputFloor::Done);
+
+        if reads_snapshot {
             self.metrics
                 .snapshot_completed_ts
                 .store(now_unix_secs(), Ordering::Relaxed);
@@ -1745,7 +2901,7 @@ impl IcebergInputEndpointInner {
                 );
             }
 
-            if !self.config.follow() {
+            if !self.follows() {
                 // Snapshot fully ingested. Commit any open transaction and
                 // record end-of-input, so a checkpoint here resumes into the eoi
                 // state without re-reading the snapshot.
@@ -1761,10 +2917,29 @@ impl IcebergInputEndpointInner {
                 // snapshot_and_follow: pin a follow resume point at the ingested
                 // snapshot, so a restart follows from it instead of re-reading.
                 self.push_follow_boundary(snapshot_id);
+            } else {
+                // snapshot_and_follow on a table with no snapshot: commit the
+                // empty snapshot's transaction, which would otherwise stay open
+                // until the table gets its first snapshot, and record that a
+                // restart follows the table from its first snapshot.
+                self.queue.push_entry(
+                    InputQueueEntry::new_with_aux(
+                        Utc::now(),
+                        QueueEntry::ResumeInfo(Some(IcebergResumeInfo::follow_from_start())),
+                    )
+                    .with_commit_transaction(true),
+                    Vec::new(),
+                );
             }
         }
 
-        if self.config.follow() {
+        if self.follows() {
+            // The home host of a distributed connector follows the table
+            // alone, so it gets the connector's whole queue.
+            if self.distributed.is_some() {
+                self.consumer.set_input_share(1, 1);
+            }
+
             // Follow until the worker task is canceled. `snapshot_id` is the
             // start: the snapshot just ingested (snapshot_and_follow) or the
             // resolved starting snapshot (follow-only).
@@ -1776,8 +2951,18 @@ impl IcebergInputEndpointInner {
             )
             .await;
         } else {
-            // Snapshot-only connector: nothing follows the snapshot, so the
-            // connector is done once the snapshot has been read.
+            // Nothing follows the snapshot on this host, so the connector is
+            // done once the snapshot has been read.  In `follow` mode, a
+            // distributed connector's host that does not follow reads nothing.
+            if !self.config.snapshot() {
+                self.queue.push_entry(
+                    InputQueueEntry::new_with_aux(
+                        Utc::now(),
+                        QueueEntry::ResumeInfo(Some(IcebergResumeInfo::eoi(snapshot_id))),
+                    ),
+                    Vec::new(),
+                );
+            }
             self.metrics.set_phase(IcebergPhase::Completed);
             self.consumer.eoi();
         }
@@ -1819,11 +3004,9 @@ impl IcebergInputEndpointInner {
     async fn open_table(&self) -> Result<IcebergTable, ControllerError> {
         debug!("iceberg {}: opening iceberg table", self.endpoint_name);
 
-        match self.config.catalog_type {
+        match &self.config.catalog_type {
             None => self.open_table_no_catalog().await,
-            Some(IcebergCatalogType::Glue) => self.open_table_glue().await,
-            Some(IcebergCatalogType::Rest) => self.open_table_rest().await,
-            Some(IcebergCatalogType::S3Tables) => self.open_table_s3tables().await,
+            Some(catalog_type) => self.open_table_catalog(catalog_type).await,
         }
 
         // // TODO: Validate that table schema matches relation schema
@@ -1837,15 +3020,16 @@ impl IcebergInputEndpointInner {
 
         // Object stores (a URL with a non-`file` scheme) need the
         // scheme-resolving factory and its props (credentials, region).
-        let file_io = match Url::parse(metadata_location) {
-            Ok(url) if url.scheme() != "file" => FileIOBuilder::new(storage_factory())
+        let file_io = if !is_local_location(metadata_location) {
+            FileIOBuilder::new(storage_factory())
                 .with_props(&self.config.fileio_config)
-                .build(),
+                .build()
+        } else {
             // Local table: a `file://` URL or a bare path. The factory can't
             // read a bare path (it URL-parses every path, and e.g.
             // `/tmp/t/metadata.json` has no scheme), so use the plain
             // filesystem reader, which takes the string as a file path.
-            _ => FileIO::new_with_fs(),
+            FileIO::new_with_fs()
         };
 
         // `StaticTable` loads the metadata read-only and wires up the current
@@ -1863,274 +3047,30 @@ impl IcebergInputEndpointInner {
         Ok(table.into_table())
     }
 
-    async fn open_table_glue(&self) -> Result<IcebergTable, ControllerError> {
-        let mut props = self.config.fileio_config.clone();
-
-        props.insert(
-            GLUE_CATALOG_PROP_WAREHOUSE.to_string(),
-            self.config
-                .glue_catalog_config
-                .warehouse
-                .as_ref()
-                .unwrap()
-                .clone(),
-        );
-
-        if let Some(id) = self.config.glue_catalog_config.id.as_ref() {
-            props.insert(GLUE_CATALOG_PROP_CATALOG_ID.to_string(), id.clone());
+    /// Loads the table from the configured catalog.
+    async fn open_table_catalog(
+        &self,
+        catalog_type: &IcebergCatalogType,
+    ) -> Result<IcebergTable, ControllerError> {
+        let transport_error =
+            |e| ControllerError::input_transport_error(&self.endpoint_name, true, e);
+        let catalog = CatalogConfig {
+            catalog_type,
+            glue: &self.config.glue_catalog_config,
+            rest: &self.config.rest_catalog_config,
+            s3tables: &self.config.s3tables_catalog_config,
+            fileio: &self.config.fileio_config,
         }
-
-        if let Some(endpoint) = self.config.glue_catalog_config.endpoint.as_ref() {
-            props.insert(GLUE_CATALOG_PROP_URI.to_string(), endpoint.clone());
-        }
-
-        self.config
-            .glue_catalog_config
-            .access_key_id
-            .as_ref()
-            .map(|aws_access_key_id| {
-                props.insert(AWS_ACCESS_KEY_ID.to_string(), aws_access_key_id.clone())
-            });
-
-        self.config
-            .glue_catalog_config
-            .secret_access_key
-            .as_ref()
-            .map(|aws_secret_access_key| {
-                props.insert(
-                    AWS_SECRET_ACCESS_KEY.to_string(),
-                    aws_secret_access_key.clone(),
-                )
-            });
-
-        self.config
-            .glue_catalog_config
-            .session_token
-            .as_ref()
-            .map(|session_token| {
-                props.insert(AWS_SESSION_TOKEN.to_string(), session_token.clone())
-            });
-
-        self.config
-            .glue_catalog_config
-            .profile_name
-            .as_ref()
-            .map(|profile_name| props.insert(AWS_PROFILE_NAME.to_string(), profile_name.clone()));
-
-        self.config
-            .glue_catalog_config
-            .region
-            .as_ref()
-            .map(|region_name| props.insert(AWS_REGION_NAME.to_string(), region_name.clone()));
-
-        let catalog = GlueCatalogBuilder::default()
-            .with_storage_factory(storage_factory())
-            .load("glue".to_string(), props)
-            .await
-            .map_err(|e| {
-                ControllerError::input_transport_error(
-                    &self.endpoint_name,
-                    true,
-                    anyhow!("error creating Glue catalog client: {e}"),
-                )
-            })?;
+        .load()
+        .await
+        .map_err(transport_error)?;
 
         let table_ident = self.table_ident().unwrap()?;
 
-        catalog.load_table(&table_ident).await.map_err(|e| {
-            ControllerError::input_transport_error(
-                &self.endpoint_name,
-                true,
-                anyhow!("error loading Iceberg table: {e}"),
-            )
-        })
-    }
-
-    async fn open_table_rest(&self) -> Result<IcebergTable, ControllerError> {
-        let mut props = self.config.fileio_config.clone();
-
-        props.insert(
-            REST_CATALOG_PROP_URI.to_string(),
-            self.config
-                .rest_catalog_config
-                .uri
-                .as_ref()
-                .unwrap()
-                .clone(),
-        );
-
-        if let Some(warehouse) = self.config.rest_catalog_config.warehouse.as_ref() {
-            props.insert(REST_CATALOG_PROP_WAREHOUSE.to_string(), warehouse.clone());
-        }
-
-        self.config
-            .rest_catalog_config
-            .audience
-            .as_ref()
-            .map(|audience| props.insert("audience".to_string(), audience.clone()));
-
-        self.config
-            .rest_catalog_config
-            .resource
-            .as_ref()
-            .map(|resource| props.insert("resource".to_string(), resource.clone()));
-
-        self.config
-            .rest_catalog_config
-            .credential
-            .as_ref()
-            .map(|credential| props.insert("credential".to_string(), credential.clone()));
-
-        self.config
-            .rest_catalog_config
-            .oauth2_server_uri
-            .as_ref()
-            .map(|oauth2_server_uri| {
-                props.insert("oauth2-server-uri".to_string(), oauth2_server_uri.clone())
-            });
-
-        self.config
-            .rest_catalog_config
-            .prefix
-            .as_ref()
-            .map(|prefix| props.insert("prefix".to_string(), prefix.clone()));
-
-        self.config
-            .rest_catalog_config
-            .scope
-            .as_ref()
-            .map(|scope| props.insert("scope".to_string(), scope.clone()));
-
-        self.config
-            .rest_catalog_config
-            .token
-            .as_ref()
-            .map(|token| props.insert("token".to_string(), token.clone()));
-
-        if let Some(headers) = &self.config.rest_catalog_config.headers {
-            for (header, val) in headers.iter() {
-                props.insert(format!("header.{header}"), val.clone());
-            }
-        };
-
-        let catalog = RestCatalogBuilder::default()
-            .with_storage_factory(storage_factory())
-            .load("rest".to_string(), props)
+        catalog
+            .load_table(&table_ident)
             .await
-            .map_err(|e| {
-                ControllerError::input_transport_error(
-                    &self.endpoint_name,
-                    true,
-                    anyhow!("error creating Rest catalog client: {e}"),
-                )
-            })?;
-
-        let table_ident = self.table_ident().unwrap()?;
-
-        catalog.load_table(&table_ident).await.map_err(|e| {
-            ControllerError::input_transport_error(
-                &self.endpoint_name,
-                true,
-                anyhow!("error loading Iceberg table: {e}"),
-            )
-        })
-    }
-
-    async fn open_table_s3tables(&self) -> Result<IcebergTable, ControllerError> {
-        let mut props = self.config.fileio_config.clone();
-
-        // Safe due to checks in 'validate_catalog_config'.
-        props.insert(
-            S3TABLES_CATALOG_PROP_TABLE_BUCKET_ARN.to_string(),
-            self.config
-                .s3tables_catalog_config
-                .table_bucket_arn
-                .as_ref()
-                .unwrap()
-                .clone(),
-        );
-
-        if let Some(endpoint) = self.config.s3tables_catalog_config.endpoint.as_ref() {
-            props.insert(
-                S3TABLES_CATALOG_PROP_ENDPOINT_URL.to_string(),
-                endpoint.clone(),
-            );
-        }
-
-        // Credentials for the S3 Tables API client. These use a different key
-        // namespace than the `s3.*` `fileio_config` keys that authenticate the
-        // FileIO used to read the table's data files, so both can coexist in the
-        // same property map (each consumer ignores the other's keys).
-        self.config
-            .s3tables_catalog_config
-            .access_key_id
-            .as_ref()
-            .map(|aws_access_key_id| {
-                props.insert(
-                    S3TABLES_PROP_ACCESS_KEY_ID.to_string(),
-                    aws_access_key_id.clone(),
-                )
-            });
-
-        self.config
-            .s3tables_catalog_config
-            .secret_access_key
-            .as_ref()
-            .map(|aws_secret_access_key| {
-                props.insert(
-                    S3TABLES_PROP_SECRET_ACCESS_KEY.to_string(),
-                    aws_secret_access_key.clone(),
-                )
-            });
-
-        self.config
-            .s3tables_catalog_config
-            .session_token
-            .as_ref()
-            .map(|session_token| {
-                props.insert(
-                    S3TABLES_PROP_SESSION_TOKEN.to_string(),
-                    session_token.clone(),
-                )
-            });
-
-        self.config
-            .s3tables_catalog_config
-            .profile_name
-            .as_ref()
-            .map(|profile_name| {
-                props.insert(S3TABLES_PROP_PROFILE_NAME.to_string(), profile_name.clone())
-            });
-
-        self.config
-            .s3tables_catalog_config
-            .region
-            .as_ref()
-            .map(|region_name| {
-                props.insert(S3TABLES_PROP_REGION_NAME.to_string(), region_name.clone())
-            });
-
-        let catalog = S3TablesCatalogBuilder::default()
-            .with_storage_factory(storage_factory())
-            .load("s3tables".to_string(), props)
-            .await
-            .map_err(|e| {
-                ControllerError::input_transport_error(
-                    &self.endpoint_name,
-                    true,
-                    anyhow!("error creating S3 Tables catalog client: {e}"),
-                )
-            })?;
-
-        let table_ident = self.table_ident().unwrap()?;
-
-        catalog.load_table(&table_ident).await.map_err(|e| {
-            ControllerError::input_transport_error(
-                &self.endpoint_name,
-                true,
-                anyhow!("error loading Iceberg table: {e}"),
-            )
-        })
+            .map_err(|e| transport_error(anyhow!("error loading Iceberg table: {e}")))
     }
 
     /// Validate the filter expression specified in the 'snapshot_filter' parameter.
@@ -2188,6 +3128,12 @@ impl IcebergInputEndpointInner {
             )
         })?;
 
+        // `iceberg_input_serde_config` reads a TIMESTAMP column as microseconds,
+        // so it must be an Arrow timestamp, not an integer.
+        check_used_timestamp_columns(provider.schema().as_ref(), schema, &self.config).map_err(
+            |e| ControllerError::invalid_transport_configuration(&self.endpoint_name, &e),
+        )?;
+
         let used_columns = used_columns(provider.schema().as_ref(), schema, &self.config);
         if used_columns.is_empty() {
             return Err(ControllerError::invalid_transport_configuration(
@@ -2199,8 +3145,24 @@ impl IcebergInputEndpointInner {
         // Follow-only mode skips this: it reads changed files through the Arrow
         // reader, not the datafusion `snapshot` table.
         if self.config.snapshot() {
+            let provider: Arc<dyn TableProvider> = match &self.distributed {
+                Some(distributed) => {
+                    let consumer = self.consumer.clone();
+                    Arc::new(IcebergShareTableProvider::new(
+                        &self.endpoint_name,
+                        table.clone(),
+                        snapshot_id,
+                        provider.schema(),
+                        distributed.shard,
+                        ShareReporter::new(move |mine, total| {
+                            consumer.set_input_share(mine, total)
+                        }),
+                    ))
+                }
+                None => Arc::new(provider),
+            };
             self.datafusion
-                .register_table("snapshot", Arc::new(provider))
+                .register_table("snapshot", provider)
                 .map_err(|e| {
                     ControllerError::input_transport_error(
                         &self.endpoint_name,
@@ -2234,12 +3196,22 @@ impl IcebergInputEndpointInner {
     /// snapshot id, so the choice is frozen at the first read and every later
     /// checkpoint pins it.
     fn resolved_snapshot_id(&self, table: &IcebergTable) -> Result<Option<i64>, ControllerError> {
-        if let Some(IcebergResumeInfo {
-            snapshot_id: Some(snapshot_id),
-            ..
-        }) = &*self.last_resume_status.lock().unwrap()
-        {
-            return Ok(Some(*snapshot_id));
+        match &*self.last_resume_status.lock().unwrap() {
+            Some(IcebergResumeInfo {
+                snapshot_id: Some(snapshot_id),
+                ..
+            }) => return Ok(Some(*snapshot_id)),
+            // Follows the table from its first snapshot.
+            Some(IcebergResumeInfo {
+                snapshot_id: None,
+                following: true,
+                ..
+            }) => return Ok(None),
+            _ => (),
+        }
+
+        if let Some(snapshot_id) = self.chosen_snapshot_id()? {
+            return Ok(snapshot_id);
         }
 
         let metadata = table.metadata();
@@ -2337,7 +3309,7 @@ impl IcebergInputEndpointInner {
         // Each snapshot chunk is its own Feldera transaction (or none, depending on
         // `transaction_mode`): the whole snapshot for an unordered read, one range
         // for an ordered read.
-        let transaction = self.allocate_snapshot_transaction();
+        let transaction = self.snapshot_transaction_label();
 
         // On terminal failure `execute_df` has already reported the error to the
         // consumer, which stops ingestion; nothing more to do here.
@@ -2403,14 +3375,21 @@ impl IcebergInputEndpointInner {
                     // checkpointable boundary between retries. The partial data
                     // already queued is not rolled back, so a retry re-reads the
                     // whole dataframe and may re-emit those rows (at-least-once).
+                    //
+                    // A distributed snapshot's transaction must contain every
+                    // host's whole part of the snapshot, so that the home
+                    // host's changes to the table cannot reach the circuit
+                    // before rows that this host reads again.  So it stays
+                    // open, and the retry reads into it again.
+                    let commit = self.distributed.is_none() || transaction.is_none();
                     self.queue.push_entry(
                         InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Rollback)
-                            .with_commit_transaction(true),
+                            .with_commit_transaction(commit),
                         Vec::new(),
                     );
 
                     retry_count += 1;
-                    if retry_count > max_retries {
+                    if retry_count > max_retries || self.is_permanent(&e) {
                         let message =
                             format!("error retrieving {descr} after {retry_count} attempt(s): {e}");
                         self.consumer
@@ -2434,7 +3413,7 @@ impl IcebergInputEndpointInner {
 
     /// A single attempt of the `execute_df` retry loop.
     ///
-    /// Record batches are parsed by a pool of `num_parsers` tasks. Parsing runs
+    /// Record batches are parsed by `num_parsers` jobs at a time. Parsing runs
     /// concurrently, but [`JobQueue`] preserves ordering, so parsed buffers reach
     /// the input queue in the same order the batches were read.
     async fn execute_df_inner(
@@ -2444,7 +3423,7 @@ impl IcebergInputEndpointInner {
         transaction: Option<Option<String>>,
         input_stream: &mut dyn ArrowStream,
         receiver: &mut Receiver<PipelineState>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, AnyError> {
         wait_running(receiver).await;
 
         if transaction.is_some() {
@@ -2456,73 +3435,71 @@ impl IcebergInputEndpointInner {
         let stream = dataframe
             .execute_stream()
             .await
-            .map_err(|e| format!("{e:?}"))?
-            .map(|batch| batch.map_err(|e| format!("{e:?}")))
+            .map_err(datafusion_read_error)?
+            .map(|batch| Ok((batch.map_err(datafusion_read_error)?, None)))
             .boxed();
 
         // The dataframe compiled and started streaming: the connector is healthy.
         self.consumer
             .update_connector_health(ConnectorHealth::healthy());
 
-        self.drain_batch_stream(stream, polarity, transaction, input_stream, receiver)
+        self.drain_batch_stream(stream, polarity, transaction, None, input_stream, receiver)
             .await
     }
 
-    /// Parse a record-batch stream on a pool of `num_parsers` tasks and push the
+    /// Parse a record-batch stream with `num_parsers` jobs at a time and push the
     /// resulting buffers to the input queue in enqueue order.
     ///
-    /// Shared by the snapshot read path ([`execute_df_inner`]) and the follow
-    /// read path ([`push_changed_files`]). Blocks while the pipeline is paused.
+    /// Shared by the snapshot read path ([`Self::execute_df_inner`]) and the follow
+    /// read path ([`Self::push_changed_files`]). Blocks while the pipeline is paused.
     async fn drain_batch_stream(
         &self,
-        mut stream: stream::BoxStream<'static, Result<RecordBatch, String>>,
+        mut stream: stream::BoxStream<'static, AnyResult<FileBatch>>,
         polarity: bool,
         transaction: Option<Option<String>>,
+        queued: Option<Arc<Mutex<HashMap<String, u64>>>>,
         input_stream: &mut dyn ArrowStream,
         receiver: &mut Receiver<PipelineState>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, AnyError> {
         let mut num_batches = 0;
         let mut total_records = 0usize;
 
         let queue = self.queue.clone();
-        let num_parsers = self.config.num_parsers as usize;
+        let num_parsers = self.config.num_parsers() as usize;
+        let fields = self.sql_fields();
 
-        // Job queue that parses record batches on a pool of tasks and pushes the
+        // Job queue that parses record batches on the parser pool and pushes the
         // resulting buffers to the input queue in enqueue order.
         let job_queue = JobQueue::<
-            (RecordBatch, DateTime<Utc>),
-            (Option<StagedInputBuffer>, Vec<ParseError>, DateTime<Utc>),
+            (FileBatch, DateTime<Utc>),
+            (
+                Option<StagedInputBuffer>,
+                Vec<ParseError>,
+                DateTime<Utc>,
+                Option<(String, u64)>,
+            ),
         >::new(
             num_parsers,
-            // Both the worker closure and each per-job future need an owned
-            // (`'static`) stream, so each level forks once:
-            //   - the outer fork gives every worker its own stream, since the
-            //     closure can't capture the borrowed `&mut input_stream`;
-            //   - the inner fork produces a fresh stream to move into each job's
-            //     future, since an `FnMut` can't move its captured stream out
-            //     more than once.
+            // Each worker forks its own stream, since the closure can't capture
+            // the borrowed `&mut input_stream`.
             move || {
-                let input_stream = input_stream.fork();
-                Box::new(move |(batch, timestamp)| {
-                    Box::pin({
-                        let mut input_stream = input_stream.fork();
-                        async move {
-                            let (buffer, errors) =
-                                Self::parse_record_batch(batch, polarity, input_stream.as_mut())
-                                    .await;
-                            // Stage the parsed buffer so the flush cost is paid
-                            // here, ahead of circuit demand, rather than when the
-                            // controller drains the queue.
-                            let staged_buffer = buffer.map(|buffer| {
-                                let len = buffer.len();
-                                StagedInputBuffer::new(input_stream.stage(vec![buffer]), len)
-                            });
-                            (staged_buffer, errors, timestamp)
-                        }
-                    })
+                let fields = fields.clone();
+                let mut input_stream = input_stream.fork();
+                Box::new(move |((batch, file), timestamp): (FileBatch, _)| {
+                    let rows = file.map(|file| (file, batch.num_rows() as u64));
+                    let (buffer, errors) =
+                        Self::parse_record_batch(batch, polarity, &fields, input_stream.as_mut());
+                    // Stage the parsed buffer so the flush cost is paid here,
+                    // ahead of circuit demand, rather than when the controller
+                    // drains the queue.
+                    let staged_buffer = buffer.map(|buffer| {
+                        let len = buffer.len();
+                        StagedInputBuffer::new(input_stream.stage(vec![buffer]), len)
+                    });
+                    (staged_buffer, errors, timestamp, rows)
                 })
             },
-            move |(buffer, errors, timestamp)| {
+            move |(buffer, errors, timestamp, rows)| {
                 // Data buffers carry no independent resume point, so their aux is
                 // `ResumeInfo(None)`; the caller's snapshot-boundary entry
                 // records the checkpointable position. Setting the start label on
@@ -2535,6 +3512,10 @@ impl IcebergInputEndpointInner {
                         .with_start_transaction(transaction.clone()),
                     errors,
                 );
+                // Count only the rows that reached the queue, which a retry skips.
+                if let (Some(queued), Some((file, rows))) = (&queued, rows) {
+                    *queued.lock().unwrap().entry(file).or_default() += rows;
+                }
             },
         );
 
@@ -2543,9 +3524,18 @@ impl IcebergInputEndpointInner {
 
         while let Some(batch) = stream.next().await {
             wait_running(receiver).await;
-            let batch = batch.map_err(|e| format!("error retrieving batch {num_batches}: {e}"))?;
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(e) => {
+                    // Let the batches read before the error reach the queue, so
+                    // that none is pushed after the caller's `Rollback`.
+                    job_queue.flush().await;
+                    let message = format!("error retrieving batch {num_batches}: {e}");
+                    return Err(e.context(message));
+                }
+            };
             num_batches += 1;
-            total_records += batch.num_rows();
+            total_records += batch.0.num_rows();
             job_queue.push_job((batch, timestamp)).await;
             timestamp = Utc::now();
         }
@@ -2555,11 +3545,28 @@ impl IcebergInputEndpointInner {
     }
 
     /// Parse a single record batch into an input buffer.
-    async fn parse_record_batch(
+    fn parse_record_batch(
         batch: RecordBatch,
         polarity: bool,
+        fields: &[Field],
         input_stream: &mut dyn ArrowStream,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+        // `iceberg_input_serde_config` reads timestamps as microseconds. The startup
+        // check is not sufficient: the schema of the table can change later.
+        let batch = match check_timestamp_columns(fields, batch.schema_ref())
+            .map_err(|e| e.to_string())
+            .and_then(|()| timestamps_to_micros(batch, fields).map_err(|e| e.to_string()))
+        {
+            Ok(batch) => batch,
+            Err(e) => {
+                return (None, vec![ParseError::bin_envelope_error(e, &[], None)]);
+            }
+        };
+        // Columns in declaration order are read by position, which is faster.
+        let (batch, by_name) = order_columns(batch, fields);
+        if let Some(reason) = by_name {
+            debug!("reading the records of a batch by field name: {reason}");
+        }
         let result = if polarity {
             input_stream.insert(&batch, &None)
         } else {
@@ -2602,6 +3609,31 @@ mod tests {
     fn storage_factory_constructs() {
         // Smoke test; scheme dispatch is covered upstream in iceberg-rust.
         let _factory = storage_factory();
+    }
+
+    #[test]
+    fn legacy_gcs_endpoint_key_still_applies() {
+        let mut props = std::collections::HashMap::from([(
+            "gcs.service.path".to_string(),
+            "http://fake-gcs:4443".to_string(),
+        )]);
+        super::apply_fileio_defaults(&mut props);
+        assert_eq!(
+            props.get(iceberg::io::GCS_SERVICE_HOST).map(String::as_str),
+            Some("http://fake-gcs:4443")
+        );
+    }
+
+    #[test]
+    fn io_timeout_defaults_to_60s_unless_set() {
+        let key = iceberg_storage_opendal::OPENDAL_IO_TIMEOUT_MS;
+        let mut props = std::collections::HashMap::new();
+        super::apply_fileio_defaults(&mut props);
+        assert_eq!(props.get(key).map(String::as_str), Some("60000"));
+
+        let mut props = std::collections::HashMap::from([(key.to_string(), "5000".to_string())]);
+        super::apply_fileio_defaults(&mut props);
+        assert_eq!(props.get(key).map(String::as_str), Some("5000"));
     }
 
     #[test]
@@ -2674,6 +3706,26 @@ mod tests {
                 .map(|name| ArrowField::new(*name, DataType::Int32, true))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// A TIMESTAMP column stored as an integer stops the connector only when
+    /// the connector reads the column.
+    #[test]
+    fn timestamp_check_skips_unread_columns() {
+        let fields = vec![
+            field("used", false, false, None),
+            Field::new(SqlIdentifier::new("ts", false), ColumnType::timestamp(true))
+                .with_unused(true),
+        ];
+        let table_schema = arrow_schema(&["used", "ts"]);
+        let config = snapshot_config();
+
+        let read =
+            check_used_timestamp_columns(&table_schema, &relation(fields.clone(), false), &config);
+        assert!(read
+            .unwrap_err()
+            .starts_with("column ts has SQL type TIMESTAMP"));
+        check_used_timestamp_columns(&table_schema, &relation(fields, true), &config).unwrap();
     }
 
     /// The projection is the intersection of the Iceberg schema and the SQL
@@ -2821,7 +3873,595 @@ mod tests {
 }
 
 #[cfg(test)]
+mod deletion_vector_tests {
+    use super::*;
+    use iceberg::spec::DataFileBuilder;
+
+    fn manifest_file(path: &str, content: DataContentType, data_file: Option<&str>) -> EntryFile {
+        EntryFile {
+            data_file: DataFileBuilder::default()
+                .file_path(path.to_string())
+                .file_format(DataFileFormat::Parquet)
+                .content(content)
+                .record_count(1)
+                .referenced_data_file(data_file.map(str::to_string))
+                // A deletion vector must locate its blob.
+                .content_offset(data_file.map(|_| 4))
+                .content_size_in_bytes(data_file.map(|_| 10))
+                .partition(Struct::empty())
+                .partition_spec_id(0)
+                .file_size_in_bytes(100)
+                .build()
+                .unwrap(),
+            partition_spec_id: 0,
+            sequence_number: Some(1),
+        }
+    }
+
+    fn data_file(path: &str) -> EntryFile {
+        manifest_file(path, DataContentType::Data, None)
+    }
+
+    fn dv(puffin: &str, data_file: &str) -> EntryFile {
+        manifest_file(puffin, DataContentType::PositionDeletes, Some(data_file))
+    }
+
+    /// A `deletion-vector-v1` blob: length, magic, portable roaring bitmap, CRC.
+    fn dv_blob(positions: &[u64]) -> Vec<u8> {
+        let mut body = vec![0xD1, 0xD3, 0x39, 0x64];
+        RoaringTreemap::from_iter(positions.iter().copied())
+            .serialize_into(&mut body)
+            .unwrap();
+        let mut blob = (body.len() as u32).to_be_bytes().to_vec();
+        blob.extend_from_slice(&body);
+        blob.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
+        blob
+    }
+
+    #[test]
+    fn classifies_delete_files() {
+        let file = |content, format| {
+            DataFileBuilder::default()
+                .file_path("d".to_string())
+                .file_format(format)
+                .content(content)
+                .record_count(1)
+                .partition(Struct::empty())
+                .file_size_in_bytes(1)
+                .build()
+                .unwrap()
+        };
+        let v2 = file(DataContentType::PositionDeletes, DataFileFormat::Parquet);
+        let equality = file(DataContentType::EqualityDeletes, DataFileFormat::Parquet);
+        let dv = file(DataContentType::PositionDeletes, DataFileFormat::Puffin);
+        assert!(is_deletion_vector(&dv));
+        assert!(!is_deletion_vector(&v2) && !is_deletion_vector(&equality));
+        assert!(v2_delete_file_error(&equality)
+            .to_string()
+            .contains("equality delete file ('d')"));
+        assert!(v2_delete_file_error(&v2)
+            .to_string()
+            .contains("V2 position delete file ('d')"));
+    }
+
+    /// `retry` reports each failure as unhealthy, gives up after
+    /// `max_retries`, and stops at once on a permanent error.
+    #[tokio::test]
+    async fn retry_reports_failures_and_gives_up() {
+        use super::distributed_tests::{endpoint, Consumer};
+        use std::sync::atomic::AtomicU32;
+
+        let consumer = Consumer::default();
+        let inner = endpoint(
+            serde_json::json!({"mode": "follow", "max_retries": 1}),
+            None,
+            None,
+            consumer.clone(),
+        );
+        let calls = AtomicU32::new(0);
+        let fail_until = |ok_at: u32, kind: iceberg::ErrorKind| {
+            calls.store(0, Ordering::Relaxed);
+            consumer.unhealthy.lock().unwrap().clear();
+            let calls = &calls;
+            move || async move {
+                if calls.fetch_add(1, Ordering::Relaxed) + 1 >= ok_at {
+                    Ok(())
+                } else {
+                    Err(read_error(iceberg::Error::new(kind, "no"), "read"))
+                }
+            }
+        };
+        let transient = iceberg::ErrorKind::Unexpected;
+        let unhealthy = || consumer.unhealthy.lock().unwrap().clone();
+
+        assert!(inner.retry(fail_until(2, transient)).await.is_ok());
+        assert_eq!(unhealthy(), ["read: Unexpected => no (attempt 1)"]);
+
+        let error = inner.retry(fail_until(3, transient)).await.unwrap_err();
+        assert_eq!(error.to_string(), "read: Unexpected => no (attempt 2)");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        let permanent = iceberg::ErrorKind::FeatureUnsupported;
+        assert!(inner.retry(fail_until(3, permanent)).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(unhealthy().len(), 1);
+    }
+
+    fn manifest_list_entry(
+        path: &str,
+        content: ManifestContentType,
+        min_sequence_number: i64,
+        live_files: u32,
+    ) -> ManifestFile {
+        ManifestFile {
+            manifest_path: path.to_string(),
+            manifest_length: 1,
+            partition_spec_id: 0,
+            content,
+            sequence_number: 9,
+            min_sequence_number,
+            added_snapshot_id: 1,
+            added_files_count: Some(live_files),
+            existing_files_count: Some(0),
+            deleted_files_count: Some(1),
+            added_rows_count: None,
+            existing_rows_count: None,
+            deleted_rows_count: None,
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        }
+    }
+
+    /// Only new delete manifests and those that may name a removed file are
+    /// read, and the summaries of manifests that left the table are forgotten.
+    #[test]
+    fn reads_only_delete_manifests_that_may_name_a_file() {
+        use ManifestContentType::{Data, Deletes};
+        let summary = |files: &[&str], v2: Option<&str>| DeleteManifestSummary {
+            dv_file_hashes: files.iter().map(|file| path_hash(file)).collect(),
+            v2_delete_file: v2.map(|path| data_file(path).data_file),
+        };
+        let mut summaries = HashMap::from([
+            ("a".to_string(), summary(&["f1"], None)),
+            ("b".to_string(), summary(&["f2"], Some("v2.parquet"))),
+            ("empty".to_string(), summary(&["f1"], None)),
+            ("gone".to_string(), summary(&["f1"], None)),
+        ]);
+        let manifests = [
+            manifest_list_entry("a", Deletes, 1, 1),
+            manifest_list_entry("b", Deletes, 1, 1),
+            manifest_list_entry("empty", Deletes, 1, 0),
+            manifest_list_entry("new", Deletes, 1, 1),
+            manifest_list_entry("data", Data, 1, 1),
+        ];
+        let (to_read, v2) =
+            delete_manifests_to_read(&manifests, &HashSet::from(["f1"]), &mut summaries);
+        let to_read: Vec<&str> = to_read.iter().map(|m| m.manifest_path.as_str()).collect();
+        assert_eq!(to_read, ["a", "new"]);
+        assert_eq!(v2.unwrap().file_path(), "v2.parquet");
+        let mut cached: Vec<&String> = summaries.keys().collect();
+        cached.sort();
+        assert_eq!(cached, ["a", "b"]);
+    }
+
+    /// A vector removed on its own is dropped when its data file is gone, and
+    /// is an error when its data file is still live.
+    #[test]
+    fn vector_removed_on_its_own() {
+        use iceberg::spec::{ManifestEntry, ManifestStatus::*};
+        let mut files = SnapshotFiles {
+            removed: vec![data_file("c")],
+            added_dvs: vec![dv("d2.puffin", "d")],
+            removed_dvs: ["a", "b", "c", "d"]
+                .map(|f| dv(&format!("{f}.puffin"), f))
+                .into(),
+            ..Default::default()
+        };
+        let lone = files.lone_removed_dv_files();
+        assert_eq!(lone, HashSet::from(["a".to_string(), "b".to_string()]));
+
+        let entry = |path: &str, status| {
+            Arc::new(
+                ManifestEntry::builder()
+                    .status(status)
+                    .data_file(data_file(path).data_file)
+                    .build(),
+            )
+        };
+        let entries = [entry("a", Existing), entry("b", Deleted), entry("e", Added)];
+        let live = live_paths(&entries, &lone);
+        assert_eq!(live, HashSet::from(["a".to_string()]));
+        assert_eq!(live_paths(&[entry("a", Added)], &lone).len(), 1);
+
+        files.drop_dangling_dvs(&lone, &live);
+        let kept: Vec<_> = files
+            .removed_dvs
+            .iter()
+            .map(|dv| dv.data_file.file_path())
+            .collect();
+        assert_eq!(kept, ["a.puffin", "c.puffin", "d.puffin"]);
+        let error = pair_deletion_vectors(1, files, vec![])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("removes the deletion vector of data file 'a'"),
+            "{error}"
+        );
+
+        let mut files = SnapshotFiles {
+            removed_dvs: vec![dv("b.puffin", "b")],
+            ..Default::default()
+        };
+        files.drop_dangling_dvs(&lone, &live);
+        assert!(files.removed_dvs.is_empty());
+    }
+
+    /// Only data manifests with a live file no newer than the vector can hold
+    /// its data file.
+    #[test]
+    fn manifests_that_may_hold_a_vectors_file() {
+        let manifest = |content, min_sequence_number, live_files| {
+            manifest_list_entry("m.avro", content, min_sequence_number, live_files)
+        };
+        assert!(may_hold_files_for(
+            &manifest(ManifestContentType::Data, 5, 1),
+            5
+        ));
+        assert!(!may_hold_files_for(
+            &manifest(ManifestContentType::Data, 6, 1),
+            5
+        ));
+        assert!(!may_hold_files_for(
+            &manifest(ManifestContentType::Data, 5, 0),
+            5
+        ));
+        assert!(!may_hold_files_for(
+            &manifest(ManifestContentType::Deletes, 5, 1),
+            5
+        ));
+        let mut existing = manifest(ManifestContentType::Data, 5, 0);
+        existing.existing_files_count = Some(1);
+        assert!(may_hold_files_for(&existing, 5));
+    }
+
+    #[test]
+    fn deletion_vector_range_checks_its_entry() {
+        let dv = |offset, size, key_metadata| {
+            DataFileBuilder::default()
+                .file_path("d.puffin".to_string())
+                .file_format(DataFileFormat::Puffin)
+                .content(DataContentType::PositionDeletes)
+                .record_count(1)
+                .content_offset(offset)
+                .content_size_in_bytes(size)
+                .key_metadata(key_metadata)
+                .partition(Struct::empty())
+                .file_size_in_bytes(100)
+                .build()
+                .unwrap()
+        };
+        assert_eq!(
+            deletion_vector_range(&dv(Some(4), Some(10), None)).unwrap(),
+            4..14
+        );
+        let error = |offset, size, key| {
+            deletion_vector_range(&dv(offset, size, key))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(error(Some(4), Some(10), Some(vec![1])).contains("'d.puffin' is encrypted"));
+        for (offset, size) in [
+            (None, Some(10)),
+            (Some(4), None),
+            (Some(-1), Some(10)),
+            (Some(4), Some(-1)),
+        ] {
+            let error = error(offset, size, None);
+            assert!(
+                error.contains("'d.puffin' has no valid content offset and size"),
+                "{error}"
+            );
+            assert!(error.contains("breaks the Iceberg spec"), "{error}");
+        }
+        let negative = EntryFile {
+            data_file: dv(Some(-1), Some(10), None),
+            partition_spec_id: 0,
+            sequence_number: None,
+        };
+        let error = deletion_vector_task(&negative).unwrap_err().to_string();
+        assert!(
+            error.contains("'d.puffin' has no valid content offset and size"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn keeps_only_newly_deleted_positions() {
+        let treemap = |p: &[u64]| p.iter().copied().collect::<RoaringTreemap>();
+        let selected = |old: &[u64], new: &[u64]| {
+            let old = (!old.is_empty()).then(|| treemap(old));
+            newly_deleted("f.parquet", treemap(new), old)
+                .map(|p| p.map(|p| p.iter().collect::<Vec<_>>()))
+        };
+        assert_eq!(
+            selected(&[1, 5], &[1, 3, 5, 1 << 33]).unwrap(),
+            Some(vec![3, 1 << 33])
+        );
+        assert_eq!(selected(&[1, 5], &[1, 5]).unwrap(), None);
+        // A file's first vector: every position is new.
+        assert_eq!(
+            selected(&[], &[0, 1 << 33]).unwrap(),
+            Some(vec![0, 1 << 33])
+        );
+        let shrunk = selected(&[1, 5], &[1, 3]).unwrap_err().to_string();
+        assert!(shrunk.contains("does not keep all rows"), "{shrunk}");
+    }
+
+    #[test]
+    fn decodes_deletion_vector_and_checks_its_count() {
+        let blob = dv_blob(&[1, 1 << 33]);
+        let dv = |record_count| {
+            DataFileBuilder::default()
+                .file_path("a.puffin".to_string())
+                .file_format(DataFileFormat::Puffin)
+                .content(DataContentType::PositionDeletes)
+                .record_count(record_count)
+                .partition(Struct::empty())
+                .file_size_in_bytes(100)
+                .build()
+                .unwrap()
+        };
+        let positions = decode_deletion_vector(&dv(2), &blob).unwrap();
+        assert_eq!(positions.iter().collect::<Vec<_>>(), vec![1, 1 << 33]);
+        let miscounted = decode_deletion_vector(&dv(3), &blob)
+            .unwrap_err()
+            .to_string();
+        assert!(miscounted.contains("holds 2 positions"), "{miscounted}");
+    }
+
+    /// A batch in the reader's shape: data columns of each type family, then a
+    /// run-end encoded `_file` and `_pos`.
+    #[test]
+    fn select_positions_keeps_selected_rows_of_any_type() {
+        use datafusion::arrow::array::*;
+        use datafusion::arrow::compute::take_record_batch;
+        use datafusion::arrow::datatypes::{Field, Int32Type};
+
+        let mut list = ListBuilder::new(StringBuilder::new());
+        let mut map = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        for row in ["a", "b", "c", "d"] {
+            list.values().append_value(row);
+            list.append(true);
+            map.keys().append_value(row);
+            map.values().append_value(row);
+            map.append(true).unwrap();
+        }
+        let ints = || Arc::new(Int32Array::from(vec![1, 2, 3, 4])) as ArrayRef;
+        let file = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![4]),
+            &StringArray::from(vec!["f.parquet"]),
+        )
+        .unwrap();
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            ("i32", ints()),
+            (
+                "dec",
+                Arc::new(
+                    Decimal128Array::from(vec![1, 2, 3, 4])
+                        .with_precision_and_scale(10, 3)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "time",
+                Arc::new(Time64MicrosecondArray::from(vec![1, 2, 3, 4])),
+            ),
+            (
+                "tstz",
+                Arc::new(TimestampMicrosecondArray::from(vec![1, 2, 3, 4]).with_timezone("UTC")),
+            ),
+            (
+                "s",
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("c"), None])),
+            ),
+            (
+                "bin",
+                Arc::new(BinaryArray::from_vec(vec![b"a", b"b", b"c", b"d"])),
+            ),
+            ("list", Arc::new(list.finish())),
+            (
+                "struct",
+                Arc::new(StructArray::from(vec![(
+                    Arc::new(Field::new("x", DataType::Int32, false)),
+                    ints(),
+                )])),
+            ),
+            ("map", Arc::new(map.finish())),
+            ("_file", Arc::new(file)),
+            ("_pos", Arc::new(Int64Array::from(vec![10, 11, 12, 13]))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let file_column = batch.num_columns() - 2;
+        assert_eq!(batch_file(&batch, file_column).unwrap(), "f.parquet");
+
+        let expected = take_record_batch(&batch, &UInt32Array::from(vec![1, 3])).unwrap();
+        let positions = RoaringTreemap::from_iter([11, 13]);
+        assert_eq!(select_positions(&batch, &positions).unwrap(), expected);
+    }
+
+    /// A retry may split a file into other batches; it must still queue each
+    /// row exactly once, in order.
+    #[test]
+    fn a_retry_skips_the_rows_already_queued() {
+        use datafusion::arrow::array::{Array, Int64Array};
+
+        let file =
+            RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from_iter_values(0..10)) as _)])
+                .unwrap();
+        let mut queued = 0;
+        let mut out = Vec::new();
+        // The first attempt queues rows 0..4 and fails; the second queues
+        // 4..7 in other batches and fails; the third reads the whole file.
+        for batches in [
+            vec![(0, 3), (3, 1)],
+            vec![(0, 2), (2, 5)],
+            vec![(0, 6), (6, 4)],
+        ] {
+            let mut read = 0;
+            let before = queued;
+            for (offset, len) in batches {
+                let batch = skip_queued(file.slice(offset, len), &mut read, before);
+                queued += batch.num_rows() as u64;
+                let x = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                out.extend(x.values().iter().copied());
+            }
+        }
+        assert_eq!(out, (0..10).collect::<Vec<i64>>());
+        assert_eq!(queued, 10);
+    }
+
+    #[test]
+    fn pairs_each_deletion_vector_with_its_data_file() {
+        let paired = pair_deletion_vectors(
+            7,
+            SnapshotFiles {
+                added: vec![data_file("new.parquet")],
+                removed: vec![data_file("gone.parquet")],
+                added_dvs: vec![
+                    dv("a.puffin", "new.parquet"),
+                    dv("b.puffin", "kept.parquet"),
+                ],
+                removed_dvs: vec![
+                    dv("c.puffin", "gone.parquet"),
+                    dv("d.puffin", "kept.parquet"),
+                ],
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let dv_path = |read: &FileRead| {
+            read.deletion_vector
+                .as_ref()
+                .map(|dv| dv.file_path().to_string())
+        };
+        assert_eq!(dv_path(&paired.added[0]).as_deref(), Some("a.puffin"));
+        assert_eq!(dv_path(&paired.removed[0]).as_deref(), Some("c.puffin"));
+        let [new] = &paired.new_deletes[..] else {
+            panic!("{:?}", paired.new_deletes)
+        };
+        assert_eq!(new.data_file_path, "kept.parquet");
+        assert_eq!(new.added.data_file.file_path(), "b.puffin");
+        assert_eq!(
+            new.replaced.as_ref().unwrap().data_file.file_path(),
+            "d.puffin"
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_deletion_vectors() {
+        let error = |files| match pair_deletion_vectors(7, files, Vec::new()) {
+            Ok(_) => panic!("inconsistent deletion vectors were accepted"),
+            Err(error) => error.to_string(),
+        };
+
+        assert!(error(SnapshotFiles {
+            removed_dvs: vec![dv("a.puffin", "f.parquet")],
+            ..Default::default()
+        })
+        .contains("without replacing it"));
+        assert!(error(SnapshotFiles {
+            removed: vec![data_file("f.parquet")],
+            added_dvs: vec![dv("a.puffin", "f.parquet")],
+            ..Default::default()
+        })
+        .contains("adds a deletion vector for it"));
+        assert!(error(SnapshotFiles {
+            added_dvs: vec![dv("a.puffin", "f.parquet"), dv("b.puffin", "f.parquet")],
+            ..Default::default()
+        })
+        .contains("two deletion vectors"));
+        let error = pair_deletion_vectors(
+            7,
+            SnapshotFiles::default(),
+            vec![dv("a.puffin", "f.parquet"), dv("b.puffin", "f.parquet")],
+        )
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("has two deletion vectors"), "{error}");
+    }
+
+    /// Writers before Iceberg 1.10 leave a removed file's vector in the table.
+    /// The removed file's rows must still skip the rows that vector deleted.
+    #[test]
+    fn a_removed_file_keeps_its_leftover_deletion_vector() {
+        let paired = pair_deletion_vectors(
+            7,
+            SnapshotFiles {
+                removed: vec![data_file("gone.parquet"), data_file("clean.parquet")],
+                ..Default::default()
+            },
+            vec![dv("a.puffin", "gone.parquet")],
+        )
+        .unwrap();
+        let dvs: Vec<_> = paired
+            .removed
+            .iter()
+            .map(|read| {
+                let dv = read.deletion_vector.as_ref();
+                (read.path.as_str(), dv.map(|dv| dv.file_path().to_string()))
+            })
+            .collect();
+        assert_eq!(
+            dvs,
+            [
+                ("gone.parquet", Some("a.puffin".to_string())),
+                ("clean.parquet", None)
+            ]
+        );
+    }
+
+    /// A vector older than its data file breaks the spec, whether the snapshot
+    /// removes it or leaves it.
+    #[test]
+    fn rejects_a_deletion_vector_older_than_its_file() {
+        let with_sequence_number = |mut file: EntryFile, n| {
+            file.sequence_number = Some(n);
+            file
+        };
+        let file = || with_sequence_number(data_file("f.parquet"), 3);
+        let old_dv = || with_sequence_number(dv("a.puffin", "f.parquet"), 2);
+        let removed_with_dv = SnapshotFiles {
+            removed: vec![file()],
+            removed_dvs: vec![old_dv()],
+            ..Default::default()
+        };
+        let removed = SnapshotFiles {
+            removed: vec![file()],
+            ..Default::default()
+        };
+        for (files, live) in [(removed_with_dv, vec![]), (removed, vec![old_dv()])] {
+            let error = pair_deletion_vectors(7, files, live)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("is older than its data file"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod variant_tests {
+    // Connector metadata is still the deprecated enum, so the record fixtures
+    // below name it.
+    #![allow(deprecated)]
+
     use crate::iceberg_input_serde_config;
     use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{
@@ -2905,25 +4545,230 @@ mod variant_tests {
         );
     }
 
-    /// `iceberg-rust` has no `variant` primitive type, so a table whose schema
-    /// declares one cannot be loaded at all, whatever the connector can decode.
-    ///
-    /// When a future `iceberg-rust` adds the type this assertion fails, which
-    /// is the signal to write the end-to-end test and update the connector
-    /// documentation.
+    /// `iceberg-rust` parses the `variant` type, so such a table loads.
+    /// Reading the column still fails with `FeatureUnsupported`.
     #[test]
-    fn iceberg_rust_still_lacks_the_variant_type() {
+    fn iceberg_rust_has_the_variant_type() {
         let variant_field = serde_json::json!({
             "id": 1,
             "name": "v",
             "required": false,
             "type": "variant",
         });
-        let error = serde_json::from_value::<iceberg::spec::NestedField>(variant_field)
-            .expect_err("iceberg-rust gained a `variant` type; see the doc comment");
+        let field = serde_json::from_value::<iceberg::spec::NestedField>(variant_field)
+            .expect("iceberg-rust should parse the `variant` type");
+        assert_eq!(
+            field.field_type.as_ref(),
+            &iceberg::spec::Type::Variant(iceberg::spec::VariantType)
+        );
+    }
+
+    /// A table with a VARIANT column opens but cannot be read, so the read must
+    /// fail instead of retrying until the pipeline is stopped.
+    #[test]
+    fn a_variant_read_error_is_permanent() {
+        let unsupported = || {
+            iceberg::Error::new(
+                iceberg::ErrorKind::FeatureUnsupported,
+                "Reading variant columns is not supported yet",
+            )
+        };
+        for typed_io in [true, false] {
+            let error = super::read_error(unsupported(), "read");
+            assert!(super::is_permanent_read_error(&error, typed_io));
+        }
+        // The snapshot path sees it wrapped by iceberg-datafusion, as text.
+        let wrapped =
+            super::datafusion_read_error(iceberg_datafusion::to_datafusion_error(unsupported()));
+        assert!(super::is_permanent_read_error(&wrapped, true), "{wrapped}");
+        // Wrapped again, as DataFusion does when a stream fails.
+        let wrapped = super::datafusion_read_error(datafusion::error::DataFusionError::External(
+            Box::new(iceberg_datafusion::to_datafusion_error(unsupported())),
+        ));
+        assert!(super::is_permanent_read_error(&wrapped, true), "{wrapped}");
+
+        let transient = || iceberg::Error::new(iceberg::ErrorKind::Unexpected, "connection reset");
+        assert!(!super::is_permanent_read_error(
+            &super::read_error(transient(), "read"),
+            true
+        ));
+        let wrapped =
+            super::datafusion_read_error(iceberg_datafusion::to_datafusion_error(transient()));
+        assert!(!super::is_permanent_read_error(&wrapped, true), "{wrapped}");
+    }
+
+    /// Error kinds in a file path, such as a partition value, do not make a
+    /// transient error permanent.
+    #[test]
+    fn error_text_does_not_make_an_error_permanent() {
+        let path = "s3://b/t/data/code=NotFound/kind=DataInvalid/FeatureUnsupported.parquet";
+        let timeout = opendal::Error::new(opendal::ErrorKind::Unexpected, "timeout")
+            .with_context("path", path)
+            .set_temporary();
+        let error = iceberg::Error::new(iceberg::ErrorKind::Unexpected, format!("read {path}"))
+            .with_source(timeout);
+        let error = super::read_error(error, format!("error reading data file '{path}'"));
+        assert!(error.to_string().contains("NotFound"), "{error}");
+        assert!(!super::is_permanent_read_error(&error, true), "{error}");
+
+        let wrapped = super::datafusion_read_error(iceberg_datafusion::to_datafusion_error(
+            iceberg::Error::new(iceberg::ErrorKind::Unexpected, path),
+        ));
+        assert!(!super::is_permanent_read_error(&wrapped, true), "{wrapped}");
+    }
+
+    /// A missing file on an object store stops the read on the first attempt.
+    #[tokio::test]
+    async fn a_missing_file_is_permanent() {
+        let path = format!(
+            "file://{}/feldera-missing-{}.parquet",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let opendal = iceberg::io::FileIOBuilder::new(super::storage_factory()).build();
+        let e = opendal.new_input(&path).unwrap().read().await.unwrap_err();
+        let error = super::read_error(e, format!("error reading data file '{path}'"));
+        assert!(super::is_permanent_read_error(&error, true), "{error}");
+    }
+
+    /// iceberg-rust's local reader reports every I/O error as invalid data, so a
+    /// local table retries it, as before.
+    #[tokio::test]
+    async fn a_local_read_error_is_not_permanent() {
+        use super::distributed_tests::{endpoint, Consumer};
+        let path = format!(
+            "{}/feldera-missing-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let e = iceberg::io::FileIO::new_with_fs()
+            .new_input(&path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap_err();
+        let error = super::read_error(e, format!("error reading '{path}'"));
+        assert!(super::is_permanent_read_error(&error, true), "{error}");
+        // Snapshot reads see only the kind, as iceberg-datafusion's label.
+        let invalid = iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "read");
+        let wrapped =
+            super::datafusion_read_error(iceberg_datafusion::to_datafusion_error(invalid));
+        assert!(super::is_permanent_read_error(&wrapped, true), "{wrapped}");
         assert!(
-            error.to_string().contains("variant"),
-            "unexpected error: {error}"
+            !super::is_permanent_read_error(&wrapped, false),
+            "{wrapped}"
+        );
+
+        let mut inner = endpoint(
+            serde_json::json!({"mode": "snapshot"}),
+            None,
+            None,
+            Consumer::default(),
+        );
+        assert!(!inner.is_permanent(&error), "{error}");
+        inner.config.metadata_location = Some("s3://b/t/metadata.json".to_string());
+        assert!(inner.is_permanent(&error), "{error}");
+        assert!(super::is_local_location("t/m.json") && super::is_local_location("file:///t"));
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct TypedRecord {
+        id: i64,
+        uuid: feldera_sqllib::Uuid,
+        ts: Option<feldera_sqllib::Timestamp>,
+        dec: feldera_sqllib::SqlDecimal<10, 2>,
+    }
+
+    deserialize_table_record!(TypedRecord["TypedRecord", Variant, 4] {
+        (id, "id", false, i64, |_| None),
+        (uuid, "uuid", false, feldera_sqllib::Uuid, |_| None),
+        (ts, "ts", false, Option<feldera_sqllib::Timestamp>, |_| Some(None)),
+        (dec, "dec", false, feldera_sqllib::SqlDecimal<10, 2>, |_| None)
+    });
+
+    /// What `parse_record_batch` does before it reads the records, on columns
+    /// in another order: a binary UUID, a nanosecond timestamp and a decimal
+    /// are read by position.
+    #[test]
+    fn iceberg_config_reads_ordered_columns_by_position() {
+        use datafusion::arrow::array::{
+            Decimal128Array, FixedSizeBinaryArray, TimestampNanosecondArray,
+        };
+        use datafusion::arrow::datatypes::TimeUnit;
+        use feldera_adapterlib::utils::arrow_layout::{has_positional_fields, order_columns};
+        use feldera_adapterlib::utils::arrow_timestamps::{
+            check_timestamp_columns, timestamps_to_micros,
+        };
+        use feldera_types::program_schema::{ColumnType, Field, SqlIdentifier};
+
+        let uuid: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "dec",
+                Arc::new(
+                    Decimal128Array::from(vec![12_345, -5])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ) as ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(1_704_103_200_000_001_999),
+                    None,
+                ])) as ArrayRef,
+            ),
+            (
+                "uuid",
+                Arc::new(FixedSizeBinaryArray::try_from_iter([uuid, uuid].iter()).unwrap())
+                    as ArrayRef,
+            ),
+            ("id", Arc::new(Int64Array::from(vec![1i64, 2])) as ArrayRef),
+        ])
+        .unwrap();
+        assert_eq!(
+            batch.schema().field(1).data_type(),
+            &ArrowDataType::Timestamp(TimeUnit::Nanosecond, None)
+        );
+
+        let field =
+            |name: &str, column_type| Field::new(SqlIdentifier::new(name, false), column_type);
+        let fields = [
+            field("id", ColumnType::bigint(false)),
+            field("uuid", ColumnType::uuid(false)),
+            field("ts", ColumnType::timestamp(true)),
+            field("dec", ColumnType::decimal(10, 2, false)),
+        ];
+        check_timestamp_columns(&fields, batch.schema_ref()).unwrap();
+        let batch = timestamps_to_micros(batch, &fields).unwrap();
+        let (batch, reason) = order_columns(batch, &fields);
+        assert_eq!(reason, None);
+        assert!(has_positional_fields(batch.schema_ref()));
+
+        let records = Vec::<TypedRecord>::deserialize_with_context(
+            serde_arrow::Deserializer::from_record_batch(&batch).unwrap(),
+            &iceberg_input_serde_config().with_positional_fields(true),
+        )
+        .unwrap();
+
+        assert_eq!(
+            records,
+            vec![
+                TypedRecord {
+                    id: 1,
+                    uuid: feldera_sqllib::Uuid::from_bytes(uuid),
+                    ts: Some(feldera_sqllib::Timestamp::from_microseconds(
+                        1_704_103_200_000_001
+                    )),
+                    dec: "123.45".parse().unwrap(),
+                },
+                TypedRecord {
+                    id: 2,
+                    uuid: feldera_sqllib::Uuid::from_bytes(uuid),
+                    ts: None,
+                    dec: "-0.05".parse().unwrap(),
+                },
+            ]
         );
     }
 
@@ -2940,5 +4785,453 @@ mod variant_tests {
             SqlSerdeConfig::default().variant_format,
             feldera_types::serde_with_context::serde_config::VariantFormat::JsonString
         ));
+    }
+}
+
+#[cfg(test)]
+mod distributed_tests {
+    // Connector metadata is deprecated used by `ArrowStream`
+    #![allow(deprecated)]
+
+    use super::{validate_distributed, IcebergInputEndpointInner, QueueEntry};
+    use anyhow::{Error as AnyError, Result as AnyResult};
+    use chrono::Utc;
+    use datafusion::arrow::array::{Int64Array, RecordBatch};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::SessionContext;
+    use feldera_adapterlib::catalog::ArrowStream;
+    use feldera_adapterlib::catalog::StagedBuffers;
+    use feldera_adapterlib::format::InputBuffer;
+    use feldera_adapterlib::format::{BufferSize, ParseError};
+    use feldera_adapterlib::transport::InputQueueEntry;
+    use feldera_adapterlib::transport::{DistributedInput, InputConsumer, Resume, Watermark};
+    use feldera_adapterlib::{ConnectorMetadata, PipelineState};
+    use feldera_types::adapter_stats::ConnectorHealth;
+    use feldera_types::config::{FtModel, PipelineConfig};
+    use feldera_types::coordination::{Completion, InputDistribution, InputShard};
+    use serde_json::{json, Value as JsonValue};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::watch::channel;
+
+    /// Records the transactions that a connector starts and commits.
+    #[derive(Clone, Default)]
+    pub(super) struct Consumer {
+        /// The description of each unhealthy report.
+        pub(super) unhealthy: Arc<Mutex<Vec<String>>>,
+
+        /// For each transaction started, whether every host starts it.
+        started: Arc<Mutex<Vec<bool>>>,
+
+        /// The number of transactions committed.
+        committed: Arc<Mutex<usize>>,
+
+        /// Act like a multihost pipeline with no transaction open, so that a
+        /// connector that requests a transaction waits for it.
+        multihost: bool,
+    }
+
+    impl InputConsumer for Consumer {
+        fn max_batch_size(&self) -> usize {
+            1000
+        }
+        fn pipeline_fault_tolerance(&self) -> Option<FtModel> {
+            None
+        }
+        fn parse_errors(&self, _errors: Vec<ParseError>) {}
+        fn buffered(&self, _amt: BufferSize) {}
+        fn replayed(&self, _amt: BufferSize, _hash: u64) {}
+        fn extended(&self, _amt: BufferSize, _resume: Option<Resume>, _watermarks: Vec<Watermark>) {
+        }
+        fn eoi(&self) {}
+        fn request_step(&self) {}
+        fn start_transaction(&self, _label: Option<&str>) {
+            self.started.lock().unwrap().push(false);
+        }
+        fn start_transaction_on_all_hosts(&self, _label: Option<&str>) {
+            self.started.lock().unwrap().push(true);
+        }
+        fn commit_transaction(&self) {
+            *self.committed.lock().unwrap() += 1;
+        }
+        fn open_transaction(&self) -> Option<Option<i64>> {
+            self.multihost.then_some(None)
+        }
+        fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
+            None
+        }
+        fn error(&self, _fatal: bool, _error: AnyError, _tag: Option<&'static str>) {}
+        fn update_connector_health(&self, health: ConnectorHealth) {
+            if let Some(description) = health.description {
+                self.unhealthy.lock().unwrap().push(description);
+            }
+        }
+    }
+
+    /// Host `host` of 3, whose home host is 1.
+    fn shard(host: usize) -> InputShard {
+        InputShard::new(host, 3, InputDistribution { home: 1 }).unwrap()
+    }
+
+    pub(super) fn endpoint(
+        config: JsonValue,
+        shard: Option<InputShard>,
+        choice: Option<JsonValue>,
+        consumer: Consumer,
+    ) -> IcebergInputEndpointInner {
+        let mut config = config;
+        config["metadata_location"] = json!("/tmp/metadata.json");
+        IcebergInputEndpointInner::new(
+            "t.iceberg_in",
+            serde_json::from_value(config).unwrap(),
+            &serde_json::from_str::<PipelineConfig>("{}").unwrap(),
+            Arc::new(RuntimeEnv::default()),
+            Box::new(consumer),
+            shard.map(|shard| DistributedInput { shard, choice }),
+        )
+    }
+
+    fn endpoint_in_mode(mode: &str, shard: Option<InputShard>) -> IcebergInputEndpointInner {
+        endpoint(json!({"mode": mode}), shard, None, Consumer::default())
+    }
+
+    /// A distributed connector rejects the settings that it cannot honor.
+    #[test]
+    fn distributed_rejects_unsupported_settings() {
+        let validate = |config: JsonValue| {
+            let mut config = config;
+            config["metadata_location"] = json!("/tmp/metadata.json");
+            validate_distributed(&serde_json::from_value(config).unwrap())
+        };
+        for config in [
+            json!({"mode": "snapshot"}),
+            json!({"mode": "follow"}),
+            json!({"mode": "snapshot_and_follow", "transaction_mode": "snapshot"}),
+            json!({"mode": "snapshot", "timestamp_column": "ts"}),
+        ] {
+            assert!(validate(config.clone()).is_ok(), "{config}");
+        }
+        for config in [
+            json!({"mode": "snapshot_and_follow"}),
+            json!({"mode": "snapshot", "timestamp_column": "ts", "transaction_mode": "snapshot"}),
+        ] {
+            assert!(validate(config.clone()).is_err(), "{config}");
+        }
+    }
+
+    /// Only the home host of a distributed connector follows the table.
+    #[test]
+    fn home_host_follows() {
+        let follows = |mode, shard| endpoint_in_mode(mode, shard).follows();
+        assert!(follows("follow", None));
+        assert!(follows("snapshot_and_follow", None));
+        assert!(follows("snapshot_and_follow", Some(shard(1))));
+        assert!(follows("follow", Some(shard(1))));
+        assert!(!follows("snapshot_and_follow", Some(shard(0))));
+        assert!(!follows("follow", Some(shard(2))));
+        assert!(!follows("snapshot", None));
+        assert!(!follows("snapshot", Some(shard(1))));
+    }
+
+    /// Hosts other than host 0 read the snapshot that host 0 chose.
+    #[test]
+    fn followers_read_the_chosen_snapshot() {
+        let chosen = |shard, choice| {
+            endpoint(
+                json!({"mode": "snapshot"}),
+                shard,
+                choice,
+                Consumer::default(),
+            )
+            .chosen_snapshot_id()
+        };
+        assert_eq!(chosen(None, None).unwrap(), None);
+        assert_eq!(chosen(Some(shard(0)), None).unwrap(), None);
+        assert_eq!(
+            chosen(Some(shard(2)), Some(json!(7))).unwrap(),
+            Some(Some(7))
+        );
+        // Snapshot IDs use all 64 bits, beyond what a JSON double holds.
+        let big = 6_917_529_027_641_081_857_i64;
+        assert_eq!(
+            chosen(Some(shard(2)), Some(JsonValue::from(Some(big)))).unwrap(),
+            Some(Some(big))
+        );
+        // Host 0's table had no snapshot.
+        assert_eq!(
+            chosen(Some(shard(2)), Some(JsonValue::Null)).unwrap(),
+            Some(None)
+        );
+        assert!(chosen(Some(shard(2)), None).is_err());
+        assert!(chosen(Some(shard(2)), Some(json!("seven"))).is_err());
+    }
+
+    /// Runs `future` to completion.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// A distributed connector that starts fresh and reads its snapshot in a
+    /// transaction requests the transaction once it runs, before it reads, as
+    /// one that every host requests, and the snapshot query reuses its label.
+    #[test]
+    fn distributed_snapshot_transaction_starts_early() {
+        let consumer = Consumer::default();
+        let distributed = endpoint(
+            json!({"mode": "snapshot", "transaction_mode": "snapshot"}),
+            Some(shard(2)),
+            Some(json!(7)),
+            consumer.clone(),
+        );
+
+        // A paused connector does not request the transaction.  Once it runs,
+        // it does.
+        let (sender, mut receiver) = channel(PipelineState::Paused);
+        block_on(async {
+            let request = distributed.start_distributed_snapshot_transaction(true, &mut receiver);
+            let mut request = std::pin::pin!(request);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), request.as_mut())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(distributed.queue.len(), 0);
+            sender.send_replace(PipelineState::Running);
+            request.await;
+        });
+        assert_eq!(distributed.queue.len(), 1);
+        distributed.queue.flush_with_aux();
+        assert_eq!(*consumer.started.lock().unwrap(), [true]);
+        let label = Some(Some("snapshot-0".to_string()));
+        assert_eq!(distributed.snapshot_transaction_label(), label);
+        // Only the first snapshot query reuses it.
+        assert_eq!(
+            distributed.snapshot_transaction_label(),
+            Some(Some("snapshot-1".to_string()))
+        );
+
+        // A connector that is not distributed, does not use transactions,
+        // does not read a snapshot, or resumes, does not request one early.
+        for (config, shard, fresh) in [
+            (
+                json!({"mode": "snapshot", "transaction_mode": "none"}),
+                Some(shard(2)),
+                true,
+            ),
+            (
+                json!({"mode": "snapshot", "transaction_mode": "snapshot"}),
+                None,
+                true,
+            ),
+            (
+                json!({"mode": "follow", "transaction_mode": "always"}),
+                Some(shard(1)),
+                true,
+            ),
+            (
+                json!({"mode": "snapshot", "transaction_mode": "snapshot"}),
+                Some(shard(2)),
+                false,
+            ),
+        ] {
+            let endpoint = endpoint(config.clone(), shard, Some(json!(7)), Consumer::default());
+            let (_sender, mut receiver) = channel(PipelineState::Running);
+            block_on(endpoint.start_distributed_snapshot_transaction(fresh, &mut receiver));
+            assert_eq!(endpoint.queue.len(), 0, "{config} {shard:?} {fresh}");
+        }
+    }
+
+    /// A host that has not started its share of the snapshot joins the
+    /// transaction that every host joins, even if a checkpoint pinned its
+    /// snapshot while it waited to run.  It records that it started, also
+    /// across a flush that the transaction holds back.  A host that started
+    /// its share, or follows the table, does not join it.
+    #[test]
+    fn snapshot_share_joins_all_hosts_transaction_only_if_unstarted() {
+        let pinned = super::IcebergResumeInfo {
+            snapshot_id: Some(7),
+            ..super::IcebergResumeInfo::initial()
+        };
+        for (status, joins) in [
+            (super::IcebergResumeInfo::initial(), true),
+            (pinned.clone(), true),
+            (
+                super::IcebergResumeInfo {
+                    snapshot_started: true,
+                    ..pinned.clone()
+                },
+                false,
+            ),
+            (super::IcebergResumeInfo::follow(7), false),
+        ] {
+            let consumer = Consumer {
+                multihost: true,
+                ..Consumer::default()
+            };
+            let endpoint = endpoint(
+                json!({"mode": "snapshot", "transaction_mode": "snapshot"}),
+                Some(shard(2)),
+                Some(json!(7)),
+                consumer.clone(),
+            );
+            *endpoint.last_resume_status.lock().unwrap() = Some(status.clone());
+            *endpoint.last_checkpointable_status.lock().unwrap() = status.clone();
+            assert_eq!(endpoint.snapshot_unstarted(), joins, "{status:?}");
+            if !joins {
+                continue;
+            }
+
+            let (_sender, mut receiver) = channel(PipelineState::Running);
+            block_on(endpoint.start_distributed_snapshot_transaction(true, &mut receiver));
+            // The flush makes the request, but the pipeline has not counted
+            // this host in, so it holds the snapshot back.
+            endpoint.queue(false);
+            assert_eq!(consumer.started.lock().unwrap().as_slice(), [true]);
+            assert_eq!(endpoint.queue.len(), 1);
+            assert!(
+                endpoint
+                    .last_checkpointable_status
+                    .lock()
+                    .unwrap()
+                    .snapshot_started
+            );
+        }
+    }
+
+    /// An [ArrowStream] for a read that fails before it yields any records.
+    struct NoRecords;
+
+    impl InputBuffer for NoRecords {
+        fn flush(&mut self) -> AnyResult<()> {
+            Ok(())
+        }
+        fn len(&self) -> BufferSize {
+            BufferSize::empty()
+        }
+        fn hash(&self, _hasher: &mut dyn std::hash::Hasher) {}
+        fn take_some(&mut self, _n: usize) -> Option<Box<dyn InputBuffer>> {
+            None
+        }
+    }
+
+    impl ArrowStream for NoRecords {
+        fn insert(
+            &mut self,
+            _data: &RecordBatch,
+            _metadata: &Option<ConnectorMetadata>,
+        ) -> AnyResult<()> {
+            unreachable!()
+        }
+        fn delete(
+            &mut self,
+            _data: &RecordBatch,
+            _metadata: &Option<ConnectorMetadata>,
+        ) -> AnyResult<()> {
+            unreachable!()
+        }
+        fn insert_with_polarities(
+            &mut self,
+            _data: &RecordBatch,
+            _polarities: &[bool],
+            _metadata: &Option<ConnectorMetadata>,
+        ) -> AnyResult<()> {
+            unreachable!()
+        }
+        fn fork(&self) -> Box<dyn ArrowStream> {
+            Box::new(NoRecords)
+        }
+        fn stage(&self, _buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            unreachable!()
+        }
+    }
+
+    /// A table can change its schema after the startup check. A batch whose
+    /// `TIMESTAMP` column became an integer is an error, not microseconds.
+    #[test]
+    fn a_batch_with_an_integer_timestamp_column_is_rejected() {
+        use feldera_types::program_schema::{ColumnType, Field as SqlField, SqlIdentifier};
+
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1_704_103_200_000]))],
+        )
+        .unwrap();
+        let fields = [SqlField::new(
+            SqlIdentifier::new("ts", false),
+            ColumnType::timestamp(true),
+        )];
+
+        // `NoRecords` panics if the batch reaches it.
+        let (buffer, errors) =
+            IcebergInputEndpointInner::parse_record_batch(batch, true, &fields, &mut NoRecords);
+
+        assert!(buffer.is_none());
+        assert_eq!(errors.len(), 1);
+        let error = format!("{:?}", errors[0]);
+        assert!(error.contains("has SQL type TIMESTAMP"), "{error}");
+    }
+
+    /// A read error in a distributed snapshot keeps the snapshot's
+    /// transaction open, so that the retry reads into the same transaction.
+    /// Without distribution, the error commits the transaction.
+    #[test]
+    fn distributed_snapshot_error_keeps_transaction_open() {
+        for (shard, commits) in [(Some(shard(2)), 0), (None, 1)] {
+            let consumer = Consumer::default();
+            let endpoint = endpoint(
+                json!({"mode": "snapshot", "transaction_mode": "snapshot", "max_retries": 0}),
+                shard,
+                Some(json!(7)),
+                consumer.clone(),
+            );
+
+            // The snapshot's first records start its transaction.
+            let transaction = Some(Some("snapshot-0".to_string()));
+            endpoint.queue.push_entry(
+                InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None))
+                    .with_start_transaction(transaction.clone()),
+                Vec::new(),
+            );
+            endpoint.queue.flush_with_aux();
+            assert_eq!(consumer.started.lock().unwrap().len(), 1);
+
+            block_on(async {
+                // Dividing by zero fails while the query runs, after planning.
+                let ctx = SessionContext::new();
+                let zero = RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+                    vec![Arc::new(Int64Array::from(vec![0]))],
+                )
+                .unwrap();
+                ctx.register_table(
+                    "zero",
+                    Arc::new(MemTable::try_new(zero.schema(), vec![vec![zero]]).unwrap()),
+                )
+                .unwrap();
+                let dataframe = ctx.sql("select 10 / id as id from zero").await.unwrap();
+                let (_sender, mut receiver) = channel(PipelineState::Running);
+                // The worker task, which this test does not start, sets the columns.
+                let _ = endpoint.sql_fields.set(Arc::new(Vec::new()));
+                assert!(endpoint
+                    .execute_df(
+                        dataframe,
+                        true,
+                        "snapshot",
+                        transaction,
+                        &mut NoRecords,
+                        &mut receiver,
+                    )
+                    .await
+                    .is_err());
+            });
+            endpoint.queue.flush_with_aux();
+            assert_eq!(*consumer.committed.lock().unwrap(), commits, "{shard:?}");
+        }
     }
 }

@@ -1,6 +1,7 @@
 use crate::errors::journal::ControllerError;
 use anyhow::{Error as AnyError, anyhow};
 use arrow::array::Array;
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use datafusion::common::ScalarValue;
 use datafusion::common::arrow::array::{AsArray, RecordBatch};
 use datafusion::execution::SessionStateBuilder;
@@ -15,6 +16,7 @@ use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::Token;
 use feldera_types::config::PipelineConfig;
 use feldera_types::constants::DATAFUSION_TEMP_DIR;
+use feldera_types::coordination::OrderKey;
 use feldera_types::program_schema::{ColumnType, Field, Relation, SqlType};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -114,10 +116,16 @@ fn sort_partitions(target_partitions: usize, partition_floor: usize) -> usize {
 ///
 /// `AdHocQueryExecution` reports one partition per reader in the snapshot,
 /// and the snapshot holds one batch per *local* DBSP worker
-/// (`OutputHandle::take_from_all` walks the local mailboxes). `workers`
+/// (`SnapshotReaders::partitions` holds one reader per local worker). `workers`
 /// counts the workers on every host, while the memory pool is per host, so
 /// the local share is what a sort here actually runs.
 fn adhoc_partition_floor(pipeline_config: &PipelineConfig) -> usize {
+    local_workers(pipeline_config)
+}
+
+/// The DBSP workers on this host. `workers` counts the workers on every host
+/// of a multihost pipeline, which divides them evenly among its hosts.
+fn local_workers(pipeline_config: &PipelineConfig) -> usize {
     let workers = pipeline_config.global.workers as usize;
     workers.div_ceil(pipeline_config.global.hosts.max(1))
 }
@@ -135,9 +143,9 @@ pub fn create_runtime_env(
     pipeline_config: &PipelineConfig,
 ) -> Result<Arc<RuntimeEnv>, ControllerError> {
     let mut builder = RuntimeEnvBuilder::new();
-    if let Some(datafusion_memory_mb) = pipeline_config.global.resolved_datafusion_memory_mb() {
-        let memory_bytes_max = datafusion_memory_mb * 1_000_000;
-        builder = builder.with_memory_pool(Arc::new(FairSpillPool::new(memory_bytes_max as usize)));
+    if let Some(datafusion_memory) = pipeline_config.global.resolved_datafusion_memory() {
+        builder =
+            builder.with_memory_pool(Arc::new(FairSpillPool::new(datafusion_memory.as_usize())));
     }
     if let Some(storage) = &pipeline_config.storage_config {
         let path = PathBuf::from(storage.path.clone()).join(DATAFUSION_TEMP_DIR);
@@ -243,21 +251,28 @@ pub fn create_session_context(
     runtime_env: Arc<RuntimeEnv>,
 ) -> SessionContext {
     let floor = adhoc_partition_floor(pipeline_config);
-    create_session_context_inner(pipeline_config, runtime_env, floor, |cfg| cfg)
+    let target_partitions = pipeline_config
+        .global
+        .io_workers
+        .unwrap_or(pipeline_config.global.workers as u64);
+    create_session_context_inner(runtime_env, target_partitions, floor, |cfg| cfg)
 }
 
-/// `SessionContext` for a connector, with a hook to override individual
-/// datafusion settings (e.g. parquet decoding) before the context is built.
+/// `SessionContext` for a connector. `customize_config` can override
+/// individual datafusion settings (e.g. parquet decoding) before the context
+/// is built.
 ///
-/// Sorts are budgeted for `target_partitions`, which bounds every scan
-/// DataFusion plans. Unlike [`create_session_context`] there is no worker
-/// floor: a connector session queries external tables, never the ad-hoc
-/// snapshot, so the DBSP worker count does not bound its parallelism.
+/// Sets DataFusion's `target_partitions` (how many partitions a scan splits
+/// into) to `io_workers` (if that is set), or else to the DBSP workers on this
+/// host, before it calls `customize_config`. Each host of a multihost pipeline
+/// runs its own connectors, so sizing their scans for the workers on every
+/// host would multiply their concurrent reads, and the memory those hold, by
+/// the number of hosts.
 ///
-/// The hook may raise or lower `target_partitions`. `sort_spill_reservation_bytes`
-/// and `repartition_sorts` are derived from whatever partition count the hook
-/// settles on and applied afterwards, so a hook that sets either of those two
-/// options does not take effect.
+/// `customize_config` may raise or lower `target_partitions`. Afterward, the
+/// sort settings `sort_spill_reservation_bytes` and `repartition_sorts` are
+/// calculated from the final `target_partitions`, so if `customize_config`
+/// sets either of them, it has no effect.
 pub fn create_session_context_with<F>(
     pipeline_config: &PipelineConfig,
     runtime_env: Arc<RuntimeEnv>,
@@ -266,28 +281,28 @@ pub fn create_session_context_with<F>(
 where
     F: FnOnce(SessionConfig) -> SessionConfig,
 {
-    create_session_context_inner(pipeline_config, runtime_env, 0, customize_config)
+    let target_partitions = pipeline_config
+        .global
+        .io_workers
+        .unwrap_or(local_workers(pipeline_config) as u64);
+    create_session_context_inner(runtime_env, target_partitions, 0, customize_config)
 }
 
 fn create_session_context_inner<F>(
-    pipeline_config: &PipelineConfig,
     runtime_env: Arc<RuntimeEnv>,
+    target_partitions: u64,
     partition_floor: usize,
     customize_config: F,
 ) -> SessionContext
 where
     F: FnOnce(SessionConfig) -> SessionConfig,
 {
-    let workers = pipeline_config
-        .global
-        .io_workers
-        .unwrap_or(pipeline_config.global.workers as u64);
     let session_config = SessionConfig::new()
-        .with_target_partitions(workers as usize)
+        .with_target_partitions(target_partitions as usize)
         .with_sort_in_place_threshold_bytes(SORT_IN_PLACE_THRESHOLD_BYTES)
         .set(
             "datafusion.execution.planning_concurrency",
-            &ScalarValue::UInt64(Some(workers)),
+            &ScalarValue::UInt64(Some(target_partitions)),
         );
     let session_config = customize_config(session_config);
 
@@ -298,7 +313,7 @@ where
         info!(
             "DataFusion memory pool is {} MB across {partitions} sort partitions, too little to \
              sort them in parallel; sorts will coalesce their input first. This is slower but \
-             lets a sort use the whole pool. Increase 'datafusion_memory_mb' or reduce 'workers' \
+             lets a sort use the whole pool. Increase 'datafusion_memory' or reduce 'workers' \
              to sort in parallel again.",
             pool_bytes.unwrap_or(0) / 1_000_000,
         );
@@ -498,6 +513,102 @@ pub fn timestamp_to_sql_expression(column_type: &ColumnType, expr: &str) -> Stri
     }
 }
 
+/// Returns the ordering key (see `feldera_types::coordination::OrderKey`) of
+/// `raw`, a value of `timestamp_column` that DataFusion cast to a string, such
+/// as the end of a range of an ordered snapshot read.
+///
+/// A `TIMESTAMP` maps to microseconds since the epoch, a `DATE` to days since
+/// the epoch, and an integer to its value, so that the keys of values of one
+/// type are in the same order as the values.  A `TIMESTAMP` with a time zone,
+/// as DataFusion casts a time-zone-aware value, such as the minimum that the
+/// statistics of a table give, maps as its time in UTC.  One without, as the
+/// sum of a timestamp and an interval gives, is already in UTC.
+pub fn timestamp_order_key(timestamp_column: &Field, raw: &str) -> Result<OrderKey, AnyError> {
+    // DataFusion produced `raw` from the column, so this is a bug, not a
+    // problem with the user's data or configuration.
+    let error = || {
+        anyhow!(
+            "cannot read '{raw}' as a value of timestamp column '{}' of type {}, to synchronize the hosts of a distributed connector (this is a bug, please report it to Feldera)",
+            timestamp_column.name,
+            serde_json::to_string(&timestamp_column.columntype).unwrap()
+        )
+    };
+    match timestamp_column.columntype.typ {
+        SqlType::Timestamp => {
+            let timestamp = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+                .into_iter()
+                .find_map(|format| NaiveDateTime::parse_from_str(raw, format).ok())
+                .map(|timestamp| timestamp.and_utc())
+                .or_else(|| {
+                    DateTime::parse_from_rfc3339(raw)
+                        .ok()
+                        .map(|timestamp| timestamp.to_utc())
+                })
+                .ok_or_else(error)?;
+            Ok(OrderKey::from_i64(timestamp.timestamp_micros()))
+        }
+        SqlType::Date => {
+            let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| error())?;
+            let days = date.signed_duration_since(NaiveDate::default()).num_days();
+            Ok(OrderKey::from_i64(days))
+        }
+        SqlType::UTinyInt | SqlType::USmallInt | SqlType::UInt | SqlType::UBigInt => {
+            Ok(OrderKey::U64(raw.parse().map_err(|_| error())?))
+        }
+        _ => Ok(OrderKey::from_i64(raw.parse().map_err(|_| error())?)),
+    }
+}
+
+/// Returns the length, in milliseconds, of `lateness`, the `LATENESS` of a
+/// `TIMESTAMP` or `DATE` column as the program schema gives it, such as
+/// `INTERVAL '1' HOUR`.
+///
+/// DataFusion evaluates the expression, on a thread of its own, so that this
+/// works whether or not the caller runs in an async runtime.
+///
+/// An interval in months or years has no one length, so this returns the
+/// shortest that the waterline can subtract.  It counts the months from
+/// 2097-02-01: a run of months that starts in February is no longer than any
+/// other run of as many months, and the next February 29 is in 2104, because
+/// 2100 is not a leap year.  No run of months goes longer without a leap day,
+/// so the run has as few leap days as any run of that length can have.
+pub fn lateness_millis(lateness: &str) -> Result<i64, AnyError> {
+    const BASE: &str = "timestamp '2097-02-01 00:00:00'";
+    evaluate_lateness(
+        lateness,
+        &format!(
+            "select cast((cast({BASE} + {lateness} as bigint) - cast({BASE} as bigint)) / 1000000 as string)"
+        ),
+    )
+}
+
+/// Returns the value of `lateness`, the `LATENESS` of an integer column as the
+/// program schema gives it, such as `60000`.  It is in the column's own units.
+pub fn integer_lateness(lateness: &str) -> Result<i64, AnyError> {
+    evaluate_lateness(
+        lateness,
+        &format!("select cast(cast(({lateness}) as bigint) as string)"),
+    )
+}
+
+/// Runs `query`, which evaluates `lateness` to an integer, on a thread of its
+/// own, so that this works whether or not the caller runs in an async
+/// runtime.
+fn evaluate_lateness(lateness: &str, query: &str) -> Result<i64, AnyError> {
+    let raw = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()?
+                    .block_on(execute_singleton_query(&SessionContext::new(), query))
+            })
+            .join()
+            .map_err(|_| anyhow!("evaluating LATENESS {lateness} panicked"))?
+    })?;
+    raw.parse()
+        .map_err(|_| anyhow!("cannot read '{raw}' as the value of LATENESS {lateness}"))
+}
+
 /// Check that the `timestamp` field has one of supported types.
 pub fn validate_timestamp_type(
     endpoint_name: &str,
@@ -586,11 +697,147 @@ pub async fn validate_timestamp_column(
 mod tests {
     use super::{
         columns_referenced_by_expression, columns_referenced_by_order_by, create_runtime_env,
-        create_session_context,
+        create_session_context, execute_singleton_query, timestamp_order_key,
+        timestamp_to_sql_expression,
     };
+    use datafusion::prelude::SessionContext;
+    use feldera_types::coordination::OrderKey;
+    use feldera_types::program_schema::{ColumnType, Field, SqlIdentifier};
+
+    fn ts_column(column_type: &ColumnType) -> Field {
+        Field::new(SqlIdentifier::new("ts", false), column_type.clone())
+    }
+
+    /// The ordering key of the end of a range, computed as an ordered snapshot
+    /// read computes it: `start + lateness`, cast to a string.
+    async fn range_end_key(column_type: &ColumnType, start: &str, lateness: &str) -> OrderKey {
+        let start = timestamp_to_sql_expression(column_type, start);
+        let raw = execute_singleton_query(
+            &SessionContext::new(),
+            &format!("select cast(({start} + {lateness}) as string)"),
+        )
+        .await
+        .unwrap();
+        timestamp_order_key(&ts_column(column_type), &raw).unwrap()
+    }
+
+    /// The length of a `LATENESS` is in milliseconds, for the interval forms
+    /// that the SQL compiler writes.  It works inside an async runtime too.
+    #[tokio::test]
+    async fn lateness_has_a_length_in_milliseconds() {
+        for (lateness, millis) in [
+            ("INTERVAL '1' HOUR", 3_600_000),
+            ("INTERVAL '10' SECOND", 10_000),
+            ("interval '10 days'", 864_000_000),
+            ("INTERVAL '1' MONTH", 28 * 86_400_000),
+            ("INTERVAL '1' YEAR", 365 * 86_400_000),
+        ] {
+            assert_eq!(
+                super::lateness_millis(lateness).unwrap(),
+                millis,
+                "{lateness}"
+            );
+        }
+        assert!(super::lateness_millis("not an interval").is_err());
+        assert_eq!(super::integer_lateness("60000").unwrap(), 60_000);
+        assert!(super::integer_lateness("INTERVAL '1' HOUR").is_err());
+    }
+
+    /// For intervals in months and years, the length is the shortest that
+    /// the interval can have anywhere in the calendar: the brute-force
+    /// minimum over every day from 1960 to 2120, which includes 2100, a year
+    /// that is not a leap year, counting both forward and backward, as the
+    /// waterline subtracts the interval from a timestamp.
+    #[tokio::test]
+    async fn lateness_in_months_is_the_shortest_length() {
+        use chrono::{Months, NaiveDate};
+
+        let days = |months: u32| {
+            let mut min = i64::MAX;
+            let mut date = NaiveDate::from_ymd_opt(1960, 1, 1).unwrap();
+            let end = NaiveDate::from_ymd_opt(2120, 1, 1).unwrap();
+            while date < end {
+                let forward = date.checked_add_months(Months::new(months)).unwrap();
+                let backward = date.checked_sub_months(Months::new(months)).unwrap();
+                min = min
+                    .min((forward - date).num_days())
+                    .min((date - backward).num_days());
+                date = date.succ_opt().unwrap();
+            }
+            min
+        };
+        for months in 1..=120 {
+            let expected = days(months) * 86_400_000;
+            assert_eq!(
+                super::lateness_millis(&format!("INTERVAL '{months}' MONTH")).unwrap(),
+                expected,
+                "{months} months"
+            );
+            if months % 12 == 0 {
+                assert_eq!(
+                    super::lateness_millis(&format!("INTERVAL '{}' YEAR", months / 12)).unwrap(),
+                    expected,
+                    "{} years",
+                    months / 12
+                );
+            }
+        }
+    }
+
+    /// Range ends map to keys that are the values in the documented units.
+    #[tokio::test]
+    async fn range_ends_have_order_keys() {
+        let timestamp = ColumnType::timestamp(false);
+        assert_eq!(
+            range_end_key(&timestamp, "2024-01-01 00:00:00", "interval '90 minutes'").await,
+            OrderKey::from_i64(1_704_072_600_000_000)
+        );
+        assert_eq!(
+            range_end_key(&timestamp, "1969-12-31 23:59:59.5", "interval '1 second'").await,
+            OrderKey::from_i64(500_000)
+        );
+        assert_eq!(
+            range_end_key(&ColumnType::date(false), "2024-01-01", "interval '2 days'").await,
+            OrderKey::from_i64(19_725)
+        );
+        assert_eq!(
+            range_end_key(&ColumnType::bigint(false), "-7", "3").await,
+            OrderKey::from_i64(-4)
+        );
+        assert_eq!(
+            timestamp_order_key(
+                &ts_column(&ColumnType::ubigint(false)),
+                "18446744073709551615"
+            )
+            .unwrap(),
+            OrderKey::U64(u64::MAX)
+        );
+        // A time-zone-aware value maps as its time in UTC, as the statistics of
+        // a table give the minimum of a `TIMESTAMP` column.
+        let key = |raw| timestamp_order_key(&ts_column(&timestamp), raw).unwrap();
+        let naive = key("2024-01-03 08:00:00");
+        assert_eq!(key("2024-01-03T08:00:00Z"), naive);
+        assert_eq!(key("2024-01-03T08:00:00.000Z"), naive);
+        assert_eq!(key("2024-01-03T10:00:00+02:00"), naive);
+        assert!(key("2024-01-03T08:00:00.001Z") > naive);
+        // The end of a range that starts at a time-zone-aware value is in UTC
+        // too, so that the keys of all ranges agree.
+        assert_eq!(
+            range_end_key(
+                &timestamp,
+                "2024-01-03T07:00:00+02:00",
+                "interval '3 hours'"
+            )
+            .await,
+            naive
+        );
+        let error = timestamp_order_key(&ts_column(&timestamp), "yesterday").unwrap_err();
+        assert!(error.to_string().contains("column 'ts'"), "{error}");
+    }
     use datafusion::execution::memory_pool::MemoryLimit;
     use feldera_types::config::{PipelineConfig, ResourceConfig, RuntimeConfig, StorageConfig};
     use feldera_types::constants::DATAFUSION_TEMP_DIR;
+    use feldera_types::size::ConfigSize;
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -683,7 +930,7 @@ mod tests {
         let cfg = pipeline_config(
             RuntimeConfig {
                 workers: 1,
-                max_rss_mb: Some(16_000),
+                max_rss: Some(ConfigSize::from_mb(16_000)),
                 ..Default::default()
             },
             Some(storage.path()),
@@ -710,11 +957,8 @@ mod tests {
 
         let env = create_runtime_env(&cfg).unwrap();
         // Anything other than `Finite(_)` proves no FairSpillPool was wired in.
-        match env.memory_pool.memory_limit() {
-            MemoryLimit::Finite(bytes) => {
-                panic!("expected an unbounded pool, got finite limit of {bytes} bytes");
-            }
-            _ => {}
+        if let MemoryLimit::Finite(bytes) = env.memory_pool.memory_limit() {
+            panic!("expected an unbounded pool, got finite limit of {bytes} bytes");
         }
     }
 
@@ -724,9 +968,9 @@ mod tests {
         let cfg = pipeline_config(
             RuntimeConfig {
                 workers: 1,
-                max_rss_mb: None,
+                max_rss: None,
                 resources: ResourceConfig {
-                    memory_mb_max: Some(16_000),
+                    memory_max: Some(ConfigSize::from_mb(16_000)),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -807,6 +1051,71 @@ mod tests {
         let env = create_runtime_env(&cfg).unwrap();
         let ctx = create_session_context(&cfg, env);
         assert_eq!(ctx.copied_config().target_partitions(), 12);
+    }
+
+    /// A connector on one host of a multihost pipeline scans with that host's
+    /// workers, not every host's. The ad-hoc engine is unchanged.
+    #[test]
+    fn connector_session_scans_with_local_workers() {
+        use super::create_session_context_with;
+        let storage = TempStorage::new("feldera-datafusion-connector-local-workers-test");
+        let cfg = pipeline_config(
+            RuntimeConfig {
+                workers: 32,
+                hosts: 4,
+                ..Default::default()
+            },
+            Some(storage.path()),
+        );
+        let env = create_runtime_env(&cfg).unwrap();
+        let ctx = create_session_context_with(&cfg, env.clone(), |c| c);
+        assert_eq!(ctx.copied_config().target_partitions(), 8);
+        assert_eq!(
+            create_session_context(&cfg, env)
+                .copied_config()
+                .target_partitions(),
+            32
+        );
+
+        let cfg = pipeline_config(
+            RuntimeConfig {
+                workers: 32,
+                hosts: 4,
+                io_workers: Some(12),
+                ..Default::default()
+            },
+            Some(storage.path()),
+        );
+        let env = create_runtime_env(&cfg).unwrap();
+        let ctx = create_session_context_with(&cfg, env, |c| c);
+        assert_eq!(ctx.copied_config().target_partitions(), 12);
+    }
+
+    /// Workers that do not divide evenly among the hosts round up, and a host
+    /// with fewer workers than hosts still scans with one.
+    /// `planning_concurrency` follows the same default.
+    #[test]
+    fn connector_session_rounds_local_workers_up() {
+        use super::create_session_context_with;
+        let storage = TempStorage::new("feldera-datafusion-connector-local-workers-round-test");
+        for (workers, hosts, expected) in [(10, 4, 3), (2, 4, 1), (8, 1, 8)] {
+            let cfg = pipeline_config(
+                RuntimeConfig {
+                    workers,
+                    hosts,
+                    ..Default::default()
+                },
+                Some(storage.path()),
+            );
+            let env = create_runtime_env(&cfg).unwrap();
+            let config = create_session_context_with(&cfg, env, |c| c).copied_config();
+            assert_eq!(config.target_partitions(), expected, "{workers}/{hosts}");
+            assert_eq!(
+                config.options().execution.planning_concurrency,
+                expected,
+                "{workers}/{hosts}"
+            );
+        }
     }
 
     #[test]
@@ -1033,8 +1342,8 @@ mod tests {
                     workers: case.workers,
                     hosts: case.hosts,
                     io_workers: case.io_workers,
-                    datafusion_memory_mb: Some(case.pool_mb),
-                    max_rss_mb: Some(64_000),
+                    datafusion_memory: Some(ConfigSize::from_mb(case.pool_mb)),
+                    max_rss: Some(ConfigSize::from_mb(64_000)),
                     ..Default::default()
                 },
                 Some(storage.path()),
@@ -1089,8 +1398,8 @@ mod tests {
                 workers: WORKERS as u16,
                 // Below one 64 MiB reservation, so the first partition used
                 // to fail before comparing a row.
-                datafusion_memory_mb: Some(12),
-                max_rss_mb: Some(16_000),
+                datafusion_memory: Some(ConfigSize::from_mb(12)),
+                max_rss: Some(ConfigSize::from_mb(16_000)),
                 ..Default::default()
             },
             Some(storage.path()),

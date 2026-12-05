@@ -8,6 +8,7 @@ import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 import org.junit.Assert;
+import org.junit.Ignore;
 import org.junit.Test;
 
 import java.io.File;
@@ -24,6 +25,7 @@ import java.util.List;
 /** Some tests that use the profiling API to measure perf at runtime */
 public class ProfilingTests extends StreamingTestBase {
     Long[] measure(String program, String main) throws IOException, InterruptedException, SQLException {
+        BaseSQLTests.assumeRustBackend();
         File script = createInputScript(program);
         CompilerMessages messages = CompilerMain.execute(
                 "-o", BaseSQLTests.TEST_FILE_PATH, "--handles", "-i",
@@ -281,7 +283,8 @@ public class ProfilingTests extends StreamingTestBase {
     void profile(String sql, String main) throws SQLException, IOException, InterruptedException {
         if (BaseSQLTests.skipRust)
             return;
-        Long[] p0 = this.measure(stripLateness(sql), main);
+        // Without LATENESS the state is unbounded by design
+        Long[] p0 = this.measure("SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON;\n" + stripLateness(sql), main);
         Long[] p1 = this.measure(sql, main);
         // Memory consumption of program without lateness is expected to be higher
         // (because it cannot discard old data).
@@ -294,6 +297,408 @@ public class ProfilingTests extends StreamingTestBase {
         // No late records
         Assert.assertEquals(0L, (long)p0[2]);
         Assert.assertEquals(0L, (long)p1[2]);
+    }
+
+    /** Issue 7086: the state of a deduplicated CDC stream stops growing once the
+     * deduplication window is full. */
+    @Test
+    public void profileDeduplication() throws IOException, InterruptedException, SQLException {
+        if (BaseSQLTests.skipRust)
+            return;
+        // The database records a change every second.  The connector sends one change in
+        // ten a second time, one hour after the first copy.  The one day lateness of
+        // recorded_at keeps 86400 changes live, so both measurements see a full window.
+        String main = """
+                #![allow(unused_imports)]
+
+                use dbsp::{
+                    circuit::{CircuitConfig, metrics::TOTAL_LATE_RECORDS},
+                    utils::{Tup2, Tup3, Tup6},
+                    zset,
+                };
+                use feldera_sqllib::{
+                    append_to_collection_handle, read_output_spine,
+                    decimal::SqlDecimal, string::SqlString, Timestamp,
+                };
+
+                use std::fs::File;
+                use std::io::Write;
+                use std::sync::atomic::Ordering;
+                use std::time::Duration;
+                use temp::circuit;
+
+                const CHANGES: i64 = 300000;
+                // The state is measured here and at the end of the stream
+                const HALF: i64 = CHANGES / 2;
+                const MILLISECONDS_PER_SECOND: i64 = 1000;
+                const SECONDS_PER_HOUR: i64 = 3600;
+                // One change in REPEAT_FRACTION arrives a second time
+                const REPEAT_FRACTION: i64 = 10;
+                // Milliseconds of the first change
+                const START_MS: i64 = 1788858000000;
+
+                type OrderRow =
+                    Tup3<Option<SqlString>, Option<SqlDecimal<12, 2>>, Option<SqlString>>;
+                type Row = Tup6<Option<OrderRow>, Option<OrderRow>,
+                    Option<Tup2<Option<Timestamp>, Option<i64>>>,
+                    Option<SqlString>, Option<Timestamp>, Option<i64>>;
+
+                /// A message about change `change`, processed while change `now` is recorded.
+                fn message(change: i64, now: i64) -> Row {
+                    let recorded =
+                        Timestamp::from_milliseconds(START_MS + change * MILLISECONDS_PER_SECOND);
+                    let processed =
+                        Timestamp::from_milliseconds(START_MS + now * MILLISECONDS_PER_SECOND);
+                    let text = |s: String| Some(SqlString::from_ref(s.as_str()));
+                    Tup6::new(
+                        // An insert carries no before values
+                        None,
+                        Some(Tup3::new(
+                            text(format!("order-{change:012}")),
+                            SqlDecimal::<12, 2>::new((change % 1000000) as i128, 2),
+                            text("approved".to_string()))),
+                        Some(Tup2::new(Some(recorded), Some(change))),
+                        text("c".to_string()),
+                        Some(processed),
+                        Some(now))
+                }
+
+                #[test]
+                pub fn test() {
+                    let (mut circuit, streams) = circuit(
+                        CircuitConfig::with_workers(3)).expect("could not build circuit");
+                    let mut half: u64 = 0;
+                    // The database records one change every second, so the loop index
+                    // counts both changes and seconds.  A second copy of a change arrives
+                    // one hour after the first copy.
+                    for i in 0..CHANGES {
+                        let batch = if i >= SECONDS_PER_HOUR && i % REPEAT_FRACTION == 0 {
+                            zset!(message(i, i) => 1, message(i - SECONDS_PER_HOUR, i) => 1)
+                        } else {
+                            zset!(message(i, i) => 1)
+                        };
+                        append_to_collection_handle(&batch, &streams.0);
+                        if i % 100 == 99 {
+                            let _ = circuit.transaction().expect("could not run circuit");
+                            let _ = &read_output_spine(&streams.1);
+                        }
+                        if i == HALF - 1 {
+                            half = state(&mut circuit);
+                        }
+                    }
+                    let full = state(&mut circuit);
+                    let late = TOTAL_LATE_RECORDS.load(Ordering::Relaxed);
+                    let data = format!("{},{},{}\n", half, full, late);
+                    let mut file = File::create("mem.txt").expect("Could not create file");
+                    file.write_all(data.as_bytes()).expect("Could not write data");
+                }
+
+                /// The size of the circuit state, in bytes.
+                fn state(circuit: &mut dbsp::DBSPHandle) -> u64 {
+                    circuit.start_compaction().expect("could not start compaction");
+                    circuit.wait_for_compaction(Duration::from_secs(600))
+                        .expect("compaction did not converge");
+                    let profile = circuit.retrieve_profile().expect("could not get profile");
+                    profile.total_used_bytes().unwrap().bytes as u64
+                }""";
+        // The three numbers are the bytes at half the stream, the bytes at the end, and
+        // the late messages.
+        Long[] measured = this.measure(DeduplicationIncrementalTests.DEDUP, main);
+        // The window holds the same changes at both points, so the two sizes agree to
+        // within the noise of the spine layout.
+        if (measured[1] > 1.05 * measured[0]) {
+            System.err.println("State after half the stream and after all of it:");
+            System.err.println(Arrays.toString(measured));
+            Assert.fail("Deduplication state grew with the stream");
+        }
+        // Every message is inside both lateness windows.
+        Assert.assertEquals(0L, (long) measured[2]);
+    }
+
+    /** A linear aggregate grouped by a column with LATENESS keeps in its input trace only the
+     * groups at or above the waterline. */
+    @Test
+    public void profileLinearAggregateRetainKeys() throws IOException, InterruptedException, SQLException {
+        if (BaseSQLTests.skipRust)
+            return;
+        String sql = """
+                CREATE TABLE events (
+                    event_time TIMESTAMP NOT NULL LATENESS INTERVAL 5 MINUTES,
+                    id BIGINT NOT NULL,
+                    amount BIGINT NOT NULL
+                );
+                CREATE VIEW event_totals AS
+                SELECT event_time, id, COUNT(*) AS row_count, SUM(amount) AS amount_sum
+                FROM events
+                GROUP BY event_time, id;""";
+        // One batch per second with a row for each id: a new group for every (second, id).  The
+        // five minute LATENESS keeps 300 batches of groups live, 15,000 of 100,000.  A trace drops
+        // the groups below the waterline when it merges their batch, so after a compaction a few
+        // batches of them remain, a small share of the live groups.
+        String main = """
+                #![allow(unused_imports)]
+
+                use dbsp::{
+                    circuit::{CircuitConfig, metrics::TOTAL_LATE_RECORDS},
+                    utils::Tup3,
+                    zset,
+                };
+                use feldera_sqllib::{append_to_collection_handle, read_output_spine, Timestamp};
+
+                use std::fs::File;
+                use std::io::Write;
+                use std::sync::atomic::Ordering;
+                use std::time::Duration;
+                use temp::circuit;
+
+                const BATCHES: i64 = 2000;
+                // The state is measured here and at the end of the stream
+                const HALF: i64 = BATCHES / 2;
+                const IDS: i64 = 50;
+                const MS_PER_BATCH: i64 = 1000;
+                // Milliseconds of the first batch
+                const START_MS: i64 = 1788858000000;
+
+                #[test]
+                pub fn test() {
+                    let (mut circuit, streams) = circuit(
+                        CircuitConfig::with_workers(3)).expect("could not build circuit");
+                    let mut half: u64 = 0;
+                    for batch in 0..BATCHES {
+                        let event_time = Timestamp::from_milliseconds(START_MS + batch * MS_PER_BATCH);
+                        for id in 0..IDS {
+                            let row = zset!(Tup3::new(event_time, id, batch + id) => 1);
+                            append_to_collection_handle(&row, &streams.0);
+                        }
+                        let _ = circuit.transaction().expect("could not run circuit");
+                        let _ = &read_output_spine(&streams.1);
+                        if batch == HALF - 1 {
+                            half = state(&mut circuit);
+                        }
+                    }
+                    let full = state(&mut circuit);
+                    let late = TOTAL_LATE_RECORDS.load(Ordering::Relaxed);
+                    let data = format!("{},{},{}\n", half, full, late);
+                    let mut file = File::create("mem.txt").expect("Could not create file");
+                    file.write_all(data.as_bytes()).expect("Could not write data");
+                }
+
+                /// The size of the circuit state, in bytes.
+                fn state(circuit: &mut dbsp::DBSPHandle) -> u64 {
+                    circuit.start_compaction().expect("could not start compaction");
+                    circuit.wait_for_compaction(Duration::from_secs(600))
+                        .expect("compaction did not converge");
+                    let profile = circuit.retrieve_profile().expect("could not get profile");
+                    profile.total_used_bytes().unwrap().bytes as u64
+                }""";
+        // The three numbers are the bytes at half the stream, the bytes at the end, and the
+        // late rows.
+        Long[] measured = this.measure(sql, main);
+        if (measured[1] > 1.05 * measured[0]) {
+            System.err.println("State after half the stream and after all of it:");
+            System.err.println(Arrays.toString(measured));
+            Assert.fail("The input trace of the aggregate grew with the stream");
+        }
+        // No row is late
+        Assert.assertEquals(0L, (long) measured[2]);
+    }
+
+    /** A Rust test that feeds 2000 batches, one per second, and writes the state after half the
+     * stream, the state at the end, and the number of late rows.  The state is measured after a
+     * compaction.
+     * @param batch  Rust statements that feed one batch and read the outputs; they can use
+     *               {@code batch}, the number of the batch, {@code event_time}, its time, and
+     *               {@code IDS}, the number of rows of a batch. */
+    static String growthMain(String batch) {
+        return """
+                #![allow(unused_imports)]
+
+                use dbsp::{
+                    circuit::{CircuitConfig, metrics::TOTAL_LATE_RECORDS},
+                    utils::{Tup1, Tup3},
+                    zset,
+                };
+                use feldera_sqllib::{append_to_collection_handle, read_output_spine, Timestamp};
+
+                use std::fs::File;
+                use std::io::Write;
+                use std::sync::atomic::Ordering;
+                use std::time::Duration;
+                use temp::circuit;
+
+                const BATCHES: i64 = 2000;
+                // The state is measured here and at the end of the stream
+                const HALF: i64 = BATCHES / 2;
+                const IDS: i64 = 50;
+                const MS_PER_BATCH: i64 = 1000;
+                // Milliseconds of the first batch
+                const START_MS: i64 = 1788858000000;
+
+                #[test]
+                pub fn test() {
+                    let (mut circuit, streams) = circuit(
+                        CircuitConfig::with_workers(3)).expect("could not build circuit");
+                    let mut half: u64 = 0;
+                    for batch in 0..BATCHES {
+                        let event_time = Timestamp::from_milliseconds(START_MS + batch * MS_PER_BATCH);
+                """ + batch.indent(8) + """
+                        if batch == HALF - 1 {
+                            half = state(&mut circuit);
+                        }
+                    }
+                    let full = state(&mut circuit);
+                    let late = TOTAL_LATE_RECORDS.load(Ordering::Relaxed);
+                    let data = format!("{},{},{}\\n", half, full, late);
+                    let mut file = File::create("mem.txt").expect("Could not create file");
+                    file.write_all(data.as_bytes()).expect("Could not write data");
+                }
+
+                /// The size of the circuit state, in bytes.
+                fn state(circuit: &mut dbsp::DBSPHandle) -> u64 {
+                    circuit.start_compaction().expect("could not start compaction");
+                    circuit.wait_for_compaction(Duration::from_secs(600))
+                        .expect("compaction did not converge");
+                    let profile = circuit.retrieve_profile().expect("could not get profile");
+                    profile.total_used_bytes().unwrap().bytes as u64
+                }""";
+    }
+
+    /** Fail if the state at the end of the stream is more than 5% larger than after half of it,
+     * or if a row is late.
+     * @param measured  The bytes after half the stream, the bytes at the end, and the late rows. */
+    static void assertStateBounded(Long[] measured, String what) {
+        if (measured[1] > 1.05 * measured[0]) {
+            System.err.println("State after half the stream and after all of it:");
+            System.err.println(Arrays.toString(measured));
+            Assert.fail(what + " grew with the stream");
+        }
+        Assert.assertEquals(0L, (long) measured[2]);
+    }
+
+    /** A temporal filter with a lower bound keeps in its input trace only the rows in its window.
+     * The aggregate after it keeps only the groups in the window. */
+    @Test
+    public void profileTemporalFilter() throws IOException, InterruptedException, SQLException {
+        if (BaseSQLTests.skipRust)
+            return;
+        String sql = """
+                CREATE TABLE events (
+                    event_time TIMESTAMP NOT NULL,
+                    id BIGINT NOT NULL,
+                    amount BIGINT NOT NULL
+                );
+                CREATE VIEW recent_totals AS
+                SELECT FLOOR(event_time TO SECOND) AS t, id, COUNT(*) AS row_count, SUM(amount) AS amount_sum
+                FROM events
+                WHERE event_time >= NOW() - INTERVAL 5 MINUTES
+                GROUP BY FLOOR(event_time TO SECOND), id;""";
+        // NOW() moves one second per batch, and each batch has a row at NOW() for each id.
+        // The window holds 300 batches, 15,000 of the 100,000 rows.
+        String main = growthMain("""
+                append_to_collection_handle(&zset!(Tup1::new(event_time) => 1), &streams.0);
+                for id in 0..IDS {
+                    append_to_collection_handle(&zset!(Tup3::new(event_time, id, batch + id) => 1), &streams.1);
+                }
+                let _ = circuit.transaction().expect("could not run circuit");
+                let _ = &read_output_spine(&streams.2);
+                """);
+        assertStateBounded(this.measure(sql, main), "The state of the temporal filter");
+    }
+
+    /** Aggregates grouped by the TUMBLE and HOP windows of a column with LATENESS keep in their
+     * input traces only the groups at or above the waterline. */
+    @Test
+    public void profileTumbleHop() throws IOException, InterruptedException, SQLException {
+        if (BaseSQLTests.skipRust)
+            return;
+        String sql = """
+                CREATE TABLE events (
+                    event_time TIMESTAMP NOT NULL LATENESS INTERVAL 5 MINUTES,
+                    id BIGINT NOT NULL,
+                    amount BIGINT NOT NULL
+                );
+                CREATE VIEW tumble_totals AS
+                SELECT window_start, id, COUNT(*) AS row_count, SUM(amount) AS amount_sum
+                FROM TABLE(TUMBLE(TABLE events, DESCRIPTOR(event_time), INTERVAL 1 SECOND))
+                GROUP BY window_start, id;
+                CREATE VIEW hop_totals AS
+                SELECT window_start, id, COUNT(*) AS row_count, SUM(amount) AS amount_sum
+                FROM TABLE(HOP(TABLE events, DESCRIPTOR(event_time), INTERVAL 1 SECOND, INTERVAL 2 SECONDS))
+                GROUP BY window_start, id;""";
+        // Each batch has a row for each id, one second after the previous batch: a new window and
+        // a new group for each id.  The five minute LATENESS keeps 300 windows of groups live.
+        String main = growthMain("""
+                for id in 0..IDS {
+                    append_to_collection_handle(&zset!(Tup3::new(event_time, id, batch + id) => 1), &streams.0);
+                }
+                let _ = circuit.transaction().expect("could not run circuit");
+                let _ = &read_output_spine(&streams.1);
+                let _ = &read_output_spine(&streams.2);
+                """);
+        assertStateBounded(this.measure(sql, main), "The state of the window aggregates");
+    }
+
+    /** A LAG partitioned by a column with LATENESS keeps in its traces only the partitions at or
+     * above the waterline.  The state grows today: the runtime LAG integrates an encoded copy of
+     * its input, which no GC operator reaches, and garbage collects it only with a waterline of
+     * the first ORDER BY column. */
+    @Test @Ignore("https://github.com/feldera/feldera/issues/1850")
+    public void profileLagRetainKeys() throws IOException, InterruptedException, SQLException {
+        if (BaseSQLTests.skipRust)
+            return;
+        String sql = """
+                CREATE TABLE events (
+                    event_time TIMESTAMP NOT NULL LATENESS INTERVAL 5 MINUTES,
+                    id BIGINT NOT NULL,
+                    amount BIGINT NOT NULL
+                );
+                CREATE VIEW previous_amounts AS
+                SELECT event_time, id, amount,
+                       LAG(amount) OVER (PARTITION BY event_time ORDER BY id) AS previous
+                FROM events;""";
+        // One batch per second with a row for each id: a new partition every second.  The five
+        // minute LATENESS keeps 300 partitions live, 15,000 rows of 100,000.
+        String main = growthMain("""
+                for id in 0..IDS {
+                    append_to_collection_handle(&zset!(Tup3::new(event_time, id, batch + id) => 1), &streams.0);
+                }
+                let _ = circuit.transaction().expect("could not run circuit");
+                let _ = &read_output_spine(&streams.1);
+                """);
+        assertStateBounded(this.measure(sql, main), "The traces of the LAG");
+    }
+
+    /** LAG and LEAD ordered by a column with LATENESS keep in their traces the rows at or above
+     * the waterline and a few rows below it in each partition. */
+    @Test
+    public void profileLagLeadOrderedByLateness() throws IOException, InterruptedException, SQLException {
+        if (BaseSQLTests.skipRust)
+            return;
+        String sql = """
+                CREATE TABLE events (
+                    event_time TIMESTAMP NOT NULL LATENESS INTERVAL 5 MINUTES,
+                    id BIGINT NOT NULL,
+                    amount BIGINT NOT NULL
+                );
+                CREATE VIEW previous_amounts AS
+                SELECT event_time, id, amount,
+                       LAG(amount) OVER (PARTITION BY id ORDER BY event_time) AS previous
+                FROM events;
+                CREATE VIEW next_amounts AS
+                SELECT event_time, id, amount,
+                       LEAD(amount, 2) OVER (PARTITION BY id ORDER BY event_time) AS next_amount
+                FROM events;""";
+        // One batch per second with a row for each id.  The five minute LATENESS keeps 300 rows
+        // of each partition live, 15,000 rows of 100,000.
+        String main = growthMain("""
+                for id in 0..IDS {
+                    append_to_collection_handle(&zset!(Tup3::new(event_time, id, batch + id) => 1), &streams.0);
+                }
+                let _ = circuit.transaction().expect("could not run circuit");
+                let _ = &read_output_spine(&streams.1);
+                let _ = &read_output_spine(&streams.2);
+                """);
+        assertStateBounded(this.measure(sql, main), "The traces of the LAG and the LEAD");
     }
 
     @Test

@@ -33,7 +33,7 @@ import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
@@ -323,17 +323,17 @@ public class ExpressionTranslator extends TranslateVisitor<IDBSPInnerNode> imple
         if (this.done(node))
             return;
         DBSPExpression collectionExpression = this.getE(node.collectionExpression);
-        List<DBSPClosureExpression> rightProjections = null;
-        if (node.rightProjections != null)
-            rightProjections = Linq.map(node.rightProjections,
+        List<DBSPClosureExpression> postProcess = null;
+        if (node.postProcess != null)
+            postProcess = Linq.map(node.postProcess,
                     e -> this.getE(e).to(DBSPClosureExpression.class));
         DBSPClosureExpression closure = collectionExpression.to(DBSPClosureExpression.class);
         Utilities.enforce(closure.parameters.length == 1);
         this.map(node, new DBSPFlatmap(
                 node.getNode(),
                 closure.parameters[0].type.deref().to(DBSPTypeTuple.class),
-                closure, node.leftInputIndexes,
-                rightProjections, node.ordinalityIndexType, node.shuffle));
+                closure, node.passthroughIndexes,
+                postProcess, node.ordinalityIndexType, node.isOuter, node.shuffle));
     }
 
     @Override
@@ -495,7 +495,7 @@ public class ExpressionTranslator extends TranslateVisitor<IDBSPInnerNode> imple
         if (this.done(node))
             return;
         DBSPExpression expression = this.getE(node.expression);
-        this.map(node, new DBSPSomeExpression(node.getNode(), expression));
+        this.map(node, expression.some(node.getNode()));
     }
 
     @Override
@@ -612,7 +612,7 @@ public class ExpressionTranslator extends TranslateVisitor<IDBSPInnerNode> imple
     public void postorder(DBSPZSetExpression node) {
         if (this.done(node))
             return;
-        Map<DBSPExpression, Long> data = new HashMap<>();
+        Map<DBSPExpression, Long> data = new LinkedHashMap<>();
         for (Map.Entry<DBSPExpression, Long> e : node.data.entrySet()) {
             DBSPExpression key = this.getE(e.getKey());
             if (data.containsKey(key))

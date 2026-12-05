@@ -1,17 +1,20 @@
 <script lang="ts">
   import { join } from 'array-join'
   import { match, P } from 'ts-pattern'
-  import DeleteDialog, { deleteDialogProps } from '$lib/components/dialogs/DeleteDialog.svelte'
-  import { duplicatePipeline, duplicatePipelineTooltip } from '$lib/compositions/duplicatePipeline'
-  import { useGlobalDialog } from '$lib/compositions/layout/useGlobalDialog.svelte'
-  import { useUpdatePipelineList } from '$lib/compositions/pipelines/usePipelineList.svelte'
-  import { useIsEnterprise } from '$lib/compositions/useEdition.svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
-  import { getPipelineAction } from '$lib/compositions/usePipelineAction.svelte'
-  import { usePipelineManager } from '$lib/compositions/usePipelineManager.svelte'
-  import { useToast } from '$lib/compositions/useToastNotification'
-  import { isPipelineCodeEditable } from '$lib/functions/pipelines/status'
-  import type { PipelineThumb } from '$lib/services/pipelineManager'
+  import DeleteDialog, { deleteDialogProps } from '#lib/components/dialogs/DeleteDialog.svelte'
+  import {
+    duplicatePipeline,
+    duplicatePipelineTooltip
+  } from '#lib/compositions/duplicatePipeline.ts'
+  import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
+  import { useUpdatePipelineList } from '#lib/compositions/pipelines/usePipelineList.svelte.ts'
+  import { useIsEnterprise } from '#lib/compositions/useEdition.svelte.ts'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import { getPipelineAction } from '#lib/compositions/usePipelineAction.svelte.ts'
+  import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
+  import { useToast } from '#lib/compositions/useToastNotification.ts'
+  import { isPipelineCodeEditable } from '#lib/functions/pipelines/status.ts'
+  import type { PipelineThumb } from '#lib/services/pipelineManager.ts'
 
   let {
     pipelines,
@@ -53,11 +56,10 @@
         { CompilingSql: P.any },
         { SqlCompiled: P.any },
         { CompilingRust: P.any },
-        (cause) => [
-          ...(Object.values(cause)[0].cause === 'upgrade' ? ['kill' as const] : []),
-          ...storageAction,
-          'delete'
-        ]
+        (status) =>
+          Object.values(status)[0].cause === 'start'
+            ? ['kill', ...storageAction, 'delete']
+            : ['start', ...storageAction, 'delete']
       )
       .with('Stopped', () => ['start', ...storageAction, 'delete'])
       .with('Preparing', 'Provisioning', 'Initializing', () => ['kill', 'delete'])
@@ -163,37 +165,37 @@
 
 {#snippet btnStart()}
   <button class="btn preset-tonal-surface" onclick={() => postPipelinesAction('start')}>
-    <span class="fd fd-play text-[20px]"></span>
+    <span class="fd fd-play"></span>
     Start
   </button>
 {/snippet}
 {#snippet btnResume()}
   <button class="btn preset-tonal-surface" onclick={() => postPipelinesAction('resume')}>
-    <span class="fd fd-play text-[20px]"></span>
+    <span class="fd fd-play"></span>
     Resume
   </button>
 {/snippet}
 {#snippet btnPause()}
   <button class="btn preset-tonal-surface" onclick={() => postPipelinesAction('pause')}>
-    <span class="fd fd-pause text-[20px]"></span>
+    <span class="fd fd-pause"></span>
     Pause
   </button>
 {/snippet}
 {#snippet btnStop()}
   <button class="btn preset-tonal-surface" onclick={() => (globalDialog.dialog = stopDialog)}>
-    <span class="fd fd-square text-[20px]"></span>
+    <span class="fd fd-square"></span>
     Stop
   </button>
 {/snippet}
 {#snippet btnKill()}
   <button class="btn preset-tonal-surface" onclick={() => (globalDialog.dialog = killDialog)}>
-    <span class="fd fd-square-power text-[20px]"></span>
+    <span class="fd fd-square-power"></span>
     Force Stop
   </button>
 {/snippet}
 {#snippet btnDelete()}
   <button class="btn preset-tonal-surface" onclick={() => (globalDialog.dialog = deleteDialog)}>
-    <span class="fd fd-trash-2 text-[20px]"></span>
+    <span class="fd fd-trash-2"></span>
     Delete
   </button>
 {/snippet}
@@ -203,19 +205,19 @@
     title={duplicatePipelineTooltip}
     onclick={() => void duplicateSelectedPipeline()}
   >
-    <span class="fd fd-copy-plus text-[20px]"></span>
+    <span class="fd fd-copy-plus"></span>
     Duplicate
   </button>
 {/snippet}
 {#snippet btnClear()}
   <button class="btn preset-tonal-surface" onclick={() => (globalDialog.dialog = clearDialog)}>
-    <span class="fd fd-eraser text-[20px]"></span>
+    <span class="fd fd-eraser"></span>
     Clear storage
   </button>
 {/snippet}
 
 {#if actions.length}
-  <div class="flex h-9 flex-wrap gap-2">
+  <div class="flex h-8 flex-wrap gap-2">
     {#each actions as action}
       {@render action()}
     {/each}

@@ -1,0 +1,338 @@
+[package]
+name = "dbsp_connectors"
+description = "Data connectors for continuous streaming data analytics with DBSP"
+readme = "README.md"
+publish = false
+categories = ["database", "api-bindings", "network-programming"]
+keywords = { workspace = true }
+edition = "2024"
+version = { workspace = true }
+homepage = { workspace = true }
+repository = { workspace = true }
+license = { workspace = true }
+authors = { workspace = true }
+rust-version = { workspace = true }
+
+
+[features]
+default = [
+    "with-kafka",
+    "with-deltalake",
+    "with-iceberg",
+    "with-avro",
+    "with-pubsub",
+    "with-redis",
+    "with-nats",
+    "with-postgres-cdc",
+    "with-dynamodb",
+    "with-heap-profiling",
+    "with-s2",
+]
+with-kafka = ["rdkafka"]
+# `parquet/async` serves only the deletion-vector reader.
+with-deltalake = [
+    "deltalake",
+    "deltalake-catalog-unity",
+    "feldera-modular-bloom",
+    "roaring",
+    "z85",
+    "parquet/async",
+]
+with-iceberg = ["feldera-iceberg"]
+with-pubsub = ["google-cloud-pubsub", "google-cloud-gax"]
+with-avro = [
+    "apache-avro",
+    "schema_registry_converter",
+    "feldera-adapterlib/with-avro",
+]
+with-dynamodb = [
+    "aws-sdk-dynamodb",
+    "dep:aws-credential-types",
+    "dep:aws-runtime",
+    "dep:aws-smithy-runtime-api",
+    "dep:aws-smithy-types",
+    "feldera-adapterlib/with-dynamodb",
+]
+with-redis = ["redis", "r2d2"]
+with-nats = []
+# The connector suites, for an engine's crate to run against its fixture.
+testing = [
+    "feldera-adapterlib/testing",
+    "feldera-iceberg?/testing",
+    "proptest",
+    "dep:parquet-variant",
+    "dep:parquet-variant-compute",
+    "dep:parquet-variant-json",
+    "dep:mockall",
+    "dep:actix-test",
+    "dep:flate2",
+    "dep:postgres-types",
+    "reqwest/blocking",
+    "dep:google-cloud-googleapis",
+    "dep:feldera-macros",
+    "dep:libtest-mimic",
+    "dep:wiremock",
+]
+with-s2 = ["s2-sdk"]
+# Run delta table tests against an S3 bucket.  Requires S3 authentication key
+# to be provided via an environment variable.
+delta-s3-test = []
+# Databricks Unity Catalog tests. Separate from `delta-s3-test`: those run in CI
+# against the CI object store, while these need a Databricks workspace whose
+# credentials CI does not hold.
+delta-unity-test = []
+# Run Pub/Sub connector tests agains an emulator.
+# The emulator must be running. See `src/transport/pubsub/tests.rs`.
+pubsub-emulator-test = []
+# Run Pub/Sub connector tests agains a GCP account.
+# Google Cloud Application Default Credentials (ADC) must be configured. See
+# `src/transport/pubsub/gcp_tests.rs`.
+pubsub-gcp-test = []
+feldera-enterprise = []
+iceberg-tests-fs = []
+iceberg-tests-glue = []
+iceberg-tests-rest = []
+iceberg-tests-s3tables = []
+# Follow-mode tests. Need a REST catalog and an S3 store both the writer
+# (pyiceberg) and the connector can reach. See crates/iceberg/src/test/README.md.
+iceberg-tests-follow = []
+# Output tests against the Iceberg REST catalog of Databricks Unity Catalog.
+# Skipped unless DELTA_TABLE_TEST_UNITY_ACCESS_TOKEN and DELTA_TABLE_TEST_UNITY_HOST are set.
+iceberg-tests-unity = []
+fips = ["rustls/fips", "aws-lc-rs/fips"]
+bench-mode = []
+with-postgres-cdc = ["etl"]
+# jemalloc heap-profiling endpoint (/heap_profile). Linux-only dep; on other
+# targets the feature is a no-op.
+with-heap-profiling = ["dep:jemalloc_pprof"]
+
+[dependencies]
+feldera-types = { workspace = true }
+feldera-mtls = { workspace = true }
+feldera-adapterlib = { workspace = true }
+feldera-datagen = { workspace = true }
+feldera-observability = { workspace = true }
+feldera-samply = { workspace = true }
+feldera-storage = { workspace = true }
+feldera-iceberg = { workspace = true, optional = true }
+awc = { workspace = true, features = [
+    "compress-gzip",
+    "compress-brotli",
+    "cookies",
+    "rustls-0_23-webpki-roots",
+] }
+async-nats = { workspace = true }
+# Only here to select aws-lc-rs for async-nats's websocket handshake.
+tokio-websockets = { workspace = true }
+async-stream = { workspace = true }
+data-encoding = { workspace = true }
+anyhow = { workspace = true, features = ["backtrace"] }
+s2-sdk = { workspace = true, optional = true }
+bytestring = "1.4.0"
+circular-queue = { workspace = true, features = ["serde_support"] }
+crossbeam = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true, features = ["derive", "rc"] }
+erased-serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_urlencoded = { workspace = true }
+form_urlencoded = { workspace = true }
+csv = { workspace = true }
+# dynamic-linking makes rdkafka-sys consume the librdkafka that
+# scripts/install-librdkafka.sh builds against AWS-LC, instead of compiling its
+# own copy against whatever OpenSSL pkg-config happens to find. The ssl,
+# gssapi, zstd and libz features only configured that vendored build, so they
+# go: those capabilities now come from the installed library, and the configure
+# flags in the script are what preserve them. `ssl` in particular is the only
+# thing that pulled openssl-sys into the tree.
+rdkafka = { workspace = true, features = [
+    "dynamic-linking",
+    "tokio",
+], optional = true }
+aws-config = { workspace = true }
+aws-sdk-dynamodb = { workspace = true, optional = true }
+aws-credential-types = { workspace = true, optional = true }
+aws-runtime = { workspace = true, optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
+aws-smithy-types = { workspace = true, optional = true }
+aws-sdk-s3 = { workspace = true }
+aws-types = { workspace = true }
+actix = { workspace = true }
+actix-web = { workspace = true, features = [
+    "cookies",
+    "macros",
+    "compress-gzip",
+    "compress-brotli",
+    "rustls-0_23",
+] }
+actix-ws = { workspace = true }
+mime = { workspace = true }
+size-of = { workspace = true }
+futures = { workspace = true }
+futures-util = { workspace = true }
+proptest = { workspace = true, optional = true }
+parquet-variant = { workspace = true, optional = true }
+parquet-variant-compute = { workspace = true, optional = true }
+parquet-variant-json = { workspace = true, optional = true }
+mockall = { workspace = true, optional = true }
+wiremock = { workspace = true, optional = true }
+actix-test = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+postgres-types = { version = "0.2.9", features = ["derive"], optional = true }
+reqwest = { workspace = true }
+google-cloud-googleapis = { workspace = true, optional = true }
+clap = { workspace = true }
+tokio = { workspace = true, features = ["sync", "macros", "fs", "rt", "time", "signal"] }
+utoipa = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+colored = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7", "std"] }
+rand = { workspace = true, features = ["small_rng"] }
+tempfile = { workspace = true }
+async-trait = { workspace = true }
+arrow = { workspace = true, features = ["chrono-tz"] }
+parquet = { workspace = true, features = ["json"] }
+serde_arrow = { workspace = true }
+arrow-json = { workspace = true }
+bytes = { workspace = true }
+# `datafusion` must be enabled for the writer to implement the `Invariant` feature.
+deltalake = { workspace = true, features = [
+    "datafusion",
+    "s3",
+    "gcs",
+    "azure",
+    "unity-experimental",
+], optional = true }
+# No code here calls it; deltalake re-exports the crate. The direct declaration
+# enables its aws/azure/gcp features, which provide cloud credentials for the
+# unity catalog.
+deltalake-catalog-unity = { workspace = true, features = ["aws", "azure", "gcp"], optional = true }
+apache-avro = { workspace = true, optional = true }
+schema_registry_converter = { workspace = true, features = [
+    "avro",
+    "blocking",
+    "futures",
+    "rustls_tls",
+], optional = true }
+rust_decimal = { package = "feldera_rust_decimal", version = "1.33.1-feldera.1", features = [
+    "tokio-pg",
+] }
+url = { workspace = true }
+urlencoding = { workspace = true }
+atomic = { workspace = true }
+bytemuck = { workspace = true }
+once_cell = { workspace = true }
+google-cloud-pubsub = { workspace = true, optional = true }
+google-cloud-gax = { workspace = true, optional = true }
+tokio-util = { workspace = true, features = ["io", "rt"] }
+tokio-stream = { workspace = true, features = ["sync"] }
+home = { workspace = true }
+datafusion = { workspace = true }
+sha2 = { workspace = true }
+rmp-serde = { workspace = true }
+rmpv = { workspace = true, features = ["with-serde"] }
+serde_bytes = { workspace = true }
+governor = { workspace = true }
+nonzero_ext = { workspace = true }
+feldera-modular-bloom = { workspace = true, optional = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+comfy-table = { workspace = true }
+tokio-postgres = { workspace = true, features = [
+    "with-serde_json-1",
+    "with-uuid-1",
+    "with-chrono-0_4",
+] }
+num-bigint = { workspace = true }
+redis = { workspace = true, features = ["r2d2"], optional = true }
+r2d2 = { workspace = true, optional = true }
+async-channel = { workspace = true }
+threadpool = { workspace = true }
+postgres = { workspace = true }
+cpu-time = "1.0.0"
+feldera-ir = { workspace = true }
+aws-lc-rs = { workspace = true }
+tokio-postgres-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+base64 = { workspace = true }
+aws-msk-iam-sasl-signer = "1.0.1"
+google-cloud-auth = { workspace = true }
+google-cloud-metadata = { workspace = true }
+# No code here calls it; the AWS SDK pulls it transitively. The declaration
+# floors the version at 1.4.5, where SigV4a signing stopped using ring. A
+# lockfile regenerated during a rebase resolved it back below that twice; a
+# floor the resolver enforces cannot regress that way.
+aws-sigv4 = { version = "1.4.5", default-features = false }
+inventory = { workspace = true }
+# The connector suites' `#[engine_test]` cases and the harness that runs them.
+feldera-macros = { workspace = true, optional = true }
+libtest-mimic = { workspace = true, optional = true }
+backtrace = { workspace = true }
+itertools = { workspace = true }
+metrics-process = { version = "2.4.0", default-features = false }
+rustls = { workspace = true }
+serde_json_path_to_error = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+smallvec = { workspace = true }
+delta_kernel = { workspace = true }
+roaring = { workspace = true, optional = true }
+z85 = { workspace = true, optional = true }
+etl = { workspace = true, optional = true }
+
+[package.metadata.cargo-machete]
+ignored = ["aws-sigv4", "deltalake-catalog-unity", "tokio-websockets"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Optional so the SQL test fixture (sql-to-dbsp-compiler/temp), which builds
+# dbsp_connectors with default-features = false, drops the jemalloc/tikv-jemalloc-sys
+# C-build subtree. That subtree has a non-deterministic build fingerprint that
+# made cargo recompile it on every test invocation. Production pipelines build
+# dbsp_connectors with default features, so they keep heap profiling.
+jemalloc_pprof = { workspace = true, features = ["symbolize"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+nix = { workspace = true, features = ["signal", "mman", "feature"] }
+signal-hook = { workspace = true }
+
+[build-dependencies]
+vergen-gitcl = { workspace = true }
+
+[dev-dependencies]
+# The private unit tests that need a storage backend or the VARIANT parser of the static
+# engine. The connector suites, which every engine runs, must not use them.
+dbsp = { workspace = true }
+feldera-sqllib = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+feldera-adapterlib = { workspace = true, features = ["testing"] }
+feldera-iceberg = { workspace = true, features = ["testing"] }
+# Test key generation only; runtime signing goes through aws-lc-rs.
+nkeys = { workspace = true }
+actix-test = { workspace = true }
+flate2 = { workspace = true }
+rcgen = { workspace = true }
+serde_json = { workspace = true }
+size-of = { workspace = true }
+tempfile = { workspace = true }
+proptest = { workspace = true }
+futures = { workspace = true }
+bytestring = { workspace = true }
+actix-codec = { workspace = true }
+async-stream = { workspace = true }
+futures-timer = { workspace = true }
+test_bin = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+serial_test = { workspace = true }
+feldera-macros = { workspace = true }
+libtest-mimic = { workspace = true }
+mockall = { workspace = true }
+wiremock = { workspace = true }
+pretty_assertions = { workspace = true }
+google-cloud-googleapis = { workspace = true }
+postgres-types = { version = "0.2.9", features = ["derive"] }
+# Builds the Parquet variant fixtures the VARIANT tests read.
+parquet-variant = { workspace = true }
+parquet-variant-compute = { workspace = true }
+parquet-variant-json = { workspace = true }

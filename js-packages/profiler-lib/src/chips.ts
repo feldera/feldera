@@ -2,8 +2,8 @@
 //
 // Slot 0, resting on the top edge from outside, marks operators that have SQL source attached; slot 1,
 // just inside the top edge, carries a network icon and the number of primitive operators inside a
-// composite. Both are buttons - `chipButtons.ts` owns their hit boxes, their actions, and the window
-// control that replaces the count while a composite is hovered.
+// circuit region. Both are buttons - `chipButtons.ts` owns their hit boxes, their actions, and the
+// window control that replaces the count while a circuit region is hovered.
 //
 // Every chip is an SVG document built by this module and handed to cytoscape as a
 // `data:image/svg+xml` URI: a background image of the node, not a DOM overlay and not an extra graph
@@ -13,8 +13,10 @@
 
 import { DIAGRAM_PALETTES, type Color, type DiagramTheme } from './diagramTheme.js';
 
-/** Marks a chip slot as empty; cytoscape skips the slot without loading anything. */
-export const CHIP_NONE = 'none';
+/** Marks a chip slot as empty with a transparent image. Cytoscape also accepts `none` for an empty
+ *  slot, but then it restyles the node and its parents in each frame that draws the node. */
+export const CHIP_NONE = `data:image/svg+xml;utf8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>')}`;
 
 /** Same size as the node label. */
 export const CHIP_FONT_SIZE = 12;
@@ -25,6 +27,11 @@ export const CODE_CHIP_HEIGHT = 16;
 export const BADGE_HEIGHT = 20;
 /** Corner radius of the code chip; the counter stays a pill. */
 export const CODE_RADIUS = 4;
+/** The font of the chip labels. An SVG image cannot use the web fonts of the page, so the label uses
+ *  a font of the system. The generic `monospace` resolves to different fonts on Linux systems, for
+ *  example DejaVu Sans Mono or WenQuanYi Zen Hei Mono, so the stack names a font for each system
+ *  first. Then a screenshot of a chip is the same on each Linux system with Liberation Mono. */
+const CHIP_FONT_FAMILY = "Menlo, Consolas, 'Liberation Mono', monospace";
 /** Advance width of one monospace glyph at `CHIP_FONT_SIZE`. Whatever monospace font the browser
  *  resolves, `textLength` pins the glyph run to exactly this per character. */
 const CHIP_GLYPH_WIDTH = CHIP_FONT_SIZE * 0.6;
@@ -69,7 +76,7 @@ const badgeWidth = (glyphs: number): number =>
 /** The counter canvas is sized for the widest label `formatLeafCount` can produce, and its pill drawn
  *  right-aligned inside it, so a wider count grows leftward from a fixed corner anchor. The rest of the
  *  canvas is transparent. */
-export const BADGE_CANVAS_WIDTH = badgeWidth('1000M'.length);
+export const BADGE_CANVAS_WIDTH = badgeWidth('9.9K'.length);
 
 /** Width of the pill drawn in the counter slot, as opposed to its canvas: what is seen, and what
  *  `chipButtons.ts` treats as the button. */
@@ -84,7 +91,7 @@ export const CHIP_BACKGROUND_STYLE = {
     'background-image-containment': ['over', 'over'],
     'background-clip': ['none', 'none'],
     'background-repeat': ['no-repeat', 'no-repeat'],
-    // 1:1 with the SVG canvas, so chips stay crisp and undistorted.
+    // Same size as the SVG viewBox, so the chips are not distorted.
     'background-width': [`${round(CODE_CHIP_WIDTH)}px`, `${round(BADGE_CANVAS_WIDTH)}px`],
     'background-height': [`${CODE_CHIP_HEIGHT}px`, `${BADGE_HEIGHT}px`],
     // Both chips are anchored by their right edge and stacked on the top right corner: the code chip
@@ -95,6 +102,11 @@ export const CHIP_BACKGROUND_STYLE = {
     'background-offset-x': [`${-CHIP_INSET}px`, `${-CHIP_INSET}px`],
     'background-offset-y': [`${-CODE_CHIP_HEIGHT}px`, `${CHIP_INSET}px`],
 } as const;
+
+/** Image pixels per graph pixel in each chip image. WebKit rasterizes an SVG image at its intrinsic
+ *  size, and cytoscape then scales that bitmap, so a 1x image is blurry in Safari. Cytoscape caches
+ *  each node at a power-of-two scale of up to 4, which a Retina screen reaches at zoom above 1. */
+const CHIP_RASTER_SCALE = 4;
 
 const cache = new Map<string, string>();
 
@@ -128,7 +140,9 @@ function chipSvg(
 ): string {
     const p = DIAGRAM_PALETTES[theme];
     const boxLeft = canvasWidth - boxWidth;
-    return `<svg xmlns="http://www.w3.org/2000/svg" width="${round(canvasWidth)}" height="${height}"`
+    // The viewBox keeps the drawing in graph pixels. Only the intrinsic size is scaled.
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${round(canvasWidth * CHIP_RASTER_SCALE)}"`
+        + ` height="${height * CHIP_RASTER_SCALE}"`
         + ` viewBox="0 0 ${round(canvasWidth)} ${height}">`
         + `<rect x="${round(boxLeft + 0.5)}" y="0.5" width="${round(boxWidth - 1)}" height="${height - 1}"`
         + ` rx="${round(radius)}" fill="${p.chipFill}" stroke="${p.chipBorder}" stroke-width="1"/>`
@@ -147,7 +161,7 @@ const glyphRun = (
 ): string =>
     `<text x="${round(x)}" y="${round(baseline(height))}" textLength="${round(width)}"`
     + ` lengthAdjust="spacingAndGlyphs" fill="${DIAGRAM_PALETTES[theme].chipInk}"`
-    + ` font-family="monospace" font-size="${CHIP_FONT_SIZE}">${label}</text>`;
+    + ` font-family="${CHIP_FONT_FAMILY}" font-size="${CHIP_FONT_SIZE}">${label}</text>`;
 
 /** The `fd-network` icon of the web-console icon set, drawn as strokes on a 24px grid. */
 const NETWORK_ICON = '<rect x="9" y="2" width="6" height="6" rx="2"/>'
@@ -171,7 +185,7 @@ const CONTROL_GLYPH = 7;
 const CONTROL_STROKE = 1.5;
 
 /** A window control, centered on a box `width` wide starting at `left`: a square for expanding a
- *  composite, a dash for collapsing it. */
+ *  circuit region, a dash for collapsing it. */
 const controlGlyph = (
     control: Exclude<CounterGlyph, 'count'>,
     left: number,
@@ -189,29 +203,33 @@ const controlGlyph = (
 
 /** Scale prefixes for a count, one per power of a thousand. The last one covers
  *  `Number.MAX_SAFE_INTEGER`, which is what holds every label to the width the canvas is sized for. */
-const COUNT_PREFIXES = ['', 'K', 'M', 'B', 'T'];
+const COUNT_PREFIXES = ['', 'K', 'M', 'B', 'T', 'Q'];
 
-/** Compact label for a leaf count, so the counter stays inside `BADGE_CANVAS_WIDTH`. */
+/** Compact label for a leaf count, so the counter stays inside `BADGE_CANVAS_WIDTH`: the count rounded
+ *  half up to two significant digits, then scaled to its prefix. A count whose leading group of three
+ *  digits is full keeps all three, since they fit without a decimal point: `1.5K` and `12K`, but `123K`. */
 export function formatLeafCount(count: number): string {
-    let scaled = count;
+    const digits = String(count).length;
+    const significant = digits % 3 === 0 ? 3 : 2;
+    // Rounded in whole numbers before it is scaled, so a carry moves to the next prefix: 999_999 reads
+    // `1M`, not `1000K`.
+    const step = 10 ** Math.max(digits - significant, 0);
+    const rest = count % step;
+    const rounded = count - rest + (rest >= step / 2 ? step : 0);
     let prefix = 0;
-    while (scaled >= 1000 && prefix < COUNT_PREFIXES.length - 1) {
-        scaled /= 1000;
+    while (rounded >= 1000 ** (prefix + 1) && prefix < COUNT_PREFIXES.length - 1) {
         prefix++;
     }
-    // One decimal below ten of a scaled unit, none above it: `1.5K` reads at a glance, `12.3K` does
-    // not fit the pill.
-    const decimals = prefix > 0 && scaled < 10 ? 1 : 0;
-    return `${round(scaled, decimals)}${COUNT_PREFIXES[prefix]}`;
+    return `${rounded / 1000 ** prefix}${COUNT_PREFIXES[prefix]}`;
 }
 
-/** What the counter slot shows: how many primitive operators a composite holds, or - while that
- *  composite is hovered - the control that expands or collapses it. */
+/** What the counter slot shows: how many primitive operators a circuit region holds, or - while that
+ *  circuit region is hovered - the control that expands or collapses it. */
 export type CounterGlyph = 'count' | 'expand' | 'collapse';
 
-/** The counter chip: the icon and `label`, or the control that stands in for both while the composite
- *  is hovered. `label` sets the width either way, so the button does not resize under the pointer that
- *  is already on it. */
+/** The counter chip: the icon and `label`, or the control that stands in for both while the circuit
+ *  region is hovered. `label` sets the width either way, so the button does not resize under the
+ *  pointer that is already on it. */
 function counterChip(label: string, glyph: CounterGlyph, theme: DiagramTheme): string {
     const boxWidth = badgePillWidth(label);
     return chipSvg(BADGE_CANVAS_WIDTH, boxWidth, BADGE_HEIGHT, BADGE_HEIGHT / 2, theme, (boxLeft) => {

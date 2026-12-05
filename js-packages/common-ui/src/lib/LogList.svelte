@@ -177,8 +177,10 @@
 </script>
 
 <!-- The outer wrapper is positioned so ScrollDownFab (absolute-positioned) can anchor inside
-     LogList itself — wrappers don't have to add their own `relative` parent. -->
-<div class="relative flex h-full w-full flex-col">
+     LogList itself — wrappers don't have to add their own `relative` parent.
+     In a flex column it takes only the height left after its siblings (`min-h-0 flex-1`);
+     elsewhere it fills its parent (`h-full`). -->
+<div class="relative flex h-full min-h-0 w-full flex-1 flex-col">
   {@render header?.()}
   <!-- onscroll re-paints the highlight: when the matched row scrolls into view, virtua mounts
        a fresh DOM node, so the previously-painted Range is gone and must be re-created
@@ -217,11 +219,11 @@
 </div>
 
 <style>
-  /* Monospace font baked in. Both embedding apps load DM Mono via @fontsource/dm-mono, so it
+  /* Monospace font baked in. The web console loads Geist Mono via @fontsource-variable/geist-mono, so it
      resolves; consumers without that font fall back to the system monospace stack. */
   .log-list-scroll {
     font-family:
-      'DM Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',
+      'Geist Mono Variable', 'DM Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono',
       'Courier New', monospace;
     user-select: contain;
   }

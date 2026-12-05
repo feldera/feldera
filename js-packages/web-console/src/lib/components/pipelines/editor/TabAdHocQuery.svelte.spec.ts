@@ -22,7 +22,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
-import type { ExtendedPipeline } from '$lib/services/pipelineManager'
+import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
 
 // One row, every rendered type, in the exact Arrow encoding the server emits.
 const ARROW_IPC_BASE64 =
@@ -47,7 +47,7 @@ const adHocQueryMock = vi.fn(async () => ({
   error: (): Error | undefined => undefined
 }))
 
-vi.mock('$lib/compositions/usePipelineManager.svelte', () => ({
+vi.mock('#lib/compositions/usePipelineManager.svelte.ts', () => ({
   usePipelineManager: () => ({ adHocQuery: adHocQueryMock })
 }))
 
@@ -61,17 +61,25 @@ vi.mock('$app/state', () => ({
 // Imported AFTER vi.mock so the mock takes effect.
 import TabAdHocQuery from './TabAdHocQuery.svelte'
 
-const pipelineProp = (name: string): { current: ExtendedPipeline } => ({
+const pipelineProp = (name: string, id = name): { current: ExtendedPipeline } => ({
   // `Running` makes the tab interactive so the Run button is enabled.
-  current: { name, status: 'Running' } as ExtendedPipeline
+  current: { id, name, status: 'Running' } as ExtendedPipeline
 })
+
+// The results scroll box is at most 80% of the tab's height, and the virtual list renders only
+// the rows that fit. The tab fills its parent, so the parent needs a height.
+const renderTab = (name: string) => {
+  const result = render(TabAdHocQuery, { pipeline: pipelineProp(name) })
+  result.container.style.height = '600px'
+  return result
+}
 
 // Collapse template whitespace so header cells read "name TYPE".
 const normalize = (s: string) => s.replace(/\s+/g, ' ').trim()
 
 describe('TabAdHocQuery.svelte — arrow_ipc result rendering', () => {
   it('decodes a hard-coded arrow_ipc response and renders the full header and values', async () => {
-    render(TabAdHocQuery, { pipeline: pipelineProp('p-adhoc-arrow') })
+    renderTab('p-adhoc-arrow')
 
     // Type a query and run it; the mock ignores the SQL and returns the fixture.
     await page.getByRole('textbox').first().fill('SELECT * FROM test_types')
@@ -110,9 +118,9 @@ describe('TabAdHocQuery.svelte — arrow_ipc result rendering', () => {
     ])
 
     // --- Cell values, in column order (the leading "0" is the row-index column) ---
-    const cellTexts = Array.from(document.querySelectorAll('tbody tr td')).map(
-      (td) => td.textContent ?? ''
-    )
+    const cellTexts = Array.from(
+      document.querySelectorAll('[data-testid="box-result-row"] td')
+    ).map((td) => td.textContent ?? '')
     expect(cellTexts).toEqual([
       '0',
       'true',
@@ -157,7 +165,7 @@ describe('TabAdHocQuery.svelte — arrow_ipc result rendering', () => {
       error: () => new Error(message)
     })
 
-    render(TabAdHocQuery, { pipeline: pipelineProp('p-adhoc-arrow-error') })
+    renderTab('p-adhoc-arrow-error')
     await page.getByRole('textbox').first().fill('SELECT * FROM not_materialized')
     await page.getByRole('button', { name: 'Run query' }).first().click()
 
@@ -177,7 +185,7 @@ describe('TabAdHocQuery.svelte — arrow_ipc result rendering', () => {
       error: (): Error | undefined => undefined
     })
 
-    render(TabAdHocQuery, { pipeline: pipelineProp('p-adhoc-stop') })
+    renderTab('p-adhoc-stop')
     await page.getByRole('textbox').first().fill('SELECT * FROM slow_view')
     await page.getByRole('button', { name: 'Run query' }).first().click()
     await page.getByRole('button', { name: 'Stop query' }).first().click()
@@ -198,16 +206,55 @@ describe('TabAdHocQuery.svelte — arrow_ipc result rendering', () => {
       error: (): Error | undefined => undefined
     })
 
-    render(TabAdHocQuery, { pipeline: pipelineProp('p-adhoc-rerun') })
+    renderTab('p-adhoc-rerun')
     await page.getByRole('textbox').first().fill('SELECT * FROM slow_view')
     await page.getByRole('button', { name: 'Run query' }).first().click()
     await page.getByRole('button', { name: 'Stop query' }).first().click()
     await expect.element(page.getByText('Stopped before any row arrived')).toBeInTheDocument()
 
     // The second run falls through to the default mock, which delivers the one-row fixture.
-    await page.getByRole('button', { name: 'Run query' }).first().click()
+    // Newest queries are listed first, so the original query's Run button is the last one.
+    await page.getByRole('button', { name: 'Run query' }).last().click()
     await expect.element(page.getByText('1 row', { exact: true })).toBeInTheDocument()
     expect(page.getByText('then stopped').elements()).toHaveLength(0)
     expect(page.getByText('Stopped before any row arrived').elements()).toHaveLength(0)
+  })
+})
+
+describe('TabAdHocQuery.svelte: rename', () => {
+  it('keeps the queries of a renamed pipeline and runs them under the new name', async () => {
+    const screen = renderTab('p-adhoc-before')
+    await page.getByRole('textbox').first().fill('SELECT 1')
+
+    // The id stays the same across a rename
+    await screen.rerender({ pipeline: pipelineProp('p-adhoc-after', 'p-adhoc-before') })
+
+    await expect.element(page.getByRole('textbox').first()).toHaveValue('SELECT 1')
+    await page.getByRole('button', { name: 'Run query' }).first().click()
+    expect(adHocQueryMock).toHaveBeenLastCalledWith('p-adhoc-after', 'SELECT 1')
+  })
+})
+
+describe('TabAdHocQuery.svelte: delete', () => {
+  it('closes the response of a query that the user deleted before the response arrived', async () => {
+    renderTab('p-adhoc-delete')
+    await page.getByRole('textbox').first().fill('SELECT 1')
+    await page.getByRole('button', { name: 'Run query' }).first().click()
+    // A completed query adds a new box, so the first query can now be deleted
+    await expect.element(page.getByRole('button', { name: 'Delete query' })).toBeInTheDocument()
+
+    let respond = (_: Awaited<ReturnType<typeof adHocQueryMock>>) => {}
+    adHocQueryMock.mockImplementationOnce(() => new Promise((resolve) => (respond = resolve)))
+    const cancel = vi.fn()
+    // Newest queries are listed first, so the first query's Run button is the last one
+    await page.getByRole('button', { name: 'Run query' }).last().click()
+    await page.getByRole('button', { name: 'Delete query' }).click()
+    respond({
+      stream: new ReadableStream<Uint8Array>(),
+      cancel,
+      error: (): Error | undefined => undefined
+    })
+
+    await expect.poll(() => cancel).toHaveBeenCalled()
   })
 })

@@ -49,8 +49,12 @@ impl CompilerTest {
             https_tls_cert_path: None,
             https_tls_key_path: None,
             private_ca_cert_path: None,
+            https_client_cert_path: None,
+            https_client_key_path: None,
+            require_client_certificates: false,
             pipeline_monitor_events_retention: 720,
             disable_cluster_monitor_resources: false,
+            allow_rust_udfs: true,
         };
         let compiler_config = CompilerConfig {
             sql_compiler_path:
@@ -61,11 +65,15 @@ impl CompilerTest {
             dbsp_override_path: "../../".to_owned(),
             compilation_profile: CompilationProfile::Optimized,
             precompile: false,
+            prebuilt_binaries_directory: None,
+            prebuild_sql_program: vec![],
             compiler_working_directory: workdir.to_owned(),
             binary_upload_endpoint: None,
             binary_upload_timeout_secs: 600,
             binary_upload_max_retries: 3,
             binary_upload_retry_delay_ms: 1000,
+            gen2_udf_sdk_path: None,
+            gen2_udf_sdk_version: None,
         };
 
         // Test in-memory database
@@ -123,6 +131,31 @@ impl CompilerTest {
         udf_rust: &str,
         udf_toml: &str,
     ) -> PipelineId {
+        self.create_pipeline_with_program_config(
+            tenant_id,
+            name,
+            platform_version,
+            program_code,
+            udf_rust,
+            udf_toml,
+            json!({}),
+        )
+        .await
+    }
+
+    /// Creates a pipeline in the database under the provided name with UDF and program
+    /// configuration specified.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_pipeline_with_program_config(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+        platform_version: &str,
+        program_code: &str,
+        udf_rust: &str,
+        udf_toml: &str,
+        program_config: serde_json::Value,
+    ) -> PipelineId {
         let pipeline_id = PipelineId(Uuid::now_v7());
         self.db
             .lock()
@@ -139,7 +172,7 @@ impl CompilerTest {
                     program_code: program_code.to_string(),
                     udf_rust: udf_rust.to_string(),
                     udf_toml: udf_toml.to_string(),
-                    program_config: json!({}),
+                    program_config,
                 },
             )
             .await
@@ -272,7 +305,7 @@ impl CompilerTest {
         );
         assert_eq!(content_program_sql, program_code);
         assert_ne!(content_schema_json, "");
-        if (!warnings) {
+        if !warnings {
             assert_eq!(content_stderr_log, "");
         }
         assert_eq!(content_stdout_log, "");

@@ -2,6 +2,7 @@ package org.dbsp.sqlCompiler.compiler.backend.rust;
 
 import org.dbsp.sqlCompiler.ir.IDBSPNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVariant;
 import org.dbsp.util.IIndentStream;
 
 import javax.annotation.Nullable;
@@ -88,6 +89,21 @@ public abstract class BaseRustCodeGenerator implements ICodeGenerator {
             #![allow(non_upper_case_globals)]
             """;
 
+    private static final String ALLOW_DEPRECATED_PREAMBLE = """
+            #![allow(deprecated)]
+            """;
+
+    /** The preamble that silences deprecation warnings in a crate that contains
+     * no user-written code.
+     *
+     * <p>A program that sets {@code FELDERA_FLAT_VARIANT=OFF} keeps the legacy
+     * enum {@code Variant} representation, which the generated code names
+     * throughout, and a pipeline build would report each use.  Other programs
+     * never name the enum, so the preamble would only hide real deprecations. */
+    public static String allowDeprecatedPreamble() {
+        return DBSPTypeVariant.legacyRepresentation() ? ALLOW_DEPRECATED_PREAMBLE : "";
+    }
+
     public static final String ALLOC_PREAMBLE = """
             #[cfg(not(target_env = "msvc"))]
             #[global_allocator]
@@ -99,9 +115,9 @@ public abstract class BaseRustCodeGenerator implements ICodeGenerator {
 
     /** Emitted only for circuits that register their streams in a Catalog.
      * Handles mode (--handles) needs no Catalog, and omitting the import lets the
-     * generated crates drop dbsp_adapters and its dependencies entirely. */
+     * generated crates drop static-connectors and its dependencies entirely. */
     public static final String CATALOG_PREAMBLE = """
-            use dbsp_adapters::{Catalog, CircuitCatalog};
+            use static_connectors::{Catalog, CircuitCatalog};
             """;
 
     public static final String STANDARD_PREAMBLE = """
@@ -125,6 +141,7 @@ public abstract class BaseRustCodeGenerator implements ICodeGenerator {
                     dynamic::aggregate::{ArgMinSome, Max, Min, MinSome1, Postprocess},
                     dynamic::balance::*,
                     ConstantGenerator,
+                    IncrementalConstantGenerator,
                     Generator,
                     Fold,
                     group::WithCustomOrd,
@@ -146,7 +163,7 @@ public abstract class BaseRustCodeGenerator implements ICodeGenerator {
                 Error,
                 Runtime,
                 NumEntries,
-                MapHandle, ZSetHandle, OutputHandle,
+                MapHandle, LazyMapHandle, ZSetHandle, OutputHandle,
                 dynamic::{DynData,DynDataTyped},
                 typed_batch::SpineSnapshot,
             };

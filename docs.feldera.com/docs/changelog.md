@@ -10,6 +10,1208 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change: `GET /v0/pipelines/{name}/samply_profile?latest=true`
+  returns 204 No Content without a `Retry-After` header when no Samply
+  profile was collected. Before, it returned 400 with `NoSamplyProfile`.
+  Without `latest`, the response is unchanged.
+
+- Incompatible change (connectors): a distributed input connector that
+  feeds a table with `LATENESS` now fails to start, unless it synchronizes
+  its hosts, because a host that reads ahead of the others could make
+  their input late.  A distributed Kafka connector can now set
+  `synchronize_partitions` to synchronize its hosts, and a distributed
+  Delta Lake or Iceberg connector can now set `timestamp_column` (with
+  `transaction_mode` set to `none`).  To keep such a pipeline running,
+  synchronize the connector, or remove `distributed`.
+
+- Behavior change (Kafka input connector): with `synchronize_partitions`,
+  the connector now ingests all of the records whose timestamps are less
+  than the earliest of its partitions' latest timestamps plus the
+  table's `LATENESS` (for an integer column, set `lateness_unit_ms`),
+  instead of one record at a time while every partition has a record
+  waiting.  A partition that has received all of its records no longer
+  stops the other partitions.
+
+- Connectors: the Avro input format refuses a schema with a recursive type (a
+  named type that contains itself) or a `fixed` type larger than 512 MiB, also
+  in fields that the table does not use.  Before, a message for such a schema
+  could stop the pipeline.
+
+- Connectors: one output batch bigger than `max_queued_records` no longer
+  stops the pipeline until the output connector writes all of it.  The
+  pipeline now waits only when the queued records are in two or more batches.
+  Before, a pipeline in which each transaction's output was bigger than the
+  limit waited for each transaction's output before it started on the next,
+  so output and processing did not overlap.  An output connector can now
+  queue up to two such batches, where before it queued one.  See
+  [`max_queued_records`](/connectors#max_queued_records).
+
+- Enterprise (multihost): the Kafka output connector supports
+  `distributed: true` when it has an `index` and no `postprocessor`.  Each
+  host writes the part of the output on its own workers, divided by the index
+  key, so all of the updates to one key come from one host.  See
+  [Distributed connectors](/connectors/sinks/kafka#distributed-connectors).
+  Before, `distributed` had no effect on a Kafka output connector.  A
+  connector that already sets it, with an `index`, now runs on every host,
+  and the first restart after the upgrade writes all of the index to the
+  topic again.
+
+- DBSP startup storage accounting now includes checkpoint files in nested directories and continues past unreadable child directories.
+
+- The PostgreSQL output connector has a new option, `max_retries`. By
+  default, the connector now writes a batch again until it succeeds, for each
+  failure that can go away, and reports itself as unhealthy in the meantime.
+  Before, it dropped the batch after 10 attempts. This includes a login that
+  the server rejects after the pipeline started, for example after a password
+  change: the connector now waits for access, where before it dropped each
+  batch. The connector also reports itself as unhealthy when a database call
+  has no answer and no error for 30 seconds. A failure that comes back each
+  time now stops the output of the connector until the cause is corrected.
+  Examples are a role that is configured as read-only, and one row that a
+  trigger or an extension rejects with an internal error (`XX000`). The
+  output buffer of the connector then fills, and the whole pipeline stops
+  taking input, so its other output connectors stop too. No checkpoint
+  completes in the meantime, and a suspend of the pipeline waits. Set
+  `max_retries` to `9` to drop a batch after 10 attempts, as before. See
+  [connection loss and connection
+  poolers](/connectors/sinks/postgresql#connection-loss-and-connection-poolers).
+
+## v0.394.0
+
+- Behavior change (Delta Lake input connector): the default
+  [`transaction_mode`](/connectors/sources/delta#transactions) is now
+  `always`. Before, it was `none`. A connector that does not set
+  `transaction_mode` now ingests the initial snapshot in a Feldera
+  transaction, and each later table commit in a transaction of its own.
+  Without `timestamp_column`, the full snapshot is one transaction. While a
+  transaction is open, the pipeline produces no output and takes no
+  checkpoints, and the input of the other connectors becomes part of the
+  transaction. Thus, views first update after the pipeline has ingested the
+  full snapshot, and a pipeline that fails during the snapshot ingests the
+  snapshot again from the start. Set `"transaction_mode": "none"` to keep
+  the old behavior, or `"catchup"` to batch several table commits into one
+  transaction. A distributed connector in `snapshot_and_follow` mode no
+  longer has to set `transaction_mode`.
+
+## v0.393.0
+
+- The PostgreSQL output connector in materialized mode now writes an update
+  of a row that is not in the table. Before, the `UPDATE` did not change the
+  table, so a row that is missing because an earlier batch failed to write
+  stayed missing until its key was deleted and inserted again. This repairs
+  a missing row only when its key gets an update. It does not make the table
+  complete. The connector still updates the rows that are
+  there with an `UPDATE`, and inserts the other rows with
+  `INSERT ... ON CONFLICT (key) DO UPDATE`. So an update of a missing row
+  fires `INSERT` triggers, and fails if the table has a `NOT NULL` column
+  with no default that the view does not write. With
+  `on_conflict_do_nothing`, updates do not change.
+
+- In the Enterprise edition, the garbage collection that follows a checkpoint
+  push works in passes of bounded size and starts no pass after 5 minutes,
+  leaving the other expired checkpoints to later pushes. Neither the pipeline
+  nor rclone holds the names of every file of a large backlog in memory any
+  more, and the next push waits for the garbage collection no longer than the
+  time budget plus one pass. The new `sync` settings `gc_pass_new_files`,
+  `gc_files_per_delete` and `gc_time_budget` set the limits; see [Garbage
+  collection](/pipelines/checkpoint-sync#garbage-collection).
+
+- Added the [Iceberg output connector](/connectors/sinks/iceberg), in preview.
+  It appends the changes of a view to an Iceberg table as CDC rows, through
+  a REST, AWS Glue, or Amazon S3 Tables catalog.
+- The PostgreSQL output connector now connects again and writes the batch
+  again when a connection pooler, such as PgBouncer, ends the session with
+  an error of its own (SQLSTATE `08P01`). Before, it dropped the batch. It
+  still drops a batch that fails in 10 attempts. See [connection loss and
+  connection
+  poolers](/connectors/sinks/postgresql#connection-loss-and-connection-poolers)
+  and [issue 8014](https://github.com/feldera/feldera/issues/8014).
+
+- The PostgreSQL output connector now writes a batch again when the server
+  cannot write through the session of the connector, for example on a
+  read-only server after a failover (SQLSTATE `25006`), or when a statement
+  fails for a cause on the server side: a cancelled statement, a lock that
+  is not available, a deadlock, a serialization failure, a shortage of disk
+  space or memory, a system error or an internal error. Each new attempt
+  uses a new connection. The connector makes at most 10 attempts, the first
+  one included, and then drops the batch. See [connection loss and
+  connection
+  poolers](/connectors/sinks/postgresql#connection-loss-and-connection-poolers).
+
+## v0.391.0
+
+- Security: with client certificates (`mtls.enabled`), a pipeline admits
+  only its own coordinator and hosts to the `/coordination/*` routes.  Before,
+  the control plane and the clients of `mtls.extraClientUris` could also call
+  them, and so, for example, activate a multihost host with connectors of
+  their choice before its coordinator did.  A pipeline without a coordinator
+  refuses these routes with 400 Bad Request and error code `NoCoordinator`.
+  The leader of a distributed output connector refuses a report that names a
+  host that is not a follower.  Restart running pipelines so that they run on
+  the fixed runtime.
+
+## v0.385.0
+
+- Security: pipeline diagnostics replace registered Secret values with their
+  references in the pipeline log, in `/status`, and in the connector errors of
+  `/stats`. Connector errors, debug log lines, and compile errors that printed
+  a whole configuration, URI, or option value now name the endpoint and the
+  option only. The API server removes connection credentials from stored
+  deployment errors, returned status details, pipeline events, and support
+  bundle collections, including those stored before this release. URL and
+  Postgres keyword passwords become `[REDACTED]`, including escaped and
+  multiline keyword values. Where the end of a credential cannot be
+  established, the diagnostic is cut off at the credential. Collections stored
+  before this release are sanitized at export. Bundle metadata failure reasons
+  are also sanitized. Format configuration errors no longer echo rejected
+  scalars, and their `details` no longer carry a `config` key, and JSON
+  logging redacts fields before encoding them. A stored collection item that
+  cannot be decoded is left out of the bundle with a reason. Restart running
+  pipelines so that they run on the fixed runtime. Warning: inline credentials
+  in SQL and connector configuration are still exported in the support
+  bundle's `pipeline_config.json`. See [secret
+  references](/connectors/secret-references#diagnostics).
+
+## v0.384.0
+
+- Incompatible change (REST API, fda): the endpoint
+  `GET /v0/pipelines/{pipeline_name}/circuit_profile`, which returned the
+  circuit profile as graphviz `.dot` files in a zip archive, is removed, and so
+  is the `fda circuit-profile` command.  A support bundle no longer contains
+  `circuit_profile.zip`.  To get the circuit profile, use
+  `GET /v0/pipelines/{pipeline_name}/circuit_json_profile`, which returns it as
+  JSON, or open a support bundle in the profile viewer of the Web Console.
+
+- Incompatible change: a paused pipeline no longer processes the input that
+  its connectors buffered.  The input waits until the pipeline resumes.
+  Forced input to HTTP input connectors is still processed.  The pipeline
+  reports `Paused` only after the step in progress at the pause is complete,
+  so after `pause()` returns, the views change only because of HTTP input,
+  or in a few cases such as a transaction commit or a checkpoint.  See
+  [Pausing a pipeline](/tutorials/testing#pausing-a-pipeline) and
+  [issue 7568](https://github.com/feldera/feldera/issues/7568).
+
+## v0.383.0
+
+- Checkpoint sync (Enterprise): a `bucket` that starts with `az://` syncs
+  checkpoints to Azure Blob Storage through its native API, so an S3 gateway
+  in front of the storage account is no longer necessary. See
+  [Azure Blob Storage](/pipelines/checkpoint-sync#azure-blob-storage).
+
+- Incompatible change (checkpoint sync, Enterprise): Feldera now checks the
+  `sync` configuration each time a pipeline starts. Before, only a start in
+  standby mode did the checks. A pipeline does not start if `read_bucket` is
+  the same location as `bucket`, if `read_bucket` and `bucket` are in
+  different object stores, or if the deprecated `standby` field is `true`. See
+  [Configuration checks at start](/pipelines/checkpoint-sync#configuration-checks-at-start).
+- Delta Lake and Iceberg input connectors: the conversion of the data that
+  the connector reads to SQL records is faster. In a benchmark of this
+  conversion with rows of about 100 columns, it takes about 70% less time.
+  The conversion now runs on its own pool with one thread per CPU core, so it
+  no longer delays other work in the pipeline.
+- Delta Lake and Iceberg input connectors: when `num_parsers` is not set, it
+  is now the number of CPU cores available to the pipeline, at most 16.
+  Before, it was 4. All connectors of a pipeline together keep at most two
+  record batches per CPU core in the parsers, so many connectors, or a large
+  `num_parsers`, no longer add memory use for each connector. In the REST
+  API, `num_parsers` can now be `null`, which means that it is not set.
+
+## v0.382.0
+
+- Incompatible change (support bundles): in new collections,
+  `pipeline_config.json` no longer has `program_info.dataflow`, which was a
+  copy of `dataflow_graph.json`.
+
+- The API server now accepts JSON request bodies of up to 64 MiB. Before, the
+  limit was 2 MiB. When you create or update a pipeline, the body holds its SQL
+  program, Rust UDF code, configuration, name, description and tags. Change the
+  limit, in bytes, with `--max-json-body-bytes` or
+  `FELDERA_MAX_JSON_BODY_BYTES` (in the Helm chart, through
+  `controlPlane.env`). The server holds each body in memory while it parses
+  it, so a lower limit caps the memory one request can use. A request over the
+  limit gets `413 Payload Too Large`, and the message now names the setting.
+
+- Delta Lake: applying a deletion vector no longer fails on Parquet files that
+  Databricks Photon writes with 256-value `DELTA_BINARY_PACKED` miniblocks, as
+  it does for tables with `delta.parquet.format.version = 2.12.0`. Before, the
+  read failed with `cannot skip miniblock of size 256`, and the input connector
+  retried the file without making progress.
+
+- Incompatible change (Enterprise): the compiler server image no longer
+  includes the AWS CLI.  In `credential-provider` values, replace
+  `aws codeartifact get-authorization-token` with `codeartifact-token`, which
+  fetches CodeArtifact tokens for private Cargo registries.  See
+  [Private Cargo registry](/get-started/enterprise/private-cargo-registry).
+
+- Incompatible change: if both `max_rss` and `resources.memory_max` are
+  set, the pipeline's memory budget is the smaller of the two.  Before, it
+  was `max_rss`.  A pipeline whose `datafusion_memory` is not less than
+  `resources.memory_max` now fails to start with a
+  `DatafusionMemoryExceedsBudget` error.  To start it, make
+  `datafusion_memory` smaller.  A resize of `memory_max` now changes the
+  budget of a running pipeline also when `max_rss` is set.
+
+- Storage: a pipeline now keeps only its newest checkpoint on storage.
+  Before, it also kept the checkpoint before it, which could use as much
+  storage again as the pipeline's state.  A multihost pipeline deletes
+  the older checkpoint when every host has written the newest one.
+
+- Enterprise (multihost): the Delta Lake output connector, with `mode` set to
+  `append` and `update_mode` set to `cdc`, and the null output connector,
+  support `distributed: true`.  On other output connectors, it still has no
+  effect.  A distributed output connector runs on every host, and each host
+  writes the part of the output on its own workers.  A distributed Delta Lake
+  output still commits each transaction once.  It does not support output
+  buffering.  See
+  [Distributed connectors](/connectors/sinks/delta#distributed-connectors).
+
+- Incompatible change (multihost): a multihost pipeline no longer supports
+  `send_snapshot`.  A pipeline with an output connector that sets it fails to
+  start, and HTTP egress refuses `send_snapshot=true`.  To read the whole of a
+  view, use an ad hoc query.
+
+- Behavior change (multihost): a new multihost pipeline keeps the state of
+  each materialized view on all of its hosts, instead of on the one host that
+  runs the view's output connectors, so that a large view's work spreads over
+  all hosts.  A pipeline that restarts from a checkpoint keeps the layout of
+  its checkpoint, so the upgrade does not move the state of existing
+  pipelines.  The runtime setting `dev_tweaks.view_integrals` chooses the
+  layout: `all_hosts` spreads the state of an existing pipeline, and
+  `one_host` keeps it on one host.  A change of layout rebuilds the state of
+  the views, as a bootstrap, which by default waits for approval (see
+  [Modifying a pipeline](/pipelines/modifying)) and needs the tables that the
+  views read to be materialized.  It cannot be a concurrent bootstrap.
+
+## v0.380.0
+
+- Incompatible change (SQL): the compiler no longer supports the `INTERNED`
+  column annotation, and a program that uses it fails to compile.  Remove the
+  annotation to get the same results.  `INTERNED` is no longer a reserved
+  keyword.
+
+## v0.379.0
+
+- Incompatible change (Enterprise, Kubernetes): with
+  `kubernetesRunner.enablePerPipelineNamespace`, a pipeline can select a
+  namespace with `resources.namespace` only if the operator lists the
+  namespace in the Helm value `kubernetesRunner.allowedPipelineNamespaces`
+  as an exact name or a pattern.  Before, such a pipeline could select any
+  namespace.  A pipeline that already runs in another namespace can still
+  be stopped.
+
+- Iceberg input: in follow mode, a retry after a failed read no longer
+  ingests the rows that the failed read already ingested. Before, a retry
+  ingested them again, and a deleted row could get a negative weight on a
+  table without a primary key.
+
+- OIDC (login and federated tokens): when a refresh of an issuer's signing
+  keys fails, the API server keeps using the keys it fetched before, for up to
+  1 hour.  Before, one failed fetch refused every token of that issuer with a
+  401 for the refresh cooldown, which is 30 seconds for federated tokens.
+- Connectors: Feldera now rejects a connector with `max_queued_records` (or
+  `max_queued_size`) set to 0. Before, such a configuration was accepted, but
+  the connector never read or wrote any data.
+
+- Behavior change (support bundle): the download starts at once. While it
+  collects new data, it writes a line every 10 seconds to `collection_log.txt`,
+  so a proxy does not close a slow download. Each request to the pipeline stops
+  after 120 seconds, including its response body.
+
+- Behavior change (Python SDK): `Pipeline.support_bundle()` no longer retries
+  a bundle that collects new data, because each retry starts a new collection.
+
+## v0.378.0
+
+- API: when the API server cannot open a connection to a pipeline, it now
+  sends a 503 with error code `PipelineInteractionConnectFailed`. Before, it
+  sent `PipelineInteractionUnreachable`, the code it also uses when the
+  connection fails during a request. The request was not sent, so a client
+  can safely retry it. The Python SDK and the Rust client now retry it for
+  all requests, HTTP ingress included.
+
+- Enterprise (Kubernetes): `POST`, `PUT`, and `PATCH /v0/pipelines` also
+  refuse a `runtime_config` with `resources.memory_min` or
+  `resources.memory_max` above `kubernetesRunner.upperLimitMemoryMegabyte`, or
+  with both `storage_min` and `storage_max` when
+  `kubernetesRunner.enableStorageAutoscaling` is off, with a 400
+  `InvalidRuntimeConfig` error.  A `PATCH` of `deployment_config` refuses
+  memory above the limit.  Before, the next start failed.  See
+  [Resource limits](/pipelines/configuration#resource-limits).
+
+- Behavior change: on all installations, `POST`, `PUT`, and
+  `PATCH /v0/pipelines` refuse a `runtime_config` with `resources.memory_min`
+  more than `resources.memory_max`, with a 400 `InvalidRuntimeConfig` error.
+  A pipeline stored with such values still loads.
+
+- Iceberg input connector: follow mode reads V3 deletion vectors, so
+  merge-on-read `DELETE`, `UPDATE` and `MERGE` stream as changes.
+
+- Behavior change (Iceberg input connector): follow mode stops with an error
+  when a snapshot deletes rows and the table still has V2 delete files. Before,
+  it could emit rows that were already deleted.
+
+- Behavior change (Iceberg input connector): a read that a retry cannot fix,
+  such as a read of a missing file in follow mode, now fails at once.
+
+## v0.377.0
+
+- Experimental (Enterprise, Kubernetes): `deployment_config` in
+  `PATCH /v0/pipelines/{name}` can also grow the storage of a running pipeline,
+  through `storage_min` and `storage_max`, and change its volume attributes
+  class, through `volume_attributes_class`.  `storage_min` and `storage_max` can
+  only increase, and only when they are already set.  A resize outside the
+  [resource limits](/pipelines/configuration#resource-limits) of the
+  installation is refused.  See
+  [Resizing a running pipeline](/pipelines/configuration#resizing-a-running-pipeline).
+  A start that keeps storage now takes the volume attributes class from the
+  last deployment.  If you changed the class of a stopped pipeline before this
+  upgrade, change it again before its next start.
+
+- Enterprise (Kubernetes): with the Helm value `mtls.enabled`, the hosts of a
+  multihost pipeline exchange data over TLS.  Each host presents its pipeline
+  certificate and admits only hosts of the same pipeline.  Set
+  `dev_tweaks.tls_exchange` to `false` to exchange data in plaintext.  See
+  [Client certificates](/get-started/enterprise/https#client-certificates).
+
+- Bug fix (Iceberg input connector): nested columns in data files without
+  field ids, such as files added with `add_files`, now read their real values
+  instead of NULL. If the table has no name mapping, these columns now read as
+  NULL instead of values matched by position. A follow pipeline that read such
+  a file before the upgrade can show wrong rows when the file is deleted later.
+
+- Behavior change (CSV output): a connector with the `index` property fails at
+  startup. Before, the connector ignored the index and wrote each update as a
+  delete and an insert. Remove `index` from the connector to get the same
+  output as before.
+
+- Behavior change (JSON output with `"update_format": "debezium"` and the
+  default `kafka_connect_json_converter` flavor): the schema in the value of
+  each message now declares `before`. Before, it declared only `after` and
+  `op`, so a Kafka Connect consumer got each `d` event without the deleted
+  row. Messages are larger, because the schema of the row is in each message
+  twice.
+
+## v0.376.0
+
+- Behavior change (Python SDK): a request that is not idempotent, such as
+  HTTP ingress, `patch_pipeline` or a checkpoint, no longer retries after a
+  502, 503 or 504 response or a read timeout, because the server may already
+  have applied it and a retry could apply it twice (for example, insert the
+  same rows twice). It still retries a connect timeout, a 408 or 429
+  response, and a 503 whose error code shows the request was not applied
+  (`DeadlockDetected`, `LockTookTooLong`, `PipelineInteractionNotDeployed`,
+  `CompilerUnavailable`). GET requests and idempotent requests keep the full
+  retry policy.
+- Behavior change (DynamoDB output): a `BatchWriteItem` request that fails
+  with a retryable error, throttling included, is retried with backoff
+  against the `max_retries` budget instead of dropping the chunk once the
+  AWS SDK's own attempts run out. One budget now covers unprocessed items,
+  transient transaction cancellations, retryable request errors, temporary
+  credential failures, and item collections over their size limit. An error
+  that a retry cannot fix, such as a validation error or a missing table,
+  drops the chunk at once in both write modes, where transactional mode used
+  to retry it, and the other chunks of the step are still written, where a
+  failed chunk used to drop the rest of the step uncounted. Stale credentials
+  and unknown transaction cancellation reasons are retried. The connector
+  reports itself unhealthy once a chunk has retried for ten seconds and after
+  a chunk gives up, and healthy again once the writes land. The metric
+  `dynamodb_output_retries_total` counts retries as they start, and the gauge
+  `dynamodb_output_retrying_chunks` shows the chunks retrying now.
+  Diagnostics retain cancellation causes without dumping raw HTTP responses
+  or returned item data.
+  See [Retries and health](/connectors/sinks/dynamodb#retries-and-health).
+
+- Bug fix (Python SDK, fda): `commit_transaction(transaction_id=N)` and
+  `fda commit-transaction` failed with "doesn't match current active
+  transaction" if an earlier transaction, for example one that a connector
+  started, was still committing. Without a transaction ID, they returned
+  before the API's transaction committed. Now both wait for the transaction
+  that `start_transaction` started.
+
+- `POST /v0/pipelines/{pipeline_name}/commit_transaction` accepts optional
+  `transaction_id` and `incarnation_uuid` query parameters, and
+  `start_transaction` returns `incarnation_uuid`. With them, the pipeline
+  commits only the named transaction. A retry of the last commit succeeds
+  and does nothing. A commit of a transaction that a pipeline restart lost
+  fails, with `IncarnationUuidMismatch` if the request has
+  `incarnation_uuid`. The Python SDK and `fda` send both. In Python,
+  `Pipeline.start_transaction_response()` returns both values, and
+  `commit_transaction()` takes `incarnation_uuid`. See
+  [Transactions](/pipelines/transactions).
+
+## v0.373.0
+
+- With `FELDERA_REFUSE_LOCAL_FILE_URIS=true`, Delta Lake and Iceberg connectors
+  refuse local paths, such as `file:///etc` or `/etc`, also when a secret or an
+  environment variable holds the path.
+
+- Behavior change (exactly-once Kafka output): the connector no longer limits
+  delivery retries to five, and a failed commit no longer leaves the connector
+  stuck while the pipeline runs. It keeps the records of the open transaction,
+  aborts the transaction after a delivery failure, sends the records again,
+  and commits, with a backoff of up to ten seconds, until the commit succeeds
+  or the pipeline stops. It reports unhealthy while it recovers. A fatal
+  producer error or an unclassified transaction error holds the output thread
+  until the pipeline is stopped instead of dropping later output. Fencing by
+  another instance or by the broker after a transaction timeout requires a
+  restart. Records the client refuses are reported once, even when first
+  discovered during replay. A refusal by the broker, a revoked permission, a
+  missing topic or a transaction longer than `transaction.timeout.ms` is
+  reported as a connector error after three aborts in a row, and no record is
+  dropped. Above 64 MiB the kept records spill to a file in
+  the pipeline's storage directory. New metrics `kafka_output_transaction_aborts_total`,
+  `kafka_output_commit_retries_total` and `kafka_output_replay_spool_bytes`.
+  See [Exactly-once delivery and recovery](/connectors/sinks/kafka#exactly-once-delivery-and-recovery).
+
+- Enterprise (Kubernetes): `POST`, `PUT`, and `PATCH /v0/pipelines` refuse a
+  `runtime_config` with a `resources.storage_class` or
+  `resources.volume_attributes_class` that is not on the allowlist of the
+  installation, or a `resources.storage_min` or `resources.storage_max` above
+  `kubernetesRunner.upperLimitStorageMegabyte`, with a 400
+  `InvalidRuntimeConfig` error.  Before, the API accepted these values and the
+  next start failed.  On all installations, `storage_min` cannot be more than
+  `storage_max`.  A pipeline stored with such values still loads.  See
+  [Resource limits](/pipelines/configuration#resource-limits).
+
+- Incompatible change (SQL): date arithmetic now matches the SQL
+  standard.  An interval holds whole numbers in every field except
+  `SECOND`, and an operation that produces an interval truncates the value
+  toward zero to the last field of its type (see
+  [the interval types](/sql/datetime#the-interval-types)):
+  - A cast between interval types:
+    `CAST(INTERVAL '19' MONTH AS INTERVAL YEAR)` is now `INTERVAL '1' YEAR`
+    instead of 19 months, so `DATE '2020-01-01' + CAST(INTERVAL '19' MONTH
+    AS INTERVAL YEAR)` is now 2021-01-01 instead of 2021-08-01.
+    `CAST(INTERVAL '25' HOUR AS INTERVAL DAY)` is now `INTERVAL '1' DAY`
+    instead of 25 hours.
+  - A cast of a number with a fraction: `CAST(1.5 AS INTERVAL YEAR)` is
+    now `INTERVAL '1' YEAR` instead of 18 months, and
+    `CAST(-1.5 AS INTERVAL DAY)` is now `INTERVAL '-1' DAY` instead of
+    -36 hours.
+  - The product or the quotient of an interval and a number, which has
+    the type of the interval: `INTERVAL '1' YEAR * 1.5` is now
+    `INTERVAL '1' YEAR` instead of 18 months, and `INTERVAL '1' DAY / 2`
+    is now `INTERVAL '0' DAY` instead of 12 hours.
+  - The difference of two dates, times or timestamps, which has the type
+    of its qualifier and counts the boundaries of its last field between
+    the two values: `(DATE '2021-01-01' - DATE '2020-12-31') YEAR` is now
+    `INTERVAL '1' YEAR` instead of 0 months, and
+    `(DATE '2021-03-01' - DATE '2020-01-01') YEAR` is now
+    `INTERVAL '1' YEAR` instead of 14 months.  `TIMESTAMPDIFF` does not
+    change.
+
+## v0.372.0
+
+- Behavior change (non-fault-tolerant Kafka output): temporary delivery
+  failures are retried without a deadline by default, replacing the former
+  five-minute limit. When the broker is down the producer queue fills,
+  the connector blocks, and the pipeline waits behind it until the broker is
+  back. Set `message.timeout.ms` or its alias `delivery.timeout.ms` in the
+  transport configuration to restore a bound. Permanent errors and explicit
+  timeout or retry limits can still lose records. The connector reports
+  unhealthy after a failed delivery, or when a message has waited ten seconds
+  for delivery with no delivery completed meanwhile, and recovers after
+  successful delivery when no messages remain overdue.
+  Broker connection failures are logged as warnings and no longer counted
+  as connector errors, since the queued records are not lost.
+  Metrics prefixed `kafka_output_` expose producer queue depth, delivery
+  counts, and queue wait time. See
+  [Kafka output delivery and metrics](/connectors/sinks/kafka#delivery-retries-and-backpressure).
+
+- NATS input connector: the client library is updated to async-nats 0.51.0,
+  which fixes spurious missing-heartbeat errors while messages are buffered
+  and pull consumers looping on `409 Exceeded MaxRequest*`. The `max_batch`,
+  `max_bytes` and `max_expiry` consumer settings now reach the server, where
+  earlier releases dropped them. A consumer that the library recreates is
+  named `<prefix>_<uuid>_<n>`, and the connector deletes it together with its
+  own. See [consumer lifecycle](/connectors/sources/nats#consumer-lifecycle).
+
+## v0.371.0
+
+- Delta Lake input connector: `uc://` tables can use Databricks workload
+  identity federation. Set `unity_client_id`, `databricks_host` and
+  `unity_federated_token_file` (for example a Kubernetes service account
+  token) instead of `unity_client_secret`. See
+  [Unity catalog](/connectors/sources/delta).
+
+- Enterprise (Kubernetes): with the Helm value `mtls.enabled`, the compiler,
+  runner, pipeline and coordinator servers require client certificates.  A
+  pipeline may only download its own binary and program info, and may not
+  call the runner or another pipeline.  Clients that reach a pipeline
+  directly, instead of through the API server, are refused.  It requires
+  `httpsSecretRef`, `caSecretRef` and cert-manager.  Restart running
+  pipelines after you turn it on.  `mtls.extraClientUris` lets external
+  clients, such as sidecars, call pipelines directly.  See
+  [client certificates](/get-started/enterprise/https#client-certificates).
+
+- Enterprise (Kubernetes): with `caSecretRef` set, pipeline pods mount only
+  the certificate of `httpsSecretRef`, not its key, and the API server mounts
+  only the certificate of `caSecretRef`.
+
+- Incompatible change (Enterprise, Kubernetes): a pipeline can select a
+  Kubernetes service account with `resources.service_account_name` only if
+  the operator lists the account in the Helm value
+  `pipeline.allowedServiceAccountNames`.  The list is empty by default, so a
+  pipeline that sets `resources.service_account_name` fails to start until
+  the operator adds its account.  The service account is the pipeline pod's
+  Kubernetes identity: list only accounts without Kubernetes API
+  permissions, such as accounts that only carry an IRSA role.  The chart
+  refuses its own control-plane service accounts in the list.
+
+- Incompatible change (Enterprise, Kubernetes): pipeline pods no longer get
+  a Kubernetes API token (`automountServiceAccountToken: false`) or the
+  environment variables that Kubernetes adds for each service in the
+  namespace (`enableServiceLinks: false`).
+
+- Incompatible change: `env` in the runtime configuration reserves more
+  names: `BASH_ENV`, `BASHOPTS`, `ENV`, `IFS`, `PATH`, `PS4`, `SHELLOPTS`,
+  `GCONV_PATH`, `GLIBC_TUNABLES`, `LOCPATH`, `NLSPATH`, `OPENSSL_CONF`,
+  `OPENSSL_ENGINES`, `OPENSSL_MODULES`, and names that start with
+  `BASH_FUNC_` or `LD_`.  The API refuses a pipeline that sets one, and an
+  existing pipeline that sets one fails to start until the variable is
+  removed.
+
+## v0.370.0
+
+- Experimental (Enterprise, Kubernetes): a resize of `memory_max` with
+  `PATCH /v0/pipelines/{name}` also changes the memory budget of the
+  running pipeline, unless `max_rss` is set.  A smaller budget applies at
+  once, so the pipeline moves state to storage before the pod shrinks.  A
+  larger budget applies when the pod has grown.  See
+  [Resizing a running pipeline](/pipelines/configuration#resizing-a-running-pipeline).
+
+- `GET /v0/pipelines/{pipeline_name}/logs` accepts `follow=false`, which
+  returns the retained logs and ends the response instead of waiting for
+  new lines. Support bundles use it to collect logs, and so does `fda logs`
+  without `--watch`. In Python, `Pipeline.logs(follow=False)` and
+  `FelderaClient.get_pipeline_logs(name, follow=False)` request it.
+
+- Python SDK: `FelderaClient` can now list, look up and delete API keys
+  (`list_api_keys()`, `get_api_key()`, `delete_api_key()`) and manage the
+  members of the current tenant (`list_tenant_members()`,
+  `add_tenant_member()`, `set_tenant_member_role()`,
+  `remove_tenant_member()`), matching `fda apikey` and `fda member`.
+
+- Bug fix (Parquet output): a deletion in the output of a view with a Parquet
+  output connector crashed the pipeline.  The connector now reports an
+  encoder error for that batch instead; the Parquet format still cannot
+  represent deletes.
+
+- Incompatible change (PostgreSQL CDC input connector): a connector whose
+  `source_table` has `INHERITS` children used to deliver the children's rows
+  in its initial read, but never their later changes. The initial read now
+  delivers the parent's own rows only, as the change stream always did. A
+  pipeline that reads `public.orders` and relied on seeing the rows of
+  `public.orders_archive INHERITS (public.orders)` gets them after the
+  upgrade only once the child has a connector of its own: run
+  `ALTER PUBLICATION feldera_orders ADD TABLE public.orders_archive` and
+  attach a second `postgres_cdc_input` connector with
+  `"source_table": "public.orders_archive"` to the same Feldera table. See
+  [Inherited tables](/connectors/sources/postgresql-cdc#inherited-tables).
+
+- PostgreSQL CDC input connector: the special values `infinity` and
+  `-infinity` of a `DATE`, `TIMESTAMP` or `TIMESTAMPTZ` column, and the `TIME`
+  value `24:00:00`, have no counterpart in the Feldera types. A row that holds
+  one is now reported as a malformed record and skipped, like any other row
+  that fails to parse; all other values of these columns are unaffected. The
+  connector used to report an etl decoding error for such a row instead.
+
+- Incompatible change (SQL): `REAL` and `DOUBLE` `-0.0` and `0.0` are
+  not distinguished.  An operation that produced `-0e0` now produces `0e0`:
+  for example, casting `-x` to a string gives `0.0` when `x` is zero,
+  and `1e0 / -0e0` is `Infinity`.
+
+- Incompatible change (input formats): an input value of type `DATE`,
+  `TIME`, `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE` outside the legal range
+  is now a parse error.  Before this change, such a
+  value was accepted: for example, a timestamp of `253402300800000000`
+  microseconds in an Avro or Parquet input became `10000-01-01 00:00:00`.
+
+- Incompatible change (SQL): `<`, `<=`, `>` and `>=` are no longer
+  allowed between `ROW` values, and neither are `BETWEEN`, `GREATEST`,
+  `LEAST`, `GREATEST_IGNORE_NULLS` and `LEAST_IGNORE_NULLS` with `ROW`
+  arguments, so some programs that used to compile are now rejected.
+  The same holds for `ARRAY` and `MAP` values that contain `ROW` values,
+  such as `ROW(x INT) ARRAY`; `=` and `<>` remain allowed on them.
+  These operations placed a `NULL` field before any other value, so
+  `ROW(1, NULL) < ROW(1, 2)` was `true`; standard SQL gives `NULL`.
+  Compare the fields instead, for example
+  `r.x < s.x OR (r.x = s.x AND r.y < s.y)`.  A user-defined type
+  declared with `CREATE TYPE ... AS (...)` is a `ROW` type, so the
+  restriction covers its values too.  `ORDER BY`, `MIN` and `MAX` still
+  accept `ROW` values.  See
+  [comparing `ROW` values](https://docs.feldera.com/sql/comparisons#comparing-row-values).
+
+## v0.369.0
+
+- Python SDK: the new `reloadable_tables` argument of `Pipeline.start()`,
+  `start_paused()`, `start_standby()`, and `restart()` lists the tables that
+  bootstrapping may reload. With `bootstrap_policy=BootstrapPolicy.ALLOW`, the
+  SDK approves the bootstrap only if each modified table is in the list.
+  Otherwise it raises `TableReloadNotAllowedError`, and the pipeline stays in
+  `AwaitingApproval`. See
+  [Approving reloads of selected tables](/pipelines/modifying#approving-reloads-of-selected-tables-python-sdk).
+
+- Avro output connectors encode views with `ROW` (user-defined type) columns
+  under a generated schema: each `ROW` becomes a nested record, named after its
+  path in the view, such as `v_c` for column `c` of view `v`, `v_a_item` for
+  the elements of an array column `a`, and `v_m_value` for the values of a map
+  column `m`. Before, such a view failed with "not implemented: Avro encoding
+  for user-defined SQL types".
+
+- Incompatible change (SQL): a `DATE` computation whose result is before
+  `0001-01-01` or after `9999-12-31` now stops the pipeline with an
+  error.  Before this change, such a computation produced an illegal
+  date: for example, `DATE '9999-12-31' + INTERVAL '1' DAY` produced
+  `10000-01-01`.
+
+- Incompatible change (SQL): the same applies to `TIMESTAMP` and
+  `TIMESTAMP WITH TIME ZONE` computations, whose legal range is
+  `0001-01-01 00:00:00` to `9999-12-31 23:59:59.999999`.
+
+- Incompatible change (SQL): a cast from a number to `TIMESTAMP` keeps
+  the fraction of a second, as documented: `CAST(1500 AS TIMESTAMP)` is
+  now `1970-01-01 00:00:01.500`, and `CAST(1.5e0 AS TIMESTAMP)` is
+  `1970-01-01 00:00:00.0015`.  Before this change, the result had no
+  fractional seconds (`1970-01-01 00:00:01`).
+
+- Incompatible change (user-defined preprocessors): connector metadata
+  attributes are now `VariantValue`s instead of `Variant`s.
+  `ConnectorMetadata::get_by_name` returns `Option<&VariantValue>`, and
+  `ConnectorMetadata::get`, which took a `Variant` key, is removed.
+  Replace a pattern such as `Some(Variant::String(topic))` with
+  `Some(VariantValue::String(topic))`, where `topic` is a Rust `String`.
+  `feldera_sqllib` re-exports `VariantValue`.  See
+  [`ConnectorMetadata`](/sql/udf#connectormetadata).
+
+- Incompatible change (connectors): some connector metadata attributes
+  have new types.  Casts such as
+  `CAST(CONNECTOR_METADATA()['avro_schema_id'] AS INT UNSIGNED)` and
+  `CAST(CONNECTOR_METADATA()['kafka_headers'] AS MAP<STRING, VARBINARY>)`
+  give the same results as before; only a program that reads the raw
+  `VARIANT` value can see the difference.
+  - The Avro format reports `avro_schema_id` as a `BIGINT` instead of an
+    `INT UNSIGNED`.
+  - The Kafka connector reports a header without a value as a `VARIANT`
+    null instead of a SQL `NULL` in `CONNECTOR_METADATA()['kafka_headers']`.
+  - In the `connector_metadata` parameter of the HTTP input connector, a
+    non-negative integer is a `BIGINT` instead of a `BIGINT UNSIGNED`, and
+    a number with more than 38 digits is rejected.
+
+- Bug fix (SQL): a column `DEFAULT` that applies `TYPEOF` or `TO_JSON` to
+  `CONNECTOR_METADATA()`, and a `VARIANT` column with
+  `DEFAULT VARIANTNULL()`, failed to compile.  A column default now reads
+  connector metadata as a `SqlVariant`, like every other `VARIANT` value,
+  so building a pipeline also no longer reports a deprecation warning for
+  each table and view.
+
+- Bug fix (Delta Lake output connector): with the default
+  `"variant_encoding": "variant"`, writing a `VARIANT` that holds some
+  `DECIMAL` values, such as `1500000000` or `0.0000000001`, failed,
+  although the Parquet variant encoding can hold them.  The connector now
+  writes these values.
+
+## v0.368.0
+
+- In a multihost pipeline, a Kafka input connector can now divide the
+  partitions of its topic among the hosts, and a Delta Lake or Iceberg input
+  connector can divide the data files of its snapshot.  Set the new connector
+  attribute [`distributed`](/connectors#distributed) to `true`.  See
+  distributed connectors for
+  [Kafka](/connectors/sources/kafka#distributed-connectors),
+  [Delta Lake](/connectors/sources/delta#distributed-connectors), and
+  [Iceberg](/connectors/sources/iceberg#distributed-connectors).
+
+- Incompatible change (SQL): a cast from `DOUBLE` or `REAL` to `DECIMAL`
+  now gives the same result as Calcite.  It uses the shortest decimal form
+  of the value, then truncates it to the scale.  Before, the cast
+  sometimes lost a digit or added digits: `CAST(0.29e0 AS DECIMAL(10, 5))`
+  gave `0.28999` and now gives `0.29000`, and
+  `CAST(-99.99e0 AS DECIMAL(38, 20))` gave `-99.99000000000000262144` and
+  now gives `-99.99000000000000000000`.  A `REAL` is converted to `DOUBLE`
+  first, so `CAST(CAST(0.1e0 AS REAL) AS DECIMAL(38, 20))` gives
+  `0.10000000149011612000`.  An input format that gives a binary
+  floating-point value for a `DECIMAL` column now also keeps all the
+  digits of its shortest form, instead of only 16.  JSON input does not
+  change.
+
+- Python SDK: preserve view columns and their pandas types when an output batch is empty.
+
+- Experimental: the Delta Lake output connector can keep a table equal to
+  its view instead of appending a change log. Set `update_mode` to `merge`: the
+  connector appends each new row version and marks the old one deleted
+  in a deletion vector, so a reader sees one live row per key and a
+  flush never rewrites a data file. An existing target table must have
+  `delta.enableDeletionVectors` set, and the pipeline must be the only
+  process writing rows to it. `auto_compact` has the
+  connector compact the table itself, which reclaims the superseded
+  rows. See [merge mode](/connectors/sinks/delta#merge-mode).
+
+- Incompatible change (`VARIANT`, Rust UDFs): `VARIANT` values are
+  implemented by the `SqlVariant` Rust struct.  This feature previously
+  required `SET FELDERA_FLAT_VARIANT = 'ON'`.
+
+  A user-defined function that takes or returns a `VARIANT` now receives
+  `feldera_sqllib::SqlVariant`, which names whichever representation
+  `VARIANT` uses, rather than the enum `feldera_sqllib::Variant`.
+  `SqlVariant` is not an enum, so code that matched on `Variant::String(..)`
+  and the other arms needs rewriting.  The enum is deprecated and will be
+  removed.
+
+  Because connectors still report record metadata as the enum, building a
+  pipeline reports one deprecation warning per table and view, naming
+  `Variant` in code the compiler generates rather than in anything you
+  wrote.  Those warnings are harmless and go away with the enum.  Connector
+  metadata itself will move to `SqlVariant` in a future release, so a
+  preprocessor that matches on the arms of the enum will need rewriting
+  then; see [`ConnectorMetadata`](/sql/udf#connectormetadata).
+
+  The storage formats of the two representations are not compatible, so a
+  pipeline with a `VARIANT` column rebuilds its state from scratch on
+  upgrade: a view is recomputed from its inputs, and a table re-ingests from
+  its connector.  The pipeline does not do this on its own.  It reports the
+  tables and views it would rebuild and waits for approval, so an upgrade
+  never discards state without consent.
+
+  Setting [`FELDERA_FLAT_VARIANT`](/sql/grammar#experimental-options) to
+  `OFF` keeps the previous behavior on both counts: the program's
+  user-defined functions continue using the legacy representation and need
+  no changes, and the pipeline resumes from its existing checkpoint instead
+  of rebuilding.  Set it before the pipeline runs with the new
+  representation: once the pipeline checkpoints, setting it no longer
+  recovers the earlier state.
+
+## v0.367.0
+
+- Pipelines without fault tolerance no longer write a checkpoint on
+  `SIGTERM`.  On Kubernetes, Force Stop also sends `SIGTERM`, so such a
+  pipeline could keep a checkpoint the user did not ask for.
+
+- Incompatible change (SQL compiler): a pipeline compiled with this release
+  cannot reuse the state that an earlier release saved for its views.  When
+  the pipeline resumes from such a checkpoint, it must bootstrap all its views
+  from its tables, which takes more time than a typical bootstrap.  Materialized tables can reuse their existing saved state.
+
+- Incompatible change (SQL compiler): a pipeline whose program uses `NOW()`
+  cannot resume from a checkpoint that an earlier release saved.
+  Bootstrapping a pipeline compiled with a previous version of the
+  compiler will be impossible. After recompilation stop the pipeline, clear its storage, and start it again.  The
+  pipeline then ingests all its input data again.
+
+- Avro input connector: the new `cdc_field` property names a field that holds
+  the operation type of each raw Avro record: `I` (insert), `U` (upsert), or
+  `D` (delete).  A Feldera Avro output connector with `cdc_field` set writes
+  these values.  See
+  [Ingesting change data capture (CDC) records](/formats/avro#ingesting-cdc-records).
+
+- Incompatible change (pipeline process): the pipeline binary reads its
+  configuration file as JSON only, so its `--config-file` argument must name
+  a JSON file. The pipeline manager writes `config.json` and no longer writes
+  `config.yaml`. A pipeline binary has preferred `config.json` since release
+  0.155.0, so a pipeline pinned to that release or a later one is not
+  affected. In the Enterprise edition, the pipeline `ConfigMap` carries only
+  `config.json`.
+
+- Bug fix (Iceberg input connector): in `snapshot_and_follow` mode, a pipeline
+  that restarted from a checkpoint taken after the connector read the
+  initial snapshot read that snapshot again, so a table without a primary
+  key got duplicate rows.  Now the connector continues to follow the table
+  after the last snapshot that it ingested.  A checkpoint taken before this
+  fix still makes the connector read the snapshot again once.  See
+  [Iceberg input connector](/connectors/sources/iceberg).
+
+- Deprecation (pipeline and connector configuration): every size setting now
+  takes a string with a unit, in the format Kubernetes uses for a quantity,
+  such as `"16G"`, `"4Gi"`, `"512Mi"` or `"4096"`. Accepted units are `k`,
+  `M`, `G`, `T`, `P` and `E` (powers of a thousand) and `Ki`, `Mi`, `Gi`,
+  `Ti`, `Pi` and `Ei` (powers of 1024), each with or without a trailing `B`;
+  a bare number is a number of bytes. A setting whose old name counted
+  megabytes or mebibytes refuses a quoted number with no unit, such as
+  `"16000"`, since the unquoted `16000` meant megabytes: write `"16G"`. Each
+  setting loses the unit from its name, so `memory_mb_max` becomes
+  `memory_max`, and the settings whose name carried no usable unit take a
+  name that says what they measure, as the table below shows. The old name remains a deprecated alias of the new one
+  and takes the bare number it always took, so an existing configuration
+  keeps working, and the pipeline logs a warning that names the setting and
+  the value to write instead. Writing both names of one setting is an error.
+  The old names are removed no earlier than release 0.369.0.
+
+  The NATS consumer's `max_bytes` is not part of this scheme: it is a NATS
+  pull option passed through as NATS spells it.
+
+  | Old name (unit)                          | New name                       |
+  |------------------------------------------|--------------------------------|
+  | `max_rss_mb` (MB)                        | `max_rss`                      |
+  | `datafusion_memory_mb` (MB)              | `datafusion_memory`            |
+  | `storage.cache_mib` (MiB)                | `storage.cache_size`           |
+  | `storage.min_storage_bytes` (bytes)      | `storage.min_spill_size`       |
+  | `storage.min_step_storage_bytes` (bytes) | `storage.min_step_spill_size`  |
+  | `resources.memory_mb_min`, `resources.memory_mb_max` (MB) | `resources.memory_min`, `resources.memory_max` |
+  | `resources.storage_mb_min`, `resources.storage_mb_max` (MB) | `resources.storage_min`, `resources.storage_max` |
+  | `resources.autoscaling.storage.scale_threshold_available_mb` (MB) | `resources.autoscaling.storage.scale_threshold_available` |
+  | connector `max_queued_bytes` (bytes)     | `max_queued_size`              |
+  | `dev_tweaks.storage_mb_max` (MiB)        | `dev_tweaks.storage_max`       |
+  | `dev_tweaks.fbuf_slab_bytes_per_class`, `lazy_input_map_key_block_bytes`, `exchange_channel_capacity_bytes` (bytes) | `fbuf_slab_size_per_class`, `lazy_input_map_key_block_size`, `exchange_channel_capacity` |
+  | File input `buffer_size_bytes` (bytes)   | `buffer_size`                  |
+  | DynamoDB and Postgres output `max_buffer_size_bytes` (bytes) | `max_buffer_size` |
+  | Postgres CDC `batch.max_bytes` (bytes)   | `batch.max_size`               |
+  | `deployment_config.resources.memory_mb_min`, `memory_mb_max` (MB) | `memory_min`, `memory_max` |
+
+  For a client that reads the configuration back:
+
+  - A configuration is stored under the new names the next time it is saved,
+    and the API then returns it under those names, as `"16G"` rather than
+    `16000`. A pipeline stored before this change and not saved since comes
+    back under the old names, so a client must accept either.
+  - The OpenAPI schema lists only the new names.
+  - The Python SDK's `Resources`, `Storage` and `RuntimeConfig` take the new
+    arguments as strings such as `"16Gi"`, and read them back from either
+    spelling. The old arguments and attributes such as `memory_mb_max` remain
+    as deprecated properties that return a whole number of the old unit and
+    warn. The SDK writes each setting to the server under the name it was
+    given, so code that uses the old arguments keeps working against an
+    older server.
+  - The web console reads the memory and storage limits of a pipeline from
+    either spelling.
+
+  Upgrade `fda` together with the server. An `fda` older than this change
+  reads a configuration stored under the new names as if those settings were
+  unset. `fda set-config` takes `memory_min`, `memory_max`, `storage_min`,
+  `storage_max`, `max_rss`, `datafusion_memory` and `min_spill_size` as
+  sizes; its megabyte and byte keys keep working and say which key to use.
+
+  When the pipeline manager starts a pipeline pinned to an older runtime with
+  `runtime_version`, or one compiled by an earlier release and not yet
+  updated, it writes the pipeline's configuration under the old names, in the
+  runtime configuration and in every connector. A size that is not a whole
+  number of the old unit rounds up, so a small limit never becomes `0`. A
+  runtime from before the duration rename gets both the old duration and the
+  old size names; one from between the two renames gets only the old size
+  names. The configuration stored by the API is not changed.
+
+- Incompatible change (pipeline process): the pipeline binary reads its
+  configuration file as JSON only, so its `--config-file` argument must name
+  a JSON file. The pipeline manager writes `config.json` and no longer writes
+  `config.yaml`. A pipeline binary has preferred `config.json` since release
+  0.155.0, so a pipeline pinned to that release or a later one is not
+  affected. In the Enterprise edition, the pipeline `ConfigMap` carries only
+  `config.json`.
+
+## v0.366.0
+
+- Incompatible change (ad-hoc queries): the `hash` result format and
+  `Pipeline.query_hash()` in the Python SDK return a different hash for the
+  same rows than earlier releases.  Compare only hashes taken from the same
+  release.
+
+- Incompatible change (ad-hoc queries and connector filters): ad-hoc queries,
+  and the `filter` and `snapshot_filter` properties of the Delta Lake and
+  Iceberg connectors, now evaluate some SQL differently.  Filters that compare
+  a timestamp or date with a string, such as `ts > '2024-01-01'`, are not
+  affected.
+  - A number compared with a string is compared as a number, not as text.
+    For example, `bigint_col BETWEEN '10' AND '20'` now selects the values
+    from 10 to 20.  A string that is not a number makes the query fail,
+    instead of matching nothing.
+  - `sqrt` of a negative number and `power(0, -1)` fail, instead of returning
+    NaN and infinity.
+  - A scalar subquery that returns more than one row fails.
+  - `median` of an integer column returns a floating-point value.
+  - `-0.0` and `0.0` are equal and group together.
+  - `EXTRACT(ISODOW FROM ...)` returns 1 (Monday) to 7 (Sunday), instead of
+    0 to 6.
+  - `CAST(json_get(...) AS VARCHAR)` returns the JSON text of a number,
+    boolean, object or array, instead of NULL.
+  - `values` is no longer accepted as a column alias without `AS`: write
+    `SELECT x AS values`, not `SELECT x values`.
+
+- Incompatible change (Delta Lake connectors): DynamoDB commit locking on S3
+  is no longer supported.  If the
+  [storage parameters](/connectors/sinks/delta#storage-parameters) set
+  `AWS_S3_LOCKING_PROVIDER = 'dynamodb'`, the connector logs an error and
+  ignores it.  Commits use conditional writes, which stop two writers from
+  overwriting each other's commit on a store that supports them, such as
+  Amazon S3.
+
+- Incompatible change (Delta Lake connectors): the connector properties
+  `aws_profile`, `aws_role_arn`, `aws_web_identity_token_file` and
+  `aws_role_session_name` no longer have an effect.  Set the matching
+  environment variables (`AWS_PROFILE`, `AWS_ROLE_ARN`,
+  `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_SESSION_NAME`) in the pipeline's
+  environment instead, as IRSA on Amazon EKS does.  `aws_region` still selects
+  the S3 region, but to assume an IAM role, also set `AWS_REGION` in the
+  environment.  Other properties, such as `aws_access_key_id` and
+  `aws_secret_access_key`, work as before.
+
+- Delta Lake input connector: in `snapshot` mode, an empty string in a string
+  partition column now reads as `''` instead of NULL, the same as in `follow`
+  mode.  A `filter` or `snapshot_filter` that compares a string partition
+  column with a number, such as `part = 2024`, now reads all files instead of
+  only the matching partition, and fails if a partition value is not a number.
+  Write `part = '2024'` instead.
+
+- Iceberg input connector:
+  - When the connector reads a snapshot, it matches the columns of a data file
+    without field ids by the table's `schema.name-mapping.default` property,
+    instead of by column position.
+  - The `gcs.service.path` property is renamed to `gcs.service.host`.  The old
+    name still works.
+  - Each read call has a time limit, set by `opendal.io-timeout-ms`.  The
+    default is 60 seconds.
+
+- Incompatible change (Parquet and Delta Lake output, ad-hoc queries): a `MAP`
+  value with a NULL key can no longer be written to Parquet or Delta Lake, or
+  returned by an ad-hoc query.  This fails with `cannot serialize null into
+  non-nullable array`.  Parquet does not allow NULL map keys.
+
+- Deprecation (pipeline and connector configuration): every duration setting
+  now takes a string with a unit, such as `"500ms"`, `"30s"`, `"1h30m"` or
+  `"30d"`. Accepted units are `ns`, `us` (or `µs`), `ms`, `s`, `m`, `h`, and
+  `d`, and several terms in a row are summed. Most settings keep their name
+  with the unit dropped, so `clock_resolution_usecs` becomes
+  `clock_resolution`; the others take a new name, as the table below shows.
+  The old name remains a deprecated alias of the new one, so an existing
+  configuration keeps working, and the pipeline logs a warning that names the
+  setting and the value to write instead. Writing both names of one setting
+  is an error. The old names are removed no earlier than release 0.368.0.
+
+  The Delta connector's `log_retention_duration` is not part of this scheme:
+  it passes a `"interval 30 days"` string through to Delta Lake and keeps its
+  own syntax.
+
+  | Old name (unit)                        | New name                            |
+  |-----------------------------------------|--------------------------------------|
+  | `max_buffering_delay_usecs` (µs)        | `max_buffering_delay`       |
+  | `clock_resolution_usecs` (µs)           | `clock_resolution`          |
+  | `provisioning_timeout_secs` (s)         | `provisioning_timeout`      |
+  | `fault_tolerance.checkpoint_interval_secs` (s) | `fault_tolerance.checkpoint_interval` |
+  | `storage.backend.config.ioop_delay` (ms) | `storage.backend.config.ioop_latency` |
+  | `storage.backend.config.sync.pull_interval` (s) | `storage.backend.config.sync.standby_pull_interval` |
+  | `storage.backend.config.sync.push_interval` (s) | `storage.backend.config.sync.checkpoint_push_interval` |
+  | `storage.backend.config.sync.retention_min_age` (days) | `storage.backend.config.sync.min_retention` |
+  | `max_output_buffer_time_millis` (ms)    | `max_output_buffer_time`    |
+  | URL input `pause_timeout` (s)           | `pause_linger`             |
+  | Kafka input `group_join_timeout_secs` (s) | `group_join_timeout`      |
+  | Kafka output `initialization_timeout_secs` (s) | `initialization_timeout` |
+  | NATS `connection_timeout_secs`, `request_timeout_secs`, `inactivity_timeout_secs`, `retry_interval_secs`, `publish_timeout_secs` (s) | the same names without `_secs` |
+  | NATS consumer `max_expires` (`{secs, nanos}` object) | `max_expiry`  |
+  | Pub/Sub `timeout_seconds`, `connect_timeout_seconds` (s) | `timeout`, `connect_timeout` |
+  | Avro `registry_timeout_secs` (s)        | `registry_timeout`          |
+
+  For a client that reads the configuration back:
+
+  - A configuration is stored under the new names the next time it is saved,
+    and the API then returns it under those names. A pipeline stored before
+    this change and not saved since comes back under the old names, so a
+    client must accept either.
+  - The OpenAPI schema lists only the new names.
+  - The Python SDK's `RuntimeConfig` reads `.clock_resolution` and the other
+    duration attributes as strings such as `"1ms"`, whichever name the
+    configuration holds. The old attributes such as `.clock_resolution_usecs`
+    remain as deprecated properties that return a whole number of the old
+    unit and warn. The SDK writes each setting to the server under the name
+    it was given, so code that uses the old arguments keeps working against
+    an older server.
+  - An output connector stored by an earlier release shows its buffer time as
+    `"213503982334d14h25m51s615ms"`. This is the old default of 2^64 - 1
+    milliseconds, means the same, and can be left alone.
+
+  Upgrade `fda` together with the server. An `fda` older than this change
+  reads a configuration stored under the new names as if those settings were
+  unset, and `fda set-config` then writes defaults over every duration
+  setting it did not change.
+
+  When the pipeline manager starts a pipeline pinned to an older runtime with
+  `runtime_version`, or one compiled by an earlier release and not yet
+  updated, it writes the pipeline's configuration under the old names, in the
+  runtime configuration and in every connector. A value that is not a whole
+  number of the old unit rounds up, so a short timeout never becomes `0`. The
+  configuration stored by the API is not changed. In the Enterprise edition,
+  pinning a runtime older than this change does not compile, because the
+  platform's enterprise crates, which such a pipeline builds against, use the
+  new settings. Also in the Enterprise edition, checkpoint garbage collection
+  now keeps a checkpoint for the full `min_retention`: it no longer subtracts
+  a one-hour allowance for clock skew, so a checkpoint may be kept up to an
+  hour longer than before.
+
+  In a rolling upgrade of a pipeline with a standby, upgrade the standby
+  before the leader: a standby on an earlier release cannot read a checkpoint
+  the upgraded leader writes.
+
+  `fda set-config` takes `max_buffering_delay` and `clock_resolution` as
+  durations, and its `checkpoint_interval` key accepts a duration such as
+  `5m` as well as the bare number of seconds it took before.
+
+- Pipelines write a checkpoint on `SIGTERM` before they exit.  See
+  [Writing checkpoints](/pipelines/fault-tolerance#writing-checkpoints).
+
+- Bug fix (Python SDK): `Pipeline.checkpoint(wait=True)` returned normally
+  when the checkpoint failed.  It now raises `RuntimeError` with the error
+  the pipeline reported, as `Pipeline.sync_checkpoint(wait=True)` already
+  did.
+
+- Bug fix (Python SDK): the connector methods (`input_connector_stats()`,
+  `pause_input_connector()`, `generate_completion_token()` and the others)
+  failed with `UnknownEndpoint` for a quoted table or view name that contains
+  a character such as `#`, `?`, `%` or `/`.
+
+- The pipeline manager's `--pg-embed-port` option (environment variable
+  `FELDERA_PG_EMBED_PORT`) sets the port of the embedded Postgres instance,
+  which was fixed at 8082.  The default is still 8082.
+
+## v0.365.0
+
+- The Kafka output connector now writes keyed messages with exactly-once
+  fault tolerance, for example from the JSON `debezium` format or from
+  `key_fields`.  These messages were previously reported as errors and not
+  written.  Messages with the same key now go to the same partition in order,
+  so consumers can share a topic's partitions.  Keyless messages are written
+  as before.  Tombstones are still not supported in this mode.  See
+  [message keys with exactly-once fault tolerance](/connectors/sinks/kafka#message-keys-with-exactly-once-fault-tolerance).
+
+- New connector (`nats_output`): write view output to a NATS subject. The
+  connector publishes to JetStream: each message is acknowledged by the
+  server before the pipeline moves on, every message carries a `Nats-Msg-Id`
+  derived from its content so that output replayed after a restart is
+  deduplicated by the server within the stream's duplicate window, and
+  static headers can be attached to every message. The message size limit is
+  discovered from the bound stream at connect time (the stream's
+  `max_message_size`, else the server's max payload) and can be overridden;
+  a record over the limit fails the pipeline with an error naming the record
+  and the limit, instead of reaching the server. See
+  [NATS output connector](/connectors/sinks/nats).
+
+- New experimental option (SQL): `FELDERA_LAZY_UPSERT = ON` makes the
+  pipeline use an optimized implementation for tables with a primary
+  key.  This implementation does not support partial updates (JSON
+  `update` events).  The option is off by default.  A change of the
+  option can make the pipeline re-ingest its input data.  See
+  [`FELDERA_LAZY_UPSERT`](/sql/grammar#experimental-options) and
+  [Bootstrapping](/pipelines/modifying#bootstrapping).
+
+- Experimental (Enterprise, Kubernetes): `deployment_config` in
+  `PATCH /v0/pipelines/{name}` changes the CPU and memory of a running pipeline
+  without a restart, and `GET` returns them.  The resize lasts across restarts until storage is
+  cleared or CPU or memory is changed in the runtime configuration.  Enable it with the Helm value `kubernetesRunner.enablePipelineResize`.  See
+  [Resizing a running pipeline](/pipelines/configuration#resizing-a-running-pipeline).
+
+- Behavior change (Enterprise, Kubernetes): pipeline StatefulSets now use the
+  `OnDelete` update strategy.  To apply StatefulSet changes (e.g.,
+  `kubectl rollout restart`, `kubectl edit`, etc.), delete the pod.
+
+- The Kafka output connector with exactly-once fault tolerance no longer
+  forces `batch.size`, `batch.num.messages` and `linger.ms` to their
+  minimums, which sent every message in its own request and limited
+  throughput.  librdkafka's defaults now apply, so output batches messages,
+  and large transactions finish before the transaction timeout.  The three
+  options can now be set in `fault_tolerance.producer_options`; before, any
+  other value was rejected.  See
+  [fault tolerance options](/connectors/sinks/kafka#fault-tolerance-options).
+
+## v0.362.0
+
+- Incompatible change (SQL): the `emit_final` property of a view must
+  specify a column name.  The documentation also allowed a column number,
+  such as `'emit_final' = '0'`, but the compiler ignored numeric values:
+  the view emitted every change, as if it had no `emit_final` property.  A column
+  number is now a compilation error.  See
+  [`emit_final`](/tutorials/time-series#emitting-final-values-of-a-view-with-emit_final).
+
+- Incompatible change (SQL): a view with an `emit_final` property can no
+  longer be used in the definition of another view.  The other view read
+  the rows before `emit_final` held them back, not the final rows.  Define
+  a separate view without `emit_final` and use that view instead.  See
+  [`emit_final`](/tutorials/time-series#emitting-final-values-of-a-view-with-emit_final).
+
+- Bug fix (SQL): casting a `DATE`, `TIMESTAMP`, or `TIMESTAMP WITH TIME
+  ZONE` to a string now pads the year to four digits:
+  `CAST(DATE '0001-01-01' AS VARCHAR)` is `'0001-01-01'`.  For years
+  before 1000 the result used to omit the leading zeros (`'1-01-01'`).
+
+## v0.360.0
+
+- Storage now uses LZ4 compression by default, instead of Snappy.  LZ4
+  compresses better in about the same amount of time and decompresses
+  several times faster.
+
+- Incompatible change (SQL): `PARSE_JSON` now fails at runtime if its
+  argument is not valid JSON.  It used to return a value that `IS NULL`
+  did not recognize as `NULL`, although the documentation promised a SQL
+  `NULL`.  The new function `TRY_PARSE_JSON` returns a SQL `NULL` for
+  invalid JSON; replace `PARSE_JSON` with `TRY_PARSE_JSON` in programs
+  whose input may hold invalid JSON.  See
+  [`TRY_PARSE_JSON`](/sql/json#try_parse_json).
+
+## v0.358.0
+
+- Incompatible change (SQL): a `RANGE` window frame with a bound of the
+  form `n PRECEDING` or `n FOLLOWING` now requires an `ORDER BY` column
+  that cannot be `NULL`.  A program using e.g.,
+  `RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW`
+  over a nullable timestamp, now fails to compile.  This can be worked around
+  by declaring the column `NOT NULL`, or by filtering out the `NULL` values first,
+  for example with `WHERE ts IS NOT NULL`.  See [Unsupported
+  operations](/sql/unsupported-operations#range-frames-with-offsets-over-nullable-columns).
+
+- Bug fix (Python SDK): `Pipeline.listen()` and `Pipeline.foreach_chunk()`
+  returned a `NULL` value of a `CHAR` or `VARCHAR` column as the string
+  `'None'`.  These columns now have the pandas type `string`, so a `NULL`
+  value is a missing value (`None` in `to_dict()`), and `pandas.isna()`
+  finds it.
+
+- NATS input connector: retries now back off exponentially with jitter,
+  from `retry_interval` up to the new `retry_max_interval`
+  (default `5m`). A connector that previously retried every 5 seconds now
+  waits up to 5 minutes between attempts while NATS stays unavailable; set
+  `retry_max_interval` equal to `retry_interval` to restore a fixed
+  interval. The new optional `retry_max_attempts` stops the connector with a
+  fatal error after that many consecutive failed retries.
+
+- NATS input connector: JetStream consumers are now always named
+  `<prefix>_<uuid>`, where the prefix is `consumer_config.name` or the table
+  name, and are deleted when the connector pauses, stops, retries, or finishes
+  a replay, instead of waiting for the server to expire them. A consumer whose
+  create request timed out is deleted too, since an overloaded server may
+  still create it after the client has given up.
+
+- NATS input connector: new metrics `input_connector_nats_consumers_created_total`,
+  `input_connector_nats_consumers_deleted_total`,
+  `input_connector_nats_consumer_delete_failures_total`,
+  `input_connector_nats_retries_total`, `input_connector_nats_consecutive_failures`,
+  and `input_connector_nats_retry_state`.
+
+- NATS input connector: the pipeline name is now injected into the JetStream
+  consumer's metadata under the `pipeline` key, so consumer metrics can be
+  correlated with pipeline metrics (e.g. `prometheus-nats-exporter` with
+  `-jsz_consumer_meta_keys=pipeline`).
+
+## v0.356.0
+
+- Bug fix (SQL): `DATEDIFF(QUARTER, left, right)` mixed whole years with
+  calendar quarters and often returned wrong values; for example,
+  `DATEDIFF(QUARTER, DATE '2020-06-15', DATE '2021-01-01')` returned -1
+  instead of 2. It now divides the elapsed months by 3, as
+  `TIMESTAMPDIFF(QUARTER, left, right)` does, so views using it may produce
+  different results after they are recompiled.
+
+- Incompatible change (user-defined aggregates): the accumulator type of a
+  user-defined aggregate written in Rust must now implement
+  `dbsp::dynamic::OrdRepr` for its rkyv archived form, so that an archived
+  value can be ordered against an unarchived one without deserializing it.
+  Storage searches file-backed data by comparing archived keys, and every
+  type that can be a key or a value of a Feldera collection needs the
+  comparison; the same therefore holds for any type used as a key or a
+  value with the `dbsp` crate's Rust API. A type whose `Archive` and `Ord`
+  are both derived can add `#[derive(feldera_macros::OrdRepr)]`, which
+  compares the fields in the order `#[derive(Ord)]` does. A type with a
+  hand-written `Archive` implementation, such as the `I256Wrapper`
+  accumulator in the documentation, needs a hand-written
+  `impl OrdRepr<T> for ArchivedT` whose `ord_cmp` agrees with the type's
+  `Ord` on every pair of values; a disagreement makes lookups return wrong
+  rows. Without the implementation the pipeline fails to compile with
+  `the trait bound ... OrdRepr<...> is not satisfied`. See
+  [User-defined aggregates](/sql/udf#user-defined-aggregates).
+
 ## v0.352.0
 
 - Cluster monitoring data that has gone stale is now reported as such
@@ -93,6 +1295,30 @@ Source edition can be found on github.
   that rewrote a file while changing only such a column: its `add` and
   `remove` actions did not cancel, and the connector re-emitted the
   rewritten rows as inserts (#7116).
+
+- Bug fix (Delta Lake input connector): a Unity Catalog Uniform table read
+  every column as NULL in `follow` and `cdc` mode and in the follow half of
+  `snapshot_and_follow`.  Its columns are now matched by field id.
+
+- Bug fix (Delta Lake input connector, `cdc` mode): a `uc://` table read no
+  rows from a commit's files unless they carried a deletion vector.  Such a
+  table's location is path-less, so the listing the read planned resolved to
+  nothing (#7112).
+
+- Bug fix (Delta Lake input connector): a struct nested in an array or a map
+  of a column-mapped table read its neighbor's values in `follow` and `cdc`
+  mode, because its fields were paired by name and such a file shares no field
+  name with the table's schema.
+
+- Bug fix (Delta Lake input connector, `snapshot` mode): a struct nested in an
+  array or a map of an id-mapped table read its fields exchanged when the log
+  listed them in a different order than the data file.  A container's children
+  are now relabeled by field id before the struct cast pairs them (#7279).
+
+- Incompatible change (Delta Lake input connector): in `follow` and `cdc` mode
+  a data file holding a null element of an array or a map the Delta table
+  declares `NOT NULL` is now rejected.  Such a file used to read through, so a
+  pipeline ingesting one now fails where it did not before.
 
 - Incompatible change (SQL compiler): the `WATERMARK` column annotation is
   removed, and a table that declares one no longer compiles.  There is no

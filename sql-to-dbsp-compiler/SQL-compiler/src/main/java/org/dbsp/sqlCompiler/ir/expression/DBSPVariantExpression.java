@@ -63,9 +63,9 @@ public class DBSPVariantExpression extends DBSPExpression implements ISameValue,
     public void accept(InnerVisitor visitor) {
         VisitDecision decision = visitor.preorder(this);
         if (decision.stop()) return;
+        visitor.push(this);
         visitor.property("type");
         this.type.accept(visitor);
-        visitor.push(this);
         if (this.value != null) {
             visitor.property("value");
             this.value.accept(visitor);
@@ -109,6 +109,8 @@ public class DBSPVariantExpression extends DBSPExpression implements ISameValue,
     public boolean equivalent(EquivalenceContext context, DBSPExpression other) {
         DBSPVariantExpression otherVariant = other.as(DBSPVariantExpression.class);
         if (otherVariant == null)
+            return false;
+        if (!this.getType().sameType(other.getType()))
             return false;
         if (this.isSqlNull)
             return otherVariant.isSqlNull;

@@ -1,6 +1,18 @@
+use crate::display_url::{HiddenValues, REDACTED, url_without_credentials};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt::Display};
 use utoipa::ToSchema;
+
+use crate::{
+    duration::{ConfigDuration, LegacyUnit},
+    duration_setting,
+};
+
+duration_setting!(
+    duration_registry_timeout,
+    "registry_timeout",
+    LegacyUnit::Secs
+);
 
 /// Supported Avro data change event formats.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq, ToSchema, Default)]
@@ -74,7 +86,7 @@ impl Display for AvroUpdateFormat {
 }
 
 /// Schema registry configuration.
-#[derive(Clone, Serialize, Deserialize, Debug, Default, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, Default, ToSchema)]
 pub struct AvroSchemaRegistryConfig {
     /// List of schema registry URLs.
     ///
@@ -100,10 +112,18 @@ pub struct AvroSchemaRegistryConfig {
     /// Requires `registry_urls` to be set.
     pub registry_proxy: Option<String>,
 
-    /// Timeout in seconds used to connect to the registry.
+    /// Timeout used to connect to the registry, for example `10s`.
     ///
-    /// Requires `registry_urls` to be set.
-    pub registry_timeout_secs: Option<u64>,
+    /// Requires `registry_urls` to be set. Unset leaves the HTTP client's own
+    /// timeout in place.
+    #[serde(
+        default,
+        alias = "registry_timeout_secs",
+        deserialize_with = "duration_registry_timeout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>)]
+    pub registry_timeout: Option<ConfigDuration>,
 
     /// Username used to authenticate with the registry.
     ///
@@ -148,6 +168,17 @@ pub struct AvroParserConfig {
     /// The default value is `false`.
     #[serde(default)]
     pub skip_schema_id: bool,
+
+    /// Optional name of the field that holds the operation of each record.
+    ///
+    /// The field must be a `string` or `enum` with one of these values:
+    /// - `"I"`: insert
+    /// - `"U"`: upsert
+    /// - `"D"`: delete
+    ///
+    /// If not set, every record is an insert.
+    /// Only works with the `raw` update format.
+    pub cdc_field: Option<String>,
 
     /// Schema registry configuration.
     #[serde(flatten)]
@@ -307,4 +338,154 @@ impl Default for AvroEncoderConfig {
 
 fn default_encoder_threads() -> usize {
     4
+}
+
+impl std::fmt::Debug for AvroSchemaRegistryConfig {
+    /// Shows the URLs without credentials, the headers with hidden values,
+    /// and the credential fields as present or absent.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The pattern names every field without `..`: a new field breaks the
+        // build here until its display is decided.
+        let Self {
+            registry_urls,
+            registry_headers,
+            registry_proxy,
+            registry_timeout,
+            registry_username,
+            registry_password,
+            registry_authorization_token,
+        } = self;
+        let present = |value: &Option<String>| value.as_ref().map(|_| REDACTED);
+        let urls: Vec<String> = registry_urls
+            .iter()
+            .map(|url| url_without_credentials(url))
+            .collect();
+        let headers = HiddenValues(registry_headers.keys().map(String::as_str).collect());
+        f.debug_struct("AvroSchemaRegistryConfig")
+            .field("registry_urls", &urls)
+            .field("registry_headers", &headers)
+            .field(
+                "registry_proxy",
+                &registry_proxy.as_deref().map(url_without_credentials),
+            )
+            .field("registry_timeout", registry_timeout)
+            .field("registry_username", registry_username)
+            .field("registry_password", &present(registry_password))
+            .field(
+                "registry_authorization_token",
+                &present(registry_authorization_token),
+            )
+            .finish()
+    }
+}
+
+/// The registry fields shared by input/output Avro configs, inspected before
+/// typed parsing so a failure cannot bypass credential registration.
+pub(crate) fn visit_sensitive_config(
+    config: &serde_json::Value,
+    visit: &mut dyn FnMut(&str, &str),
+) {
+    for name in ["registry_password", "registry_authorization_token"] {
+        crate::sensitive::visit_optional(
+            name,
+            config.get(name).and_then(serde_json::Value::as_str),
+            visit,
+        );
+    }
+    if let Some(urls) = config
+        .get("registry_urls")
+        .and_then(serde_json::Value::as_array)
+    {
+        for (index, url) in urls.iter().enumerate() {
+            if let Some(url) = url.as_str() {
+                crate::sensitive::visit_url(&format!("registry_urls.{index}"), url, visit);
+            }
+        }
+    }
+    if let Some(proxy) = config
+        .get("registry_proxy")
+        .and_then(serde_json::Value::as_str)
+    {
+        crate::sensitive::visit_url("registry_proxy", proxy, visit);
+    }
+    if let Some(headers) = config
+        .get("registry_headers")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (name, value) in headers {
+            if crate::sensitive::credential_header(name) {
+                crate::sensitive::visit_optional(
+                    &format!("registry_headers.{}", name.to_ascii_lowercase()),
+                    value.as_str(),
+                    visit,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Debug output of the registry config holds no credential.
+    #[test]
+    fn registry_debug_omits_credentials() {
+        let config = AvroSchemaRegistryConfig {
+            registry_urls: vec!["http://u:pw-url@registry:8081/v1".to_string()],
+            registry_headers: HashMap::from([(
+                "Authorization".to_string(),
+                "pw-header".to_string(),
+            )]),
+            registry_proxy: Some("http://u:pw-proxy@proxy:3128".to_string()),
+            registry_username: Some("u".to_string()),
+            registry_password: Some("pw-pass".to_string()),
+            registry_authorization_token: Some("pw-token".to_string()),
+            ..Default::default()
+        };
+        let text = format!("{config:?}");
+        for secret in ["pw-url", "pw-header", "pw-proxy", "pw-pass", "pw-token"] {
+            assert!(!text.contains(secret), "{secret} in Debug: {text}");
+        }
+        for name in [
+            "registry:8081/v1",
+            r#""Authorization": "[REDACTED]""#,
+            "proxy:3128",
+        ] {
+            assert!(text.contains(name), "{name} missing: {text}");
+        }
+    }
+
+    /// The schema registry timeout has no default of its own: with neither
+    /// field set the accessor yields `None`, which leaves the HTTP client's own
+    /// timeout in place.  Both spellings reach one field, so writing both is
+    /// rejected as a duplicate.
+    #[test]
+    fn registry_timeout_accepts_both_spellings() {
+        for (json, expected) in [
+            (r#"{}"#, None),
+            (
+                r#"{"registry_timeout": "100ms"}"#,
+                Some(ConfigDuration::from_millis(100)),
+            ),
+            (
+                r#"{"registry_timeout_secs": 10}"#,
+                Some(ConfigDuration::from_secs(10)),
+            ),
+        ] {
+            let config: AvroSchemaRegistryConfig = serde_json::from_str(json).unwrap();
+            assert_eq!(config.registry_timeout, expected, "parsing {json}");
+        }
+
+        // Both spellings reach one field, so writing both is a duplicate.
+        let error = serde_json::from_str::<AvroSchemaRegistryConfig>(
+            r#"{"registry_timeout": "100ms", "registry_timeout_secs": 10}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("duplicate field `registry_timeout`"),
+            "{error}"
+        );
+    }
 }

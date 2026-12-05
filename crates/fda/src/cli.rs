@@ -189,9 +189,9 @@ pub struct Cli {
     /// Waits between attempts start at 2 seconds and double per retry. On a
     /// 502 the client probes cluster health to decide between an immediate
     /// retry and a longer wait (e.g. while an upgrade is in progress).
-    /// Requests that are unsafe to repeat (e.g. `ingest`, whose first attempt
-    /// may already have been applied) retry only when the request provably
-    /// never reached its target. Set to 0 to disable retrying.
+    /// Requests that are unsafe to repeat (e.g. `clock-advance`, whose first
+    /// attempt may already have been applied) retry only when the request
+    /// provably never reached its target. Set to 0 to disable retrying.
     #[arg(
         long,
         env = "FELDERA_RETRIES",
@@ -574,20 +574,43 @@ pub enum RuntimeConfigKey {
     Workers,
     Storage,
     FaultTolerance,
+    /// Takes a duration such as `60s`, or `null` to disable periodic
+    /// checkpoints. A bare number of seconds is deprecated but still accepted.
     CheckpointInterval,
     CpuProfiler,
     Tracing,
     TracingEndpointJaeger,
     MinBatchSizeRecords,
+    /// Deprecated: use `max_buffering_delay`.
     MaxBufferingDelayUsecs,
+    MaxBufferingDelay,
     CpuCoresMin,
     CpuCoresMax,
+    /// Deprecated: use `memory_min`.
     MemoryMbMin,
+    /// Deprecated: use `memory_max`.
     MemoryMbMax,
+    /// Takes a size such as `4Gi` or `16G`.
+    MemoryMin,
+    MemoryMax,
+    /// Deprecated: use `storage_max`.
     StorageMbMax,
+    /// Takes a size such as `400Gi`.
+    StorageMin,
+    StorageMax,
+    /// Takes a size such as `16G`, the memory limit the pipeline process
+    /// applies to itself.
+    MaxRss,
+    DatafusionMemory,
     StorageClass,
+    VolumeAttributesClass,
+    /// Deprecated: use `min_spill_size`.
     MinStorageBytes,
+    /// Takes a size such as `10Mi`.
+    MinSpillSize,
+    /// Deprecated: use `clock_resolution`.
     ClockResolutionUsecs,
+    ClockResolution,
     Logging,
     HttpWorkers,
     IoWorkers,
@@ -811,6 +834,12 @@ pub enum PipelineAction {
         #[arg(value_hint = ValueHint::Other, add = ArgValueCompleter::new(pipeline_names))]
         name: String,
     },
+    /// Retrieve the desired and current CPU, memory, and storage of each host of a pipeline.
+    Deployment {
+        /// The name of the pipeline.
+        #[arg(value_hint = ValueHint::Other, add = ArgValueCompleter::new(pipeline_names))]
+        name: String,
+    },
     /// Retrieve the pipeline metrics.
     ///
     /// Metrics are available in `json` and `prometheus` output formats.
@@ -932,7 +961,8 @@ pub enum PipelineAction {
         #[arg(long, short = 'f')]
         force: bool,
     },
-    /// Control an input connector belonging to a table of a pipeline.
+    /// Control an input connector of a table, or an output connector of a
+    /// view, in a pipeline.
     Connector {
         /// The name of the pipeline.
         #[arg(value_hint = ValueHint::Other, add = ArgValueCompleter::new(pipeline_names))]
@@ -961,15 +991,6 @@ pub enum PipelineAction {
         #[arg(long, short = 'p', default_value = "pprof -http :")]
         pprof: String,
         /// The file to write the profile to.
-        #[arg(value_hint = ValueHint::FilePath, long, short = 'o')]
-        output: Option<PathBuf>,
-    },
-    /// Obtains a circuit profile for a pipeline.
-    CircuitProfile {
-        /// The name of the pipeline.
-        #[arg(value_hint = ValueHint::Other, add = ArgValueCompleter::new(pipeline_names))]
-        name: String,
-        /// The ZIP file to write the profile to.
         #[arg(value_hint = ValueHint::FilePath, long, short = 'o')]
         output: Option<PathBuf>,
     },
@@ -1008,6 +1029,9 @@ pub enum PipelineAction {
         /// Skip pipeline configuration collection.
         #[arg(long)]
         no_pipeline_config: bool,
+        /// Remove the program source code from the pipeline configuration.
+        #[arg(long)]
+        no_source_code: bool,
         /// Skip system configuration collection.
         #[arg(long)]
         no_system_config: bool,
@@ -1117,10 +1141,19 @@ pub enum PipelineAction {
         /// The name of the pipeline.
         #[arg(value_hint = ValueHint::Other, add = ArgValueCompleter::new(pipeline_names))]
         name: String,
-        /// The transaction ID to verify against the current active transaction.
-        /// If provided, the function verifies that the currently active transaction matches this ID.
+        /// The transaction ID that `start-transaction` printed.  The pipeline
+        /// commits only this transaction.  If an earlier `commit-transaction`
+        /// already committed it, the command waits for that commit, so it is
+        /// safe to run the command again.
         #[arg(long = "tid", short = 't')]
         transaction_id: Option<u64>,
+        /// The incarnation UUID that `start-transaction` printed.  If the
+        /// pipeline restarted since then, the command fails, because the
+        /// transaction status was lost: the transaction might have committed
+        /// before the restart, or not.  Without this option, the command uses
+        /// the pipeline's incarnation when the command starts.
+        #[arg(long)]
+        incarnation_uuid: Option<Uuid>,
         /// Don't wait for the transaction to commit before returning.
         #[arg(long, short = 'n', default_value_t = false)]
         no_wait: bool,

@@ -2,7 +2,6 @@ package org.dbsp.sqlCompiler.compiler.sql.simple;
 
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
-import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.CteToLocalViews;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ParsedStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
@@ -11,7 +10,6 @@ import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.util.HashMap;
 import java.util.List;
 
 /** Tests for the conversion of common table expressions into local views. */
@@ -115,10 +113,8 @@ public class CteToLocalViewsTests extends SqlIoTest {
     }
 
     @Test
-    public void testAutomaticFallback() {
-        // A correlated subquery whose body contains an UNNEST cannot be
-        // decorrelated with the CTE inlined; the compiler will retry
-        // with the CTE as a local view.
+    public void testUnnestCteInCorrelatedSubquery() {
+        // A correlated subquery reads a CTE that contains an UNNEST.
         // Expected output validated on Postgres.
         var ccs = this.getCCS("""
                 CREATE TABLE t(id INT, arr INT ARRAY);
@@ -136,23 +132,26 @@ public class CteToLocalViewsTests extends SqlIoTest {
     }
 
     @Test
-    public void testRetryRequested() throws SqlParseException {
-        // The query of testAutomaticFallback cannot be compiled with the
-        // CTE inlined: compileCreateView must request the CTE rewrite.
-        DBSPCompiler compiler = this.testCompiler();
-        SqlToRelCompiler sqlToRel = compiler.sqlToRelCompiler;
-        List<ParsedStatement> statements = sqlToRel.parseStatements("""
+    public void testCorrelatedCte() {
+        // A correlated subquery reads a CTE that contains a correlated EXISTS.
+        // Expected output validated on Postgres.
+        var ccs = this.getCCS("""
                 CREATE TABLE t(id INT, arr INT ARRAY);
+                CREATE TABLE t2(v INT);
                 CREATE VIEW v AS
-                WITH e AS (SELECT t.id, u.v FROM t, UNNEST(t.arr) AS u(v))
+                WITH e AS (SELECT t.id, u.v FROM t, UNNEST(t.arr) AS u(v)
+                           WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.v = u.v))
                 SELECT e.id, e.v,
                        (SELECT COUNT(*) FROM e AS e2 WHERE e2.id = e.id) AS cnt
                 FROM e;""");
-        sqlToRel.compile(statements.get(0), compiler.sources);
-        try {
-            sqlToRel.compileCreateView(statements.get(1), new HashMap<>(), compiler.sources, true);
-            Assert.fail("Expected a CTE rewrite request");
-        } catch (CteToLocalViews.Retry ignored) {}
+        ccs.stepWeightOne("""
+                INSERT INTO t VALUES(1, ARRAY[10, 20, 30]), (2, ARRAY[30, 40]);
+                INSERT INTO t2 VALUES(10), (30);""", """
+                 id | v  | cnt
+                ---------------
+                 1  | 10 | 2
+                 1  | 30 | 2
+                 2  | 30 | 1""");
     }
 
     @Test

@@ -13,6 +13,11 @@ The following aggregate functions are not supported:
 `REGR_SLOPE`, `REGR_INTERCEPT`, `REGR_R2`, `JSON_AGG`,
 `JSON_OBJECT_AGG`, `LISTAGG`.
 
+### `WITHIN DISTINCT` not supported
+
+The `WITHIN DISTINCT` clause of aggregate functions, as in `SUM(x)
+WITHIN DISTINCT (k)`, is not supported.
+
 ## Window functions (`OVER` clause)
 
 ### Statistics window functions
@@ -52,6 +57,27 @@ exactly one column.  Plain window functions such as `RANK` and
 `DENSE_RANK` support `ORDER BY` on multiple columns.
 See [#457](https://github.com/feldera/feldera/issues/457).
 
+### `RANGE` frames with offsets over nullable columns
+
+A `RANGE` window frame with a bound of the form `n PRECEDING` or `n
+FOLLOWING`, such as `RANGE BETWEEN 2 PRECEDING AND CURRENT ROW`,
+requires an `ORDER BY` column that cannot be `NULL`.  To use such a
+frame over a nullable column, filter out the `NULL` values first, for
+example with `WHERE ts IS NOT NULL`.
+See [#7277](https://github.com/feldera/feldera/issues/7277).
+
+### `DISTINCT` in window aggregates
+
+Window aggregates cannot use `DISTINCT`; for example,
+`COUNT(DISTINCT x) OVER (PARTITION BY p ORDER BY ts RANGE BETWEEN
+INTERVAL 1 HOUR PRECEDING AND CURRENT ROW)` is rejected.  The
+exceptions are the aggregates whose results are the same with or
+without `DISTINCT`: `MIN`, `MAX`, `BIT_AND`, `BIT_OR`, `EVERY`,
+`SOME`, `BOOL_AND`, `BOOL_OR`, `LOGICAL_AND`, and `LOGICAL_OR`.  An
+aggregate over a whole partition,
+such as `COUNT(DISTINCT x) OVER (PARTITION BY p)`, can be computed with
+`GROUP BY p` and joined back on `p`.
+
 ### Constant Window Boundaries
 
 Window boundaries must be constant expressions. For example, `RANGE
@@ -81,15 +107,42 @@ subqueries. In these cases, we recommend users refactor the query.
 
 See [#2555](https://github.com/feldera/feldera/issues/2555).
 
-## `LEFT JOIN UNNEST`
+## Quantified comparisons with arrays
 
-`LEFT JOIN UNNEST(...)` and `OUTER APPLY (...)`, are not yet supported:
+A [quantified comparison](comparisons.md#any) accepts a sub-query or a
+`VALUES` list, but not an array: `x = ANY (ARRAY[1, 2, 3])`, and
+`x > SOME (a)` where `a` is an array column, are rejected.
 
 ```sql
--- NOT supported: LEFT JOIN UNNEST
+-- NOT supported: quantified comparison with an array
+SELECT * FROM t WHERE x = ANY (ARRAY[1, 2, 3]);
+```
+
+A sub-query over `UNNEST(a)` for an array column `a` is not supported
+either, because the compiler cannot
+[decorrelate](#correlated-subqueries) it.  When the array has at least
+one element and no `NULL` elements, and `x` is not `NULL`, rewrite
+`x = ANY (a)` as `ARRAY_CONTAINS(a, x)`, `x > ANY (a)` as
+`x > ARRAY_MIN(a)`, and `x > ALL (a)` as `x > ARRAY_MAX(a)`; the other
+ordering comparisons are similar.
+
+## `LEFT JOIN UNNEST` with a join condition
+
+`LEFT JOIN UNNEST(...)` is supported only with the join condition `ON
+TRUE`.  A condition on the unnested values, and a `LEFT JOIN LATERAL`
+of a subquery over `UNNEST`, are not yet supported:
+
+```sql
+-- NOT supported: LEFT JOIN UNNEST with a join condition
 SELECT s.id, mention_id
 FROM spreadsheet s
-LEFT JOIN UNNEST(s.mentions) AS m(mention_id) ON TRUE;
+LEFT JOIN UNNEST(s.mentions) AS m(mention_id) ON mention_id > 0;
+
+-- NOT supported: LEFT JOIN LATERAL of a subquery over UNNEST
+SELECT s.id, t.next_id
+FROM spreadsheet s
+LEFT JOIN LATERAL (SELECT mention_id + 1 AS next_id
+                   FROM UNNEST(s.mentions) AS m(mention_id)) AS t ON TRUE;
 ```
 
 ## Map functions
@@ -121,15 +174,20 @@ example usage.  Dynamic `PIVOT` is not yet supported.
 
 The `MULTISET` data type is not currently supported.
 
-## Equality between `ROW` values
+## Comparisons between `ROW` values
 
-`=`, `<>`, and `!=` are rejected between `ROW` values, and so are the
-forms that imply such a comparison: a join condition, `NATURAL JOIN`,
-`USING`, `IN`, `CASE`, and `NULLIF`.  A user-defined structure type is
-a `ROW` type, so the restriction covers its values too.  Use `IS [NOT]
-DISTINCT FROM` instead, and see [comparing `ROW`
-values](comparisons.md#comparing-row-values) for the accepted rewrite
-of each form.
+`=`, `<>`, `!=`, `<`, `<=`, `>`, and `>=` are rejected between `ROW`
+values, and so are the forms that imply such a comparison: a join
+condition, `NATURAL JOIN`, `USING`, `IN`, `NOT IN`, comparisons with
+`SOME`, `ANY`, or `ALL`, `CASE`, `NULLIF`, `BETWEEN`, `GREATEST`,
+`LEAST`, `GREATEST_IGNORE_NULLS`, and `LEAST_IGNORE_NULLS`.  A
+user-defined structure type is a `ROW` type, so the restriction covers
+its values too.  The ordering comparisons are also rejected between
+`ARRAY` and `MAP` values that contain `ROW` values.  Use
+`IS [NOT] DISTINCT FROM` in place of equality, compare the fields in
+place of an ordering, and see
+[comparing `ROW` values](comparisons.md#comparing-row-values) for the
+accepted rewrite of each form.
 
 ## `TIME` with timezone
 
@@ -150,7 +208,7 @@ details.
 
 The `NOW()` function returns the current timestamp and is updated at
 every processing step (every 1 second by default, configurable via
-`clock_resolution_usecs`).
+`clock_resolution`).
 
 - **In filters**: `NOW()` in `WHERE` clauses for temporal filtering
   (e.g., `WHERE ts >= NOW() - INTERVAL 1 DAY`) is efficient and

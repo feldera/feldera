@@ -12,11 +12,11 @@
    * Stream Start Conditions:
    * 1. When a relation (table/view) checkbox is checked by the user
    * 2. When the pipeline transitions to 'start_paused' state (via pipelineActionCallbacks)
-   * 3. When pipelineName/tenantName changes AND the pipeline is interactive (Running/Paused)
+   * 3. When pipelineId/tenantName changes AND the pipeline is interactive (Running/Paused)
    *
    * Stream Stop/Cleanup Conditions:
    * 1. When a relation checkbox is unchecked by the user
-   * 2. When pipelineName or tenantName changes (cleanup callback cancels old pipeline streams)
+   * 2. When pipelineId or tenantName changes (cleanup callback cancels old pipeline streams)
    * 3. When pipeline is deleted (via 'delete' action callback)
    *
    * Pipeline Interactive States (can stream data):
@@ -24,13 +24,16 @@
    *
    * Key Implementation Details:
    * - startSelectedStreams(): Starts streams for all selected relations, checks isPipelineInteractive
-   * - Effect on pipelineName/tenantName: Non-reactive to isInteractive, only starts if interactive
+   * - Effect on pipelineId/tenantName: Non-reactive to isInteractive, only starts if interactive
    * - 'start_paused' callback: Always attempts to start streams (pipeline state guarantees validity)
    * - Each stream has a cancelStream() function stored in pipelinesRelations for cleanup
    * - Buffer clearing happens in startSelectedStreams to reset data when pipeline restarts
+   * - State is keyed by pipeline id, so a rename keeps the selected relations and the rows.
+   *   `pipelineNames` maps the id to the current name, which the API and the action
+   *   callbacks use.
    */
 
-  import type { ChangeStreamData, Row } from '$lib/components/pipelines/editor/ChangeStream.svelte'
+  import type { ChangeStreamData, Row } from '#lib/components/pipelines/editor/ChangeStream.svelte'
 
   type RelationInfo = {
     pipelineName: string
@@ -47,6 +50,16 @@
     stopStream?: () => void
   }
 
+  // Tenant -> pipeline id -> current pipeline name
+  const pipelineNames: Record<string, Record<string, string>> = {}
+  const findPipelineId = (tenantName: string, pipelineName: string) =>
+    Object.entries(pipelineNames[tenantName] ?? {}).find(([, name]) => name === pipelineName)?.[0]
+  // Tenant -> pipeline id -> the 'start_paused' callback and the name it is registered under
+  const startPausedCallbacks: Record<
+    string,
+    Record<string, { pipelineName: string; callback: () => Promise<void> }>
+  > = {}
+
   let pipelinesRelations = $state<
     Record<string, Record<string, Record<string, ExtraType & { type: 'tables' | 'views' }>>>
   >({})
@@ -56,6 +69,18 @@
   const getChangeStream = new Ref(changeStream)
 
   const bufferSize = 10000
+  // Drop the rows of one relation, and keep the rows of the others
+  const dropRelationRows = (tenantName: string, pipelineId: string, relationName: string) => {
+    const pipelineChangeStream = changeStream[tenantName]?.[pipelineId]
+    if (!pipelineChangeStream) {
+      return
+    }
+    ;({ rows: pipelineChangeStream.rows, headers: pipelineChangeStream.headers } = filterOutRows(
+      pipelineChangeStream.rows,
+      pipelineChangeStream.headers,
+      relationName
+    ))
+  }
   const filterOutRows = (rows: Row[], headers: number[], relationName: string) => {
     let batchRelationName: string | undefined
     const newRows = rows.filter((row) => {
@@ -84,16 +109,17 @@
   const startReadingStream = (
     api: PipelineManagerApi,
     tenantName: string,
-    pipelineName: string,
+    pipelineId: string,
     relationName: string
   ) => {
     const clearStreamHandles = () => {
-      const relation = pipelinesRelations[tenantName]?.[pipelineName]?.[relationName]
+      const relation = pipelinesRelations[tenantName]?.[pipelineId]?.[relationName]
       if (relation) {
         relation.cancelStream = undefined
         relation.stopStream = undefined
       }
     }
+    const pipelineName = pipelineNames[tenantName][pipelineId]
     const request = api.relationEgressStream(pipelineName, relationName).then((result) => {
       if (result instanceof Error) {
         clearStreamHandles()
@@ -104,7 +130,7 @@
       // determine column order; falls back to the relation schema (e.g. for the
       // skipped-bytes path, where there's no row to sample).
       const buildSectionHeader = (sample?: XgressEntry): Row => {
-        const fields = pipelinesRelations[tenantName][pipelineName][relationName].fields
+        const fields = pipelinesRelations[tenantName][pipelineId][relationName].fields
         const columns: Field[] = sample
           ? Object.keys('insert' in sample ? sample.insert : sample.delete).map(
               (name) => fields[normalizeCaseIndependentName({ name })]
@@ -115,7 +141,7 @@
 
       const appendForRelation = (newRows: Row[], sample?: XgressEntry) =>
         appendRowsForRelation(
-          changeStream[tenantName][pipelineName],
+          changeStream[tenantName][pipelineId],
           relationName,
           newRows,
           buildSectionHeader,
@@ -133,7 +159,11 @@
           {
             bufferSize: 4 * 1024 * 1024,
             onSkipped: ({ bytes: skippedBytes }) => {
-              const cs = changeStream[tenantName][pipelineName]
+              // The delete callback can drop the history while the stream still delivers rows
+              const cs = changeStream[tenantName]?.[pipelineId]
+              if (!cs) {
+                return
+              }
               // Coalesce consecutive skip markers for the same relation: if the row
               // at the tail is already a skip marker tagged with this relation, just
               // bump its byte count in place instead of pushing another row. Keeps
@@ -151,6 +181,9 @@
         ),
         {
           pushChanges: (rows: XgressEntry[]) => {
+            if (!changeStream[tenantName]?.[pipelineId]) {
+              return
+            }
             appendForRelation(rows as unknown as Row[], rows[0])
           },
           onParseEnded: () => {
@@ -164,7 +197,7 @@
     })
     // Bare network stop: halt reading without removing already-received rows. Drives
     // scroll-pause, where the paused view must keep showing the latest data.
-    pipelinesRelations[tenantName][pipelineName][relationName].stopStream = () => {
+    pipelinesRelations[tenantName][pipelineId][relationName].stopStream = () => {
       request.then((cancel) => {
         cancel?.()
         clearStreamHandles()
@@ -172,18 +205,11 @@
     }
     // Full teardown: stop reading and drop this relation's rows from the buffer (used when a
     // relation is unchecked or the pipeline is torn down).
-    pipelinesRelations[tenantName][pipelineName][relationName].cancelStream = () => {
+    pipelinesRelations[tenantName][pipelineId][relationName].cancelStream = () => {
       request.then((cancel) => {
         cancel?.()
         clearStreamHandles()
-        ;({
-          rows: changeStream[tenantName][pipelineName].rows,
-          headers: changeStream[tenantName][pipelineName].headers
-        } = filterOutRows(
-          changeStream[tenantName][pipelineName].rows,
-          changeStream[tenantName][pipelineName].headers,
-          relationName
-        ))
+        dropRelationRows(tenantName, pipelineId, relationName)
         getChangeStream.current = changeStream
       })
     }
@@ -191,24 +217,24 @@
   const startSelectedStreams = (
     api: PipelineManagerApi,
     tenantName: string,
-    pipelineName: string
+    pipelineId: string
   ) => {
-    changeStream[tenantName][pipelineName] = { rows: [], headers: [], totalSkippedBytes: 0 } // Clear row buffer when starting pipeline again
-    const relations = Object.entries(pipelinesRelations[tenantName]?.[pipelineName] ?? {})
+    changeStream[tenantName][pipelineId] = { rows: [], headers: [], totalSkippedBytes: 0 } // Clear row buffer when starting pipeline again
+    const relations = Object.entries(pipelinesRelations[tenantName]?.[pipelineId] ?? {})
       .filter((relation) => relation[1].selected)
       .map((relation) => relation[0])
     for (const relationName of relations) {
-      if (pipelinesRelations[tenantName][pipelineName][relationName].cancelStream) {
+      if (pipelinesRelations[tenantName][pipelineId][relationName].cancelStream) {
         continue
       }
-      startReadingStream(api, tenantName, pipelineName, relationName)
+      startReadingStream(api, tenantName, pipelineId, relationName)
     }
     getChangeStream.current = changeStream
   }
   // Scroll-pause: stop reading every selected relation's stream without touching the
   // buffer, so the view freezes on the rows already received and no new data arrives.
-  const pauseSelectedStreams = (tenantName: string, pipelineName: string) => {
-    const relations = pipelinesRelations[tenantName]?.[pipelineName]
+  const pauseSelectedStreams = (tenantName: string, pipelineId: string) => {
+    const relations = pipelinesRelations[tenantName]?.[pipelineId]
     if (!relations) {
       return
     }
@@ -224,9 +250,9 @@
   const resumeSelectedStreams = (
     api: PipelineManagerApi,
     tenantName: string,
-    pipelineName: string
+    pipelineId: string
   ) => {
-    const relations = pipelinesRelations[tenantName]?.[pipelineName]
+    const relations = pipelinesRelations[tenantName]?.[pipelineId]
     if (!relations) {
       return
     }
@@ -234,37 +260,74 @@
       if (!relation.selected || relation.cancelStream) {
         continue
       }
-      startReadingStream(api, tenantName, pipelineName, relationName)
+      startReadingStream(api, tenantName, pipelineId, relationName)
     }
     getChangeStream.current = changeStream
   }
-  const registerPipelineName = (
+  const registerPipeline = (
     api: PipelineManagerApi,
     tenantName: string,
+    pipelineId: string,
     pipelineName: string
   ) => {
+    pipelineNames[tenantName] ??= {}
+    // A delete or a rename outside this tab can leave an old id with this name
+    for (const [otherId, otherName] of Object.entries(pipelineNames[tenantName])) {
+      if (otherId !== pipelineId && otherName === pipelineName) {
+        forgetPipeline(tenantName, otherId)
+      }
+    }
+    pipelineNames[tenantName][pipelineId] = pipelineName
+    // Action callbacks are keyed by name, so move the callback when the pipeline is renamed
+    startPausedCallbacks[tenantName] ??= {}
+    const registered = startPausedCallbacks[tenantName][pipelineId]
+    if (registered?.pipelineName !== pipelineName) {
+      if (registered) {
+        pipelineActionCallbacks.remove(registered.pipelineName, 'start_paused', registered.callback)
+      }
+      const callback = async () => {
+        startSelectedStreams(api, tenantName, pipelineId)
+      }
+      pipelineActionCallbacks.add(pipelineName, 'start_paused', callback)
+      startPausedCallbacks[tenantName][pipelineId] = { pipelineName, callback }
+    }
     if (!pipelinesRelations[tenantName]) {
       pipelinesRelations[tenantName] = {}
     }
-    if (pipelinesRelations[tenantName][pipelineName]) {
+    if (pipelinesRelations[tenantName][pipelineId]) {
       return
     }
-    pipelinesRelations[tenantName][pipelineName] = {}
+    pipelinesRelations[tenantName][pipelineId] = {}
     if (!changeStream[tenantName]) {
       changeStream[tenantName] = {}
     }
-    changeStream[tenantName][pipelineName] = { rows: [], headers: [], totalSkippedBytes: 0 }
-    pipelineActionCallbacks.add(pipelineName, 'start_paused', async () => {
-      startSelectedStreams(api, tenantName, pipelineName)
-    })
+    changeStream[tenantName][pipelineId] = { rows: [], headers: [], totalSkippedBytes: 0 }
   }
-  const dropChangeStreamHistory = async (tenantName: string, pipelineName: string) => {
+  // Stop the streams of the pipeline and forget its state, its name and its callback
+  const forgetPipeline = (tenantName: string, pipelineId: string) => {
+    for (const relation of Object.values(pipelinesRelations[tenantName]?.[pipelineId] ?? {})) {
+      relation.cancelStream?.()
+    }
     if (pipelinesRelations[tenantName]) {
-      delete pipelinesRelations[tenantName][pipelineName]
+      delete pipelinesRelations[tenantName][pipelineId]
     }
     if (changeStream[tenantName]) {
-      delete changeStream[tenantName][pipelineName]
+      delete changeStream[tenantName][pipelineId]
     }
+    delete pipelineNames[tenantName][pipelineId]
+    const registered = startPausedCallbacks[tenantName]?.[pipelineId]
+    if (registered) {
+      pipelineActionCallbacks.remove(registered.pipelineName, 'start_paused', registered.callback)
+      delete startPausedCallbacks[tenantName][pipelineId]
+    }
+  }
+  // Delete callbacks get the name of the deleted pipeline
+  const dropChangeStreamHistory = async (tenantName: string, pipelineName: string) => {
+    const pipelineId = findPipelineId(tenantName, pipelineName)
+    if (pipelineId === undefined) {
+      return
+    }
+    forgetPipeline(tenantName, pipelineId)
   }
 
   /**
@@ -272,9 +335,9 @@
    * This is used to optimize pipeline start behavior - if no relations are selected,
    * we can skip the pause-unpause sequence.
    */
-  export const hasSelectedRelations = (pipelineName: string): boolean => {
+  export const hasSelectedRelations = (pipelineId: string): boolean => {
     const tenantName = getSelectedTenant() || ''
-    const relations = pipelinesRelations[tenantName]?.[pipelineName]
+    const relations = pipelinesRelations[tenantName]?.[pipelineId]
     if (!relations) {
       return false
     }
@@ -283,43 +346,44 @@
 </script>
 
 <script lang="ts">
-  import { usePipelineActionCallbacks } from '$lib/compositions/pipelines/usePipelineActionCallbacks.svelte'
+  import { count, groupBy } from 'common-lib/array'
+  import { getCaseIndependentName, normalizeCaseIndependentName } from 'common-ui/felderaRelation'
+  import { tuple } from 'common-lib/tuple'
+  import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
 
-  import {
-    getCaseIndependentName,
-    normalizeCaseIndependentName
-  } from '$lib/functions/felderaRelation'
-  import { type ExtendedPipeline, type XgressEntry } from '$lib/services/pipelineManager'
+  import { type ExtendedPipeline, type XgressEntry } from '#lib/services/pipelineManager.ts'
   import ChangeStream from './ChangeStream.svelte'
   import { Pane, PaneGroup, PaneResizer } from 'paneforge'
-  import type { Field, Relation } from '$lib/services/manager'
+  import type { Field, Relation } from '#lib/services/manager/index.ts'
   import {
     appendRowsForRelation,
     createBigNumberStreamParser,
     newlineJsonDecoder,
     parseStream
-  } from '$lib/functions/pipelines/changeStream'
+  } from '#lib/functions/pipelines/changeStream.ts'
   import JSONbig from 'true-json-bigint'
-  import { count, groupBy } from '$lib/functions/common/array'
   import { untrack } from 'svelte'
-  import { tuple } from '$lib/functions/common/tuple'
-  import { useIsMobile } from '$lib/compositions/layout/useIsMobile.svelte'
+  import { SegmentedControl, Tooltip, useIsMobile } from 'common-ui'
   import {
     usePipelineManager,
     type PipelineManagerApi
-  } from '$lib/compositions/usePipelineManager.svelte'
-  import { useProtocol } from '$lib/compositions/useProtocol'
-  import { SegmentedControl, Tooltip } from 'common-ui'
-  import { getSelectedTenant } from '$lib/services/auth'
-  import { isPipelineInteractive } from '$lib/functions/pipelines/status'
-  import { Ref } from '$lib/compositions/ref.svelte'
-  import WarningBanner from '$lib/components/pipelines/editor/WarningBanner.svelte'
+  } from '#lib/compositions/usePipelineManager.svelte.ts'
+  import { useProtocol } from '#lib/compositions/useProtocol.ts'
+  import { getSelectedTenant } from '#lib/services/auth.ts'
+  import { isPipelineInteractive } from '#lib/functions/pipelines/status.ts'
+  import { Ref } from '#lib/compositions/ref.svelte.ts'
+  import WarningBanner from '#lib/components/pipelines/editor/WarningBanner.svelte'
+  import { useDarkMode } from '#lib/compositions/useDarkMode.svelte.ts'
+  import ChangeStreamLight from '#assets/illustrations/change-stream-light.svg?component'
+  import ChangeStreamDark from '#assets/illustrations/change-stream-dark.svg?component'
 
   let {
     pipeline,
     deleted = false
   }: { pipeline: { current: ExtendedPipeline }; deleted?: boolean } = $props()
 
+  const api = usePipelineManager()
+  let pipelineId = $derived(pipeline.current.id)
   let pipelineName = $derived(pipeline.current.name)
   let tenantName = $derived(getSelectedTenant() || '')
   let isInteractive = $derived(!deleted && isPipelineInteractive(pipeline.current.status))
@@ -337,25 +401,24 @@
 
   const reloadSchema = async (
     tenantName: string,
-    pipelineName: string,
+    pipelineId: string,
     pipeline: ExtendedPipeline
   ) => {
     const schema = pipeline.programInfo?.schema
     if (!schema) {
       return
     }
-    registerPipelineName(api, tenantName, pipelineName)
-    const oldSchema = pipelinesRelations[tenantName]?.[pipelineName]
+    const oldSchema = pipelinesRelations[tenantName]?.[pipelineId]
     if (!pipelinesRelations[tenantName]) {
       pipelinesRelations[tenantName] = {}
     }
-    pipelinesRelations[tenantName][pipelineName] = {}
+    pipelinesRelations[tenantName][pipelineId] = {}
     const process = (type: 'tables' | 'views', newRelations: Relation[]) => {
       for (const newRelation of newRelations) {
         const newRelationName = getCaseIndependentName(newRelation)
         const oldRelation =
           oldSchema?.[newRelationName]?.type === type && oldSchema[newRelationName]
-        pipelinesRelations[tenantName][pipelineName][newRelationName] = oldRelation || {
+        pipelinesRelations[tenantName][pipelineId][newRelationName] = oldRelation || {
           type,
           selected: false,
           fields: Object.fromEntries(
@@ -368,27 +431,33 @@
     process('views', schema.outputs)
   }
 
-  $effect(() => {
-    void pipeline.current
-    untrack(() => reloadSchema(tenantName, pipelineName, pipeline.current))
+  $effect.pre(() => {
+    // Track only the props: registerPipeline reads $state that the delete callback changes
+    const [tenant, id, name] = [tenantName, pipelineId, pipelineName]
+    untrack(() => registerPipeline(api, tenant, id, name))
   })
 
   $effect(() => {
-    pipelineName
+    void pipeline.current
+    untrack(() => reloadSchema(tenantName, pipelineId, pipeline.current))
+  })
+
+  $effect(() => {
+    pipelineId
     tenantName
 
-    const oldPipelineName = pipelineName
+    const oldPipelineId = pipelineId
 
     // Start streams for any selected relations when pipeline is interactive
     untrack(() => {
       if (isInteractive) {
-        startSelectedStreams(api, tenantName, pipelineName)
+        startSelectedStreams(api, tenantName, pipelineId)
       }
     })
 
     return () => {
-      // Clean up active streams when pipelineName changes
-      const relations = pipelinesRelations[tenantName]?.[oldPipelineName]
+      // Clean up active streams when pipelineId changes
+      const relations = pipelinesRelations[tenantName]?.[oldPipelineId]
       if (relations) {
         for (const relation of Object.values(relations)) {
           relation.cancelStream?.()
@@ -398,7 +467,7 @@
   })
 
   let inputs = $derived(
-    Object.entries(pipelinesRelations[tenantName]?.[pipelineName] ?? {})
+    Object.entries(pipelinesRelations[tenantName]?.[pipelineId] ?? {})
       .filter((e) => e[1].type === 'tables')
       .map(([relationName, value]) => ({
         relationName,
@@ -406,7 +475,7 @@
       }))
   )
   let outputs = $derived(
-    Object.entries(pipelinesRelations[tenantName]?.[pipelineName] ?? {})
+    Object.entries(pipelinesRelations[tenantName]?.[pipelineId] ?? {})
       .filter((e) => e[1].type === 'views')
       .map(([relationName, value]) => ({
         relationName,
@@ -437,7 +506,6 @@
     }
   })
 
-  const api = usePipelineManager()
   const pasteChanges = (changes: { relationName: string; values: XgressEntry[] }[]) => {
     for (const batch of changes) {
       api.relationIngress(pipelineName, batch.relationName, batch.values, 'force')
@@ -461,6 +529,7 @@
   }
 
   const isMobile = useIsMobile()
+  const darkMode = useDarkMode()
   const mobileDisplayModes = ['Tables and Views', 'Data stream'] as const
   type MobileDisplayMode = (typeof mobileDisplayModes)[number]
   let mobileDisplayMode = $state<MobileDisplayMode>('Tables and Views')
@@ -474,50 +543,39 @@
     {@const isDisabled =
       protocol === 'http' && !relation.selected && selectedRelationsCount >= maxStreamsOnHttp}
     <label
-      class="flex-none! overflow-hidden overflow-ellipsis {isDisabled
+      class="flex flex-none! items-center gap-1 overflow-hidden {isDisabled
         ? 'cursor-not-allowed opacity-50'
         : 'cursor-pointer'}"
     >
       <input
         type="checkbox"
         data-testid="input-changestream-relation-{relation.relationName}"
-        class="bg-white-dark m-1 checkbox translate-y-1"
+        class="bg-white-dark m-1 checkbox shrink-0"
         checked={relation.selected}
         disabled={isDisabled}
         onchange={(e) => {
           const follow = e.currentTarget.checked
-          pipelinesRelations[tenantName][pipelineName][relation.relationName].selected = follow
+          const relations = pipelinesRelations[tenantName][pipelineId]
+          relations[relation.relationName].selected = follow
           if (follow) {
             // If stream is stopped - the action will silently fail
-            startReadingStream(api, tenantName, pipelineName, relation.relationName)
+            startReadingStream(api, tenantName, pipelineId, relation.relationName)
           } else {
-            pipelinesRelations[tenantName][pipelineName][relation.relationName].cancelStream?.()
-            pipelinesRelations[tenantName][pipelineName][relation.relationName].cancelStream =
-              undefined
-            if (
-              !Object.values(pipelinesRelations[tenantName][pipelineName]).some(
-                ({ selected }) => selected
-              )
-            ) {
-              changeStream[tenantName][pipelineName].rows = []
-              changeStream[tenantName][pipelineName].headers = []
-              getChangeStream.current = changeStream
-              return
+            relations[relation.relationName].cancelStream?.()
+            relations[relation.relationName].cancelStream = undefined
+            const isAnySelected = Object.values(relations).some(({ selected }) => selected)
+            if (isAnySelected) {
+              dropRelationRows(tenantName, pipelineId, relation.relationName)
+            } else {
+              changeStream[tenantName][pipelineId].rows = []
+              changeStream[tenantName][pipelineId].headers = []
             }
-            ;({
-              rows: changeStream[tenantName][pipelineName].rows,
-              headers: changeStream[tenantName][pipelineName].headers
-            } = filterOutRows(
-              changeStream[tenantName][pipelineName].rows,
-              changeStream[tenantName][pipelineName].headers,
-              relation.relationName
-            ))
             getChangeStream.current = changeStream
           }
         }}
         value={relation}
       />
-      {relation.relationName}
+      <span class="truncate">{relation.relationName}</span>
     </label>
     {#if isDisabled}
       <Tooltip class="" placement="right">
@@ -527,13 +585,13 @@
     {/if}
   {/snippet}
   {#if inputs.length}
-    <div class="text-surface-600-400">Tables:</div>
+    <div class="text-surface-600-400">Tables</div>
   {/if}
   {#each inputs as relation}
     {@render relationItem({ ...relation, pipelineName })}
   {/each}
   {#if outputs.length}
-    <div class="pt-2 text-surface-600-400">Views:</div>
+    <div class="pt-2 text-surface-600-400">Views</div>
   {/if}
   {#each outputs as relation}
     {@render relationItem({ ...relation, pipelineName })}
@@ -544,27 +602,37 @@
 {/snippet}
 
 {#snippet dataView()}
-  {#if getChangeStream.current[tenantName]?.[pipelineName]?.rows?.length}
-    {#key `${tenantName}::${pipelineName}`}
+  {#if getChangeStream.current[tenantName]?.[pipelineId]?.rows?.length}
+    {#key `${tenantName}::${pipelineId}`}
       <ChangeStream
-        changeStream={getChangeStream.current[tenantName][pipelineName]}
+        changeStream={getChangeStream.current[tenantName][pipelineId]}
         onScrollPausedChange={(paused) => {
           if (paused) {
-            pauseSelectedStreams(tenantName, pipelineName)
+            pauseSelectedStreams(tenantName, pipelineId)
           } else {
-            resumeSelectedStreams(api, tenantName, pipelineName)
+            resumeSelectedStreams(api, tenantName, pipelineId)
           }
         }}
       ></ChangeStream>
     {/key}
-  {:else}
+  {:else if Object.values(pipelinesRelations[tenantName]?.[pipelineId] ?? {}).some((r) => r.selected)}
     <span class="p-2 text-surface-600-400">
-      {#if Object.values(pipelinesRelations[tenantName]?.[pipelineName] ?? {}).some((r) => r.selected)}
-        The selected tables and views have not emitted any new changes
-      {:else}
-        Select tables and views to see the record updates as they are emitted
-      {/if}
+      The selected tables and views have not emitted any new changes
     </span>
+  {:else}
+    <!-- The viewBox crops the drawing's empty margins, so it and the hint centre as one block. -->
+    <div class="flex h-full flex-1 flex-col items-center justify-center gap-4 p-2 text-center">
+      {#if darkMode.current === 'dark'}
+        <ChangeStreamDark viewBox="30 40 216 104" class="h-[104px] w-[216px] max-w-full"
+        ></ChangeStreamDark>
+      {:else}
+        <ChangeStreamLight viewBox="30 40 216 104" class="h-[104px] w-[216px] max-w-full"
+        ></ChangeStreamLight>
+      {/if}
+      <span class="text-surface-600-400">
+        Select tables and views to see the record updates as they are emitted
+      </span>
+    </div>
   {/if}
 {/snippet}
 
@@ -575,7 +643,9 @@
     </WarningBanner>
   </div>
 {/if}
-<div class="flex h-full flex-row">
+<!-- On wider screens the list of relations reaches the panel's left and bottom edges, past
+     the 8px the tab content keeps from them, and a line divides it from the records. -->
+<div class="flex flex-row {isMobile.current ? 'h-full' : '-mb-2 -ml-2 h-[calc(100%+0.5rem)]'}">
   {#if isMobile.current}
     <div
       class="bg-white-dark scrollbar flex flex-1 flex-col gap-1 overflow-y-auto rounded pt-2 pl-2 sm:gap-2 sm:p-2"
@@ -597,13 +667,13 @@
     <PaneGroup direction={isMobile.current ? 'vertical' : 'horizontal'} onpaste={ingestPasted}>
       <Pane defaultSize={20} minSize={10} class="flex h-full">
         <div
-          class="bg-white-dark scrollbar flex w-full flex-col overflow-y-auto rounded p-4 text-nowrap"
+          class="scrollbar flex w-full flex-col overflow-y-auto border-r border-line p-4 text-nowrap"
         >
           {@render relationView()}
         </div>
       </Pane>
       <PaneResizer
-        class="my-2 sm:mx-2 sm:my-0 {isMobile.current
+        class="my-2 sm:my-0 sm:mr-2 {isMobile.current
           ? 'pane-divider-horizontal'
           : 'pane-divider-vertical'}"
       ></PaneResizer>

@@ -1,12 +1,12 @@
 /**
  * The metric selector lists the metrics a profile carries. Issue 6991: it listed the raw ids
  * (`spine_storage_size_bytes`) while the table of values spelled them out ("Spine storage size
- * bytes"), so the same metric appeared under two names. Both now go through `measurementLabel`.
+ * bytes"), so the same metric appeared under two names. Both now go through `MetricDescriptions.label`.
  */
 
 import { describe, expect, it } from 'vitest'
-import { MetadataSelector } from './metadataSelection.js'
-import { CircuitProfile, compareMetrics, type JsonProfiles } from './profile.js'
+import { MetadataSelector, optionLabel } from './metadataSelection.js'
+import { CircuitProfile, MetricDescriptions, type JsonProfiles } from './profile.js'
 import type { MetricOption, ProfilerCallbacks } from './profiler.js'
 
 // One operator carrying a byte metric, a percentage, and a composite batch-size summary.
@@ -67,6 +67,32 @@ describe('MetadataSelector metric options', () => {
 
     it('lists the metrics in the order the tables use', () => {
         const listed = options().map((o) => ({ id: o.id, label: o.label }))
-        expect(listed).toEqual([...listed].sort(compareMetrics))
+        expect(listed).toEqual([...listed].sort(MetricDescriptions.compare))
+    })
+})
+
+describe('optionLabel', () => {
+    it('starts the name at the first label', () => {
+        expect(optionLabel('input_batches_stats.input:0.avg_size')).toBe('Input:0 avg size')
+        expect(optionLabel('input_batches_stats.input:12.count')).toBe('Input:12 count')
+    })
+
+    it('spells an id without labels the way the tables do', () => {
+        expect(optionLabel('input_batches_stats.avg_size')).toBe('Input batches stats avg size')
+        expect(optionLabel('runtime_percent')).toBe('Runtime percent')
+    })
+})
+
+describe('MetadataSelector.selectMetric', () => {
+    it('does not report a change when the metric is already selected', () => {
+        const selector = new MetadataSelector(profile, { onMetricsChanged: () => {} } as unknown as ProfilerCallbacks)
+        selector.initialize()
+        let changes = 0
+        selector.setOnChange(() => changes++)
+        const current = selector.getSelection().metric
+        selector.selectMetric(current)
+        expect(changes).toBe(0)
+        selector.selectMetric('spine_storage_size_bytes')
+        expect(changes).toBe(1)
     })
 })

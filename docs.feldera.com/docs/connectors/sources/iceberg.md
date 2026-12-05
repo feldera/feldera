@@ -6,11 +6,7 @@ See [top-level connector documentation](/connectors/) for general information
 about configuring input and output connectors.
 :::
 
-:::warning
-
-Iceberg support is still experimental, and it may be substantially modified in the future.
-
-:::
+<p className="preview-note">Iceberg input is in <a href="/feature-maturity">preview</a>.</p>
 
 The Iceberg input connector enables data ingestion from an Apache Iceberg table into
 a Feldera pipeline. Currently, the connector supports batch reads, allowing users to
@@ -40,8 +36,8 @@ The Iceberg input connector supports [fault tolerance](/pipelines/fault-toleranc
 | `metadata_location`         | string | Location of the table metadata JSON file. This property is used to access an Iceberg table directly, without a catalog. It is mutually exclusive with the `catalog_type` property.|
 | `table_name`                | string | Specifies the Iceberg table name within the catalog in the `namespace.table` format. This option is applicable when an Iceberg catalog is configured using the `catalog_type` property.|
 | `catalog_type`              | enum   | Type of the Iceberg catalog used to access the table. Supported options include `rest`, `glue`, and `s3tables`. This property is mutually exclusive with `metadata_location`.|
-| `num_parsers`               | integer| Number of parallel parsing tasks used to process data read from the table. Increasing this value can improve throughput by parsing record batches concurrently. Recommended range: 1-10. Default: `4`.|
-| `max_retries`               | integer| <p>Maximum number of retries for reading the table snapshot. When reading the snapshot fails partway through, for example because an object store read times out or is throttled, the connector retries the entire read with exponential backoff. This is in addition to the lower-level retries performed by the object store client.</p><p>Defaults to unlimited retries. Set to `0` to disable retries.</p>|
+| `num_parsers`               | integer| The number of record batches the connector parses at the same time. Parsing runs on a pool with one thread per CPU core that all connectors share, so a larger value only helps while the pool has idle threads. Each batch in flight holds memory. All connectors together keep at most two batches per CPU core in flight. Default: the number of CPU cores available to the pipeline, at most 16. When set, this is also the number of files the connector reads at the same time, which is 4 otherwise.|
+| `max_retries`               | integer| <p>Maximum number of retries for a failed read, for example when an object store read times out or is throttled. The connector retries with exponential backoff, in addition to the retries of the object store client.</p><p>Defaults to unlimited retries. Set to `0` to disable retries.</p><p>A read that a retry cannot fix, such as a read of a missing file in follow mode, fails at once.</p><p>In snapshot mode, and in the snapshot phase of `snapshot_and_follow` mode, a retry can ingest some rows again. When the connector follows the table, a retry does not ingest a row twice.</p>|
 
 [*]: Required fields
 
@@ -129,10 +125,13 @@ S3 and GCP FileIO implementations require additional configuration options docum
 | Property                    | Type   | Description   |
 |-----------------------------|--------|---------------|
 | `gcs.project-id`            | string | Google Cloud Project ID.|
-| `gcs.service.path`          | string | Google Cloud Storage endpoint.|
+| `gcs.service.host`          | string | Google Cloud Storage endpoint. The old name `gcs.service.path` is still accepted.|
 | `gcs.no-auth`               | string | Set to `"true"` to allow unauthenticated requests.|
 | `gcs.credentials-json`      | string | Google Cloud Storage credentials JSON string, base64 encoded.|
 | `gcs.oauth2.token`          | string | String representation of the access token used for temporary access.|
+
+The S3 and GCS FileIO also accept `opendal.io-timeout-ms`: the time limit, in milliseconds, for one read
+call before it is retried. The connector sets it to `60000` (60 s) unless you set it.
 
 ## Data type mapping
 
@@ -148,10 +147,10 @@ The following table lists supported Iceberg data types and corresponding Feldera
 | `decimal(P,S)`              | `DECIMAL(P, S)`  | The largest supported precision `P` is 28.|
 | `date`                      | `DATE`           |               |
 | `time`                      | `TIME`           |               |
-| `timestamp`                 | `TIMESTAMP`      | Timestamp values are rounded to the nearest millisecond.|
-| `timestamp_ns`              | `TIMESTAMP`      | Timestamp values are rounded to the nearest millisecond.|
-| `timestamptz`               | `TIMESTAMP WITH TIME ZONE` | Timestamp values are rounded to the nearest millisecond.|
-| `timestamptz_ns`            | `TIMESTAMP WITH TIME ZONE` | Timestamp values are rounded to the nearest millisecond.|
+| `timestamp`                 | `TIMESTAMP`      | Timestamp values are truncated to the microsecond.|
+| `timestamp_ns`              | `TIMESTAMP`      | Timestamp values are truncated to the microsecond.|
+| `timestamptz`               | `TIMESTAMP WITH TIME ZONE` | Timestamp values are truncated to the microsecond.|
+| `timestamptz_ns`            | `TIMESTAMP WITH TIME ZONE` | Timestamp values are truncated to the microsecond.|
 | `string`                    | `STRING`         |               |
 | `fixed(L)`                  | `BINARY(L)`      |               |
 | `binary`                    | `VARBINARY`      |               |
@@ -159,8 +158,9 @@ The following table lists supported Iceberg data types and corresponding Feldera
 | `struct`                    | `ROW(...)`       | Read as a whole column; nested fields map by name.|
 | `list`                      | `<element> ARRAY`| |
 | `map`                       | `MAP<<key>, <value>>` | |
+| `variant`                   |                  | Not supported: a table with a `variant` column opens, but reading that column fails. |
 
-All Iceberg data types are supported, including the nested types (`struct`, `list`,
+All other Iceberg data types are supported, including the nested types (`struct`, `list`,
 and `map`), which the connector reads as whole columns.
 
 ## Column selection
@@ -188,9 +188,17 @@ Requirements and limitations:
 * **A catalog is required.** Set `catalog_type`; follow mode cannot be used with
   `metadata_location`, which points at a fixed snapshot and cannot observe new
   commits.
-* **Copy-on-write only.** Follow mode reads copy-on-write changes. If a followed
-  snapshot adds a merge-on-read delete file (position or equality deletes), the
-  connector stops with an error. Configure the writer to use copy-on-write.
+* **Copy-on-write and deletion vectors.** Follow mode reads copy-on-write
+  changes and V3 deletion vectors, which merge-on-read `DELETE`, `UPDATE` and
+  `MERGE` write. To find the rows that a new deletion vector deletes, it reads
+  the whole data file. It skips compactions.
+* **No V2 delete files.** Follow mode stops with an error when a snapshot adds
+  or removes a V2 position or equality delete file, or deletes rows while the
+  table has one. To follow such a table, configure the writer to use
+  copy-on-write or deletion vectors, rewrite the table without V2 delete files,
+  then start the connector without a checkpoint, in `snapshot_and_follow`
+  mode. A rewrite can leave V2 delete files that apply to no row. Spark
+  `rewrite_data_files` removes them with the option `remove-dangling-deletes`. Snapshot mode reads all delete files.
 
 ## Transactions
 
@@ -244,7 +252,92 @@ An unordered read has no seekable interior boundary, so a checkpoint taken while
 progress resumes by re-reading the whole snapshot. Set `timestamp_column` to get incremental,
 bounded-re-read checkpointing on large tables. Once the snapshot has been fully ingested, a
 restart resumes directly into the completed state and reads nothing further, regardless of
-`timestamp_column`.
+`timestamp_column`.  In `snapshot_and_follow` mode, such a restart continues to follow the
+table after the last snapshot that the connector ingested, without reading the initial
+snapshot again.  If the table had no snapshot when the connector started, a restart follows
+the table from its first snapshot.
+
+## Distributed connectors
+
+In a multihost pipeline, Feldera assigns each input connector to one
+host by default.  That host does all of the work to read the
+connector's data.  When one input connector reads most of the
+pipeline's data, one host does most of the work.
+
+To spread the work of reading an Iceberg table's snapshot across the
+hosts, set the generic [`distributed`](/connectors#distributed)
+attribute to `true`.  Then the connector runs on every host, and each
+host reads a different subset of the snapshot's data files.  Together,
+the hosts read each file exactly once.
+
+```json
+{
+  "transport": {
+    "name": "iceberg_input",
+    "config": {
+      "mode": "snapshot_and_follow",
+      "transaction_mode": "snapshot",
+      "catalog_type": "rest",
+      "rest.uri": "http://iceberg-rest:8181",
+      "table_name": "analytics.events"
+    }
+  },
+  "distributed": true
+}
+```
+
+A distributed connector works as follows:
+
+- Host 0 picks the snapshot that the connector's configuration selects
+  (the current snapshot, or the one that `snapshot_id` or `datetime`
+  selects).  The other hosts read the same snapshot, so that all of
+  the hosts read one snapshot.
+- The hosts divide the snapshot's data files, not its partitions, so an
+  unpartitioned table divides as well as a partitioned one.  Each data
+  file's delete files go with it.
+- In `follow` and `snapshot_and_follow` modes, only one host follows the
+  table's new snapshots, because they form a single sequence.  The
+  other hosts end their input after their part of the snapshot.
+- With `transaction_mode` set to `snapshot`, `catchup`, or `always`,
+  the hosts read the snapshot in one transaction, which commits after
+  every host has read its part.  If the pipeline resumes from a
+  checkpoint taken before the snapshot completed, each host reads its
+  part in its own transaction.
+- In `snapshot_and_follow` mode, a distributed connector requires a
+  [`transaction_mode`](#transactions) other than `none`, so that the
+  host that follows the table reads changes only after every host has
+  read its part of the snapshot.  Otherwise, it could read changes to
+  rows before the other hosts read those rows from the snapshot.  (After
+  a resume from a checkpoint taken before the snapshot completed, the
+  hosts read their parts in separate transactions, so this can still
+  happen.)
+- When the pipeline resumes from a checkpoint, each host continues from
+  its own checkpointed state.
+  As for any multihost pipeline, the pipeline must have the same number
+  of hosts as when it took the checkpoint (see [checkpoint
+  sync](/pipelines/checkpoint-sync#how-sync-works)).
+
+Limits:
+
+- A distributed connector that feeds a [table with LATENESS] must set
+  [`timestamp_column`](#ingesting-time-series-data-from-iceberg).
+  Otherwise, a host that reads ahead of the others could make their
+  records late, so the pipeline refuses to start.  With
+  `timestamp_column`, the hosts read their parts of the snapshot in
+  timestamp order together, through the multihost coordinator.  A host
+  ingests a range of timestamps only when no host still has an earlier
+  range to ingest, so the slowest host sets the pace.  A host that reads
+  ahead of the others holds its ranges back, up to the connector's queue
+  limits (`max_queued_records`).  Each range is as wide as the
+  `LATENESS` of `timestamp_column`, and moving to the next range waits
+  for the multihost coordinator, so a `LATENESS` that is short compared
+  with the time that the snapshot covers makes reading it slow.  For now,
+  such a connector requires `transaction_mode` to be `none`.
+- The pipeline and its multihost coordinator must both support
+  distributed Iceberg connectors.  Otherwise, the pipeline fails to
+  start.
+
+[table with LATENESS]: /sql/streaming/#lateness-expressions
 
 ## Ingesting time series data from Iceberg
 

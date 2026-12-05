@@ -1,8 +1,8 @@
 <script lang="ts">
   import { fade } from 'svelte/transition'
-  import IconDiscord from '$assets/icons/vendors/discord-logomark-color.svg?component'
-  import IconSlack from '$assets/icons/vendors/slack-logomark-color.svg?component'
-  import Popup from '$lib/components/common/Popup.svelte'
+  import IconDiscord from '#assets/icons/vendors/discord-logomark-color.svg?component'
+  import IconSlack from '#assets/icons/vendors/slack-logomark-color.svg?component'
+  import Popup from '#lib/components/common/Popup.svelte'
 
   const { inline }: { inline?: boolean } = $props()
 
@@ -10,7 +10,7 @@
     {
       title: 'Discord',
       path: 'https://discord.com/invite/s6t5n9UzHE',
-      class: 'w-6 before:-ml-0.5',
+      class: 'h-4 w-4 shrink-0',
       icon: IconDiscord,
       openInNewTab: true,
       testid: 'button-vertical-nav-discord'
@@ -18,7 +18,7 @@
     {
       title: 'Slack',
       path: 'https://felderacommunity.slack.com/join/shared_invite/zt-222bq930h-dgsu5IEzAihHg8nQt~dHzA',
-      class: 'w-6 before:ml-0.5',
+      class: 'h-4 w-4 shrink-0',
       icon: IconSlack,
       openInNewTab: true,
       testid: 'button-vertical-nav-slack'
@@ -45,16 +45,21 @@
 </script>
 
 {#snippet dropdownHeader(full: string, short: string, toggle?: () => void, isOpen?: boolean)}
-  <button onclick={toggle} class="btn px-1! {toggle ? '' : 'cursor-default'} ">
+  {#snippet label()}
     {#if inline}
       {full}
     {:else}
       <span class="hidden sm:inline">{full}</span>
       <span class="inline sm:hidden">{short}</span>
-      <span class="fd fd-chevron-down text-[20px] transition-transform" class:rotate-180={isOpen}
-      ></span>
+      <span class="fd fd-chevron-down transition-transform" class:rotate-180={isOpen}></span>
     {/if}
-  </button>
+  {/snippet}
+  <!-- Without a dropdown, the header is a label and does not react to hover. -->
+  {#if toggle}
+    <button onclick={toggle} class="btn px-2!">{@render label()}</button>
+  {:else}
+    <span class="btn px-2!">{@render label()}</span>
+  {/if}
 {/snippet}
 
 {#snippet docsButton(toggle?: () => void, isOpen?: boolean)}
@@ -71,7 +76,7 @@
       href={doc.href}
       target="_blank"
       rel="noreferrer"
-      class="rounded p-2 hover:preset-tonal-surface">{doc.title}</a
+      class="hover-bg flex h-9 items-center gap-2 rounded px-3">{doc.title}</a
     >
   {/each}
 {/snippet}
@@ -82,10 +87,10 @@
       href={Array.isArray(item.path) ? item.path[0] : item.path}
       target="_blank"
       rel="noreferrer"
-      class="flex h-10 flex-nowrap items-center gap-4 rounded p-2 hover:preset-tonal-surface"
+      class="hover-bg flex h-9 flex-nowrap items-center gap-2 rounded px-3"
       {...item.openInNewTab ? { target: '_blank', rel: 'noreferrer' } : undefined}
     >
-      <item.icon class="{item.class} text-[20px]" />
+      <item.icon class="{item.class} text-[16px]" />
       <!-- <div class="{item.class} text-[20px]"></div> -->
       <span class="">{item.title}</span>
     </a>
@@ -106,7 +111,7 @@
     {#snippet content(close)}
       <div
         transition:fade={{ duration: 100 }}
-        class="bg-white-dark absolute left-0 z-30 flex max-h-[400px] w-[calc(100vw-100px)] max-w-[200px] flex-col justify-end gap-2 overflow-y-auto rounded-container p-2 shadow-md"
+        class="bg-white-dark absolute top-full left-0 z-30 mt-1 flex max-h-[400px] w-[calc(100vw-100px)] max-w-[200px] flex-col overflow-y-auto rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
       >
         {@render docsItems()}
       </div>
@@ -116,7 +121,7 @@
     {#snippet content(close)}
       <div
         transition:fade={{ duration: 100 }}
-        class="bg-white-dark absolute right-0 z-30 flex max-h-[400px] w-[calc(100vw-100px)] max-w-[200px] flex-col justify-end gap-2 overflow-y-auto rounded-container p-2 shadow-md"
+        class="bg-white-dark absolute top-full right-0 z-30 mt-1 flex max-h-[400px] w-[calc(100vw-100px)] max-w-[200px] flex-col overflow-y-auto rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
       >
         {@render communityItems()}
       </div>

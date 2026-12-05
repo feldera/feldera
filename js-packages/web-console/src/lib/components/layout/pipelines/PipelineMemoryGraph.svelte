@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { humanSize } from 'common-lib/string'
+  import { tuple } from 'common-lib/tuple'
+  import { getThemeColor } from 'common-ui'
   import type { EChartsOption } from 'echarts'
   import { LineChart } from 'echarts/charts'
   import {
@@ -11,23 +14,22 @@
   import { CanvasRenderer } from 'echarts/renderers'
   import type { ECMouseEvent } from 'svelte-echarts'
   import { Chart } from 'svelte-echarts'
-  import { ServerDate } from '$lib/compositions/serverTime'
-  import { getThemeColor } from '$lib/functions/common/color'
-  import { humanSize } from '$lib/functions/common/string'
-  import { tuple } from '$lib/functions/common/tuple'
-  import { multihostMemoryLimitMb, timeSeriesAxisMax } from '$lib/functions/pipelineMetrics'
-  import type { MemoryPressure } from '$lib/services/manager'
-  import type { Pipeline } from '$lib/services/pipelineManager'
-  import type { TimeSeriesEntry } from '$lib/types/pipelineManager'
+  import {
+    multihostMemoryLimitBytes,
+    resourceSizeBytes,
+    timeSeriesAxisMax
+  } from '#lib/functions/pipelineMetrics.ts'
+  import type { MemoryPressure } from '#lib/services/manager/index.ts'
+  import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
+  import type { TimeSeriesEntry } from '#lib/types/pipelineManager.ts'
 
   const {
     pipeline,
     metrics,
-    refetchMs,
     keepMs,
     memoryPressure
   }: {
-    pipeline: { current: Pipeline }
+    pipeline: { current: ExtendedPipeline }
     metrics: TimeSeriesEntry[]
     refetchMs: number
     keepMs: number
@@ -50,7 +52,8 @@
     TooltipComponent
   ])
 
-  const pipelineName = $derived(pipeline.current.name)
+  // Key the chart by id, so a rename does not recreate the chart
+  const pipelineId = $derived(pipeline.current.id)
 
   // Anchor the time axis to the newest sample's timestamp rather than to the
   // client clock.
@@ -61,16 +64,16 @@
   const yMax = $derived(valueMax !== 0 ? yMaxStep : 1024 * 2048)
   const yMin = 0
   // The reported memory metric (`m`) is the sum across all hosts in a multihost
-  // deployment, while `memory_mb_max` is the per-host limit. Scale the limit by
+  // deployment, while `memory_max` is the per-host limit. Scale the limit by
   // the number of hosts.
-  const maxMemoryMb = $derived(
-    multihostMemoryLimitMb(
-      pipeline.current.runtimeConfig?.resources?.memory_mb_max,
+  const maxMemoryBytes = $derived(
+    multihostMemoryLimitBytes(
+      resourceSizeBytes(pipeline.current.runtimeConfig?.resources, 'memory_max', 'memory_mb_max'),
       pipeline.current.runtimeConfig?.hosts
     )
   )
 
-  const primaryColor = getThemeColor('--color-primary-500').format('hex')
+  const primaryColor = getThemeColor('--color-chart-line').format('hex')
 
   let ref: EChartsType | undefined = $state()
 
@@ -108,8 +111,8 @@
       series: [
         {
           markline: {
-            data: maxMemoryMb
-              ? [{ yAxis: maxMemoryMb * 1000 * 1000, lineStyle: { color: 'red', cap: 'square' } }]
+            data: maxMemoryBytes
+              ? [{ yAxis: maxMemoryBytes, lineStyle: { color: 'red', cap: 'square' } }]
               : []
           }
         }
@@ -118,23 +121,31 @@
   })
 
   const options: EChartsOption = {
+    // No animation: each new sample redraws the chart in place instead of sliding it.
+    animation: false,
     animationDuration: 0,
     animationDurationUpdate: 0,
     animationEasingUpdate: 'linear' as const,
+    // 8px from the card's edges; the axis labels are fitted inside that box rather than given
+    // fixed gutters, so they sit 8px from the edge too. The title's own 8px sits above.
     grid: {
-      top: 10,
-      left: 64,
-      right: 50,
-      bottom: 48
+      top: 0,
+      left: 8,
+      right: 8,
+      bottom: 8,
+      outerBoundsMode: 'same',
+      outerBoundsContain: 'axisLabel'
     },
     xAxis: {
       animationDuration: 0,
-      animationDurationUpdate: refetchMs,
+      animationDurationUpdate: 0,
       type: 'time' as const,
+      // Start on the same window the updates below use, so the first update has nothing to
+      // animate and the line doesn't slide in when the tab opens.
       // svelte-ignore state_referenced_locally
-      min: ServerDate.now() - keepMs - refetchMs,
+      min: xAxisMax - keepMs,
       // svelte-ignore state_referenced_locally
-      max: ServerDate.now() - refetchMs,
+      max: xAxisMax,
       minInterval: 25000,
       maxInterval: 25000,
       axisLabel: {
@@ -174,7 +185,7 @@
     series: [
       {
         animationDuration: 0,
-        animationDurationUpdate: refetchMs,
+        animationDurationUpdate: 0,
         type: 'line' as const,
         // symbol: 'none',
         itemStyle: {
@@ -196,8 +207,8 @@
           emphasis: { disabled: true },
           symbol: ['none', 'none'],
           // svelte-ignore state_referenced_locally
-          data: maxMemoryMb
-            ? [{ yAxis: maxMemoryMb * 1000 * 1000, lineStyle: { color: 'red', cap: 'square' } }]
+          data: maxMemoryBytes
+            ? [{ yAxis: maxMemoryBytes, lineStyle: { color: 'red', cap: 'square' } }]
             : []
         },
         triggerLineEvent: true
@@ -219,16 +230,19 @@
   })
 </script>
 
-<div class="absolute h-full w-full py-4">
-  <div class="flex items-center justify-between gap-2 px-4 pb-2">
-    <span>Used memory: {humanSize(metrics.at(-1)?.m ?? 0)}</span>
+<div class="absolute flex h-full w-full flex-col pt-2">
+  <div class="flex items-center justify-between gap-2 px-2 pb-2">
+    <span class="text-sm">Used memory: {humanSize(metrics.at(-1)?.m ?? 0)}</span>
     {#if pressureChip}
       <div class="pointer-events-none flex h-5 rounded px-2 text-sm {pressureChip.class}">
         {pressureChip.label}
       </div>
     {/if}
   </div>
-  {#key pipelineName}
-    <Chart init={(dom, theme, opts) => (ref = init(dom, theme, opts))} {options} />
-  {/key}
+  <!-- The chart takes only the height left under the title, so its axis labels stay inside the card. -->
+  <div class="min-h-0 flex-1">
+    {#key pipelineId}
+      <Chart init={(dom, theme, opts) => (ref = init(dom, theme, opts))} {options} />
+    {/key}
+  </div>
 </div>

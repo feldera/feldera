@@ -5,32 +5,35 @@
 </script>
 
 <script lang="ts">
-  import { SegmentedControl } from 'common-ui'
+  import type { ConnectorErrorFilter } from 'common-ui/connectorMetrics'
+  import { formatDateTime, formatQty } from 'common-lib/format'
+  import { sleep } from 'common-lib/promise'
+  import { ConnectorMetricsTables, Drawer } from 'common-ui'
   import Dayjs from 'dayjs'
-  import PipelineMemoryGraph from '$lib/components/layout/pipelines/PipelineMemoryGraph.svelte'
-  import PipelineStorageGraph from '$lib/components/layout/pipelines/PipelineStorageGraph.svelte'
-  import PipelineThroughputGraph from '$lib/components/layout/pipelines/PipelineThroughputGraph.svelte'
-  import MetricsTables from '$lib/components/pipelines/editor/performance/MetricsTables.svelte'
-  import ConnectorErrors, {
-    type ConnectorErrorFilter
-  } from '$lib/components/pipelines/editor/performance/ConnectorErrors.svelte'
-  import CheckpointsStatus from '$lib/components/pipelines/editor/performance/CheckpointsStatus.svelte'
-  import { useIsScreenXl } from '$lib/compositions/layout/useIsMobile.svelte'
-  import { usePipelineManager } from '$lib/compositions/usePipelineManager.svelte'
-  import { formatDateTime, formatQty } from '$lib/functions/format'
-  import { useElapsedTime } from '$lib/compositions/common/useElapsedTime'
-  import { staleSampleCount, type PipelineMetrics } from '$lib/functions/pipelineMetrics'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import { getPipelineAction } from '#lib/compositions/usePipelineAction.svelte.ts'
+  import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
+  import { useToast } from '#lib/compositions/useToastNotification.ts'
+  import { useDarkMode } from '#lib/compositions/useDarkMode.svelte.ts'
+  import NotRunningLight from '#assets/illustrations/pipeline-not-running-light.svg?component'
+  import NotRunningDark from '#assets/illustrations/pipeline-not-running-dark.svg?component'
+  import PipelineMemoryGraph from '#lib/components/layout/pipelines/PipelineMemoryGraph.svelte'
+  import PipelineStorageGraph from '#lib/components/layout/pipelines/PipelineStorageGraph.svelte'
+  import PipelineThroughputGraph from '#lib/components/layout/pipelines/PipelineThroughputGraph.svelte'
+  import ConnectorErrors from '#lib/components/pipelines/editor/performance/ConnectorErrors.svelte'
+  import CheckpointsStatus from '#lib/components/pipelines/editor/performance/CheckpointsStatus.svelte'
+  import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
+  import { useElapsedTime } from '#lib/compositions/common/useElapsedTime.ts'
+  import { staleSampleCount, type PipelineMetrics } from '#lib/functions/pipelineMetrics.ts'
   import { JSONParser } from '@streamparser/json-whatwg'
   import type { ParsedElementInfo } from '@streamparser/json/utils/types/parsedElementInfo.js'
-  import { getDeploymentStatusLabel, isMetricsAvailable } from '$lib/functions/pipelines/status'
-  import type { CheckpointMetadata, CheckpointStatus } from '$lib/services/manager'
-  import type { ExtendedPipeline } from '$lib/services/pipelineManager'
-  import type { TimeSeriesEntry } from '$lib/types/pipelineManager'
+  import { getDeploymentStatusLabel, isMetricsAvailable } from '#lib/functions/pipelines/status.ts'
+  import type { CheckpointMetadata, CheckpointStatus } from '#lib/services/manager/index.ts'
+  import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
+  import type { TimeSeriesEntry } from '#lib/types/pipelineManager.ts'
   import CheckpointsIndicator from './performance/CheckpointsIndicator.svelte'
   import CommitProgressIndicator from './performance/CommitProgressIndicator.svelte'
-  import Drawer from '$lib/components/layout/Drawer.svelte'
   import WarningBanner from './WarningBanner.svelte'
-  import { sleep } from '$lib/functions/common/promise'
 
   const RECONNECT_BACKOFF_MS = 1000
   /** Time span the graphs plot. */
@@ -46,11 +49,14 @@
   const {
     pipeline,
     metrics,
-    deleted = false
+    deleted = false,
+    unsavedChanges = false
   }: {
     pipeline: { current: ExtendedPipeline }
     metrics: { current: PipelineMetrics }
     deleted?: boolean
+    /** Unsaved code changes; the Start button below waits for them to be saved. */
+    unsavedChanges?: boolean
   } = $props()
 
   const global = $derived(metrics.current.global)
@@ -61,8 +67,24 @@
   // stream can be 'interrupted' every time the 'live' conection drops
   let metricsStreamState = $state<'connecting' | 'live' | 'interrupted'>('connecting')
 
-  let statusTab: 'age' | 'updated' = $state('age')
-  const isXl = useIsScreenXl()
+  const darkMode = useDarkMode()
+
+  // The empty state's Start button starts the pipeline the way the toolbar's Start does,
+  // and is offered in the same cases: a stopped pipeline and permission to run it.
+  const canExec = usePermission('exec:pipeline')
+  const { postPipelineAction } = getPipelineAction()
+  const pipelineActionCallbacks = usePipelineActionCallbacks()
+  const { toastError } = useToast()
+  const canStart = $derived(!deleted && pipeline.current.status === 'Stopped' && canExec.allowed)
+  const startPipeline = async () => {
+    const { waitFor } = await postPipelineAction(pipeline.current.name, 'start', {
+      onPausedReady: async (pipelineName: string) => {
+        const cbs = pipelineActionCallbacks.getAll(pipelineName, 'start_paused')
+        await Promise.allSettled(cbs.map((cb) => cb(pipelineName)))
+      }
+    })
+    waitFor().catch(toastError('Waiting for pipeline to start'))
+  }
   const api = usePipelineManager()
   // Background polling races pipeline shutdown/startup, so don't show toast popups
   // when the expected "pipeline not running" errors happen while reconnecting.
@@ -231,8 +253,27 @@
 {/snippet}
 
 {#if isMetricsAvailable(pipeline.current.status) === 'no'}
-  <div class="flex justify-between pt-2 sm:pt-0">
-    <div>Pipeline is not running</div>
+  <div class="flex h-full flex-col items-center justify-center gap-2 p-4 text-center">
+    {#if darkMode.current === 'dark'}
+      <NotRunningDark viewBox="40 60 160 60" class="h-[60px] w-[160px]"></NotRunningDark>
+    {:else}
+      <NotRunningLight viewBox="40 60 160 60" class="h-[60px] w-[160px]"></NotRunningLight>
+    {/if}
+    <div class="mt-4 text-lg text-surface-950-50">Pipeline isn’t running</div>
+    <div class="text-surface-600-400">Start the pipeline to see runtime metrics and activity.</div>
+    {#if canStart}
+      <button
+        class="mt-3 btn h-8 preset-outlined-surface-200-800 px-3"
+        disabled={unsavedChanges}
+        onclick={startPipeline}
+      >
+        <span class="fd fd-play text-[14px]"></span>
+        Start pipeline
+      </button>
+      {#if unsavedChanges}
+        <div class="text-sm text-surface-600-400">Save your changes to start the pipeline.</div>
+      {/if}
+    {/if}
   </div>
 {:else if !global}
   <div class="flex justify-between">
@@ -247,7 +288,7 @@
     >
       {#snippet main()}
         <div
-          class="-mr-2 scrollbar flex h-full min-w-0 flex-1 flex-col gap-4 overflow-x-clip overflow-y-auto pr-2"
+          class="-mr-2 scrollbar flex h-full min-w-0 flex-1 flex-col gap-4 overflow-x-clip overflow-y-auto pr-5 pb-10 pl-3"
         >
           <div class="flex w-full flex-col gap-4">
             {#if pipeline.current.status === 'Unavailable'}
@@ -264,28 +305,36 @@
                 Not receiving live metrics. Attempting to reconnect...
               </WarningBanner>
             {/if}
-            <div class="flex flex-wrap gap-4">
-              <div class="mt-1 flex flex-wrap items-center gap-4">
+            <!-- All five metrics always show side by side; a narrow panel scrolls them
+                 sideways instead of hiding some behind a switcher. -->
+            <div class="-mx-1 overflow-x-auto px-1 pb-1">
+              <div class="mt-4.5 flex w-max flex-nowrap items-start gap-6 xl:gap-x-10">
                 <div class="flex flex-col">
-                  <div class="text-start text-sm text-nowrap">Records Ingested</div>
-                  <div class="pt-2">
+                  <div class="text-start text-sm text-nowrap text-surface-600-400">
+                    Records Ingested
+                  </div>
+                  <div class="pt-1">
                     {formatQty(global.total_input_records)}
                   </div>
                 </div>
                 <div class="flex flex-col">
-                  <div class="text-start text-sm text-nowrap">Records Processed</div>
-                  <div class="pt-2">
+                  <div class="text-start text-sm text-nowrap text-surface-600-400">
+                    Records Processed
+                  </div>
+                  <div class="pt-1">
                     {formatQty(global.total_processed_records)}
                   </div>
                 </div>
                 <div class="flex flex-col">
-                  <div class="text-start text-sm text-nowrap">Records Buffered</div>
-                  <div class="pt-2">
+                  <div class="text-start text-sm text-nowrap text-surface-600-400">
+                    Records Buffered
+                  </div>
+                  <div class="pt-1">
                     {formatQty(global.buffered_input_records)}
                   </div>
                 </div>
                 {#snippet age()}
-                  <div class="w-52 pt-2">
+                  <div class="w-52 pt-1">
                     {#if global.start_time > 0}
                       On {formatDateTime({ ms: global.start_time * 1000 })}
                     {:else}
@@ -294,54 +343,38 @@
                   </div>
                 {/snippet}
                 {#snippet updated()}
-                  <div class="w-64 pt-2 text-nowrap">
+                  <div class="w-64 pt-1 text-nowrap">
                     {getDeploymentStatusLabel(pipeline.current.status)} since {Dayjs(
                       pipeline.current.deploymentStatusSince
                     ).format('MMM D, YYYY h:mm A')}
                   </div>
                 {/snippet}
-                {#if isXl.current}
-                  <div class="flex flex-col">
-                    <div class="text-start text-sm">
-                      Deployment age -
+                <div class="flex flex-col">
+                  <div class="text-start text-sm text-surface-600-400">
+                    Deployment age -
 
-                      {#if global.start_time > 0}
-                        {formatElapsedTime(new Date(global.start_time * 1000))}
-                      {:else}
-                        N/A
-                      {/if}
-                    </div>
-                    {@render age()}
+                    {#if global.start_time > 0}
+                      {formatElapsedTime(new Date(global.start_time * 1000))}
+                    {:else}
+                      N/A
+                    {/if}
                   </div>
-                  <div class="flex flex-col">
-                    <div class="text-start text-sm">
-                      Last status update - {formatElapsedTime(
-                        new Date(pipeline.current.deploymentStatusSince)
-                      )}
-                    </div>
-                    {@render updated()}
+                  {@render age()}
+                </div>
+                <div class="flex flex-col">
+                  <div class="text-start text-sm text-surface-600-400">
+                    Last status update - {formatElapsedTime(
+                      new Date(pipeline.current.deploymentStatusSince)
+                    )}
                   </div>
-                {:else}
-                  <div>
-                    <SegmentedControl
-                      value={statusTab}
-                      onValueChange={(v) => (statusTab = v)}
-                      items={[
-                        { value: 'age', label: 'Age' },
-                        { value: 'updated', label: 'Last status update' }
-                      ]}
-                      class="-mt-3"
-                    />
-                    {#if statusTab === 'age'}
-                      {@render age()}
-                    {:else if statusTab === 'updated'}
-                      {@render updated()}{/if}
-                  </div>
-                {/if}
+                  {@render updated()}
+                </div>
               </div>
             </div>
-            <div class="flex w-full flex-col gap-4 xl:flex-row">
-              <div class="bg-white-dark relative h-52 w-full max-w-[700px] rounded">
+            <div class="flex w-full flex-col gap-2 xl:flex-row">
+              <div
+                class="relative h-52 w-full max-w-[700px] rounded-lg bg-inset dark:border dark:border-panel-line"
+              >
                 <PipelineThroughputGraph
                   {pipeline}
                   metrics={timeSeries}
@@ -349,7 +382,9 @@
                   keepMs={GRAPH_WINDOW_MS}
                 ></PipelineThroughputGraph>
               </div>
-              <div class="bg-white-dark relative h-52 w-full max-w-[700px] rounded">
+              <div
+                class="relative h-52 w-full max-w-[700px] rounded-lg bg-inset dark:border dark:border-panel-line"
+              >
                 <PipelineMemoryGraph
                   {pipeline}
                   metrics={timeSeries}
@@ -358,7 +393,9 @@
                   memoryPressure={global.memory_pressure}
                 ></PipelineMemoryGraph>
               </div>
-              <div class="bg-white-dark relative h-52 w-full max-w-[700px] rounded">
+              <div
+                class="relative h-52 w-full max-w-[700px] rounded-lg bg-inset dark:border dark:border-panel-line"
+              >
                 <PipelineStorageGraph
                   {pipeline}
                   metrics={timeSeries}
@@ -374,11 +411,12 @@
               {checkpointStatus}
               onShowCheckpoints={() => (openDrawer = { kind: 'checkpoints' })}
             />
-            <CommitProgressIndicator {metrics} class="w-full"></CommitProgressIndicator>
+            <CommitProgressIndicator {metrics} class="w-full max-w-[1540px] rounded bg-inset p-2"
+            ></CommitProgressIndicator>
           </div>
           {#if metrics.current.views.size || metrics.current.tables.size}
             <div class="flex flex-wrap gap-4">
-              <MetricsTables {metrics} onConnectorSelect={handleConnectorSelect} />
+              <ConnectorMetricsTables {metrics} onConnectorSelect={handleConnectorSelect} />
             </div>
           {/if}
         </div>

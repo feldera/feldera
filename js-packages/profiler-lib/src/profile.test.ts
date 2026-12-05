@@ -1,24 +1,21 @@
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import {
     AggregationMode,
     BooleanValue,
     BytesValue,
-    categoryShares,
     CircuitProfile,
-    measurementCategory,
     ComplexNode,
     CountValue,
     Measurement,
+    MetricDescriptions,
     MissingValue,
     PercentValue,
     PropertyValue,
+    type PropertyValueParser,
     RatioValue,
     SimpleNode,
     StringValue,
     TimeValue,
-    compareMetrics,
-    measurementLabel,
-    totalShare,
     type JsonProfiles
 } from './profile.js'
 import type { Dataflow } from './dataflow.js'
@@ -27,50 +24,44 @@ import { displaysNodeInformation, NumericRange, Option } from './util.js'
 
 // Issue 6991: the metric selector showed `spine_storage_size_bytes` while the table of values
 // showed "Spine storage size bytes". One helper now names a metric for every place on screen.
-describe('measurementLabel', () => {
+describe('MetricDescriptions.label', () => {
     it('spells out a metric id', () => {
-        expect(measurementLabel('spine_storage_size_bytes')).toBe('Spine storage size bytes')
-        expect(measurementLabel('runtime_percent')).toBe('Runtime percent')
+        expect(MetricDescriptions.label('spine_storage_size_bytes')).toBe('Spine storage size bytes')
+        expect(MetricDescriptions.label('runtime_percent')).toBe('Runtime percent')
     })
 
     it('spells out the parts of a composite metric', () => {
         // Suffixes are joined with a dot, and labels the runtime attaches carry a colon.
-        expect(measurementLabel('input_batches_stats.min_size')).toBe('Input batches stats min size')
-        expect(measurementLabel('completed_merges.slot:0.steps')).toBe('Completed merges slot:0 steps')
-    })
-
-    it('leaves a legacy name readable', () => {
-        // Legacy ids are spelled with spaces and slashes already.
-        expect(measurementLabel('input batches/min size')).toBe('Input batches/min size')
-        expect(measurementLabel('time%')).toBe('Time%')
+        expect(MetricDescriptions.label('input_batches_stats.min_size')).toBe('Input batches stats min size')
+        expect(MetricDescriptions.label('completed_merges.slot:0.steps')).toBe('Completed merges slot:0 steps')
     })
 
     it('returns the id when there is nothing to spell out', () => {
-        expect(measurementLabel('')).toBe('')
-        expect(measurementLabel('_')).toBe('_')
+        expect(MetricDescriptions.label('')).toBe('')
+        expect(MetricDescriptions.label('_')).toBe('_')
     })
 })
 
 // What the transformation cannot know, pinned so a change to it is deliberate. The runtime
 // attaches labels as `key:value` pairs joined with dots (`slot` and `input` today, both numeric),
 // and the label spells every `_` and `.` as a space.
-describe('measurementLabel on names it cannot parse', () => {
+describe('MetricDescriptions.label on names it cannot parse', () => {
     it('spells out an underscore inside a label value too', () => {
         // Nothing in the id says which underscores separate words and which belong to a value.
-        expect(measurementLabel('completed_merges.endpoint:kafka_input.steps'))
+        expect(MetricDescriptions.label('completed_merges.endpoint:kafka_input.steps'))
             .toBe('Completed merges endpoint:kafka input steps')
     })
 
     it('spells two different ids the same way', () => {
         // `_` and `.` both become spaces, so ids that differ only in their separator collide.
         // Selection travels by id, so the two stay distinct everywhere but on screen.
-        expect(measurementLabel('a_b')).toBe(measurementLabel('a.b'))
+        expect(MetricDescriptions.label('a_b')).toBe(MetricDescriptions.label('a.b'))
     })
 })
 
-describe('compareMetrics', () => {
-    const metric = (id: string) => ({ id, label: measurementLabel(id) })
-    const order = (ids: string[]) => ids.map(metric).sort(compareMetrics).map((m) => m.id)
+describe('MetricDescriptions.compare', () => {
+    const metric = (id: string) => ({ id, label: MetricDescriptions.label(id) })
+    const order = (ids: string[]) => ids.map(metric).sort(MetricDescriptions.compare).map((m) => m.id)
 
     it('reads digit runs as numbers', () => {
         expect(order([
@@ -491,6 +482,43 @@ describe('StringValue / BooleanValue', () => {
     })
 })
 
+describe('fromJson', () => {
+    const parsers: [string, PropertyValueParser][] = [
+        ['CountValue', CountValue],
+        ['BytesValue', BytesValue],
+        ['BooleanValue', BooleanValue],
+        ['StringValue', StringValue]
+    ]
+
+    it.each([
+        ['CountValue', 1500, CountValue, '1.5K'],
+        ['CountValue', 0, CountValue, '0'],
+        ['BytesValue', 2048, BytesValue, '2KiB'],
+        ['BooleanValue', false, BooleanValue, 'false'],
+        ['StringValue', 'Running', StringValue, 'Running'],
+        ['StringValue', '', StringValue, '']
+    ])('%s parses %j', (name, raw, cls, expected) => {
+        const parser = parsers.find(([n]) => n === name)![1]
+        const value = parser.fromJson(raw)
+        expect(value).toBeInstanceOf(cls)
+        expect(value!.toString()).toBe(expected)
+    })
+
+    // Each class accepts exactly one JSON type, so every other JSON type and every non-finite
+    // number returns `undefined`.
+    const rejected: Record<string, unknown[]> = {
+        CountValue: ['10', true, null, undefined, {}, [1], Number.NaN, Number.POSITIVE_INFINITY],
+        BytesValue: ['10', true, null, undefined, {}, [1], Number.NaN, Number.NEGATIVE_INFINITY],
+        BooleanValue: ['true', 1, 0, null, undefined, {}, []],
+        StringValue: [5, true, null, undefined, {}, ['a']]
+    }
+    it.each(parsers)('%s returns undefined for the wrong JSON type', (name, parser) => {
+        for (const raw of rejected[name]!) {
+            expect(parser.fromJson(raw), `${name}.fromJson(${String(raw)})`).toBeUndefined()
+        }
+    })
+})
+
 // Regression guard: a non-zero reading should not be
 // rendered as plain "0" (or "0<unit>") just because the magnitude is small. The rule per
 // kind:
@@ -727,6 +755,18 @@ describe('Measurement.parseValues tags the new-format metrics', () => {
         expect(elapsed('circuit_runtime_seconds')).toBe(AggregationMode.Sum)
     })
 
+    it('does not add up the step counts that every worker repeats', () => {
+        // Every worker takes the same steps. Adding them up reported each count multiplied by
+        // the worker count.
+        const mode = (id: string, type: string) => parse({
+            metric_id: id, value: { type, value: 927 }
+        }).get(id)!.aggregation
+        expect(mode('steps_count', 'int')).toBe(AggregationMode.Max)
+        expect(mode('invocations_count', 'count')).toBe(AggregationMode.Max)
+        // A count of records is each worker's own, and adds up.
+        expect(mode('state_records_count', 'count')).toBe(AggregationMode.Sum)
+    })
+
     it('takes the largest cache occupancy rather than adding the readings up', () => {
         const parsed = parse({
             metric_id: 'foreground_cache_occupancy',
@@ -769,55 +809,6 @@ describe('Measurement.parseValues tags the new-format metrics', () => {
     })
 })
 
-// TODO: remove together with the rest of the legacy parsing path.
-describe('Measurement.parseLegacyValues tags the legacy metrics', () => {
-    const parsed = (datum: unknown[]) => Measurement.parseLegacyValues(datum as any)[0]!
-
-    const CASES: Array<[unknown[], string, AggregationMode]> = [
-        [['time%', [10, 1000]], 'PercentValue', AggregationMode.CommonDenominator],
-        [['merge reduction', [1, 2]], 'PercentValue', AggregationMode.WeightedRatio],
-        [['Bloom filter hit rate', [1, 2]], 'PercentValue', AggregationMode.WeightedRatio],
-        [['batches', 5], 'CountValue', AggregationMode.Sum],
-        [['storage size', 5], 'CountValue', AggregationMode.Sum],
-        [['time', { secs: 1, nanos: 0 }], 'TimeValue', AggregationMode.Sum],
-        [['runtime_elapsed', { secs: 1, nanos: 0 }], 'TimeValue', AggregationMode.Max],
-        [['balancer policy', 'round-robin'], 'StringValue', AggregationMode.CommonValue],
-        [['rebalancing in progress', true], 'BooleanValue', AggregationMode.Or]
-    ]
-
-    for (const [datum, kind, mode] of CASES) {
-        it(`reads ${datum[0]} as a ${kind} folded with ${AggregationMode[mode]}`, () => {
-            const m = parsed(datum)
-            expect(m.value.unwrap().constructor.name).toBe(kind)
-            expect(m.aggregation).toBe(mode)
-        })
-    }
-
-    // Batch-size summaries arrive nested under one name, and the entries inside it are spelled
-    // with a slash. Joining them with a dot left all five unparsed and uncategorized.
-    it('reads the nested batch-size summary that the format actually sends', () => {
-        const parsed = Measurement.parseLegacyValues(['input batches', {
-            entries: [['batches', 5], ['min size', 3], ['max size', 9], ['avg size', 7],
-            ['total records', 35]]
-        }] as any)
-        const read = parsed.map(m => [m.property, m.value.isSome()
-            ? m.value.unwrap().constructor.name : 'unparsed', AggregationMode[m.aggregation]])
-        expect(read).toEqual([
-            ['input batches/batches', 'CountValue', 'Sum'],
-            ['input batches/min size', 'CountValue', 'Min'],
-            ['input batches/max size', 'CountValue', 'Max'],
-            ['input batches/avg size', 'RatioValue', 'WeightedRatio'],
-            ['input batches/total records', 'CountValue', 'Sum']
-        ])
-        // The names have to match the category table too, or the metrics land under "Other".
-        expect(measurementCategory('input batches/min size')).toBe('storage')
-    })
-
-    it('leaves a metric it cannot turn into a number unparsed', () => {
-        expect(parsed(['key distribution', [1, 2, 3]]).value.isNone()).toBe(true)
-    })
-})
-
 // A region's value for a metric is folded from the nodes it contains
 describe('region aggregation', () => {
     const count = (value: number) => ({ type: 'count', value })
@@ -856,25 +847,32 @@ describe('region aggregation', () => {
         { metric_id: 'used_memory_bytes', value: { type: 'bytes', value: leaf.memory } }
     ]
 
-    // Region r1 holds two operators and a nested region r2 holding a third.
+    const edge = (from: string, to: string) =>
+        ({ from_node: from, to_node: to, from_cluster: false, to_cluster: false })
+
+    // Region r1 holds two operators and a nested region r2 holding a third. The operator `s`
+    // outside feeds all three, so all three are entries of r1, and n3 is the entry of r2.
     const graph = {
         nodes: {
-            id: 'n', label: 'root', nodes: [{
-                Cluster: {
-                    id: 'r1', label: 'region', nodes: [
-                        { Simple: { id: 'n1', label: 'op1' } },
-                        { Simple: { id: 'n2', label: 'op2' } },
-                        {
-                            Cluster: {
-                                id: 'r2', label: 'subregion',
-                                nodes: [{ Simple: { id: 'n3', label: 'op3' } }]
+            id: 'n', label: 'root', nodes: [
+                { Simple: { id: 's', label: 'source' } },
+                {
+                    Cluster: {
+                        id: 'r1', label: 'region', nodes: [
+                            { Simple: { id: 'n1', label: 'op1' } },
+                            { Simple: { id: 'n2', label: 'op2' } },
+                            {
+                                Cluster: {
+                                    id: 'r2', label: 'subregion',
+                                    nodes: [{ Simple: { id: 'n3', label: 'op3' } }]
+                                }
                             }
-                        }
-                    ]
+                        ]
+                    }
                 }
-            }]
+            ]
         },
-        edges: []
+        edges: [edge('s', 'n1'), edge('s', 'n2'), edge('s', 'n3')]
     }
 
     const leaves: Record<string, Leaf> = {
@@ -965,6 +963,94 @@ describe('region aggregation', () => {
     })
 })
 
+// A region's input and output batch statistics are those of the operators that edges cross its
+// boundary at, not the totals of all the operators inside it.
+describe('region batch statistics', () => {
+    const count = (value: number) => ({ type: 'count', value })
+    // One batch of `records` records.
+    const stats = (metric_id: string, records: number) => ({
+        metric_id,
+        value: {
+            batches_count: count(1),
+            min_records_count: count(records),
+            max_records_count: count(records),
+            avg_records_count: count(records),
+            total_records_count: count(records)
+        }
+    })
+    const both = (input: number, output: number) =>
+        [stats('input_batches_stats', input), stats('output_batches_stats', output)]
+    const edge = (from: string, to: string) =>
+        ({ from_node: from, to_node: to, from_cluster: false, to_cluster: false })
+    const op = (id: string) => ({ Simple: { id, label: id } })
+
+    //   src => r [ a -> b -> r2 [ c ] -> d ] -> out
+    //   src2 -> r3 [ e -> f -> g ] -> out2
+    // `src` feeds `a` twice. In r3 only `f` reports statistics, and no edge crosses the boundary
+    // of r3 at `f`.
+    const profile = (() => {
+        const json = {
+            metrics: [],
+            worker_profiles: [{
+                metadata: {
+                    a: both(10, 20),
+                    b: both(100, 200),
+                    c: both(1000, 2000),
+                    d: both(10000, 20000),
+                    f: both(5, 5)
+                }
+            }],
+            graph: {
+                nodes: {
+                    id: 'n', label: 'root', nodes: [
+                        op('src'),
+                        {
+                            Cluster: {
+                                id: 'r', label: 'region', nodes: [
+                                    op('a'),
+                                    op('b'),
+                                    { Cluster: { id: 'r2', label: 'nested', nodes: [op('c')] } },
+                                    op('d')
+                                ]
+                            }
+                        },
+                        op('out'),
+                        op('src2'),
+                        { Cluster: { id: 'r3', label: 'silent', nodes: [op('e'), op('f'), op('g')] } },
+                        op('out2')
+                    ]
+                },
+                edges: [
+                    edge('src', 'a'), edge('src', 'a'), edge('a', 'b'), edge('b', 'c'),
+                    edge('c', 'd'), edge('d', 'out'),
+                    edge('src2', 'e'), edge('e', 'f'), edge('f', 'g'), edge('g', 'out2')
+                ]
+            }
+        }
+        return CircuitProfile.fromJson(json as unknown as JsonProfiles).profile
+    })()
+
+    const records = (region: string, metric: string) =>
+        profile.complexNodes.get(region).unwrap().getMeasurements(`${metric}.record_count`)
+            .map((value) => value.getNumericValue().unwrap())
+
+    it('takes the input statistics of the operators that edges enter the region at', () => {
+        // `a` only, once, although two edges enter at `a`.
+        expect(records('r', 'input_batches_stats')).toEqual([10])
+        expect(records('r2', 'input_batches_stats')).toEqual([1000])
+    })
+
+    it('takes the output statistics of the operators that edges leave the region from', () => {
+        expect(records('r', 'output_batches_stats')).toEqual([20000])
+        expect(records('r2', 'output_batches_stats')).toEqual([2000])
+    })
+
+    it('has no batch statistics when no boundary operator reports them', () => {
+        expect(records('r3', 'input_batches_stats')).toEqual([])
+        expect(records('r3', 'output_batches_stats')).toEqual([])
+    })
+})
+
 // A node's readings for one metric add up across workers only when the metric adds up. Totalling
 // a rate, a reported minimum or a flag would print a number with no meaning, so those have none.
 describe('SimpleNode.totalOf', () => {
@@ -1039,38 +1125,50 @@ describe('SimpleNode.totalOf', () => {
 // maximum: a total is larger than any single worker reading, and a region holds more than any
 // node inside it, so a scale built from leaf worker readings pins every region at full red.
 // The toplevel node holds the whole circuit, so it reports the largest total of every metric and
-// `totalShare` would place all of them at 100 -- the bug where the overview came out uniformly
+// `PropertyValue.totalShare` would place all of them at 100 -- the bug where the overview came out uniformly
 // red. Its totals are placed against the others of their category instead.
-describe('categoryShares', () => {
-    // 'total size', 'allocated bytes' and 'batches' are all in the memory category; 'time' is in
-    // CPU, so it is scaled on its own.
+describe('PropertyValue.categoryShares', () => {
+    // The first three metrics are in the State category; 'runtime_seconds' is in Time, so it is
+    // scaled on its own.
+    beforeAll(() => {
+        const metric = (name: string, category: string) =>
+            ({ name, category, description: '' })
+        MetricDescriptions.setMetricDescriptions([
+            metric('spine_storage_size_bytes', 'State'),
+            metric('state_records_count', 'State'),
+            metric('spine_batches_count', 'State'),
+            metric('runtime_seconds', 'Time')
+        ])
+    })
+
     const totals = new Map<string, PropertyValue>([
-        ['total size', new BytesValue(13_260_000_000)],
-        ['allocated bytes', new CountValue(5_930_000)],
-        ['batches', new CountValue(366)],
-        ['time', new TimeValue(170)]
+        ['spine_storage_size_bytes', new BytesValue(13_260_000_000)],
+        ['state_records_count', new CountValue(5_930_000)],
+        ['spine_batches_count', new CountValue(366)],
+        ['runtime_seconds', new TimeValue(170)]
     ])
 
     it('spreads totals that span orders of magnitude', () => {
-        const shares = categoryShares(totals)
+        const shares = PropertyValue.categoryShares(totals)
         // Log scale: the largest saturates and the smallest stays well clear of it, where a
         // linear scale would put 366 out of 13 billion at 0.
-        expect(shares.get('total size')).toBe(100)
-        expect(shares.get('allocated bytes')!).toBeGreaterThan(60)
-        expect(shares.get('batches')!).toBeGreaterThan(20)
-        expect(shares.get('batches')!).toBeLessThan(30)
+        expect(shares.get('spine_storage_size_bytes')).toBe(100)
+        expect(shares.get('state_records_count')!).toBeGreaterThan(60)
+        expect(shares.get('spine_batches_count')!).toBeGreaterThan(20)
+        expect(shares.get('spine_batches_count')!).toBeLessThan(30)
     })
 
     it('scales each category on its own', () => {
-        // The only CPU total, so it is that category's maximum however small it looks beside
+        // The only Time total, so it is that category's maximum however small it looks beside
         // the byte counts.
-        expect(measurementCategory('time')).not.toBe(measurementCategory('total size'))
-        expect(categoryShares(totals).get('time')).toBe(100)
+        expect(MetricDescriptions.category('runtime_seconds'))
+            .not.toBe(MetricDescriptions.category('spine_storage_size_bytes'))
+        expect(PropertyValue.categoryShares(totals).get('runtime_seconds')).toBe(100)
     })
 
     it('shades nothing when a category measured nothing', () => {
-        const shares = categoryShares(new Map([['total size', new BytesValue(0)]]))
-        expect(shares.get('total size')).toBe(0)
+        const shares = PropertyValue.categoryShares(new Map([['spine_storage_size_bytes', new BytesValue(0)]]))
+        expect(shares.get('spine_storage_size_bytes')).toBe(0)
     })
 })
 
@@ -1154,23 +1252,23 @@ describe('CircuitProfile.displayScales', () => {
     })
 })
 
-describe('totalShare', () => {
+describe('PropertyValue.totalShare', () => {
     it('is the total as a percentage of the largest on display', () => {
-        expect(totalShare(new BytesValue(100), 100)).toBe(100)
-        expect(totalShare(new BytesValue(50), 100)).toBe(50)
-        expect(totalShare(new BytesValue(2), 100)).toBe(2)
-        expect(totalShare(new BytesValue(0), 100)).toBe(0)
+        expect(PropertyValue.totalShare(new BytesValue(100), 100)).toBe(100)
+        expect(PropertyValue.totalShare(new BytesValue(50), 100)).toBe(50)
+        expect(PropertyValue.totalShare(new BytesValue(2), 100)).toBe(2)
+        expect(PropertyValue.totalShare(new BytesValue(0), 100)).toBe(0)
     })
 
     it('shades nothing when there is nothing to compare against', () => {
-        expect(totalShare(new BytesValue(10), undefined)).toBe(0)
-        expect(totalShare(new BytesValue(10), 0)).toBe(0)
-        expect(totalShare(MissingValue.INSTANCE, 100)).toBe(0)
+        expect(PropertyValue.totalShare(new BytesValue(10), undefined)).toBe(0)
+        expect(PropertyValue.totalShare(new BytesValue(10), 0)).toBe(0)
+        expect(PropertyValue.totalShare(MissingValue.INSTANCE, 100)).toBe(0)
     })
 
     it('clamps a total that exceeds the largest on display', () => {
         // An expanded region is left out of the scale, yet its own row still has to render.
-        expect(totalShare(new BytesValue(500), 100)).toBe(100)
+        expect(PropertyValue.totalShare(new BytesValue(500), 100)).toBe(100)
     })
 })
 
@@ -1313,6 +1411,63 @@ describe('CircuitProfile.consumerCount', () => {
     })
 })
 
+describe('CircuitProfile and the multihost remote waiter', () => {
+    // As in a multihost profile: the waiter is in the region of the first sharded accumulator, and
+    // the receiver of every sharded accumulator has an edge into it.
+    //
+    //   r1 [ waiter, recv1 -> out1 ]   r2 [ recv2 -> out2 ]
+    //   recv1 -> waiter <- recv2
+    const edge = (from: string, to: string) =>
+        ({ from_node: from, to_node: to, from_cluster: false, to_cluster: false })
+    const receiver = (id: string) =>
+        ({ Simple: { id, label: 'ShardedAccumulatorReceiver @ s/o/d/sharded_accumulator.rs:143:29' } })
+
+    const profile = (() => {
+        const json = {
+            metrics: [],
+            worker_profiles: [{ metadata: {} }],
+            graph: {
+                nodes: {
+                    id: 'n', label: 'root', nodes: [
+                        {
+                            Cluster: {
+                                id: 'r1', label: 'create table t1', nodes: [
+                                    { Simple: { id: 'waiter', label: 'ShardedAccumulatorRemoteWaiter' } },
+                                    receiver('recv1'),
+                                    { Simple: { id: 'out1', label: 'AccumulateOutput' } }
+                                ]
+                            }
+                        },
+                        {
+                            Cluster: {
+                                id: 'r2', label: 'create table t2', nodes: [
+                                    receiver('recv2'),
+                                    { Simple: { id: 'out2', label: 'AccumulateOutput' } }
+                                ]
+                            }
+                        }
+                    ]
+                },
+                edges: [
+                    edge('recv1', 'waiter'), edge('recv1', 'out1'),
+                    edge('recv2', 'waiter'), edge('recv2', 'out2')
+                ]
+            }
+        }
+        return CircuitProfile.fromJson(json as unknown as JsonProfiles).profile
+    })()
+
+    it('leaves out the edges into the waiter, and keeps the others', () => {
+        expect(profile.edges.map((e) => e.toString())).toEqual(['recv1->out1', 'recv2->out2'])
+        // `r2` feeds nothing outside itself once the edge into the waiter is gone.
+        expect(profile.consumerCount('r2')).toBe(0)
+    })
+
+    it('keeps the waiter itself', () => {
+        expect(profile.simpleNodes.has('waiter')).toBe(true)
+    })
+})
+
 describe('ComplexNode.leafCount', () => {
     // A region's badge reports the primitive operators hidden inside it, at any nesting depth -
     // counting immediate children instead would report 2 for `outer` below.
@@ -1351,6 +1506,24 @@ describe('ComplexNode.leafCount', () => {
         expect(profile.simpleNodes.get('n1').unwrap()).not.toHaveProperty('leafCount')
         // ...and neither does the toplevel node, which is never drawn.
         expect(profile.complexNodes.get('n').unwrap().leafCount).toBe(0)
+    })
+})
+
+// Issue 7198: the profiler no longer reads the format that Feldera wrote before v0.244
+describe('CircuitProfile.fromJson on a legacy profile', () => {
+    it('says that the format is not supported', () => {
+        const legacy = {
+            worker_profiles: [{ metadata: { n1: { entries: [['invocations', 5]] } } }],
+            graph: {
+                nodes: { id: 'n', label: 'circuit', nodes: [{ Simple: { id: 'n1', label: 'map' } }] },
+                edges: []
+            }
+        }
+        expect(() => CircuitProfile.fromJson(legacy as unknown as JsonProfiles)).toThrow(new Error(
+            'This profile is from a Feldera version older than v0.244 (February 2026). ' +
+            'The profiler cannot read this format. Open the profile with the profiler of ' +
+            'Feldera v0.243 or older, or upgrade Feldera to v0.244 or newer and collect ' +
+            'a new support bundle.'))
     })
 })
 
@@ -1494,6 +1667,39 @@ describe('CircuitProfile.byName', () => {
         expect(inner.collapsedOperation()).toBe('subregion customers')
         // The expanded label stays unchanged
         expect(outer.operation).toBe('region')
+    })
+
+    // The adapters wrap every output view in a region labeled with the view's name.
+    it.each([
+        { label: 'create view report', names: ['report'], expected: 'create view report' },
+        { label: 'create materialized view Report', names: ['report'], expected: 'create materialized view Report' },
+        { label: 'create view report', names: ['report', 'port'], expected: 'create view report port' },
+        // A materialized view's region also holds its first index, named freely by the user.
+        { label: 'create materialized view report', names: ['report', 'report_index'], expected: 'create materialized view report with index' },
+        { label: 'create materialized view report', names: ['by_day'], expected: 'create materialized view report with index' },
+        { label: 'create materialized view my report', names: ['my report'], expected: 'create materialized view my report' },
+        { label: 'Create Materialized View report', names: ['by_day'], expected: 'Create Materialized View report with index' },
+        { label: 'register materialized view report', names: ['by_day'], expected: 'register materialized view report with index' },
+        { label: 'create index by_day', names: ['by_day'], expected: 'create index by_day' },
+        { label: 'create materialized index by_day', names: ['by_day', 'other'], expected: 'create materialized index by_day other' },
+        // A name that only contains a label word is still shown.
+        { label: 'create view report', names: ['reports'], expected: 'create view report reports' }
+    ])('collapsed $label with $names reads $expected', ({ label, names, expected }) => {
+        const profile = new CircuitProfile(1, 'n')
+        const region = new ComplexNode('c1', label, 1)
+        profile.complexNodes.set(region.id, region)
+        const mir: Record<string, never> = {}
+        names.forEach((name, i) => {
+            const node = new SimpleNode(`n${i}`, 'sink', 1)
+            profile.simpleNodes.set(node.id, node)
+            profile.parents.set(node.id, region.id)
+            profile.byPersistentId.set(`pid${i}`, node)
+            mir[`s${i}`] = mirNode(`pid${i}`, { view: name })
+        })
+
+        profile.setDataflow({ calcite_plan: {}, mir })
+
+        expect(region.collapsedOperation()).toBe(expected)
     })
 })
 

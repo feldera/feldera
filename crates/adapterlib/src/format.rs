@@ -8,9 +8,8 @@ use std::io::{Error as IoError, Read};
 use std::ops::{Add, AddAssign, Range};
 use std::sync::Arc;
 
-use actix_web::HttpRequest;
+use crate::catalog::StagedBuffers;
 use anyhow::Result as AnyResult;
-use dbsp::operator::input::StagedBuffers;
 use erased_serde::Serialize as ErasedSerialize;
 use feldera_types::config::ConnectorConfig;
 use feldera_types::program_schema::Relation;
@@ -22,8 +21,9 @@ use crate::ConnectorMetadata;
 use crate::catalog::{InputCollectionHandle, SerBatchReader};
 use crate::errors::controller::ControllerError;
 use crate::postprocess::Postprocessor;
-use crate::preprocess::Preprocessor;
+use crate::preprocess::{Preprocessor, PreprocessorWatchdog};
 use crate::transport::{OutputBatchType, Step};
+use crate::utils::transition_counter::TransitionCounter;
 
 /// Trait that represents a specific data format.
 ///
@@ -32,23 +32,18 @@ pub trait InputFormat: Send + Sync {
     /// Unique name of the data format.
     fn name(&self) -> Cow<'static, str>;
 
-    /// Extract parser configuration from an HTTP request.
+    /// Extract parser configuration from the query string of an HTTP request.
+    ///
+    /// `query` holds only the parameters that configure the format: the
+    /// `/ingress` handler has already removed the parameters it consumes
+    /// itself.
     ///
     /// Returns the extracted configuration cast to the `ErasedSerialize` trait
     /// object (to keep this trait object-safe).
-    ///
-    /// # Discussion
-    ///
-    /// We could rely on the `serde_urlencoded` crate to deserialize the config
-    /// from the HTTP request, which is what most implementations will do
-    /// internally; however allowing the implementation to override this
-    /// method enables additional flexibility. For example, an
-    /// implementation may use `Content-Type` and other request headers, set
-    /// HTTP-specific defaults for config fields, etc.
-    fn config_from_http_request(
+    fn config_from_http_query(
         &self,
         endpoint_name: &str,
-        request: &HttpRequest,
+        query: &str,
     ) -> Result<Box<dyn ErasedSerialize>, ControllerError>;
 
     /// Create a new parser for the format.
@@ -94,7 +89,10 @@ pub trait InputFormat: Send + Sync {
 pub trait InputBuffer: Any + Send {
     /// Pushes all of the records into the circuit input handle, and discards
     /// those records.
-    fn flush(&mut self);
+    ///
+    /// Fails if the circuit cannot take the records. The caller treats that as
+    /// a fatal error of the input endpoint.
+    fn flush(&mut self) -> AnyResult<()>;
 
     /// Returns the number of buffered records and bytes.
     fn len(&self) -> BufferSize;
@@ -161,6 +159,14 @@ impl BufferSize {
     pub fn is_empty(&self) -> bool {
         self.records == 0 && self.bytes == 0
     }
+
+    /// Returns `self` minus `rhs`, with each part no less than 0.
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        BufferSize {
+            records: self.records.saturating_sub(rhs.records),
+            bytes: self.bytes.saturating_sub(rhs.bytes),
+        }
+    }
 }
 
 impl Add for BufferSize {
@@ -193,9 +199,10 @@ impl InputBuffer for Option<Box<dyn InputBuffer>> {
         }
     }
 
-    fn flush(&mut self) {
-        if let Some(buffer) = self.as_mut() {
-            buffer.flush()
+    fn flush(&mut self) -> AnyResult<()> {
+        match self.as_mut() {
+            Some(buffer) => buffer.flush(),
+            None => Ok(()),
         }
     }
 
@@ -213,7 +220,7 @@ impl InputBuffer for Box<dyn InputBuffer> {
         self.as_ref().hash(hasher)
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self) -> AnyResult<()> {
         self.as_mut().flush()
     }
 
@@ -223,10 +230,11 @@ impl InputBuffer for Box<dyn InputBuffer> {
 }
 
 impl InputBuffer for Vec<Box<dyn InputBuffer>> {
-    fn flush(&mut self) {
+    fn flush(&mut self) -> AnyResult<()> {
         for v in self.iter_mut() {
-            v.flush();
+            v.flush()?;
         }
+        Ok(())
     }
 
     fn len(&self) -> BufferSize {
@@ -325,7 +333,7 @@ impl StagedInputBuffer {
 }
 
 impl InputBuffer for StagedInputBuffer {
-    fn flush(&mut self) {
+    fn flush(&mut self) -> AnyResult<()> {
         self.buffer.flush()
     }
 
@@ -343,7 +351,12 @@ impl InputBuffer for StagedInputBuffer {
 }
 
 /// Parses raw bytes into database records.
-pub trait Parser: Send + Sync {
+///
+/// `Send` but not `Sync`: a parser owns its input stream, and an engine may
+/// decode records with state that one thread at a time can use. A transport
+/// with several threads gives each one its own parser through
+/// [`Parser::fork`].
+pub trait Parser: Send {
     /// Parses `data` into records and returns the records and any parse errors
     /// that occurred.
     ///
@@ -377,14 +390,22 @@ pub struct StreamingPreprocessedParser {
     preprocessor: Box<dyn Preprocessor>,
     stream_splitter: StreamSplitter,
     parser: Box<dyn Parser>,
+    watchdog: PreprocessorWatchdog,
+    transition_counter: TransitionCounter,
 }
 
 impl StreamingPreprocessedParser {
-    pub fn new(preprocessor: Box<dyn Preprocessor>, parser: Box<dyn Parser>) -> Self {
+    pub fn new(
+        preprocessor: Box<dyn Preprocessor>,
+        parser: Box<dyn Parser>,
+        watchdog: PreprocessorWatchdog,
+    ) -> Self {
         Self {
             preprocessor,
             stream_splitter: StreamSplitter::new(parser.splitter()),
             parser,
+            transition_counter: watchdog.new_counter(),
+            watchdog,
         }
     }
 }
@@ -395,9 +416,11 @@ impl Parser for StreamingPreprocessedParser {
         data: &[u8],
         metadata: Option<ConnectorMetadata>,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
-        let (pre_data, mut pre_errors) = self
-            .preprocessor
-            .process_with_metadata(data, metadata.as_ref());
+        let (pre_data, mut pre_errors) = self.transition_counter.count(|| {
+            // Track the progress of the preprocessor call using transition_counter
+            self.preprocessor
+                .process_with_metadata(data, metadata.as_ref())
+        });
         self.stream_splitter.append(&pre_data);
         let mut parsed: Vec<Box<dyn InputBuffer>> = Vec::new();
         while let Some(chunk) = self.stream_splitter.next(true) {
@@ -430,6 +453,7 @@ impl Parser for StreamingPreprocessedParser {
         Box::new(StreamingPreprocessedParser::new(
             self.preprocessor.fork(),
             self.parser.fork(),
+            self.watchdog.clone(),
         ))
     }
 }
@@ -438,13 +462,21 @@ impl Parser for StreamingPreprocessedParser {
 pub struct MessageOrientedPreprocessedParser {
     preprocessor: Box<dyn Preprocessor>,
     parser: Box<dyn Parser>,
+    watchdog: PreprocessorWatchdog,
+    transition_counter: TransitionCounter,
 }
 
 impl MessageOrientedPreprocessedParser {
-    pub fn new(preprocessor: Box<dyn Preprocessor>, parser: Box<dyn Parser>) -> Self {
+    pub fn new(
+        preprocessor: Box<dyn Preprocessor>,
+        parser: Box<dyn Parser>,
+        watchdog: PreprocessorWatchdog,
+    ) -> Self {
         Self {
             preprocessor,
             parser,
+            transition_counter: watchdog.new_counter(),
+            watchdog,
         }
     }
 }
@@ -455,9 +487,11 @@ impl Parser for MessageOrientedPreprocessedParser {
         data: &[u8],
         metadata: Option<ConnectorMetadata>,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
-        let (pre_data, mut pre_errors) = self
-            .preprocessor
-            .process_with_metadata(data, metadata.as_ref());
+        let (pre_data, mut pre_errors) = self.transition_counter.count(|| {
+            // Track the progress of the preprocessor call using transition_counter
+            self.preprocessor
+                .process_with_metadata(data, metadata.as_ref())
+        });
         let mut parser_splitter = self.parser.splitter();
         let mut parsed: Vec<Box<dyn InputBuffer>> = Vec::new();
         let mut remaining = pre_data.as_slice();
@@ -495,6 +529,7 @@ impl Parser for MessageOrientedPreprocessedParser {
         Box::new(MessageOrientedPreprocessedParser::new(
             self.preprocessor.fork(),
             self.parser.fork(),
+            self.watchdog.clone(),
         ))
     }
 }
@@ -647,14 +682,18 @@ pub trait OutputFormat: Send + Sync {
     /// Unique name of the data format.
     fn name(&self) -> Cow<'static, str>;
 
-    /// Extract encoder configuration from an HTTP request.
+    /// Extract encoder configuration from the query string of an HTTP request.
+    ///
+    /// `query` holds only the parameters that configure the format: the
+    /// `/egress` handler has already removed the parameters it consumes
+    /// itself.
     ///
     /// Returns the extracted configuration cast to the `ErasedSerialize` trait
     /// object (to keep this trait object-safe).
-    fn config_from_http_request(
+    fn config_from_http_query(
         &self,
         endpoint_name: &str,
-        request: &HttpRequest,
+        query: &str,
     ) -> Result<Box<dyn ErasedSerialize>, ControllerError>;
 
     /// Create a new encoder for the format.
@@ -717,6 +756,9 @@ pub trait OutputConsumer: Send {
         num_records: usize,
     );
     fn batch_end(&mut self);
+
+    /// See OutputEndpoint::steps_processed.
+    fn steps_processed(&mut self, _count: Step) {}
 
     /// Returns the approximate amount of memory used by the connector's
     /// underlying implementation.  For the Kafka connectors, for example, this
@@ -798,6 +840,10 @@ impl OutputConsumer for PostprocessedConsumer {
     fn batch_end(&mut self) {
         self.postprocessor.batch_end();
         self.inner.batch_end();
+    }
+
+    fn steps_processed(&mut self, count: Step) {
+        self.inner.steps_processed(count);
     }
 
     fn memory(&self) -> usize {
@@ -1149,11 +1195,12 @@ mod test {
     }
 
     impl InputBuffer for TestBuffer {
-        fn flush(&mut self) {
+        fn flush(&mut self) -> anyhow::Result<()> {
             self.sink
                 .lock()
                 .unwrap()
                 .extend(std::mem::take(&mut self.records));
+            Ok(())
         }
 
         fn len(&self) -> BufferSize {
@@ -1181,6 +1228,46 @@ mod test {
         }
     }
 
+    /// A buffer that the circuit refuses to take.
+    struct RefusedBuffer;
+
+    impl InputBuffer for RefusedBuffer {
+        fn flush(&mut self) -> anyhow::Result<()> {
+            anyhow::bail!("the circuit refused the records")
+        }
+
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: 1,
+                bytes: BYTES_PER_RECORD,
+            }
+        }
+
+        fn hash(&self, _hasher: &mut dyn Hasher) {}
+
+        fn take_some(&mut self, _n: usize) -> Option<Box<dyn InputBuffer>> {
+            None
+        }
+    }
+
+    /// A list of buffers flushes in order and stops at the first failure, which
+    /// it returns.
+    #[test]
+    fn a_failed_flush_stops_a_list_of_buffers() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let mut buffers = vec![
+            TestBuffer::boxed(&[1, 2], &sink),
+            Box::new(RefusedBuffer) as Box<dyn InputBuffer>,
+            TestBuffer::boxed(&[3], &sink),
+        ];
+        let error = buffers.flush().unwrap_err();
+        assert_eq!(error.to_string(), "the circuit refused the records");
+        assert_eq!(*sink.lock().unwrap(), [1, 2]);
+
+        let mut absent: Option<Box<dyn InputBuffer>> = None;
+        assert!(absent.flush().is_ok());
+    }
+
     /// A take that ends inside an inner buffer must leave the remainder behind
     /// rather than dropping it: the connector reports those records as received,
     /// so losing them stalls `pipeline_complete` forever.
@@ -1201,8 +1288,8 @@ mod test {
             "records 6..8 were dropped"
         );
 
-        head.flush();
-        nested.take_all().unwrap().flush();
+        head.flush().unwrap();
+        nested.take_all().unwrap().flush().unwrap();
         assert_eq!(*sink.lock().unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
@@ -1233,7 +1320,7 @@ mod test {
                 TestBuffer::boxed(&[6, 7, 8, 9], &sink),
             ];
             while let Some(mut head) = nested.take_some(batch) {
-                head.flush();
+                head.flush().unwrap();
             }
             assert_eq!(
                 *sink.lock().unwrap(),

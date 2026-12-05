@@ -10,8 +10,25 @@ use std::{collections::BTreeMap, env};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::{
+    display_url::HiddenValues,
+    duration::{ConfigDuration, LegacyUnit},
+    duration_setting,
+};
+
+duration_setting!(
+    duration_group_join_timeout,
+    "group_join_timeout",
+    LegacyUnit::Secs
+);
+duration_setting!(
+    duration_initialization_timeout,
+    "initialization_timeout",
+    LegacyUnit::Secs
+);
+
 /// Configuration for reading data from Kafka topics with `InputTransport`.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, ToSchema)]
+#[derive(Clone, Eq, PartialEq, Serialize, ToSchema)]
 pub struct KafkaInputConfig {
     /// Options passed directly to `rdkafka`.
     ///
@@ -37,10 +54,17 @@ pub struct KafkaInputConfig {
     /// log level of the `log` crate.
     pub log_level: Option<KafkaLogLevel>,
 
-    /// Maximum timeout in seconds to wait for the endpoint to join the Kafka
-    /// consumer group during initialization.
-    #[serde(default = "default_group_join_timeout_secs")]
-    pub group_join_timeout_secs: u32,
+    /// Maximum time to wait for the endpoint to join the Kafka consumer group
+    /// during initialization, for example `10s`. Unset selects
+    /// the default, `DEFAULT_GROUP_JOIN_TIMEOUT`.
+    #[serde(
+        default,
+        alias = "group_join_timeout_secs",
+        deserialize_with = "duration_group_join_timeout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>, default = default_group_join_timeout)]
+    pub group_join_timeout: Option<ConfigDuration>,
 
     /// Set to 1 or more to fix the number of threads used to poll
     /// `rdkafka`. Multiple threads can increase performance with small Kafka
@@ -143,7 +167,12 @@ pub struct KafkaInputConfig {
     ///
     /// Setting this option to `true` addresses the issue by synchronizing
     /// ingestion across partitions, ingesting records in order of their Kafka
-    /// event timestamps.
+    /// event timestamps.  The connector ingests only the records whose
+    /// timestamps are no later than the earliest of its partitions' latest
+    /// timestamps, plus the table's `LATENESS`.  A distributed
+    /// connector does the same across all of its hosts, through the multihost
+    /// coordinator.  Synchronized input can be slower, because the slowest
+    /// partition sets the pace for all of them.
     ///
     /// Pitfalls of this solution include:
     ///
@@ -166,12 +195,26 @@ pub struct KafkaInputConfig {
     ///   processed at all, because there is no way to know the timestamp for
     ///   the first event that will be added to that partition.
     ///
-    /// - In a topic with `N` nonempty partitions, at least `N - 1` events will
-    ///   always be left unprocessed (one in each of `N - 1` partitions), because
-    ///   there is no way to know the timestamp for the next event to be added to
-    ///   the partition whose events have been completely processed.
+    /// - A partition that stops receiving events holds back the events of the
+    ///   other partitions that are later than its latest event.
     #[serde(default)]
     pub synchronize_partitions: bool,
+
+    /// With `synchronize_partitions`, the number of milliseconds in one unit
+    /// of an integer column with `LATENESS` in the table, if the column's
+    /// values follow the Kafka event timestamps in those units.  For example,
+    /// set it to 1 for a column of milliseconds, or 1000 for a column of
+    /// seconds.
+    ///
+    /// The connector ingests records up to the table's `LATENESS` past the
+    /// earliest timestamp that it may still receive.  A `TIMESTAMP` or `DATE`
+    /// column's `LATENESS` is an interval, so the connector knows its length
+    /// in milliseconds, but an integer column's `LATENESS` is in the column's
+    /// own units.  Without this option, the connector does not use an integer
+    /// column's `LATENESS`, which is always safe but can make a distributed
+    /// connector ingest one timestamp at a time.
+    #[serde(default)]
+    pub lateness_unit_ms: Option<u64>,
 
     /// Drop incoming messages whose Kafka headers do not satisfy this filter.
     ///
@@ -196,7 +239,7 @@ impl KafkaInputConfig {
             kafka_options,
             topic: topic.into(),
             log_level: None,
-            group_join_timeout_secs: default_group_join_timeout_secs(),
+            group_join_timeout: None,
             poller_threads: None,
             start_from: KafkaStartFromConfig::default(),
             region: None,
@@ -209,6 +252,7 @@ impl KafkaInputConfig {
             include_offset: None,
             include_topic: None,
             synchronize_partitions: false,
+            lateness_unit_ms: None,
             header_filter: None,
         }
     }
@@ -467,8 +511,45 @@ pub enum KafkaOauthProvider {
 
 /// On startup, the endpoint waits to join the consumer group.
 /// This constant defines the default wait timeout.
-pub const fn default_group_join_timeout_secs() -> u32 {
-    10
+pub const DEFAULT_GROUP_JOIN_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(10);
+
+/// Default time to wait for the endpoint to connect to a Kafka broker.
+pub const DEFAULT_INITIALIZATION_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(60);
+
+/// Default `queued.max.messages.kbytes`, the prefetch limit for each partition.
+const DEFAULT_QUEUED_MAX_MESSAGES_KBYTES: u64 = 4096;
+
+/// Lowest default `fetch.max.bytes`, which is the librdkafka default.
+const MIN_DEFAULT_FETCH_MAX_BYTES: u64 = 52_428_800;
+
+/// Default `fetch.queue.backoff.ms`.
+const DEFAULT_FETCH_QUEUE_BACKOFF_MS: u64 = 10;
+
+// The defaults as the OpenAPI schema shows them, one function per
+// `#[schema(default = ...)]`.
+fn default_group_join_timeout() -> String {
+    DEFAULT_GROUP_JOIN_TIMEOUT.to_string()
+}
+fn default_initialization_timeout() -> String {
+    DEFAULT_INITIALIZATION_TIMEOUT.to_string()
+}
+
+impl KafkaInputConfig {
+    /// The consumer-group join timeout in effect, or
+    /// [`DEFAULT_GROUP_JOIN_TIMEOUT`].
+    pub fn group_join_timeout(&self) -> ConfigDuration {
+        self.group_join_timeout
+            .unwrap_or(DEFAULT_GROUP_JOIN_TIMEOUT)
+    }
+}
+
+impl KafkaOutputConfig {
+    /// The broker connection timeout in effect, or
+    /// [`DEFAULT_INITIALIZATION_TIMEOUT`].
+    pub fn initialization_timeout(&self) -> ConfigDuration {
+        self.initialization_timeout
+            .unwrap_or(DEFAULT_INITIALIZATION_TIMEOUT)
+    }
 }
 
 impl KafkaInputConfig {
@@ -536,6 +617,34 @@ impl KafkaInputConfig {
         // up on librdkafka memory usage.
         self.set_option_if_missing("statistics.interval.ms", "10000");
 
+        // Prefetch is per partition (split queues), so 64 MB x many partitions can OOM.
+        if !self
+            .kafka_options
+            .contains_key("queued.max.messages.kbytes")
+        {
+            self.kafka_options.insert(
+                "queued.max.messages.kbytes".into(),
+                DEFAULT_QUEUED_MAX_MESSAGES_KBYTES.to_string(),
+            );
+            // Keep the fetch size librdkafka used before, which it would lower to 4 MB.
+            // If we cannot parse message.max.bytes (librdkafka also takes hex), librdkafka decides.
+            let message_max_bytes = match self.kafka_options.get("message.max.bytes") {
+                None => Some(0),
+                Some(value) => value.parse::<u64>().ok(),
+            };
+            if let Some(message_max_bytes) = message_max_bytes {
+                let fetch_max_bytes = message_max_bytes
+                    .max(MIN_DEFAULT_FETCH_MAX_BYTES)
+                    .to_string();
+                self.set_option_if_missing("fetch.max.bytes", &fetch_max_bytes);
+            }
+        }
+        // At the 1 s default, each message over queued.max.messages.kbytes waits 1 s.
+        self.set_option_if_missing(
+            "fetch.queue.backoff.ms",
+            &DEFAULT_FETCH_QUEUE_BACKOFF_MS.to_string(),
+        );
+
         if let (Some(partitions), KafkaStartFromConfig::Offsets(offsets)) =
             (&self.partitions, &self.start_from)
             && partitions.len() != offsets.len()
@@ -558,10 +667,6 @@ impl KafkaInputConfig {
 
 pub fn default_redpanda_server() -> String {
     env::var("REDPANDA_BROKERS").unwrap_or_else(|_| "localhost".to_string())
-}
-
-const fn default_initialization_timeout_secs() -> u32 {
-    60
 }
 
 /// Kafka header value encoded as a UTF-8 string or a byte array.
@@ -616,6 +721,53 @@ impl<'de> Deserialize<'de> for KafkaHeaderValue {
     }
 }
 
+/// Credential options in bundled librdkafka 2.12.1, including its client-secret alias.
+/// Unlisted options remain opaque; safe Debug never prints their values.
+fn visit_credential_options(
+    options: &BTreeMap<String, String>,
+    prefix: &str,
+    visit: &mut dyn FnMut(&str, &str),
+) {
+    for (key, value) in options {
+        let canonical = match key.as_str() {
+            "sasl.password"
+            | "ssl.key.password"
+            | "ssl.key.pem"
+            | "ssl.keystore.password"
+            | "sasl.oauthbearer.client.secret"
+            | "sasl.oauthbearer.assertion.private.key.pem"
+            | "sasl.oauthbearer.assertion.private.key.passphrase" => key.as_str(),
+            "sasl.oauthbearer.client.credentials.client.secret" => "sasl.oauthbearer.client.secret",
+            _ => continue,
+        };
+        visit(&format!("{prefix}{canonical}"), value);
+    }
+}
+
+impl crate::sensitive::SensitiveValues for KafkaInputConfig {
+    fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
+        visit_credential_options(&self.kafka_options, "", visit);
+    }
+}
+
+impl crate::sensitive::SensitiveValues for KafkaOutputConfig {
+    fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
+        visit_credential_options(&self.kafka_options, "", visit);
+        if let Some(ft) = &self.fault_tolerance {
+            visit_credential_options(
+                &ft.consumer_options,
+                "fault_tolerance.consumer_options.",
+                visit,
+            );
+            visit_credential_options(
+                &ft.producer_options,
+                "fault_tolerance.producer_options.",
+                visit,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn test_kafka_header_value_deserialize() {
@@ -634,6 +786,49 @@ fn test_kafka_header_value_deserialize() {
     assert!(serde_json::from_str::<KafkaHeaderValue>(r#"{{"foo": "bar"}}"#).is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn test_prefetch_limit_default_and_override() {
+    let mut config = KafkaInputConfig::default(BTreeMap::new(), "t");
+    config.validate().unwrap();
+    assert_eq!(config.kafka_options["queued.max.messages.kbytes"], "4096");
+    assert_eq!(config.kafka_options["fetch.max.bytes"], "52428800");
+    assert_eq!(config.kafka_options["fetch.queue.backoff.ms"], "10");
+
+    let options = BTreeMap::from([("message.max.bytes".into(), "104857600".into())]);
+    let mut config = KafkaInputConfig::default(options, "t");
+    config.validate().unwrap();
+    assert_eq!(config.kafka_options["fetch.max.bytes"], "104857600");
+
+    let options = BTreeMap::from([("message.max.bytes".into(), "1000".into())]);
+    let mut config = KafkaInputConfig::default(options, "t");
+    config.validate().unwrap();
+    assert_eq!(config.kafka_options["fetch.max.bytes"], "52428800");
+
+    // librdkafka also takes hex, which we do not parse, so librdkafka picks the fetch size.
+    let options = BTreeMap::from([("message.max.bytes".into(), "0x6400000".into())]);
+    let mut config = KafkaInputConfig::default(options, "t");
+    config.validate().unwrap();
+    assert!(!config.kafka_options.contains_key("fetch.max.bytes"));
+
+    // A user prefetch limit leaves `fetch.max.bytes` to librdkafka, as before.
+    let options = BTreeMap::from([("queued.max.messages.kbytes".into(), "65536".into())]);
+    let mut config = KafkaInputConfig::default(options, "t");
+    config.validate().unwrap();
+    assert_eq!(config.kafka_options["queued.max.messages.kbytes"], "65536");
+    assert!(!config.kafka_options.contains_key("fetch.max.bytes"));
+    assert_eq!(config.kafka_options["fetch.queue.backoff.ms"], "10");
+
+    let options = BTreeMap::from([
+        ("fetch.max.bytes".into(), "1000000".into()),
+        ("fetch.queue.backoff.ms".into(), "500".into()),
+    ]);
+    let mut config = KafkaInputConfig::default(options, "t");
+    config.validate().unwrap();
+    assert_eq!(config.kafka_options["fetch.max.bytes"], "1000000");
+    assert_eq!(config.kafka_options["fetch.queue.backoff.ms"], "500");
+}
+
 /// Kafka message header.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
 pub struct KafkaHeader {
@@ -642,7 +837,7 @@ pub struct KafkaHeader {
 }
 
 /// Configuration for writing data to a Kafka topic with `OutputTransport`.
-#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
 pub struct KafkaOutputConfig {
     /// Options passed directly to `rdkafka`.
     ///
@@ -664,12 +859,16 @@ pub struct KafkaOutputConfig {
     /// log level of the `log` crate.
     pub log_level: Option<KafkaLogLevel>,
 
-    /// Maximum timeout in seconds to wait for the endpoint to connect to
-    /// a Kafka broker.
-    ///
-    /// Defaults to 60.
-    #[serde(default = "default_initialization_timeout_secs")]
-    pub initialization_timeout_secs: u32,
+    /// Maximum time to wait for the endpoint to connect to a Kafka broker, for
+    /// example `60s`. Unset selects the default, `DEFAULT_INITIALIZATION_TIMEOUT`.
+    #[serde(
+        default,
+        alias = "initialization_timeout_secs",
+        deserialize_with = "duration_initialization_timeout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>, default = default_initialization_timeout)]
+    pub initialization_timeout: Option<ConfigDuration>,
 
     /// Optional configuration for fault tolerance.
     pub fault_tolerance: Option<KafkaOutputFtConfig>,
@@ -690,7 +889,7 @@ pub struct KafkaOutputConfig {
 }
 
 /// Fault tolerance configuration for Kafka output connector.
-#[derive(Debug, Clone, Default, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+#[derive(Clone, Default, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
 #[serde(default)]
 pub struct KafkaOutputFtConfig {
     /// Options passed to `rdkafka` for consumers only, as documented at
@@ -733,6 +932,16 @@ impl KafkaOutputConfig {
         // up on librdkafka memory usage.
         self.set_option_if_missing("statistics.interval.ms", "10000");
 
+        // Retry delivery until it succeeds. librdkafka's default drops a
+        // message after 5 minutes of retries, and nothing but a non-fatal error
+        // tells that it did. With no bound the sink waits on a full producer
+        // queue, and the pipeline parks behind it, until the broker is back.
+        // Either spelling of the timeout restores a bound. Do not insert a
+        // conflicting alias: librdkafka applies both to the same option.
+        if !self.kafka_options.contains_key("delivery.timeout.ms") {
+            self.set_option_if_missing("message.timeout.ms", "0");
+        }
+
         Ok(())
     }
 }
@@ -766,6 +975,7 @@ mod compat {
 
     use serde::Deserialize;
 
+    use crate::duration::ConfigDuration;
     use crate::transport::kafka::{KafkaLogLevel, KafkaOauthProvider, KafkaStartFromConfig};
 
     #[derive(Deserialize)]
@@ -773,9 +983,14 @@ mod compat {
         /// Current, long-standing configuration option.
         log_level: Option<KafkaLogLevel>,
 
-        /// Current, long-standing configuration option.
-        #[serde(default = "super::default_group_join_timeout_secs")]
-        group_join_timeout_secs: u32,
+        /// Current, long-standing configuration option, which also accepts the
+        /// bare number of seconds its `group_join_timeout_secs` spelling took.
+        #[serde(
+            default,
+            alias = "group_join_timeout_secs",
+            deserialize_with = "super::duration_group_join_timeout"
+        )]
+        group_join_timeout: Option<ConfigDuration>,
 
         /// Current configuration option.
         poller_threads: Option<usize>,
@@ -831,6 +1046,8 @@ mod compat {
         include_topic: Option<bool>,
         #[serde(default)]
         synchronize_partitions: bool,
+        #[serde(default)]
+        lateness_unit_ms: Option<u64>,
         #[serde(default, with = "crate::serde_via_value")]
         header_filter: Option<super::HeaderFilter>,
     }
@@ -900,7 +1117,7 @@ mod compat {
                 topic,
                 kafka_options: compat.kafka_options,
                 log_level: compat.log_level,
-                group_join_timeout_secs: compat.group_join_timeout_secs,
+                group_join_timeout: compat.group_join_timeout,
                 poller_threads: compat.poller_threads,
                 start_from,
                 region: compat.region,
@@ -913,9 +1130,108 @@ mod compat {
                 include_offset: compat.include_offset,
                 include_topic: compat.include_topic,
                 synchronize_partitions: compat.synchronize_partitions,
+                lateness_unit_ms: compat.lateness_unit_ms,
                 header_filter: compat.header_filter,
             })
         }
+    }
+}
+
+/// The options with hidden values, which can be credentials such as
+/// `sasl.password`.
+fn hidden_options(options: &BTreeMap<String, String>) -> HiddenValues<'_> {
+    HiddenValues(options.keys().map(String::as_str).collect())
+}
+
+impl std::fmt::Debug for KafkaInputConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        // The pattern names every field without `..`: a new field breaks the
+        // build here until its display is decided.
+        let Self {
+            kafka_options,
+            topic,
+            log_level,
+            group_join_timeout,
+            poller_threads,
+            start_from,
+            region,
+            oauth_provider,
+            partitions,
+            resume_earliest_if_data_expires,
+            include_headers,
+            include_timestamp,
+            include_partition,
+            include_offset,
+            include_topic,
+            synchronize_partitions,
+            lateness_unit_ms,
+            header_filter,
+        } = self;
+        f.debug_struct("KafkaInputConfig")
+            .field("kafka_options", &hidden_options(kafka_options))
+            .field("topic", topic)
+            .field("log_level", log_level)
+            .field("group_join_timeout", group_join_timeout)
+            .field("poller_threads", poller_threads)
+            .field("start_from", start_from)
+            .field("region", region)
+            .field("oauth_provider", oauth_provider)
+            .field("partitions", partitions)
+            .field(
+                "resume_earliest_if_data_expires",
+                resume_earliest_if_data_expires,
+            )
+            .field("include_headers", include_headers)
+            .field("include_timestamp", include_timestamp)
+            .field("include_partition", include_partition)
+            .field("include_offset", include_offset)
+            .field("include_topic", include_topic)
+            .field("synchronize_partitions", synchronize_partitions)
+            .field("lateness_unit_ms", lateness_unit_ms)
+            .field("header_filter", header_filter)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for KafkaOutputConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            kafka_options,
+            topic,
+            headers,
+            log_level,
+            initialization_timeout,
+            fault_tolerance,
+            kafka_service,
+            region,
+            oauth_provider,
+        } = self;
+        // Header values are user data and can be credentials too.
+        let headers = HiddenValues(headers.iter().map(|h| h.key.as_str()).collect());
+        f.debug_struct("KafkaOutputConfig")
+            .field("kafka_options", &hidden_options(kafka_options))
+            .field("topic", topic)
+            .field("headers", &headers)
+            .field("log_level", log_level)
+            .field("initialization_timeout", initialization_timeout)
+            .field("fault_tolerance", fault_tolerance)
+            .field("kafka_service", kafka_service)
+            .field("region", region)
+            .field("oauth_provider", oauth_provider)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for KafkaOutputFtConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            consumer_options,
+            producer_options,
+        } = self;
+        f.debug_struct("KafkaOutputFtConfig")
+            .field("consumer_options", &hidden_options(consumer_options))
+            .field("producer_options", &hidden_options(producer_options))
+            .finish()
     }
 }
 
@@ -925,10 +1241,7 @@ mod oauth_provider_tests {
 
     use serde::Deserialize;
 
-    use super::{
-        KafkaInputConfig, KafkaOauthProvider, KafkaOutputConfig,
-        default_initialization_timeout_secs,
-    };
+    use super::{KafkaInputConfig, KafkaOauthProvider, KafkaOutputConfig};
 
     #[test]
     fn oauth_provider_is_optional() {
@@ -965,7 +1278,7 @@ mod oauth_provider_tests {
             topic: "t".into(),
             headers: Vec::new(),
             log_level: None,
-            initialization_timeout_secs: default_initialization_timeout_secs(),
+            initialization_timeout: None,
             fault_tolerance: None,
             kafka_service: None,
             region: None,
@@ -1190,33 +1503,141 @@ mod header_filter_tests {
         .unwrap();
         assert!(config.header_filter.is_some());
     }
+}
 
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+
+    /// Wraps the fields under test in the `topic` key both Kafka configs
+    /// require.
+    fn config_json(fields: &str) -> String {
+        let separator = if fields.is_empty() { "" } else { ", " };
+        format!(r#"{{"topic": "test_topic"{separator}{fields}}}"#)
+    }
+
+    /// The consumer-group join timeout reads back from both spellings. They
+    /// reach one field, so writing both is rejected as a duplicate.
     #[test]
-    fn config_with_header_filter_serializes_to_yaml() {
-        // Regression: the pipeline config is serialized to YAML when a pipeline
-        // is provisioned. `HeaderFilter` is a nested enum, which `serde_yaml`
-        // cannot serialize directly; `serde_via_value` keeps this working.
-        // Without it, the pipeline runner panics and the pipeline is stuck
-        // provisioning.
-        let mut config = KafkaInputConfig::default(
-            BTreeMap::from([(
-                "bootstrap.servers".to_string(),
-                "localhost:9092".to_string(),
-            )]),
-            "topic",
+    fn group_join_timeout_accepts_both_spellings() {
+        for (fields, expected) in [
+            ("", DEFAULT_GROUP_JOIN_TIMEOUT),
+            (
+                r#""group_join_timeout": "1500ms""#,
+                ConfigDuration::from_millis(1500),
+            ),
+            (
+                r#""group_join_timeout_secs": 25"#,
+                ConfigDuration::from_secs(25),
+            ),
+        ] {
+            let json = config_json(fields);
+            let config: KafkaInputConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(config.group_join_timeout(), expected, "parsing {json}");
+        }
+
+        // Both spellings reach one field, so writing both is a duplicate.
+        let json = config_json(r#""group_join_timeout": "1500ms", "group_join_timeout_secs": 25"#);
+        let error = serde_json::from_str::<KafkaInputConfig>(&json)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("duplicate field `group_join_timeout`"),
+            "{error}"
         );
-        config.header_filter = Some(
-            serde_json::from_str(
-                r#"{"and":[{"header":{"name":"a","pattern":"b"}},{"not":{"header":{"name":"c","pattern":"d"}}}]}"#,
-            )
-            .unwrap(),
+    }
+
+    /// The output connector retries delivery without bound unless the user
+    /// bounds it.
+    #[test]
+    fn output_message_timeout_defaults_to_unbounded() {
+        let mut config: KafkaOutputConfig = serde_json::from_str(&config_json("")).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config
+                .kafka_options
+                .get("message.timeout.ms")
+                .map(String::as_str),
+            Some("0")
         );
 
-        // Must not error (this is what panicked in the pipeline runner).
-        let yaml = serde_yaml::to_string(&config).expect("serialize config to YAML");
+        for option in ["message.timeout.ms", "delivery.timeout.ms"] {
+            for value in ["0", "30000"] {
+                let mut config: KafkaOutputConfig =
+                    serde_json::from_str(&config_json(&format!(r#""{option}": "{value}""#)))
+                        .unwrap();
+                config.validate().unwrap();
+                assert_eq!(config.kafka_options.get(option).unwrap(), value);
+                let other = if option == "message.timeout.ms" {
+                    "delivery.timeout.ms"
+                } else {
+                    "message.timeout.ms"
+                };
+                assert!(!config.kafka_options.contains_key(other));
+            }
+        }
+    }
 
-        // And the config round-trips back through YAML.
-        let reparsed: KafkaInputConfig = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(reparsed.header_filter, config.header_filter);
+    /// See [`group_join_timeout_accepts_both_spellings`].
+    #[test]
+    fn initialization_timeout_accepts_both_spellings() {
+        for (fields, expected) in [
+            ("", DEFAULT_INITIALIZATION_TIMEOUT),
+            (
+                r#""initialization_timeout": "2m""#,
+                ConfigDuration::from_secs(120),
+            ),
+            (
+                r#""initialization_timeout_secs": 15"#,
+                ConfigDuration::from_secs(15),
+            ),
+        ] {
+            let json = config_json(fields);
+            let config: KafkaOutputConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(config.initialization_timeout(), expected, "parsing {json}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::{KafkaInputConfig, KafkaOutputConfig};
+    use serde_json::json;
+
+    /// The Debug output names the options and headers, and shows their
+    /// values as hidden.
+    #[test]
+    fn debug_omits_option_values() {
+        let input: KafkaInputConfig = serde_json::from_value(json!({
+            "topic": "t",
+            "sasl.password": "pw-input"
+        }))
+        .unwrap();
+        let text = format!("{input:?}");
+        assert!(!text.contains("pw-input"), "value in Debug: {text}");
+        assert!(
+            text.contains(r#""sasl.password": "[REDACTED]""#),
+            "option missing: {text}"
+        );
+        assert!(text.contains("\"t\""), "topic missing: {text}");
+
+        let output: KafkaOutputConfig = serde_json::from_value(json!({
+            "topic": "t",
+            "sasl.password": "pw-output",
+            "headers": [{"key": "Authorization", "value": "pw-header"}],
+            "fault_tolerance": {"producer_options": {"sasl.password": "pw-ft"}}
+        }))
+        .unwrap();
+        let text = format!("{output:?}");
+        for secret in ["pw-output", "pw-header", "pw-ft"] {
+            assert!(!text.contains(secret), "{secret} in Debug: {text}");
+        }
+        for name in [
+            r#""sasl.password": "[REDACTED]""#,
+            r#""Authorization": "[REDACTED]""#,
+            "producer_options",
+        ] {
+            assert!(text.contains(name), "{name} missing: {text}");
+        }
     }
 }

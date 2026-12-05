@@ -18,7 +18,7 @@ import MetricsDistributionBlock from './MetricsDistributionBlock.svelte'
  * The tests that read a declared style run without them: a loaded theme reports a transparent
  * background as `oklab(0 0 0 / 0)` rather than `rgba(0, 0, 0, 0)`. */
 const loadTheme = async (theme: 'light' | 'dark' = 'light') => {
-  await import('../../../../routes/layout.css')
+  await import('../../../../../test/tailwind.css')
   await import('feldera-theme/feldera-modern.css')
   document.documentElement.dataset.theme = 'feldera-modern-theme'
   document.documentElement.classList.toggle('dark', theme === 'dark')
@@ -114,7 +114,7 @@ describe('MetricsDistributionBlock total column', () => {
     doesNotAdd
   ]
 
-  // The standing itself is `profiler-lib`'s business (see `totalShare` and `categoryShares`
+  // The standing itself is `profiler-lib`'s business (see `PropertyValue.totalShare` and `PropertyValue.categoryShares`
   // there); the block's job is to paint it and to leave a row without a total unpainted.
   it('paints each total at the standing it was given', async () => {
     const { container } = render(MetricsDistributionBlock, {
@@ -334,7 +334,7 @@ describe('MetricsDistributionBlock selected metric', () => {
   it('paints the current row in the theme blue and leaves the rest unpainted', async () => {
     const { container } = await themed('light')
     const [selected, other] = rowElements(container)
-    // tertiary-50, the palette's palest blue; primary is pink in this theme.
+    // tertiary-50, the palette's palest blue; primary is black ink in this theme.
     expect(getComputedStyle(selected!).backgroundColor).toBe('oklch(0.9535 0.02 274.08)')
     expect(getComputedStyle(other!).backgroundColor).toBe('rgba(0, 0, 0, 0)')
   })
@@ -377,5 +377,36 @@ describe('MetricsDistributionBlock selected metric', () => {
     const [only] = rowElements(container)
     expect(only!.getAttribute('aria-current')).toBeNull()
     expect(getComputedStyle(only!).backgroundColor).toBe('rgba(0, 0, 0, 0)')
+  })
+})
+
+describe('MetricsDistributionBlock bar tooltip', () => {
+  const twoMetrics = [
+    entry('records', { cells: cells([10, 20, 30].map((n) => new CountValue(n))) }),
+    entry('batches', { cells: cells([1, 2, 3].map((n) => new CountValue(n))) })
+  ]
+  const openTooltips = () =>
+    Array.from(document.querySelectorAll<HTMLElement>('[role="tooltip"]'))
+      .filter((tooltip) => tooltip.matches(':popover-open'))
+      .map((tooltip) => tooltip.textContent?.trim())
+
+  it('shows the reading of the bar under the pointer or in focus', async () => {
+    const { container } = render(MetricsDistributionBlock, {
+      props: { id: 'b', title: 'State', entries: twoMetrics }
+    })
+    const [records, batches] = Array.from(container.querySelectorAll('.bar-chart')).map((chart) =>
+      Array.from(chart.querySelectorAll<HTMLElement>('[data-worker]'))
+    )
+
+    records![1]!.dispatchEvent(new MouseEvent('mouseenter'))
+    await expect.poll(openTooltips).toEqual(['Worker 1: 20'])
+    records![1]!.dispatchEvent(new MouseEvent('mouseleave'))
+    records![2]!.dispatchEvent(new MouseEvent('mouseenter'))
+    await expect.poll(openTooltips).toEqual(['Worker 2: 30'])
+    records![2]!.dispatchEvent(new MouseEvent('mouseleave'))
+    await expect.poll(openTooltips).toEqual([])
+
+    batches![0]!.focus()
+    await expect.poll(openTooltips).toEqual(['Worker 0: 1'])
   })
 })

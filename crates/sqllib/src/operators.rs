@@ -1,11 +1,14 @@
-use std::ops::{Add, Div, Mul, Sub};
+use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use dbsp::algebra::{F32, F64};
 use num::{Float, PrimInt, Zero};
-use num_traits::{CheckedAdd, CheckedDiv, CheckedMul, CheckedSub};
+use num_traits::{CheckedAdd, CheckedDiv, CheckedMul, CheckedNeg, CheckedSub};
 use std::cmp::Ordering;
 
-use crate::{some_existing_operator, some_operator, some_polymorphic_null_function2, type_name};
+use crate::{
+    LongInterval, ShortInterval, SqlDecimal, some_existing_operator, some_operator,
+    some_polymorphic_null_function2, type_name,
+};
 
 macro_rules! for_all_int_operator {
     ($func_name: ident) => {
@@ -279,6 +282,51 @@ some_operator!(fp_minus, minus, d, F64, F64);
 
 #[inline(always)]
 #[doc(hidden)]
+fn neg<T>(value: T) -> T
+where
+    T: CheckedNeg + std::fmt::Display,
+{
+    match value.checked_neg() {
+        Some(result) => result,
+        None => panic!(
+            "'-({value})' causes overflow for type {}",
+            type_name(std::any::type_name::<T>())
+        ),
+    }
+}
+
+/// Defines the unary minus `neg_<short_name>_` and its nullable form `neg_<short_name>N_`.
+macro_rules! neg_operator {
+    ($short_name: ident $(< $( const $var:ident : $ty: ty),* >)?, $type: ty, $implementation: expr) => {
+        ::paste::paste! {
+            #[inline(always)]
+            #[doc(hidden)]
+            pub fn [<neg_ $short_name _>] $(< $( const $var : $ty ),* >)? (value: $type) -> $type {
+                $implementation(value)
+            }
+
+            #[inline(always)]
+            #[doc(hidden)]
+            pub fn [<neg_ $short_name N_>] $(< $( const $var : $ty ),* >)? (value: Option<$type>) -> Option<$type> {
+                value.map(|value| [<neg_ $short_name _>](value))
+            }
+        }
+    };
+}
+
+neg_operator!(i8, i8, neg);
+neg_operator!(i16, i16, neg);
+neg_operator!(i32, i32, neg);
+neg_operator!(i64, i64, neg);
+neg_operator!(i128, i128, neg);
+neg_operator!(f, F32, Neg::neg);
+neg_operator!(d, F64, Neg::neg);
+neg_operator!(SqlDecimal<const P: usize, const S: usize>, SqlDecimal<P, S>, Neg::neg);
+neg_operator!(ShortInterval, ShortInterval, Neg::neg);
+neg_operator!(LongInterval, LongInterval, Neg::neg);
+
+#[inline(always)]
+#[doc(hidden)]
 fn modulo<T>(left: T, right: T) -> T
 where
     T: PrimInt,
@@ -394,6 +442,55 @@ where
 
 some_operator!(fp_div, div, f, F32, F32);
 some_operator!(fp_div, div, d, F64, F64);
+
+/// Saturating forms of the integer operators.  A result above the range of the type is the
+/// maximum value of the type, and a result below it is the minimum.  A divisor of 0 still fails.
+macro_rules! saturating_int_operator {
+    ($func_name: ident, $method: ident) => {
+        saturating_int_operator!($func_name, $method, i8, i16, i32, i64, i128, u8, u16, u32, u64);
+    };
+    ($func_name: ident, $method: ident, $($t: ident),*) => {
+        ::paste::paste! {
+            $(
+                #[doc(hidden)]
+                #[inline(always)]
+                pub fn [<$func_name _saturating_ $t _ $t>](left: $t, right: $t) -> $t {
+                    left.$method(right)
+                }
+            )*
+        }
+    };
+}
+
+saturating_int_operator!(plus, saturating_add);
+saturating_int_operator!(minus, saturating_sub);
+saturating_int_operator!(times, saturating_mul);
+saturating_int_operator!(div, saturating_div);
+
+/// Saturating forms of the floating-point operators.  These operators never fail: a result
+/// too large for the type is an infinity.
+macro_rules! saturating_fp_operator {
+    ($func_name: ident, $op: tt) => {
+        ::paste::paste! {
+            #[doc(hidden)]
+            #[inline(always)]
+            pub fn [<$func_name _saturating_f_f>](left: F32, right: F32) -> F32 {
+                left $op right
+            }
+
+            #[doc(hidden)]
+            #[inline(always)]
+            pub fn [<$func_name _saturating_d_d>](left: F64, right: F64) -> F64 {
+                left $op right
+            }
+        }
+    };
+}
+
+saturating_fp_operator!(plus, +);
+saturating_fp_operator!(minus, -);
+saturating_fp_operator!(times, *);
+saturating_fp_operator!(div, /);
 
 #[doc(hidden)]
 pub fn plus_u_u(left: usize, right: usize) -> usize {
@@ -644,4 +741,75 @@ where
 #[doc(hidden)]
 pub fn blackbox<T>(value: T) -> T {
     value
+}
+
+/// SQL COALESCE of two nullable values of the same type.  COALESCE is lazy:
+/// the right operand is evaluated only when the left operand is NULL.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! coalesce_N_N {
+    ($left:expr, $right:expr) => {
+        match $left {
+            None => $right,
+            left => left,
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        div_saturating_i32_i32, minus_saturating_u32_u32, neg_i8_, neg_i16N_, neg_i64_,
+        plus_saturating_d_d, plus_saturating_i8_i8, times_saturating_i64_i64,
+    };
+    use dbsp::algebra::F64;
+    use std::cell::Cell;
+
+    #[test]
+    fn neg() {
+        assert_eq!(neg_i64_(i64::MAX), -i64::MAX);
+        assert_eq!(neg_i16N_(None), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "'-(-128)' causes overflow for type TINYINT")]
+    fn neg_of_min_overflows() {
+        neg_i8_(i8::MIN);
+    }
+
+    #[test]
+    fn coalesce_is_lazy() {
+        let values = [Some(1), Some(2), None];
+        for left in values {
+            for right in values {
+                let evaluations = Cell::new(0);
+                let result = coalesce_N_N!(left, {
+                    evaluations.set(evaluations.get() + 1);
+                    right
+                });
+                let context = format!("coalesce_N_N({left:?}, {right:?})");
+                assert_eq!(result, left.or(right), "{context}");
+                let expected = if left.is_none() { 1 } else { 0 };
+                assert_eq!(evaluations.get(), expected, "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn saturating_integer_arithmetic() {
+        assert_eq!(plus_saturating_i8_i8(100, 100), i8::MAX);
+        assert_eq!(plus_saturating_i8_i8(-100, -100), i8::MIN);
+        assert_eq!(plus_saturating_i8_i8(100, -100), 0);
+        assert_eq!(minus_saturating_u32_u32(10, 20), 0);
+        assert_eq!(times_saturating_i64_i64(i64::MAX, 2), i64::MAX);
+        assert_eq!(times_saturating_i64_i64(i64::MAX, -2), i64::MIN);
+        assert_eq!(div_saturating_i32_i32(i32::MIN, -1), i32::MAX);
+        assert_eq!(div_saturating_i32_i32(7, 2), 3);
+    }
+
+    #[test]
+    fn saturating_fp_arithmetic() {
+        let max = F64::new(f64::MAX);
+        assert_eq!(plus_saturating_d_d(max, max), F64::new(f64::INFINITY));
+    }
 }

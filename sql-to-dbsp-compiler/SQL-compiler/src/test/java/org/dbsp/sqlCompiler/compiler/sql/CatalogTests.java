@@ -84,7 +84,7 @@ public class CatalogTests extends BaseSQLTests {
                   W VARCHAR NOT NULL DEFAULT COALESCE(CAST(CONNECTOR_METADATA()['topic'] AS VARCHAR), '')
                 );""");
         String rust = ccs.getRustSources();
-        Assert.assertTrue(rust.contains("connector_metadata: &Option<Variant>"));
+        Assert.assertTrue(rust.contains("connector_metadata: &Option<SqlVariant>"));
     }
 
     @Test
@@ -521,6 +521,23 @@ public class CatalogTests extends BaseSQLTests {
     }
 
     @Test
+    public void identifierEscaping() {
+        // Quoted names that end a Rust string literal when the compiler does not escape them.
+        // The name of index x injects a statement into the circuit.
+        String sql = """
+                CREATE TABLE T("a""#b" INT, "c\\{}" INT);
+                CREATE MATERIALIZED VIEW "m""#" AS SELECT * FROM T;
+                CREATE INDEX "x"")),{println!(""INJECTED"");""\""},&[]);let _=(r#" ON "m""#"("a""#b");
+                CREATE INDEX "i""2" ON "m""#"("c\\{}");
+                CREATE VIEW "v""\" AS SELECT * FROM T;
+                CREATE INDEX "i""3" ON "v""\"("a""#b");""";
+        var ccs = this.getCCS(sql);
+        String sources = ccs.getRustSources();
+        Assert.assertTrue(sources.contains("""
+                Some(SqlIdentifier::from("x\\")),{println!(\\"INJECTED\\");\\"\\"},&[]);let _=(r#")),"""));
+    }
+
+    @Test
     public void issue2028() {
         String sql = """
                 CREATE TABLE varchar_pk (
@@ -953,5 +970,72 @@ public class CatalogTests extends BaseSQLTests {
                 SAFE_CAST(NULL AS user_def_row) AS to_row,
                 SAFE_CAST(NULL AS user_def_udt) AS to_udt
                 ;""");
+    }
+
+    /** Check the case sensitivity flag of each field in 'node'; return the number of fields named 'Leaf' */
+    static int checkCaseSensitivity(JsonNode node) {
+        int leaves = 0;
+        JsonNode fields = node.get("fields");
+        if (fields != null) {
+            for (JsonNode field : fields) {
+                String name = field.get("name").asText();
+                JsonNode caseSensitive = field.get("case_sensitive");
+                Assert.assertNotNull("No case sensitivity for field " + name, caseSensitive);
+                Assert.assertEquals(ProgramIdentifier.needsQuotes(name), caseSensitive.asBoolean());
+                if (name.equals("Leaf"))
+                    leaves++;
+            }
+        }
+        for (JsonNode child : node)
+            leaves += checkCaseSensitivity(child);
+        return leaves;
+    }
+
+    /** A table and a view with a field named 'Leaf' in five kinds of nested positions. */
+    static final String NESTED_FIELDS = """
+            CREATE TYPE user_def AS ("Leaf" INT, plain INT);
+            CREATE TABLE T (
+                in_row ROW("Mid" ROW("Leaf" INT)),
+                in_array ROW("Leaf" INT) ARRAY,
+                in_map MAP<VARCHAR, ROW("Leaf" INT)>,
+                in_map_array MAP<VARCHAR, ROW("Leaf" INT) ARRAY>,
+                in_type user_def
+            );
+            CREATE VIEW V AS SELECT * FROM T;""";
+
+    /** The number of fields named 'Leaf' in the columns of a relation, checking the case
+     * sensitivity flag of every nested field. */
+    static int countLeaves(JsonNode relation) {
+        int leaves = 0;
+        for (JsonNode column : relation.get("fields"))
+            leaves += checkCaseSensitivity(column.get("columntype"));
+        return leaves;
+    }
+
+    @Test
+    public void nestedCaseSensitivity() {
+        var cc = this.getCC(NESTED_FIELDS);
+        JsonNode table = cc.compiler.metadata.getTableDescription(new ProgramIdentifier("t"))
+                .asJson(true);
+        Assert.assertEquals(table.toPrettyString(), 5, countLeaves(table));
+    }
+
+    /** The program schema that the compiler writes with -js marks the nested fields too, in
+     * the tables and in the views. */
+    @Test
+    public void nestedCaseSensitivityInTheProgramSchema() {
+        var cc = this.getCC(NESTED_FIELDS);
+        JsonNode schema = cc.compiler.metadata.asJson();
+        int relations = 0;
+        for (String kind : new String[] { "inputs", "outputs" }) {
+            for (JsonNode relation : schema.get(kind)) {
+                String name = relation.get("name").asText();
+                if (!name.equals("t") && !name.equals("v"))
+                    continue;
+                relations++;
+                Assert.assertEquals(relation.toPrettyString(), 5, countLeaves(relation));
+            }
+        }
+        Assert.assertEquals(2, relations);
     }
 }

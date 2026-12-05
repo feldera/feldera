@@ -29,7 +29,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
 
     container:
-      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6f8e388fcd3b56c72a9305f108ae43dd07e3897e
+      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
 
     steps:
       - name: Checkout repository
@@ -38,7 +38,7 @@ jobs:
       - name: Download Test Binaries
         uses: ./.github/actions/download-artifact-retry
         with:
-          name: feldera-test-binaries-${{ matrix.target }}
+          name: feldera-unit-test-binaries-${{ matrix.target }}
           path: build
           run-id: ${{ github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -51,9 +51,18 @@ jobs:
           run-id: ${{ github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # The fda CLI tests run fda from the path the build job compiled in.
+      - name: Download fda
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: fda-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release
+          run-id: ${{ github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
       # Remove if https://github.com/actions/upload-artifact/issues/38 ever gets fixed
       - name: Make binaries executable
-        run: chmod +x ./build/*
+        run: chmod +x ./build/* target/${{ matrix.target }}/release/fda
 
       - name: List binaries
         run: ls -l build
@@ -80,6 +89,10 @@ jobs:
           python3 scripts/file_changelog_release.py --dry-run \
             --tag "$newest" --changelog docs.feldera.com/docs/changelog.md
 
+      - name: SBOM script unit-tests
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: bun test scripts/tests
+
       - name: dbt-feldera unit-tests
         if: ${{ vars.CI_DRY_RUN != 'true' }}
         run: |
@@ -96,19 +109,36 @@ jobs:
         if: ${{ vars.CI_DRY_RUN != 'true' }}
         run: ./build/dbsp-*
 
+      - name: dbsp integration tests
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: |
+          for t in ./build/checkpoint_blocking_phase-* ./build/checkpoint_startup_usage-* \
+            ./build/checkpoint_sync-* ./build/fsync_placement-* \
+            ./build/panic_hook_chain-* ./build/runtime_version-*; do
+            "$t"
+          done
+          # Timing bounds; parallel tests in one binary can skew them.
+          ./build/circuit_wait_time-* --test-threads 1
+
       - name: feldera-fxp
         if: ${{ vars.CI_DRY_RUN != 'true' }}
         run: ./build/feldera_fxp-*
 
       - name: feldera-sqllib
         if: ${{ vars.CI_DRY_RUN != 'true' }}
-        run: ./build/feldera_sqllib-*
+        run: |
+          ./build/feldera_sqllib-*
+          ./build/archived_ord-*
 
       - name: feldera-macros
         if: ${{ vars.CI_DRY_RUN != 'true' }}
         run: |
           ./build/tuple_formats-*
           ./build/tuple_proptest-*
+          # A proc-macro crate's tests link libstd dynamically.
+          LD_LIBRARY_PATH="$(rustc --print sysroot)/lib/rustlib/${{ matrix.target }}/lib"
+          export LD_LIBRARY_PATH
+          ./build/feldera_macros-*
 
       - name: storage-test-compat
         if: ${{ vars.CI_DRY_RUN != 'true' }}
@@ -121,7 +151,40 @@ jobs:
 
       - name: fda
         if: ${{ vars.CI_DRY_RUN != 'true' }}
-        run: ./build/fda-*
+        run: |
+          ./build/fda-*
+          ./build/cli_auth-*
+          ./build/cli_logs-*
+
+      - name: feldera-iceberg
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: ./build/feldera_iceberg-*
+
+      - name: feldera-buffer-cache
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: ./build/feldera_buffer_cache-*
+
+      - name: feldera-mtls
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: ./build/feldera_mtls-*
+
+      - name: feldera-observability
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: ./build/feldera_observability-*
+
+      - name: feldera-rest-api
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: |
+          ./build/feldera_rest_api-*
+          ./build/retry-*
+
+      # No tests yet; run them so a test added later runs too.
+      - name: Crates without tests
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: |
+          ./build/feldera_samply-*
+          ./build/sltsqlvalue-*
+          ./build/golden_writer-*
 
       - name: datagen
         if: ${{ vars.CI_DRY_RUN != 'true' }}
@@ -167,5 +230,6 @@ jobs:
             echo "Running $bin"
             "$bin"
           done
+          ../../build/logging_demo-*
         working-directory: crates/pipeline-manager
 

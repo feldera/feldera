@@ -63,6 +63,18 @@ public class ExpressionsCSE extends ExpressionTranslator {
             Utilities.enforce(var.getType().deref().sameType(expression.getType()));
         }
 
+        /** The last let statement of 'block' that declares a value used by 'expression', or null if none. */
+        @Nullable
+        DBSPLetStatement lastDependency(DBSPBlockExpression block) {
+            DBSPLetStatement last = null;
+            for (DBSPStatement stat : block.contents) {
+                DBSPLetStatement let = stat.as(DBSPLetStatement.class);
+                if (let != null && this.dependsOn.contains(let))
+                    last = let;
+            }
+            return last;
+        }
+
         @Override
         public String toString() {
             return "Assignment{" +
@@ -92,6 +104,15 @@ public class ExpressionsCSE extends ExpressionTranslator {
         return null;
     }
 
+    /** True for the expressions that CSE does not replace with variables; they only wrap or group values */
+    static boolean neverShared(DBSPExpression expression) {
+        return expression.is(DBSPBorrowExpression.class)
+                || expression.is(DBSPCloneExpression.class)
+                || expression.is(DBSPDerefExpression.class)
+                || expression.is(DBSPTupleExpression.class)
+                || expression.is(DBSPRawTupleExpression.class);
+    }
+
     /** Set the replacement for 'expression'.  This looks up the value numbering map,
      * and if there is no associated variable already storing this result, it maps 'expression' to 'result'.
      * @param expression  Expression to rewrite.
@@ -99,6 +120,7 @@ public class ExpressionsCSE extends ExpressionTranslator {
      */
     @Override
     protected void map(DBSPExpression expression, DBSPExpression result) {
+        Utilities.enforce(!neverShared(expression));
         ValueNumbering.CanonicalExpression canonical = this.numbering.get(expression);
         DBSPClosureExpression owner = this.enclosingClosure();
         if (canonical != null && owner != null) {
@@ -110,14 +132,21 @@ public class ExpressionsCSE extends ExpressionTranslator {
                 var = Utilities.getExists(variables, canonical.expression);
             } else if (canonical.expression != result &&
                     canonical.expensive &&
-                    canonical.manyUsers(this.numbering)) {
-                // Variable is worth creating and expression is used at least twice
+                    canonical.manyUsers(this.numbering, owner)) {
+                // Variable is worth creating and expression is used at least twice in 'owner'
                 var = new DBSPTypeLazy(expression.getType()).var();
                 Utilities.putNew(variables, canonical.expression, var);
                 this.assignments.add(new Assignment(owner, var, result, canonical.dependsOn));
             }
-            if (var != null)
-                result = var.deref().applyCloneIfNeeded();
+            if (var != null) {
+                // An immutable borrow of the shared value needs no clone
+                IDBSPInnerNode parent = this.getParent();
+                DBSPBorrowExpression borrow = parent == null ? null : parent.as(DBSPBorrowExpression.class);
+                if (borrow != null && !borrow.mut)
+                    result = var.deref();
+                else
+                    result = var.deref().applyCloneIfNeeded();
+            }
             // If variable hasn't been created now, use the 'result' received as parameter
         }
         if (!this.translationMap.containsKey(expression)) {
@@ -211,29 +240,29 @@ public class ExpressionsCSE extends ExpressionTranslator {
             return;
         }
 
+        // Maps a let statement of this block to the assignments inserted after it, in creation order
+        Map<DBSPLetStatement, List<Assignment>> insertAfter = new HashMap<>();
+        List<Assignment> outsideBlock = new ArrayList<>();
+        for (Assignment assign : this.assignments) {
+            DBSPLetStatement lastDependency = assign.lastDependency(expression);
+            if (lastDependency == null)
+                outsideBlock.add(assign);
+            else
+                insertAfter.computeIfAbsent(lastDependency, l -> new ArrayList<>()).add(assign);
+        }
+        this.assignments.clear();
+        this.assignments.addAll(outsideBlock);
+
         List<DBSPStatement> result = new ArrayList<>();
-        // Iterate over original statements
         for (DBSPStatement stat: expression.contents) {
-            DBSPStatement repl = this.get(stat).to(DBSPStatement.class);
-            // But insert the transformed statements
-            result.add(repl);
-            if (stat.is(DBSPLetStatement.class)) {
-                // Add all statements that depend on stat
-                DBSPLetStatement let = stat.to(DBSPLetStatement.class);
-                List<Assignment> assignments = new ArrayList<>(this.assignments);
-                this.assignments.clear();
-                for (Assignment assign : assignments) {
-                    if (assign.dependsOn.contains(let)) {
-                        var add = new DBSPLetStatement(
-                                assign.var.variable, new DBSPLazyExpression(assign.expression));
-                        result.add(add);
-                    } else {
-                        this.assignments.add(assign);
-                    }
-                }
+            result.add(this.get(stat).to(DBSPStatement.class));
+            List<Assignment> inserted = insertAfter.getOrDefault(stat, List.of());
+            for (Assignment assign : inserted) {
+                var add = new DBSPLetStatement(
+                        assign.var.variable, new DBSPLazyExpression(assign.expression));
+                result.add(add);
             }
         }
-        // Put back in the list of available assignments
         this.map(expression, new DBSPBlockExpression(result, last));
     }
 

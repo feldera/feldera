@@ -13,13 +13,14 @@ use feldera_types::constants::{
     DBSP_FILE_EXTENSION, STATE_FILE, STATUS_FILE, STEPS_FILE,
 };
 use itertools::Itertools;
-use size_of::SizeOf;
+use size_of::{HumanBytes, SizeOf};
 use smallvec::SmallVec;
 use tracing::{debug, error, info, warn};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
@@ -31,6 +32,10 @@ use feldera_storage::{DirEntry, StorageBackend, StorageFileType, StoragePath};
 use uuid::Uuid;
 
 use super::RuntimeError;
+use super::runtime::LocalStoreMarker;
+use crate::circuit::Runtime;
+use crate::trace::Batch;
+use typedmap::TypedMapKey;
 
 /// A "checkpointer" is responsible for the creation, and removal of
 /// checkpoints for a circuit.
@@ -44,10 +49,9 @@ pub struct Checkpointer {
     checkpoint_list: VecDeque<CheckpointMetadata>,
 }
 
-impl Checkpointer {
-    /// We keep at least this many checkpoints around.
-    pub(super) const MIN_CHECKPOINT_THRESHOLD: usize = 2;
+const MAX_STORAGE_RECURSION_DEPTH: usize = 64;
 
+impl Checkpointer {
     /// Returns the storage backend this checkpointer writes to.
     pub(super) fn backend(&self) -> &Arc<dyn StorageBackend> {
         &self.backend
@@ -92,15 +96,58 @@ impl Checkpointer {
     }
 
     pub(super) fn measure_checkpoint_storage_use(&self, uuid: uuid::Uuid) -> Result<u64, Error> {
-        let mut usage = 0;
-        StorageError::ignore_notfound(self.backend.list(
+        let mut n_errors = 0;
+        let usage = match Self::measure_storage_path_use(
+            &*self.backend,
             &Self::checkpoint_dir(uuid),
-            &mut |entry| {
-                if let Ok(StorageFileType::File { size }) = entry.file_type {
-                    usage += size;
+            &mut n_errors,
+            0,
+        ) {
+            Ok(usage) => usage,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        };
+        if n_errors > 0 {
+            let error_label = if n_errors == 1 { "error" } else { "errors" };
+            warn!(
+                "Encountered {n_errors} {error_label} while measuring checkpoint {uuid}; storage usage may be underestimated"
+            );
+        }
+        Ok(usage)
+    }
+
+    fn measure_storage_path_use(
+        backend: &dyn StorageBackend,
+        path: &StoragePath,
+        n_errors: &mut usize,
+        recursion_depth: usize,
+    ) -> Result<u64, StorageError> {
+        if recursion_depth >= MAX_STORAGE_RECURSION_DEPTH {
+            *n_errors += 1;
+            warn!(
+                "Maximum storage directory recursion depth ({MAX_STORAGE_RECURSION_DEPTH}) reached; storage usage may be underestimated"
+            );
+            return Ok(0);
+        }
+
+        let mut usage = 0;
+        let mut directories = Vec::new();
+        backend.list(path, &mut |entry| match entry.file_type {
+            Ok(StorageFileType::File { size }) => usage += size,
+            Ok(StorageFileType::Directory) => directories.push(entry.name),
+            Ok(StorageFileType::Other) => (),
+            Err(_) => *n_errors += 1,
+        })?;
+        for directory in directories {
+            match Self::measure_storage_path_use(backend, &directory, n_errors, recursion_depth + 1)
+            {
+                Ok(size) => usage += size,
+                Err(error) => {
+                    *n_errors += 1;
+                    warn!("Failed to read storage directory {directory}: {error}");
                 }
-            },
-        ))?;
+            }
+        }
         Ok(usage)
     }
 
@@ -231,8 +278,22 @@ impl Checkpointer {
                         }
                     }
                 }
-                if let StorageFileType::File { size } = file_type {
-                    usage += size;
+                match file_type {
+                    StorageFileType::File { size } => usage += size,
+                    // Only checkpoint (UUID-named) directories hold files
+                    // written through the backend, so only they count.
+                    StorageFileType::Directory
+                        if name.filename().is_some_and(|name| Uuid::parse_str(name).is_ok()) =>
+                    {
+                        match Self::measure_storage_path_use(&*self.backend, &name, &mut n_errors, 0) {
+                            Ok(size) => usage += size,
+                            Err(error) => {
+                                n_errors += 1;
+                                warn!("Failed to read storage directory {name}: {error}");
+                            }
+                        }
+                    }
+                    _ => (),
                 }
             })?;
         info!(
@@ -527,16 +588,18 @@ impl Checkpointer {
             .and_then(|reader| reader.commit())?)
     }
 
-    /// Removes `file` and logs any error.
-    fn remove_batch_file(&self, file: &StoragePath) {
+    /// Removes `file` and logs any error.  Returns true if `file` is gone.
+    fn remove_batch_file(&self, file: &StoragePath) -> bool {
         match self.backend.delete_if_exists(file) {
             Ok(_) => {
                 debug!("Removed file {file}");
+                true
             }
             Err(e) => {
                 warn!(
                     "Unable to remove old-checkpoint file {file}: {e} (the pipeline will try to delete the file again on a restart)"
                 );
+                false
             }
         }
     }
@@ -549,18 +612,58 @@ impl Checkpointer {
         Ok(())
     }
 
-    /// Remove the oldest checkpoints from the list.
-    /// - Preserves at least `MIN_CHECKPOINT_THRESHOLD` checkpoints.
-    /// - Does not remove any checkpoints whose UUID is in the `except` list.
+    /// Removes the checkpoints that a pipeline no longer needs after it writes
+    /// a checkpoint, except those whose UUID is in `except`.
     ///
-    /// # Returns
-    /// - Uuid of the removed checkpoints, if there are more than `MIN_CHECKPOINT_THRESHOLD`.
-    /// - Empty set otherwise.
+    /// A single-host pipeline needs only the newest checkpoint.  A host of a
+    /// multihost pipeline also keeps the one before it, because a restart
+    /// resumes from the newest checkpoint that every host has.  When the
+    /// coordinator says that every host has the newest checkpoint, the host
+    /// deletes the older one with [Self::gc_checkpoints_before].
+    ///
+    /// Returns the UUIDs of the removed checkpoints.
     pub fn gc_checkpoint(
         &mut self,
         except: HashSet<uuid::Uuid>,
+        multihost: bool,
     ) -> Result<HashSet<uuid::Uuid>, Error> {
-        if self.checkpoint_list.len() <= Self::MIN_CHECKPOINT_THRESHOLD {
+        self.gc_keeping(except, if multihost { 2 } else { 1 })
+    }
+
+    /// Removes the checkpoints that are older than `uuid`, except those whose
+    /// UUID is in `except`.  A host of a multihost pipeline calls this when
+    /// the coordinator says that every host has `uuid`.  Does nothing if there
+    /// is no checkpoint `uuid`.
+    ///
+    /// Returns the UUIDs of the removed checkpoints.
+    pub fn gc_checkpoints_before(
+        &mut self,
+        except: HashSet<uuid::Uuid>,
+        uuid: uuid::Uuid,
+    ) -> Result<HashSet<uuid::Uuid>, Error> {
+        match self.checkpoint_list.iter().position(|cpm| cpm.uuid == uuid) {
+            Some(index) => self.gc_keeping(except, self.checkpoint_list.len() - index),
+            None => {
+                warn!("cannot delete checkpoints older than {uuid}: no such checkpoint");
+                Ok(HashSet::new())
+            }
+        }
+    }
+
+    /// Remove the oldest checkpoints from the list.
+    /// - Preserves the newest `keep` checkpoints.  `keep` must be at least 1.
+    /// - Does not remove any checkpoints whose UUID is in the `except` list.
+    ///
+    /// # Returns
+    /// - Uuid of the removed checkpoints, if there are more than `keep`.
+    /// - Empty set otherwise.
+    fn gc_keeping(
+        &mut self,
+        except: HashSet<uuid::Uuid>,
+        keep: usize,
+    ) -> Result<HashSet<uuid::Uuid>, Error> {
+        debug_assert!(keep >= 1, "must keep at least one checkpoint");
+        if self.checkpoint_list.len() <= keep {
             return Ok(HashSet::new());
         }
 
@@ -576,11 +679,7 @@ impl Checkpointer {
         let to_remove: HashSet<_> = self
             .checkpoint_list
             .iter()
-            .take(
-                self.checkpoint_list
-                    .len()
-                    .saturating_sub(Self::MIN_CHECKPOINT_THRESHOLD),
-            )
+            .take(self.checkpoint_list.len().saturating_sub(keep))
             .map(|cpm| cpm.uuid)
             .filter(|cpm| !except.contains(cpm))
             .collect();
@@ -596,32 +695,33 @@ impl Checkpointer {
         // to remove the checkpoint files again (see also [`Self::gc_startup`]).
         self.update_checkpoint_file()?;
 
-        // Also keep batches of the newest retained checkpoint not in `except`
-        // (its merger may still depend on them). Errors must propagate so we
-        // never delete a batch we couldn't prove safe.
-        if let Some(retained) = self
-            .checkpoint_list
-            .iter()
-            .find(|c| !except.contains(&c.uuid))
-        {
+        // Also keep the batches of every retained checkpoint.  Retained
+        // checkpoints need not descend from one another: a pipeline that
+        // resumed from an older checkpoint than the newest one in the catalog
+        // took its next checkpoint as a child of the older one.  Errors must
+        // propagate so we never delete a batch we couldn't prove safe.
+        for retained in &self.checkpoint_list {
             let batches = self.backend.gather_batches_for_checkpoint(retained)?;
             batch_files_to_keep.extend(batches);
         }
 
+        let mut removed_batch_files = 0;
         for cpm in &to_remove {
             for batch_file in self
                 .backend
                 .gather_batches_for_checkpoint_uuid(*cpm)?
                 .difference(&batch_files_to_keep)
             {
-                self.remove_batch_file(batch_file);
+                if self.remove_batch_file(batch_file) {
+                    removed_batch_files += 1;
+                }
             }
 
             self.remove_checkpoint_dir(*cpm)?;
         }
 
         info!(
-            "cleaned up {} checkpoints; exception list: {except:?}, retaining checkpoints: {:?}",
+            "cleaned up {} checkpoints and {removed_batch_files} batch files; exception list: {except:?}, retaining checkpoints: {:?}",
             to_remove.len(),
             self.checkpoint_list
                 .iter()
@@ -630,6 +730,85 @@ impl Checkpointer {
         );
 
         Ok(to_remove)
+    }
+}
+
+/// Makes log messages about the progress of a slow checkpoint commit.
+///
+/// The first message comes after `interval`, then one more message comes
+/// after each `interval`.  A fast commit makes no messages.
+pub(super) struct CommitProgressLog {
+    uuid: Uuid,
+    start: Instant,
+    interval: Duration,
+    next_report: Instant,
+    total_operators: usize,
+    reported: bool,
+}
+
+impl CommitProgressLog {
+    /// Starts to track the commit of checkpoint `uuid`, which writes the state
+    /// of `total_operators` operators.
+    pub(super) fn new_at(
+        uuid: Uuid,
+        start: Instant,
+        interval: Duration,
+        total_operators: usize,
+    ) -> Self {
+        Self {
+            uuid,
+            start,
+            interval,
+            next_report: start + interval,
+            total_operators,
+            reported: false,
+        }
+    }
+
+    /// Returns the time of the next progress message.
+    pub(super) fn next_report(&self) -> Instant {
+        self.next_report
+    }
+
+    /// Returns a progress message if it is time for one.  `operators_done` is
+    /// the number of operators with state written, and `bytes_written` is the
+    /// number of bytes written since the start.
+    pub(super) fn check_at(
+        &mut self,
+        now: Instant,
+        operators_done: usize,
+        bytes_written: u64,
+    ) -> Option<String> {
+        if now < self.next_report {
+            return None;
+        }
+        // Skip all missed intervals in one step, so a long stall costs nothing.
+        let missed = (now - self.next_report).as_nanos() / self.interval.as_nanos() + 1;
+        self.next_report += self
+            .interval
+            .saturating_mul(u32::try_from(missed).unwrap_or(u32::MAX));
+        self.reported = true;
+        Some(format!(
+            "checkpoint {}: wrote state of {operators_done} of {} operators ({} written) in {} seconds",
+            self.uuid,
+            self.total_operators,
+            HumanBytes::from(bytes_written),
+            now.saturating_duration_since(self.start).as_secs()
+        ))
+    }
+
+    /// Returns a message for the end of the write phase, but only if the
+    /// commit was slow enough to make a progress message.
+    pub(super) fn finish_at(&self, now: Instant, bytes_written: u64) -> Option<String> {
+        self.reported.then(|| {
+            format!(
+                "checkpoint {}: wrote state of all {} operators ({} written) in {} seconds, now syncing to storage",
+                self.uuid,
+                self.total_operators,
+                HumanBytes::from(bytes_written),
+                now.saturating_duration_since(self.start).as_secs()
+            )
+        })
     }
 }
 
@@ -643,6 +822,51 @@ pub(crate) fn checkpoint_invalid_data_error(operation: &'static str, detail: Str
         operation,
         path: Some(detail),
     })
+}
+
+/// The number of batches that a restore read from a checkpoint, indexed by the
+/// runtime version that wrote them.  `None` is an unknown version.
+pub type RestoredBatchVersions = BTreeMap<Option<String>, usize>;
+
+/// Key in a [`Runtime`]'s local store for [`RestoredBatchVersions`].
+#[derive(Hash, PartialEq, Eq)]
+struct RestoredBatchVersionsId;
+
+impl TypedMapKey<LocalStoreMarker> for RestoredBatchVersionsId {
+    type Value = RestoredBatchVersions;
+}
+
+/// Adds `batch` to the [`RestoredBatchVersions`] of the current [`Runtime`].
+///
+/// Each worker's spines call this for each batch that they restore.  The
+/// workers of a runtime share one count.
+pub(crate) fn record_restored_batch_version<B: Batch>(batch: &B) {
+    let Some(runtime) = Runtime::runtime() else {
+        return;
+    };
+    let version = batch
+        .runtime_version()
+        .get()
+        .map(|version| version.into_owned());
+    *runtime
+        .local_store()
+        .entry(RestoredBatchVersionsId)
+        .or_default()
+        .entry(version)
+        .or_default() += 1;
+}
+
+/// Returns the batches that [`record_restored_batch_version`] counted in
+/// `runtime`, and resets the count to zero.
+///
+/// [`DBSPHandle`](crate::DBSPHandle) calls this before a restore, to discard an
+/// earlier count, and after the restore, to read the new count.
+pub(crate) fn take_restored_batch_versions(runtime: &Runtime) -> RestoredBatchVersions {
+    runtime
+        .local_store()
+        .remove(&RestoredBatchVersionsId)
+        .map(|entry| entry.1)
+        .unwrap_or_default()
 }
 
 /// Trait for types that can be check-pointed and restored.
@@ -725,8 +949,10 @@ impl Checkpoint for dyn dynamic::data::Data + 'static {
     }
 
     fn restore(&mut self, data: &[u8]) -> Result<(), Error> {
-        unsafe { self.deserialize_from_bytes(data, 0) };
-        Ok(())
+        // SAFETY: `data` came from `checkpoint` of the same concrete type,
+        // through storage or an exchange that DBSP trusts to give back the
+        // bytes that it wrote (see `aligned_deserialize`).
+        unsafe { self.deserialize_root(data) }
     }
 }
 
@@ -783,15 +1009,66 @@ mod test {
 
     use feldera_storage::{DirEntry, StorageBackend, StoragePath};
     use feldera_types::config::{FileBackendConfig, StorageCacheConfig};
-    use feldera_types::constants::CHECKPOINT_FILE_NAME;
+    use feldera_types::constants::{CHECKPOINT_FILE_NAME, DATAFUSION_TEMP_DIR};
     use itertools::Itertools;
     use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use uuid::uuid;
 
     use crate::storage::backend::posixio_impl::PosixBackend;
     use crate::utils::LogCapture;
 
-    use super::Checkpointer;
+    use super::{Checkpointer, CommitProgressLog};
+
+    /// A slow commit logs progress once per interval and once at the end.  A
+    /// fast commit logs nothing.
+    #[test]
+    fn commit_progress_log() {
+        use std::time::{Duration, Instant};
+
+        let uuid = uuid!("01234567-89ab-cdef-0123-456789abcdef");
+        let interval = Duration::from_secs(10);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+
+        // Fast commit.
+        let mut fast = CommitProgressLog::new_at(uuid, start, interval, 4);
+        assert_eq!(fast.check_at(at(9), 2, 0), None);
+        assert_eq!(fast.finish_at(at(9), 0), None);
+
+        // Slow commit.
+        let mut slow = CommitProgressLog::new_at(uuid, start, interval, 4);
+        assert_eq!(slow.next_report(), at(10));
+        assert_eq!(
+            slow.check_at(at(10), 1, 2048).as_deref(),
+            Some(
+                "checkpoint 01234567-89ab-cdef-0123-456789abcdef: wrote state of 1 of 4 operators (2.00 KiB written) in 10 seconds"
+            )
+        );
+        // Not again until the next interval.
+        assert_eq!(slow.check_at(at(19), 2, 4096), None);
+        assert!(slow.check_at(at(20), 2, 4096).is_some());
+        // A late check skips the missed intervals.
+        assert!(slow.check_at(at(45), 3, 4096).is_some());
+        assert_eq!(slow.next_report(), at(50));
+        // A check exactly on an interval boundary moves to the next one.
+        assert!(slow.check_at(at(50), 3, 4096).is_some());
+        assert_eq!(slow.next_report(), at(60));
+        // A check after a long stall skips ahead in one step.
+        let year = 365 * 24 * 60 * 60;
+        assert!(slow.check_at(at(year + 5), 3, 4096).is_some());
+        assert_eq!(slow.next_report(), at(year + 10));
+        assert_eq!(
+            slow.finish_at(at(47), 8192).as_deref(),
+            Some(
+                "checkpoint 01234567-89ab-cdef-0123-456789abcdef: wrote state of all 4 operators (8.00 KiB written) in 47 seconds, now syncing to storage"
+            )
+        );
+    }
+
+    /// The number of checkpoints that these tests keep in
+    /// [Checkpointer::gc_keeping].
+    const KEEP: usize = 2;
 
     /// Backend wrapper that delegates everything to an inner backend but
     /// fails writes whose path equals `fail_on`.
@@ -829,6 +1106,61 @@ mod test {
             parent: &StoragePath,
             cb: &mut dyn FnMut(DirEntry),
         ) -> Result<(), feldera_storage::error::StorageError> {
+            self.inner.list(parent, cb)
+        }
+
+        fn delete(&self, name: &StoragePath) -> Result<(), feldera_storage::error::StorageError> {
+            self.inner.delete(name)
+        }
+
+        fn delete_recursive(
+            &self,
+            name: &StoragePath,
+        ) -> Result<(), feldera_storage::error::StorageError> {
+            self.inner.delete_recursive(name)
+        }
+
+        fn usage(&self) -> Arc<std::sync::atomic::AtomicI64> {
+            self.inner.usage()
+        }
+    }
+
+    struct ListFailingBackend {
+        inner: Arc<dyn StorageBackend>,
+        fail_on: StoragePath,
+        was_listed: Arc<AtomicBool>,
+    }
+
+    impl feldera_storage::StorageBackend for ListFailingBackend {
+        fn create_named(
+            &self,
+            name: &StoragePath,
+        ) -> Result<Box<dyn feldera_storage::FileWriter>, feldera_storage::error::StorageError>
+        {
+            self.inner.create_named(name)
+        }
+
+        fn open(
+            &self,
+            name: &StoragePath,
+        ) -> Result<Arc<dyn feldera_storage::FileReader>, feldera_storage::error::StorageError>
+        {
+            self.inner.open(name)
+        }
+
+        fn list(
+            &self,
+            parent: &StoragePath,
+            cb: &mut dyn FnMut(DirEntry),
+        ) -> Result<(), feldera_storage::error::StorageError> {
+            if parent == &self.fail_on {
+                self.was_listed.store(true, Ordering::Relaxed);
+                return Err(feldera_storage::error::StorageError::StdIo {
+                    kind: std::io::ErrorKind::PermissionDenied,
+                    operation: "injected directory read failure",
+                    path: None,
+                });
+            }
             self.inner.list(parent, cb)
         }
 
@@ -922,6 +1254,204 @@ mod test {
             format!("{err}").contains("pspine-trace.dat"),
             "error should mention the missing file, got: {err}",
         );
+    }
+
+    #[test]
+    fn startup_usage_includes_checkpoint_subdirectory_files() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_backend = || -> Arc<dyn StorageBackend> {
+            Arc::new(PosixBackend::new(
+                tempdir.path(),
+                StorageCacheConfig::default(),
+                &FileBackendConfig::default(),
+            ))
+        };
+
+        let mut checkpointer = Checkpointer::new(make_backend()).unwrap();
+        let uuid = uuid::Uuid::now_v7();
+        checkpointer
+            .commit_and_publish(uuid, 0, None, Some(0), Some(0))
+            .unwrap();
+        drop(checkpointer);
+
+        let nested_payload = vec![1; 1024 * 1024];
+        std::fs::write(
+            tempdir
+                .path()
+                .join(uuid.to_string())
+                .join("subdirectory-payload.dat"),
+            &nested_payload,
+        )
+        .unwrap();
+
+        let backend = make_backend();
+        let _restarted = Checkpointer::new(backend.clone()).unwrap();
+        let usage = backend.usage().load(std::sync::atomic::Ordering::Relaxed);
+        println!(
+            "startup usage: {usage} bytes; nested checkpoint file: {} bytes",
+            nested_payload.len()
+        );
+        assert!(
+            usage >= nested_payload.len() as i64,
+            "startup usage {usage} does not include {} bytes in checkpoint directory {uuid}",
+            nested_payload.len(),
+        );
+    }
+
+    /// Startup usage must not count files in non-checkpoint directories, such
+    /// as DataFusion spill files, because they are deleted outside the backend
+    /// and the usage counter would never go down again.
+    #[test]
+    fn startup_usage_excludes_non_checkpoint_directories() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_backend = || -> Arc<dyn StorageBackend> {
+            Arc::new(PosixBackend::new(
+                tempdir.path(),
+                StorageCacheConfig::default(),
+                &FileBackendConfig::default(),
+            ))
+        };
+
+        let mut checkpointer = Checkpointer::new(make_backend()).unwrap();
+        checkpointer
+            .commit_and_publish(uuid::Uuid::now_v7(), 0, None, Some(0), Some(0))
+            .unwrap();
+        drop(checkpointer);
+
+        let backend = make_backend();
+        let _restarted = Checkpointer::new(backend.clone()).unwrap();
+        let baseline = backend.usage().load(Ordering::Relaxed);
+
+        let spill_dir = tempdir
+            .path()
+            .join(DATAFUSION_TEMP_DIR)
+            .join("datafusion-leftover");
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        std::fs::write(spill_dir.join("spill.arrow"), vec![1; 1024 * 1024]).unwrap();
+
+        let backend = make_backend();
+        let _restarted = Checkpointer::new(backend.clone()).unwrap();
+        assert_eq!(
+            backend.usage().load(Ordering::Relaxed),
+            baseline,
+            "startup usage should not include files under {DATAFUSION_TEMP_DIR}"
+        );
+    }
+
+    #[test]
+    fn startup_usage_ignores_subdirectory_read_errors() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_backend = || -> Arc<dyn StorageBackend> {
+            Arc::new(PosixBackend::new(
+                tempdir.path(),
+                StorageCacheConfig::default(),
+                &FileBackendConfig::default(),
+            ))
+        };
+
+        let mut checkpointer = Checkpointer::new(make_backend()).unwrap();
+        let uuid = uuid::Uuid::now_v7();
+        checkpointer
+            .commit_and_publish(uuid, 0, None, Some(0), Some(0))
+            .unwrap();
+        drop(checkpointer);
+
+        let checkpoint_dir = tempdir.path().join(uuid.to_string());
+        let visible_payload = vec![1; 4096];
+        std::fs::write(checkpoint_dir.join("visible.dat"), &visible_payload).unwrap();
+        let unreadable_dir = checkpoint_dir.join("unreadable");
+        std::fs::create_dir(&unreadable_dir).unwrap();
+        std::fs::write(unreadable_dir.join("hidden.dat"), vec![1; 1024]).unwrap();
+
+        let inner = make_backend();
+        let was_listed = Arc::new(AtomicBool::new(false));
+        let failing_backend: Arc<dyn StorageBackend> = Arc::new(ListFailingBackend {
+            inner: inner.clone(),
+            fail_on: format!("{uuid}/unreadable").into(),
+            was_listed: was_listed.clone(),
+        });
+        let (result, log) =
+            crate::utils::LogCapture::new(|| Checkpointer::new(failing_backend.clone()))
+                .into_parts();
+
+        let restarted = result.expect("an unreadable nested directory should not block startup");
+        assert!(was_listed.load(Ordering::Relaxed));
+        assert!(
+            inner.usage().load(Ordering::Relaxed) >= visible_payload.len() as i64,
+            "startup usage should include readable files"
+        );
+        assert!(
+            log.contains("1 error(s) reading directory entries"),
+            "startup log should report the skipped directory: {log}"
+        );
+        println!(
+            "startup usage after skipping unreadable subtree: {} bytes",
+            inner.usage().load(Ordering::Relaxed)
+        );
+        println!("{log}");
+        let (usage, measurement_log) =
+            crate::utils::LogCapture::new(|| restarted.measure_checkpoint_storage_use(uuid))
+                .into_parts();
+        let usage =
+            usage.expect("a nested read error should not block checkpoint size measurement");
+        assert!(
+            usage >= visible_payload.len() as u64,
+            "checkpoint usage should include readable files"
+        );
+        assert!(
+            measurement_log.contains("Encountered 1 error while measuring checkpoint"),
+            "checkpoint size measurement should report the skipped directory: {measurement_log}"
+        );
+        println!("checkpoint size after skipping unreadable subtree: {usage} bytes");
+        println!("{measurement_log}");
+    }
+
+    #[test]
+    fn startup_usage_limits_directory_recursion() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_backend = || -> Arc<dyn StorageBackend> {
+            Arc::new(PosixBackend::new(
+                tempdir.path(),
+                StorageCacheConfig::default(),
+                &FileBackendConfig::default(),
+            ))
+        };
+
+        let mut checkpointer = Checkpointer::new(make_backend()).unwrap();
+        let uuid = uuid::Uuid::now_v7();
+        checkpointer
+            .commit_and_publish(uuid, 0, None, Some(0), Some(0))
+            .unwrap();
+        drop(checkpointer);
+
+        let mut deep_fs_path = tempdir.path().join(uuid.to_string());
+        let mut fail_on: StoragePath = uuid.to_string().into();
+        for index in 0..super::MAX_STORAGE_RECURSION_DEPTH {
+            let component = format!("nested-{index}");
+            deep_fs_path.push(&component);
+            std::fs::create_dir(&deep_fs_path).unwrap();
+            fail_on = fail_on.join(component.as_str());
+        }
+        std::fs::write(deep_fs_path.join("payload.dat"), b"deep payload").unwrap();
+
+        let inner = make_backend();
+        let was_listed = Arc::new(AtomicBool::new(false));
+        let failing_backend: Arc<dyn StorageBackend> = Arc::new(ListFailingBackend {
+            inner: inner.clone(),
+            fail_on,
+            was_listed: was_listed.clone(),
+        });
+        let (result, log) =
+            crate::utils::LogCapture::new(|| Checkpointer::new(failing_backend)).into_parts();
+
+        let _restarted = result.expect("deep storage paths should not block startup");
+        assert!(!was_listed.load(Ordering::Relaxed));
+        assert!(
+            log.contains("1 error(s) reading directory entries"),
+            "startup log should report the recursion limit: {log}"
+        );
+        println!("startup completed with maximum scan depth 64");
+        println!("{log}");
     }
 
     /// Verifies that GC uses `dependencies.json` as the authoritative list
@@ -1058,7 +1588,7 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
         };
 
         let mut checkpointer = Checkpointer::new(make_backend()).unwrap();
-        let uuids: Vec<_> = (0..Checkpointer::MIN_CHECKPOINT_THRESHOLD)
+        let uuids: Vec<_> = (0..KEEP)
             .map(|i| {
                 let uuid = uuid::Uuid::now_v7();
                 checkpointer
@@ -1072,8 +1602,7 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
         std::fs::remove_file(tempdir.path().join(CHECKPOINT_FILE_NAME)).unwrap();
 
         let err = Checkpointer::new(make_backend())
-            .err()
-            .expect("missing catalog with orphan UUID dirs must error");
+            .expect_err("missing catalog with orphan UUID dirs must error");
         assert!(
             format!("{err}").contains("checkpoint catalog (checkpoints.feldera) missing"),
             "expected catalog-missing error, got: {err}",
@@ -1101,9 +1630,9 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
         ));
         let mut checkpointer = Checkpointer::new(backend).unwrap();
 
-        // Need more than MIN_CHECKPOINT_THRESHOLD checkpoints so gc has work.
+        // Need more than KEEP checkpoints so gc has work.
         let mut uuids = Vec::new();
-        for i in 0..Checkpointer::MIN_CHECKPOINT_THRESHOLD + 1 {
+        for i in 0..KEEP + 1 {
             let uuid = uuid::Uuid::now_v7();
             checkpointer
                 .commit_and_publish(uuid, 0, None, Some(i as u64), Some(0))
@@ -1120,10 +1649,60 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
         std::fs::write(&deps, b"{not valid json").unwrap();
 
         let except: HashSet<_> = [protected].into_iter().collect();
-        let result = checkpointer.gc_checkpoint(except);
+        let result = checkpointer.gc_keeping(except, KEEP);
         assert!(
             result.is_err(),
             "gc_checkpoint should not return Ok with corrupt metadata on protected checkpoint {protected}",
+        );
+    }
+
+    /// When a restart resumes from an older checkpoint than the newest one in
+    /// the catalog, GC must keep the batches of every retained checkpoint.
+    #[test]
+    fn gc_checkpoint_keeps_batches_of_forked_checkpoints() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_backend = || -> Arc<dyn StorageBackend> {
+            Arc::new(PosixBackend::new(
+                tempdir.path(),
+                StorageCacheConfig::default(),
+                &FileBackendConfig::default(),
+            ))
+        };
+        let commit = |checkpointer: &mut Checkpointer, steps: u64, batches: &[&str]| {
+            let uuid = uuid::Uuid::now_v7();
+            let cp_dir = tempdir.path().join(uuid.to_string());
+            std::fs::create_dir_all(&cp_dir).unwrap();
+            for batch in batches {
+                std::fs::write(tempdir.path().join(batch), b"batch payload").unwrap();
+            }
+            std::fs::write(
+                cp_dir.join("pspine-batches-trace.dat"),
+                serde_json::to_vec(&serde_json::json!({ "files": batches })).unwrap(),
+            )
+            .unwrap();
+            checkpointer
+                .commit_and_publish(uuid, 0, None, Some(steps), Some(0))
+                .unwrap();
+            uuid
+        };
+
+        // B no longer references A's batch: its process merged it away.
+        let mut checkpointer = Checkpointer::new(make_backend()).unwrap();
+        commit(&mut checkpointer, 330, &["w0-a.feldera"]);
+        commit(&mut checkpointer, 335, &["w0-b.feldera"]);
+        drop(checkpointer);
+
+        // The process that wrote B died before the root state file pointed at
+        // it, so its successor resumes from A and checkpoints C from A's batches.
+        let mut checkpointer = Checkpointer::new(make_backend()).unwrap();
+        let c = commit(&mut checkpointer, 335, &["w0-a.feldera", "w0-c.feldera"]);
+        checkpointer.gc_keeping(HashSet::new(), KEEP).unwrap();
+        drop(checkpointer);
+
+        let log = LogCapture::new(|| drop(Checkpointer::new(make_backend()).unwrap())).log;
+        assert!(
+            tempdir.path().join("w0-a.feldera").exists(),
+            "GC deleted w0-a.feldera, which retained checkpoint {c} references:\n{log}",
         );
     }
 
@@ -1213,12 +1792,7 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
                 .checkpoint_list
                 .iter()
                 .map(|cpm| cpm.uuid)
-                .take(
-                    self.checkpointer
-                        .checkpoint_list
-                        .len()
-                        .saturating_sub(Checkpointer::MIN_CHECKPOINT_THRESHOLD),
-                )
+                .take(self.checkpointer.checkpoint_list.len().saturating_sub(KEEP))
                 .collect()
         }
 
@@ -1255,7 +1829,7 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
         fn checkpoint(mut self) -> TestState<MinCheckpoints> {
             self.precondition();
 
-            for i in 0..Checkpointer::MIN_CHECKPOINT_THRESHOLD {
+            for i in 0..KEEP {
                 self.checkpointer
                     .commit_and_publish(uuid::Uuid::now_v7(), 0, None, Some(i as u64), Some(0))
                     .unwrap();
@@ -1271,10 +1845,7 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
 
     impl TestState<MinCheckpoints> {
         fn precondition(&self) {
-            assert_eq!(
-                self.checkpointer.checkpoint_list.len(),
-                Checkpointer::MIN_CHECKPOINT_THRESHOLD
-            );
+            assert_eq!(self.checkpointer.checkpoint_list.len(), KEEP);
 
             assert!(self.extras().is_empty());
         }
@@ -1297,9 +1868,7 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
 
     impl TestState<ExtraCheckpoints> {
         fn precondition(&self) {
-            assert!(
-                self.checkpointer.checkpoint_list.len() > Checkpointer::MIN_CHECKPOINT_THRESHOLD
-            );
+            assert!(self.checkpointer.checkpoint_list.len() > KEEP);
 
             assert!(!self.extras().is_empty());
         }
@@ -1321,7 +1890,7 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
         fn gc(mut self) -> TestState<MinCheckpoints> {
             self.precondition();
 
-            let removed = self.checkpointer.gc_checkpoint(HashSet::new()).unwrap();
+            let removed = self.checkpointer.gc_keeping(HashSet::new(), KEEP).unwrap();
             assert!(!removed.is_empty());
 
             TestState::<MinCheckpoints> {
@@ -1334,7 +1903,7 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
         fn gc_with_except(mut self, except: uuid::Uuid) -> TestState<ExtraCheckpoints> {
             self.precondition();
 
-            self.checkpointer.gc_checkpoint([except].into()).unwrap();
+            self.checkpointer.gc_keeping([except].into(), KEEP).unwrap();
 
             assert!(self.extras().contains(&except));
 
@@ -1384,5 +1953,64 @@ ERROR dbsp::circuit::checkpointer: 1 checkpoint(s) need missing file: w0-aaaaaaa
         let min_checkpoints = one_extra.gc();
         // Verify that this is a valid minimum checkpoint state.
         min_checkpoints.precondition();
+    }
+
+    /// Checkpoints `value` as a `dyn Data` and restores it into a fresh
+    /// value, then does the same from a misaligned copy of the checkpoint.
+    fn dyn_data_round_trip<T>(value: T)
+    where
+        T: crate::DBData,
+    {
+        use super::Checkpoint;
+        use crate::dynamic::{DowncastTrait, DynData};
+
+        let src: Box<DynData> = Box::new(value.clone());
+        let bytes = src.checkpoint().unwrap();
+
+        let mut dst: Box<DynData> = Box::<T>::default();
+        dst.restore(&bytes).unwrap();
+        assert_eq!((*dst).downcast_checked::<T>(), &value);
+
+        let mut misaligned = vec![0u8];
+        misaligned.extend_from_slice(&bytes);
+        let mut dst: Box<DynData> = Box::<T>::default();
+        dst.restore(&misaligned[1..]).unwrap();
+        assert_eq!((*dst).downcast_checked::<T>(), &value);
+    }
+
+    /// `restore` for `dyn Data` reads the root object from the end of the
+    /// checkpoint, so values with out-of-line data come back correctly.
+    #[test]
+    fn dyn_data_checkpoint_round_trip() {
+        use crate::utils::Tup2;
+
+        dyn_data_round_trip(String::from("short"));
+        dyn_data_round_trip(String::from(
+            "a string that is longer than the inline capacity of rkyv strings",
+        ));
+        dyn_data_round_trip(12345u64);
+        dyn_data_round_trip(-7i32);
+        dyn_data_round_trip(Some(-1i64));
+        dyn_data_round_trip(Tup2(
+            1u64,
+            String::from("another string that does not fit inline"),
+        ));
+        dyn_data_round_trip(vec![
+            String::from("one string"),
+            String::from("two strings, the second longer"),
+        ]);
+        dyn_data_round_trip(());
+    }
+
+    /// `restore` for `dyn Data` rejects a buffer that is too short to hold the
+    /// root object.
+    #[test]
+    fn dyn_data_restore_short_buffer() {
+        use super::Checkpoint;
+        use crate::dynamic::DynData;
+
+        let mut dst: Box<DynData> = Box::new(String::from("x"));
+        assert!(dst.restore(&[]).is_err());
+        assert!(dst.restore(&[0xaa]).is_err());
     }
 }

@@ -397,9 +397,7 @@ where
                 let weight = **weight * previous_weight;
                 let time = time.join(&previous_time);
 
-                self.weight_times[self.current_index]
-                    .0
-                    .push((weight, time.clone()));
+                self.weight_times[self.current_index].0.push((weight, time));
             });
         } else {
             let weight =
@@ -724,6 +722,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::operator::dynamic::join::test::check_join_across_iterations;
     use crate::utils::test::CIRCUIT_CASES;
     use crate::{
         OrdIndexedZSet, OrdZSet, OutputHandle, RootCircuit, Runtime, Stream, ZSetHandle, ZWeight,
@@ -740,6 +739,7 @@ mod tests {
     define_star_join_index!(4);
     define_star_join!(4);
     define_star_join_flatmap!(4);
+    define_inner_star_join!(2);
     define_inner_star_join!(3);
     define_inner_star_join!(4);
     define_inner_star_join_index!(4);
@@ -837,7 +837,7 @@ mod tests {
 
                 let inner_join_expected_output = stream1
                     .join(&stream2, |k, v1, v2| Tup2(*k, Tup2(*v1, *v2)))
-                    .map_index(|Tup2(k, v)| (*k, v.clone()))
+                    .map_index(|Tup2(k, v)| (*k, *v))
                     .join(&stream3, |k, Tup2(v1, v2), v3| {
                         Tup2(*k, Tup3(*v1, *v2, v3.clone()))
                     })
@@ -867,7 +867,7 @@ mod tests {
 
                 let inner_join_flatmap_expected_output = stream1
                     .join(&stream2, |k, v1, v2| Tup2(*k, Tup2(*v1, *v2)))
-                    .map_index(|Tup2(k, v)| (*k, v.clone()))
+                    .map_index(|Tup2(k, v)| (*k, *v))
                     .join(&stream3, |k, Tup2(v1, v2), v3| {
                         Tup2(*k, Tup3(*v1, *v2, v3.clone()))
                     })
@@ -944,12 +944,11 @@ mod tests {
             dbsp.start_transaction().unwrap();
         }
 
-        for step in 0..input_data.len() {
-            // println!("step: {}", step);
-            stream1.append(&mut input_data[step].0.clone());
-            stream2.append(&mut input_data[step].1.clone());
-            stream3.append(&mut input_data[step].2.clone());
-            stream4.append(&mut input_data[step].3.clone());
+        for step_data in &input_data {
+            stream1.append(&mut step_data.0.clone());
+            stream2.append(&mut step_data.1.clone());
+            stream3.append(&mut step_data.2.clone());
+            stream4.append(&mut step_data.3.clone());
 
             if !transaction {
                 dbsp.transaction().unwrap();
@@ -1271,6 +1270,15 @@ mod tests {
         let reference = recursive_star_join_run(&input_data, false, None);
         let restarted = recursive_star_join_run(&input_data, false, Some(input_data.len() / 2));
         assert_eq!(reference, restarted);
+    }
+
+    #[test]
+    fn recursive_star_join_accumulates_future_updates() {
+        check_join_across_iterations(|levels| {
+            inner_star_join2_nested(levels, levels, |_key, level1, level2| {
+                Tup2(*level1, *level2)
+            })
+        });
     }
 
     fn weighted_vec_u32(

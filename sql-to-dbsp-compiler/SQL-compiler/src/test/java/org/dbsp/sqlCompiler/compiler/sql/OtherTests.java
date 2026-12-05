@@ -28,45 +28,48 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.dbsp.sqlCompiler.CompilerMain;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
+import org.dbsp.sqlCompiler.circuit.OutputPort;
+import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
-import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.IInputOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.TestUtil;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitPostfix;
-import org.dbsp.util.HashString;
 import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
-import org.dbsp.sqlCompiler.compiler.backend.MerkleOuter;
 import org.dbsp.sqlCompiler.compiler.backend.ToCsvVisitor;
 import org.dbsp.sqlCompiler.compiler.backend.ToJsonOuterVisitor;
 import org.dbsp.sqlCompiler.compiler.backend.rust.RustFileWriter;
 import org.dbsp.sqlCompiler.compiler.errors.CompilerMessages;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.SqlToRelCompiler;
-import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.FunctionDocumentation;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.FunctionDocumentation;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.sql.simple.BasicQueriesTests;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
 import org.dbsp.sqlCompiler.compiler.sql.tools.Change;
 import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuit;
 import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuitStream;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitPostfix;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.Passes;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.merkle.MerkleOuter;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
 import org.dbsp.sqlCompiler.ir.DBSPFunction;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBlockExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStrLiteral;
-import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
 import org.dbsp.sqlCompiler.ir.statement.DBSPStatement;
-import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVoid;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
+import org.dbsp.util.HashString;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.IndentStream;
 import org.dbsp.util.Linq;
@@ -438,7 +441,7 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
         String rustCatalogTest = """
                 #[test]
                 pub fn test() {
-                    use dbsp_adapters::{CircuitCatalog, RecordFormat};
+                    use static_connectors::{CircuitCatalog, RecordFormat};
                     use feldera_types::format::csv::CsvFormatConfig;
 
                     let (mut circuit, catalog) = circuit(CircuitConfig::with_workers(3))
@@ -471,14 +474,14 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
                         .delta_handle;
 
                     // Read the produced output
-                    let reader = adult.concat();
+                    let reader = adult.take_readers().whole;
                     let mut cursor = reader
                         .cursor(RecordFormat::Csv(CsvFormatConfig::default()))
                         .unwrap();
                     while cursor.key_valid() {
                         let mut w = cursor.weight();
                         println!("{}: {}", cursor.key_to_json().unwrap(), w);
-                        cursor.step_key();
+                        cursor.step_key().unwrap();
                     }
                 }""";
         File file = createInputScript(sql);
@@ -517,7 +520,7 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
         String rustCatalogTest = """
                 #[test]
                 pub fn test0() {
-                    use dbsp_adapters::{CircuitCatalog, RecordFormat};
+                    use static_connectors::{CircuitCatalog, RecordFormat};
                     use feldera_types::format::json::JsonFlavor;
                 
                     let mut circuitAndStreams = circuit(CircuitConfig::with_workers(3usize)).unwrap();
@@ -547,7 +550,7 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
                         .clone()
                         .unwrap()
                         .clone();
-                    let reader = output.concat();
+                    let reader = output.take_readers().whole;
                     let mut cursor = reader
                         .cursor(RecordFormat::Json(JsonFlavor::default()))
                         .unwrap();
@@ -556,7 +559,7 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
                         let mut w = cursor.weight();
                         // println!("{}: {}", cursor.key_to_json().unwrap(), w);
                         rows = rows + 1;
-                        cursor.step_key();
+                        cursor.step_key().unwrap();
                     }
                     // There should be only 3 rows; the last inserted one should be missing
                     assert!(3 == rows, "Expected 3 rows, got {}", rows);
@@ -621,6 +624,55 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
     }
 
     @Test
+    public void reorderedInsertAndRemove() {
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE t(i SMALLINT NOT NULL, d DATE, n DECIMAL(3,2));
+                CREATE TABLE expected(i SMALLINT NOT NULL, d DATE, n DECIMAL(3,2));
+                CREATE TABLE source_rows(d DATE, n DECIMAL(3,2), i SMALLINT NOT NULL);
+                INSERT INTO source_rows VALUES (DATE '2020-01-03', 2.34, 3);
+                INSERT INTO expected VALUES (2, NULL, 3.45), (3, DATE '2020-01-03', 2.34);
+                INSERT INTO t(d, n, i) VALUES (DATE '2020-01-02', 1.23, 1), (NULL, 3.45, 2);
+                REMOVE FROM t(n, i, d) VALUES (1.23, 1, DATE '2020-01-02');
+                INSERT INTO t(d, n, i) SELECT * FROM source_rows;
+                """);
+        var tables = compiler.getTableContents();
+        compiler.throwIfErrorsOccurred();
+        var expected = tables.getTableContents(new ProgramIdentifier("expected"));
+        var actual = tables.getTableContents(new ProgramIdentifier("t"));
+        Assert.assertEquals(2, expected.size());
+        Assert.assertTrue(expected.sameValue(actual));
+    }
+
+    @Test
+    public void reorderedInsertWithArray() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t(i INT NOT NULL, a INT ARRAY, s VARCHAR);
+                CREATE VIEW v AS SELECT * FROM t;
+                """);
+        ccs.stepWeightOne("INSERT INTO t(s, a, i) VALUES ('first', ARRAY[10, 11], 1);", """
+                 i | a        | s
+                ---+----------+-------
+                 1 | {10, 11} | first
+                """);
+        ccs.stepWeightOne("INSERT INTO t(s, a, i) VALUES ('second', ARRAY[20], 2), ('third', NULL, 3);", """
+                 i | a    | s
+                ---+------+--------
+                 2 | {20} | second
+                 3 | NULL | third
+                """);
+    }
+
+    @Test
+    public void partialTargetColumnList() {
+        String table = "CREATE TABLE t(i INT NOT NULL, d DATE, s VARCHAR);\n";
+        this.statementsFailingInCompilation(table + "INSERT INTO t(s, i) VALUES ('x', 1);",
+                "INSERT must specify all 3 columns of table 't' when using a target column list");
+        this.statementsFailingInCompilation(table + "REMOVE FROM t(i, d) VALUES (1, NULL);",
+                "REMOVE must specify all 3 columns of table 't' when using a target column list");
+    }
+
+    @Test
     public void testRemove() {
         DBSPCompiler compiler = this.testCompiler();
         compiler.submitStatementForCompilation("CREATE TABLE T(I INTEGER, S VARCHAR)");
@@ -638,6 +690,13 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
                 ), primaryKeys=[]]""", set);
     }
 
+    /** The multiset analysis applied to the circuit of {@code cc} */
+    static MultisetAnalysis multisetsOf(CompilerCircuit cc) {
+        MultisetAnalysis multisets = new MultisetAnalysis(cc.compiler);
+        multisets.apply(cc.getCircuit());
+        return multisets;
+    }
+
     @Test
     public void merkleTest() {
         // Compile two programs that have some query in common and check that the circuits produced
@@ -646,7 +705,7 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
                 CREATE TABLE tab0(pk INTEGER, col0 INTEGER, col1 REAL, col2 TEXT, col3 INTEGER);
                 CREATE VIEW V AS SELECT pk FROM tab0
                 WHERE (col3 < 73 AND col3 IN (SELECT col0 FROM tab0 WHERE col0 = 3)) OR col1 > 8.64""");
-        MerkleOuter visitor0 = new MerkleOuter(cc0.compiler, false);
+        MerkleOuter visitor0 = new MerkleOuter(cc0.compiler, multisetsOf(cc0), false);
         visitor0.apply(cc0.getCircuit());
 
         var cc1 = this.getCC("""
@@ -654,7 +713,7 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
                 CREATE VIEW W AS SELECT pk + col0 FROM tab0;
                 CREATE VIEW V AS SELECT pk FROM tab0
                 WHERE (col3 < 73 AND col3 IN (SELECT col0 FROM tab0 WHERE col0 = 3)) OR col1 > 8.64""");
-        MerkleOuter visitor1 = new MerkleOuter(cc1.compiler, false);
+        MerkleOuter visitor1 = new MerkleOuter(cc1.compiler, multisetsOf(cc1), false);
         visitor1.apply(cc1.getCircuit());
         Set<HashString> c0 = new HashSet<>(visitor0.operatorHash.values());
         Set<HashString> c1 = new HashSet<>(visitor1.operatorHash.values());
@@ -664,10 +723,43 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
         Assert.assertEquals(common.size(), c0.size());
     }
 
+    /** The first map on the path from {@code view} to the sources, through the first input of each operator */
+    static DBSPMapOperator mapOfView(DBSPCircuit circuit, String view) {
+        DBSPOperator operator = Objects.requireNonNull(circuit.getSink(new ProgramIdentifier(view)));
+        while (!operator.is(DBSPMapOperator.class)) {
+            Assert.assertFalse(view + " has no map", operator.inputs.isEmpty());
+            operator = operator.inputs.get(0).node();
+        }
+        return operator.to(DBSPMapOperator.class);
+    }
+
+    /** The local hash names the crate that holds the code of an operator.
+     * The two maps that swap the columns have equal functions and input types.
+     * Only the map that reads a set calls mark_distinct(), so the two crates need different names. */
+    @Test
+    public void localHashIncludesMultiset() {
+        var cc = this.getCC("""
+                CREATE TABLE t1 (a INT, b INT);
+                CREATE TABLE t2 (a INT, b INT);
+                CREATE LOCAL VIEW d1 AS SELECT DISTINCT a, b FROM t1;
+                CREATE VIEW v1 AS SELECT b, a FROM d1;
+                CREATE VIEW v2 AS SELECT b, a FROM t2;""");
+        DBSPCircuit circuit = cc.getCircuit();
+        DBSPMapOperator swapSet = mapOfView(circuit, "v1");
+        DBSPMapOperator swapMultiset = mapOfView(circuit, "v2");
+        Assert.assertTrue(swapSet.getFunction().equivalent(swapMultiset.getFunction()));
+        Assert.assertTrue(swapSet.input().outputType().sameType(swapMultiset.input().outputType()));
+
+        MultisetAnalysis multisets = multisetsOf(cc);
+        Assert.assertFalse(multisets.isMultiset(swapSet.outputPort()));
+        Assert.assertTrue(multisets.isMultiset(swapMultiset.outputPort()));
+        Assert.assertNotEquals(OperatorHash.getHash(swapSet, false), OperatorHash.getHash(swapMultiset, false));
+    }
+
     /** Persistent id of each operator of the circuit of {@code cc}, computed as if the
      * runtime stored the state of a recursive circuit in format {@code stateVersion}. */
-    static Map<Long, HashString> persistentIds(CompilerCircuit cc, String stateVersion) {
-        MerkleOuter visitor = new MerkleOuter(cc.compiler, true, stateVersion);
+    static Map<DBSPOperator, HashString> persistentIds(CompilerCircuit cc, String stateVersion) {
+        MerkleOuter visitor = new MerkleOuter(cc.compiler, multisetsOf(cc), true, stateVersion);
         visitor.apply(cc.getCircuit());
         return visitor.operatorHash;
     }
@@ -693,8 +785,8 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
                 CREATE VIEW closure_size AS SELECT COUNT(*) AS n FROM closure;
                 CREATE VIEW unrelated AS SELECT x + 1 AS y FROM T;""");
         DBSPCircuit circuit = cc.getCircuit();
-        Map<Long, HashString> before = persistentIds(cc, "state-version-0");
-        Map<Long, HashString> after = persistentIds(cc, "state-version-1");
+        Map<DBSPOperator, HashString> before = persistentIds(cc, "state-version-0");
+        Map<DBSPOperator, HashString> after = persistentIds(cc, "state-version-1");
 
         DBSPNestedOperator recursion = null;
         for (DBSPOperator operator : circuit.allOperators)
@@ -708,23 +800,23 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
             if (output == null)
                 continue;
             found = true;
-            long id = output.node().getId();
+            DBSPOperator node = output.node();
             Assert.assertNotEquals("stream leaving the recursive circuit",
-                    before.get(id), after.get(id));
+                    before.get(node), after.get(node));
         }
         Assert.assertTrue("recursive circuit with no outputs", found);
 
         // So do the views computed from these streams.
         for (String view : new String[] { "closure", "closure_size" }) {
-            long id = Objects.requireNonNull(circuit.getSink(new ProgramIdentifier(view))).getId();
-            Assert.assertNotEquals(view, before.get(id), after.get(id));
+            DBSPOperator sink = Objects.requireNonNull(circuit.getSink(new ProgramIdentifier(view)));
+            Assert.assertNotEquals(view, before.get(sink), after.get(sink));
         }
 
         // Views that do not depend on the recursion keep their ids, so a pipeline that
         // resumes from a checkpoint keeps their state.
-        long id = Objects.requireNonNull(
-                circuit.getSink(new ProgramIdentifier("unrelated"))).getId();
-        Assert.assertEquals("unrelated", before.get(id), after.get(id));
+        DBSPOperator unrelated = Objects.requireNonNull(
+                circuit.getSink(new ProgramIdentifier("unrelated")));
+        Assert.assertEquals("unrelated", before.get(unrelated), after.get(unrelated));
     }
 
     @Test

@@ -9,9 +9,14 @@ use crate::db::operations::pipeline::{
 use crate::db::storage::Storage;
 use crate::db::transaction;
 use crate::db::types::combined_status::CombinedStatus;
-use crate::db::types::pipeline::PipelineId;
+use crate::db::types::pipeline::{ExtendedPipelineDescr, PipelineId};
 use crate::db::types::tenant::TenantId;
+use crate::diagnostic_redaction::{
+    redact_connection_credentials, redact_connection_credentials_in_json,
+};
 use crate::error::ManagerError;
+use crate::runner::error::RunnerError;
+use crate::runner::interaction::format_timeout_error_message;
 use crate::runner::pipeline_logs::FollowMode;
 use actix_web::HttpResponse;
 use actix_web::http::Method;
@@ -21,8 +26,10 @@ use chrono::{DateTime, Utc};
 use feldera_types::error::ErrorResponse;
 use futures_util::StreamExt;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -86,6 +93,14 @@ pub struct SupportBundleParameters {
     #[serde(default = "collect")]
     pub pipeline_config: bool,
 
+    /// Whether the pipeline configuration includes the program source code
+    /// (default: true). When false, the bundle removes from the pipeline
+    /// configuration the SQL program, the UDF code, the generated Rust code,
+    /// and the code excerpts in the compiler messages. The dataflow graph is a
+    /// separate item, controlled by `dataflow_graph`.
+    #[serde(default = "collect")]
+    pub source_code: bool,
+
     /// Whether to collect system configuration data (default: true)
     #[serde(default = "collect")]
     pub system_config: bool,
@@ -113,6 +128,7 @@ impl Default for SupportBundleParameters {
             logs: true,
             stats: true,
             pipeline_config: true,
+            source_code: true,
             system_config: true,
             dataflow_graph: true,
             pipeline_events: true,
@@ -120,7 +136,8 @@ impl Default for SupportBundleParameters {
     }
 }
 
-/// Fetch data from a pipeline endpoint.
+/// Fetch data from a pipeline endpoint, within `COLLECTION_TIMEOUT` from the
+/// request to the last byte of the body.
 ///
 /// `query_string` is appended verbatim after `?` and must already be URL-encoded
 /// (e.g., `"include_connector_errors=true"`). Pass `""` for endpoints that take no query.
@@ -132,11 +149,10 @@ async fn fetch_pipeline_data(
     pipeline_name: &str,
     endpoint: &str,
     query_string: &str,
-    timeout_duration: Option<Duration>,
     body_size_limit: Option<usize>,
     accept_encoding: Option<&str>,
 ) -> Result<HttpResponse, ManagerError> {
-    state
+    let fetch = state
         .runner
         .forward_http_request_to_pipeline_by_name_with_accept_encoding(
             client,
@@ -145,54 +161,85 @@ async fn fetch_pipeline_data(
             Method::GET,
             endpoint,
             query_string,
-            timeout_duration,
+            Some(COLLECTION_TIMEOUT),
             body_size_limit,
             accept_encoding,
-        )
-        .await
+        );
+    within(COLLECTION_TIMEOUT, pipeline_name, endpoint, fetch).await
 }
 
-/// Stream logs from the pipeline with timeout-based termination
+/// Fails `fetch` if its whole response does not arrive within `limit`.
+///
+/// The runner's limit stops when the response headers arrive, so it does not
+/// stop a pipeline that sends its headers and then a slow body. For example,
+/// a multihost pipeline sends the headers of its profile with the first
+/// host's profile, before the other hosts' profiles arrive.
+async fn within(
+    limit: Duration,
+    pipeline_name: &str,
+    endpoint: &str,
+    fetch: impl Future<Output = Result<HttpResponse, ManagerError>>,
+) -> Result<HttpResponse, ManagerError> {
+    timeout(limit, fetch).await.unwrap_or_else(|_| {
+        Err(RunnerError::PipelineInteractionUnreachable {
+            pipeline_name: pipeline_name.to_string(),
+            request: format!("GET /{endpoint}"),
+            error: format_timeout_error_message(limit, "the response body was not complete"),
+        }
+        .into())
+    })
+}
+
+/// Reads the pipeline's retained logs.
 async fn collect_pipeline_logs(
     state: &ServerState,
     client: &awc::Client,
     tenant_id: TenantId,
     pipeline_name: &str,
 ) -> Result<String, ManagerError> {
-    let mut first_line = true;
-    let next_line_timeout = Duration::from_millis(500);
-    let mut logs = String::with_capacity(4096);
-
     let response = state
         .runner
-        // The bundle wants the whole retained buffer every time.
-        .get_logs_from_pipeline(client, tenant_id, pipeline_name, FollowMode::Full)
+        // The bundle wants the whole retained buffer every time, and nothing after it.
+        .get_logs_from_pipeline(client, tenant_id, pipeline_name, FollowMode::Snapshot)
         .await?;
 
-    let mut response = response;
-    while let Ok(Some(chunk)) = timeout(
-        if first_line {
-            COLLECTION_TIMEOUT
-        } else {
-            next_line_timeout
-        },
-        response.next(),
-    )
-    .await
-    {
+    Ok(drain_logs(response, Duration::from_millis(500), COLLECTION_TIMEOUT).await)
+}
+
+/// Reads a log stream until it ends, pauses for `gap`, or `total` has passed.
+/// The limits matter for a runner older than `follow=false`, which streams forever.
+async fn drain_logs<S, B, E>(mut stream: S, gap: Duration, total: Duration) -> String
+where
+    S: futures_util::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    let deadline = Instant::now() + total;
+    let mut first_line = true;
+    let mut logs = String::with_capacity(4096);
+
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // `timeout` polls the stream before the timer, so a ready stream never times out.
+        if left.is_zero() {
+            break;
+        }
+        let wait = if first_line { left } else { min(gap, left) };
+        let Ok(Some(chunk)) = timeout(wait, stream.next()).await else {
+            break;
+        };
         match chunk {
             Ok(chunk) => {
-                let text = String::from_utf8_lossy(&chunk);
-                logs.push_str(&text);
+                logs.push_str(&String::from_utf8_lossy(chunk.as_ref()));
                 first_line = false;
             }
             Err(e) => {
-                logs.push_str(&format!("ERROR: Unable to read server response: {}", e));
+                let _ = write!(&mut logs, "ERROR: Unable to read server response: {e}");
             }
         }
     }
 
-    Ok(logs)
+    logs
 }
 
 /// Prettify JSON data for better readability in support bundles.
@@ -220,6 +267,44 @@ fn gz_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         .read_to_end(&mut decompressed)
         .map_err(|e| e.to_string())?;
     Ok(decompressed)
+}
+
+/// A gzip member, split into the parts that a deflated ZIP entry holds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GzipMember<'a> {
+    /// The raw deflate stream.
+    pub deflate: &'a [u8],
+    /// CRC-32 of the uncompressed data.
+    pub crc32: u32,
+    /// Size of the uncompressed data, modulo 2^32.
+    pub size: u32,
+}
+
+/// Splits `data` into its deflate stream and trailer, if `data` is a gzip
+/// member with the 10-byte header without flags that `gz_compress` writes.
+fn gzip_member(data: &[u8]) -> Option<GzipMember<'_>> {
+    const HEADER: usize = 10;
+    const TRAILER: usize = 8;
+    // ID1, ID2, deflate method, no flags.
+    if data.len() < HEADER + TRAILER || data[..4] != [0x1f, 0x8b, 8, 0] {
+        return None;
+    }
+    let (rest, trailer) = data.split_at(data.len() - TRAILER);
+    let (crc32, size) = trailer.split_at(4);
+    Some(GzipMember {
+        deflate: &rest[HEADER..],
+        crc32: u32::from_le_bytes(crc32.try_into().ok()?),
+        size: u32::from_le_bytes(size.try_into().ok()?),
+    })
+}
+
+/// The data of one file in a support bundle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ZipContent<'a> {
+    /// Bytes that the ZIP writer stores with the given method.
+    Bytes(&'a [u8], zip::CompressionMethod),
+    /// A gzip member whose deflate stream becomes the file's data unchanged.
+    Gzip(GzipMember<'a>),
 }
 
 /// A `Content-Encoding` the collector accepts from a pipeline.
@@ -261,6 +346,49 @@ fn stored_json_profile(
         }
         TransportEncoding::Identity => gz_compress(body),
     }
+}
+
+/// Removes `fields` from `value` if `value` is a JSON object.
+fn remove_fields(value: Option<&mut serde_json::Value>, fields: &[&str]) {
+    if let Some(serde_json::Value::Object(object)) = value {
+        for field in fields {
+            object.shift_remove(*field);
+        }
+    }
+}
+
+/// Removes the program source code from `config`, a pipeline configuration in
+/// JSON: the SQL program, the UDF code, the generated Rust code, the circuit
+/// IR, the copy of the dataflow graph that older collections hold, and the
+/// code excerpts in the compiler messages.
+fn strip_source_code(config: &[u8]) -> BundleResult<Vec<u8>> {
+    let mut config: serde_json::Value = serde_json::from_slice(config)
+        .map_err(|e| format!("Failed to parse the configuration to remove the source code: {e}"))?;
+    if !config.is_object() {
+        return Err(
+            "Failed to remove the source code: the configuration is not a JSON object".into(),
+        );
+    }
+    remove_fields(Some(&mut config), &["program_code", "udf_rust", "udf_toml"]);
+    remove_fields(
+        config.pointer_mut("/program_info"),
+        &["main_rust", "udf_stubs", "circuit_ir", "dataflow"],
+    );
+    remove_fields(
+        config.pointer_mut("/program_error/rust_compilation"),
+        &["stdout", "stderr"],
+    );
+    for (messages, excerpt) in [
+        ("/program_error/sql_compilation/messages", "snippet"),
+        ("/program_error/rust_compilation/messages", "rendered"),
+    ] {
+        if let Some(serde_json::Value::Array(messages)) = config.pointer_mut(messages) {
+            for message in messages {
+                remove_fields(Some(message), &[excerpt]);
+            }
+        }
+    }
+    serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())
 }
 
 /// Extract a specific file from a ZIP archive
@@ -324,12 +452,13 @@ where
             if !body_bytes.is_empty() {
                 let body_str = String::from_utf8_lossy(&body_bytes);
                 if let Ok(error_response) = serde_json::from_str::<ErrorResponse>(&body_str) {
-                    error_string.push_str(&format!(
+                    let _ = write!(
+                        &mut error_string,
                         ": {}",
                         error_response.message.trim_end_matches('\n')
-                    ));
+                    );
                 } else {
-                    error_string.push_str(&format!(": {}", body_str.trim_end_matches('\n')));
+                    let _ = write!(&mut error_string, ": {}", body_str.trim_end_matches('\n'));
                 }
             }
             Err(error_string)
@@ -373,11 +502,14 @@ impl CollectionSummary {
 /// Support bundle data collected from various sources at a single point in time.
 #[derive(Debug, serde::Serialize, Eq, PartialEq)]
 pub struct SupportBundleData {
-    /// Version of the support bundle data format
-    #[serde(default = "SupportBundleData::current_version")]
+    /// Version of the stored collection. Missing versions are unproven legacy
+    /// data and must pass through export redaction.
+    #[serde(default)]
     pub version: u32,
     pub time: DateTime<Utc>,
-    pub circuit_profile: BundleResult<Vec<u8>>,
+    /// Formerly the graphviz circuit profile; always `Err(SKIPPED_BY_USER)` now.
+    /// The field keeps its slot because stored bundles encode fields by position.
+    pub legacy_dot_profile: BundleResult<Vec<u8>>,
     pub json_circuit_profile: BundleResult<Vec<u8>>,
     pub heap_profile: BundleResult<Vec<u8>>,
     pub metrics: BundleResult<Vec<u8>>,
@@ -390,26 +522,31 @@ pub struct SupportBundleData {
 }
 
 impl SupportBundleData {
-    /// Current version of the support bundle data format
+    /// Current stored collection version; the exported file schemas stay the same.
     pub const fn current_version() -> u32 {
-        5
+        6
     }
+
+    /// Collections at this version or later were written with this scrub;
+    /// older ones are scrubbed again at export.
+    pub const REDACTED_SINCE_VERSION: u32 = 6;
 
     #[cfg(test)]
     pub(crate) fn test_data() -> Self {
         Self {
             version: Self::current_version(),
             time: chrono::Utc::now(),
-            circuit_profile: Ok(vec![1, 2, 3]),
+            legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![1, 2, 3]),
             heap_profile: Ok(vec![4, 5, 6]),
             metrics: Ok(vec![7, 8, 9]),
             logs: Ok("test logs".to_string()),
-            stats: Ok(vec![10, 11, 12]),
-            pipeline_config: Ok(vec![13, 14, 15]),
+            // Diagnostics are decoded for redaction, so they hold JSON.
+            stats: Ok(b"{}".to_vec()),
+            pipeline_config: gz_compress(b"{}".to_vec()),
             system_config: Ok(vec![16, 17, 18]),
             dataflow_graph: Ok(vec![19, 20, 21]),
-            pipeline_events: Ok(vec![22, 23, 24]),
+            pipeline_events: Ok(b"[]".to_vec()),
         }
     }
 }
@@ -426,11 +563,11 @@ impl<'de> serde::Deserialize<'de> for SupportBundleData {
 
         #[derive(serde::Deserialize)]
         struct Helper {
-            #[serde(default = "SupportBundleData::current_version")]
+            #[serde(default)]
             version: u32,
             time: DateTime<Utc>,
             #[serde(default)]
-            circuit_profile: Option<BundleResult<Vec<u8>>>,
+            legacy_dot_profile: Option<BundleResult<Vec<u8>>>,
             #[serde(default)]
             json_circuit_profile: Option<BundleResult<Vec<u8>>>,
             #[serde(default)]
@@ -456,7 +593,9 @@ impl<'de> serde::Deserialize<'de> for SupportBundleData {
         Ok(SupportBundleData {
             version: helper.version,
             time: helper.time,
-            circuit_profile: helper.circuit_profile.unwrap_or_else(missing_field_error),
+            legacy_dot_profile: helper
+                .legacy_dot_profile
+                .unwrap_or_else(missing_field_error),
             json_circuit_profile: helper
                 .json_circuit_profile
                 .unwrap_or_else(missing_field_error),
@@ -486,7 +625,7 @@ impl SupportBundleData {
         }
 
         let (
-            (circuit_profile, json_circuit_profile, heap_profile),
+            (json_circuit_profile, heap_profile),
             metrics,
             logs,
             stats,
@@ -498,11 +637,6 @@ impl SupportBundleData {
             // Profiles can be very large: fetching them one after another keeps the
             // pipeline memory bounded.
             async {
-                let circuit_profile = if params.circuit_profile {
-                    Self::collect_circuit_profile(state, client, tenant_id, pipeline_name).await
-                } else {
-                    skipped()
-                };
                 let json_circuit_profile = if params.circuit_profile {
                     Self::collect_json_circuit_profile(state, client, tenant_id, pipeline_name)
                         .await
@@ -514,7 +648,7 @@ impl SupportBundleData {
                 } else {
                     skipped()
                 };
-                (circuit_profile, json_circuit_profile, heap_profile)
+                (json_circuit_profile, heap_profile)
             },
             async {
                 if params.metrics {
@@ -570,7 +704,7 @@ impl SupportBundleData {
         Ok(SupportBundleData {
             version: Self::current_version(),
             time: chrono::Utc::now(),
-            circuit_profile,
+            legacy_dot_profile: skipped(),
             json_circuit_profile,
             heap_profile,
             metrics,
@@ -580,32 +714,48 @@ impl SupportBundleData {
             system_config,
             dataflow_graph,
             pipeline_events,
-        })
+        }
+        .redact_diagnostics())
     }
 
-    async fn collect_circuit_profile(
-        state: &ServerState,
-        client: &awc::Client,
-        tenant_id: TenantId,
-        pipeline_name: &str,
-    ) -> BundleResult<Vec<u8>> {
-        let response = fetch_pipeline_data(
-            state,
-            client,
-            tenant_id,
-            pipeline_name,
-            "dump_profile",
-            "",
-            Some(COLLECTION_TIMEOUT),
-            Some(EXTENDED_RESPONSE_SIZE_LIMIT),
-            Some("gzip"),
-        )
-        .await;
-
-        response_to_bundle_result_with_transform(response, |body, _, encoding| {
-            decode_transport_encoding(body, encoding)
-        })
-        .await
+    /// Removes URL passwords from the diagnostics of this collection: the
+    /// error and status detail fields of the pipeline record, the monitor
+    /// events, `/stats`, and the logs. The pipeline on a fixed runtime does
+    /// not emit them; this covers a pipeline on an older runtime and the
+    /// collections stored before [`Self::REDACTED_SINCE_VERSION`]. SQL,
+    /// UDFs, and configuration are kept as supplied.
+    pub(crate) fn redact_diagnostics(mut self) -> Self {
+        // Failed endpoint requests carry the runtime error in the metadata,
+        // even when there is no successful file payload to redact.
+        for result in [
+            &mut self.legacy_dot_profile,
+            &mut self.json_circuit_profile,
+            &mut self.heap_profile,
+            &mut self.metrics,
+            &mut self.stats,
+            &mut self.pipeline_config,
+            &mut self.system_config,
+            &mut self.dataflow_graph,
+            &mut self.pipeline_events,
+        ] {
+            redact_failure_reason(result);
+        }
+        redact_failure_reason(&mut self.logs);
+        if let Ok(content) = &self.pipeline_config {
+            self.pipeline_config = redact_pipeline_record(content);
+        }
+        if let Ok(content) = &self.pipeline_events {
+            self.pipeline_events = redact_json_document(content, "pipeline events");
+        }
+        if let Ok(content) = &self.stats {
+            self.stats = redact_json_document(content, "stats");
+        }
+        if let Ok(content) = &self.logs
+            && let Cow::Owned(redacted) = redact_connection_credentials(content)
+        {
+            self.logs = Ok(redacted);
+        }
+        self
     }
 
     async fn collect_json_circuit_profile(
@@ -621,7 +771,6 @@ impl SupportBundleData {
             pipeline_name,
             "dump_json_profile",
             "",
-            Some(COLLECTION_TIMEOUT),
             Some(EXTENDED_RESPONSE_SIZE_LIMIT),
             Some("gzip"),
         )
@@ -643,7 +792,6 @@ impl SupportBundleData {
             pipeline_name,
             "heap_profile",
             "",
-            Some(COLLECTION_TIMEOUT),
             Some(EXTENDED_RESPONSE_SIZE_LIMIT),
             Some("gzip"),
         )
@@ -668,7 +816,6 @@ impl SupportBundleData {
             pipeline_name,
             "metrics",
             "",
-            Some(COLLECTION_TIMEOUT),
             None,
             None,
         )
@@ -706,7 +853,6 @@ impl SupportBundleData {
             pipeline_name,
             "stats",
             "include_connector_errors=true",
-            Some(COLLECTION_TIMEOUT),
             None,
             None,
         )
@@ -762,41 +908,27 @@ impl SupportBundleData {
     }
 
     /// Adds this collection's files to a bundle. `add_to_zip` receives the file
-    /// name, its bytes, and how to store them: items that are already
-    /// compressed (gzip, zip) are stored verbatim, everything else deflated.
+    /// name and its data: items that are already compressed (gzip, zip) are
+    /// stored verbatim, everything else deflated.
     #[allow(clippy::type_complexity)]
     pub(crate) async fn push_to_zip(
         &self,
-        add_to_zip: &mut dyn FnMut(
-            &str,
-            &[u8],
-            zip::CompressionMethod,
-        ) -> Result<(), Box<dyn std::error::Error>>,
+        add_to_zip: &mut dyn FnMut(&str, ZipContent<'_>) -> Result<(), Box<dyn std::error::Error>>,
         params: &SupportBundleParameters,
     ) -> Result<CollectionSummary, Box<dyn std::error::Error>> {
+        use ZipContent::{Bytes, Gzip};
         use zip::CompressionMethod::{Deflated, Stored};
 
         let mut summary = CollectionSummary::default();
 
         // Add circuit profile
         if params.circuit_profile {
-            match &self.circuit_profile {
-                Ok(content) => {
-                    let _ = add_to_zip("circuit_profile.zip", content, Stored);
-                    summary.collected("circuit_profile.zip");
-                }
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("circuit_profile.zip", e.clone());
-                    }
-                }
-            };
             match &self.json_circuit_profile {
                 // Since data version 4 the profile is stored as gzip-compressed JSON,
                 // which the bundle carries unchanged: a large profile is never
                 // inflated on the manager.
                 Ok(content) if self.version >= 4 => {
-                    let _ = add_to_zip("circuit_profile.json.gz", content, Stored);
+                    let _ = add_to_zip("circuit_profile.json.gz", Bytes(content, Stored));
                     summary.collected("circuit_profile.json.gz");
                 }
                 // Older versions hold a zip with `profile.json` inside.
@@ -804,7 +936,7 @@ impl SupportBundleData {
                     gz_compress(json).map_err(|e| format!("Failed to compress: {e}"))
                 }) {
                     Ok(gz) => {
-                        let _ = add_to_zip("circuit_profile.json.gz", &gz, Stored);
+                        let _ = add_to_zip("circuit_profile.json.gz", Bytes(&gz, Stored));
                         summary.collected("circuit_profile.json.gz");
                     }
                     Err(reason) => summary.failed("circuit_profile.json.gz", reason),
@@ -816,7 +948,6 @@ impl SupportBundleData {
                 }
             }
         } else {
-            summary.skipped("circuit_profile.zip");
             summary.skipped("circuit_profile.json.gz");
         }
 
@@ -824,7 +955,7 @@ impl SupportBundleData {
         if params.heap_profile {
             match &self.heap_profile {
                 Ok(content) => {
-                    let _ = add_to_zip("heap_profile.pb.gz", content, Stored);
+                    let _ = add_to_zip("heap_profile.pb.gz", Bytes(content, Stored));
                     summary.collected("heap_profile.pb.gz");
                 }
                 Err(e) => {
@@ -841,7 +972,7 @@ impl SupportBundleData {
         if params.metrics {
             match &self.metrics {
                 Ok(content) => {
-                    let _ = add_to_zip("metrics.txt", content, Deflated);
+                    let _ = add_to_zip("metrics.txt", Bytes(content, Deflated));
                     summary.collected("metrics.txt");
                 }
                 Err(e) => {
@@ -858,7 +989,7 @@ impl SupportBundleData {
         if params.logs {
             match &self.logs {
                 Ok(content) => {
-                    let _ = add_to_zip("logs.txt", content.as_bytes(), Deflated);
+                    let _ = add_to_zip("logs.txt", Bytes(content.as_bytes(), Deflated));
                     summary.collected("logs.txt");
                 }
                 Err(e) => {
@@ -875,7 +1006,7 @@ impl SupportBundleData {
         if params.stats {
             match &self.stats {
                 Ok(content) => {
-                    let _ = add_to_zip("stats.json", content, Deflated);
+                    let _ = add_to_zip("stats.json", Bytes(content, Deflated));
                     summary.collected("stats.json");
                 }
                 Err(e) => {
@@ -891,27 +1022,43 @@ impl SupportBundleData {
         // Add pipeline config
         if params.pipeline_config {
             match &self.pipeline_config {
-                Ok(content) => {
-                    // For version <= 4, the field is stored as gzip compressed JSON
-                    // For version > 0 it needs to be decompressed
-                    if self.version > 0 {
-                        match gz_decompress(content) {
-                            Ok(decompressed) => {
-                                let _ = add_to_zip("pipeline_config.json", &decompressed, Deflated);
-                                summary.collected("pipeline_config.json");
-                            }
-                            Err(e) => {
-                                summary.failed(
-                                    "pipeline_config.json",
-                                    format!("Failed to decompress: {}", e),
-                                );
-                            }
-                        }
-                    } else {
-                        let _ = add_to_zip("pipeline_config.json.gz", content, Stored);
-                        summary.collected("pipeline_config.json.gz");
-                    }
+                // The field holds gzip-compressed JSON, which version 0 bundles
+                // carry as it is.
+                Ok(content) if self.version == 0 && params.source_code => {
+                    let _ = add_to_zip("pipeline_config.json.gz", Bytes(content, Stored));
+                    summary.collected("pipeline_config.json.gz");
                 }
+                // Later versions carry the JSON: the stored deflate stream when it
+                // keeps the source code, else the decompressed JSON, without the
+                // source code if requested, deflated again.
+                Ok(content) => match gzip_member(content) {
+                    Some(member) if params.source_code => {
+                        let _ = add_to_zip("pipeline_config.json", Gzip(member));
+                        summary.collected("pipeline_config.json");
+                    }
+                    _ => {
+                        let config = gz_decompress(content)
+                            .map_err(|e| format!("Failed to decompress: {e}"))
+                            .and_then(|config| {
+                                if params.source_code {
+                                    Ok(config)
+                                } else {
+                                    strip_source_code(&config)
+                                }
+                            });
+                        match config {
+                            Ok(config) => {
+                                let _ =
+                                    add_to_zip("pipeline_config.json", Bytes(&config, Deflated));
+                                summary.collected("pipeline_config.json");
+                                if !params.source_code {
+                                    summary.skipped("source code in pipeline_config.json");
+                                }
+                            }
+                            Err(reason) => summary.failed("pipeline_config.json", reason),
+                        }
+                    }
+                },
                 Err(e) => {
                     if e != SKIPPED_BY_USER {
                         let name = if self.version > 0 {
@@ -931,7 +1078,7 @@ impl SupportBundleData {
         if params.system_config {
             match &self.system_config {
                 Ok(content) => {
-                    let _ = add_to_zip("system_config.json", content, Deflated);
+                    let _ = add_to_zip("system_config.json", Bytes(content, Deflated));
                     summary.collected("system_config.json");
                 }
                 Err(e) => {
@@ -948,7 +1095,7 @@ impl SupportBundleData {
         if params.dataflow_graph {
             match &self.dataflow_graph {
                 Ok(content) => {
-                    let _ = add_to_zip("dataflow_graph.json", content, Deflated);
+                    let _ = add_to_zip("dataflow_graph.json", Bytes(content, Deflated));
                     summary.collected("dataflow_graph.json");
                 }
                 Err(e) => {
@@ -967,7 +1114,7 @@ impl SupportBundleData {
         if params.pipeline_events {
             match &self.pipeline_events {
                 Ok(content) => {
-                    let _ = add_to_zip("pipeline_events.json", content, Deflated);
+                    let _ = add_to_zip("pipeline_events.json", Bytes(content, Deflated));
                     summary.collected("pipeline_events.json");
                 }
                 Err(e) => {
@@ -983,20 +1130,24 @@ impl SupportBundleData {
         Ok(summary)
     }
 
-    /// Get pipeline configuration from local database
+    /// Get pipeline configuration from local database, without the dataflow
+    /// graph, which the bundle has as `dataflow_graph.json`.
     async fn get_pipeline_configuration(
         state: &ServerState,
         tenant_id: TenantId,
         pipeline_name: &str,
     ) -> Result<Vec<u8>, ManagerError> {
-        let pipeline = state
+        let mut pipeline = state
             .db
             .lock()
             .await
             .get_pipeline(tenant_id, pipeline_name)
             .await?;
+        if let Some(serde_json::Value::Object(program_info)) = &mut pipeline.program_info {
+            program_info.shift_remove("dataflow");
+        }
 
-        serde_json::to_vec_pretty(&pipeline).map_err(|e| {
+        serde_json::to_vec_pretty(&pipeline_record(&pipeline)).map_err(|e| {
             ManagerError::from(ApiError::UnableToCreateSupportBundle {
                 reason: format!("Failed to serialize pipeline config: {}", e),
             })
@@ -1030,6 +1181,145 @@ impl SupportBundleData {
             })
         })
     }
+}
+
+/// The pipeline record as JSON, from an explicit list of fields. The
+/// pattern names every field without `..`: a new database field breaks the
+/// build here until someone decides if it is exported.
+fn pipeline_record(pipeline: &ExtendedPipelineDescr) -> serde_json::Value {
+    let ExtendedPipelineDescr {
+        id,
+        name,
+        description,
+        tags,
+        created_at,
+        version,
+        platform_version,
+        runtime_config,
+        program_code,
+        udf_rust,
+        udf_toml,
+        program_config,
+        program_version,
+        program_status,
+        program_status_since,
+        program_error,
+        program_info,
+        program_binary_source_checksum,
+        program_binary_integrity_checksum,
+        program_info_integrity_checksum,
+        deployment_error,
+        deployment_config,
+        deployment_location,
+        refresh_version,
+        storage_status,
+        storage_status_details,
+        deployment_id,
+        deployment_initial,
+        bootstrap_policy,
+        deployment_resources_status,
+        deployment_resources_status_since,
+        deployment_resources_status_details,
+        deployment_resources_desired_status,
+        deployment_resources_desired_status_since,
+        deployment_runtime_status,
+        deployment_runtime_status_details,
+        deployment_runtime_status_since,
+        deployment_runtime_desired_status,
+        deployment_runtime_desired_status_since,
+    } = pipeline;
+    serde_json::json!({
+        "id": id,
+        "name": name,
+        "description": description,
+        "tags": tags,
+        "created_at": created_at,
+        "version": version,
+        "platform_version": platform_version,
+        "runtime_config": runtime_config,
+        "program_code": program_code,
+        "udf_rust": udf_rust,
+        "udf_toml": udf_toml,
+        "program_config": program_config,
+        "program_version": program_version,
+        "program_status": program_status,
+        "program_status_since": program_status_since,
+        "program_error": program_error,
+        "program_info": program_info,
+        "program_binary_source_checksum": program_binary_source_checksum,
+        "program_binary_integrity_checksum": program_binary_integrity_checksum,
+        "program_info_integrity_checksum": program_info_integrity_checksum,
+        "deployment_error": deployment_error,
+        "deployment_config": deployment_config,
+        "deployment_location": deployment_location,
+        "refresh_version": refresh_version,
+        "storage_status": storage_status,
+        "storage_status_details": storage_status_details,
+        "deployment_id": deployment_id,
+        "deployment_initial": deployment_initial,
+        "bootstrap_policy": bootstrap_policy,
+        "deployment_resources_status": deployment_resources_status,
+        "deployment_resources_status_since": deployment_resources_status_since,
+        "deployment_resources_status_details": deployment_resources_status_details,
+        "deployment_resources_desired_status": deployment_resources_desired_status,
+        "deployment_resources_desired_status_since": deployment_resources_desired_status_since,
+        "deployment_runtime_status": deployment_runtime_status,
+        "deployment_runtime_status_details": deployment_runtime_status_details,
+        "deployment_runtime_status_since": deployment_runtime_status_since,
+        "deployment_runtime_desired_status": deployment_runtime_desired_status,
+        "deployment_runtime_desired_status_since": deployment_runtime_desired_status_since,
+    })
+}
+
+/// Removes connection credentials from the reason of a failed collection.
+fn redact_failure_reason<T>(result: &mut BundleResult<T>) {
+    if let Err(reason) = result {
+        *reason = redact_connection_credentials(reason).into_owned();
+    }
+}
+
+/// The diagnostic fields of the stored pipeline record. Every other field
+/// is configuration or source and is exported as supplied.
+const PIPELINE_RECORD_DIAGNOSTIC_FIELDS: [&str; 5] = [
+    "deployment_error",
+    "program_error",
+    "deployment_resources_status_details",
+    "deployment_runtime_status_details",
+    "storage_status_details",
+];
+
+/// Why a stored item is left out of a bundle instead of exported unredacted.
+fn undecodable(what: &str, error: impl std::fmt::Display) -> String {
+    format!(
+        "Omitted: the stored {what} could not be decoded for redaction ({error}). \
+         A new collection holds it: request the bundle again without \
+         `collect=false` (`--no-collect` in fda)"
+    )
+}
+
+/// Redacts the diagnostic fields of the stored pipeline record, which is
+/// gzip-compressed JSON, and returns it compressed again.
+fn redact_pipeline_record(content: &[u8]) -> BundleResult<Vec<u8>> {
+    let json = gz_decompress(content).map_err(|e| undecodable("pipeline configuration", e))?;
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&json).map_err(|e| undecodable("pipeline configuration", e))?;
+    if let Some(fields) = record.as_object_mut() {
+        for name in PIPELINE_RECORD_DIAGNOSTIC_FIELDS {
+            if let Some(field) = fields.get_mut(name) {
+                redact_connection_credentials_in_json(field);
+            }
+        }
+    }
+    let json = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+    gz_compress(json)
+}
+
+/// Redacts every string of a stored JSON document.
+fn redact_json_document(content: &[u8], what: &str) -> BundleResult<Vec<u8>> {
+    let mut document: serde_json::Value =
+        serde_json::from_slice(content).map_err(|e| undecodable(what, e))?;
+    redact_connection_credentials_in_json(&mut document);
+    serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())
 }
 
 /// Entry in the collection schedule
@@ -1416,7 +1706,7 @@ mod tests {
         let original = SupportBundleData {
             version: SupportBundleData::current_version(),
             time: chrono::Utc::now(),
-            circuit_profile: Ok(vec![1, 2, 3]),
+            legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![1, 2, 3]),
             heap_profile: Err("test error".to_string()),
             metrics: Ok(vec![4, 5, 6]),
@@ -1431,6 +1721,29 @@ mod tests {
         let serialized = rmp_serde::to_vec(&original).unwrap();
         let deserialized: SupportBundleData = rmp_serde::from_slice(&serialized).unwrap();
         assert_eq!(original, deserialized);
+    }
+
+    #[test]
+    fn missing_collection_version_is_unproven() {
+        #[derive(serde::Serialize)]
+        struct WithoutVersion {
+            time: DateTime<Utc>,
+            logs: BundleResult<String>,
+        }
+        let data = WithoutVersion {
+            time: Utc::now(),
+            logs: Ok("postgres://u:unversioned-secret-2136@host/db".to_string()),
+        };
+        let stored = rmp_serde::to_vec_named(&data).unwrap();
+        let legacy: SupportBundleData = rmp_serde::from_slice(&stored).unwrap();
+        assert_eq!(legacy.version, 0);
+        assert!(
+            !legacy
+                .redact_diagnostics()
+                .logs
+                .unwrap()
+                .contains("unversioned-secret-2136")
+        );
     }
 
     #[test]
@@ -1449,7 +1762,7 @@ mod tests {
 
         assert_eq!(deserialized.version, 0);
         assert_eq!(
-            deserialized.circuit_profile,
+            deserialized.legacy_dot_profile,
             Err("Missing from data source (field was added in newer version)".to_string())
         );
         assert_eq!(
@@ -1488,6 +1801,27 @@ mod tests {
             deserialized.pipeline_events,
             Err("Missing from data source (field was added in newer version)".to_string())
         );
+    }
+
+    /// A stored item that cannot be decoded is left out with a reason
+    /// instead of being exported unredacted.
+    #[test]
+    fn undecodable_stored_diagnostics_are_omitted() {
+        let mut data = SupportBundleData::test_data();
+        data.pipeline_config = Ok(b"not json, not gzip".to_vec());
+        data.pipeline_events = Ok(b"[".to_vec());
+        data.stats = Ok(b"{".to_vec());
+        let data = data.redact_diagnostics();
+        for reason in [
+            data.pipeline_config.unwrap_err(),
+            data.pipeline_events.unwrap_err(),
+            data.stats.unwrap_err(),
+        ] {
+            assert!(reason.starts_with("Omitted:"), "{reason}");
+            assert!(reason.contains("without `collect=false`"), "{reason}");
+        }
+        // Items that are not diagnostics are untouched.
+        assert_eq!(data.metrics, Ok(vec![7, 8, 9]));
     }
 
     /// Older managers serialized `SupportBundleData` without a `pipeline_events`
@@ -1530,7 +1864,7 @@ mod tests {
 
         assert_eq!(parsed.version, 4);
         assert_eq!(parsed.time, when);
-        assert_eq!(parsed.circuit_profile, Ok(vec![1, 2, 3]));
+        assert_eq!(parsed.legacy_dot_profile, Ok(vec![1, 2, 3]));
         assert_eq!(parsed.heap_profile, Err("nope".to_string()));
         assert_eq!(parsed.logs, Ok("hi".to_string()));
         assert_eq!(
@@ -1591,6 +1925,110 @@ mod tests {
         assert!(decode_transport_encoding(payload, "br").is_err());
     }
 
+    /// A log stream that never pauses still ends at the total cap.
+    #[tokio::test(start_paused = true)]
+    async fn drain_logs_stops_at_total_cap() {
+        // 30 ms does not divide 500 ms, so no line lands on the deadline.
+        let endless = Box::pin(futures_util::stream::unfold((), |()| async {
+            sleep(Duration::from_millis(30)).await;
+            Some((Ok::<_, String>(b"line\n"), ()))
+        }));
+        let logs = tokio::time::timeout(
+            Duration::from_secs(5),
+            drain_logs(
+                endless,
+                Duration::from_millis(200),
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("drain_logs must stop at the total cap");
+        assert_eq!(logs.matches("line\n").count(), 16);
+    }
+
+    /// A stream that always has data ready still ends once the cap has passed.
+    #[tokio::test]
+    async fn drain_logs_stops_when_data_is_always_ready() {
+        let ready = futures_util::stream::iter(vec![Ok::<_, String>(b"line\n"); 1000]);
+        let logs = drain_logs(ready, Duration::from_millis(200), Duration::ZERO).await;
+        assert!(logs.is_empty(), "read {} bytes past the cap", logs.len());
+    }
+
+    /// A `follow=false` stream ends by itself, and the collector returns at once with all of it.
+    #[tokio::test(start_paused = true)]
+    async fn drain_logs_returns_when_the_stream_ends() {
+        let finite = futures_util::stream::iter(vec![Ok::<_, String>(b"line\n"); 3]);
+        let start = Instant::now();
+        let logs = drain_logs(finite, Duration::from_secs(30), Duration::from_secs(60)).await;
+        assert_eq!(logs, "line\nline\nline\n");
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "waited after the stream ended"
+        );
+    }
+
+    /// A pipeline that sends its headers at once and then never finishes its
+    /// body. The runner's limit stops at the headers, so without `within`
+    /// this fetch never ends.
+    #[actix_web::test]
+    async fn within_stops_a_body_that_never_ends() {
+        use crate::config::CommonConfig;
+        use crate::runner::interaction::RunnerInteraction;
+        use actix_web::{App, web};
+        use futures_util::stream;
+
+        crate::ensure_default_crypto_provider();
+        let server = actix_test::start(|| {
+            App::new().route(
+                "/slow",
+                web::get().to(|| async {
+                    let first = stream::once(async {
+                        Ok::<_, actix_web::Error>(web::Bytes::from_static(b"{"))
+                    });
+                    HttpResponse::Ok().streaming(first.chain(stream::pending()))
+                }),
+            )
+        });
+        let location = server.addr().to_string();
+        let config = CommonConfig::test_config();
+        let client = awc::Client::default();
+        let limit = Duration::from_millis(500);
+        let fetch = RunnerInteraction::forward_http_request_to_pipeline(
+            &config,
+            &client,
+            "p",
+            &location,
+            Method::GET,
+            "slow",
+            "",
+            Some(limit),
+            None,
+            None,
+        );
+        let result = timeout(Duration::from_secs(10), within(limit, "p", "slow", fetch))
+            .await
+            .expect("the limit did not stop the body");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("GET /slow"), "{error}");
+    }
+
+    /// The bytes of a bundle file and how the ZIP writer stores them. A gzip
+    /// member is inflated, so that tests compare uncompressed data.
+    fn entry_data(content: ZipContent<'_>) -> (Vec<u8>, zip::CompressionMethod) {
+        match content {
+            ZipContent::Bytes(bytes, method) => (bytes.to_vec(), method),
+            ZipContent::Gzip(member) => {
+                use std::io::Read;
+                let mut data = Vec::new();
+                flate2::read::DeflateDecoder::new(member.deflate)
+                    .read_to_end(&mut data)
+                    .unwrap();
+                (data, zip::CompressionMethod::Deflated)
+            }
+        }
+    }
+
     /// Data collected before version 4 holds the JSON profile inside a zip;
     /// the bundle still carries it as `circuit_profile.json.gz`. A corrupt
     /// archive is reported properly.
@@ -1607,8 +2045,9 @@ mod tests {
 
         let params = SupportBundleParameters::default();
         let mut entries = Vec::new();
-        let mut add = |name: &str, content: &[u8], method: zip::CompressionMethod| {
-            entries.push((name.to_string(), content.to_vec(), method));
+        let mut add = |name: &str, content: ZipContent<'_>| {
+            let (content, method) = entry_data(content);
+            entries.push((name.to_string(), content, method));
             Ok(())
         };
 
@@ -1652,7 +2091,7 @@ mod tests {
         let bundle_data = SupportBundleData {
             version: SupportBundleData::current_version(),
             time: chrono::Utc::now(),
-            circuit_profile: Ok(vec![1, 2, 3]),
+            legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![
                 31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 171, 174, 5, 0, 67, 191, 166, 163, 2, 0, 0, 0,
             ]),
@@ -1674,8 +2113,9 @@ mod tests {
 
         let summary = bundle_data
             .push_to_zip(
-                &mut |filename, content, method| {
-                    zip_entries.push((filename.to_string(), content.to_vec(), method));
+                &mut |filename, content| {
+                    let (content, method) = entry_data(content);
+                    zip_entries.push((filename.to_string(), content, method));
                     Ok(())
                 },
                 &all_enabled,
@@ -1683,10 +2123,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(summary.collected.len(), 10);
+        assert_eq!(summary.collected.len(), 9);
         assert_eq!(summary.failed.len(), 0);
         assert_eq!(summary.skipped.len(), 0);
-        assert_eq!(zip_entries.len(), 10);
+        assert_eq!(zip_entries.len(), 9);
 
         // The gzip-compressed JSON profile goes into the bundle as is,
         // stored rather than deflated.
@@ -1708,6 +2148,7 @@ mod tests {
             logs: true,
             stats: false,
             pipeline_config: true,
+            source_code: true,
             system_config: false,
             dataflow_graph: true,
             pipeline_events: false,
@@ -1719,8 +2160,9 @@ mod tests {
 
         let summary = bundle_data
             .push_to_zip(
-                &mut |filename, content, method| {
-                    zip_entries.push((filename.to_string(), content.to_vec(), method));
+                &mut |filename, content| {
+                    let (content, method) = entry_data(content);
+                    zip_entries.push((filename.to_string(), content, method));
                     Ok(())
                 },
                 &some_disabled,
@@ -1730,9 +2172,100 @@ mod tests {
 
         assert_eq!(summary.collected.len(), 4);
         assert_eq!(summary.failed.len(), 0);
-        // circuit_profile counts as two entries (.zip + .json) when skipped
-        assert_eq!(summary.skipped.len(), 6);
+        assert_eq!(summary.skipped.len(), 5);
         assert_eq!(zip_entries.len(), 4);
+    }
+
+    /// Without the source code, `pipeline_config.json` keeps the rest of the
+    /// configuration, for the current and the version 0 data format, and for a
+    /// collection that holds a copy of the dataflow graph. A configuration that
+    /// is not a JSON object is left out.
+    #[tokio::test]
+    async fn push_to_zip_strips_source_code() {
+        let code = "SOURCE_CODE";
+        let config = json!({
+            "name": "p",
+            "runtime_config": { "workers": 4 },
+            "program_code": code,
+            "udf_rust": code,
+            "udf_toml": code,
+            "program_info": {
+                "schema": { "inputs": [], "outputs": [] },
+                "main_rust": code,
+                "udf_stubs": code,
+                "dataflow": { "calcite_plan": { "v": { "rels": [{ "condition": code }] } } },
+                "circuit_ir": [code],
+            },
+            "program_error": {
+                "sql_compilation": {
+                    "exit_code": 1,
+                    "messages": [{ "message": "m", "snippet": code }],
+                },
+                "rust_compilation": {
+                    "exit_code": 1,
+                    "stdout": code,
+                    "stderr": code,
+                    "messages": [{ "message": "m", "rendered": code }],
+                },
+                "system_error": null,
+            },
+        });
+        let params = SupportBundleParameters {
+            source_code: false,
+            ..SupportBundleParameters::default()
+        };
+        let mut entries = Vec::new();
+        let mut add = |name: &str, content: ZipContent<'_>| {
+            entries.push((name.to_string(), entry_data(content).0));
+            Ok(())
+        };
+
+        let mut data = SupportBundleData::test_data();
+        data.pipeline_config = gz_compress(serde_json::to_vec(&config).unwrap());
+        let summary = data.push_to_zip(&mut add, &params).await.unwrap();
+        let mut version_0 = SupportBundleData::test_data();
+        version_0.version = 0;
+        version_0.pipeline_config = gz_compress(serde_json::to_vec(&config).unwrap());
+        version_0.push_to_zip(&mut add, &params).await.unwrap();
+        let mut not_object = SupportBundleData::test_data();
+        not_object.pipeline_config = gz_compress(serde_json::to_vec(&json!([code])).unwrap());
+        let rejected = not_object.push_to_zip(&mut add, &params).await.unwrap();
+
+        assert!(
+            entries
+                .iter()
+                .all(|(name, _)| name != "pipeline_config.json.gz")
+        );
+        let configs: Vec<_> = entries
+            .iter()
+            .filter(|(name, _)| name == "pipeline_config.json")
+            .collect();
+        assert_eq!(configs.len(), 2);
+        for (_, config_bytes) in configs {
+            let stripped: serde_json::Value = serde_json::from_slice(config_bytes).unwrap();
+            assert!(!stripped.to_string().contains(code), "{stripped:#}");
+            assert_eq!(stripped["runtime_config"], config["runtime_config"]);
+            assert_eq!(
+                stripped["program_info"]["schema"],
+                config["program_info"]["schema"]
+            );
+            assert_eq!(
+                stripped["program_error"]["rust_compilation"]["messages"][0]["message"],
+                "m"
+            );
+        }
+        assert!(
+            summary
+                .skipped
+                .iter()
+                .any(|entry| entry == "source code in pipeline_config.json")
+        );
+        assert!(
+            rejected
+                .failed
+                .iter()
+                .any(|failure| failure.file == "pipeline_config.json")
+        );
     }
 
     #[tokio::test]
@@ -1790,7 +2323,7 @@ mod tests {
                 tenant_id,
                 pipeline_id,
                 Version(1),
-                &RustCompilationInfo::success(),
+                &RustCompilationInfo::default(),
                 "test-checksum",
                 "test-integrity-checksum",
                 "test-info-integrity-checksum",
@@ -1990,7 +2523,7 @@ mod tests {
                 tenant_id,
                 pipeline_id,
                 Version(1),
-                &RustCompilationInfo::success(),
+                &RustCompilationInfo::default(),
                 "checksum1",
                 "checksum2",
                 "checksum3",
@@ -2159,7 +2692,7 @@ mod tests {
                 tenant_id,
                 pipeline_id,
                 Version(1),
-                &RustCompilationInfo::success(),
+                &RustCompilationInfo::default(),
                 "checksum1",
                 "checksum2",
                 "checksum3",
@@ -2524,6 +3057,118 @@ mod tests {
         assert!(err_msg.contains("Dataflow graph is missing from pipeline"));
     }
 
+    /// A pipeline on a runtime from before the secret fix reports a
+    /// deployment error with the resolved URI. Rows written by an older
+    /// manager hold it as well. A new collection must not carry the password.
+    #[actix_web::test]
+    async fn collected_record_and_events_carry_no_url_password() {
+        crate::ensure_default_crypto_provider();
+        let (db, _temp_dir) = setup_pg().await;
+        let db: Arc<Mutex<crate::db::storage_postgres::StoragePostgres>> = Arc::new(Mutex::new(db));
+        let state: Arc<ServerState> = Arc::new(ServerState::test_state(db.clone()).await);
+        let tenant_id = TenantRecord::default().id;
+        let pipeline_id = PipelineId(Uuid::now_v7());
+        let mut descr = PipelineDescr::test_descr();
+        descr.name = "collect_redaction".to_string();
+        descr.runtime_config = json!({"env": {"INLINE_PASSWORD": "inline-config-kept"}});
+        descr.udf_rust = "pub fn udf_example() {}".to_string();
+        descr.udf_toml = "[dependencies]".to_string();
+        db.lock()
+            .await
+            .new_pipeline(tenant_id, pipeline_id.0, "v0", descr)
+            .await
+            .unwrap();
+
+        // Written as an older manager would: the stored error keeps the URI.
+        let uri = "postgres://feldera:collect-secret-2136@db.internal:5432/app";
+        let stored_error = json!({
+            "message": format!("Failed to connect to {uri}"),
+            "error_code": "InitializationError",
+            "details": {"error": format!("Failed to connect to {uri}")}
+        })
+        .to_string();
+        {
+            let mut client = db.lock().await.pool.get().await.unwrap();
+            let txn = transaction::begin(&mut client).await.unwrap();
+            crate::db::operations::pipeline_monitor::new_pipeline_monitor_event(
+                &txn,
+                tenant_id,
+                pipeline_id,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+            for (table, key) in [
+                ("pipeline", "id"),
+                ("pipeline_monitor_event", "pipeline_id"),
+            ] {
+                let updated = txn
+                    .execute(
+                        &format!("UPDATE {table} SET deployment_error = $1 WHERE {key} = $2"),
+                        &[&stored_error, &pipeline_id.0],
+                    )
+                    .await
+                    .unwrap();
+                // Creating the pipeline may have recorded an event already.
+                assert!(updated >= 1, "{table}");
+            }
+            txn.commit().await.unwrap();
+        }
+
+        let params = SupportBundleParameters {
+            collect: true,
+            limit: None,
+            circuit_profile: false,
+            heap_profile: false,
+            metrics: false,
+            logs: false,
+            stats: false,
+            pipeline_config: true,
+            system_config: false,
+            dataflow_graph: false,
+            pipeline_events: true,
+            source_code: true,
+        };
+        let bundle = SupportBundleData::collect(
+            &state,
+            &awc::Client::default(),
+            tenant_id,
+            "collect_redaction",
+            &params,
+        )
+        .await
+        .unwrap();
+
+        let pipeline = db
+            .lock()
+            .await
+            .get_pipeline(tenant_id, "collect_redaction")
+            .await
+            .unwrap();
+        assert_eq!(
+            pipeline_record(&pipeline),
+            serde_json::to_value(&pipeline).unwrap()
+        );
+        let record = gz_decompress(&bundle.pipeline_config.unwrap()).unwrap();
+        let record = std::str::from_utf8(&record).unwrap();
+        assert!(!record.contains("collect-secret-2136"), "{record}");
+        assert!(
+            record.contains("postgres://feldera:[REDACTED]@db.internal:5432/app"),
+            "{record}"
+        );
+        assert!(record.contains("CREATE TABLE test (col1 INT);"), "{record}");
+        assert!(record.contains("inline-config-kept"), "{record}");
+        assert!(record.contains("pub fn udf_example() {}"), "{record}");
+        assert!(record.contains("[dependencies]"), "{record}");
+        let events = bundle.pipeline_events.unwrap();
+        let events = std::str::from_utf8(&events).unwrap();
+        assert!(!events.contains("collect-secret-2136"), "{events}");
+        assert!(
+            events.contains("postgres://feldera:[REDACTED]@db.internal:5432/app"),
+            "{events}"
+        );
+    }
+
     #[actix_web::test]
     async fn test_support_bundle_data_collect() {
         // Setup test database and server state
@@ -2590,6 +3235,15 @@ mod tests {
         assert!(bundle.pipeline_config.is_ok());
         assert!(bundle.system_config.is_ok());
 
+        // The pipeline config has no copy of the dataflow graph
+        let config = gz_decompress(bundle.pipeline_config.as_ref().unwrap()).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        assert!(
+            config["program_info"].get("dataflow").is_none(),
+            "{config:#}"
+        );
+        assert_eq!(config["program_info"]["main_rust"], "fn main() {}");
+
         // Dataflow graph should succeed with default params
         assert!(bundle.dataflow_graph.is_ok());
         let dataflow_bytes = bundle.dataflow_graph.unwrap();
@@ -2633,6 +3287,7 @@ mod tests {
             logs: false,
             stats: false,
             pipeline_config: true,
+            source_code: true,
             system_config: false,
             dataflow_graph: true,
             pipeline_events: false,
@@ -2654,7 +3309,7 @@ mod tests {
 
         // All others should be skipped
         assert_eq!(
-            bundle.circuit_profile.unwrap_err(),
+            bundle.legacy_dot_profile.unwrap_err(),
             SKIPPED_BY_USER.to_string()
         );
         assert_eq!(

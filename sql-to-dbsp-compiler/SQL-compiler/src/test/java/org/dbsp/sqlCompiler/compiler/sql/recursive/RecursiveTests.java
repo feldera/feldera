@@ -2,11 +2,13 @@ package org.dbsp.sqlCompiler.compiler.sql.recursive;
 
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
+import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.DeclareViewStatement;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
 import org.junit.Test;
+
 
 /** Tests with recursive queries */
 public class RecursiveTests extends BaseSQLTests {
@@ -514,6 +516,26 @@ public class RecursiveTests extends BaseSQLTests {
     }
 
     @Test
+    public void issue7946() {
+        // No view reads p1 or p2, so DeadCode removes both recursive circuits
+        String sql = """
+                CREATE TABLE t(src BIGINT, dst BIGINT);
+                DECLARE RECURSIVE VIEW p1(src BIGINT, dst BIGINT);
+                CREATE LOCAL VIEW p1 AS SELECT src, dst FROM t UNION SELECT p1.src, t.dst FROM p1 JOIN t ON t.src = p1.dst;
+                DECLARE RECURSIVE VIEW p2(src BIGINT, dst BIGINT);
+                CREATE LOCAL VIEW p2 AS SELECT src, dst FROM t UNION SELECT p2.src, t.dst FROM p2 JOIN t ON t.src = p2.dst;
+                CREATE MATERIALIZED VIEW o AS SELECT src, dst FROM t;""";
+        var cc = this.getCC(sql);
+        CircuitVisitor visitor = new CircuitVisitor(cc.compiler) {
+            @Override
+            public void postorder(DBSPNestedOperator operator) {
+                Assert.fail("Unexpected recursive circuit " + operator);
+            }
+        };
+        cc.visit(visitor);
+    }
+
+    @Test
     public void testRecursive2() {
         // Non-incremental test
         String sql = """
@@ -604,6 +626,20 @@ public class RecursiveTests extends BaseSQLTests {
                 DECLARE RECURSIVE VIEW V(v INT NOT NULL);
                 CREATE VIEW V AS SELECT 1 AS v;""";
         this.shouldWarn(sql, "is declared recursive, but is not used in any recursive computation");
+    }
+
+    @Test
+    public void recursiveViewReadDirectly() {
+        // B reads A after the definition of A, so B reads the view and not its declaration.
+        // A is still recursive and its declaration is required, so there are no warnings.
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation("""
+                DECLARE RECURSIVE VIEW A(x BIGINT NOT NULL);
+                DECLARE RECURSIVE VIEW B(y BIGINT NOT NULL);
+                CREATE VIEW A AS SELECT COUNT(*) AS x FROM B;
+                CREATE VIEW B AS SELECT x + 1 AS y FROM A WHERE x < 5;""");
+        getCircuit(compiler);
+        Assert.assertFalse(compiler.messages.toString(), compiler.hasWarnings());
     }
 
     @Test

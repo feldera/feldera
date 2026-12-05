@@ -24,7 +24,7 @@ jobs:
   # because of how merge queues work: https://stackoverflow.com/a/78030618
   main:
     container:
-      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6f8e388fcd3b56c72a9305f108ae43dd07e3897e
+      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
     runs-on: [gke-runners-amd64]
     steps:
       # Compute the internal-PR boolean once so individual steps can reference
@@ -79,6 +79,10 @@ jobs:
         uses: ./.github/actions/feldera-gcs-cache
         with:
           # registry/src excluded — cargo regenerates it from registry/cache.
+          # postgresql_embedded's build script keeps the PostgreSQL archive in
+          # ~/.theseus/postgresql and downloads it from GitHub only if the file
+          # is missing. It uses $HOME, so this path is relative to ~, not to
+          # CARGO_HOME.
           path: |
             # Absolute paths: CARGO_HOME is /home/ubuntu/.cargo (feldera-dev image
             # env), while ~ expands to the runner's HOME (/github/home in container
@@ -86,6 +90,7 @@ jobs:
             /home/ubuntu/.cargo/registry/cache
             /home/ubuntu/.cargo/registry/index
             /home/ubuntu/.cargo/git/db
+            ~/.theseus/postgresql
           key: ci-pre-mergequeue-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ci-pre-mergequeue-cargo-${{ runner.os }}-${{ runner.arch }}-

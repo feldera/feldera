@@ -30,7 +30,7 @@ CREATE TABLE vendor (
 CREATE VIEW vendor_view
 WITH (
     'connectors' = '[{
-        "max_queued_bytes": 1000000,
+        "max_queued_size": "1M",
         "format": {
             "name": "json",
             "config": {
@@ -111,26 +111,36 @@ The following attributes are common to all connectors:
   to implement [automatic connector orchestration](/connectors/orchestration#automatic-connector-orchestration).
 
 * <a name="max_queued_records">`max_queued_records`</a> and <a
-  name="max_queued_bytes">`max_queued_bytes`</a> - The approximate
-  maximum number of records or bytes to keep in memory.
+  name="max_queued_bytes">`max_queued_size`</a> - The approximate
+  maximum number of records, or amount of data such as `"100Mi"`, to
+  keep in memory.
 
   For an input connector, these are maximum amounts that the endpoint
   will read into memory, before the endpoint pauses further reading
   until the pipeline has consumed some of the backlog.  We recommend
-  setting `max_queued_bytes` rather than `max_queued_records` to limit
-  memory consumption, since records can be any size.
+  setting `max_queued_size` rather than `max_queued_records` to limit
+  memory consumption, since records can be any size.  For a
+  [`distributed`](#distributed) connector, these limits apply to the
+  connector as a whole: each of the pipeline's hosts may queue its
+  share of them.
 
   For an output connector, `max_queued_records` is the maximum number
-  that the endpoint will hold in memory waiting for the output
-  endpoint to send them, before the circuit pauses execution until the
-  backlog subsides.  Output connectors do not yet honor `max_queued_bytes`.
+  that the endpoint will queue waiting for the output endpoint to
+  send them, before the circuit pauses execution until the
+  backlog subsides.  The circuit pauses only when the backlog is in
+  two or more batches, so one batch bigger than the limit, such as the
+  output of a large transaction, does not pause the circuit while the
+  connector writes it.  The connector can then queue up to two such
+  batches, the one that it is writing and the next one.  Output
+  connectors do not yet honor `max_queued_size`.
 
   These values are approximate: the pipeline pauses input or execution
   soon after they are exceeded, but not always instantly.
 
   By default, `max_queued_records` is 1,000,000.  If
-  `max_queued_bytes` is unspecified, then it defaults to `1000 *
-  max_queued_records`.
+  `max_queued_size` is unspecified, then it defaults to `1000 *
+  max_queued_records` bytes.  `max_queued_bytes`, a number of bytes, is a
+  deprecated alias of `max_queued_size`.
 
 * <a name="max_batch_size">`max_batch_size`</a> - Maximum number of records from this connector to process in a single batch.
 
@@ -173,10 +183,62 @@ The following attributes are common to all connectors:
   re-send it. Modifying the connector configuration causes a fresh
   snapshot to be replayed on the next start.
 
+  A multihost pipeline does not support `send_snapshot`, and fails to start
+  with an output connector that sets it.
+
 * <a name="soft_delete">`soft_delete`</a> – *(Input connectors only)* When `true`, the connector
   ingests deletions as insertions and reports the original polarity of each
   record in the `is_delete` metadata attribute. The default is `false`.
   See [Soft deletes](#soft-deletes).
+
+* <a name="distributed">`distributed`</a> – When `true`, in a multihost
+  pipeline, the connector's work is divided among the hosts.  In a
+  single-host pipeline, this setting has no effect.  The default is `false`.
+
+  For an input connector, the connector runs on every host and each host
+  reads a different part of its input.  When `false`, the connector runs on
+  one host, which reads all of its input.
+
+  A distributed input connector that feeds a table with
+  [`LATENESS`](/sql/streaming/#lateness-expressions) must synchronize
+  its hosts, so that a host that reads ahead of the others does not make
+  their input late.  Otherwise, the pipeline fails to start.  The Kafka
+  connector synchronizes its hosts with
+  [`synchronize_partitions`](/connectors/sources/kafka#synchronizing-partitions),
+  and the [Delta Lake](/connectors/sources/delta#distributed-connectors) and
+  [Iceberg](/connectors/sources/iceberg#distributed-connectors) connectors
+  with `timestamp_column`.  Synchronized input can be slower than input
+  that is not synchronized.
+
+  For an output connector, the connector runs on every host and each host
+  writes the part of the output on its own workers.  When `false`, the
+  connector runs on one host, which writes all of its output.
+
+  Only some connectors support this setting.  See
+  [Distributed connectors](#distributed-connectors).
+
+### Distributed connectors
+
+All connectors work in a multihost pipeline.  By default, a connector runs
+on one host.  The [`distributed`](#distributed) attribute divides the work
+of one connector among the hosts.  This table shows the connectors that
+support it:
+
+| Connector | Direction | Supports `distributed` | How the hosts divide the work |
+|-----------|-----------|------------------------|-------------------------------|
+| [Kafka](/connectors/sources/kafka#distributed-connectors) | Input | Yes | Each host reads a subset of the topic's partitions. |
+| [Delta Lake](/connectors/sources/delta#distributed-connectors) | Input | Yes, except in `cdc` mode | Each host reads a subset of the snapshot's data files. |
+| [Iceberg](/connectors/sources/iceberg#distributed-connectors) | Input | Yes | Each host reads a subset of the snapshot's data files. |
+| [Delta Lake](/connectors/sinks/delta#distributed-connectors) | Output | Only with `mode: append` and `update_mode: cdc` | Each host writes the files for the output on its own workers. One host commits them. |
+| [Kafka](/connectors/sinks/kafka#distributed-connectors) | Output | Only with an `index` and no `postprocessor` | Each host writes the output on its own workers, divided by the index key. |
+| [Null](/connectors/sinks/null) | Output | Yes | Each host discards the output on its own workers. |
+| All other input connectors | Input | No | The pipeline fails to start. |
+| All other output connectors | Output | No | The setting has no effect. The connector runs on one host and logs a warning. |
+
+Each connector's page shows its limits.  For example, a distributed input
+connector does not support `synchronize_partitions` (Kafka) or
+`timestamp_column` (Delta Lake, Iceberg).  The pipeline and its multihost
+coordinator must both support distributed connectors.
 
 ### Soft deletes
 
@@ -318,13 +380,13 @@ output buffer:
 
 * `enable_output_buffer` - Enable output buffer.
 
-* `max_output_buffer_time_millis` - Maximum time in milliseconds data is kept
-   in the output buffer.
+* `max_output_buffer_time` - Maximum time data is kept in the output
+   buffer, for example `"500ms"` or `"10s"`. Replaces the deprecated
+   `max_output_buffer_time_millis` (integer milliseconds).
 
    When not specified, data is kept in the buffer indefinitely until one of
    the other trigger conditions is satisfied.  When this option is
-   set the buffer will be flushed at most every
-   `max_output_buffer_time_millis` milliseconds.
+   set the buffer will be flushed at least that often.
 
    This configuration option requires the `enable_output_buffer` flag
    to be set.

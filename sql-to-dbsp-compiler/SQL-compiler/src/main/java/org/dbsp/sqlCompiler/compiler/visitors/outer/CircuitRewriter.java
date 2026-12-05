@@ -39,6 +39,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessRetai
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.DBSPDeclaration;
@@ -50,10 +51,10 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPInputMapWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainKeysOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainValuesOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPInternOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLagOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLagWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinOperator;
@@ -66,6 +67,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceLazyMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceMultisetOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamAggregateOperator;
@@ -177,18 +179,23 @@ public class CircuitRewriter extends CircuitCloneVisitor {
         DBSPClosureExpression timestamp = this.transform(operator.timestamp).to(DBSPClosureExpression.class);
         DBSPClosureExpression lub = this.transform(operator.lub).to(DBSPClosureExpression.class);
         DBSPClosureExpression filter = this.transform(operator.filter).to(DBSPClosureExpression.class);
+        DBSPClosureExpression keyFilter = this.transform(operator.keyFilter).to(DBSPClosureExpression.class);
         DBSPClosureExpression error = this.transform(operator.error).to(DBSPClosureExpression.class);
+        DBSPClosureExpression keyError = this.transform(operator.keyError).to(DBSPClosureExpression.class);
         if (!originalRowType.sameType(operator.originalRowType) ||
             !outputType.sameType(operator.outputType(0)) ||
             initializer != operator.initializer ||
             timestamp != operator.timestamp ||
             lub != operator.lub ||
             filter != operator.filter ||
-            error != operator.error) {
+            keyFilter != operator.keyFilter ||
+            error != operator.error ||
+            keyError != operator.keyError) {
             result = new DBSPInputMapWithWaterlineOperator(
                     operator.getRelNode(), operator.sourceName, operator.keyFields,
                     outputType, originalRowType, operator.metadata,
-                    operator.tableName, operator.kind, initializer, timestamp, lub, filter, error);
+                    operator.tableName, operator.kind, initializer, timestamp, lub,
+                    filter, keyFilter, error, keyError);
         }
         this.map(operator, result, true);
     }
@@ -216,6 +223,21 @@ public class CircuitRewriter extends CircuitCloneVisitor {
         if (!originalRowType.sameType(operator.originalRowType)
                 || !outputType.sameType(operator.outputType)) {
             result = new DBSPSourceMapOperator(operator.getRelNode(), operator.sourceName,
+                    operator.keyFields, outputType.to(DBSPTypeIndexedZSet.class), originalRowType,
+                    operator.metadata, operator.getTableName(), operator.kind, operator.comment)
+                    .copyAnnotations(operator);
+        }
+        this.map(operator, result);
+    }
+
+    @Override
+    public void postorder(DBSPSourceLazyMapOperator operator) {
+        DBSPTypeStruct originalRowType = this.transform(operator.originalRowType).to(DBSPTypeStruct.class);
+        DBSPType outputType = this.transform(operator.outputType);
+        DBSPSimpleOperator result = operator;
+        if (!originalRowType.sameType(operator.originalRowType)
+                || !outputType.sameType(operator.outputType)) {
+            result = new DBSPSourceLazyMapOperator(operator.getRelNode(), operator.sourceName,
                     operator.keyFields, outputType.to(DBSPTypeIndexedZSet.class), originalRowType,
                     operator.metadata, operator.getTableName(), operator.kind, operator.comment)
                     .copyAnnotations(operator);
@@ -261,7 +283,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
         if (!input.equals(operator.input()) ||
             !chain.equals(operator.chain)) {
             result = new DBSPChainOperator(operator.getRelNode(),
-                    chain, operator.isMultiset, input)
+                    chain, input)
                     .copyAnnotations(operator);
         }
         this.map(operator.outputPort(), result.outputPort());
@@ -304,7 +326,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || !input.equals(operator.input())) {
             result = new DBSPIndexedTopKOperator(operator.getRelNode(),
                     operator.numbering, function, limit, equalityComparator,
-                    outputProducer, operator.isMultiset, input)
+                    outputProducer, input)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -393,6 +415,26 @@ public class CircuitRewriter extends CircuitCloneVisitor {
     }
 
     @Override
+    public void postorder(DBSPChainAggregateKernelOperator operator) {
+        DBSPType outputType = this.transform(operator.outputType);
+        DBSPExpression function = this.transform(operator.getFunction());
+        DBSPExpression init = this.transform(operator.init);
+        OutputPort delta = this.mapped(operator.left());
+        OutputPort previous = this.mapped(operator.right());
+        DBSPSimpleOperator result = operator;
+        if (!outputType.sameType(operator.outputType)
+                || !DBSPExpression.same(function, operator.function)
+                || !DBSPExpression.same(init, operator.init)
+                || !delta.equals(operator.left())
+                || !previous.equals(operator.right())) {
+            result = new DBSPChainAggregateKernelOperator(operator.getRelNode(), init.to(DBSPClosureExpression.class),
+                    function.to(DBSPClosureExpression.class), outputType, delta, previous)
+                    .copyAnnotations(operator);
+        }
+        this.map(operator, result);
+    }
+
+    @Override
     public void postorder(DBSPFlatMapOperator operator) {
         DBSPType resultType = this.transform(operator.outputType);
         OutputPort input = this.mapped(operator.input());
@@ -420,7 +462,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || function != operator.getFunction()) {
             result = new DBSPFlatMapIndexOperator(
                     operator.getRelNode(), function,
-                    resultType.to(DBSPTypeIndexedZSet.class), operator.isMultiset, input)
+                    resultType.to(DBSPTypeIndexedZSet.class), input)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -443,16 +485,6 @@ public class CircuitRewriter extends CircuitCloneVisitor {
             result = new DBSPAggregateOperator(operator.getRelNode(),
                     outputType.to(DBSPTypeIndexedZSet.class), (DBSPAggregator) function, aggregate, input)
                     .copyAnnotations(operator);
-        }
-        this.map(operator, result);
-    }
-
-    @Override
-    public void postorder(DBSPInternOperator operator) {
-        OutputPort input = this.mapped(operator.input());
-        DBSPSimpleOperator result = operator;
-        if (!input.equals(operator.input())) {
-            result = new DBSPInternOperator(input);
         }
         this.map(operator, result);
     }
@@ -506,7 +538,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
         DBSPExpression value = this.transform(operator.getFunction());
         DBSPSimpleOperator result = operator;
         if (value != operator.getFunction()) {
-            result = new DBSPConstantOperator(operator.getRelNode(), value, operator.isMultiset)
+            result = new DBSPConstantOperator(operator.getRelNode(), value)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -527,8 +559,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || function != operator.function
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPJoinOperator(operator.getRelNode(),
-                    outputType.to(DBSPTypeZSet.class), function, operator.isMultiset,
-                    sources.get(0), sources.get(1), operator.balanced)
+                    outputType.to(DBSPTypeZSet.class), function, sources.get(0), sources.get(1), operator.balanced)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -545,7 +576,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPStarJoinOperator(operator.getRelNode(),
                     outputType.to(DBSPTypeZSet.class), function.to(DBSPClosureExpression.class),
-                    operator.isMultiset, sources)
+                    sources)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -562,7 +593,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPStarJoinIndexOperator(operator.getRelNode(),
                     outputType.to(DBSPTypeIndexedZSet.class), function.to(DBSPClosureExpression.class),
-                    operator.isMultiset, sources)
+                    sources)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -581,7 +612,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPStarJoinFilterMapOperator(operator.getRelNode(),
                     outputType.to(DBSPTypeZSet.class), function.to(DBSPClosureExpression.class),
-                    filter, map, operator.isMultiset, sources)
+                    filter, map, sources)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -597,8 +628,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || function != operator.function
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPLeftJoinOperator(operator.getRelNode(),
-                    outputType.to(DBSPTypeZSet.class), function, operator.isMultiset,
-                    sources.get(0), sources.get(1), operator.balanced)
+                    outputType.to(DBSPTypeZSet.class), function, sources.get(0), sources.get(1), operator.balanced)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -614,8 +644,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || function != operator.function
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPLeftJoinIndexOperator(operator.getRelNode(),
-                    outputType.to(DBSPTypeIndexedZSet.class), function, operator.isMultiset,
-                    sources.get(0), sources.get(1), operator.balanced)
+                    outputType.to(DBSPTypeIndexedZSet.class), function, sources.get(0), sources.get(1), operator.balanced)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -633,8 +662,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || function != operator.function
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPLeftJoinFilterMapOperator(operator.getRelNode(),
-                    outputType.to(DBSPTypeZSet.class), function, filter, map, operator.isMultiset,
-                    sources.get(0), sources.get(1), operator.balanced)
+                    outputType.to(DBSPTypeZSet.class), function, filter, map, sources.get(0), sources.get(1), operator.balanced)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -658,7 +686,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
             result = new DBSPConcreteAsofJoinOperator(operator.getRelNode(),
                     outputType.to(DBSPTypeZSet.class), function,
                     leftTimestamp, rightTimestamp, comparator,
-                    operator.isMultiset, operator.isLeft,
+                    operator.isLeft,
                     sources.get(0), sources.get(1))
                     .copyAnnotations(operator);
         }
@@ -679,7 +707,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
             result = new DBSPAsofJoinOperator(operator.getRelNode(),
                     outputType.to(DBSPTypeZSet.class), function,
                     operator.leftTimestampIndex, operator.rightTimestampIndex, comparator,
-                    operator.isMultiset, operator.isLeft,
+                    operator.isLeft,
                     sources.get(0), sources.get(1))
                     .copyAnnotations(operator);
         }
@@ -772,7 +800,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || function != operator.function
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPStreamJoinOperator(operator.getRelNode(), outputType.to(DBSPTypeZSet.class),
-                    function, operator.isMultiset, sources.get(0), sources.get(1), operator.balanced)
+                    function, sources.get(0), sources.get(1), operator.balanced)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -792,7 +820,7 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                 || map != operator.map
                 || Linq.different(sources, operator.inputs)) {
             result = new DBSPJoinFilterMapOperator(operator.getRelNode(), outputType.to(DBSPTypeZSet.class),
-                    function, filter, map, operator.isMultiset, sources.get(0), sources.get(1), operator.balanced)
+                    function, filter, map, sources.get(0), sources.get(1), operator.balanced)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -830,6 +858,31 @@ public class CircuitRewriter extends CircuitCloneVisitor {
             result = new DBSPLagOperator(operator.getRelNode(), operator.offset,
                     projection, function, comparator,
                     type.to(DBSPTypeIndexedZSet.class), input)
+                    .copyAnnotations(operator);
+        }
+        this.map(operator, result);
+    }
+
+    @Override
+    public void postorder(DBSPLagWithWaterlineOperator operator) {
+        DBSPType type = this.transform(operator.getType());
+        OutputPort data = this.mapped(operator.left());
+        OutputPort waterline = this.mapped(operator.right());
+        DBSPExpression function = this.transform(operator.getFunction());
+        DBSPExpression comparator = this.transform(operator.comparator);
+        DBSPExpression projection = this.transform(operator.projection);
+        DBSPExpression aboveWaterline = this.transform(operator.aboveWaterline);
+        DBSPSimpleOperator result = operator;
+        if (!type.sameType(operator.getType())
+                || !data.equals(operator.left())
+                || !waterline.equals(operator.right())
+                || projection != operator.projection
+                || function != operator.getFunction()
+                || comparator != operator.comparator
+                || aboveWaterline != operator.aboveWaterline) {
+            result = new DBSPLagWithWaterlineOperator(operator.getRelNode(), operator.offset,
+                    projection, function, comparator, aboveWaterline.to(DBSPClosureExpression.class),
+                    type.to(DBSPTypeIndexedZSet.class), data, waterline)
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
@@ -987,7 +1040,18 @@ public class CircuitRewriter extends CircuitCloneVisitor {
     }
 
     @Override
+    public void drop() {
+        super.drop();
+        this.transform.drop();
+    }
+
+    @Override
     public String toString() {
         return super.toString() + "-" + this.transform;
+    }
+
+    @Override
+    public String getName() {
+        return this.transform.getName();
     }
 }

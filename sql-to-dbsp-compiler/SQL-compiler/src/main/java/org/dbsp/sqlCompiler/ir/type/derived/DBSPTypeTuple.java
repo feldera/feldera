@@ -160,10 +160,14 @@ public class DBSPTypeTuple extends DBSPTypeTupleBase {
         if (tuple.size() != this.size())
             return super.caster(to, safe);  // throw
         DBSPVariablePath var = this.ref().var();
+        DBSPExpression source = var.deref();
+        if (this.mayBeNull)
+            // The fields are read only when the tuple is not NULL
+            source = source.neverFailsUnwrap(CalciteObject.EMPTY);
         DBSPExpression[] casts = new DBSPExpression[this.tupFields.length];
         for (int i = 0; i < this.tupFields.length; i++) {
             casts[i] = this.tupFields[i].caster(tuple.tupFields[i], safe);
-            casts[i] = casts[i].call(var.deepCopy().deref().field(i).borrow());
+            casts[i] = casts[i].call(source.deepCopy().field(i).borrow());
         }
         DBSPExpression result = new DBSPTupleExpression(to.mayBeNull, casts);
         if (this.mayBeNull) {

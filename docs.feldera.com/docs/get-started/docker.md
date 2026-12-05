@@ -92,6 +92,20 @@ under the prefix, which is the only path a proxy forwarding `<base path>/*`
 can reach. Point a proxied health check at `<base path>/healthz`; no extra
 proxy rule is needed.
 
+## Request body limit
+
+The API server accepts JSON request bodies of up to 64 MiB. When you create or
+update a pipeline, the body holds its name, description, tags, SQL program, Rust
+UDF code, and runtime, program and deployment configuration. A larger body gets
+`413 Payload Too Large`. Set `FELDERA_MAX_JSON_BODY_BYTES` (or the
+`--max-json-body-bytes` flag) to change the limit, in bytes. For example, to
+raise it to 256 MiB:
+
+```
+docker run -p 8080:8080 -e FELDERA_MAX_JSON_BODY_BYTES=268435456 \
+  images.feldera.com/feldera/pipeline-manager:latest
+```
+
 ## Installing Docker
 
 If you don't already have Docker or Docker Compose installed, follow one of these steps first:

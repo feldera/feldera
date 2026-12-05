@@ -256,7 +256,9 @@ impl RootCircuit {
         extract_ts: Box<dyn Fn(&DynData, &DynData, &mut DynData)>,
         least_upper_bound: LeastUpperBoundFunc<DynData>,
         filter_func: Box<dyn Fn(&DynData, &DynData, &DynData) -> bool>,
+        key_filter_func: Box<dyn Fn(&DynData, &DynData) -> bool>,
         report_func: Box<dyn Fn(&DynData, &DynData, &DynData, ZWeight, &mut DynData)>,
+        report_key_func: Box<dyn Fn(&DynData, &DynData, ZWeight, &mut DynData)>,
     ) -> (
         IndexedZSetStream<DynData, DynData>,
         Stream<RootCircuit, OrdZSet<DynData>>,
@@ -271,7 +273,9 @@ impl RootCircuit {
             extract_ts,
             least_upper_bound,
             filter_func,
+            key_filter_func,
             report_func,
+            report_key_func,
         )
     }
 }
@@ -480,7 +484,9 @@ impl RootCircuit {
         extract_ts: Box<dyn Fn(&B::Key, &B::Val, &mut W)>,
         least_upper_bound: LeastUpperBoundFunc<W>,
         filter_func: Box<dyn Fn(&W, &B::Key, &B::Val) -> bool>,
+        key_filter_func: Box<dyn Fn(&W, &B::Key) -> bool>,
         report_func: Box<dyn Fn(&W, &B::Key, &B::Val, ZWeight, &mut E)>,
+        report_key_func: Box<dyn Fn(&W, &B::Key, ZWeight, &mut E)>,
     ) -> (
         Stream<Self, B>,
         Stream<Self, OrdZSet<E>>,
@@ -519,7 +525,9 @@ impl RootCircuit {
             extract_ts,
             least_upper_bound,
             filter_func,
+            key_filter_func,
             report_func,
+            report_key_func,
         )
     }
 
@@ -625,7 +633,9 @@ impl RootCircuit {
         extract_ts: Box<dyn Fn(&K, &V, &mut W)>,
         least_upper_bound: LeastUpperBoundFunc<W>,
         filter_func: Box<dyn Fn(&W, &K, &V) -> bool>,
+        key_filter_func: Box<dyn Fn(&W, &K) -> bool>,
         report_func: Box<dyn Fn(&W, &K, &V, ZWeight, &mut E)>,
+        report_key_func: Box<dyn Fn(&W, &K, ZWeight, &mut E)>,
     ) -> (
         IndexedZSetStream<K, V>,
         Stream<RootCircuit, OrdZSet<E>>,
@@ -662,7 +672,9 @@ impl RootCircuit {
                 extract_ts,
                 least_upper_bound,
                 filter_func,
+                key_filter_func,
                 report_func,
+                report_key_func,
             );
 
             (upsert, errors, waterline, zset_handle)
@@ -952,7 +964,7 @@ impl<K: DataTrait + ?Sized, V: DataTrait + ?Sized> Clone for UpsertHandle<K, V> 
 }
 
 impl<K: DataTrait + ?Sized, V: DataTrait + ?Sized> UpsertHandle<K, V> {
-    fn new(
+    pub(crate) fn new(
         pair_factory: &'static dyn Factory<DynPair<K, V>>,
         pairs_factory: &'static dyn Factory<DynPairs<K, V>>,
         input_handle: InputHandle<Vec<Box<DynPairs<K, V>>>>,
@@ -1187,8 +1199,8 @@ mod test {
                 let mut cursor = batch.inner().cursor();
                 let mut result = <DynOrdZSet<DynData> as DynBatch>::Builder::with_capacity(
                     &BatchReaderFactories::new::<u64, (), ZWeight>(),
-                    batch.len(),
-                    batch.len(),
+                    batch.len_upper_bound(),
+                    batch.len_upper_bound(),
                 );
 
                 while cursor.key_valid() {
@@ -1773,6 +1785,57 @@ mod test {
         dbsp.kill().unwrap();
     }
 
+    /// Like `map_reinsert_within_step_accumulate_output`, for InputUpsertWithWaterline.
+    #[test]
+    fn map_with_waterline_reinsert_within_step() {
+        let (mut dbsp, (input_handle, output_handle)) = Runtime::init_circuit(1, |circuit| {
+            let (stream, _errors, _waterline, handle) = circuit
+                .add_input_map_with_waterline::<u64, u64, i64, u64, String, _, _, _, _, _, _, _, _>(
+                    |v, u| *v = ((*v as i64) + u) as u64,
+                    || 0u64,
+                    |_k, v| *v,
+                    |wl1, wl2| max(*wl1, *wl2),
+                    |_wl, _k, _v| true,
+                    |_wl, _k| true,
+                    |_wl, k, v, _w| format!("key: {k}, value: {v}"),
+                    |_wl, k, _w| format!("key: {k}"),
+                );
+            Ok((handle, stream.accumulate_output()))
+        })
+        .unwrap();
+
+        let initial_batch = vec![Tup2(1, Update::Insert(10)), Tup2(2, Update::Insert(20))];
+        input_handle
+            .stage(vec![VecDeque::from(initial_batch)])
+            .flush();
+        dbsp.transaction().unwrap();
+        assert_eq!(
+            output_handle.concat().consolidate(),
+            indexed_zset! { 1 => {10 => 1}, 2 => {20 => 1} }
+        );
+
+        // The first vector deletes the keys, the second one reinserts them.
+        let delete_batch = vec![Tup2(1, Update::Delete), Tup2(2, Update::Delete)];
+        input_handle
+            .stage(vec![VecDeque::from(delete_batch)])
+            .flush();
+        let reinsert_batch = vec![
+            Tup2(1, Update::Insert(10)),
+            Tup2(2, Update::Insert(20)),
+            Tup2(3, Update::Insert(30)),
+        ];
+        input_handle
+            .stage(vec![VecDeque::from(reinsert_batch)])
+            .flush();
+        dbsp.transaction().unwrap();
+        assert_eq!(
+            output_handle.concat().consolidate(),
+            indexed_zset! { 3 => {30 => 1} }
+        );
+
+        dbsp.kill().unwrap();
+    }
+
     /// Split `items` into `k` contiguous non-empty segments (`k` in 1..=min(3, n)).
     fn partition_into_k_contiguous_batches<T: Clone>(
         items: Vec<T>,
@@ -1920,13 +1983,15 @@ mod test {
         OutputHandle<OrdZSet<String>>,
     ) {
         let (stream, errors, waterline, input_handle) = circuit
-            .add_input_map_with_waterline::<u64, u64, i64, u64, String, _, _, _, _, _, _>(
+            .add_input_map_with_waterline::<u64, u64, i64, u64, String, _, _, _, _, _, _, _, _>(
                 |v, u| *v = ((*v as i64) + u) as u64,
                 || 0u64,
                 |_k, v| *v,
                 |wl1, wl2| max(*wl1, *wl2),
                 |wl, _k, v| *v >= *wl,
+                |_wl, _k| true,
                 |wl, k, v, w| format!("waterline: {wl}, key: {k}, value: {v}, weight: {w}"),
+                |wl, k, w| format!("waterline: {wl}, key: {k}, weight: {w}"),
             );
 
         let output_handle = stream.output();
@@ -2048,13 +2113,15 @@ mod test {
         OutputHandle<OrdZSet<String>>,
     ) {
         let (stream, errors, waterline, input_handle) = circuit
-            .add_input_map_with_waterline::<u64, u64, i64, u64, String, _, _, _, _, _, _>(
+            .add_input_map_with_waterline::<u64, u64, i64, u64, String, _, _, _, _, _, _, _, _>(
                 |v, u| *v = ((*v as i64) + u) as u64,
                 || 0u64,
                 |k, _v| *k,
                 |wl1, wl2| max(*wl1, *wl2),
                 |wl, k, _v| *k >= *wl,
+                |wl, k| *k >= *wl,
                 |wl, k, v, w| format!("waterline: {wl}, key: {k}, value: {v}, weight: {w}"),
+                |wl, k, w| format!("waterline: {wl}, key: {k}, weight: {w}"),
             );
 
         stream.integrate_trace_retain_keys(&waterline, |key, wl| *key >= *wl);
@@ -2122,6 +2189,7 @@ mod test {
                 Tup2(4, Update::Insert(5)), // ok
             ], // waterline: 4
             vec![
+                Tup2(1, Update::Update(1)), // rejected
                 Tup2(3, Update::Delete),    // rejected
                 Tup2(5, Update::Insert(6)), // ok
                 Tup2(5, Update::Delete),    // ok
@@ -2144,12 +2212,19 @@ mod test {
             ),
             (
                 indexed_zset! { 3 => {1 => -1, 4 => 1}, 4 => {5 => 1} },
-                zset! {"waterline: 3, key: 1, value: 1, weight: -1".to_string() => 1, "waterline: 3, key: 2, value: 2, weight: 1".to_string() => 1},
+                zset! {
+                    "waterline: 3, key: 1, value: 1, weight: 1".to_string() => 1,
+                    "waterline: 3, key: 1, weight: -1".to_string() => 1,
+                    "waterline: 3, key: 2, value: 2, weight: 1".to_string() => 1,
+                },
                 4,
             ),
             (
                 indexed_zset! {},
-                zset! {"waterline: 4, key: 3, value: 4, weight: -1".to_string() => 1},
+                zset! {
+                    "waterline: 4, key: 1, weight: 1".to_string() => 1,
+                    "waterline: 4, key: 3, weight: -1".to_string() => 1,
+                },
                 4,
             ),
             (
@@ -2167,6 +2242,62 @@ mod test {
             input_map_with_waterline_gc_updates1,
             output_map_with_waterline_gc_updates1,
         );
+    }
+
+    /// Waterlines over both the key and the value.  The updates of a late key are
+    /// rejected without reading its stored value; a late stored value of a live key
+    /// blocks the updates of this key.
+    #[test]
+    fn map_with_waterline_key_and_value_test() {
+        let (mut dbsp, (mut input_handle, output_handle, errors_handle)) =
+            Runtime::init_circuit(4, |circuit| {
+                let (stream, errors, _waterline, handle) = circuit
+                    .add_input_map_with_waterline::<u64, u64, i64, u64, String, _, _, _, _, _, _, _, _>(
+                        |v, u| *v = ((*v as i64) + u) as u64,
+                        || 0u64,
+                        |k, _v| *k,
+                        |wl1, wl2| max(*wl1, *wl2),
+                        |wl, k, v| *k >= *wl && *v >= *wl,
+                        |wl, k| *k >= *wl,
+                        |wl, k, v, w| format!("waterline: {wl}, key: {k}, value: {v}, weight: {w}"),
+                        |wl, k, w| format!("waterline: {wl}, key: {k}, weight: {w}"),
+                    );
+                Ok((handle, stream.output(), errors.output()))
+            })
+            .unwrap();
+
+        input_handle.append(&mut vec![
+            Tup2(10, Update::Insert(10)),
+            Tup2(20, Update::Insert(5)),
+        ]);
+        dbsp.transaction().unwrap();
+        assert_eq!(
+            output_handle.consolidate(),
+            indexed_zset! { 10 => {10 => 1}, 20 => {5 => 1} }
+        );
+        assert!(errors_handle.consolidate().is_empty());
+
+        // The waterline is 20.
+        input_handle.append(&mut vec![
+            Tup2(10, Update::Insert(11)), // rejected: late key
+            Tup2(20, Update::Insert(25)), // rejected: late stored value
+            Tup2(20, Update::Delete),     // rejected: late stored value
+            Tup2(30, Update::Insert(30)), // ok
+        ]);
+        dbsp.transaction().unwrap();
+        assert_eq!(
+            output_handle.consolidate(),
+            indexed_zset! { 30 => {30 => 1} }
+        );
+        assert_eq!(
+            errors_handle.consolidate(),
+            zset! {
+                "waterline: 20, key: 10, value: 11, weight: 1".to_string() => 1,
+                "waterline: 20, key: 20, value: 5, weight: -1".to_string() => 1,
+            }
+        );
+
+        dbsp.kill().unwrap();
     }
 
     // Streams built from an `UpsertHandle` are marked sharded, so this join
@@ -2206,10 +2337,10 @@ mod test {
 
         let output = output_handle.concat().consolidate();
         assert_eq!(
-            output.len(),
+            output.len_upper_bound(),
             KEYS as usize,
             "join with {workers} workers lost {} of {KEYS} keys",
-            KEYS as usize - output.len(),
+            KEYS as usize - output.len_upper_bound(),
         );
 
         dbsp.kill().unwrap();

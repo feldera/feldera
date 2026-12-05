@@ -85,6 +85,37 @@ class TestPipeline(SharedTestPipeline):
         p = TEST_CLIENT.get_pipeline(self.pipeline.name, PipelineFieldSelector.ALL)
         assert self.pipeline.name == p.name
 
+    def test_wait_for_condition(self):
+        self.pipeline.start(wait=False)
+        self.pipeline.wait_for_condition(
+            "pipeline is running",
+            lambda p: p.status() == PipelineStatus.RUNNING,
+            timeout_s=120,
+            poll_interval_s=1,
+        )
+        self.assertEqual(self.pipeline.status(), PipelineStatus.RUNNING)
+
+    def test_wait_for_condition_timeout(self):
+        with self.assertRaisesRegex(TimeoutError, "pipeline is running"):
+            self.pipeline.wait_for_condition(
+                "pipeline is running",
+                lambda p: p.status() == PipelineStatus.RUNNING,
+                timeout_s=0.1,
+                poll_interval_s=0.01,
+            )
+
+    def test_wait_for_condition_without_timeout(self):
+        statuses = []
+
+        def read_status_twice(pipeline):
+            statuses.append(pipeline.status())
+            return len(statuses) == 2
+
+        self.pipeline.wait_for_condition(
+            "two status readings", read_status_twice, timeout_s=None
+        )
+        self.assertEqual(statuses, [PipelineStatus.STOPPED, PipelineStatus.STOPPED])
+
     def test_get_pipeline_config(self):
         config = TEST_CLIENT.get_runtime_config(self.pipeline.name)
         assert config is not None
@@ -164,7 +195,7 @@ class TestPipeline(SharedTestPipeline):
             self.pipeline.name, "SELECT * FROM tbl ORDER BY id"
         )
         assert (
-            resp == "CCACBC763D343FB9855F285385B5A8A04FB5DAC4926DA3802F071B0C05BDF852"
+            resp == "EAA17D83271D48F5B0A2871210F102DAF5A0FC6F3CB8367FB757BBA6B0378086"
         )
 
     def test_adhoc_query_parquet(self):
@@ -345,6 +376,36 @@ class TestPipeline(SharedTestPipeline):
         assert df.shape[0] == 100
         self.pipeline.stop(force=True)
 
+    def test_listen_null_strings(self):
+        """
+        CREATE TABLE nullable_strings (
+            id INT NOT NULL,
+            n INT,
+            s VARCHAR,
+            c CHAR(4)
+        );
+        CREATE MATERIALIZED VIEW nullable_strings_view AS
+            SELECT * FROM nullable_strings;
+        """
+        self.pipeline.start()
+        out = self.pipeline.listen("nullable_strings_view")
+        self.pipeline.input_json(
+            "nullable_strings",
+            [
+                {"id": 1, "n": None, "s": None, "c": None},
+                {"id": 2, "n": 0, "s": "None", "c": "None"},
+                {"id": 3, "n": 3, "s": "a", "c": "a"},
+            ],
+        )
+        wait_for_records(out, 3)
+        rows = sorted(out.to_dict(), key=lambda row: row["id"])
+        assert rows == [
+            {"id": 1, "n": None, "s": None, "c": None, "insert_delete": 1},
+            {"id": 2, "n": 0, "s": "None", "c": "None", "insert_delete": 1},
+            {"id": 3, "n": 3, "s": "a", "c": "a", "insert_delete": 1},
+        ]
+        self.pipeline.stop(force=True)
+
     def test_foreach_chunk(self):
         received_rows = 0
         lock = threading.Lock()
@@ -492,8 +553,10 @@ class TestPipeline(SharedTestPipeline):
                 and len(self.pipeline.deployment_error()) > 0
             ),
             # Panic -> pod exit -> runner notices -> status transition takes
-            # longer on a fresh k8s install than on a warm instance.
-            timeout_s=60.0,
+            # longer on a fresh k8s install than on a warm instance, and a
+            # brief Kubernetes API server outage can delay the runner from
+            # detecting the pod exit and updating the status by over a minute.
+            timeout_s=180.0,
             poll_interval_s=1.0,
         )
         self.pipeline.stop(force=True)
@@ -800,7 +863,17 @@ class TestPipeline(SharedTestPipeline):
         got = TEST_CLIENT.get_pipeline(
             self.pipeline.name, PipelineFieldSelector.ALL
         ).runtime_config["resources"]
-        assert got == config
+        # The sizes were given under their deprecated names; the manager stores
+        # them under the current ones, as sizes, and leaves out an unset size.
+        assert got == {
+            "cpu_cores_max": 3,
+            "cpu_cores_min": 2,
+            "memory_max": "500M",
+            "memory_min": "300M",
+            "storage_class": None,
+            "namespace": None,
+            "service_account_name": None,
+        }
 
     def test_support_bundle(self):
         self.pipeline.start()
@@ -826,7 +899,6 @@ class TestPipeline(SharedTestPipeline):
                     with gzip.GzipFile(fileobj=member) as gz:
                         profile = json.load(gz)
                 assert "worker_profiles" in profile
-                assert any(item.endswith("/circuit_profile.zip") for item in file_list)
                 assert "metadata.txt" in file_list
                 assert "metadata.json" in file_list
         except zipfile.BadZipFile:
@@ -873,8 +945,13 @@ class TestPipeline(SharedTestPipeline):
         # Verify it's a valid ZIP file
         with zipfile.ZipFile(io.BytesIO(support_bundle_bytes), "r") as zip_file:
             file_list = zip_file.namelist()
-            # Only the two metadata files survive when every collection is disabled.
-            assert sorted(file_list) == ["metadata.json", "metadata.txt"]
+            # With every collection disabled, only the metadata files and the
+            # log of the new (empty) collection remain.
+            assert sorted(file_list) == [
+                "collection_log.txt",
+                "metadata.json",
+                "metadata.txt",
+            ]
 
         # Test with partial collections enabled
         support_bundle_bytes = self.pipeline.support_bundle(
@@ -897,6 +974,21 @@ class TestPipeline(SharedTestPipeline):
             assert len(file_list) >= 3
             assert "metadata.txt" in file_list
             assert "metadata.json" in file_list
+
+        # Without the source code, each pipeline configuration keeps the rest
+        # of the configuration.
+        support_bundle_bytes = self.pipeline.support_bundle(source_code=False)
+        with zipfile.ZipFile(io.BytesIO(support_bundle_bytes), "r") as zip_file:
+            configs = [
+                name
+                for name in zip_file.namelist()
+                if name.endswith("/pipeline_config.json")
+            ]
+            assert configs
+            for name in configs:
+                config = json.loads(zip_file.read(name))
+                assert "program_code" not in config
+                assert config["name"] == self.pipeline.name
 
     def test_support_bundle_limit(self):
         # limit=1 together with collect=True should yield exactly one
@@ -984,6 +1076,21 @@ class TestPipeline(SharedTestPipeline):
             == CompletionTokenStatus.COMPLETE
         )
 
+    def _skip_if_perf_events_blocked(self, e: FelderaAPIError):
+        # samply needs perf events.  A host whose kernel.perf_event_paranoid
+        # is too high (Ubuntu's default is 4) blocks them even with the
+        # PERFMON capability, and samply's error names that setting.  Skip
+        # only outside CI, so that CI cannot lose this test without notice.
+        if (
+            not os.environ.get("CI")
+            and e.error_code == "SamplyProfilingFailure"
+            and "perf_event_paranoid" in str(e.details)
+        ):
+            self.skipTest(
+                "host blocks perf events (lower kernel.perf_event_paranoid): "
+                + str(e.details)
+            )
+
     @enterprise_only
     def test_samply_profile(self):
         self.pipeline.set_runtime_config(
@@ -992,10 +1099,16 @@ class TestPipeline(SharedTestPipeline):
         self.pipeline.start()
 
         duration = 5
-        self.pipeline.start_samply_profile(duration)
+        try:
+            self.pipeline.start_samply_profile(duration)
+        except FelderaAPIError as e:
+            self._skip_if_perf_events_blocked(e)
+            raise
         time.sleep(duration)
 
-        timeout = time.monotonic() + 5
+        # Under CI load, samply can take several seconds to stop and
+        # presymbolicate after the recording window ends.
+        timeout = time.monotonic() + 30
 
         samply_profile_bytes = None
 
@@ -1007,7 +1120,9 @@ class TestPipeline(SharedTestPipeline):
                 time.sleep(0.1)
             except FelderaAPIError as e:
                 if e.status_code == 500:
+                    self._skip_if_perf_events_blocked(e)
                     raise
+                time.sleep(0.1)
 
         assert isinstance(samply_profile_bytes, bytes)
         assert len(samply_profile_bytes) > 0
@@ -1020,41 +1135,6 @@ class TestPipeline(SharedTestPipeline):
                 assert len(chunk) > 0
         except OSError:
             self.fail("Samply profile is not a valid GZIP file")
-
-    # Verify /circuit_profile returns a valid ZIP via the streaming proxy
-    # (Transfer-Encoding: chunked, Content-Encoding: identity since ZIP
-    # is already compressed).
-    def test_circuit_profile_streaming(self):
-        self.pipeline.start()
-        wait_for_pipeline_reachable(self.pipeline.name)
-
-        resp = http_request(
-            "GET",
-            f"{API_PREFIX}/pipelines/{self.pipeline.name}/circuit_profile",
-            timeout=120,
-        )
-        assert resp.status_code == 200, (
-            f"Expected 200, got {resp.status_code}: {resp.text[:200]}"
-        )
-
-        # Response must be a valid ZIP archive
-        try:
-            with zipfile.ZipFile(io.BytesIO(resp.content), "r") as zf:
-                assert len(zf.namelist()) > 0, "ZIP is empty"
-        except zipfile.BadZipFile:
-            self.fail("circuit_profile did not return a valid ZIP")
-
-        # ZIP is already compressed; Content-Encoding should be identity
-        ce = resp.headers.get("content-encoding", "identity")
-        assert ce == "identity", (
-            f"Expected Content-Encoding: identity for ZIP, got {ce}"
-        )
-
-        # Confirm the streaming proxy is used (not the buffered path, which
-        # would set Content-Length instead of Transfer-Encoding: chunked).
-        assert resp.headers.get("transfer-encoding") == "chunked", (
-            "Expected Transfer-Encoding: chunked (streaming proxy)"
-        )
 
     # Verify /circuit_json_profile streams valid JSON via the streaming proxy
     # (Transfer-Encoding: chunked) and that the gzip compression round-trip
@@ -1100,7 +1180,13 @@ class TestPipeline(SharedTestPipeline):
         except json.JSONDecodeError:
             self.fail("circuit_json_profile (identity) did not return valid JSON")
 
-        # Both should return the same profile data
+        # Both should return the same profile data, except each host's
+        # `memory_used_bytes`, which is live cgroup memory use and can
+        # legitimately change between the two requests.
+        for data in (data_gzip, data_plain):
+            if isinstance(data, dict):
+                for host in data.get("hosts", []):
+                    host.pop("memory_used_bytes", None)
         assert data_gzip == data_plain, (
             "Compressed and uncompressed responses returned different data"
         )

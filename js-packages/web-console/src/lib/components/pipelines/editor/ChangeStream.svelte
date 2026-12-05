@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  import type { XgressEntry } from '$lib/services/pipelineManager'
+  import type { XgressEntry } from '#lib/services/pipelineManager.ts'
   export type Row =
     | { relationName: string; columns: Field[] }
     | XgressEntry
@@ -12,18 +12,19 @@
 </script>
 
 <script lang="ts">
+  import { statusToneColors } from 'common-ui/statusTone'
+  import { humanSize } from 'common-lib/string'
   import JSONbig from 'true-json-bigint'
 
-  import { humanSize } from '$lib/functions/common/string'
-  import WarningBanner from '$lib/components/pipelines/editor/WarningBanner.svelte'
-  import List from '$lib/components/common/virtualList/HeadlessVirtualList.svelte'
-  import SQLValue from '$lib/components/relationData/SQLValue.svelte'
-  import type { Field } from '$lib/services/manager'
-  import SqlColumnHeader from '$lib/components/relationData/SQLColumnHeader.svelte'
-  import { usePopoverTooltip } from '$lib/compositions/common/usePopoverTooltip.svelte'
+  import WarningBanner from '#lib/components/pipelines/editor/WarningBanner.svelte'
+  import List from '#lib/components/common/virtualList/HeadlessVirtualList.svelte'
+  import SQLValue from '#lib/components/relationData/SQLValue.svelte'
+  import type { Field } from '#lib/services/manager/index.ts'
+  import SqlColumnHeader from '#lib/components/relationData/SQLColumnHeader.svelte'
+  import { usePopoverTooltip } from '#lib/compositions/common/usePopoverTooltip.svelte.ts'
   import { ScrollDownFab, useReverseScrollContainer } from 'common-ui'
-  import SQLValueTooltip from '$lib/components/other/SQLValueTooltip.svelte'
-  import type { SQLValueJS } from '$lib/types/sql'
+  import SQLValueTooltip from '#lib/components/other/SQLValueTooltip.svelte'
+  import type { SQLValueJS } from '#lib/types/sql.ts'
 
   let {
     changeStream,
@@ -42,6 +43,28 @@
   // resume when it sticks again — the same threshold that toggles `ScrollDownFab`, so
   // pause/resume and FAB visibility stay in lockstep. Driven by the scroll container's own
   // notification rather than a reactive read, so the host callback always fires.
+  // The table sizes its columns to the rows on screen, which change with every batch, so
+  // columns would jump wider and narrower as the stream flows. Each column instead keeps the
+  // widest width it has had, per relation, so new rows only ever widen it.
+  const columnWidths = new Map<string, number[]>()
+  const growOnlyColumns = (row: HTMLElement, relationName: string) => {
+    const observer = new ResizeObserver(() => {
+      const widths = columnWidths.get(relationName) ?? []
+      ;[...row.children].forEach((cell, i) => {
+        const width = (cell as HTMLElement).getBoundingClientRect().width
+        if (width > (widths[i] ?? 0)) {
+          widths[i] = width
+        }
+        ;(cell as HTMLElement).style.minWidth = `${widths[i]}px`
+      })
+      columnWidths.set(relationName, widths)
+    })
+    ;[...row.children].forEach((cell) => observer.observe(cell))
+    return {
+      destroy: () => observer.disconnect()
+    }
+  }
+
   const reverseScroll = useReverseScrollContainer({
     observeContentSize: () => changeStream.rows.length,
     onStickToBottomChange: (stickToBottom) => onScrollPausedChange?.(!stickToBottom)
@@ -50,7 +73,7 @@
 
 <SQLValueTooltip bind:popupRef tooltipData={tooltip.data}></SQLValueTooltip>
 
-<div class="bg-white-dark relative flex w-full flex-1 flex-col rounded">
+<div class="relative flex w-full flex-1 flex-col">
   {#if changeStream.totalSkippedBytes}
     <WarningBanner>
       Receiving changes faster than can be displayed. Skipping some records to keep up, {humanSize(
@@ -71,7 +94,13 @@
         {onscroll}
         bind:clientHeight={_.clientHeight}
       >
-        <table style:height class="">
+        <!-- Lines between rows instead of stripes: the list renders only the rows on screen,
+             so stripes would swap with every new row and make the table flicker. The lines are
+             inset shadows, so every row stays exactly 28px. -->
+        <table
+          style:height
+          class="border-separate border-spacing-0 text-md [&_td]:shadow-[inset_0_-1px_0_var(--color-panel-line)] [&_th]:shadow-[inset_0_-1px_0_var(--color-panel-line)]"
+        >
           <tbody>
             {@render children()}
           </tbody>
@@ -87,12 +116,15 @@
           </td>
         </tr>
       {:else if 'columns' in row}
-        <tr class="h-7" style="{style} {padding}">
-          <th class="pl-2 font-normal {isSticky ? 'bg-white-dark sticky top-0 z-10' : ''}"
-            >{row.relationName}</th
+        <tr class="h-7" style="{style} {padding}" use:growOnlyColumns={row.relationName}>
+          <!-- The header sits on the panel colour and keeps it while pinned to the top. -->
+          <th
+            class="bg-panel px-3 text-left text-sm font-semibold {isSticky
+              ? 'sticky top-0 z-10'
+              : ''}">{row.relationName}</th
           >
           {#each row.columns as column}
-            <SqlColumnHeader {column} {isSticky} class="bg-white-dark px-2"></SqlColumnHeader>
+            <SqlColumnHeader {column} {isSticky} class="bg-panel"></SqlColumnHeader>
           {/each}
         </tr>
       {:else}
@@ -100,19 +132,26 @@
         <tr
           data-testid="box-changestream-row"
           style="{style} {padding}"
-          class="h-7 whitespace-nowrap select-none even:bg-surface-50-950"
+          class="hover-bg-row h-7 whitespace-nowrap select-none"
           oncopy={(e) => {
             e.clipboardData!.setData('text/plain', JSONbig.stringify(row))
             e.preventDefault()
           }}
         >
-          {#if 'insert' in row}
-            <td class=" block h-7 w-20 bg-success-100-900/70 pt-1 text-center font-mono">
-              Insert
-            </td>
-          {:else}
-            <td class=" block h-7 w-20 bg-error-100-900/70 pt-1 text-center font-mono"> Delete </td>
-          {/if}
+          <!-- A small chip in the status colours marks whether the change adds or removes a row. -->
+          <td class="w-20 px-3">
+            {#if 'insert' in row}
+              <span
+                class="inline-flex h-5 items-center rounded px-1.5 text-xs font-medium {statusToneColors
+                  .jade.chip}">Insert</span
+              >
+            {:else}
+              <span
+                class="inline-flex h-5 items-center rounded px-1.5 text-xs font-medium {statusToneColors
+                  .error.chip}">Delete</span
+              >
+            {/if}
+          </td>
 
           {#each Object.values(data) as value}
             <SQLValue

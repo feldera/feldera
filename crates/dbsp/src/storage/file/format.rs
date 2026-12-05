@@ -82,6 +82,8 @@ use crc32c;
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
 use size_of::SizeOf;
+use std::borrow::Cow;
+use std::sync::OnceLock;
 
 /// Increment this when the base file format itself changes incompatibly.
 ///
@@ -139,6 +141,11 @@ pub struct BlockHeader {
     pub magic: [u8; 4],
 }
 
+impl FixedLen for BlockHeader {
+    /// `checksum` and `magic`.
+    const LEN: usize = size_of::<u32>() + size_of::<[u8; 4]>();
+}
+
 impl BlockHeader {
     pub(crate) fn new(magic: &[u8; 4]) -> Self {
         Self {
@@ -183,6 +190,95 @@ impl TouchedWindowCount {
     }
 }
 
+/// Whether a file's value column carries a trailing column that the reader hides.
+///
+/// Use `u32` instead of an enum, so we can still parse a trailer containing an
+/// unknown code.
+#[binrw]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ValueStampFlag {
+    stamp: u32,
+}
+
+impl ValueStampFlag {
+    /// An ordinary file: values are exactly the declared value type.
+    pub const NO_STAMP: Self = Self { stamp: 0 };
+
+    /// Values are `Tup2<V, u32>`, where the `u32` is an arrival index that the
+    /// reader projects away.  Written by the lazy input upsert operator.
+    pub const UPSERT_INDEX: Self = Self { stamp: 1 };
+
+    /// True if the value column carries a hidden trailing column.
+    ///
+    /// # Returns
+    ///
+    /// True for any code but [`Self::NO_STAMP`], so an unknown code reads as stamped
+    /// and the incompatible feature check is what refuses the file.
+    pub fn is_stamped(self) -> bool {
+        self.stamp != Self::NO_STAMP.stamp
+    }
+}
+
+/// Version of the runtime that wrote a file.
+///
+/// Serialized as an 8-bit length and then that many bytes of UTF-8.  Length
+/// 0 means "unknown".  The trailer is zero-padded, so a file written before
+/// this field existed reads back as unknown.
+#[binrw]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuntimeVersion {
+    #[bw(calc(bytes.len() as u8))]
+    len: u8,
+    #[br(count = len)]
+    bytes: Vec<u8>,
+}
+
+/// Longest version string that a trailer stores, in bytes.  Longer strings are
+/// truncated.
+///
+/// This is enough for a semantic version or a git SHA, and it leaves room in
+/// the [`FILE_TRAILER_SIZE`]-byte trailer for fields added later.
+pub const MAX_RUNTIME_VERSION_LEN: usize = 64;
+
+/// Size in bytes of the file trailer block.  The reader reads only the last
+/// this many bytes of a file, so a trailer must not be bigger.
+pub const FILE_TRAILER_SIZE: usize = 512;
+
+static CURRENT_RUNTIME_VERSION: OnceLock<RuntimeVersion> = OnceLock::new();
+
+impl RuntimeVersion {
+    /// Makes a version from `version`, truncated to [`MAX_RUNTIME_VERSION_LEN`]
+    /// bytes on a character boundary.
+    pub fn new(version: &str) -> Self {
+        let len = version.floor_char_boundary(MAX_RUNTIME_VERSION_LEN);
+        Self {
+            bytes: version.as_bytes()[..len].to_vec(),
+        }
+    }
+
+    /// Sets the version that this process writes into each new file.
+    ///
+    /// Only the first call has an effect.  Until a call, new files record an
+    /// unknown version.
+    ///
+    /// This is process-wide and cannot be undone, so a test that calls it
+    /// changes every file that the rest of its process writes.  Put such a test
+    /// in its own integration test binary, as `tests/runtime_version.rs` does.
+    pub fn set_current(version: &str) {
+        let _ = CURRENT_RUNTIME_VERSION.set(Self::new(version));
+    }
+
+    /// Returns the version that this process writes into each new file.
+    pub fn current() -> Self {
+        CURRENT_RUNTIME_VERSION.get().cloned().unwrap_or_default()
+    }
+
+    /// Returns the version, or `None` if it is unknown.
+    pub fn get(&self) -> Option<Cow<'_, str>> {
+        (!self.bytes.is_empty()).then(|| String::from_utf8_lossy(&self.bytes))
+    }
+}
+
 /// Additional metadata added to the file by the writer.
 #[binrw]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,11 +293,33 @@ pub struct BatchMetadata {
     /// e.g. because its key type is not roaring-compatible or its span exceeds
     /// `u32`.
     pub touched_window_count: TouchedWindowCount,
+
+    /// Whether the value column carries a trailing column the reader hides.
+    ///
+    /// Appended after `touched_window_count`.  The trailer block is zero-padded
+    /// to [`FILE_TRAILER_SIZE`] bytes, so a trailer written before this field existed reads back as
+    /// [`ValueStampFlag::NO_STAMP`], exactly as `negative_weight_count` was added.
+    pub value_stamp: ValueStampFlag,
+
+    /// Version of the runtime that wrote the file.
+    ///
+    /// Appended after `value_stamp`, so a trailer written before this field
+    /// existed reads back as unknown.  The writer fills this in from
+    /// [`RuntimeVersion::current`] and ignores the value that the caller
+    /// passes.
+    pub runtime_version: RuntimeVersion,
+
+    /// For a batch with times, its
+    /// [`Batch::retraction_count`](crate::trace::Batch::retraction_count).
+    ///
+    /// Appended after `runtime_version`, so a trailer written before this
+    /// field existed reads back as 0.  A batch without times leaves it 0.
+    pub retraction_count: u64,
 }
 
 /// File trailer block.
 ///
-/// Padded with zeros to exactly fill a 4-kB block.
+/// Padded with zeros to exactly fill a [`FILE_TRAILER_SIZE`]-byte block.
 ///
 /// Serialized and deserialized automatically with [`mod@binrw`].
 #[binrw]
@@ -232,6 +350,11 @@ pub struct FileTrailer {
     ///
     /// This is 0 if there is no filter block, or if the filter block size is
     /// bigger than `i32::MAX`.
+    ///
+    /// The writer never puts a filter block at offset 0: it writes the block
+    /// after the data, and it writes none for a file with no rows. Older
+    /// writers did put one at offset 0 in a file with no rows, with a nonzero
+    /// `filter_size`, and readers must ignore it.
     pub filter_offset: u64,
 
     /// Size in bytes of the filter block.
@@ -300,11 +423,26 @@ impl FileTrailer {
         (self.compatible_features & feature) != 0
     }
 
+    /// Returns true if `feature` is set in the incompatible feature bitmap.
+    ///
+    /// # Arguments
+    ///
+    /// * `feature` - the bit to test.
+    ///
+    /// # Returns
+    ///
+    /// True if the file needs that feature to be read correctly, so a reader without it
+    /// must refuse the file.
+    pub fn has_incompatible_feature(&self, feature: u64) -> bool {
+        (self.incompatible_features & feature) != 0
+    }
+
     /// Returns the unknown incompatible features, if any.
     pub fn unknown_incompatible_features(&self) -> Option<u64> {
         let unknown_incompatible_features = self.incompatible_features
             & !INCOMPATIBLE_FEATURE_ROARING_FILTERS
-            & !INCOMPATIBLE_FEATURE_MODULAR_FILTERS;
+            & !INCOMPATIBLE_FEATURE_MODULAR_FILTERS
+            & !INCOMPATIBLE_FEATURE_HIDDEN_VALUE_COLUMN;
         if unknown_incompatible_features != 0 {
             Some(unknown_incompatible_features)
         } else {
@@ -337,6 +475,11 @@ pub const INCOMPATIBLE_FEATURE_ROARING_FILTERS: u64 = 1 << 0;
 /// Bit set to 1 in [FileTrailer::incompatible_features] if the file contains a
 /// Bloom filter with more than one module.
 pub const INCOMPATIBLE_FEATURE_MODULAR_FILTERS: u64 = 1 << 1;
+
+/// Bit set to 1 in [FileTrailer::incompatible_features] if the file's value
+/// column carries a trailing column that only a reader which knows to hide it
+/// can interpret.
+pub const INCOMPATIBLE_FEATURE_HIDDEN_VALUE_COLUMN: u64 = 1 << 2;
 
 /// Information about a column.
 ///
@@ -728,11 +871,46 @@ pub struct ModularBloomFilterHeader {
     pub set_bits: Vec<u64>,
 }
 
+impl BloomFilterBlock {
+    /// Byte offset of `data`: the block header, `num_hashes` and `len`.
+    pub const DATA_OFFSET: usize = BlockHeader::LEN + size_of::<u32>() + size_of::<u64>();
+}
+
 impl ModularBloomFilterHeader {
-    /// Serialized length of the header, given `total_modules`.
+    /// Serialized length of the header, given `total_modules`: the block
+    /// header, `total_modules`, `hashes_per_module`, `words_per_module`, then
+    /// one `set_bits` entry per module.
     pub fn len_for(total_modules: u32) -> usize {
-        // Block header, three scalars, then one count per module.
-        8 + 4 + 4 + 8 + total_modules as usize * 8
+        BlockHeader::LEN
+            + size_of::<u32>()
+            + size_of::<u32>()
+            + size_of::<u64>()
+            + total_modules as usize * size_of::<u64>()
+    }
+}
+
+/// Whether a filter of `total_modules` modules is written as a
+/// [`BloomFilterBlock`], the encoding that predates modular filters, instead of
+/// a [`ModularBloomFilterHeader`] followed by the modules.
+///
+/// A one-module filter is a plain fastbloom filter, so writing it in the
+/// original encoding keeps the file readable by binaries that predate modular
+/// filters.
+pub fn bloom_filter_block_is_legacy(total_modules: u32) -> bool {
+    total_modules == 1
+}
+
+/// Byte offset of module 0 in the filter block written for a filter of
+/// `total_modules` modules.
+///
+/// In a [`BloomFilterBlock`] the data follows the block header, `num_hashes`
+/// and the word count. In a modular block it follows the
+/// [`ModularBloomFilterHeader`].
+pub fn bloom_filter_data_offset(total_modules: u32) -> usize {
+    if bloom_filter_block_is_legacy(total_modules) {
+        BloomFilterBlock::DATA_OFFSET
+    } else {
+        ModularBloomFilterHeader::len_for(total_modules)
     }
 }
 
@@ -758,8 +936,8 @@ pub struct ModularBloomFilterBlockRef<'a> {
     /// Bits set in each module, one entry per module.
     pub set_bits: &'a [u64],
 
-    /// Module contents, `total_modules * words_per_module` elements.
-    pub data: &'a [u64],
+    /// Each module's words, in order, written one after another.
+    pub modules: &'a [&'a [u64]],
 }
 
 /// A block representing a roaring bitmap filter.
@@ -777,6 +955,10 @@ pub struct RoaringBitmapFilterBlock {
     pub len: u64,
 
     /// Serialized roaring bitmap contents.
+    ///
+    /// The bitmap holds each key's offset from a base no larger than the
+    /// file's first key. The base is not stored: readers locate the first key
+    /// at the bitmap's lowest set bit.
     #[br(count = len)]
     pub data: Vec<u8>,
 }
@@ -795,6 +977,53 @@ pub struct RoaringBitmapFilterBlockRef<'a> {
     #[bw(try_calc(u64::try_from(data.len())))]
     pub len: u64,
 
-    /// Serialized roaring bitmap contents.
+    /// Serialized roaring bitmap contents, as in [`RoaringBitmapFilterBlock`].
     pub data: &'a [u8],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BLOOM_FILTER_BLOCK_MAGIC, BlockHeader, BloomFilterBlockRef,
+        MODULAR_BLOOM_FILTER_BLOCK_MAGIC, ModularBloomFilterBlockRef, bloom_filter_data_offset,
+    };
+    use binrw::BinWrite;
+    use std::io::Cursor;
+
+    /// The first data word of a serialized Bloom filter block is at
+    /// `bloom_filter_data_offset`, in both encodings.
+    #[test]
+    fn bloom_filter_data_starts_at_its_offset() {
+        const WORD: u64 = 0x0123_4567_89ab_cdef;
+        let word_at = |bytes: &[u8], offset: usize| {
+            u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+        };
+
+        let mut legacy = Cursor::new(Vec::new());
+        BloomFilterBlockRef {
+            header: BlockHeader::new(&BLOOM_FILTER_BLOCK_MAGIC),
+            num_hashes: 13,
+            data: &[WORD],
+        }
+        .write_le(&mut legacy)
+        .unwrap();
+        assert_eq!(word_at(legacy.get_ref(), bloom_filter_data_offset(1)), WORD);
+
+        for total_modules in [2u32, 4, 8] {
+            let mut modular = Cursor::new(Vec::new());
+            ModularBloomFilterBlockRef {
+                header: BlockHeader::new(&MODULAR_BLOOM_FILTER_BLOCK_MAGIC),
+                total_modules,
+                hashes_per_module: 3,
+                words_per_module: 1,
+                set_bits: &vec![1; total_modules as usize],
+                modules: &vec![&[WORD][..]; total_modules as usize],
+            }
+            .write_le(&mut modular)
+            .unwrap();
+            let offset = bloom_filter_data_offset(total_modules);
+            assert_eq!(word_at(modular.get_ref(), offset), WORD);
+            assert_eq!(modular.get_ref().len(), offset + total_modules as usize * 8);
+        }
+    }
 }

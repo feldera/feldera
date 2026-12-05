@@ -64,6 +64,13 @@ public class SimplifyConditionals implements IRTransform {
     }
 
     @Override
+    public void drop() {
+        this.containsIf.drop();
+        this.findConstants.drop();
+        this.replaceConstants.drop();
+    }
+
+    @Override
     public IDBSPInnerNode apply(IDBSPInnerNode node) {
         if (!node.is(DBSPExpression.class))
             return node;
@@ -130,6 +137,7 @@ public class SimplifyConditionals implements IRTransform {
             this.identitySubstitution = new Substitution<>();
         }
 
+        // TODO: COALESCE(x, y) could be handled too: while visiting y, x IS NULL is true
         @Override
         public VisitDecision preorder(DBSPIfExpression expression) {
             expression.condition.accept(this);
@@ -228,6 +236,8 @@ public class SimplifyConditionals implements IRTransform {
         @Override
         public void postorder(DBSPBlockExpression block) {
             this.substitutionContext.popContext();
+            // A block can be the condition of an if expression
+            this.postorder((DBSPExpression) block);
         }
 
         @Override
@@ -245,6 +255,8 @@ public class SimplifyConditionals implements IRTransform {
             Utilities.putNew(this.identitySubstitution, expression, expression);
             expression.consumer.accept(this);
             this.substitutionContext.popContext();
+            // A let expression can be the condition of an if expression
+            this.postorder((DBSPExpression) expression);
             return VisitDecision.STOP;
         }
 

@@ -62,9 +62,12 @@ time = { workspace = true }
 tokio-postgres-rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-pemfile = { workspace = true }
+feldera-mtls = { workspace = true }
 base64 = { workspace = true }
 zip = { workspace = true }
 semver = { workspace = true }
+proc-macro2 = { workspace = true }
+toml = { workspace = true }
 
 # Command-line interaction
 clap = { workspace = true }
@@ -138,6 +141,7 @@ tikv-jemallocator = { workspace = true, features = ["profiling", "unprefixed_mal
 [features]
 default = ["postgresql_embedded"]
 feldera-enterprise = []
+feldera-enterprise-dev = ["feldera-enterprise"]
 runtime-version = []
 fips = ["rustls/fips", "aws-lc-rs/fips", "rcgen/fips"]
 
@@ -158,8 +162,11 @@ serial_test = { workspace = true }
 wiremock = { workspace = true }
 feldera-types = { workspace = true, features = ["testing"] }
 itertools = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "test-util"] }
 libc = { workspace = true }  # For: asserting errno-to-ErrorKind mapping
+# Decoders independent of the actix-http encoders, for the compressed-response test.
+brotli-decompressor = { workspace = true }
+zstd = { workspace = true }
 
 [package.metadata.cargo-machete]
 ignored = ["static-files", "compare", "tikv-jemallocator"]

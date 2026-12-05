@@ -11,29 +11,28 @@
 
 <!-- svelte-ignore state_referenced_locally -->
 <script lang="ts">
-  import { Switch } from '@skeletonlabs/skeleton-svelte'
-  import { useLocalStorage } from '$lib/compositions/localStore.svelte'
-  import { useLayoutSettings } from '$lib/compositions/layout/useLayoutSettings.svelte'
-  import PanelAdHocQuery from '$lib/components/pipelines/editor/TabAdHocQuery.svelte'
-  import PanelChangeStream from '$lib/components/pipelines/editor/TabChangeStream.svelte'
-  import * as TabPerformance from '$lib/components/pipelines/editor/TabPerformance.svelte'
-  import PanelPipelineErrors from '$lib/components/pipelines/editor/TabPipelineErrors.svelte'
-  import * as TabSamplyProfile from '$lib/components/pipelines/editor/TabSamplyProfile.svelte'
-  import PanelHealth from '$lib/components/pipelines/editor/TabHealth.svelte'
-  import PanelLogs from '$lib/components/pipelines/editor/TabLogs.svelte'
-  import type { ExtendedPipeline } from '$lib/services/pipelineManager'
-  import type { PipelineMetrics } from '$lib/functions/pipelineMetrics'
-  import { count } from '$lib/functions/common/array'
+  import { count } from 'common-lib/array'
+  import CompactSwitch from '#lib/components/common/CompactSwitch.svelte'
+  import { useLayoutSettings } from '#lib/compositions/layout/useLayoutSettings.svelte.ts'
+  import PanelAdHocQuery from '#lib/components/pipelines/editor/TabAdHocQuery.svelte'
+  import PanelChangeStream from '#lib/components/pipelines/editor/TabChangeStream.svelte'
+  import * as TabPerformance from '#lib/components/pipelines/editor/TabPerformance.svelte'
+  import PanelPipelineErrors from '#lib/components/pipelines/editor/TabPipelineErrors.svelte'
+  import * as TabSamplyProfile from '#lib/components/pipelines/editor/TabSamplyProfile.svelte'
+  import PanelHealth from '#lib/components/pipelines/editor/TabHealth.svelte'
+  import PanelLogs from '#lib/components/pipelines/editor/TabLogs.svelte'
+  import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
+  import type { PipelineMetrics } from '#lib/functions/pipelineMetrics.ts'
+  import { statusCounterClass, statusToneColors } from '#lib/functions/pipelineStatusColor.ts'
   import { untrack } from 'svelte'
-  import { usePermission } from '$lib/compositions/usePermission.svelte'
-  import { usePipelineActionCallbacks } from '$lib/compositions/pipelines/usePipelineActionCallbacks.svelte'
-  import ClipboardCopyButton from '$lib/components/other/ClipboardCopyButton.svelte'
-  import { Tooltip } from 'common-ui'
-  import DownloadSupportBundle from '$lib/components/pipelines/editor/DownloadSupportBundle.svelte'
+  import { isMetricsAvailable } from '#lib/functions/pipelines/status.ts'
+  import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
+  import { ClipboardCopyButton, Tooltip } from 'common-ui'
+  import DownloadSupportBundle from '#lib/components/pipelines/editor/DownloadSupportBundle.svelte'
   import {
     extractProgramErrors,
     numConnectorsWithProblems
-  } from '$lib/compositions/health/systemErrors'
+  } from '#lib/compositions/health/systemErrors.ts'
   import {
     TabsPanel,
     SearchBar,
@@ -51,20 +50,22 @@
     metrics,
     deleted = false,
     hiddenTabs,
-    currentTab = $bindable(null)
+    currentTab = $bindable(null),
+    unsavedChanges = false
   }: {
     pipeline: { current: ExtendedPipeline }
     metrics: { current: PipelineMetrics }
     deleted?: boolean
     hiddenTabs: string[]
     currentTab: MonitoringTabs | null
+    unsavedChanges?: boolean
   } = $props()
 
   const pipelineName = $derived(pipeline.current.name)
   const layoutSettings = useLayoutSettings()
 
   // Ad-Hoc Queries and Changes Stream read/stream live pipeline data; both are
-  // hidden without exec:pipeline_data. `$effect.pre` below then drops a saved
+  // hidden without exec:pipeline_data. `$effect.pre` below then drops a
   // selection that points at a now-hidden tab back to the first visible tab.
   const canQueryData = usePermission('exec:pipeline_data')
   const dataTabs: MonitoringTabs[] = ['Ad-Hoc Queries', 'Changes Stream']
@@ -118,35 +119,23 @@
         label: TabLogs,
         panel: PanelLogs,
         keepAlive: true,
-        tabBarEnd: TabBarEndLogs
+        tabBarEnd: TabBarEndPipelineInfo
       }
     ].filter(
       (tab) => !hiddenTabs.includes(tab.id) && (canQueryData.allowed || !dataTabs.includes(tab.id))
     )
   )
-  const currentTabStorage = $derived(
-    useLocalStorage<MonitoringTabs>('pipelines/' + pipelineName + '/currentMonitoringTab', 'Errors')
+  // The parent remounts this panel for each pipeline. Open on Runtime when the
+  // pipeline has live stats, otherwise on the first visible tab.
+  currentTab = untrack(() =>
+    tabs.some((tab) => tab.id === 'Performance') &&
+    isMetricsAvailable(pipeline.current.status) === 'yes'
+      ? 'Performance'
+      : tabs[0].id
   )
   $effect.pre(() => {
-    // Initialize from storage, or reset to first available tab if current is hidden
-    if (!tabs.some((t) => t.id === currentTab)) {
-      currentTab = tabs.some((t) => t.id === currentTabStorage.value)
-        ? currentTabStorage.value
-        : tabs[0].id
-    }
-  })
-  $effect(() => {
-    if (currentTab !== null) {
-      currentTabStorage.value = currentTab
-    }
-  })
-
-  const pipelineActionCallbacks = usePipelineActionCallbacks()
-  const forgetCurrentTab = async () => currentTabStorage.remove()
-  $effect(() => {
-    untrack(() => pipelineActionCallbacks.add('', 'delete', forgetCurrentTab))
-    return () => {
-      pipelineActionCallbacks.remove('', 'delete', forgetCurrentTab)
+    if (!tabs.some((tab) => tab.id === currentTab)) {
+      currentTab = tabs[0].id
     }
   })
 
@@ -214,6 +203,8 @@
     errors,
     deleted,
     logSearch,
+    logSearchBar,
+    unsavedChanges,
     onLogMatchCountChange: (count: number) => (logMatchCount = count)
   })
   $effect(() => {
@@ -231,12 +222,15 @@
   $effect(() => {
     tabProps.logSearch = logSearch
   })
+  $effect(() => {
+    tabProps.unsavedChanges = unsavedChanges
+  })
 </script>
 
 {#snippet TabControlPerformance()}
   {@render TabPerformance.Label()}
   {#if runtimeErrorsCount > 0}
-    <span class="ml-1 inline-block min-w-6 rounded preset-filled-error-50-950 px-1 font-medium">
+    <span class="-ml-0.5 {statusCounterClass} {statusToneColors.error.chip}">
       {runtimeErrorsCount}
     </span>
   {/if}
@@ -247,12 +241,12 @@
   {@const errorCount = errors.length - warningCount}
   <span class="">Compiler</span>
   {#if warningCount !== 0}
-    <span class="ml-1 inline-block min-w-6 rounded preset-filled-warning-200-800 px-1 font-medium">
+    <span class="-ml-0.5 {statusCounterClass} {statusToneColors.warning.chip}">
       {warningCount}
     </span>
   {/if}
   {#if errorCount !== 0}
-    <span class="ml-1 inline-block min-w-6 rounded preset-filled-error-50-950 px-1 font-medium">
+    <span class="-ml-0.5 {statusCounterClass} {statusToneColors.error.chip}">
       {errorCount}
     </span>
   {/if}
@@ -276,25 +270,24 @@
   <span>Logs</span>
 {/snippet}
 
-{#snippet TabBarEndLogs()}
-  <div class="ml-auto flex items-center gap-2">
-    <SearchBar
-      bind:this={searchBar}
-      bind:value={logSearchInput}
-      placeholder="Search logs"
-      title="Search logs (Enter / Shift+Enter to step matches, Esc to clear, Ctrl/Cmd-F to toggle)"
-      results={searchResults}
-      onnext={() => submitLogSearch('next')}
-      onprevious={() => submitLogSearch('prev')}
-      onclear={resetLogSearch}
-      inputClass="h-8 w-40 text-sm"
-    />
-    {@render PipelineInfoHeader()}
-  </div>
+<!-- Rendered by the Logs tab above the log lines, so it stays in place while they scroll. -->
+{#snippet logSearchBar()}
+  <SearchBar
+    bind:this={searchBar}
+    bind:value={logSearchInput}
+    inline
+    placeholder="Search logs"
+    title="Search logs (Enter / Shift+Enter to step matches, Esc to clear, Ctrl/Cmd-F to focus)"
+    results={searchResults}
+    onnext={() => submitLogSearch('next')}
+    onprevious={() => submitLogSearch('prev')}
+    onclear={resetLogSearch}
+    class="h-6 w-full max-w-[480px] text-sm"
+  />
 {/snippet}
 
 {#snippet TabBarEndPipelineInfo()}
-  <div class="ml-auto flex gap-2">
+  <div class="ml-auto flex items-center gap-2">
     {@render PipelineInfoHeader()}
   </div>
 {/snippet}
@@ -302,9 +295,9 @@
 {#snippet PipelineInfoHeader()}
   <ClipboardCopyButton
     value={pipeline.current.id}
-    class="h-4! w-auto! gap-2 preset-tonal-surface px-4"
+    class="preset-outlined-surface-200-800 btn-sm before:text-[14px]!"
   >
-    <span class="text-base font-normal text-surface-950-50"> Pipeline ID </span>
+    <span class="font-normal text-surface-950-50"> Pipeline ID </span>
   </ClipboardCopyButton>
   <Tooltip placement="top">
     {pipeline.current.id}
@@ -323,19 +316,21 @@
     </label>
     <label class="flex cursor-pointer items-center gap-2 rounded">
       Verbatim errors
-      <Switch
+      <CompactSwitch
+        size="sm"
         name="verbatimErrors"
         checked={layoutSettings.verbatimErrors.value}
         onCheckedChange={(e) => (layoutSettings.verbatimErrors.value = e.checked)}
-      >
-        <Switch.Control>
-          <Switch.Thumb />
-        </Switch.Control>
-        <Switch.Label />
-        <Switch.HiddenInput />
-      </Switch>
+      />
     </label>
   </div>
 {/snippet}
 
-<TabsPanel {tabs} bind:currentTab={currentTab!} {tabProps} />
+<!-- The tab bar's controls end 20px from the panel edge, like the header and toolbars. -->
+<TabsPanel
+  {tabs}
+  bind:currentTab={currentTab!}
+  {tabProps}
+  tabLabelVariant="underline"
+  headerClass="pr-5"
+/>
