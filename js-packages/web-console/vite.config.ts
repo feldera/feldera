@@ -16,6 +16,7 @@ import {
   type ViteUserConfigExport
 } from 'vitest/config'
 import { felderaApiJsonSchemas } from './src/lib/functions/felderaApiJsonSchemas'
+import { isMonacoDisposeRace } from './src/lib/functions/vitest/monacoDisposeRace'
 import { svelteCssVirtualModuleFallback } from './src/lib/vite-plugins/svelte-css-virtual-module-fallback'
 
 const snapshotsDir = path.resolve(__dirname, 'playwright-snapshots')
@@ -123,14 +124,6 @@ const browserTestProject = ({
     exclude: exclude ?? ['src/lib/server/**']
   }
 })
-
-// A Monaco editor disposed soon after typing leaves async work that Monaco
-// never handles: its word highlighter rejects with `Canceled`, and its JSON
-// completion reads the disposed model.
-const isMonacoDisposeRace = (error: { name?: string; message?: string; stack?: string }) =>
-  (error.name === 'Canceled' && error.message === 'Canceled') ||
-  (error.message === 'TextModelPart is disposed!' &&
-    !!error.stack?.includes('lspLanguageFeatures'))
 
 // Optional injection point for closed-source triage plugins. When set, must be
 // an absolute filesystem path to a module exporting { default, createBundle,
