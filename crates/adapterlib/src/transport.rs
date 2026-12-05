@@ -744,6 +744,15 @@ impl<A, B: InputBuffer> InputQueue<A, B> {
         }
     }
 
+    /// Continues, after a restart, the transaction that the connector had started and not
+    /// committed: the controller opened the connector at a position inside it. Call it while
+    /// the controller opens the connector, before the connector queues input; the transaction
+    /// stays open until a later entry commits it, and a start entry before that does nothing.
+    /// Returns false, doing nothing, if a transaction is in progress already.
+    pub fn resume_transaction(&self, label: Option<&str>) -> bool {
+        self.start_transaction(label, false)
+    }
+
     fn commit_transaction(&self) -> bool {
         if self
             .transaction_in_progress
@@ -1037,7 +1046,9 @@ pub trait InputConsumer: Send + Sync + DynClone {
     /// The connector is initiating a transaction. `label` is an optional label for
     /// the transaction for debugging purposes.
     ///
-    /// This function can be invoked in response to a `Queue` command.
+    /// This function can be invoked in response to a `Queue` command, or while the
+    /// controller opens the connector, to continue a transaction after a restart
+    /// ([`InputQueue::resume_transaction`]).
     ///
     /// Any updates pushed by the connector after this function is invoked will be part
     /// of the transaction.
@@ -1822,6 +1833,9 @@ mod transaction_boundary_tests {
 
         /// The number of requests to start a transaction.
         starts: usize,
+
+        /// The number of requests to commit a transaction.
+        commits: usize,
     }
 
     /// A consumer that, like a host of a multihost pipeline, only records the
@@ -1841,6 +1855,10 @@ mod transaction_boundary_tests {
 
         fn starts(&self) -> usize {
             self.0.lock().unwrap().starts
+        }
+
+        fn commits(&self) -> usize {
+            self.0.lock().unwrap().commits
         }
     }
 
@@ -1871,6 +1889,7 @@ mod transaction_boundary_tests {
         }
         fn commit_transaction(&self) {
             let mut state = self.0.lock().unwrap();
+            state.commits += 1;
             if state.immediate {
                 state.open = None;
             }
@@ -2017,6 +2036,30 @@ mod transaction_boundary_tests {
                 "{flush:?}"
             );
             assert_eq!(queue.len(), 1, "{flush:?}");
+        }
+    }
+
+    /// A connector that continues its transaction after a restart is its
+    /// initiator at once: a second continuation and a start entry do nothing,
+    /// and a later commit entry commits the transaction.
+    #[test]
+    fn a_continued_transaction_commits_with_a_later_entry() {
+        for flush in FLUSHES {
+            let pipeline = Pipeline::default();
+            pipeline.0.lock().unwrap().immediate = true;
+            let queue = InputQueue::new(Box::new(pipeline.clone()));
+            assert!(queue.resume_transaction(Some("window")), "{flush:?}");
+            assert!(!queue.resume_transaction(Some("window")), "{flush:?}");
+            queue.push_entry(
+                records(&pipeline, &[1]).with_start_transaction(Some(Some("window".into()))),
+                Vec::new(),
+            );
+            queue.push_entry(marker().with_commit_transaction(true), Vec::new());
+
+            flush.flush(&queue);
+            assert_eq!(pipeline.starts(), 1, "{flush:?}");
+            assert_eq!(pipeline.commits(), 1, "{flush:?}");
+            assert_eq!(pipeline.take_flushed(), [(1, true)], "{flush:?}");
         }
     }
 

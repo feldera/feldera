@@ -2779,6 +2779,62 @@ pub fn a_join_that_the_engine_fails_to_record_fails(engine: &dyn PipelineTestEng
     controller.stop().unwrap();
 }
 
+/// An input endpoint that opens at a position inside a transaction that it started before a
+/// restart continues it: the controller counts it as an initiator before it queues input, the
+/// transaction that starts next records it, and the transaction stays open until the endpoint
+/// commits it.
+#[engine_test]
+pub fn an_endpoint_that_opens_inside_its_transaction_continues_it(engine: &dyn PipelineTestEngine) {
+    let (controller, _manual, calls) = start_commit_state_test(
+        engine,
+        CommitStateTest {
+            records_begins: true,
+            auto_transactions: false,
+            ..CommitStateTest::new()
+        },
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    let endpoint = TransactionalInputEndpoint::new();
+    let position = json!({ "transaction": "window" });
+    controller
+        .add_input_endpoint(
+            "transactional",
+            transactional_input_config(),
+            Box::new(endpoint.clone()),
+            Some((position, super::CheckpointInputEndpointMetrics::default())),
+        )
+        .unwrap();
+    let continued = started_by_endpoint("transactional", "window");
+    wait_for_call(
+        &controller,
+        &calls,
+        "the begin of the transaction",
+        |call| matches!(call, DriverCall::Begin(initiators) if *initiators == continued),
+    );
+
+    endpoint.push("1,true,,foo\n");
+    wait(
+        || {
+            controller.request_step();
+            controller.status().num_total_processed_records() == 1
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction did not take the record");
+    assert!(controller.inner.get_transaction_state().is_started());
+
+    endpoint.commit_transaction();
+    wait(
+        || {
+            controller.request_step();
+            controller.inner.get_transaction_state() == TransactionState::None
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction did not commit when the endpoint committed it");
+    controller.stop().unwrap();
+}
+
 /// The configuration of the input endpoint [`COMMIT_STATE_INPUT`].
 fn commit_state_input_config() -> InputEndpointConfig {
     serde_json::from_value(json!({
@@ -6525,12 +6581,18 @@ impl TransportInputEndpoint for TransactionalInputEndpoint {
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         _schema: Relation,
-        _resume_info: Option<serde_json::Value>,
+        resume_info: Option<serde_json::Value>,
     ) -> anyhow::Result<Box<dyn InputReader>> {
-        *self.details.lock().unwrap() = Some(TransactionalInputEndpointDetails {
-            parser,
-            queue: InputQueue::new(consumer),
-        });
+        let queue = InputQueue::new(consumer);
+        // A position inside a transaction of the endpoint continues the transaction.
+        if let Some(label) = resume_info
+            .as_ref()
+            .and_then(|info| info.get("transaction"))
+            .and_then(|label| label.as_str())
+        {
+            queue.resume_transaction(Some(label));
+        }
+        *self.details.lock().unwrap() = Some(TransactionalInputEndpointDetails { parser, queue });
         Ok(Box::new(self.clone()))
     }
 }
