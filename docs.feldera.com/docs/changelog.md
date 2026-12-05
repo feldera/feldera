@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Connectors: the Pub/Sub input connector authenticates with `credentials`
+  when they are set.  Before, it always used Application Default Credentials
+  (ADC) instead, so it failed to start where ADC were not configured, and
+  elsewhere authenticated as the ADC principal.  With `emulator` set, it now
+  ignores `credentials`.
+
 - Incompatible change: `GET /v0/pipelines/{name}/samply_profile?latest=true`
   returns 204 No Content without a `Retry-After` header when no Samply
   profile was collected. Before, it returned 400 with `NoSamplyProfile`.
