@@ -56,7 +56,7 @@ use enum_map::EnumMap;
 use feldera_buffer_cache::ThreadType;
 use feldera_samply::Span;
 use feldera_storage::{
-    FileCommitter, StoragePath,
+    CommitSet, StoragePath,
     fbuf::slab::{FBufSlabs, TOKIO_FBUF_SLABS},
 };
 use feldera_types::memory_pressure::MemoryPressure;
@@ -65,7 +65,6 @@ use ouroboros::self_referencing;
 use rand::Rng;
 use rkyv::{Archive, Archived, Deserialize, Fallible, Serialize, ser::Serializer};
 use size_of::{Context, HumanBytes, SizeOf};
-use smallvec::SmallVec;
 use std::{any::TypeId, ops::RangeInclusive, sync::Mutex};
 use std::{
     borrow::Cow,
@@ -2546,26 +2545,21 @@ impl<B> OperatorCheckpoint for SpineOperatorCheckpoint<B>
 where
     B: Batch,
 {
-    fn write(
-        self: Box<Self>,
-        base: &StoragePath,
-    ) -> Result<SmallVec<[Arc<dyn FileCommitter>; 1]>, Error> {
+    fn write(self: Box<Self>, base: &StoragePath, files: &dyn CommitSet) -> Result<(), Error> {
         // Persist all the batches and collect their names.
-        let (ids, mut files): (Vec<_>, SmallVec<_>) = self
-            .batches
-            .iter()
-            .map(|batch| {
-                let file = batch.file_reader().unwrap_or_else(|| {
-                    let persisted = batch
-                        .persisted()
-                        .expect("The batch should have been persisted");
-                    persisted
-                        .file_reader()
-                        .expect("The persisted batch should be readable")
-                });
-                (file.path().to_string(), file as Arc<dyn FileCommitter>)
-            })
-            .unzip();
+        let mut ids = Vec::with_capacity(self.batches.len());
+        for batch in &self.batches {
+            let file = batch.file_reader().unwrap_or_else(|| {
+                let persisted = batch
+                    .persisted()
+                    .expect("The batch should have been persisted");
+                persisted
+                    .file_reader()
+                    .expect("The persisted batch should be readable")
+            });
+            ids.push(file.path().to_string());
+            files.add(file)?;
+        }
 
         // Write the spine in the form that we will restore from.
         let backend = Runtime::storage_backend().unwrap();
@@ -2576,22 +2570,22 @@ where
             dirty: self.dirty,
         };
         let as_bytes = to_bytes(&committed_spine).expect("Serializing CommittedSpine should work.");
-        files.push(backend.write(
+        files.add(backend.write(
             &Spine::<B>::checkpoint_file(base, &self.persistent_id),
             as_bytes,
-        )?);
+        )?)?;
 
         // Write the batches in a form that `Checkpointer` can read without the
         // need to know the exact Spine type.
         let pspine_batches = PSpineBatches {
             files: committed_spine.batches,
         };
-        files.push(backend.write_json(
+        files.add(backend.write_json(
             &Spine::<B>::batchlist_file(base, &self.persistent_id),
             &pspine_batches,
-        )?);
+        )?)?;
 
-        Ok(files)
+        Ok(())
     }
 }
 

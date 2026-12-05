@@ -9,7 +9,8 @@ use crossbeam::sync::Parker;
 use dbsp::circuit::metrics::{
     COMPACTION_STALL_TIME_NANOSECONDS, DBSP_OPERATOR_COMMIT_LATENCY_MICROSECONDS, DBSP_STEP,
     DBSP_STEP_LATENCY_MICROSECONDS, DUPLICATE_EXCHANGE_MESSAGES_RECEIVED,
-    EXCHANGE_MESSAGES_RECEIVED, FILES_CREATED, FILES_DELETED, FILES_SYNCED, TOTAL_LATE_RECORDS,
+    EXCHANGE_MESSAGES_RECEIVED, FILES_CREATED, FILES_DELETED, FILES_OPEN, FILES_SYNCED,
+    TOTAL_LATE_RECORDS,
 };
 use dbsp::circuit::{CircuitConfig, Mode};
 use dbsp::operator::communication::ExchangeTls;
@@ -485,6 +486,7 @@ impl EngineRuntime for StaticRuntime {
             files_created: FILES_CREATED.load(Ordering::Relaxed),
             files_deleted: FILES_DELETED.load(Ordering::Relaxed),
             files_synced: FILES_SYNCED.load(Ordering::Relaxed),
+            files_open: FILES_OPEN.load(Ordering::Relaxed),
             steps: DBSP_STEP.load(Ordering::Relaxed),
             step_latency_microseconds: DBSP_STEP_LATENCY_MICROSECONDS.lock().unwrap().snapshot(),
             operator_checkpoint_latency_microseconds: DBSP_OPERATOR_COMMIT_LATENCY_MICROSECONDS

@@ -1823,10 +1823,13 @@ mod remove_stamp_tests {
             let mut spine = spine_holding_a_stamped_file(&factories, &factories.batch_factories);
 
             let base = StoragePath::from("checkpoint");
-            let files = spine.save("projected").unwrap().write(&base).unwrap();
-            for file in files {
-                file.commit().unwrap();
-            }
+            let files = Runtime::storage_backend().unwrap().commit_set();
+            spine
+                .save("projected")
+                .unwrap()
+                .write(&base, &*files)
+                .unwrap();
+            files.commit().unwrap();
 
             let mut restored = <Spine<Batched> as Trace>::new(
                 &factories.batch_factories,

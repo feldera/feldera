@@ -1942,6 +1942,12 @@ impl Controller {
             labels,
             engine.files_synced,
         );
+        metrics.gauge(
+            "files_open",
+            "Number of data files in storage that the pipeline has open. Each one uses a file descriptor. Storage also uses a few file descriptors that this does not count, such as its lock file.",
+            labels,
+            engine.files_open,
+        );
         metrics.counter(
             "dbsp_steps_total",
             "Total number of DBSP steps executed.",

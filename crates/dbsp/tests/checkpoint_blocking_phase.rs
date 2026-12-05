@@ -3,9 +3,9 @@
 //! `prepare` runs between transactions with the pipeline stopped, so every sync
 //! it performs is time the pipeline is down. Durability belongs to `commit`,
 //! which runs after the pipeline has resumed. Operators reach that phase by
-//! handing their committers to it rather than syncing their own files, and one
-//! operator forgetting to is invisible except as a slower checkpoint, which is
-//! what this test is here to catch.
+//! adding their files to the checkpoint's `CommitSet` rather than syncing them
+//! themselves, and one operator forgetting to is invisible except as a slower
+//! checkpoint, which is what this test is here to catch.
 //!
 //! The histograms are process-wide, so this must be the only test in this file;
 //! a second test would run concurrently and record into the same totals.
@@ -24,7 +24,7 @@ use feldera_types::config::{
 };
 use feldera_types::size::ConfigSize;
 
-/// Observations recorded so far, as (per-file syncs, commit_all calls).
+/// Observations recorded so far, as (per-file syncs, checkpoint commits).
 fn counts() -> (u64, u64) {
     let total = |histogram: &feldera_storage::histogram::ExponentialHistogram| {
         histogram
@@ -119,7 +119,7 @@ fn prepare_does_not_sync() {
     );
 
     let publisher = committer.commit().unwrap();
-    let (synced, commit_alls) = counts();
+    let (synced, commits) = counts();
 
     // Every file the checkpoint names must be synced, not merely some of them.
     // An operator that keeps its committer to itself loses exactly one file,
@@ -137,8 +137,8 @@ fn prepare_does_not_sync() {
         dependencies.batches.len()
     );
     assert!(
-        commit_alls > before.1,
-        "commit must be timed as one batch, saw {commit_alls} vs {}",
+        commits > before.1,
+        "commit must be timed as one batch, saw {commits} vs {}",
         before.1
     );
 
