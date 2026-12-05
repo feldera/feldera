@@ -268,7 +268,7 @@ public class LeftJoinChainsVisitor extends CircuitVisitor {
     private Carried extend(Carried carried, OutputPort port, KeyAnalysis.PortTransform source) {
         DBSPSimpleOperator operator = port.node().to(DBSPSimpleOperator.class);
         CollectionShape shape = port.getShape();
-        DBSPClosureExpression closure = KeyAnalysis.closureOf(operator);
+        DBSPClosureExpression closure = operator.functionAsClosure();
         Set<Column> startColumnsRead = carried.mutableReadCopy();
         // An operator without a function, a distinct or an integrator e.g., reads no column
         if (closure != null) {
@@ -355,7 +355,7 @@ public class LeftJoinChainsVisitor extends CircuitVisitor {
         if (!isLeftJoin(node))
             return;
         CollectionShape output = node.outputPort().getShape();
-        DBSPClosureExpression closure = KeyAnalysis.closureOf(node);
+        DBSPClosureExpression closure = node.functionAsClosure();
         if (output == null || closure == null || closure.parameters.length != 3)
             return;
         // Compute the chain ending at this join

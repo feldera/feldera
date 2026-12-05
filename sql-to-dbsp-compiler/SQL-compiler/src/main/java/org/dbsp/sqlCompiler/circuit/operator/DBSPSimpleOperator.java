@@ -226,6 +226,13 @@ public abstract class DBSPSimpleOperator extends DBSPOperator
         return this.getFunction().to(DBSPClosureExpression.class);
     }
 
+    /** The function of this operator if it is a closure, else null.
+     * Some operators have no function, or a function of another kind, a comparator for instance. */
+    @Nullable
+    public DBSPClosureExpression functionAsClosure() {
+        return this.function != null ? this.function.as(DBSPClosureExpression.class) : null;
+    }
+
     /** Return a version of this operator with the inputs replaced.
      * @param newInputs  Inputs to use instead of the old ones.
      * @param force      If true always return a new operator.

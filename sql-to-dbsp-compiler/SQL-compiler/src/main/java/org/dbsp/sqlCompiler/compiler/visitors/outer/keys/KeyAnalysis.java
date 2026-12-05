@@ -315,15 +315,6 @@ public class KeyAnalysis extends CircuitVisitor {
         this.keys.put(port, new PortKeys(found, equivalence));
     }
 
-    /** The function an operator applies to its rows, when it has one and it is a closure.
-     * Some operators carry another kind of expression, a comparator for instance. */
-    @Nullable
-    static DBSPClosureExpression closureOf(DBSPSimpleOperator operator) {
-        if (operator.function == null || !operator.function.is(DBSPClosureExpression.class))
-            return null;
-        return operator.function.to(DBSPClosureExpression.class);
-    }
-
     /** The output carries the same rows as the operator's only input. */
     private void copy(DBSPSimpleOperator operator) {
         Utilities.enforce(operator.inputs.size() == 1,
@@ -410,7 +401,7 @@ public class KeyAnalysis extends CircuitVisitor {
     private Set<Column> fixedColumns(DBSPFilterOperator node) {
         Set<Column> result = new HashSet<>();
         CollectionShape input = node.input().getShape();
-        DBSPClosureExpression closure = closureOf(node);
+        DBSPClosureExpression closure = node.functionAsClosure();
         if (input == null || closure == null)
             return result;
         Lineage.InnerLineage inner = this.interpreter();
@@ -596,14 +587,14 @@ public class KeyAnalysis extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPMapOperator node) {
-        DBSPClosureExpression closure = closureOf(node);
+        DBSPClosureExpression closure = node.functionAsClosure();
         if (closure != null)
             this.project(node, closure);
     }
 
     @Override
     public void postorder(DBSPMapIndexOperator node) {
-        DBSPClosureExpression closure = closureOf(node);
+        DBSPClosureExpression closure = node.functionAsClosure();
         if (closure != null)
             this.project(node, closure);
     }
@@ -695,7 +686,7 @@ public class KeyAnalysis extends CircuitVisitor {
         CollectionShape output = node.outputPort().getShape();
         if (output == null)
             return;
-        DBSPClosureExpression closure = closureOf(node);
+        DBSPClosureExpression closure = node.functionAsClosure();
         if (closure == null)
             return;
         Provenance provenance = this.provenance(output, closure);
@@ -740,7 +731,7 @@ public class KeyAnalysis extends CircuitVisitor {
         CollectionShape output = node.outputPort().getShape();
         if (output == null)
             return;
-        DBSPClosureExpression closure = closureOf(node);
+        DBSPClosureExpression closure = node.functionAsClosure();
         if (closure == null)
             return;
         Provenance provenance = this.provenance(output, closure);
