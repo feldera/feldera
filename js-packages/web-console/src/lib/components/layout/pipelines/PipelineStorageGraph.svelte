@@ -14,7 +14,7 @@
   import { CanvasRenderer } from 'echarts/renderers'
   import type { ECMouseEvent } from 'svelte-echarts'
   import { Chart } from 'svelte-echarts'
-  import { resourceSizeBytes, timeSeriesAxisMax } from '#lib/functions/pipelineMetrics.ts'
+  import { multihostLimitBytes, timeSeriesAxisMax } from '#lib/functions/pipelineMetrics.ts'
   import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
   import type { TimeSeriesEntry } from '#lib/types/pipelineManager.ts'
   import type { Snippet } from '#lib/types/svelte.ts'
@@ -51,8 +51,9 @@
   const yMaxStep = $derived(2 ** Math.ceil(Math.log2(valueMax * 1.25)))
   const yMax = $derived(valueMax !== 0 ? yMaxStep : 1024 * 2048)
   const yMin = 0
+  // `s` is the sum over all hosts, so the limit line is the sum of the per-host limits.
   const maxStorageBytes = $derived(
-    resourceSizeBytes(pipeline.current.runtimeConfig?.resources, 'storage_max', 'storage_mb_max')
+    multihostLimitBytes(pipeline.current.runtimeConfig, 'storage_max')
   )
 
   const primaryColor = getThemeColor('--color-chart-line').format('hex')
@@ -92,7 +93,7 @@
     ref.setOption({
       series: [
         {
-          markline: {
+          markLine: {
             data: maxStorageBytes
               ? [
                   { yAxis: maxStorageBytes, lineStyle: { color: 'red', cap: 'square' } } // example 1
