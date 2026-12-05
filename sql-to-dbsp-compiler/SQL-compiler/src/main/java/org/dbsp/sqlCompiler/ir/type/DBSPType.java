@@ -207,6 +207,9 @@ public abstract class DBSPType extends DBSPNode implements IDBSPInnerNode {
     public boolean sameTypeIgnoringNullability(DBSPType type) {
         if (this.mayBeNull == type.mayBeNull)
             return this.sameType(type);
+        // Types of different classes are different; withMayBeNull fails for some, e.g., isize
+        if (this.getClass() != type.getClass())
+            return false;
         return this.withMayBeNull(true).sameType(type.withMayBeNull(true));
     }
 
