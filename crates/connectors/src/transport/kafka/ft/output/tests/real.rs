@@ -253,6 +253,54 @@ fn restart_skips_a_commit_whose_reply_was_lost() {
 }
 
 #[test]
+fn restart_rejects_output_emptied_by_retention() {
+    let topic = "ft_recovery_retention";
+    let topics = KafkaResources::create_topics(&[(topic, 2)]);
+    let config: KafkaOutputConfig = serde_json::from_value(json!({
+        "topic": topic,
+        "bootstrap.servers": default_redpanda_server(),
+    }))
+    .unwrap();
+    let mut output =
+        KafkaOutputEndpoint::new(config.clone(), CancellationToken::new(), None).unwrap();
+    output
+        .connect(Arc::new(RecordingCallbacks::default()))
+        .unwrap();
+    for transaction in 0..2 {
+        output
+            .batch_start(transaction, OutputBatchType::Delta)
+            .unwrap();
+        output.push_buffer(b"committed before retention").unwrap();
+        output.batch_end().unwrap();
+    }
+    drop(output);
+    let records = committed(topic, 2);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].partition, 0);
+    assert_eq!(records[1].partition, 1);
+
+    // First delete the latest transaction, leaving an older one in partition 0.
+    // Then empty that partition as well. Neither restart may replay output.
+    for (partition, watermarks) in topics.watermarks(topic, 2).into_iter().enumerate().rev() {
+        let (_, high) = watermarks.unwrap();
+        topics.delete_records(topic, partition as i32, high);
+        assert_eq!(
+            *topics.watermarks(topic, 2)[partition].as_ref().unwrap(),
+            (high, high)
+        );
+        let error = KafkaOutputEndpoint::new(config.clone(), CancellationToken::new(), None)
+            .err()
+            .expect("restart accepted output without its latest committed transaction");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("topic {topic} partition {partition}"))
+                && message.contains("no committed records remain"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
 fn a_replacement_producer_keeps_ownership_after_fencing() {
     let topic = "ft_recovery_real_fence";
     let _topics = KafkaResources::create_topics(&[(topic, 1)]);
