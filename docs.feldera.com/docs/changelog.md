@@ -10,6 +10,14 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Deprecation (SQL): `NULL` map keys are deprecated.  A `MAP` constructor
+  such as `MAP[k, v]`, or a `MAP(sub-query)`, still creates a map with a
+  `NULL` key when the key is `NULL`, but the pipeline now logs an error
+  the first time this happens.  A future release will report a runtime
+  error instead.  To avoid `NULL` keys, replace them, for example with
+  `COALESCE(k, '')`, or remove the rows with `WHERE k IS NOT NULL`.  See
+  [NULL map keys](/sql/map#null-map-keys).
+
 - Incompatible change: `GET /v0/pipelines/{name}/samply_profile?latest=true`
   returns 204 No Content without a `Retry-After` header when no Samply
   profile was collected. Before, it returned 400 with `NoSamplyProfile`.

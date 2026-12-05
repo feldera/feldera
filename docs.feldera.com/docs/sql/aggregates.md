@@ -191,7 +191,7 @@ In addition, the following two constructors act as aggregates:
 | Constructor        | Description                                                                                                                           | Example                                                                                                    |
 |--------------------|---------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------|
 | `ARRAY(sub-query)` | Creates an array from the result of a sub-query. If the subquery returns a tuple, the array will be an array of tuples.               | `SELECT ARRAY(SELECT empno FROM emp)` or `SELECT ARRAY(SELECT empno, dept FROM emp)`                       |
-| `MAP(sub-query)`   | Creates a map from the result of a sub-query that returns two columns. If multiple entries have the same key, the largest value wins. | `SELECT MAP(SELECT empno, deptno FROM emp)`                                                                |
+| `MAP(sub-query)`   | Creates a map from the result of a sub-query that returns two columns. If multiple entries have the same key, the largest value wins. A `NULL` key is [deprecated](map.md#null-map-keys). | `SELECT MAP(SELECT empno, deptno FROM emp)`                                                                |
 
 ## Window aggregate functions
 

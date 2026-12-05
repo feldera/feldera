@@ -23,6 +23,14 @@ map's values are nullable `INT` values.
 Map literals have the syntax `MAP[`key `,` value ( `,` key `,` value )* `]`.
 Here is an example: `SELECT MAP['hi',2]`.
 
+## NULL map keys
+
+A map can have a `NULL` key only when a `MAP` constructor or a
+[`MAP(sub-query)`](aggregates.md#map) gets a `NULL` key: for example,
+`MAP[k, 1]` has a `NULL` key when column `k` is `NULL`.  `NULL` map
+keys are deprecated, and a future release will report a runtime error
+for them.
+
 ## Comparison Operations on Maps
 
 Comparison operations (`=`, `<>`, `!=`, `>`, `<`, `>=`, `<=`) can be applied to maps and work as follows:

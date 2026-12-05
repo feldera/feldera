@@ -2221,10 +2221,12 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 DBSPVariablePath accumulator = accumulatorType.var();
                 String functionName;
                 functionName = "map_agg" + mapType.nullableSuffix();
+                DBSPTupleExpression pair = ExpressionCompiler.expandTuple(node, row.deref())
+                        .to(DBSPTupleExpression.class);
+                DBSPExpression entry = new DBSPTupleExpression(node, pair.getTypeAsTuple(),
+                        ExpressionCompiler.checkMapKey(node, pair.get(0)), pair.get(1));
                 DBSPExpression increment = new DBSPApplyExpression(node, functionName, DBSPTypeVoid.INSTANCE,
-                        accumulator.borrow(true),
-                        ExpressionCompiler.expandTuple(node, row.deref()),
-                        this.compiler.weightVar);
+                        accumulator.borrow(true), entry, this.compiler.weightVar);
                 DBSPTypeUser semigroup = new DBSPTypeUser(
                         node, SEMIGROUP, "ConcatSemigroup", false, accumulatorType);
                 DBSPVariablePath p = accumulatorType.var();
