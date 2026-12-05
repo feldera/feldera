@@ -1,6 +1,8 @@
 import { expect, type Page, test } from '@playwright/test'
 
-// The scrollbar must count, so the test runs with visible scrollbars.
+// Headless Chromium hides scrollbars, and a hidden scrollbar has no width. The test shows them,
+// because the vertical scrollbar of the event list takes width from its content. That lost width
+// can make the content too wide, which adds the horizontal scrollbar that this test looks for.
 test.use({ launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] } })
 
 const latestVersion = '99.0.0-health-e2e'

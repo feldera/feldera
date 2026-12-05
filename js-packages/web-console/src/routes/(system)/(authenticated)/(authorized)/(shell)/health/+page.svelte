@@ -267,7 +267,7 @@
     inlineClass="px-3 pt-3"
   >
     {#snippet main()}
-      <!-- The open drawer reaches the right and bottom edges of the window, so the padding is here. -->
+      <!-- This column has the right and bottom padding, so that the open drawer reaches the window edges. -->
       <div
         class="flex h-full flex-1 flex-col gap-8 rounded-container pb-5 {selectedEvent
           ? ''

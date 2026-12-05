@@ -94,6 +94,8 @@ describe('PipelineEventHistory', () => {
 
   it('shows the updated text in the timeline header', async () => {
     renderHistory({ events: [makeEvent(10)], updatedText: 'updated 5m ago' })
+    // The header shows the status chip two times: after the label and at the right end of the row.
+    // Thus the text of the page has "Operational" two times.
     await expect
       .element(document.body)
       .toHaveTextContent('Pipeline status Operational Operational updated 5m ago')

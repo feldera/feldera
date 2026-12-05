@@ -354,7 +354,8 @@
   <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
     <span class="text-base font-medium">{label}</span>
     {@render statusLabel()}
-    <!-- A copy of the status at the right end, for the eye only. -->
+    <!-- The header shows the status a second time, at the right end of the row. -->
+    <!-- `aria-hidden` makes screen readers read the status one time only. -->
     <div class="ml-auto flex items-center gap-x-2" aria-hidden="true">
       {@render statusLabel()}
     </div>
