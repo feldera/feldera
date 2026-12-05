@@ -6,6 +6,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperatorBase;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamAggregateOperator;
@@ -29,6 +30,9 @@ import org.junit.Ignore;
 import org.junit.Test;
 
 import java.io.PrintStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 public class Regression2Tests extends SqlIoTest {
     @Test
@@ -1374,19 +1378,19 @@ public class Regression2Tests extends SqlIoTest {
                 CREATE TABLE S(x INT);
                 CREATE TABLE U(x INT);
                 CREATE VIEW V AS SELECT /*+ broadcast(T), shard(S), balance(U) */ * FROM T JOIN S USING (x) JOIN U USING (x);""");
+        // Each join keeps its hints, whatever join operator implements it
         ccs.visit(new CircuitVisitor(ccs.compiler) {
-            int joins = 0;
+            final List<String> strategies = new ArrayList<>();
 
             @Override
-            public void postorder(DBSPStreamJoinOperator join) {
-                String strat = join.annotations.get(JoinStrategy.class).toString();
-                this.joins++;
-                Assert.assertTrue(strat.equals("[Broadcast(t), Shard(s)]") || strat.equals("[Balance(u)]"));
+            public void postorder(DBSPJoinBaseOperator join) {
+                this.strategies.add(join.annotations.get(JoinStrategy.class).toString());
             }
 
             @Override
             public void endVisit() {
-                Assert.assertEquals(2, this.joins);
+                Collections.sort(this.strategies);
+                Assert.assertEquals("[[Balance(u)], [Broadcast(t), Shard(s)]]", this.strategies.toString());
             }
         });
     }
