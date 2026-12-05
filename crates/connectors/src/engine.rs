@@ -678,7 +678,8 @@ pub enum NextOutput {
 /// Where the thread of an output connector takes what it sends.
 ///
 /// The thread calls [`Self::next`] in a loop. It sends each batch that the source returns, and
-/// then calls [`Self::delivered`], so one batch is on its way at a time. A source does not
+/// then calls [`Self::delivered`], so one batch is on its way at a time; or
+/// [`Self::interrupted`], if the pipeline stopped while the connector sent it. A source does not
 /// wait: it tells the thread to, so that the thread checks between any two calls whether it
 /// must exit. When the controller removes the connector, the thread calls
 /// [`Self::disconnected`] before it exits.
@@ -695,6 +696,16 @@ pub trait OutputSource: Send {
     /// has returned: the destination holds the batch, unless the connector reported that it
     /// could not send it.
     fn delivered(&mut self);
+
+    /// Records that the pipeline stopped while the connector sent the batch that [`Self::next`]
+    /// returned last, so the stop may have cut the send short; the thread exits next. By default
+    /// the batch counts as sent ([`Self::delivered`]). A source that keeps a cursor for the
+    /// connector can keep the cursor before the batch instead, so that the connector sends the
+    /// batch again after a restart. An error of the encoder or of the endpoint does not hold a
+    /// batch back.
+    fn interrupted(&mut self) {
+        self.delivered();
+    }
 
     /// Records that the controller removed the connector, or refused or failed to add it, so
     /// that the source can let go of what it keeps for the connector. It is the last call to

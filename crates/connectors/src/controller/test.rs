@@ -84,7 +84,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread::{self, sleep},
@@ -1400,6 +1400,10 @@ enum OutputEvent {
     /// the source handed out last.
     Delivered,
 
+    /// The thread told the source that the pipeline stopped while the
+    /// endpoint sent the batch that the source handed out last.
+    Interrupted,
+
     /// The thread told the source that the controller removed the endpoint.
     Disconnected,
 }
@@ -1423,6 +1427,16 @@ struct OutputScript {
 
     /// Whether the engine fails to supply the source.
     fails: Arc<AtomicBool>,
+
+    /// How many of the next batches the endpoint fails to end.
+    fails_batch_ends: Arc<AtomicUsize>,
+
+    /// The token of a stop of the pipeline: if set, the endpoint ends a batch
+    /// only once the pipeline stops, as one that waits for its destination.
+    ends_at_stop: Arc<Mutex<Option<CancellationToken>>>,
+
+    /// Whether the endpoint waits in the end of a batch.
+    waits_to_end: Arc<AtomicBool>,
 }
 
 impl OutputScript {
@@ -1465,6 +1479,10 @@ impl OutputSource for OutputScript {
         self.events.lock().unwrap().push(OutputEvent::Delivered);
     }
 
+    fn interrupted(&mut self) {
+        self.events.lock().unwrap().push(OutputEvent::Interrupted);
+    }
+
     fn disconnected(&mut self) {
         self.events.lock().unwrap().push(OutputEvent::Disconnected);
     }
@@ -1503,7 +1521,20 @@ impl OutputEndpoint for OutputScript {
     }
 
     fn batch_end(&mut self) -> Result<(), anyhow::Error> {
+        let stop = self.ends_at_stop.lock().unwrap().clone();
+        if let Some(stop) = stop {
+            self.waits_to_end.store(true, Ordering::Release);
+            while !stop.is_cancelled() {
+                sleep(Duration::from_millis(10));
+            }
+        }
         self.events.lock().unwrap().push(OutputEvent::End);
+        // Only the endpoint's thread ends batches.
+        let fails = self.fails_batch_ends.load(Ordering::Acquire);
+        if fails > 0 {
+            self.fails_batch_ends.store(fails - 1, Ordering::Release);
+            anyhow::bail!("the destination refused the batch");
+        }
         Ok(())
     }
 
@@ -1594,6 +1625,15 @@ fn scripted_controller(
     engine: &dyn PipelineTestEngine,
     script: &OutputScript,
 ) -> (Controller, Vec<NamedTempFile>) {
+    scripted_controller_reporting(engine, script, Box::new(|e, _| panic!("error: {e}")))
+}
+
+/// The controller of [`scripted_controller`], which reports each error to `error_cb`.
+fn scripted_controller_reporting(
+    engine: &dyn PipelineTestEngine,
+    script: &OutputScript,
+    error_cb: ControllerErrorCallback,
+) -> (Controller, Vec<NamedTempFile>) {
     let (input_files, inputs) = multiple_input_files(3);
     let config: PipelineConfig = serde_json::from_value(json!({
         "name": "test",
@@ -1615,13 +1655,8 @@ fn scripted_controller(
             Ok(circuit)
         }
     });
-    let controller = Controller::with_test_config(
-        scripted,
-        &engine.open_storage(),
-        &config,
-        Box::new(|e, _| panic!("error: {e}")),
-    )
-    .unwrap();
+    let controller =
+        Controller::with_test_config(scripted, &engine.open_storage(), &config, error_cb).unwrap();
     (controller, input_files)
 }
 
@@ -1748,6 +1783,101 @@ pub fn an_engine_supplies_the_output_source_of_an_endpoint(engine: &dyn Pipeline
         "the circuit thread queued output for the endpoint"
     );
     controller.stop().unwrap();
+}
+
+/// An error of the endpoint does not hold a batch of an engine's source back:
+/// the thread reports the error, and the source hears that the batch was sent.
+#[engine_test]
+pub fn an_error_of_the_endpoint_does_not_hold_a_batch_back(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let script = OutputScript::default();
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (controller, _input_files) = scripted_controller_reporting(
+        engine,
+        &script,
+        Box::new({
+            let errors = errors.clone();
+            move |error, _| errors.lock().unwrap().push(error.to_string())
+        }),
+    );
+    controller
+        .add_output_endpoint(
+            SCRIPTED,
+            &scripted_endpoint_config(false),
+            Box::new(script.clone()),
+            None,
+        )
+        .unwrap();
+    script.fails_batch_ends.store(1, Ordering::Release);
+    controller.start();
+
+    let rows = for_ids(10..12);
+    let data = engine
+        .output_batch(&relation(), rows.rows(), rows.weights())
+        .unwrap();
+    script.hand_out(OutputBatch {
+        data: Some(data),
+        batch_type: OutputBatchType::Delta,
+        transaction: 7,
+        processed_records: None,
+    });
+    assert_eq!(
+        script.events_after(1),
+        [
+            OutputEvent::Start(7, OutputBatchType::Delta),
+            OutputEvent::End,
+            OutputEvent::Delivered,
+        ]
+    );
+    assert!(
+        errors
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|error| error.contains("the destination refused the batch")),
+        "{:?}",
+        errors.lock().unwrap()
+    );
+    controller.stop().unwrap();
+}
+
+/// A batch whose end a stop cuts short is not counted as sent: the source
+/// hears that the stop interrupted it, so that a source that keeps a cursor
+/// sends it again after a restart.
+#[engine_test]
+pub fn a_batch_that_a_stop_cuts_short_is_not_sent(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine);
+    let script = pipeline.script.clone();
+    *script.ends_at_stop.lock().unwrap() = Some(pipeline.controller.shutdown_token().clone());
+    pipeline.controller.start();
+    let rows = for_ids(10..12);
+    let data = engine
+        .output_batch(&relation(), rows.rows(), rows.weights())
+        .unwrap();
+    script.hand_out(OutputBatch {
+        data: Some(data),
+        batch_type: OutputBatchType::Delta,
+        transaction: 7,
+        processed_records: None,
+    });
+    wait(
+        || script.waits_to_end.load(Ordering::Acquire),
+        default_timeout_ms(),
+    )
+    .expect("the endpoint never ended the batch");
+
+    // The stop joins the endpoint's thread, so the thread is done with the
+    // source when it returns.
+    pipeline.controller.stop().unwrap();
+    assert_eq!(
+        *script.events.lock().unwrap(),
+        [
+            OutputEvent::Start(7, OutputBatchType::Delta),
+            OutputEvent::End,
+            OutputEvent::Interrupted,
+        ]
+    );
 }
 
 /// The controller refuses an endpoint that asks for an initial snapshot, when

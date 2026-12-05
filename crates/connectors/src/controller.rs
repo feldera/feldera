@@ -8554,6 +8554,10 @@ impl OutputSource for EngineOutput {
         }
     }
 
+    fn interrupted(&mut self) {
+        self.source.interrupted();
+    }
+
     fn disconnected(&mut self) {
         self.source.disconnected();
     }
@@ -10966,6 +10970,9 @@ impl ControllerInner {
                     &controller,
                 );
             }
+            // A stop may have cut the send short.  An error of the encoder or
+            // of the endpoint does not hold the batch back.
+            let interrupted = controller.shutdown_token().is_cancelled();
 
             // After the output and before the count that completes tokens
             // moves.  The steps of an open transaction carry no count; they
@@ -10975,7 +10982,11 @@ impl ControllerInner {
                     .consumer()
                     .steps_processed(processed.total_processed_steps);
             }
-            source.delivered();
+            if interrupted {
+                source.interrupted();
+            } else {
+                source.delivered();
+            }
         }
     }
 
