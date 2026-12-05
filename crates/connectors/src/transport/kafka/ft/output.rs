@@ -763,36 +763,28 @@ impl KafkaOutputEndpoint {
         let mut next_transaction = 0;
         for partition in 0..n_partitions {
             let ctp = Ctp::new(&consumer, topic, partition as i32);
-            let watermarks = ctp
-                .fetch_watermarks(None)
-                .map_err(|e| anyhow!("error retrieving watermarks for topic '{topic}': {e}",))?;
-            if !watermarks.is_empty() {
-                if let Some(msg) = ctp.read_last_message(&watermarks)? {
-                    let key = OutputPosition::from_message(&msg).with_context(|| {
-                        format!(
-                            "message at offset {} in {ctp} should have transaction and substep as its key or in its '{POSITION_HEADER}' header",
-                            msg.offset()
-                        )
-                    })?;
-                    next_transaction = max(next_transaction, key.transaction + 1);
-                }
-            } else if watermarks != (0..0) {
-                // The partition is empty, but it has nonzero watermarks:
-                //
-                // - If it once had some content, which is now all deleted or expired, we can't
-                //   continue because we need to know about at least the most recent step.
-                //
-                // - Maybe it has always been empty of real content, but a producer once started
-                //   a transaction and either aborted it or didn't write anything, and then the
-                //   segment was compacted.  We could have a heuristic for that by checking for
-                //   a relatively small `high` value, e.g. <1000.
-                //
-                // For now, just warn.
-                warn!(
-                    "{ctp} is empty but has nonzero high watermark {}",
-                    watermarks.end
-                );
+            let fetch_watermarks = || {
+                ctp.fetch_watermarks(None)
+                    .with_context(|| format!("error retrieving watermarks for {ctp}"))
             };
+            let watermarks = fetch_watermarks()?;
+            if let Some(msg) = ctp.read_last_message(&watermarks)? {
+                let key = OutputPosition::from_message(&msg).with_context(|| {
+                    format!(
+                        "message at offset {} in {ctp} should have transaction and substep as its key or in its '{POSITION_HEADER}' header",
+                        msg.offset()
+                    )
+                })?;
+                next_transaction = max(next_transaction, key.transaction + 1);
+            } else if watermarks.start > 0
+                || (!watermarks.is_empty() && fetch_watermarks()?.start > 0)
+            {
+                // Retention may have advanced the start offset during the read.
+                // This partition could have held the latest commit, even if others still have data.
+                bail!(
+                    "cannot recover exactly-once Kafka output for {ctp}: no committed records remain after the log start offset advanced"
+                );
+            }
         }
         Ok((n_partitions, next_transaction))
     }
