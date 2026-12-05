@@ -8,6 +8,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.CompactName;
 import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
@@ -383,18 +384,13 @@ public class PrimitivesTests extends SqlIoTest {
                 parsed.get("mir").get(name).get("operation").asText());
     }
 
-    /** A compiler for the Gen-2 engine whose optimizer ends with {@link Gen2Lowering}, which the
-     * optimizer does not run by default yet. */
+    /** A compiler for the Gen-2 engine, whose optimizer ends with {@link Gen2Lowering}. */
     DBSPCompiler gen2Compiler(String sql) {
         CompilerOptions options = this.testOptions();
         options.ioOptions.gen2 = true;
         options.languageOptions.incrementalize = true;
         options.ioOptions.checkSerialization = true;
         DBSPCompiler compiler = new DBSPCompiler(options);
-        // TODO: remove this hook, which exists for testing and debugging, once the optimizer
-        // runs Gen2Lowering again.
-        compiler.optimizerHook = optimizer ->
-                optimizer.insertAfter(CircuitStatistics.class, new Gen2Lowering(compiler));
         compiler.submitStatementsForCompilation(sql);
         return compiler;
     }
@@ -671,12 +667,22 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE TABLE t(k INT, v INT) WITH ('append_only' = 'true');
                 CREATE VIEW mn AS SELECT k, MIN(v) FROM t GROUP BY k;""");
         RecordIds beforeLowering = new RecordIds();
-        // Inserted after CircuitStatistics, ahead of the lowering that gen2Compiler adds there
-        compiler.optimizerHook = compiler.optimizerHook.andThen(
-                optimizer -> optimizer.insertAfter(CircuitStatistics.class, beforeLowering));
+        // Inserted after CircuitStatistics, ahead of the lowering
+        compiler.optimizerHook = optimizer -> optimizer.insertAfter(CircuitStatistics.class, beforeLowering);
         Set<String> afterLowering = persistentIds(finalCircuit(compiler));
         Assert.assertFalse(beforeLowering.ids.isEmpty());
         Assert.assertTrue(afterLowering.containsAll(beforeLowering.ids));
+    }
+
+    /** The lowering copies the operator that garbage-collects the input of the aggregate of a
+     * SESSION, and the copy keeps the persistent id that the lowering checks. */
+    @Test
+    public void loweringKeepsPersistentIdsOfTraceRetention() {
+        DBSPCircuit circuit = this.gen2Circuit("""
+                CREATE TABLE t(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, k INT);
+                CREATE VIEW v AS SELECT * FROM
+                TABLE(SESSION(TABLE t, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));""");
+        Assert.assertFalse(all(circuit, DBSPIntegrateTraceRetainNValuesOperator.class).isEmpty());
     }
 
     static Set<String> integralIds(DBSPCircuit circuit) {

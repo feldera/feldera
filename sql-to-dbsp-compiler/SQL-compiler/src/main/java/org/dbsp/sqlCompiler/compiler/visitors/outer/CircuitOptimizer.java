@@ -259,11 +259,7 @@ public class CircuitOptimizer extends Passes {
         this.add(new MerkleHashes(compiler));
         this.add(new TagRegions(compiler));
         this.add(new CircuitStatistics(compiler));
-        // The Gen-2 engine runs the chain aggregates and joins that Gen2Lowering replaces with
-        // primitives, so the compiler does not lower its circuits yet; PrimitivesTests adds the
-        // pass back.
-        // TODO: re-enable once the Gen-2 engine runs the primitives.
-        // this.add(new Conditional(compiler, new Gen2Lowering(compiler), () -> options.ioOptions.gen2));
+        this.add(new Conditional(compiler, new Gen2Lowering(compiler), () -> options.ioOptions.gen2));
     }
 
     /** Every pass must leave a circuit with consistent stream kinds; when the testing option
