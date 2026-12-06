@@ -193,6 +193,7 @@ mod test {
 
     fn stopped_pipeline(name: &str) -> ExtendedPipelineDescrMonitoring {
         ExtendedPipelineDescrMonitoring {
+            staged_program: None,
             id: PipelineId(Uuid::from_u128(1)),
             name: name.to_string(),
             description: Default::default(),

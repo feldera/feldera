@@ -35,6 +35,8 @@ use uuid::uuid;
 /// First example [`ExtendedPipelineDescr`] the database could return.
 fn extended_pipeline_1() -> ExtendedPipelineDescr {
     ExtendedPipelineDescr {
+        max_program_version: Version(0),
+        staged_program: None,
         id: PipelineId(uuid!("67e55044-10b1-426f-9247-bb680e5fe0c8")),
         name: "example1".to_string(),
         description: "Description of the pipeline example1".to_string(),
@@ -95,6 +97,8 @@ fn extended_pipeline_1() -> ExtendedPipelineDescr {
 /// Second example [`ExtendedPipelineDescr`] the database could return.
 fn extended_pipeline_2() -> ExtendedPipelineDescr {
     ExtendedPipelineDescr {
+        max_program_version: Version(0),
+        staged_program: None,
         id: PipelineId(uuid!("67e55044-10b1-426f-9247-bb680e5fe0c9")),
         name: "example2".to_string(),
         description: "Description of the pipeline example2".to_string(),
@@ -191,6 +195,7 @@ fn extended_pipeline_2() -> ExtendedPipelineDescr {
 /// example should always succeed as it uses field values that were directly serialized prior.
 fn pipeline_info_internal_to_external(pipeline: PipelineInfoInternal) -> PipelineInfo {
     PipelineInfo {
+        staged_program: None,
         id: pipeline.id,
         name: pipeline.name,
         client_metadata: pipeline.client_metadata,
@@ -259,6 +264,7 @@ fn pipeline_selected_info_internal_to_external(
     pipeline: PipelineSelectedInfoInternal,
 ) -> PipelineSelectedInfo {
     PipelineSelectedInfo {
+        staged_program: None,
         id: pipeline.id,
         name: pipeline.name,
         client_metadata: pipeline.client_metadata,

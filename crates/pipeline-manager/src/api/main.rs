@@ -193,6 +193,8 @@ It contains the following fields:
         endpoints::pipeline_management::post_pipeline,
         endpoints::pipeline_management::put_pipeline,
         endpoints::pipeline_management::patch_pipeline,
+        endpoints::pipeline_management::patch_staged_program,
+        endpoints::pipeline_management::delete_staged_program,
         endpoints::pipeline_management::post_update_runtime,
         endpoints::pipeline_management::post_pipeline_diff,
         endpoints::pipeline_management::post_validate_program,
@@ -333,6 +335,8 @@ It contains the following fields:
         crate::api::endpoints::pipeline_management::GetPipelineParameters,
         crate::api::endpoints::pipeline_management::PostPutPipeline,
         crate::api::endpoints::pipeline_management::PatchPipeline,
+        crate::api::endpoints::pipeline_management::PatchStagedProgram,
+        crate::api::endpoints::pipeline_management::StagedProgramInfo,
         crate::api::endpoints::pipeline_management::PostStopPipelineParameters,
         crate::api::endpoints::pipeline_management::PipelineDiffRequest,
         crate::api::endpoints::pipeline_management::ValidateProgramRequest,
@@ -981,6 +985,8 @@ fn api_scope(base_path: &str) -> Scope {
         .service(endpoints::pipeline_management::post_pipeline)
         .service(endpoints::pipeline_management::put_pipeline)
         .service(endpoints::pipeline_management::patch_pipeline)
+        .service(endpoints::pipeline_management::patch_staged_program)
+        .service(endpoints::pipeline_management::delete_staged_program)
         .service(endpoints::pipeline_management::post_pipeline_testing)
         .service(endpoints::pipeline_management::post_update_runtime)
         .service(endpoints::pipeline_management::post_pipeline_diff)

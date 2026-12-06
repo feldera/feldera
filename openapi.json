@@ -5765,6 +5765,157 @@
         ]
       }
     },
+    "/v0/pipelines/{pipeline_name}/staged": {
+      "delete": {
+        "tags": [
+          "Pipeline CRUD"
+        ],
+        "summary": "Discard Staged Program",
+        "description": "Required role: `write` or higher.\n\nDiscard the staged program. The active program does not change.",
+        "operationId": "delete_staged_program",
+        "parameters": [
+          {
+            "name": "pipeline_name",
+            "in": "path",
+            "description": "Unique pipeline name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Staged program is discarded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Pipeline with that name does not exist, or it has no staged program",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "JSON web token (JWT) or API key": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "Pipeline CRUD"
+        ],
+        "summary": "Stage Program",
+        "description": "Required role: `write` or higher.\n\nStage a program that replaces the active program at the next start. The staged program\ncompiles while the pipeline continues to run the active program. Thus a restart with\n`/start?staged_program_version=N` does not wait for the compilation.\n\nThis is an unstable feature. Enable it with the unstable feature `staged_program`.\n\nA missing field keeps the staged value, or the active value if no program is staged.\nIf the result is equal to the active program and its platform version, the endpoint discards\nthe staged program. Stage the active program to compile it for a new platform version.\nWhile a program is staged, a `PATCH` of the program fields of the pipeline fails.",
+        "operationId": "patch_staged_program",
+        "parameters": [
+          {
+            "name": "pipeline_name",
+            "in": "path",
+            "description": "Unique pipeline name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchStagedProgram"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Program is staged",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid program configuration, or Rust UDFs are not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Pipeline with that name does not exist",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "message": "Unknown pipeline name 'non-existent-pipeline'",
+                  "error_code": "UnknownPipelineName",
+                  "details": {
+                    "pipeline_name": "non-existent-pipeline"
+                  }
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "The unstable feature `staged_program` is not enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "JSON web token (JWT) or API key": []
+          }
+        ]
+      }
+    },
     "/v0/pipelines/{pipeline_name}/start": {
       "post": {
         "tags": [
@@ -5826,6 +5977,17 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "staged_program_version",
+            "in": "query",
+            "description": "Makes the staged program with this version the active program before the start\n(unstable feature `staged_program`). The pipeline must be stopped, and the staged\nprogram must have compilation status `success`. If the staged program has a different\nversion, it changed after you read it, and the start fails.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "nullable": true
+            }
           }
         ],
         "responses": {
@@ -5853,7 +6015,7 @@
             }
           },
           "404": {
-            "description": "Pipeline with that name does not exist",
+            "description": "Pipeline with that name does not exist, or `staged_program_version` is given and no program is staged",
             "content": {
               "application/json": {
                 "schema": {
@@ -5865,6 +6027,26 @@
                   "details": {
                     "pipeline_name": "non-existent-pipeline"
                   }
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "`staged_program_version` is given and the unstable feature `staged_program` is not enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The staged program has a different version than `staged_program_version`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -13714,6 +13896,32 @@
         ],
         "description": "Partially update the pipeline (PATCH).\n\nNote that the patching only applies to the main fields, not subfields.\nFor instance, it is not possible to update only the number of workers;\nit is required to again pass the whole runtime configuration with the\nchange."
       },
+      "PatchStagedProgram": {
+        "type": "object",
+        "description": "The program fields of a staged program (PATCH). A missing field keeps the staged value, or\nthe active value if no program is staged.",
+        "properties": {
+          "program_code": {
+            "type": "string",
+            "nullable": true
+          },
+          "program_config": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProgramConfig"
+              }
+            ],
+            "nullable": true
+          },
+          "udf_rust": {
+            "type": "string",
+            "nullable": true
+          },
+          "udf_toml": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
       "PermanentSuspendError": {
         "oneOf": [
           {
@@ -14296,6 +14504,14 @@
               "runtime_config": {
                 "$ref": "#/components/schemas/RuntimeConfig"
               },
+              "staged_program": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/StagedProgramInfo"
+                  }
+                ],
+                "nullable": true
+              },
               "storage_status": {
                 "$ref": "#/components/schemas/StorageStatus"
               },
@@ -14591,6 +14807,14 @@
                 "allOf": [
                   {
                     "$ref": "#/components/schemas/RuntimeConfig"
+                  }
+                ],
+                "nullable": true
+              },
+              "staged_program": {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/StagedProgramInfo"
                   }
                 ],
                 "nullable": true
@@ -16778,6 +17002,59 @@
           "UUID",
           "VARIANT"
         ]
+      },
+      "StagedProgramInfo": {
+        "type": "object",
+        "description": "A program that replaces the active program at the next start. It compiles while the pipeline\ncontinues to run the active program. The code, configuration and error fields are present\nonly if the request selects all pipeline fields.",
+        "required": [
+          "platform_version",
+          "program_version",
+          "program_status",
+          "program_status_since"
+        ],
+        "properties": {
+          "platform_version": {
+            "type": "string"
+          },
+          "program_code": {
+            "type": "string",
+            "nullable": true
+          },
+          "program_config": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProgramConfig"
+              }
+            ],
+            "nullable": true
+          },
+          "program_error": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ProgramError"
+              }
+            ],
+            "nullable": true
+          },
+          "program_status": {
+            "$ref": "#/components/schemas/ProgramStatus"
+          },
+          "program_status_since": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "program_version": {
+            "$ref": "#/components/schemas/Version"
+          },
+          "udf_rust": {
+            "type": "string",
+            "nullable": true
+          },
+          "udf_toml": {
+            "type": "string",
+            "nullable": true
+          }
+        }
       },
       "StartFromCheckpoint": {
         "oneOf": [
