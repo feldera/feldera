@@ -391,7 +391,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn drops_page_cache() {
-        use super::drop_page_cache;
+        use super::{drop_file, drop_page_cache};
         use std::io::Write;
 
         // `/tmp` may be `tmpfs`, which cannot drop its pages, so use the
@@ -407,31 +407,62 @@ pub(crate) mod tests {
             std::fs::read(dir.path().join(name)).unwrap();
         }
         let pages = (1 << 20) / page_size();
-        let cached = || -> usize {
+        let cached = || -> Vec<usize> {
             names
                 .iter()
                 .map(|name| cached_pages(&dir.path().join(name)))
-                .sum()
+                .collect()
         };
-        assert_eq!(
-            cached(),
-            3 * pages,
-            "the files must start in the page cache"
+        // Memory pressure on the host can evict some pages at any time, so
+        // "cached" means more than half of the file's pages.
+        let is_cached = |n: usize| n > pages / 2;
+        assert!(
+            cached().into_iter().all(is_cached),
+            "the files must start in the page cache: {:?}",
+            cached()
         );
 
         assert_eq!(drop_page_cache(dir.path(), &mut || true), 0);
-        assert_eq!(cached(), 3 * pages);
+        assert!(cached().into_iter().all(is_cached), "{:?}", cached());
 
+        // `POSIX_FADV_DONTNEED` skips pages that the kernel holds at that
+        // moment, so drop again (as `check` does) until `done`.
+        let retry = |done: &dyn Fn(&[usize]) -> bool, again: &mut dyn FnMut()| {
+            for _ in 0..50 {
+                if done(&cached()) {
+                    break;
+                }
+                again();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            cached()
+        };
+
+        // A drop that stops after one check drops exactly one file.
         let mut checks = 0;
         let one = drop_page_cache(dir.path(), &mut || {
             checks += 1;
             checks > 1
         });
         assert_eq!(one, 1);
-        assert_eq!(cached(), 2 * pages);
+        // The dropped file has the fewest cached pages. Drop it again by name,
+        // because `read_dir` order can change between calls.
+        let counts = cached();
+        let dropped = (0..names.len()).min_by_key(|&i| counts[i]).unwrap();
+        let one_dropped = |counts: &[usize]| {
+            counts.iter().filter(|&&n| n == 0).count() == 1
+                && counts.iter().filter(|&&n| is_cached(n)).count() == 2
+        };
+        let counts = retry(&one_dropped, &mut || {
+            assert!(drop_file(&dir.path().join(names[dropped])))
+        });
+        assert!(one_dropped(&counts), "{counts:?}");
 
         // Files still being written are dropped too.
-        assert_eq!(drop_page_cache(dir.path(), &mut || false), 3);
-        assert_eq!(cached(), 0);
+        let drop_all = || drop_page_cache(dir.path(), &mut || false);
+        assert_eq!(drop_all(), 3);
+        let all_dropped = |counts: &[usize]| counts.iter().all(|&n| n == 0);
+        let counts = retry(&all_dropped, &mut || assert_eq!(drop_all(), 3));
+        assert!(all_dropped(&counts), "{counts:?}");
     }
 }
