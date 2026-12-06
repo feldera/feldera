@@ -7912,9 +7912,9 @@ dependencies = [
 
 [[package]]
 name = "marrow"
-version = "0.3.1"
+version = "0.4.0-rc.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "789b43b5511b6037f7230829f87eac922fcfa13568362a5aa2eccb1bc0b07cb0"
+checksum = "2fa40ecb90dedd4ee8dfd34f636fc194d54be5b6a54f0abf484fe1b9c9689915"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -11770,9 +11770,9 @@ dependencies = [
 
 [[package]]
 name = "serde_arrow"
-version = "0.15.1"
+version = "0.16.0-rc.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eef6f03bec0418bbde0fa9c070a5fee5b793c9cc4a392613d37c1de7ee211db5"
+checksum = "38c109fc5dc81094bd2bccaca6f0e8fb464f181e232ea132d021fa8cdc7d0bec"
 dependencies = [
  "arrow-array",
  "arrow-schema",
