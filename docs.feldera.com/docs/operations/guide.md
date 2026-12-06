@@ -52,7 +52,7 @@ the following methods:
  ```
 * the `support_bundle` [function in the Python SDK](https://docs.feldera.com/python/examples.html#retrieve-a-support-bundle-for-a-pipeline).
 * the web-console has a button to download the bundle for a pipeline
-* or the `support_bundle` [endpoint in the REST API](/api/download-support-bundle).
+* or the `support_bundle` [endpoint in the REST API](/api/#operation/get_pipeline_support_bundle).
 
 A downloaded bundle can be read back in the web console: press the "Open support bundle"
 button on the home page to upload and vie the bundle in the profile viewer, which shows the
@@ -68,9 +68,9 @@ for credentials, and check a bundle before you share it.
 
 The support bundle has the following content:
 
-1. **Pipeline Logs**: for warnings and errors from the [logs](/api/stream-pipeline-logs) endpoint.
+1. **Pipeline Logs**: for warnings and errors from the [logs](/api/#operation/get_pipeline_logs) endpoint.
 
-2. **Pipeline Configuration**: the [pipeline configuration](/api/get-pipeline), including the SQL code and connector settings.
+2. **Pipeline Configuration**: the [pipeline configuration](/api/#operation/get_pipeline), including the SQL code and connector settings.
    The SQL code and connector settings are included as supplied, including inline credentials.
    A URL password or a `password=` value in the error fields of the record is
    replaced with `[REDACTED]`. Where the end of a credential cannot be
@@ -85,9 +85,9 @@ The support bundle has the following content:
    messages. The dataflow graph is a separate item of the bundle: to leave it
    out, use `fda support-bundle --no-dataflow-graph` or `dataflow_graph=false`.
 
-3. **Pipeline Metrics**: from the [pipeline metrics](/api/get-pipeline-metrics) endpoint.
+3. **Pipeline Metrics**: from the [pipeline metrics](/api/#operation/get_pipeline_metrics) endpoint.
 
-4. **Endpoint Stats**: from the [stats](/api/get-pipeline-stats) endpoint.
+4. **Endpoint Stats**: from the [stats](/api/#operation/get_pipeline_stats) endpoint.
    The bundle collector calls this endpoint with
    `?include_connector_errors=true` so the saved `stats.json` contains the
    most recent per-endpoint error messages alongside the counters. These
@@ -96,9 +96,9 @@ The support bundle has the following content:
    The selector is intended for the bundle collector; regular callers
    polling `/stats` keep getting a lightweight, count-only response.
 
-5. **Circuit Profile**: from the [circuit profile](/api/performance-profile-json) endpoint.
+5. **Circuit Profile**: from the [circuit profile](/api/#operation/get_pipeline_circuit_json_profile) endpoint.
 
-6. **Heap Profile**: from [heap usage](/api/get-heap-profile) endpoint.
+6. **Heap Profile**: from [heap usage](/api/#operation/get_pipeline_heap_profile) endpoint.
 
 7. **Collection Log**: `collection_log.txt`, in a bundle that collects new
    data. It has a line when the collection starts, a line every 10 seconds

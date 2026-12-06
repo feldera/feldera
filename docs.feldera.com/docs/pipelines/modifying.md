@@ -66,13 +66,13 @@ When a modified pipeline is restarted, it performs the following operations:
    argument passed to the pipeline on startup (see [API section](#api) below):
 
    * `bootstrap_policy=await_approval` (default) - the pipeline stops in the `AwaitingApproval`
-     state. Its `deployment_runtime_status_details` property (returned by the [pipeline status endpoint](/api/get-pipeline))
+     state. Its `deployment_runtime_status_details` property (returned by the [pipeline status endpoint](/api/#operation/get_pipeline))
      lists tables, views, and connectors
      affected by the changes.
      At this point the pipeline is paused until the user signals their intention.
      The user can either approve the changes by calling the
-     [`/approve`](/api/approve-bootstrap)
-     API or terminate the pipeline using [`/stop?force=true`](/api/stop-pipeline).
+     [`/approve`](/api/#operation/post_pipeline_approve)
+     API or terminate the pipeline using [`/stop?force=true`](/api/#operation/post_pipeline_stop).
 
    * `bootstrap_policy=allow` - the pipeline proceeds to bootstrap modified views
       as described in the [Bootstrapping](#bootstrapping) section below.
@@ -159,8 +159,8 @@ been recomputed (see [Bootstrapping](#bootstrapping) above).
 updating its existing views while the new and modified views bootstrap in the
 background, then atomically switches the new views in.
 
-Set `concurrent_bootstrap=true` on the [`/start`](/api/start-pipeline) or
-[`/approve`](/api/approve-bootstrap) request to opt into concurrent bootstrapping.
+Set `concurrent_bootstrap=true` on the [`/start`](/api/#operation/post_pipeline_start) or
+[`/approve`](/api/#operation/post_pipeline_approve) request to opt into concurrent bootstrapping.
 
 ### How it works
 
@@ -182,7 +182,7 @@ pipeline with both `concurrent_bootstrap=true` and `silent_bootstrap=true` is re
 
 Both phases report progress: the `concurrent_bootstrap_phase` and
 `concurrent_bootstrap_progress` fields returned by the
-[`/stats`](/api/get-pipeline-stats) endpoint count the operators computed so far, and
+[`/stats`](/api/#operation/get_pipeline_stats) endpoint count the operators computed so far, and
 the Web Console shows the same counts as a `Bootstrapping` progress bar in the
 pipeline's Runtime tab.
 
@@ -197,7 +197,7 @@ Feldera pipelines are compiled and executed using the SQL runtime associated wit
 installed version of the Feldera platform.
 After a Feldera upgrade, existing pipelines continue using the runtime with which they
 were originally compiled; however once the pipeline is recompiled, either via the
-[`/update_runtime` request](/api/recompile-pipeline)
+[`/update_runtime` request](/api/#operation/post_update_runtime)
 or by editing its SQL code, it will use the SQL runtime
 associated with the current version of the Feldera platform. This new runtime may generate
 a slightly different query plan for the same SQL tables and views, which will require going through the bootstrapping process.
@@ -217,7 +217,7 @@ If this is undesirable, use one of the following methods to avoid updating the S
 ### Caveat 2: Starting from an S3 checkpoint
 
 Normally, when restarting, a pipeline continues from the checkpoint taken at the point when the pipeline was stopped, containing
-the pipeline's latest state. If the pipeline crashed or was [force-stopped](/api/stop-pipeline), it will pick up the
+the pipeline's latest state. If the pipeline crashed or was [force-stopped](/api/#operation/post_pipeline_stop), it will pick up the
 last [periodic checkpoint](/pipelines/configuration/#program-configuration), if any.
 
 Alternatively, the user can start the pipeline from a checkpoint in an S3-compatible object
@@ -272,23 +272,23 @@ Concurrent bootstrapping is rejected if the modified pipeline contains new or mo
 In this section we describe the REST API elements related to bootstrapping.
 All of this functionality is also available via the Python SDK and the `fda` CLI tool.
 
-* The `bootstrap_policy` argument to the [`/start` endpoint](/api/start-pipeline). This argument specifies how the pipeline should
+* The `bootstrap_policy` argument to the [`/start` endpoint](/api/#operation/post_pipeline_start). This argument specifies how the pipeline should
   behave when the checkpointed version of the program differs from the current version. The supported values are
   `await_approval`, `allow`, and `reject`. The default value is `await_approval`. See the
   [Restart the pipeline](#3-restart-the-pipeline) section above for details.
 
-* The `silent_bootstrap` argument to the [`/start` endpoint](/api/start-pipeline) and
-  [`/approve` endpoint](/api/approve-bootstrap). Set this argument to `true`
+* The `silent_bootstrap` argument to the [`/start` endpoint](/api/#operation/post_pipeline_start) and
+  [`/approve` endpoint](/api/#operation/post_pipeline_approve). Set this argument to `true`
   to suppress output connector records during bootstrapping, as described in
   [Silent bootstrapping](#silent-bootstrapping).
 
-* The `concurrent_bootstrap` argument to the [`/start` endpoint](/api/start-pipeline) and
-  [`/approve` endpoint](/api/approve-bootstrap). Set this argument to `true` to bootstrap
+* The `concurrent_bootstrap` argument to the [`/start` endpoint](/api/#operation/post_pipeline_start) and
+  [`/approve` endpoint](/api/#operation/post_pipeline_approve). Set this argument to `true` to bootstrap
   new and modified views concurrently, keeping the existing views live, as described in
   [Concurrent bootstrapping](#concurrent-bootstrapping). It is mutually exclusive with
   `silent_bootstrap`.
 
-* Runtime states reported by the [pipeline status endpoint](/api/get-pipeline) in the `deployment_runtime_status` field:
+* Runtime states reported by the [pipeline status endpoint](/api/#operation/get_pipeline) in the `deployment_runtime_status` field:
   * `AwaitingApproval` - When starting the pipeline with `bootstrap_policy=await_approval`, if the pipeline
     requires bootstrapping, it will stop in the `AwaitingApproval` state waiting for the user to approve the
     changes. While in this state, the `deployment_runtime_status_details` field lists added, modified, and removed
@@ -303,7 +303,7 @@ All of this functionality is also available via the Python SDK and the `fda` CLI
   * `Synchronizing` - The brief cutover window at the end of a concurrent bootstrap, during which the pipeline
     brings the new views up to date and switches them in before returning to the `Running` state.
 
-* The [`/approve` endpoint](/api/approve-bootstrap).
+* The [`/approve` endpoint](/api/#operation/post_pipeline_approve).
   Invoking this endpoint transitions the pipeline from the `AwaitingApproval` to `Bootstrapping` state.
   Use `/approve?silent_bootstrap=true` to approve the changes while suppressing
   output connector records produced during bootstrapping.
@@ -357,7 +357,7 @@ The SDK does not apply SQL case rules:
 
 ### Previewing changes without restarting
 
-Use the [`/diff` endpoint](/api/compute-program-diff) to compute the diff between a
+Use the [`/diff` endpoint](/api/#operation/post_pipeline_diff) to compute the diff between a
 pipeline's current program and a proposed new version without modifying or restarting the
 pipeline. It reports the same added, modified, and removed tables, views, and connectors
 that the `AwaitingApproval` state reports, formatted as JSON, so you can preview the effect
@@ -409,7 +409,7 @@ This functionality is also available via the Python SDK (`pipeline.diff(...)`) a
 
 ### Validating a program
 
-Use the [`/validate_program` endpoint](/api/validate-program) to validate a SQL program without creating
+Use the [`/validate_program` endpoint](/api/#operation/post_validate_program) to validate a SQL program without creating
 or modifying a pipeline. The request body takes the SQL in
 `program_code`, an optional `runtime_version`, and an optional `ir` flag (default `false`)
 that, when `true`, also returns the program's IR (dataflow):

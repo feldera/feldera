@@ -1,8 +1,43 @@
 import type { PrismTheme } from "prism-react-renderer";
 import type { Config } from "@docusaurus/types";
 import type * as Preset from "@docusaurus/preset-classic";
-import type * as PresetOpenapi from "docusaurus-preset-openapi";
 import type * as Redocusaurus from "redocusaurus";
+import openapi from "../openapi.json";
+import oldApiPages from "./api-redirects.json";
+
+// Redirects the old per-endpoint pages of docusaurus-plugin-openapi to the endpoint anchors on the
+// Redoc page. api-redirects.json maps each old page slug to an operationId. The plugin made the
+// slugs from the endpoint summaries, so the list is fixed: a later summary change must not move them.
+const operationIds = new Set(
+  Object.values(openapi.paths).flatMap((ops) => Object.values(ops).map((op: { operationId?: string }) => op.operationId)),
+);
+const unknownOperationIds = Object.values(oldApiPages).filter((id) => !operationIds.has(id));
+if (unknownOperationIds.length > 0) {
+  throw new Error(
+    `api-redirects.json names operations that are not in openapi.json: ${unknownOperationIds.join(", ")}. ` +
+      "Map the old slugs to the new operationId.",
+  );
+}
+const apiRedirects = Object.entries(oldApiPages).map(([slug, operationId]) => ({
+  from: `/api/${slug}`,
+  to: `/api/#operation/${operationId}`,
+}));
+
+// A Redoc status color from a custom.css token. Redoc's defaults for light, dark and contrastText
+// run color functions on main, which fail on var(), so all four are given.
+const redocStatusColor = (token: string) => ({
+  main: `var(${token})`,
+  light: `color-mix(in oklch, var(${token}), white 40%)`,
+  dark: `color-mix(in oklch, var(${token}), black 20%)`,
+  contrastText: "#FFFFFF",
+});
+
+// The colors of a response code header. The background is the tint that Redoc uses by default.
+const redocResponseColor = (token: string) => ({
+  color: `var(${token})`,
+  backgroundColor: `color-mix(in oklch, var(${token}) 7%, transparent)`,
+  tabTextColor: `var(${token})`,
+});
 
 // Code block theme: the website's dark code window. The colours come from
 // felderaDarkTheme (website2/src/utils/shiki-theme.mjs), mapped to Prism
@@ -108,7 +143,9 @@ const config: Config = {
 
   clientModules: [
     require.resolve("./src/clientModules/detect-os.ts"),
-    require.resolve("./src/clientModules/api-child-attributes.ts"),
+    require.resolve("./src/clientModules/redoc-follow-active-item.ts"),
+    require.resolve("./src/clientModules/redoc-group-tooltips.ts"),
+    require.resolve("./src/clientModules/redoc-field-meta.ts"),
     // Brand fonts, self-hosted: DM Sans for text, Geist Mono for labels and code.
     require.resolve("@fontsource-variable/dm-sans/wght.css"),
     require.resolve("@fontsource-variable/geist-mono/wght.css"),
@@ -124,13 +161,8 @@ const config: Config = {
 
   presets: [
     [
-      "docusaurus-preset-openapi",
+      "classic",
       {
-        proxy: false,
-        api: {
-          path: "../openapi.json",
-          routeBasePath: "/api",
-        },
         docs: {
           path: "docs",
           sidebarPath: "./docs/sidebars.js",
@@ -146,20 +178,69 @@ const config: Config = {
           // Keep utility routes and the raw OpenAPI spec out of the sitemap.
           ignorePatterns: ["/search", "/**/openapi.json/**", "/**/openapi.json"],
         },
-      } satisfies PresetOpenapi.Options,
+      } satisfies Preset.Options,
     ],
     [
       "redocusaurus",
       {
-        openapi: {
-          // Folder to scan for *.openapi.yaml files
-          path: "./openapi/",
-          routeBasePath: "/pipelines",
-        },
+        specs: [{ id: "feldera-api", spec: "openapi/openapi.json", route: "/api/" }],
         theme: {
-          // Change with your site colors
-          primaryColor: "#624EB3",
-          customCss: "./src/css/custom.css",
+          // Colors from the brand tokens in custom.css. Redoc computes shades from primaryColor,
+          // text.primary and the schema and sidebar colors, so these are hex values. Redoc uses the
+          // status and method colors as they are, so these are var() values.
+          primaryColor: "#624EB3", // --color-violet
+          theme: {
+            colors: {
+              text: { primary: "#605E5A" }, // --color-surface-600
+              success: redocStatusColor("--color-success-800"),
+              warning: redocStatusColor("--color-warning-900"),
+              error: redocStatusColor("--color-error-700"),
+              responses: {
+                success: redocResponseColor("--color-success-800"),
+                redirect: redocResponseColor("--color-warning-900"),
+                error: redocResponseColor("--color-error-700"),
+                info: redocResponseColor("--color-surface-500"),
+              },
+              // Method badges in the sidebar and in the endpoint URL bar.
+              http: {
+                get: "var(--color-success-800)",
+                post: "var(--color-primary-500)",
+                put: "var(--color-warning-900)",
+                patch: "var(--color-warning-900)",
+                delete: "var(--color-error-700)",
+                options: "var(--color-surface-500)",
+                head: "var(--color-surface-500)",
+                basic: "var(--color-surface-500)",
+                link: "var(--color-surface-500)",
+              },
+            },
+            sidebar: { backgroundColor: "#FAF9F6", textColor: "#3F3D3A" }, // --color-paper, --color-surface-700
+            rightPanel: { backgroundColor: "#0F100E", textColor: "#E9E6DF" }, // --code-bg, --code-text
+            // Schema tables without tree lines, like the old per-endpoint pages.
+            schema: {
+              linesColor: "transparent",
+              defaultDetailsWidth: "60%",
+              typeNameColor: "#73716D", // --color-surface-500
+              requireLabelColor: "#73716D", // --color-surface-500
+              labelsTextSize: "0.75rem",
+            },
+            typography: {
+              // The site's 1.7 is loose for the short endpoint descriptions. 1.4 matches the field descriptions.
+              lineHeight: "1.4",
+              code: { color: "#3F3D3A", backgroundColor: "#ECECEA" }, // --color-surface-700, --color-shell
+            },
+            // The menu button on narrow screens.
+            fab: { color: "var(--ifm-color-primary)" },
+          },
+          options: {
+            // The request body schema and the code samples already show the payload.
+            hideRequestPayloadSample: true,
+            // Height of the sticky site navbar (--ifm-navbar-height). The default selector
+            // "nav.navbar" resolves to 0 during the server render. With 0, the sidebar starts
+            // under the navbar, and after a sidebar click or a link to an endpoint, the URL hash
+            // names the endpoint before it.
+            scrollYOffset: 64,
+          },
         },
       },
     ] satisfies Redocusaurus.PresetEntry,
@@ -170,196 +251,11 @@ const config: Config = {
       "@docusaurus/plugin-client-redirects",
       {
         redirects: [
+          ...apiRedirects,
+          { from: "/api/introduction", to: "/api/" },
           {
             from: "/use_cases",
             to: "/tutorials",
-          },
-          {
-            from: "/api/retrieve-authentication-provider-configuration",
-            to: "/api/get-auth-config",
-          },
-          {
-            from: "/api/retrieve-general-configuration",
-            to: "/api/get-platform-config",
-          },
-          {
-            from: "/api/retrieve-the-list-of-demos",
-            to: "/api/list-demos",
-          },
-          {
-            from: "/api/retrieve-current-session-information",
-            to: "/api/get-session",
-          },
-          {
-            from: "/api/retrieve-the-list-of-api-keys",
-            to: "/api/list-api-keys",
-          },
-          {
-            from: "/api/create-a-new-api-key",
-            to: "/api/create-api-key",
-          },
-          {
-            from: "/api/retrieve-an-api-key",
-            to: "/api/get-api-key",
-          },
-          {
-            from: "/api/delete-an-api-key",
-            to: "/api/delete-api-key",
-          },
-          {
-            from: "/api/get-health",
-            to: "/api/check-cluster-health",
-          },
-          {
-            from: "/api/retrieve-the-metrics-of-all-running-pipelines-belonging-to-this-tenant",
-            to: "/api/list-all-metrics",
-          },
-          {
-            from: "/api/retrieve-the-list-of-pipelines",
-            to: "/api/list-pipelines",
-          },
-          {
-            from: "/api/create-a-new-pipeline",
-            to: "/api/create-pipeline",
-          },
-          {
-            from: "/api/retrieve-a-pipeline",
-            to: "/api/get-pipeline",
-          },
-          {
-            from: "/api/fully-update-a-pipeline-if-it-already-exists-otherwise-create-a-new-pipeline",
-            to: "/api/upsert-pipeline",
-          },
-          {
-            from: "/api/delete-a-pipeline",
-            to: "/api/delete-pipeline",
-          },
-          {
-            from: "/api/partially-update-a-pipeline",
-            to: "/api/patch-pipeline",
-          },
-          {
-            from: "/api/clears-the-pipeline-storage-asynchronously",
-            to: "/api/clear-storage",
-          },
-          {
-            from: "/api/requests-the-pipeline-to-pause-which-it-will-do-asynchronously",
-            to: "/api/pause-pipeline",
-          },
-          {
-            from: "/api/requests-the-pipeline-to-resume-which-it-will-do-asynchronously",
-            to: "/api/resume-pipeline",
-          },
-          {
-            from: "/api/start-the-pipeline-asynchronously-by-updating-the-desired-status",
-            to: "/api/start-pipeline",
-          },
-          {
-            from: "/api/stop-the-pipeline-asynchronously-by-updating-the-desired-state",
-            to: "/api/stop-pipeline",
-          },
-          {
-            from: "/api/recompile-a-pipeline-with-the-feldera-runtime-version-included-in-the",
-            to: "/api/recompile-pipeline",
-          },
-          {
-            from: "/api/requests-the-pipeline-to-activate-if-it-is-currently-in-standby-mode-which-it-will-do",
-            to: "/api/activate-standby-pipeline",
-          },
-          {
-            from: "/api/approves-the-pipeline-to-proceed-with-bootstrapping",
-            to: "/api/approve-bootstrap",
-          },
-          {
-            from: "/api/initiates-checkpoint-for-a-running-or-paused-pipeline",
-            to: "/api/checkpoint-now",
-          },
-          {
-            from: "/api/syncs-latest-checkpoints-to-the-object-store-configured-in-pipeline-config",
-            to: "/api/sync-checkpoints-to-s-3",
-          },
-          {
-            from: "/api/retrieve-status-of-checkpoint-sync-activity-in-a-pipeline",
-            to: "/api/get-checkpoint-sync-status",
-          },
-          {
-            from: "/api/retrieve-status-of-checkpoint-activity-in-a-pipeline",
-            to: "/api/get-checkpoint-status",
-          },
-          {
-            from: [
-              "/api/retrieve-the-circuit-performance-profile-of-a-running-or-paused-pipeline",
-              "/api/get-performance-profile",
-            ],
-            to: "/api/performance-profile-json",
-          },
-          {
-            from: "/api/commit-the-current-transaction",
-            to: "/api/commit-transaction",
-          },
-          {
-            from: "/api/check-the-status-of-a-completion-token-returned-by-the-ingress-or-completion-token",
-            to: "/api/check-completion-status",
-          },
-          {
-            from: "/api/subscribe-to-a-stream-of-updates-from-a-sql-view-or-table",
-            to: "/api/subscribe-to-view",
-          },
-          {
-            from: "/api/retrieve-the-heap-profile-of-a-running-or-paused-pipeline",
-            to: "/api/get-heap-profile",
-          },
-          {
-            from: "/api/push-data-to-a-sql-table",
-            to: "/api/insert-data",
-          },
-          {
-            from: "/api/retrieve-logs-of-a-pipeline-as-a-stream",
-            to: "/api/stream-pipeline-logs",
-          },
-          {
-            from: "/api/retrieve-circuit-metrics-of-a-running-or-paused-pipeline",
-            to: "/api/get-pipeline-metrics",
-          },
-          {
-            from: "/api/execute-an-ad-hoc-sql-query-in-a-running-or-paused-pipeline",
-            to: "/api/execute-ad-hoc-sql",
-          },
-          {
-            from: "/api/start-a-transaction",
-            to: "/api/begin-transaction",
-          },
-          {
-            from: "/api/retrieve-statistics-e-g-performance-counters-of-a-running-or-paused-pipeline",
-            to: "/api/get-pipeline-stats",
-          },
-          {
-            from: "/api/generate-a-support-bundle-for-a-pipeline",
-            to: "/api/download-support-bundle",
-          },
-          {
-            from: "/api/generate-a-completion-token-for-an-input-connector",
-            to: "/api/get-completion-token",
-          },
-          {
-            from: "/api/retrieve-the-status-of-an-input-connector",
-            to: "/api/get-input-status",
-          },
-          {
-            from: "/api/start-resume-or-pause-the-input-connector",
-            to: "/api/control-input-connector",
-          },
-          {
-            from: "/api/retrieve-time-series-for-statistics-of-a-running-or-paused-pipeline",
-            to: "/api/get-time-series-stats",
-          },
-          {
-            from: "/api/stream-time-series-for-statistics-of-a-running-or-paused-pipeline",
-            to: "/api/stream-time-series",
-          },
-          {
-            from: "/api/retrieve-the-status-of-an-output-connector",
-            to: "/api/get-output-status",
           },
           {
             from: "/get-started/enterprise/kubernetes-guides/eks/ingress",

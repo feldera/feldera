@@ -198,7 +198,7 @@ pipeline.delete()
 ```
 </details>
 
-#### Using the [REST API](/api)
+#### Using the [REST API](/api/)
 
 <details>
   <summary>Click to see how to create a pipeline with a Rust UDF using the Feldera REST API</summary>

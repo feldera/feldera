@@ -55,7 +55,7 @@ To build something, start with [How to build a use case](https://docs.feldera.co
 
 ## Interfaces
 - [OpenAPI specification](https://docs.feldera.com/openapi.json): The complete REST API as machine-readable JSON. Prefer this over the HTML reference.
-- [REST API reference](https://docs.feldera.com/api): Every endpoint, with request and response schemas.
+- [REST API reference](https://docs.feldera.com/api/): Every endpoint, with request and response schemas.
 - [Using the REST API](https://docs.feldera.com/tutorials/rest_api/): Manage pipelines with curl.
 - [fda CLI](https://docs.feldera.com/interface/cli): Create, update and start pipelines from a terminal, a script or an agent.
 - [Python SDK](https://docs.feldera.com/python/): Define and control pipelines from Python.

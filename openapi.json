@@ -18174,24 +18174,28 @@
   },
   "tags": [
     {
-      "name": "Pipeline management",
-      "description": "Create, retrieve, update, delete and deploy pipelines."
+      "name": "Platform",
+      "description": "Read the configuration, health and events of the Feldera instance, and manage API keys, tenants, tenant members and OIDC trust."
     },
     {
-      "name": "Pipeline interaction",
-      "description": "Interact with deployed pipelines."
+      "name": "Metrics & Debugging",
+      "description": "Monitor and debug pipelines with metrics, statistics, logs, events, profiles and support bundles."
     },
     {
-      "name": "Configuration",
-      "description": "Retrieve configuration."
+      "name": "Pipeline CRUD",
+      "description": "Create, read, update and delete pipelines."
     },
     {
-      "name": "API keys",
-      "description": "Create, retrieve and delete API keys."
+      "name": "Pipeline Lifecycle",
+      "description": "Start, pause, stop and checkpoint pipelines, and run transactions and ad-hoc SQL queries on them."
     },
     {
-      "name": "Metrics",
-      "description": "Retrieve metrics across pipelines."
+      "name": "Input Connectors",
+      "description": "Send data to a pipeline over HTTP, and monitor and control its input connectors."
+    },
+    {
+      "name": "Output Connectors",
+      "description": "Receive data from a pipeline over HTTP, and monitor and control its output connectors."
     }
   ]
 }

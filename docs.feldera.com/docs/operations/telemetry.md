@@ -41,7 +41,7 @@ one pipeline without receiving the ID.
 
 ### Pipeline statistics
 
-The `global_metrics` object from the [`/stats`](/api/get-pipeline-stats) response is sent to Feldera. Feldera also includes the input and output connector counts.
+The `global_metrics` object from the [`/stats`](/api/#operation/get_pipeline_stats) response is sent to Feldera. Feldera also includes the input and output connector counts.
 
 ```json
 {
@@ -56,7 +56,7 @@ The `global_metrics` object from the [`/stats`](/api/get-pipeline-stats) respons
 }
 ```
 
-`global_metrics` holds statistics about the pipeline. The fields depend on the pipeline's Feldera version. The `global_metrics` section of the [`/stats`](/api/get-pipeline-stats) API
+`global_metrics` holds statistics about the pipeline. The fields depend on the pipeline's Feldera version. The `global_metrics` section of the [`/stats`](/api/#operation/get_pipeline_stats) API
 reference defines each field.
 
 A statistics event carries no SQL program, table data, pipeline name, or connector configuration.

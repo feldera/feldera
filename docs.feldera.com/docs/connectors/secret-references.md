@@ -205,7 +205,7 @@ rules (letters, digits, and underscores, must start with a letter or underscore)
 The reference is resolved at pipeline startup by reading the named variable from the pipeline
 process environment. This is useful for injecting configuration values (e.g., hostnames,
 credentials) via environment variables set in the `env` field of
-[`RuntimeConfig`](/api/patch-pipeline#body-runtime_config) or through the deployment environment.
+[`RuntimeConfig`](/api/#operation/patch_pipeline) or through the deployment environment.
 
 ### Example
 

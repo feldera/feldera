@@ -10,10 +10,10 @@ and its health in the recent past. The events are accessible through the API.
 
 The pipeline monitor events can be retrieved via two endpoints:
 
-- [**GET /v0/pipelines/[pipeline]/events?selector=[all|status]**](/api/list-pipeline-events):
+- [**GET /v0/pipelines/[pipeline]/events?selector=[all|status]**](/api/#operation/list_pipeline_events):
   retrieves all pipeline monitor events stored in the database, sorted from the latest to the earliest.
 
-- [**GET /v0/pipelines/[pipeline]/events/[latest|event-id]?selector=[all|status]**](/api/get-pipeline-event):
+- [**GET /v0/pipelines/[pipeline]/events/[latest|event-id]?selector=[all|status]**](/api/#operation/get_pipeline_event):
   retrieves the latest recorded event, or that of a specific event.
 
 For either endpoint, specify `?selector=all` to retrieve more detailed status information

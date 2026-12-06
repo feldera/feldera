@@ -98,7 +98,7 @@ SELECT * FROM closure;
 
 Deletions are recomputed incrementally as well. Ad-hoc queries do not support
 `DELETE`; deletions reach the pipeline through [input connectors](/connectors/)
-or the [REST API](/api/insert-data), encoded in the
+or the [REST API](/api/#operation/http_input), encoded in the
 [`insert_delete` JSON format](/formats/json). The following request deletes the
 edge (0, 1) from `EDGES`:
 

@@ -170,7 +170,7 @@ To learn more about Feldera Platform, we recommend going through the
 * [Feldera basics](https://docs.feldera.com/tutorials/basics/)
 * [Tutorials](https://docs.feldera.com/tutorials)
 * [SQL reference](https://docs.feldera.com/sql/)
-* [API reference](https://docs.feldera.com/api)
+* [API reference](https://docs.feldera.com/api/)
 * [Python SDK](https://docs.feldera.com/python/)
 
 ## 🤖 Benchmarks

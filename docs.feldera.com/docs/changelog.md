@@ -1876,8 +1876,8 @@ archives; the legacy unzipped format is no longer accepted.
 ## v0.263.0
 
 Added connector error list to input/output connector stats.
-[Input](https://docs.feldera.com/api/get-input-status) and
-[output](https://docs.feldera.com/api/get-output-status)
+[Input](https://docs.feldera.com/api/#operation/get_pipeline_input_connector_status) and
+[output](https://docs.feldera.com/api/#operation/get_pipeline_output_connector_status)
 status endpoints now list up to 100 most recent transport, parser, and
 encoder errors of each type.
 

@@ -76,7 +76,7 @@ A DBSP profile is a graph of the pipeline's circuit where each node represents a
 operator and each edge represents a data flow between operators. The profile includes
 information about how much CPU time or memory each operator consumes.
 
-The API endpoint [`/v0/pipelines/<pipeline_name>/circuit_json_profile`](/api/performance-profile-json)
+The API endpoint [`/v0/pipelines/<pipeline_name>/circuit_json_profile`](/api/#operation/get_pipeline_circuit_json_profile)
 returns the DBSP profile of a running or paused pipeline as JSON. A
 [support bundle](/operations/guide.md#diagnosing-performance-issues) also contains
 this profile.

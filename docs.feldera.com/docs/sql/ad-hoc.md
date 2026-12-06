@@ -100,7 +100,7 @@ pipeline.execute("INSERT INTO tbl VALUES(1, 2, 3);")
 
 ### REST API
 
-Consult the [query endpoint](/api/execute-ad-hoc-sql) reference to run ad-hoc queries directly through the API.
+Consult the [query endpoint](/api/#operation/pipeline_adhoc_sql) reference to run ad-hoc queries directly through the API.
 
 ## Architecture
 
@@ -152,7 +152,7 @@ methods:
   ```
 
 - **REST API:** when the `INSERT` returns, read
-  the `global_metrics` of [`/stats`](/api/get-pipeline-stats) and calculate
+  the `global_metrics` of [`/stats`](/api/#operation/get_pipeline_stats) and calculate
   `total_input_records - buffered_input_records`. Then read `/stats`
   again until `total_completed_records` is equal to or more than this
   value. This is what the Python SDK does. The value includes the rows
@@ -161,7 +161,7 @@ methods:
 
 - **Ingress endpoint:** if you can send the rows in a data format
   instead of SQL, write them with the
-  [ingress endpoint](/api/insert-data) and wait until its
+  [ingress endpoint](/api/#operation/http_input) and wait until its
   [completion token](/connectors/completion-tokens) is complete. The
   token includes only the rows of that endpoint. An ad-hoc `INSERT`
   does not supply a completion token.

@@ -15,18 +15,18 @@ in the Helm chart `disableClusterMonitorResources` to `true`.
 
 The cluster monitor events can be retrieved via two endpoints:
 
-- [**GET /v0/cluster/events**](/api/list-cluster-events):
+- [**GET /v0/cluster/events**](/api/#operation/list_cluster_events):
   retrieves all cluster monitor events stored in the database, sorted from the latest to the earliest.
   It returns only the status fields to limit its response size, and further individual event
   details can be retrieved via the individual endpoint.
 
-- [**GET /v0/cluster/events/[latest|event-id]?selector=[all|status]**](/api/get-cluster-event):
+- [**GET /v0/cluster/events/[latest|event-id]?selector=[all|status]**](/api/#operation/get_cluster_event):
   retrieves the details of the latest recorded event, or that of a specific event.
   Specify `?selector=all` to retrieve more detailed status information for each service
   including a human-readable description of the status reported
   by the services themselves and of the Kubernetes resources that back them.
 
-- [**GET /v0/cluster_healthz**](/api/check-cluster-health):
+- [**GET /v0/cluster_healthz**](/api/#operation/get_cluster_health):
   reports the health of the cluster derived from the latest event. It answers `200` when
   every service is healthy and the data behind the report is fresh, and `503` otherwise.
 

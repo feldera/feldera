@@ -17,12 +17,12 @@ in the `Paused` state by setting its
 [`paused`](/connectors/#generic-attributes) property
 to `true`.
 The current connector state can be retrieved via the
-[pipeline statistics endpoint](/api/get-pipeline-metrics).
+[pipeline statistics endpoint](/api/#operation/get_pipeline_metrics).
 
 When paused, the connector remains idle until it is reactivated.
 Conversely, a connector in the `Running` state can be paused at any time.
 This can be done by calling its
-[start/pause endpoint](/api/control-input-connector).
+[start/pause endpoint](/api/#operation/post_pipeline_input_connector_action).
 
 Note that only if both the pipeline *and* the connector state is `Running`,
 is the input connector active. The following table illustrates this:
@@ -84,7 +84,7 @@ Running           Running            Yes
 
 ## Detecting when a connector has finished ingesting data
 
-A common use case for connector orchestration is loading historical data from a database before switching over to a real-time data source such as Kafka. To implement this scenario, we need to determine when the first connector has exhausted all its inputs. This can be achieved by polling the [connector status endpoint](/api/get-input-status), which provides information about the connector's configuration and current state, including the following fields:
+A common use case for connector orchestration is loading historical data from a database before switching over to a real-time data source such as Kafka. To implement this scenario, we need to determine when the first connector has exhausted all its inputs. This can be achieved by polling the [connector status endpoint](/api/#operation/get_pipeline_input_connector_status), which provides information about the connector's configuration and current state, including the following fields:
 
 ```json
 {
@@ -213,7 +213,7 @@ sink. A paused connector discards the output it receives instead. Like an input
 connector, it can be created in the `Paused` state by setting its
 [`paused`](/connectors/#generic-attributes) property to `true`, and it is paused
 and started at runtime with its
-[start/pause endpoint](/api/control-output-connector):
+[start/pause endpoint](/api/#operation/post_pipeline_output_connector_action):
 
 ```bash
 fda connector my_pipeline my_view my_connector pause
@@ -221,8 +221,8 @@ fda connector my_pipeline my_view my_connector start
 ```
 
 The current connector state is reported as the `paused` field of the
-[connector status endpoint](/api/get-output-status) and of the
-[pipeline statistics endpoint](/api/get-pipeline-metrics).
+[connector status endpoint](/api/#operation/get_pipeline_output_connector_status) and of the
+[pipeline statistics endpoint](/api/#operation/get_pipeline_metrics).
 
 A few consequences are worth spelling out:
 
