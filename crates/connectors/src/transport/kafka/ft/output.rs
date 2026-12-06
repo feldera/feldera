@@ -153,6 +153,9 @@ fn classify(error: &KafkaError) -> ErrorClass {
         KafkaError::Transaction(error) if error.is_fatal() => ErrorClass::Fatal,
         KafkaError::Transaction(error) if error.txn_requires_abort() => ErrorClass::Abortable,
         KafkaError::Transaction(error) if error.is_retriable() => ErrorClass::Retriable,
+        // rdkafka's `commit_transaction` flushes the queue before it commits,
+        // and a slow broker makes that flush time out.
+        KafkaError::Flush(RDKafkaErrorCode::OperationTimedOut) => ErrorClass::Retriable,
         _ => ErrorClass::Terminal,
     }
 }
