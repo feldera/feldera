@@ -70,7 +70,7 @@ public final class DBSPIntegrateTraceRetainValuesOperator
             Utilities.enforce(newInputs.size() == 2, () -> "Expected 2 inputs, got " + newInputs.size());
             return new DBSPIntegrateTraceRetainValuesOperator(
                     this.getRelNode(), Objects.requireNonNull(function),
-                    newInputs.get(0), newInputs.get(1));
+                    newInputs.get(0), newInputs.get(1)).copyAnnotations(this);
         }
         return this;
     }
