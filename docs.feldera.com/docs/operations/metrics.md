@@ -134,6 +134,7 @@ to work with data larger than memory.
 | :--- | :--- | :---------- |
 | <a name='files_created_total'>`files_created_total`</a> |counter | Total number of files created. |
 | <a name='files_deleted_total'>`files_deleted_total`</a> |counter | Total number of files deleted. |
+| <a name='files_open'>`files_open`</a> |gauge | Number of data files in storage that the pipeline has open. Each one uses a file descriptor. Storage also uses a few file descriptors that this does not count, such as its lock file. |
 | <a name='files_synced_total'>`files_synced_total`</a> |counter | Total number of files fsynced to stable storage individually. |
 | <a name='storage_byte_seconds_total'>`storage_byte_seconds_total`</a> |counter | Storage usage integrated over time during this run of the pipeline, in bytes × seconds. |
 | <a name='storage_cache_usage_bytes'>`storage_cache_usage_bytes`</a> |gauge | The number of bytes of memory currently in use for caching data on storage. |

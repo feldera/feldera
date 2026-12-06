@@ -5,17 +5,17 @@ use super::{
     StorageError,
 };
 use crate::Runtime;
-use crate::circuit::metrics::{FILES_CREATED, FILES_DELETED, FILES_SYNCED};
+use crate::circuit::metrics::{FILES_CREATED, FILES_DELETED, FILES_OPEN, FILES_SYNCED};
 use crate::profile::{BlockingFor, ParkReason};
 use crate::storage::{buffer_cache::FBuf, init};
 use feldera_storage::metrics::{
-    READ_BLOCKS_BYTES, READ_LATENCY_MICROSECONDS, SYNC_LATENCY_MICROSECONDS, WRITE_BLOCKS_BYTES,
-    WRITE_LATENCY_MICROSECONDS,
+    COMMIT_ALL_LATENCY_MICROSECONDS, READ_BLOCKS_BYTES, READ_LATENCY_MICROSECONDS,
+    SYNC_LATENCY_MICROSECONDS, WRITE_BLOCKS_BYTES, WRITE_LATENCY_MICROSECONDS,
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_storage::{
-    FileCommitter, StorageBackend, StorageBackendFactory, StorageFileType, StoragePath,
-    StoragePathPart, append_to_path, default_read_async,
+    CommitSet, FileCommitter, PerFileCommitSet, StorageBackend, StorageBackendFactory,
+    StorageFileType, StoragePath, StoragePathPart, append_to_path, default_read_async,
 };
 use feldera_types::config::{
     FileBackendConfig, StorageBackendConfig, StorageCacheConfig, StorageConfig, StorageSyncMode,
@@ -23,6 +23,7 @@ use feldera_types::config::{
 use std::fmt::{self, Debug, Display, Formatter};
 use std::fs::{DirEntry, create_dir_all};
 use std::io::{ErrorKind, IoSlice, Write};
+use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::thread::{scope, sleep};
@@ -76,6 +77,7 @@ mod syncfs {
     use super::{StorageError, SyncStrategy, SyncfsObstacle};
     use std::fs::{self, File, create_dir_all};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use tracing::warn;
 
     /// Where `/proc/self/mountinfo` lives. A constant so that tests can hand
@@ -230,7 +232,7 @@ mod syncfs {
         // write keeps a configured syncfs working on the very first run, instead of
         // falling back until some later start finds the directory already there.
         match create_dir_all(base).and_then(|()| File::open(base)) {
-            Ok(dir) => Some(SyncStrategy::Syncfs(dir)),
+            Ok(dir) => Some(SyncStrategy::Syncfs(Arc::new(dir))),
             Err(error) => {
                 warn!(
                     "{}: committing checkpoints one file at a time: \
@@ -311,10 +313,10 @@ impl SyncfsObstacle {
     /// Sharing a filesystem only costs the writeback of data that is not ours,
     /// a tradeoff an operator is entitled to make. The other obstacles decide
     /// whether `syncfs` reports a failed writeback at all: before Linux 5.8 it
-    /// returned success and discarded the error, so [PosixBackend::commit_all]
-    /// would call a checkpoint durable whose data never reached the device and
-    /// `publish` would then enter it in the catalog. No setting may ask for
-    /// that.
+    /// returned success and discarded the error, so a checkpoint's
+    /// [CommitSet::commit] would call a checkpoint durable whose data never
+    /// reached the device and `publish` would then enter it in the catalog. No
+    /// setting may ask for that.
     fn is_overridable(&self) -> bool {
         matches!(self, Self::NotAMountPoint)
     }
@@ -351,11 +353,11 @@ fn syncfs_obstacle(base: &Path) -> Option<SyncfsObstacle> {
         .or_else(|| (!syncfs::has_own_filesystem(base)).then_some(SyncfsObstacle::NotAMountPoint))
 }
 
-/// How [PosixBackend::commit_all] makes a checkpoint's files durable.
+/// How a [PosixBackend] makes a checkpoint's files durable.
 enum SyncStrategy {
     /// One `syncfs` on the open directory, covering every file at once.
     #[cfg(target_os = "linux")]
-    Syncfs(File),
+    Syncfs(Arc<File>),
 
     /// An fsync per file, [CONCURRENT_SYNCS] at a time.
     PerFile,
@@ -465,9 +467,38 @@ fn fsync_dir(path: &Path) -> Result<(), StorageError> {
         .map_err(|e| StorageError::stdio(e.kind(), "fsync dir", path.display()))
 }
 
+/// A storage file that the backend has open, counted in [FILES_OPEN].
+struct OpenFile(File);
+
+impl OpenFile {
+    fn new(file: File) -> Self {
+        FILES_OPEN.fetch_add(1, Ordering::Relaxed);
+        Self(file)
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        FILES_OPEN.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Deref for OpenFile {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl DerefMut for OpenFile {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
 pub(super) struct PosixReader {
     path: StoragePath,
-    file: Arc<File>,
+    file: Arc<OpenFile>,
     file_id: FileId,
     drop: DeleteOnDrop,
 
@@ -487,7 +518,7 @@ impl Debug for PosixReader {
 impl PosixReader {
     fn new(
         path: StoragePath,
-        file: Arc<File>,
+        file: Arc<OpenFile>,
         file_id: FileId,
         drop: DeleteOnDrop,
         async_threads: bool,
@@ -515,6 +546,7 @@ impl PosixReader {
             .read(true)
             .cache_flags(&cache)
             .open(&file_name)
+            .map(OpenFile::new)
             .map_err(|e| StorageError::stdio(e.kind(), "open", file_name.display()))?;
         let size = file
             .metadata()
@@ -664,7 +696,7 @@ const WRITE_BATCH_BYTES: u64 = 1024 * 1024;
 /// Meta-data we keep per file we created.
 struct PosixWriter {
     file_id: FileId,
-    file: File,
+    file: OpenFile,
     drop: DeleteOnDrop,
     name: StoragePath,
 
@@ -727,7 +759,7 @@ impl FileWriter for PosixWriter {
 
 impl PosixWriter {
     fn new(
-        file: File,
+        file: OpenFile,
         name: StoragePath,
         path: PathBuf,
         usage: Arc<AtomicI64>,
@@ -934,7 +966,7 @@ impl StorageBackend for PosixBackend {
         .map_err(|e| StorageError::stdio(e.kind(), "create", path.display()))?;
         FILES_CREATED.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(PosixWriter::new(
-            file,
+            OpenFile::new(file),
             name.clone(),
             path,
             self.usage.clone(),
@@ -1074,13 +1106,58 @@ impl StorageBackend for PosixBackend {
         fsync_dir(&self.fs_path(dir))
     }
 
-    fn sync_files(&self, files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError> {
-        let _blocked = BlockingFor::new(ParkReason::StorageSync);
+    fn commit_set(&self) -> Arc<dyn CommitSet> {
         match &self.sync_strategy {
             #[cfg(target_os = "linux")]
-            SyncStrategy::Syncfs(dir) => syncfs::sync(dir, &self.base),
-            SyncStrategy::PerFile => commit_in_parallel(files),
+            SyncStrategy::Syncfs(dir) => Arc::new(SyncfsCommitSet {
+                dir: dir.clone(),
+                base: self.base.clone(),
+                files: AtomicUsize::new(0),
+            }),
+            SyncStrategy::PerFile => Arc::new(PerFileCommitSet::new(sync_in_parallel)),
         }
+    }
+}
+
+/// Makes `files` durable with [commit_in_parallel]. This is a
+/// [feldera_storage::SyncFiles].
+fn sync_in_parallel(files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError> {
+    let _blocked = BlockingFor::new(ParkReason::StorageSync);
+    commit_in_parallel(files)
+}
+
+/// A [CommitSet] that makes all of a checkpoint's files durable with one
+/// `syncfs`, so it only counts them. Dropping each file as it is added closes
+/// it, unless something else still uses it.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct SyncfsCommitSet {
+    /// The storage directory, open for `syncfs`.
+    dir: Arc<File>,
+
+    /// The storage directory's path, for error messages.
+    base: Arc<PathBuf>,
+
+    /// The number of files added.
+    files: AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+impl CommitSet for SyncfsCommitSet {
+    fn add(&self, _file: Arc<dyn FileCommitter>) -> Result<(), StorageError> {
+        self.files.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<(), StorageError> {
+        // An empty checkpoint has nothing to make durable.
+        if self.files.swap(0, Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        COMMIT_ALL_LATENCY_MICROSECONDS.record_callback(|| {
+            let _blocked = BlockingFor::new(ParkReason::StorageSync);
+            syncfs::sync(&self.dir, &self.base)
+        })
     }
 }
 
@@ -1138,7 +1215,7 @@ inventory::submit! {
 
 #[cfg(test)]
 mod tests {
-    use feldera_storage::{StorageBackend, StoragePath};
+    use feldera_storage::{CommitSet, PerFileCommitSet, StorageBackend, StoragePath};
     use feldera_types::config::{FileBackendConfig, StorageCacheConfig, StorageSyncMode};
     use std::{path::Path, sync::Arc};
 
@@ -1149,7 +1226,8 @@ mod tests {
     use super::syncfs::{mount_is_exclusive, unescape_mountinfo};
     use super::{
         CONCURRENT_SYNCS, MUTABLE_EXTENSION, PosixBackend, SyncStrategy, SyncfsObstacle,
-        WRITE_BATCH_BYTES, append_to_path, commit_in_parallel, syncfs::has_own_filesystem,
+        WRITE_BATCH_BYTES, append_to_path, commit_in_parallel, sync_in_parallel,
+        syncfs::has_own_filesystem,
     };
     use super::{FileId, FileRw, StorageError};
     use feldera_storage::FileCommitter;
@@ -1464,6 +1542,58 @@ mod tests {
             .collect();
         files.push(CountingCommitter::arc(&commits, true));
         assert!(commit_in_parallel(&files).is_err());
+    }
+
+    /// The number of files under `dir` that this process has open.
+    ///
+    /// It reads this process's file descriptors, not a global counter, so tests
+    /// that run at the same time do not change it.
+    #[cfg(target_os = "linux")]
+    fn open_files_in(dir: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|target| target.starts_with(dir))
+            .count()
+    }
+
+    /// With per-file sync, a checkpoint's set of files makes them durable in
+    /// groups, so that it keeps at most a group of them open (issue #8173), and
+    /// it keeps each file open until the file is durable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn per_file_commit_set_syncs_in_groups() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let storage = tmpdir.path().canonicalize().unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(PosixBackend::new(
+            &storage,
+            StorageCacheConfig::default(),
+            &FileBackendConfig {
+                sync_mode: Some(StorageSyncMode::PerFile),
+                ..Default::default()
+            },
+        ));
+
+        let files = PerFileCommitSet::new(sync_in_parallel).with_group_files(4);
+        let mut open = Vec::new();
+        for i in 0..10 {
+            let path = StoragePath::from(format!("file-{i}"));
+            let file = backend
+                .write(&path, FBuf::from_slice(&[i as u8; 512]))
+                .unwrap();
+            files.add(file).unwrap();
+            open.push(open_files_in(&storage));
+        }
+        assert_eq!(
+            open,
+            [1, 2, 3, 0, 1, 2, 3, 0, 1, 2],
+            "files open after each one was added"
+        );
+        assert_eq!(files.pending(), 2, "the last group is not durable yet");
+
+        files.commit().unwrap();
+        drop(files);
+        assert_eq!(open_files_in(&storage), 0);
     }
 
     fn create_posix_backend(path: &Path) -> Arc<dyn StorageBackend> {

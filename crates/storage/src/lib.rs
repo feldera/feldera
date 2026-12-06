@@ -4,8 +4,9 @@ use std::collections::HashSet;
 use std::fmt::Debug;
 use std::io::{Cursor, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use feldera_types::checkpoint::{CheckpointDependencies, CheckpointMetadata, PSpineBatches};
 use feldera_types::config::{StorageBackendConfig, StorageConfig, StorageOptions};
@@ -145,36 +146,15 @@ pub trait StorageBackend: Send + Sync {
         Ok(reader)
     }
 
-    /// Makes every file in `files` durable, and times how long that took.
+    /// Returns an empty set to collect a checkpoint's files in. The threads
+    /// that write the checkpoint share it, and then make all of its files
+    /// durable with [CommitSet::commit].
     ///
-    /// This is how the checkpoint commit phase makes a checkpoint's files
-    /// durable. Backends vary what they do here, so this times the call rather
-    /// than the syncs inside it: that is the figure the strategies have to be
-    /// compared on, and for a backend that overlaps its syncs it cannot be
-    /// recovered by adding up the individual ones.
-    ///
-    /// Override [Self::sync_files], not this.
-    fn commit_all(&self, files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError> {
-        if files.is_empty() {
-            return Ok(());
-        }
-        COMMIT_ALL_LATENCY_MICROSECONDS.record_callback(|| self.sync_files(files))
-    }
-
-    /// Makes every file in `files` durable, however this backend does it best.
-    ///
-    /// Committing each file in turn is the obvious implementation and the
-    /// default here, which is right for a backend whose `commit` is a no-op. On
-    /// a real filesystem it is the slowest option available: it keeps exactly
-    /// one sync in flight, so nothing the kernel does to batch them applies.
-    ///
-    /// Committing a file that is already durable is harmless, so a backend may
-    /// make more files durable than were asked for. `files` is never empty.
-    fn sync_files(&self, files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError> {
-        for file in files {
-            file.commit()?;
-        }
-        Ok(())
+    /// The default makes the files durable one by one, with [commit_each]. A
+    /// backend whose [FileCommitter::commit] does nothing should return a
+    /// [NoopCommitSet].
+    fn commit_set(&self) -> Arc<dyn CommitSet> {
+        Arc::new(PerFileCommitSet::new(commit_each))
     }
 
     /// Flushes the directory entry metadata for `dir` to stable storage.
@@ -430,6 +410,149 @@ pub trait FileReader: Send + Sync + Debug + FileRw + FileCommitter {
 
     /// Returns the file's size in bytes.
     fn get_size(&self) -> Result<u64, StorageError>;
+}
+
+/// The files of a checkpoint, collected so that they can be made durable
+/// together. Get one from [StorageBackend::commit_set].
+///
+/// The threads that write a checkpoint share one set. Each adds its files with
+/// [Self::add], and when all of them are done, one of them calls
+/// [Self::commit].
+pub trait CommitSet: Send + Sync + Debug {
+    /// Adds `file`, which must be marked with [FileReader::mark_for_checkpoint]
+    /// if it is a reader. This can make files in the set durable.
+    fn add(&self, file: Arc<dyn FileCommitter>) -> Result<(), StorageError>;
+
+    /// Makes durable every file added since the last call, and records the time
+    /// spent making those files durable, including in [Self::add], as one
+    /// observation in [COMMIT_ALL_LATENCY_MICROSECONDS]. If no files were
+    /// added, it records nothing.
+    fn commit(&self) -> Result<(), StorageError>;
+}
+
+/// A [CommitSet] for a backend whose files need nothing to become durable,
+/// because its [FileCommitter::commit] does nothing. It keeps no files.
+#[derive(Debug, Default)]
+pub struct NoopCommitSet;
+
+impl CommitSet for NoopCommitSet {
+    fn add(&self, _file: Arc<dyn FileCommitter>) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+/// Makes a group of files durable, for [PerFileCommitSet].
+pub type SyncFiles = fn(&[Arc<dyn FileCommitter>]) -> Result<(), StorageError>;
+
+/// Commits each of `files` in turn. This is a [SyncFiles].
+///
+/// It keeps only one sync in flight, so nothing the kernel does to batch them
+/// applies. That is fine for a backend whose `commit` does nothing, but a
+/// backend on a real file system should do better.
+pub fn commit_each(files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError> {
+    for file in files {
+        file.commit()?;
+    }
+    Ok(())
+}
+
+/// How many files a [PerFileCommitSet] collects before it makes them durable,
+/// by default.
+pub const COMMIT_GROUP_FILES: usize = 1024;
+
+/// A [CommitSet] for a backend that makes files durable one by one.
+///
+/// The set keeps each file open until the file is durable. A file that nothing
+/// keeps open can lose a write error: the kernel records the error in the
+/// file's inode, and it can evict the inode, so that a later fsync reports
+/// success. To keep the number of open files bounded, the set makes its files
+/// durable each time it has a group of them.
+pub struct PerFileCommitSet {
+    /// The files that are not durable yet.
+    pending: Mutex<Vec<Arc<dyn FileCommitter>>>,
+
+    /// The time spent making files durable. Making a group durable holds this
+    /// lock, so that groups are made durable one at a time: then the total is
+    /// the time that passed, not a sum of times that overlap.
+    sync_time: Mutex<Duration>,
+
+    /// How many files to collect before making them durable.
+    group_files: usize,
+
+    /// Makes a group of files durable.
+    sync: SyncFiles,
+}
+
+impl PerFileCommitSet {
+    /// Returns an empty set that makes its files durable with `sync`, in groups
+    /// of [COMMIT_GROUP_FILES].
+    pub fn new(sync: SyncFiles) -> Self {
+        Self {
+            pending: Mutex::new(Vec::new()),
+            sync_time: Mutex::new(Duration::ZERO),
+            group_files: COMMIT_GROUP_FILES,
+            sync,
+        }
+    }
+
+    /// Returns this set with groups of `group_files` files.
+    pub fn with_group_files(mut self, group_files: usize) -> Self {
+        self.group_files = group_files;
+        self
+    }
+
+    /// Returns the number of files that are not durable yet.
+    pub fn pending(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// Makes `files` durable and adds the time that took to the total.
+    fn sync_group(&self, files: Vec<Arc<dyn FileCommitter>>) -> Result<(), StorageError> {
+        let mut sync_time = self.sync_time.lock().unwrap();
+        let start = Instant::now();
+        let result = (self.sync)(&files);
+        *sync_time += start.elapsed();
+        result
+    }
+}
+
+impl CommitSet for PerFileCommitSet {
+    fn add(&self, file: Arc<dyn FileCommitter>) -> Result<(), StorageError> {
+        let group = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.push(file);
+            (pending.len() >= self.group_files).then(|| std::mem::take(&mut *pending))
+        };
+        match group {
+            Some(group) => self.sync_group(group),
+            None => Ok(()),
+        }
+    }
+
+    fn commit(&self) -> Result<(), StorageError> {
+        let rest = std::mem::take(&mut *self.pending.lock().unwrap());
+        if !rest.is_empty() {
+            self.sync_group(rest)?;
+        }
+        let sync_time = std::mem::take(&mut *self.sync_time.lock().unwrap());
+        if !sync_time.is_zero() {
+            COMMIT_ALL_LATENCY_MICROSECONDS.record_duration(sync_time);
+        }
+        Ok(())
+    }
+}
+
+impl Debug for PerFileCommitSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PerFileCommitSet")
+            .field("pending", &self.pending())
+            .field("group_files", &self.group_files)
+            .finish()
+    }
 }
 
 /// Default implementation for [FileReader::read_async].
