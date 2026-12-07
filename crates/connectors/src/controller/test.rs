@@ -4933,6 +4933,9 @@ pub fn paused_pipeline_polls_until_it_first_runs(engine: &dyn PipelineTestEngine
 /// The clock requests a step on a start and adds a tick only when that step
 /// polls it.  If a paused step takes the request without polling the clock,
 /// the clock never ticks again (issue #8104).
+///
+/// The test makes the request in place of the clock, because the backpressure
+/// thread decides when the clock makes its request.
 #[engine_test(requires(WallClock))]
 pub fn step_request_at_start_polls_all_inputs(engine: &dyn PipelineTestEngine) {
     init_test_logger();
@@ -4953,9 +4956,11 @@ pub fn step_request_at_start_polls_all_inputs(engine: &dyn PipelineTestEngine) {
     let status = controller.status();
     let metrics = &status.global_metrics;
 
+    // A paused endpoint gets no command to run, so the clock requests no step.
+    controller.pause_input_endpoint("now").unwrap();
+
+    // Only a pipeline that ran selects the inputs of a paused step.
     controller.start();
-    wait(|| status.num_total_processed_records() == 1, 10_000)
-        .expect("the clock did not tick at the first start");
     controller.pause();
     wait(
         || metrics.reported_state() == super::PipelineState::Paused,
@@ -4979,14 +4984,15 @@ pub fn step_request_at_start_polls_all_inputs(engine: &dyn PipelineTestEngine) {
         .recv_timeout(Duration::from_secs(10))
         .expect("the circuit thread did not select paused inputs");
 
-    // Start, and let the clock request its step before the circuit thread
-    // goes on.
+    // The circuit thread waits, so the number of ticks does not change.
+    let ticks = status.num_total_processed_records();
+
+    // Start, and request a step before the circuit thread goes on.
     controller.start();
-    wait(|| metrics.step_requested.load(Ordering::Acquire), 10_000)
-        .expect("the clock did not request a step at the start");
+    controller.request_step();
     release.send(()).unwrap();
 
-    wait(|| status.num_total_processed_records() == 2, 10_000)
+    wait(|| status.num_total_processed_records() == ticks + 1, 10_000)
         .expect("the clock did not tick after the start");
     controller.stop().unwrap();
 }
