@@ -2804,14 +2804,6 @@ impl Edges {
         }
     }
 
-    pub(crate) fn inputs_of(&self, node_id: NodeId) -> impl Iterator<Item = &Edge> {
-        self.by_destination
-            .get(&node_id)
-            .into_iter()
-            .flatten()
-            .map(|edge| edge.as_ref())
-    }
-
     /// Nodes that depend on node_id directly.
     ///
     /// Nodes that have an incoming _dependency_ edge from `node_id`.
