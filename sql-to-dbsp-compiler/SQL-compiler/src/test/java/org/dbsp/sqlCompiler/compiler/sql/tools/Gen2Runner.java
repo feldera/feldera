@@ -400,7 +400,9 @@ public final class Gen2Runner {
         if (isCargoTarget) {
             String profile = binaries.getFileName().toString();
             List<String> command = List.of("cargo", "build", "--profile", profile.equals("debug") ? "dev" : profile,
-                    "-p", "crucible", "--bin", PIPELINE_BINARY, "-p", "ir-expander", "--bin", EXPANDER_BINARY);
+                    "-p", "crucible", "--bin", PIPELINE_BINARY, "-p", "ir-expander", "--bin", EXPANDER_BINARY,
+                    // The runner sends its input as `arrow_ipc`, a format that only test builds accept.
+                    "--features", "crucible/test-formats");
             Path log = workDirectory.resolve("cargo-build.log");
             System.err.println("Gen-2 runner: " + String.join(" ", command) + " in " + workspace + " (log: " + log + ")");
             ProcessBuilder builder = new ProcessBuilder(command)
