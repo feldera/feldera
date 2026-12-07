@@ -493,6 +493,87 @@ export type ClickHouseReaderConfig = {
 }
 
 /**
+ * ClickHouse output connector configuration.
+ *
+ * The connector writes each change to a view with a unique key as one row
+ * of a [`ReplacingMergeTree`] table, with a version column and a delete
+ * flag. The table must be created with
+ * `ENGINE = ReplacingMergeTree(<version_column>, <is_deleted_column>)` and
+ * `ORDER BY` the columns of the view's unique key.
+ *
+ * [`ReplacingMergeTree`]: https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree
+ */
+export type ClickHouseWriterConfig = {
+  /**
+   * ClickHouse database that contains `table`.
+   */
+  database?: string
+  /**
+   * `UInt8` column that is 1 for a deleted row and 0 for a row that is
+   * present.
+   */
+  is_deleted_column?: string
+  /**
+   * Maximum number of INSERTs that run at the same time on each of the
+   * `threads`.
+   */
+  max_concurrent_inserts?: number
+  /**
+   * Maximum number of retries for an INSERT that fails because of a
+   * network error or a ClickHouse server error (HTTP 5xx).
+   *
+   * Each retry waits longer than the previous one, up to 32 seconds.
+   * Set to `null` to retry until ClickHouse recovers, which holds back the
+   * pipeline in the meantime. Defaults to `10`.
+   */
+  max_retries?: number | null
+  /**
+   * Maximum number of rows in one INSERT. An output batch with more rows
+   * is written with more than one INSERT.
+   */
+  max_rows_per_insert?: number
+  /**
+   * Password of the ClickHouse user.
+   */
+  password?: string | null
+  /**
+   * ClickHouse [settings] for each INSERT, for example
+   * `{"async_insert": "1"}`.
+   *
+   * [settings]: https://clickhouse.com/docs/operations/settings/settings
+   */
+  settings?: {
+    [key: string]: string
+  }
+  /**
+   * ClickHouse table to write to.
+   */
+  table: string
+  /**
+   * Number of threads that write an output batch. Each thread writes one
+   * range of keys, with at least `max_rows_per_insert` rows. Defaults to
+   * `1`.
+   */
+  threads?: number
+  /**
+   * URL of the ClickHouse HTTP interface, e.g. `http://localhost:8123`
+   * or `https://abc.clickhouse.cloud:8443`.
+   */
+  url: string
+  /**
+   * ClickHouse user.
+   */
+  user?: string
+  /**
+   * `UInt64` column that receives the version of each row.
+   *
+   * All rows that the connector writes for one output batch have the same
+   * version, and each batch has a higher version than the batch before it.
+   */
+  version_column?: string
+}
+
+/**
  * Client-generated data stored alongside a pipeline.
  *
  * The fields are stored together as a single JSON object in the
@@ -7504,6 +7585,10 @@ export type TransportConfig =
   | {
       config: ClickHouseReaderConfig
       name: 'clickhouse_input'
+    }
+  | {
+      config: ClickHouseWriterConfig
+      name: 'clickhouse_output'
     }
   | {
       config: RedisOutputConfig

@@ -1,13 +1,16 @@
-//! The ClickHouse input connector, through the ClickHouse HTTP interface: [`input`]
-//! reads a snapshot of a table.
+//! ClickHouse connectors, through the ClickHouse HTTP interface: [`input`]
+//! reads a snapshot of a table, and [`output`] writes the changes to an
+//! indexed view to a `ReplacingMergeTree` table.
 
 use reqwest::RequestBuilder;
 
 mod input;
+mod output;
 #[cfg(any(test, feature = "testing"))]
 pub mod test;
 
 pub use input::ClickHouseInputEndpoint;
+pub use output::ClickHouseOutputEndpoint;
 
 /// Quotes a ClickHouse identifier with backticks.
 fn quote_identifier(name: &str) -> String {

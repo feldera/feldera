@@ -11,7 +11,28 @@ fn default_user() -> String {
     "default".to_string()
 }
 
-/// Checks the settings that the connector uses to reach a table.
+fn default_version_column() -> String {
+    "_version".to_string()
+}
+
+fn default_is_deleted_column() -> String {
+    "_is_deleted".to_string()
+}
+
+/// ClickHouse recommends 10,000 to 1,000,000 rows per INSERT.
+fn default_max_rows_per_insert() -> usize {
+    100_000
+}
+
+fn default_max_concurrent_inserts() -> usize {
+    4
+}
+
+fn default_writer_threads() -> usize {
+    1
+}
+
+/// Checks the settings that both connectors use to reach a table.
 fn validate_connection(url: &str, user: &str, database: &str, table: &str) -> Result<(), String> {
     for (field, value) in [
         ("url", url),
@@ -29,6 +50,122 @@ fn validate_connection(url: &str, user: &str, database: &str, table: &str) -> Re
         ));
     }
     Ok(())
+}
+
+/// Ten retries with the backoff of `calculate_backoff_delay` take about 2.5
+/// minutes.
+fn default_max_retries() -> Option<u8> {
+    Some(10)
+}
+
+/// ClickHouse output connector configuration.
+///
+/// The connector writes each change to a view with a unique key as one row
+/// of a [`ReplacingMergeTree`] table, with a version column and a delete
+/// flag. The table must be created with
+/// `ENGINE = ReplacingMergeTree(<version_column>, <is_deleted_column>)` and
+/// `ORDER BY` the columns of the view's unique key.
+///
+/// [`ReplacingMergeTree`]: https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree
+#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+pub struct ClickHouseWriterConfig {
+    /// URL of the ClickHouse HTTP interface, e.g. `http://localhost:8123`
+    /// or `https://abc.clickhouse.cloud:8443`.
+    pub url: String,
+
+    /// ClickHouse user.
+    #[serde(default = "default_user")]
+    #[schema(default = default_user)]
+    pub user: String,
+
+    /// Password of the ClickHouse user.
+    #[serde(default)]
+    pub password: Option<String>,
+
+    /// ClickHouse database that contains `table`.
+    #[serde(default = "default_database")]
+    #[schema(default = default_database)]
+    pub database: String,
+
+    /// ClickHouse table to write to.
+    pub table: String,
+
+    /// `UInt64` column that receives the version of each row.
+    ///
+    /// All rows that the connector writes for one output batch have the same
+    /// version, and each batch has a higher version than the batch before it.
+    #[serde(default = "default_version_column")]
+    #[schema(default = default_version_column)]
+    pub version_column: String,
+
+    /// `UInt8` column that is 1 for a deleted row and 0 for a row that is
+    /// present.
+    #[serde(default = "default_is_deleted_column")]
+    #[schema(default = default_is_deleted_column)]
+    pub is_deleted_column: String,
+
+    /// Maximum number of rows in one INSERT. An output batch with more rows
+    /// is written with more than one INSERT.
+    #[serde(default = "default_max_rows_per_insert")]
+    #[schema(default = default_max_rows_per_insert)]
+    pub max_rows_per_insert: usize,
+
+    /// Maximum number of INSERTs that run at the same time on each of the
+    /// `threads`.
+    #[serde(default = "default_max_concurrent_inserts")]
+    #[schema(default = default_max_concurrent_inserts)]
+    pub max_concurrent_inserts: usize,
+
+    /// Number of threads that write an output batch. Each thread writes one
+    /// range of keys, with at least `max_rows_per_insert` rows. Defaults to
+    /// `1`.
+    #[serde(default = "default_writer_threads")]
+    #[schema(default = default_writer_threads)]
+    pub threads: usize,
+
+    /// Maximum number of retries for an INSERT that fails because of a
+    /// network error or a ClickHouse server error (HTTP 5xx).
+    ///
+    /// Each retry waits longer than the previous one, up to 32 seconds.
+    /// Set to `null` to retry until ClickHouse recovers, which holds back the
+    /// pipeline in the meantime. Defaults to `10`.
+    #[serde(default = "default_max_retries")]
+    #[schema(default = default_max_retries)]
+    pub max_retries: Option<u8>,
+
+    /// ClickHouse [settings] for each INSERT, for example
+    /// `{"async_insert": "1"}`.
+    ///
+    /// [settings]: https://clickhouse.com/docs/operations/settings/settings
+    #[serde(default)]
+    pub settings: BTreeMap<String, String>,
+}
+
+impl ClickHouseWriterConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_connection(&self.url, &self.user, &self.database, &self.table)?;
+        for (field, value) in [
+            ("version_column", &self.version_column),
+            ("is_deleted_column", &self.is_deleted_column),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!("{field} cannot be empty"));
+            }
+        }
+        if self.version_column == self.is_deleted_column {
+            return Err("version_column and is_deleted_column must be different".to_string());
+        }
+        for (field, value) in [
+            ("max_rows_per_insert", self.max_rows_per_insert),
+            ("max_concurrent_inserts", self.max_concurrent_inserts),
+            ("threads", self.threads),
+        ] {
+            if value == 0 {
+                return Err(format!("{field} must be greater than 0"));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_num_parsers() -> usize {
@@ -107,6 +244,13 @@ impl ClickHouseReaderConfig {
     }
 }
 
+impl crate::sensitive::SensitiveValues for ClickHouseWriterConfig {
+    fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
+        crate::sensitive::visit_url("url", &self.url, visit);
+        crate::sensitive::visit_optional("password", self.password.as_deref(), visit);
+    }
+}
+
 impl crate::sensitive::SensitiveValues for ClickHouseReaderConfig {
     fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
         crate::sensitive::visit_url("url", &self.url, visit);
@@ -116,7 +260,51 @@ impl crate::sensitive::SensitiveValues for ClickHouseReaderConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickHouseReaderConfig;
+    use super::{ClickHouseReaderConfig, ClickHouseWriterConfig};
+
+    fn config() -> ClickHouseWriterConfig {
+        serde_json::from_str(r#"{"url": "http://localhost:8123", "table": "t"}"#).unwrap()
+    }
+
+    #[test]
+    fn defaults() {
+        let config = config();
+        assert_eq!(config.user, "default");
+        assert_eq!(config.database, "default");
+        assert_eq!(config.version_column, "_version");
+        assert_eq!(config.is_deleted_column, "_is_deleted");
+        assert_eq!(config.max_retries, Some(10));
+        assert_eq!(config.max_rows_per_insert, 100_000);
+        assert_eq!(config.max_concurrent_inserts, 4);
+        assert_eq!(config.threads, 1);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn invalid() {
+        let mut c = config();
+        c.url = "localhost:8123".to_string();
+        assert!(c.validate().unwrap_err().contains("http://"));
+
+        let mut c = config();
+        c.table = " ".to_string();
+        assert_eq!(c.validate().unwrap_err(), "table cannot be empty");
+
+        let mut c = config();
+        c.is_deleted_column = c.version_column.clone();
+        assert!(c.validate().unwrap_err().contains("must be different"));
+
+        let mut c = config();
+        c.max_concurrent_inserts = 0;
+        assert_eq!(
+            c.validate().unwrap_err(),
+            "max_concurrent_inserts must be greater than 0"
+        );
+
+        let mut c = config();
+        c.threads = 0;
+        assert_eq!(c.validate().unwrap_err(), "threads must be greater than 0");
+    }
 
     fn reader_config() -> ClickHouseReaderConfig {
         serde_json::from_str(r#"{"url": "http://localhost:8123", "table": "t"}"#).unwrap()
