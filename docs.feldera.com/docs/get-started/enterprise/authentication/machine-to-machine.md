@@ -5,9 +5,8 @@ sidebar_position: 3
 
 # Machine-to-machine authentication
 
-A program that calls the Feldera API without a person needs its own credential.
-Examples are a CI job that deploys a pipeline, a Kubernetes service that pushes
-data, and a scheduled script that reads a view.
+A program that calls the Feldera API without a person authenticates with an OIDC
+trust or an API key.
 
 | Method | Credential | Lifetime | Who rotates it | Use it when |
 |---|---|---|---|---|
@@ -26,7 +25,8 @@ services do. These rules are specific to Feldera:
 
 | Rule | Effect |
 |---|---|
-| The JWKS of the issuer declares each signing key with `"alg": "RS256"` and `"use": "sig"`. | Feldera ignores other keys. A token from an issuer that signs with another algorithm, or that omits `alg`, fails. |
+| The token header has `"alg": "RS256"` and a `kid`. | Feldera rejects other tokens at once. |
+| The JWKS of the issuer declares each signing key with `"alg": "RS256"` and `"use": "sig"`. | Feldera ignores other keys. So it rejects all tokens from an issuer whose JWKS omits `alg`, for example Microsoft Entra ID. |
 | A trust without an audience pattern accepts any `aud`. | Set an audience unless the subject alone identifies the program. |
 | In a subject or audience pattern, `*` matches any sequence of characters, including no characters. | A pattern without `*` must match the full value. |
 | An issuer on a private address needs an operator setting. | Refer to [Issuers on a private network](#issuers-on-a-private-network). |
@@ -275,8 +275,9 @@ withCredentials([string(credentialsId: 'feldera-api-key', variable: 'FELDERA_API
 
 ### OAuth 2.0 client credentials
 
-A service with a client ID and a client secret in Okta, Auth0, Keycloak, or
-Microsoft Entra ID uses the client credentials grant.
+A service with a client ID and a client secret in Okta, Auth0, or Keycloak uses
+the client credentials grant. Microsoft Entra ID does not work, because its JWKS
+omits `alg`. Refer to [Rules specific to Feldera](#rules-specific-to-feldera).
 
 1. In the identity provider, create a machine-to-machine application.
 2. Get one access token for the application. Decode it to read `iss`, `sub`, and
@@ -296,8 +297,9 @@ curl -s -X POST "$TOKEN_ENDPOINT" \
 fda --host https://feldera.example.com pipelines
 ```
 
-Each provider names the audience parameter differently. Auth0 uses `audience`,
-and Entra ID uses `scope`. Get a new token before the old token expires.
+Each provider sets the audience differently. Auth0 takes the `audience`
+parameter. Okta and Keycloak set it in the configuration of the authorization
+server or the client. Get a new token before the old token expires.
 
 When the service uses the same identity provider as the Web Console, use a
 different authorization server with its own issuer URL, for example an Okta
@@ -335,14 +337,20 @@ An API key has these limits:
 
 ## Troubleshooting
 
-Feldera sends the same HTTP 401 message for each rejected token, whatever the
-cause. The response takes at least 2 s. The Feldera manager log names the cause.
+Feldera rejects a token that is not a JWT, or that has a header it does not
+accept, at once with a message that names the cause. It rejects all other tokens
+with the same HTTP 401 message `Federated token rejected`, after at least 2 s.
+For those, the Feldera manager log names the cause.
 
 | Symptom | Cause | Action |
 |---|---|---|
-| HTTP 401 and no log line | No trust names the `iss` of the token, or the token is not a JWT. | Compare `iss` in the token with the issuer of the trust. |
+| HTTP 401 `Malformed JWT header` or `Malformed JWT: missing iss claim` | The credential is not a JWT, or it has no `iss`. | Make sure that the token file holds only the token. |
+| HTTP 401 `Unsupported JWT algorithm ...` | The issuer signs with an algorithm other than RS256. | Set the issuer to sign with RS256, or use an [API key](#api-keys). |
+| HTTP 401 `JWT header missing kid` | The token header has no `kid`. | Set the issuer to put `kid` in the header, or use an [API key](#api-keys). |
+| HTTP 401 `Federated token rejected` and no log line | No trust names the `iss` of the token. | Compare `iss` in the token with the issuer of the trust. |
 | Log: `Federated JWT rejected: no trust relationship matches iss='...' sub='...'` | No trust matches the issuer, subject, and audience. | Copy `sub` from the log into the subject pattern of the trust. |
 | Log: `Federated JWKS fetch for issuer '...' failed` | The Feldera manager cannot get the discovery document or the JWKS. | Examine the https certificate, the network path, and [the address rule](#issuers-on-a-private-network). |
+| Log: `Federated JWKS fetch for issuer '...' did not complete in time` | The issuer took more than 2 s to answer, and Feldera has no keys for it in its cache. | Send the request again. Feldera continues to get the keys and puts them in its cache. |
 | Log: `Federated token for issuer '...' failed verification` | The token expired, or its key or signature is not valid. | Get a new token. Examine the signing keys. |
 | HTTP 401 for less than 30 s after the issuer rotates its keys | Feldera gets new keys at most one time in 30 s for each issuer. | Send the request again after 30 s. |
 | HTTP 400 `Token matches trust relationships in multiple tenants` | Trusts in more than one tenant match the token. | Set the `Feldera-Tenant` header. |
@@ -352,9 +360,8 @@ cause. The response takes at least 2 s. The Feldera manager log names the cause.
 This command shows the claims of a token. It does not check the signature.
 
 ```bash
-python3 -c 'import base64, json, sys
-p = open(sys.argv[1]).read().strip().split(".")[1]
-print(json.dumps(json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4))), indent=2))' \
+jq -R 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/")
+  | . + ("=" * ((4 - length % 4) % 4)) | @base64d | fromjson' \
   "$FELDERA_OIDC_TOKEN_FILE"
 ```
 
