@@ -1,9 +1,10 @@
 ---
-title: Machine-to-machine authentication
+title: Machine-to-machine authentication (workload identity federation)
+sidebar_label: Machine-to-machine authentication
 sidebar_position: 3
 ---
 
-# Machine-to-machine authentication
+# Machine-to-machine authentication (workload identity federation)
 
 A program that calls the Feldera API without a person authenticates with an OIDC
 trust or an API key.
@@ -15,8 +16,7 @@ trust or an API key.
 
 With an OIDC trust, you store no secret. The program gets a short-lived token
 from its platform and sends it to Feldera. Feldera accepts the token when a trust
-matches it. A tenant admin registers each trust one time. Other products call
-this method workload identity federation.
+matches it. A tenant admin registers each trust one time.
 
 ## Rules specific to Feldera
 
