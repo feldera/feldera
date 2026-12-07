@@ -888,12 +888,13 @@ main > .container {
   padding: 1.25rem 1.5rem;
 }
 
-/* The title bar of a titled code block */
+/* The title bar of a titled code block: the file name in the data voice, as written. File names are
+   case-sensitive, so the bar does not use the uppercase label voice. */
 .theme-code-block [class*="codeBlockTitle"] {
   font-family: var(--font-mono);
-  font-size: var(--text-3xs);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: var(--text-2xs);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
   color: rgb(255 255 255 / 0.55);
   background: var(--code-bg);
   border-bottom: 1px solid rgb(255 255 255 / 0.1);
