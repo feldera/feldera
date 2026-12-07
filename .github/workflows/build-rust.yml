@@ -273,6 +273,11 @@ jobs:
           restore-keys: |
             build-rust-fda-native-cargo-${{ runner.os }}-${{ matrix.target }}-
 
+      # The delta-rs fork has a test data file whose checkout path is longer than 260 characters.
+      - name: Allow long paths in git checkouts
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
       - name: Build fda
         run: cargo build --release --locked -p fda --target=${{ matrix.target }}
 
