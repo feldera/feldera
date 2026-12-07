@@ -4,12 +4,15 @@
  * (plus a read-only editor). This lets the pipeline config dialog go read-only
  * for a caller without `write:pipeline_config` while the JSON stays viewable.
  *
- * Also covers closing the dialog while its Monaco editor is still loading.
+ * Also covers closing the dialog while its Monaco editor is still loading, and the editor
+ * measuring its web font once that font has loaded.
  */
 import loader from '@monaco-editor/loader'
+import { editor } from 'monaco-editor'
 import { describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
+import { useSkeletonTheme } from '#lib/compositions/useSkeletonTheme.svelte.ts'
 import JSONDialog from './JSONDialog.svelte'
 
 const baseProps = () => ({
@@ -51,5 +54,28 @@ describe('JSONDialog.svelte', () => {
       window.removeEventListener('unhandledrejection', collectRejection)
     }
     expect(rejections).toEqual([])
+  })
+
+  it("measures the editor font's real glyph width once the font has loaded", async () => {
+    // The font is requested only when the editor first draws text, so the editor
+    // is created, and measures the fallback font, before the font is available.
+    useSkeletonTheme().current = 'feldera-modern-theme'
+    render(JSONDialog, baseProps())
+    await expect.poll(() => document.fonts.check('13px "Geist Mono Variable"')).toBe(true)
+
+    const probe = document.createElement('span')
+    probe.style.cssText = 'position: absolute; white-space: pre; font: 13px "Geist Mono Variable"'
+    probe.textContent = 'a'.repeat(100)
+    document.body.append(probe)
+    const glyphWidth = probe.getBoundingClientRect().width / 100
+    probe.remove()
+
+    await expect
+      .poll(
+        () =>
+          editor.getEditors()[0]?.getOption(editor.EditorOption.fontInfo)
+            .typicalHalfwidthCharacterWidth
+      )
+      .toBe(glyphWidth)
   })
 })

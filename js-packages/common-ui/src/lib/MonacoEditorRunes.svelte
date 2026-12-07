@@ -28,6 +28,8 @@
 
   let monaco: typeof Monaco
 
+  const remeasureFonts = () => monaco.editor.remeasureFonts()
+
   let container: HTMLDivElement
   let isDestroyed = false
   let {
@@ -137,18 +139,23 @@
       // cached measurement at the cost of a small per-render measurement.
       // Proper fix to try once a Windows test machine is available: drop this
       // option and instead `await document.fonts.ready` before
-      // `monaco.editor.create`, plus call `monaco.editor.remeasureFonts()`
-      // after any subsequent webfont swap.
+      // `monaco.editor.create`. (The `loadingdone` handler below already calls
+      // `monaco.editor.remeasureFonts()` after a webfont swap.)
       disableMonospaceOptimizations: true,
       ...options,
       model: null
     })
+
+    // A web font is fetched only when text first uses it, after the editor has
+    // already measured the fallback font. Measure again once the font is in.
+    document.fonts.addEventListener('loadingdone', remeasureFonts)
 
     onready(editor)
   })
 
   onDestroy(() => {
     isDestroyed = true
+    document.fonts.removeEventListener('loadingdone', remeasureFonts)
     editor?.dispose()
   })
 </script>
