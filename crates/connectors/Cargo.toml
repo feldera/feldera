@@ -56,7 +56,11 @@ with-dynamodb = [
 with-redis = ["redis", "r2d2"]
 with-nats = []
 # The connector suites, for an engine's crate to run against its fixture.
+# Registers the `arrow_ipc` input format, which test engines (for example Gen-2) use to
+# send weighted rows. Production builds leave it off.
+arrow-ipc-input = []
 testing = [
+    "arrow-ipc-input",
     "feldera-adapterlib/testing",
     "feldera-iceberg?/testing",
     "proptest",
