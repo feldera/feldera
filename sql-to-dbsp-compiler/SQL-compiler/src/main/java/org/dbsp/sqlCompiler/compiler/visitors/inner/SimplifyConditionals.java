@@ -13,6 +13,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPApplyMethodExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBinaryExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBlockExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPCloneExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPDerefExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
@@ -21,21 +22,26 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIsNullExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPPathExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPSomeExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnaryExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnwrapExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.util.Logger;
 import org.dbsp.util.Utilities;
 
+import javax.annotation.Nullable;
 import java.util.HashMap;
 import java.util.Map;
 
 /** Simplifies expressions based on their context within a conditional;
- * if (a) { ... a ... } simplifies the second occurrence of 'a' to 'true'. */
+ * if (a) { ... a ... } simplifies the second occurrence of 'a' to 'true', and
+ * if (x.is_none()) { ... } else { ... Some(x.f.unwrap()) ... } simplifies 'Some(x.f.unwrap())'
+ * to 'x.f' when it is not nullable. */
 public class SimplifyConditionals implements IRTransform {
     final ContainsIf containsIf;
     final FindConstantExpressions findConstants;
@@ -46,7 +52,8 @@ public class SimplifyConditionals implements IRTransform {
         this.compiler = compiler;
         this.containsIf = new ContainsIf(compiler);
         this.findConstants = new FindConstantExpressions(compiler);
-        this.replaceConstants = new ReplaceConstantExpressions(compiler, this.findConstants.constants);
+        this.replaceConstants = new ReplaceConstantExpressions(
+                compiler, this.findConstants.constants, this.findConstants.notNullFieldReads);
     }
     
     @Override
@@ -85,6 +92,29 @@ public class SimplifyConditionals implements IRTransform {
     }
 
     record ExpressionWithContext(DBSPExpression expression, Scopes<String, IDBSPDeclaration> scopes) {}
+
+    private static DBSPExpression withoutClone(DBSPExpression expression) {
+        while (expression.is(DBSPCloneExpression.class))
+            expression = expression.to(DBSPCloneExpression.class).expression;
+        return expression;
+    }
+
+    /** 'x.f' from 'Some(x.f.unwrap())' if x.f is not nullable; null otherwise */
+    @Nullable
+    static DBSPFieldExpression unwrappedNotNullField(DBSPSomeExpression some) {
+        DBSPUnwrapExpression unwrap = withoutClone(some.expression).as(DBSPUnwrapExpression.class);
+        if (unwrap == null)
+            return null;
+        DBSPFieldExpression field = withoutClone(unwrap.expression).as(DBSPFieldExpression.class);
+        if (field == null)
+            return null;
+        DBSPType source = field.expression.getType();
+        if (!source.mayBeNull || !source.is(DBSPTypeTupleBase.class))
+            return null;
+        if (source.to(DBSPTypeTupleBase.class).getFieldType(field.fieldNo).mayBeNull)
+            return null;
+        return field;
+    }
 
     /** Check if an expression contains a {@link DBSPIfExpression} subexpression. */
     static class ContainsIf extends InnerVisitor {
@@ -128,6 +158,8 @@ public class SimplifyConditionals implements IRTransform {
         final Scopes<String, IDBSPDeclaration> substitutionContext;
         // Maps each declaration to itself; needed by the EquivalenceContext
         final Substitution<IDBSPDeclaration, IDBSPDeclaration> identitySubstitution;
+        // Output: maps each 'Some(x.f.unwrap())' where 'x' is not NULL to its field read 'x.f'
+        final Map<DBSPSomeExpression, DBSPFieldExpression> notNullFieldReads;
 
         public FindConstantExpressions(DBSPCompiler compiler) {
             super(compiler);
@@ -135,6 +167,7 @@ public class SimplifyConditionals implements IRTransform {
             this.state = new HashMap<>();
             this.substitutionContext = new Scopes<>();
             this.identitySubstitution = new Substitution<>();
+            this.notNullFieldReads = new HashMap<>();
         }
 
         // TODO: COALESCE(x, y) could be handled too: while visiting y, x IS NULL is true
@@ -193,6 +226,28 @@ public class SimplifyConditionals implements IRTransform {
                     }
                 }
             }
+        }
+
+        /** True if the current state holds 'expression.is_none()' as false */
+        boolean knownNotNull(DBSPExpression expression) {
+            for (var entry: this.state.entrySet()) {
+                DBSPIsNullExpression isNull = entry.getKey().expression.as(DBSPIsNullExpression.class);
+                if (isNull == null || entry.getValue())
+                    continue;
+                EquivalenceContext context = new EquivalenceContext(
+                        this.substitutionContext, entry.getKey().scopes, this.identitySubstitution);
+                if (context.equivalent(expression, isNull.expression))
+                    return true;
+            }
+            return false;
+        }
+
+        @Override
+        public void postorder(DBSPSomeExpression expression) {
+            DBSPFieldExpression field = unwrappedNotNullField(expression);
+            if (field != null && this.knownNotNull(field.expression))
+                Utilities.putNew(this.notNullFieldReads, expression, field);
+            this.postorder((DBSPExpression) expression);
         }
 
         @Override
@@ -275,6 +330,7 @@ public class SimplifyConditionals implements IRTransform {
         public void startVisit(IDBSPInnerNode node) {
             this.state.clear();
             this.constants.clear();
+            this.notNullFieldReads.clear();
             this.identitySubstitution.clear();
             this.substitutionContext.clear();
             this.substitutionContext.newContext();
@@ -290,13 +346,30 @@ public class SimplifyConditionals implements IRTransform {
     }
 
     /** Rewrite expressions that are known to be constant booleans replacing them
-     * with the actual constant value. */
+     * with the actual constant value, and 'Some(x.f.unwrap())' where 'x' is not NULL with 'x.f'. */
     static class ReplaceConstantExpressions extends ExpressionTranslator {
         final Map<DBSPExpression, Boolean> constants;
+        final Map<DBSPSomeExpression, DBSPFieldExpression> notNullFieldReads;
         
-        public ReplaceConstantExpressions(DBSPCompiler compiler, Map<DBSPExpression, Boolean> constants) {
+        public ReplaceConstantExpressions(DBSPCompiler compiler, Map<DBSPExpression, Boolean> constants,
+                                          Map<DBSPSomeExpression, DBSPFieldExpression> notNullFieldReads) {
             super(compiler);
             this.constants = constants;
+            this.notNullFieldReads = notNullFieldReads;
+        }
+
+        @Override
+        public void postorder(DBSPSomeExpression node) {
+            DBSPFieldExpression field = this.notNullFieldReads.get(node);
+            if (field == null) {
+                super.postorder(node);
+                return;
+            }
+            // x is not NULL, so the unwrap cannot fail, and x.f is Some of the same value
+            DBSPExpression result = this.getE(field).applyCloneIfNeeded();
+            Utilities.enforce(result.getType().sameType(node.getType()),
+                    () -> "Field read " + result + " replaces " + node + " of another type");
+            this.map(node, result);
         }
 
         boolean process(DBSPExpression expression) {
