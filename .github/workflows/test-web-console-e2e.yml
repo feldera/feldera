@@ -45,10 +45,17 @@ jobs:
 
       - name: Setup Bun
         run: |
-          npm install -g --prefix /tmp/bun bun@1.3.10
+          npm install -g --prefix /tmp/bun bun@1.4.4
           echo "/tmp/bun/bin" >> $GITHUB_PATH
 
       - name: Install dependencies
+        # Bun retries a failed registry request for about 70 s in total.
+        # A request that stalls for 30 s fails and is retried.
+        env:
+          BUN_CONFIG_HTTP_IDLE_TIMEOUT: "30"
+          BUN_CONFIG_HTTP_RETRY_COUNT: "8"
+          BUN_CONFIG_HTTP_RETRY_BACKOFF: "500"
+          BUN_CONFIG_MAX_HTTP_REQUESTS: "16"
         run: bun install --frozen-lockfile
 
       - name: Verify pipeline-manager is reachable
@@ -149,9 +156,13 @@ jobs:
             -w /work \
             mcr.microsoft.com/playwright:v1.58.2-noble \
             bash -euo pipefail -c '
-              npm install -g --prefix /tmp/bun bun@1.3.10
+              npm install -g --prefix /tmp/bun bun@1.4.4
               export PATH="/tmp/bun/bin:$PATH"
-              bun install --frozen-lockfile
+              # Bun retries a failed registry request for about 70 s in total.
+              # A request that stalls for 30 s fails and is retried.
+              env BUN_CONFIG_HTTP_IDLE_TIMEOUT=30 BUN_CONFIG_HTTP_RETRY_COUNT=8 \
+                  BUN_CONFIG_HTTP_RETRY_BACKOFF=500 BUN_CONFIG_MAX_HTTP_REQUESTS=16 \
+                bun install --frozen-lockfile
               cd js-packages/web-console
               bun run test-e2e-auth
             '

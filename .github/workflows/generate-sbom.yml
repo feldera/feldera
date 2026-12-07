@@ -69,7 +69,11 @@ jobs:
 
       - name: Create web-console and profiler-app SBOMs
         run: |
-          bun install --frozen-lockfile
+          # Bun retries a failed registry request for about 70 s in total.
+          # A request that stalls for 30 s fails and is retried.
+          env BUN_CONFIG_HTTP_IDLE_TIMEOUT=30 BUN_CONFIG_HTTP_RETRY_COUNT=8 \
+              BUN_CONFIG_HTTP_RETRY_BACKOFF=500 BUN_CONFIG_MAX_HTTP_REQUESTS=16 \
+            bun install --frozen-lockfile
           bun run sbom
           for app in web-console profiler-app; do
             mv "build/sbom/${app}.cdx.json" "feldera-sbom-${app}-${GITHUB_SHA}.cdx.json"
