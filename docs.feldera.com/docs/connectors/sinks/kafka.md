@@ -22,7 +22,7 @@ reports, and the [metrics](#output-metrics) it exports.
 
 The connector passes additional options directly to [**librdkafka**](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).
 See [relevant options for producers](https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md).
-The connector does not accept the options that make librdkafka run a command or load code: `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`, `ssl.engine.id`, and `ssl.providers`. The values of `sasl.kerberos.principal` and `sasl.kerberos.keytab` can only contain ASCII letters, digits, and `.`, `_`, `/`, `@`, `-`, because librdkafka puts them into its `kinit` shell command.
+The connector does not accept the options that make librdkafka run a command or load code: `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`, `ssl.engine.id`, and `ssl.providers`. librdkafka puts `sasl.kerberos.principal` and `sasl.kerberos.keytab` into its `kinit` shell command, so the connector limits their values. Neither value can start with `-`. The principal cannot be empty, and can only contain ASCII letters, digits, and `.`, `_`, `/`, `@`, `-`, `+`, `=`, `:`, `,`. The keytab cannot contain `"`, `$`, `` ` ``, `\`, `%`, or a control character.
 
 ### Fault tolerance options
 
