@@ -5120,6 +5120,111 @@ pub mod parallel {
         assert_eq!(table_version(&table_uri), protected);
     }
 
+    /// The names of the files in the table's log: any commit or checkpoint adds one.
+    #[cfg(test)]
+    fn log_files(table_uri: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(Path::new(table_uri).join("_delta_log"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Commit the protocol and metadata that make the table catalog-managed, as another
+    /// writer would.
+    #[cfg(test)]
+    fn make_catalog_managed(table_uri: &str) {
+        let log_dir = Path::new(table_uri).join("_delta_log");
+        let next = log_files(table_uri)
+            .iter()
+            .filter(|name| name.ends_with(".json"))
+            .count();
+        let first: Vec<serde_json::Value> =
+            std::fs::read_to_string(log_dir.join("00000000000000000000.json"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let action = |name: &str| {
+            first
+                .iter()
+                .find(|a| a.get(name).is_some())
+                .unwrap()
+                .clone()
+        };
+        let (mut protocol, mut metadata) = (action("protocol"), action("metaData"));
+
+        let with = |features: &serde_json::Value, more: &[&str]| {
+            let mut all = features.as_array().cloned().unwrap_or_default();
+            all.extend(more.iter().map(|feature| serde_json::json!(feature)));
+            serde_json::Value::Array(all)
+        };
+        let p = &mut protocol["protocol"];
+        p["minReaderVersion"] = 3.into();
+        p["minWriterVersion"] = 7.into();
+        p["readerFeatures"] = with(&p["readerFeatures"], &["catalogManaged"]);
+        p["writerFeatures"] = with(
+            &p["writerFeatures"],
+            &["catalogManaged", "inCommitTimestamp"],
+        );
+        let timestamp: i64 = 1_700_000_000_000;
+        let config = &mut metadata["metaData"]["configuration"];
+        config["delta.enableInCommitTimestamps"] = "true".into();
+        config["delta.inCommitTimestampEnablementVersion"] = next.to_string().into();
+        config["delta.inCommitTimestampEnablementTimestamp"] = timestamp.to_string().into();
+        let info = serde_json::json!({"commitInfo": {"inCommitTimestamp": timestamp, "operation": "SET TBLPROPERTIES"}});
+        std::fs::write(
+            log_dir.join(format!("{next:020}.json")),
+            [info, protocol, metadata].map(|a| a.to_string()).join("\n") + "\n",
+        )
+        .unwrap();
+    }
+
+    /// A catalog-managed table takes commits only through its catalog.  Opened by its storage
+    /// path, every mode must fail before it writes to the log; delta-rs lists `catalogManaged`
+    /// as a writer feature it supports since 821443c7.
+    #[test]
+    fn opening_a_catalog_managed_table_by_its_storage_path_is_refused() {
+        use crate::integrated::delta_table::merge::test::create_catalog_managed_table;
+
+        for mode in [DeltaTableWriteMode::Append, DeltaTableWriteMode::Truncate] {
+            let table_dir = TempDir::new().unwrap();
+            let table_uri = table_dir.path().display().to_string();
+            feldera_storage::tokio::TOKIO.block_on(create_catalog_managed_table(table_dir.path()));
+            let log = log_files(&table_uri);
+
+            let error = try_make_endpoint(1, &table_uri, true, mode.clone(), false, Some(0))
+                .err()
+                .unwrap_or_else(|| panic!("{mode:?} must refuse a catalog-managed table"))
+                .to_string();
+            assert!(error.contains("catalog-managed"), "{mode:?}: {error}");
+            assert_eq!(log_files(&table_uri), log, "{mode:?} changed the table");
+        }
+    }
+
+    /// A commit fails once another writer makes the table catalog-managed while the pipeline
+    /// runs: a commit written straight to the log would bypass the catalog.
+    #[test]
+    fn commit_after_the_table_becomes_catalog_managed_is_refused() {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let mut endpoint = make_endpoint(1, &table_uri, false);
+        make_catalog_managed(&table_uri);
+        let log = log_files(&table_uri);
+
+        let error = feldera_storage::tokio::TOKIO
+            .block_on(endpoint.task.commit(&[], 0))
+            .expect_err("a commit to a catalog-managed table must fail")
+            .to_string();
+        assert!(error.contains("catalog-managed"), "{error}");
+        assert_eq!(
+            log_files(&table_uri),
+            log,
+            "the commit bypassed the catalog"
+        );
+    }
+
     /// delta-rs now writes to an `inCommitTimestamp` table; each commit must carry a
     /// timestamp that does not go back.
     #[test]
