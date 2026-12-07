@@ -690,18 +690,47 @@ pub const FORBIDDEN_KAFKA_OPTIONS: &[&str] = &[
 ];
 
 /// librdkafka options whose values the default `sasl.kerberos.kinit.cmd`
-/// puts into a shell command, so their values can only use
-/// ASCII letters, digits, and `.`, `_`, `/`, `@`, `-`.
+/// puts into a shell command:
+///
+/// ```text
+/// kinit -R -t "%{sasl.kerberos.keytab}" -k %{sasl.kerberos.principal} || ...
+/// ```
 pub const SHELL_KAFKA_OPTIONS: &[&str] = &["sasl.kerberos.principal", "sasl.kerberos.keytab"];
 
-/// Whether the shell reads `c` as itself, inside or outside double quotes.
-fn is_shell_safe(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "._/@-".contains(c)
+/// Why the default `sasl.kerberos.kinit.cmd` cannot take `value` for the
+/// option `key` of [SHELL_KAFKA_OPTIONS], or `None` if it can.
+fn shell_value_error(key: &str, value: &str) -> Option<&'static str> {
+    if value.starts_with('-') {
+        // `kinit` reads the word as an option, for example `-c` to write a
+        // credential cache to another file.
+        return Some("it cannot start with '-'");
+    }
+    if key == "sasl.kerberos.principal" {
+        // The principal is not in quotes: each character must be one that
+        // the shell reads as itself.
+        if value.is_empty() {
+            return Some("it cannot be empty");
+        }
+        let safe = |c: char| c.is_ascii_alphanumeric() || "._/@-+=:,".contains(c);
+        if !value.chars().all(safe) {
+            return Some(
+                "it can only contain ASCII letters, digits, and '.', '_', '/', '@', '-', '+', '=', ':', ','",
+            );
+        }
+    } else {
+        // The keytab is in double quotes: these characters can end the
+        // quotes or expand to other text.
+        let unsafe_char = |c: char| "\"$`\\%".contains(c) || c.is_control();
+        if value.chars().any(unsafe_char) {
+            return Some("it cannot contain '\"', '$', '`', '\\', '%', or a control character");
+        }
+    }
+    None
 }
 
 /// Returns an error if `options`, as `(name, value)` pairs, sets an option of
 /// [FORBIDDEN_KAFKA_OPTIONS], or an option of [SHELL_KAFKA_OPTIONS] to a value
-/// that the shell could interpret.
+/// that the shell or `kinit` could interpret.
 pub fn check_kafka_options(
     options: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<str>)>,
 ) -> Result<(), String> {
@@ -714,13 +743,28 @@ pub fn check_kafka_options(
         }
         // The value is not in the error: a keytab path or principal can be
         // sensitive.
-        if SHELL_KAFKA_OPTIONS.contains(&key) && !value.as_ref().chars().all(is_shell_safe) {
+        if SHELL_KAFKA_OPTIONS.contains(&key)
+            && let Some(reason) = shell_value_error(key, value.as_ref())
+        {
             return Err(format!(
-                "Kafka option {key:?} can only contain ASCII letters, digits, and '.', '_', '/', '@', '-': librdkafka puts it into a shell command"
+                "Kafka option {key:?} has a value that is not allowed: {reason}, because librdkafka puts it into a shell command"
             ));
         }
     }
     Ok(())
+}
+
+/// Deserializes a map of librdkafka options and refuses it if
+/// [check_kafka_options] fails.
+pub fn deserialize_kafka_options<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let options = BTreeMap::<String, String>::deserialize(deserializer)?;
+    check_kafka_options(&options).map_err(D::Error::custom)?;
+    Ok(options)
 }
 
 /// Kafka header value encoded as a UTF-8 string or a byte array.
@@ -897,7 +941,7 @@ pub struct KafkaOutputConfig {
     ///
     /// See [`librdkafka` options](https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md)
     /// used to configure the Kafka producer.
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "deserialize_kafka_options")]
     pub kafka_options: BTreeMap<String, String>,
 
     /// Topic to write to.
@@ -951,6 +995,7 @@ pub struct KafkaOutputFtConfig {
     /// options](https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md).
     ///
     /// These options override `kafka_options` for consumers, and may be empty.
+    #[serde(deserialize_with = "deserialize_kafka_options")]
     pub consumer_options: BTreeMap<String, String>,
 
     /// Options passed to `rdkafka` for producers only, as documented at
@@ -958,6 +1003,7 @@ pub struct KafkaOutputFtConfig {
     /// options](https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md).
     ///
     /// These options override `kafka_options` for producers, and may be empty.
+    #[serde(deserialize_with = "deserialize_kafka_options")]
     pub producer_options: BTreeMap<String, String>,
 }
 
@@ -1696,8 +1742,8 @@ mod debug_tests {
         }
     }
 
-    /// An input configuration cannot set an option that runs a command or
-    /// loads code.
+    /// An input or output configuration cannot set an option that runs a
+    /// command or loads code.
     #[test]
     fn input_rejects_forbidden_options() {
         // The list is written out, so that dropping an option from
@@ -1710,40 +1756,65 @@ mod debug_tests {
             "ssl.providers",
             "ut_handle_ProduceResponse",
         ] {
-            let error = serde_json::from_value::<KafkaInputConfig>(json!({
-                "topic": "t",
-                *option: "touch /tmp/pwned"
-            }))
-            .unwrap_err()
-            .to_string();
-            assert!(
-                error.contains(&format!("Kafka option {option:?}")),
-                "{option}: {error}"
-            );
-        }
-        for option in ["sasl.kerberos.principal", "sasl.kerberos.keytab"] {
-            for value in [
-                "x; touch /tmp/pwned #",
-                "$(touch /tmp/pwned)",
-                "`id`",
-                "a b",
+            let config = json!({"topic": "t", *option: "touch /tmp/pwned"});
+            for error in [
+                serde_json::from_value::<KafkaInputConfig>(config.clone()).unwrap_err(),
+                serde_json::from_value::<KafkaOutputConfig>(config).unwrap_err(),
             ] {
-                let error = serde_json::from_value::<KafkaInputConfig>(json!({
-                    "topic": "t",
-                    *option: value
-                }))
-                .unwrap_err()
-                .to_string();
+                let error = error.to_string();
                 assert!(
                     error.contains(&format!("Kafka option {option:?}")),
                     "{option}: {error}"
                 );
             }
-            serde_json::from_value::<KafkaInputConfig>(json!({
-                "topic": "t",
-                *option: "kafka/host-1.example.com@EXAMPLE_REALM"
-            }))
-            .unwrap();
+        }
+        let refused = [
+            ("sasl.kerberos.principal", "x; touch /tmp/pwned #"),
+            ("sasl.kerberos.principal", "$(touch /tmp/pwned)"),
+            ("sasl.kerberos.principal", "`id`"),
+            ("sasl.kerberos.principal", "a b"),
+            ("sasl.kerberos.principal", "-c/tmp/pwned"),
+            ("sasl.kerberos.principal", ""),
+            ("sasl.kerberos.keytab", "x\" ; touch /tmp/pwned #"),
+            ("sasl.kerberos.keytab", "$(touch /tmp/pwned)"),
+            ("sasl.kerberos.keytab", "`id`"),
+            ("sasl.kerberos.keytab", "a\\"),
+            ("sasl.kerberos.keytab", "%{sasl.password}"),
+            ("sasl.kerberos.keytab", "a\nb"),
+            ("sasl.kerberos.keytab", "-x"),
+        ];
+        let accepted = [
+            (
+                "sasl.kerberos.principal",
+                "kafka/host-1.example.com@EXAMPLE_REALM",
+            ),
+            ("sasl.kerberos.principal", "svc+a=b:c,d@EXAMPLE.COM"),
+            ("sasl.kerberos.keytab", "FILE:/etc/krb5.keytab"),
+            ("sasl.kerberos.keytab", "/etc/my keytabs/a.keytab"),
+            ("sasl.kerberos.keytab", ""),
+        ];
+        for (option, value) in refused {
+            let input = json!({"topic": "t", option: value});
+            let output = json!({"topic": "t", option: value});
+            let ft_output =
+                json!({"topic": "t", "fault_tolerance": {"producer_options": {option: value}}});
+            for error in [
+                serde_json::from_value::<KafkaInputConfig>(input).unwrap_err(),
+                serde_json::from_value::<KafkaOutputConfig>(output).unwrap_err(),
+                serde_json::from_value::<KafkaOutputConfig>(ft_output).unwrap_err(),
+            ] {
+                let error = error.to_string();
+                assert!(
+                    error.contains(&format!("Kafka option {option:?}")),
+                    "{option}={value:?}: {error}"
+                );
+            }
+        }
+        for (option, value) in accepted {
+            serde_json::from_value::<KafkaInputConfig>(json!({"topic": "t", option: value}))
+                .unwrap();
+            serde_json::from_value::<KafkaOutputConfig>(json!({"topic": "t", option: value}))
+                .unwrap();
         }
     }
 }

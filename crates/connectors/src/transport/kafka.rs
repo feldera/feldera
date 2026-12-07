@@ -683,36 +683,25 @@ fn buffered_bytes(statistics: &Statistics) -> u64 {
 #[cfg(test)]
 mod forbidden_option_tests {
     use super::{KafkaFtOutputEndpoint, KafkaOutputEndpoint};
-    use feldera_types::transport::kafka::KafkaOutputConfig;
+    use feldera_types::transport::kafka::{KafkaOutputConfig, KafkaOutputFtConfig};
     use serde_json::json;
+    use std::collections::BTreeMap;
     use tokio_util::sync::CancellationToken;
 
-    /// An output configuration with `options` on top of a topic and a broker
-    /// that does not answer.
-    fn config(options: serde_json::Value) -> Config {
-        Config(json!({"topic": "t", "bootstrap.servers": "127.0.0.1:1"})).with(&options)
-    }
-
-    struct Config(serde_json::Value);
-
-    impl Config {
-        /// Adds `options`, keeping the options that are already set.
-        fn with(mut self, options: &serde_json::Value) -> Self {
-            for (key, value) in options.as_object().unwrap() {
-                self.0
-                    .as_object_mut()
-                    .unwrap()
-                    .entry(key)
-                    .or_insert(value.clone());
-            }
-            self
-        }
-    }
-
-    impl From<Config> for KafkaOutputConfig {
-        fn from(config: Config) -> Self {
-            serde_json::from_value(config.0).unwrap()
-        }
+    /// An output configuration for a topic and a broker that does not answer,
+    /// with GSSAPI, so that librdkafka runs the kinit command when it creates
+    /// a client.
+    ///
+    /// Deserialization refuses the options under test, so the test sets them
+    /// on the deserialized configuration, to reach the endpoints' own checks.
+    fn config() -> KafkaOutputConfig {
+        serde_json::from_value(json!({
+            "topic": "t",
+            "bootstrap.servers": "127.0.0.1:1",
+            "security.protocol": "SASL_PLAINTEXT",
+            "sasl.mechanisms": "GSSAPI",
+        }))
+        .unwrap()
     }
 
     /// Each option that the endpoints must refuse, with a value.
@@ -741,41 +730,54 @@ mod forbidden_option_tests {
     fn output_endpoints_reject_forbidden_options() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("ran").display().to_string();
-        // With GSSAPI, librdkafka runs the kinit command when it creates a client.
-        let gssapi = json!({"security.protocol": "SASL_PLAINTEXT", "sasl.mechanisms": "GSSAPI"});
+        // Without GSSAPI, client creation fails before librdkafka runs a
+        // command, and the marker check below proves nothing.
+        let features = rdkafka::ClientConfig::new()
+            .create_native_config()
+            .unwrap()
+            .get("builtin.features")
+            .unwrap();
+        assert!(
+            features.split(',').any(|f| f == "sasl_gssapi"),
+            "{features}"
+        );
         for (option, value) in refused_options(&marker) {
-            let error = KafkaOutputEndpoint::new(
-                config(json!({option: value})).with(&gssapi).into(),
-                "o",
-                CancellationToken::new(),
-            )
-            .err()
-            .unwrap_or_else(|| panic!("{option} accepted"));
+            let option_map = BTreeMap::from([(option.to_string(), value)]);
+            let mut nonft = config();
+            nonft.kafka_options.extend(option_map.clone());
+            let error = KafkaOutputEndpoint::new(nonft, "o", CancellationToken::new())
+                .err()
+                .unwrap_or_else(|| panic!("{option} accepted"));
             assert!(
                 format!("{error:#}").contains(&format!("Kafka option {option:?}")),
                 "{option}: {error:#}"
             );
 
-            for options in [
-                json!({option: value}),
-                json!({"fault_tolerance": {"producer_options": {option: value}}}),
-                json!({"fault_tolerance": {"consumer_options": {option: value}}}),
-            ] {
-                let error = KafkaFtOutputEndpoint::new(
-                    config(options).with(&gssapi).into(),
-                    CancellationToken::new(),
-                    None,
-                )
-                .err()
-                .unwrap_or_else(|| panic!("{option} accepted"));
+            let mut in_options = config();
+            in_options.kafka_options.extend(option_map.clone());
+            let mut in_producer = config();
+            in_producer.fault_tolerance = Some(KafkaOutputFtConfig {
+                producer_options: option_map.clone(),
+                ..Default::default()
+            });
+            let mut in_consumer = config();
+            in_consumer.fault_tolerance = Some(KafkaOutputFtConfig {
+                consumer_options: option_map,
+                ..Default::default()
+            });
+            for config in [in_options, in_producer, in_consumer] {
+                let error = KafkaFtOutputEndpoint::new(config, CancellationToken::new(), None)
+                    .err()
+                    .unwrap_or_else(|| panic!("{option} accepted"));
                 assert!(
                     format!("{error:#}").contains(&format!("Kafka option {option:?}")),
                     "{option}: {error:#}"
                 );
             }
         }
-        // librdkafka runs the command on a timer of its own thread.
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        // librdkafka runs the kinit command once, synchronously, while it
+        // creates a GSSAPI client, so a value that got through would already
+        // have made the marker.
         assert!(!std::path::Path::new(&marker).exists(), "a command ran");
     }
 }
