@@ -200,6 +200,18 @@ completes and a request to suspend the pipeline waits. A checkpoint needs all
 output from before it to reach the sink. Set `max_retries` to limit the write
 attempts and drop the batch when it reaches the limit.
 
+The teardown of the pipeline (after a suspend, or after a fatal error) does
+not wait for a server or a pooler that does not answer. A writer thread that
+sees the stop before it sends `COMMIT` rolls back its part of the batch in
+progress. A `COMMIT` that the thread already sent can still complete. The rows
+of the batch that are not committed are written again only if the pipeline
+starts again from a checkpoint that is before them.
+
+A graceful stop of a pipeline with checkpoints first makes a checkpoint, which
+waits for the output of the connector. While the server or the pooler does
+not answer, the pipeline then stays in `Suspending`. Use `/stop?force=true` to
+stop without the checkpoint.
+
 With more than one thread, a failure drops the part of the batch that the
 failed thread had. The other threads commit their parts.
 

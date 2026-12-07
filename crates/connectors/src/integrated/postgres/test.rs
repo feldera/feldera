@@ -9,6 +9,7 @@ use crate::{
     },
 };
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, SubsecRound};
+use crossbeam::channel::Receiver;
 use feldera_adapterlib::test::{ZSet, wait};
 use feldera_types::{
     adapter_stats::ConnectorHealthStatus,
@@ -1875,6 +1876,12 @@ enum PoolerFault {
     RejectPassword(crossbeam::channel::Receiver<()>),
     /// The pooler refuses this number of logins, as above.
     LoginsRefused(usize),
+    /// Hold a statement until the test releases it, then close the session.
+    IgnoreStatement(Receiver<()>),
+    /// Hold a statement until the test releases it, then send it to the server.
+    HoldStatement(Receiver<()>),
+    /// Close the session at the next statement and hold the next login.
+    DisconnectThenIgnoreLogin(Receiver<()>),
 }
 
 /// The state of one session of a [`FaultyPooler`].
@@ -1909,6 +1916,10 @@ struct PoolerCounts {
     forwarded_prepares: AtomicUsize,
     /// Logins that the pooler refused.
     refused_logins: AtomicUsize,
+    /// Statements and logins that the proxy holds with no answer.
+    unanswered_requests: AtomicUsize,
+    /// Sessions with a server connection that have ended.
+    ended_sessions: AtomicUsize,
 }
 
 /// A TCP proxy between the connector and postgres that fails in the way
@@ -1930,6 +1941,9 @@ struct FaultyPooler {
 }
 
 impl FaultyPooler {
+    /// The protocol version that opens the startup message.
+    const PROTOCOL_3_0: [u8; 4] = 196608u32.to_be_bytes();
+
     /// Starts a proxy in front of the server at `url`.
     fn start(url: &str) -> Self {
         let mut url = url::Url::parse(url).expect("failed to parse the postgres URL");
@@ -1949,12 +1963,10 @@ impl FaultyPooler {
 
         let (session_fault, session_counts) = (fault.clone(), counts.clone());
         std::thread::spawn(move || {
-            for client in listener.incoming() {
-                let (Ok(client), Ok(server)) = (client, TcpStream::connect(&server)) else {
-                    continue;
-                };
+            for client in listener.incoming().flatten() {
+                let server = server.clone();
                 let (fault, counts) = (session_fault.clone(), session_counts.clone());
-                std::thread::spawn(move || Self::session(client, server, &fault, &counts));
+                std::thread::spawn(move || Self::session(client, &server, &fault, &counts));
             }
         });
 
@@ -1969,30 +1981,141 @@ impl FaultyPooler {
         *self.fault.lock().unwrap() = fault;
     }
 
+    /// Starts the pipeline, waits until the proxy holds a request, and checks
+    /// that the pipeline then stops within 20 seconds.
+    fn assert_stops_with_unanswered_request(
+        &self,
+        controller: Controller,
+        fault: fn(Receiver<()>) -> PoolerFault,
+    ) {
+        let (release, held) = crossbeam::channel::bounded(0);
+        self.set_fault(fault(held));
+        controller.start();
+        wait(
+            || self.counts.unanswered_requests.load(Ordering::Relaxed) > 0,
+            20_000,
+        )
+        .expect("the proxy did not receive the request");
+
+        let (done, stopped) = crossbeam::channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = done.send(controller.stop());
+        });
+        let result = stopped.recv_timeout(Duration::from_secs(20));
+        drop(release);
+        result
+            .expect("the pipeline did not stop within 20 seconds")
+            .expect("the pipeline failed to stop");
+    }
+
     /// Runs one session: copies the messages of the server to the client as
     /// they come, and reads the messages of the client one by one, to fail the
     /// session at the message that the fault selects.
     fn session(
         mut client: TcpStream,
-        mut server: TcpStream,
+        server_addr: &str,
         fault: &Mutex<PoolerFault>,
         counts: &PoolerCounts,
     ) {
-        let (mut from_server, mut to_client) =
-            (server.try_clone().unwrap(), client.try_clone().unwrap());
-        std::thread::spawn(move || {
-            let _ = std::io::copy(&mut from_server, &mut to_client);
-            let _ = to_client.shutdown(Shutdown::Both);
-        });
-
-        // An error here is one of the two sides closing the session.
-        let session = PoolerSession {
-            statements: 0,
-            read_only: false,
+        let held_login = match &*fault.lock().unwrap() {
+            PoolerFault::DisconnectThenIgnoreLogin(release) => Some(release.clone()),
+            _ => None,
         };
-        let _ = Self::forward_client_messages(&mut client, &mut server, fault, counts, session);
-        let _ = client.shutdown(Shutdown::Both);
-        let _ = server.shutdown(Shutdown::Both);
+        if let Some(release) = held_login {
+            while let Ok((_, body)) = Self::read_startup_message(&mut client) {
+                if body.starts_with(&Self::PROTOCOL_3_0) {
+                    counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
+                    let _ = release.recv();
+                    break;
+                }
+                // Refuse encryption so the client sends the login in plain text.
+                if client.write_all(b"N").is_err() {
+                    break;
+                }
+            }
+            return;
+        }
+
+        let Ok(mut server) = TcpStream::connect(server_addr) else {
+            return;
+        };
+        let mut from_server = server.try_clone().unwrap();
+        let relay_client = Mutex::new(Some(client.try_clone().unwrap()));
+        std::thread::scope(|scope| {
+            scope.spawn(|| Self::relay_server_messages(&mut from_server, &relay_client));
+            let _ = Self::forward_client_messages(
+                &mut client,
+                &mut server,
+                fault,
+                counts,
+                &relay_client,
+            );
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = server.shutdown(Shutdown::Both);
+        });
+        counts.ended_sessions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Copies the messages of the server to the client, until one side closes.
+    fn relay_server_messages(server: &mut TcpStream, relay_client: &Mutex<Option<TcpStream>>) {
+        let mut bytes = [0; 8192];
+        loop {
+            let read = server.read(&mut bytes);
+            if matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::Interrupted) {
+                continue;
+            }
+            let mut socket = relay_client.lock().unwrap();
+            let Some(client) = socket.as_mut() else {
+                return;
+            };
+            if let Ok(n) = read
+                && n > 0
+                && client.write_all(&bytes[..n]).is_ok()
+            {
+                continue;
+            }
+            let _ = client.shutdown(Shutdown::Both);
+            socket.take();
+            return;
+        }
+    }
+
+    /// Reads one message that has a length and no type.
+    fn read_startup_message(client: &mut TcpStream) -> std::io::Result<([u8; 4], Vec<u8>)> {
+        let mut length = [0u8; 4];
+        client.read_exact(&mut length)?;
+        let mut body = vec![0u8; u32::from_be_bytes(length) as usize - 4];
+        client.read_exact(&mut body)?;
+        Ok((length, body))
+    }
+
+    /// Returns true if the proxy must close the session at this statement.
+    fn end_at_statement(
+        fault: &Mutex<PoolerFault>,
+        counts: &PoolerCounts,
+        relay_client: &Mutex<Option<TcpStream>>,
+    ) -> bool {
+        let (release, close) = {
+            let mut fault = fault.lock().unwrap();
+            match &*fault {
+                PoolerFault::DisconnectThenIgnoreLogin(_) => return true,
+                PoolerFault::IgnoreStatement(release) => (release.clone(), true),
+                PoolerFault::HoldStatement(release) => {
+                    let release = release.clone();
+                    *fault = PoolerFault::None;
+                    (release, false)
+                }
+                _ => return false,
+            }
+        };
+        // Keep a server timeout from closing the client socket while the test holds the statement.
+        let socket = relay_client.lock().unwrap();
+        if socket.is_none() {
+            return true;
+        }
+        counts.unanswered_requests.fetch_add(1, Ordering::Relaxed);
+        let _ = release.recv();
+        close
     }
 
     fn forward_client_messages(
@@ -2000,18 +2123,17 @@ impl FaultyPooler {
         server: &mut TcpStream,
         fault: &Mutex<PoolerFault>,
         counts: &PoolerCounts,
-        mut session: PoolerSession,
+        relay_client: &Mutex<Option<TcpStream>>,
     ) -> std::io::Result<()> {
-        /// The protocol version that opens the startup message.
-        const PROTOCOL_3_0: [u8; 4] = 196608u32.to_be_bytes();
+        let mut session = PoolerSession {
+            statements: 0,
+            read_only: false,
+        };
 
         // The messages up to the startup message have a length and no type.
         loop {
-            let mut length = [0u8; 4];
-            client.read_exact(&mut length)?;
-            let mut body = vec![0u8; u32::from_be_bytes(length) as usize - 4];
-            client.read_exact(&mut body)?;
-            if body.starts_with(&PROTOCOL_3_0)
+            let (length, body) = Self::read_startup_message(client)?;
+            if body.starts_with(&Self::PROTOCOL_3_0)
                 && let Some(fields) = Self::refuse_login(fault)
             {
                 client.write_all(&Self::error_response(&fields))?;
@@ -2023,7 +2145,7 @@ impl FaultyPooler {
             }
             server.write_all(&length)?;
             server.write_all(&body)?;
-            if body.starts_with(&PROTOCOL_3_0) {
+            if body.starts_with(&Self::PROTOCOL_3_0) {
                 break;
             }
         }
@@ -2037,6 +2159,10 @@ impl FaultyPooler {
             let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
             let mut body = vec![0u8; length - 4];
             client.read_exact(&mut body)?;
+
+            if header[0] == b'B' && Self::end_at_statement(fault, counts, relay_client) {
+                return Ok(());
+            }
 
             if let Some((sqlstate, message)) = Self::reject(header[0], fault, counts, &mut session)
             {
@@ -2540,6 +2666,84 @@ impl PoolerTest {
             "the connector recovered, yet the endpoint is marked as fatally failed"
         );
     }
+}
+
+/// The pipeline stops while a statement of the connector has no answer.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn stops_with_an_unanswered_statement(engine: &dyn PipelineTestEngine) {
+    let test = PoolerTest::new(engine, "test_pg_unanswered_statement", 1);
+    test.pooler
+        .assert_stops_with_unanswered_request(test.controller, PoolerFault::IgnoreStatement);
+}
+
+/// The pipeline stops while a login after a lost session has no answer.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn stops_with_an_unanswered_login(engine: &dyn PipelineTestEngine) {
+    let test = PoolerTest::new(engine, "test_pg_unanswered_login", 1);
+    test.pooler.assert_stops_with_unanswered_request(
+        test.controller,
+        PoolerFault::DisconnectThenIgnoreLogin,
+    );
+}
+
+/// A worker whose held statement returns after the stop writes no more
+/// statements and does not commit.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn rolls_back_a_batch_after_stop(engine: &dyn PipelineTestEngine) {
+    let url = postgres_url();
+    let pooler = FaultyPooler::start(&url);
+    let name = unique_pg_name("test_pg_stop_rollback");
+    let mut table = TempPgTable::new_with_extra_columns(
+        &name,
+        url.clone(),
+        true,
+        &None,
+        "write_number BIGSERIAL",
+    );
+
+    // The final flush sends the insert for key 1, then the upsert for key 2.
+    let old = default_record(2);
+    let mut new = old.clone();
+    new["varchar_"] = json!("updated");
+    let updates = [
+        json!({"insert": default_record(1)}),
+        json!({"delete": old}),
+        json!({"insert": new}),
+    ];
+    let input = write_records_to_temp_file(&[json!(updates)]);
+    let mut config =
+        pg_output_test_config(input.path(), &pooler.url, &name, 1, Some(updates.len()));
+    let input_config = &mut config.inputs.get_mut("ins").unwrap().connector_config;
+    input_config.format.as_mut().unwrap().config =
+        json!({"update_format": "insert_delete", "array": true});
+    let (controller, _errors) = test_circuit(engine, config);
+
+    pooler.assert_stops_with_unanswered_request(controller, PoolerFault::HoldStatement);
+    wait(
+        || pooler.counts.ended_sessions.load(Ordering::Relaxed) == 1,
+        20_000,
+    )
+    .expect("the worker session did not end after the proxy released the statement");
+
+    assert_eq!(
+        pg_row_count(&url, &name),
+        0,
+        "the worker committed rows after the stop"
+    );
+    // Each statement takes one sequence value, which survives a rollback.
+    let writes: Option<i64> = table
+        .client
+        .query_one(
+            "SELECT pg_sequence_last_value(pg_get_serial_sequence($1, 'write_number')::regclass)",
+            &[&name],
+        )
+        .expect("failed to read the write sequence")
+        .get(0);
+    assert_eq!(
+        writes,
+        Some(1),
+        "only the held insert should reach PostgreSQL"
+    );
 }
 
 /// A pooler that has lost the server must be waited out, also when the batch

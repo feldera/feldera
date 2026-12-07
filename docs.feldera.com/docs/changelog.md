@@ -57,6 +57,16 @@ Source edition can be found on github.
   profile was collected. Before, it returned 400 with `NoSamplyProfile`.
   Without `latest`, the response is unchanged.
 
+- Connectors: the teardown of a pipeline no longer waits for a PostgreSQL
+  output connector whose server or connection pooler does not answer.  This
+  is the teardown inside the pipeline process: after a suspend, or after a
+  fatal error of the circuit.  A forced stop was not affected, because it
+  ends the pipeline process.  A graceful stop of a pipeline with checkpoints
+  first makes a checkpoint, which still waits for the output of the
+  connector, so it can stay in `Suspending`; use `/stop?force=true` in that
+  case.  A writer thread that sees the stop before it sends `COMMIT` rolls
+  back its part of the batch.
+
 - Connectors: the Avro input format refuses a schema with a recursive type (a
   named type that contains itself) or a `fixed` type larger than 512 MiB, also
   in fields that the table does not use.  Before, a message for such a schema

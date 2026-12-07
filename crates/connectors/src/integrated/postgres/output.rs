@@ -24,6 +24,7 @@ use crate::{
     util::{IndexedOperationType, truncate_ellipse},
 };
 use anyhow::{Context, Result as AnyResult, anyhow, bail};
+use crossbeam::channel::{RecvTimeoutError, SendTimeoutError};
 use feldera_adapterlib::catalog::SerKeyRange;
 use feldera_adapterlib::format::MAX_RECORD_LEN_IN_ERRMSG;
 use feldera_adapterlib::transport::{
@@ -39,6 +40,7 @@ use feldera_types::{
 use parking_lot::{Mutex, RwLock};
 use postgres::{Client, NoTls, Statement};
 use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
 
 /// Commands to a worker. The endpoint waits for a worker only at `BatchEnd`,
 /// so that no worker waits for another one while it holds a transaction.
@@ -54,6 +56,13 @@ enum WorkerCommand {
 
 /// Maximum length of the cause of a lost transaction in an error message.
 const MAX_LOST_CAUSE_LEN: usize = 1024;
+
+/// How often a wait looks at the shutdown token of the pipeline.
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long the endpoint waits for its worker threads to end when it is
+/// dropped. A worker that is in a call to PostgreSQL can stay there.
+const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long one database call can take before the connector reports itself
 /// as unhealthy, when the call returned no error.
@@ -283,6 +292,9 @@ struct PostgresWorker {
     key_schema: Relation,
     value_schema: Relation,
     controller: Weak<ControllerInner>,
+    /// The worker was built with a controller. A worker whose controller is
+    /// gone then counts as stopping.
+    had_controller: bool,
     /// Bytes written by statements in the current transaction.
     ///
     /// Counted only after `execute` succeeds, and reported to the endpoint only
@@ -371,6 +383,7 @@ impl PostgresWorker {
         records_written: Arc<AtomicU64>,
     ) -> Result<Self, BackoffError> {
         let table = config.table.to_owned();
+        let had_controller = controller.strong_count() > 0;
         let mut client = connect(config, endpoint_name, ConnectionPhase::Start, &health)?;
 
         let prepared_statements =
@@ -382,6 +395,7 @@ impl PostgresWorker {
             health,
             endpoint_id,
             endpoint_name: endpoint_name.to_owned(),
+            had_controller,
             controller,
             table,
             config: config.clone(),
@@ -440,8 +454,10 @@ impl PostgresWorker {
     ) {
         // Nothing more can reach the table through this transaction, so pushing
         // the rest of the batch at it only produces more failures to report.
-        // The whole transaction will eventually be retried.
-        if self.transaction_state != TransactionState::Open {
+        // The whole transaction will eventually be retried. After a stop of the
+        // pipeline, the worker writes nothing more.
+        if self.transaction_state != TransactionState::Open || self.controller_requested_shutdown()
+        {
             return;
         }
 
@@ -807,17 +823,21 @@ These statements were successfully prepared before reconnecting. Does the table 
             .is_none_or(|controller| controller.shutdown_token().is_cancelled())
     }
 
+    /// Whether the pipeline of this worker stopped. Unlike [`Self::shutting_down`],
+    /// false for a worker built with no controller, as in tests.
+    fn controller_requested_shutdown(&self) -> bool {
+        self.had_controller && self.shutting_down()
+    }
+
     /// Waits `duration` before the next connection attempt, giving up as soon as
     /// the pipeline is asked to stop. Returns whether the wait ran to completion.
     fn backoff_unless_shutdown(&self, duration: Duration) -> bool {
-        const SLICE: Duration = Duration::from_millis(100);
-
         let mut remaining = duration;
         while !remaining.is_zero() {
             if self.shutting_down() {
                 return false;
             }
-            let slice = remaining.min(SLICE);
+            let slice = remaining.min(SHUTDOWN_POLL_INTERVAL);
             std::thread::sleep(slice);
             remaining -= slice;
         }
@@ -955,6 +975,19 @@ These statements were successfully prepared before reconnecting. Does the table 
                 self.table,
                 self.batch_rows,
             )));
+        }
+
+        // A stop cannot cancel a COMMIT that the worker has already sent.
+        if self.controller_requested_shutdown() {
+            self.discard_attempt_counts();
+            let message = "the pipeline stopped before PostgreSQL committed the batch. \
+                           Check the target table before replaying the batch.";
+            return Err(BackoffError::Permanent(
+                match self.health.rollback(transaction) {
+                    Ok(()) => anyhow!(message),
+                    Err(e) => anyhow!("{message} The rollback also failed: {e}"),
+                },
+            ));
         }
 
         let committed = {
@@ -1302,7 +1335,9 @@ impl PostgresWorker {
                         "worker-thread-{} finished a batch with its transaction still open",
                         self.health.worker
                     );
-                    let _ = result_tx.send(result);
+                    if result_tx.send(result).is_err() {
+                        break;
+                    }
                 }
                 WorkerCommand::Shutdown => break,
             }
@@ -1316,20 +1351,56 @@ struct WorkerHandle {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Why the endpoint gave up on a send to a worker or on its reply.
+enum WorkerWaitError {
+    /// The pipeline stopped.
+    Stopped,
+    /// The worker thread ended.
+    Disconnected,
+}
+
 impl WorkerHandle {
+    /// Sends `command` to the worker. Gives up when the pipeline stops: the
+    /// channel can be full when the worker is in a call that does not return.
+    fn send(
+        &self,
+        mut command: WorkerCommand,
+        shutdown: Option<&CancellationToken>,
+    ) -> Result<(), WorkerWaitError> {
+        while !shutdown.is_some_and(CancellationToken::is_cancelled) {
+            match self.cmd_tx.send_timeout(command, SHUTDOWN_POLL_INTERVAL) {
+                Ok(()) => return Ok(()),
+                Err(SendTimeoutError::Disconnected(_)) => {
+                    return Err(WorkerWaitError::Disconnected);
+                }
+                Err(SendTimeoutError::Timeout(unsent)) => command = unsent,
+            }
+        }
+        Err(WorkerWaitError::Stopped)
+    }
+
     /// Waits for the reply of the worker. While it waits, it lets `health`
-    /// report a database call of a worker that does not return.
+    /// report a database call of a worker that does not return. Gives up when
+    /// the pipeline stops, and then leaves a late reply in the channel.
     fn reply(
         &self,
         health: &Mutex<EndpointHealth>,
-    ) -> Result<AnyResult<(usize, usize)>, crossbeam::channel::RecvTimeoutError> {
-        use crossbeam::channel::RecvTimeoutError;
-        loop {
-            match self.result_rx.recv_timeout(Duration::from_secs(1)) {
-                Err(RecvTimeoutError::Timeout) => health.lock().evaluate(Instant::now()),
-                reply => return reply,
+        shutdown: Option<&CancellationToken>,
+    ) -> Result<AnyResult<(usize, usize)>, WorkerWaitError> {
+        let mut next_report = Instant::now() + Duration::from_secs(1);
+        while !shutdown.is_some_and(CancellationToken::is_cancelled) {
+            let now = Instant::now();
+            if now >= next_report {
+                health.lock().evaluate(now);
+                next_report = now + Duration::from_secs(1);
+            }
+            match self.result_rx.recv_timeout(SHUTDOWN_POLL_INTERVAL) {
+                Ok(reply) => return Ok(reply),
+                Err(RecvTimeoutError::Disconnected) => return Err(WorkerWaitError::Disconnected),
+                Err(RecvTimeoutError::Timeout) => (),
             }
         }
+        Err(WorkerWaitError::Stopped)
     }
 }
 
@@ -1343,6 +1414,7 @@ pub struct PostgresOutputEndpoint {
     config: PostgresWriterConfig,
     extra_columns: Arc<RwLock<BTreeMap<String, Option<serde_json::Value>>>>,
     controller: Weak<ControllerInner>,
+    shutdown_token: Option<CancellationToken>,
     handles: Vec<WorkerHandle>,
     health: Arc<Mutex<EndpointHealth>>,
     txn_start: std::time::Instant,
@@ -1424,13 +1496,38 @@ impl CommandHandler for PostgresOutputEndpointCommandHandler {
 
 impl Drop for PostgresOutputEndpoint {
     fn drop(&mut self) {
-        for handle in &self.handles {
-            let _ = handle.cmd_tx.send(WorkerCommand::Shutdown);
-        }
-        for handle in &mut self.handles {
-            if let Some(thread) = handle.thread.take() {
-                let _ = thread.join();
+        let threads: Vec<_> = self
+            .handles
+            .drain(..)
+            .enumerate()
+            .filter_map(|(worker, handle)| {
+                let _ = handle.cmd_tx.try_send(WorkerCommand::Shutdown);
+                handle.thread.map(|thread| (worker, thread))
+            })
+            .collect();
+        let deadline = self
+            .shutdown_token
+            .as_ref()
+            .map(|_| Instant::now() + WORKER_SHUTDOWN_TIMEOUT);
+        for (worker, thread) in threads {
+            if let Some(deadline) = deadline {
+                while !thread.is_finished() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                if !thread.is_finished() {
+                    tracing::warn!(
+                        "postgres: worker-thread-{worker} of endpoint {:?} is in a call to PostgreSQL \
+                         that does not return; the thread ends with the pipeline process",
+                        self.endpoint_name
+                    );
+                    continue;
+                }
             }
+            let _ = thread.join();
         }
     }
 }
@@ -1502,10 +1599,11 @@ impl PostgresOutputEndpoint {
         // is exposed; `add_output()` has already been called by this point so
         // the metrics slot exists.
         let records_written = Arc::new(AtomicU64::new(0));
-        if let Some(c) = controller.upgrade() {
+        let shutdown_token = controller.upgrade().map(|c| {
             c.status
                 .register_batch_progress_counter(&endpoint_id, records_written.clone());
-        }
+            c.shutdown_token().clone()
+        });
 
         let publisher = controller.clone();
         let health = Arc::new(Mutex::new(EndpointHealth::new(
@@ -1563,6 +1661,7 @@ impl PostgresOutputEndpoint {
             config: config.clone(),
             extra_columns,
             controller,
+            shutdown_token,
             handles,
             health,
             txn_start: std::time::Instant::now(),
@@ -1577,13 +1676,17 @@ impl PostgresOutputEndpoint {
     fn finish_batch(&mut self) -> AnyResult<()> {
         for handle in &self.handles {
             // A disconnected worker also fails the receive below.
-            let _ = handle.cmd_tx.send(WorkerCommand::BatchEnd);
+            if let Err(WorkerWaitError::Stopped) =
+                handle.send(WorkerCommand::BatchEnd, self.shutdown_token.as_ref())
+            {
+                bail!("the pipeline is stopping");
+            }
         }
 
         let mut errors: Vec<anyhow::Error> = Vec::new();
 
         for handle in &self.handles {
-            match handle.reply(&self.health) {
+            match handle.reply(&self.health, self.shutdown_token.as_ref()) {
                 Ok(Ok((num_bytes, num_rows))) => {
                     self.num_bytes += num_bytes;
                     self.num_rows += num_rows;
@@ -1591,7 +1694,8 @@ impl PostgresOutputEndpoint {
                 Ok(Err(e)) => {
                     errors.push(e);
                 }
-                Err(_) => {
+                Err(WorkerWaitError::Stopped) => bail!("the pipeline is stopping"),
+                Err(WorkerWaitError::Disconnected) => {
                     errors.push(anyhow!("worker thread disconnected"));
                 }
             }
@@ -1708,8 +1812,10 @@ impl Encoder for PostgresOutputEndpoint {
                 range,
                 extra_columns: extra_columns.clone(),
             });
-            if handle.cmd_tx.send(command).is_err() {
-                failed_workers.push(worker_idx);
+            match handle.send(command, self.shutdown_token.as_ref()) {
+                Ok(()) => (),
+                Err(WorkerWaitError::Stopped) => return Ok(()),
+                Err(WorkerWaitError::Disconnected) => failed_workers.push(worker_idx),
             }
         }
         if !failed_workers.is_empty() {
@@ -2406,6 +2512,7 @@ pub mod tests {
                 config: make_config_with_extra_columns(3, Vec::new()),
                 extra_columns: Default::default(),
                 controller: Weak::new(),
+                shutdown_token: None,
                 handles,
                 health: Arc::new(parking_lot::Mutex::new(super::super::EndpointHealth::new(
                     3,
@@ -4062,7 +4169,7 @@ pub mod tests {
 #[cfg(test)]
 mod health_tests {
     use super::*;
-    use crossbeam::channel::{Receiver, unbounded};
+    use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
     use feldera_types::adapter_stats::ConnectorHealthStatus;
 
     /// A health state for two workers that sends each published description
@@ -4146,6 +4253,158 @@ mod health_tests {
         assert!(events.try_recv().unwrap().unwrap().contains("insert"));
     }
 
+    /// An endpoint with one worker handle and no database.
+    fn test_endpoint(
+        handle: WorkerHandle,
+        health: Arc<Mutex<EndpointHealth>>,
+        shutdown_token: Option<CancellationToken>,
+    ) -> PostgresOutputEndpoint {
+        PostgresOutputEndpoint {
+            endpoint_id: EndpointId::default(),
+            endpoint_name: "test".into(),
+            config: serde_json::from_value(
+                serde_json::json!({"uri": "postgres://localhost", "table": "t"}),
+            )
+            .unwrap(),
+            extra_columns: Default::default(),
+            controller: Weak::new(),
+            shutdown_token,
+            handles: vec![handle],
+            health,
+            txn_start: Instant::now(),
+            num_bytes: 0,
+            num_rows: 0,
+            records_written: Default::default(),
+        }
+    }
+
+    /// Drops an endpoint whose worker thread does not end until the test
+    /// releases it. The second channel tells when the drop returned.
+    fn drop_with_a_blocked_worker(
+        shutdown_token: Option<CancellationToken>,
+    ) -> (Sender<()>, Receiver<()>) {
+        let (release, blocked) = bounded::<()>(0);
+        let (cmd_tx, commands) = bounded(1);
+        cmd_tx.try_send(WorkerCommand::BatchEnd).unwrap();
+        let thread = std::thread::spawn(move || {
+            let _ = blocked.recv();
+            drop(commands);
+        });
+        let handle = WorkerHandle {
+            cmd_tx,
+            result_rx: bounded(1).1,
+            thread: Some(thread),
+        };
+        let endpoint = test_endpoint(handle, recorder().0, shutdown_token);
+        let (done, dropped) = bounded(0);
+        std::thread::spawn(move || {
+            drop(endpoint);
+            let _ = done.send(());
+        });
+        (release, dropped)
+    }
+
+    /// With the shutdown token of a pipeline, the drop does not wait for a
+    /// worker that does not end.
+    #[test]
+    fn drop_returns_with_a_blocked_worker() {
+        let (release, dropped) = drop_with_a_blocked_worker(Some(CancellationToken::new()));
+        dropped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the endpoint did not drop within 5 seconds");
+        drop(release);
+    }
+
+    /// With no pipeline, the drop waits for the worker, so that no thread
+    /// keeps a connection open.
+    #[test]
+    fn drop_without_a_controller_joins_the_worker() {
+        let (release, dropped) = drop_with_a_blocked_worker(None);
+        assert_eq!(
+            dropped.recv_timeout(2 * WORKER_SHUTDOWN_TIMEOUT),
+            Err(RecvTimeoutError::Timeout)
+        );
+        drop(release);
+        dropped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the endpoint did not drop after the worker finished");
+    }
+
+    /// A stop ends the wait for a worker that does not reply, and a later
+    /// wait does not take the late reply.
+    #[test]
+    fn wait_for_a_silent_worker_ends_on_shutdown() {
+        let (state, events) = recorder();
+        let worker = WorkerHealth {
+            endpoint: state.clone(),
+            worker: 0,
+        };
+        let (cmd_tx, commands) = bounded(3);
+        let (result_tx, result_rx) = bounded(1);
+        let handle = WorkerHandle {
+            cmd_tx,
+            result_rx,
+            thread: None,
+        };
+        let token = CancellationToken::new();
+        let mut endpoint = test_endpoint(handle, state, Some(token.clone()));
+        let (done, returned) = bounded(1);
+        let waiter = std::thread::spawn(move || {
+            let _ = done.send(endpoint.finish_batch());
+            endpoint
+        });
+        let timeout = Duration::from_secs(5);
+        assert!(matches!(
+            commands.recv_timeout(timeout),
+            Ok(WorkerCommand::BatchEnd)
+        ));
+        let _call = worker.call("insert");
+        // The slow call report shows that the endpoint has waited for the reply.
+        events.recv_timeout(timeout).expect("no slow call report");
+        token.cancel();
+        returned
+            .recv_timeout(timeout)
+            .expect("the wait did not end")
+            .unwrap_err();
+
+        result_tx.send(Ok((1, 1))).unwrap();
+        let endpoint = waiter.join().unwrap();
+        let handle = &endpoint.handles[0];
+        assert!(matches!(
+            handle.reply(&endpoint.health, endpoint.shutdown_token.as_ref()),
+            Err(WorkerWaitError::Stopped)
+        ));
+        assert_eq!(handle.result_rx.try_recv().unwrap().unwrap(), (1, 1));
+    }
+
+    /// A stop ends a send to a worker that takes no commands.
+    #[test]
+    fn wait_for_a_full_command_channel_ends_on_shutdown() {
+        let (cmd_tx, commands) = bounded(1);
+        cmd_tx.try_send(WorkerCommand::BatchEnd).unwrap();
+        let handle = WorkerHandle {
+            cmd_tx,
+            result_rx: bounded(1).1,
+            thread: None,
+        };
+        let token = CancellationToken::new();
+        let mut endpoint = test_endpoint(handle, recorder().0, Some(token.clone()));
+        let (done, returned) = bounded(1);
+        std::thread::spawn(move || {
+            let _ = done.send(endpoint.finish_batch());
+        });
+        assert!(matches!(
+            returned.recv_timeout(2 * SHUTDOWN_POLL_INTERVAL),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        token.cancel();
+        returned
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the send did not end")
+            .unwrap_err();
+        drop(commands);
+    }
+
     /// The endpoint reports a slow call of a worker while it waits for the
     /// reply of that worker.
     #[test]
@@ -4162,22 +4421,7 @@ mod health_tests {
             result_rx,
             thread: None,
         };
-        let mut endpoint = PostgresOutputEndpoint {
-            endpoint_id: EndpointId::default(),
-            endpoint_name: "test".into(),
-            config: serde_json::from_value(
-                serde_json::json!({"uri": "postgres://localhost", "table": "t"}),
-            )
-            .unwrap(),
-            extra_columns: Default::default(),
-            controller: Weak::new(),
-            handles: vec![handle],
-            health: state,
-            txn_start: Instant::now(),
-            num_bytes: 0,
-            num_rows: 0,
-            records_written: Default::default(),
-        };
+        let mut endpoint = test_endpoint(handle, state, None);
         let thread = std::thread::spawn(move || {
             assert!(matches!(
                 commands.recv_timeout(Duration::from_secs(5)),
