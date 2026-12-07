@@ -29,6 +29,8 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPPositiveOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPrimitiveAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPRowNumberOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinBaseOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
@@ -401,5 +403,24 @@ public class NonNullColumns extends CircuitVisitor {
                 this.value(operator.right());
         // The join function receives (index, left value, right value)
         this.set(operator, this.analyze(closure, List.of(index, left, right)));
+    }
+
+    @Override
+    public void postorder(DBSPStarJoinBaseOperator operator) {
+        if (operator.is(DBSPStarJoinFilterMapOperator.class))
+            return;
+        DBSPClosureExpression closure = operator.functionAsClosure();
+        if (closure == null || closure.parameters.length != operator.inputs.size() + 1)
+            return;
+        // Matched rows have equal indexes in all inputs
+        Value index = this.index(operator.inputs.get(0));
+        for (int i = 1; i < operator.inputs.size(); i++)
+            index = NonNullExpressions.union(index, this.index(operator.inputs.get(i)));
+        // The join function receives (index, value of each input)
+        List<Value> parameters = new ArrayList<>();
+        parameters.add(index);
+        for (OutputPort input: operator.inputs)
+            parameters.add(this.value(input));
+        this.set(operator, this.analyze(closure, parameters));
     }
 }

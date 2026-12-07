@@ -102,6 +102,16 @@ public class NonNullColumnsTests extends SqlIoTest {
                 "[0, 1, 2, 3]");
     }
 
+    /** The two joins on the same non-null key form a star join, which gets the facts of the values
+     * of its inputs: the filter on m.b runs before the joins. */
+    @Test
+    public void starJoinValues() {
+        this.assertNonNull("""
+                CREATE VIEW v AS SELECT m.a, m.b, o.c FROM m JOIN m AS o ON m.a = o.a JOIN m AS r ON o.a = r.a
+                WHERE m.b IS NOT NULL;""",
+                "[0, 1]");
+    }
+
     /** The left rows without a match keep their NULL key, and their right columns are NULL. */
     @Test
     public void leftJoin() {
