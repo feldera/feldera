@@ -164,6 +164,7 @@ or its rows.
 | The server rejects the login at pipeline start. Examples include invalid credentials, a missing database, or a role without access. | The pipeline fails to start and reports the cause. |
 | The server rejects the login after the pipeline starts. | The connector waits for access and reports itself as unhealthy with the cause. |
 | The server rejects a statement, for example because of a constraint. Or, after a new connection, the server does not prepare the statements of the connector for a cause that cannot go away, for example because the table changed. | Reports an error and drops the batch. A new connection cannot correct this failure. |
+| The connector cannot encode a row of the batch. | Reports an error. The writer thread that had the row rolls back its part of the batch. With more than one thread, the other threads commit their parts. |
 
 The wait for a connection has no limit. A failed login or a failed `BEGIN`
 uses no attempt. After a transaction starts, a temporary failure during a write

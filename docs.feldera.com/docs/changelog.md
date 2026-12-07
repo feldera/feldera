@@ -38,6 +38,13 @@ Source edition can be found on github.
   completion token could report `complete` while records that were counted
   when the token was issued were still waiting to be processed.
 
+- Connectors: when a PostgreSQL output writer thread cannot encode a row, it
+  reports an error. It writes no rows from its part of the batch in the
+  transaction whose encode failed. The other writer threads commit their parts.
+  If the thread lost the reply to an earlier commit, that transaction may
+  already have written rows. Before, the thread that had the row could write
+  some of its rows in the failed batch or in the next batch.
+
 - Connectors: the Kafka input and output connectors no longer accept the
   librdkafka options that run a command or load code in the pipeline:
   `sasl.kerberos.kinit.cmd`, `plugin.library.paths`, `ssl.engine.location`,
