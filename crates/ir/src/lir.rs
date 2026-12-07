@@ -31,7 +31,7 @@ pub struct LirNode {
     /// Node type, e.g., map, join, etc.
     pub operation: String,
 
-    /// The list of Mir node ids that this LIR node implementa completely or partially.
+    /// The MIR nodes whose output this LIR node implements.
     #[serde(default)]
     pub implements: Vec<MirNodeId>,
 }

@@ -319,23 +319,17 @@ fn lir() {
   "nodes": [
     {
       "id": "0",
-      "implements": [
-        "input"
-      ],
+      "implements": [],
       "operation": "Input"
     },
     {
       "id": "1",
-      "implements": [
-        "input"
-      ],
+      "implements": [],
       "operation": "ExchangeSender"
     },
     {
       "id": "2",
-      "implements": [
-        "input"
-      ],
+      "implements": [],
       "operation": "ExchangeReceiver"
     },
     {
@@ -347,10 +341,7 @@ fn lir() {
     },
     {
       "id": "4",
-      "implements": [
-        "input.output",
-        "output"
-      ],
+      "implements": [],
       "operation": "Accumulator"
     },
     {
@@ -362,26 +353,17 @@ fn lir() {
     },
     {
       "id": "6",
-      "implements": [
-        "input.output",
-        "output"
-      ],
+      "implements": [],
       "operation": "Z1 (trace)"
     },
     {
       "id": "7",
-      "implements": [
-        "input.output",
-        "output"
-      ],
+      "implements": [],
       "operation": "AccumulateUntimedTraceAppend"
     },
     {
       "id": "8",
-      "implements": [
-        "input.output",
-        "output"
-      ],
+      "implements": [],
       "operation": "Z1 (trace)"
     },
     {
@@ -391,9 +373,7 @@ fn lir() {
     },
     {
       "id": "10",
-      "implements": [
-        "input.output"
-      ],
+      "implements": [],
       "operation": "Apply"
     },
     {
@@ -412,9 +392,7 @@ fn lir() {
     },
     {
       "id": "13",
-      "implements": [
-        "output"
-      ],
+      "implements": [],
       "operation": "Apply"
     },
     {
