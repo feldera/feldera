@@ -23,48 +23,10 @@ Source edition can be found on github.
   profile was collected. Before, it returned 400 with `NoSamplyProfile`.
   Without `latest`, the response is unchanged.
 
-- Incompatible change (connectors): a distributed input connector that
-  feeds a table with `LATENESS` now fails to start, unless it synchronizes
-  its hosts, because a host that reads ahead of the others could make
-  their input late.  A distributed Kafka connector can now set
-  `synchronize_partitions` to synchronize its hosts, and a distributed
-  Delta Lake or Iceberg connector can now set `timestamp_column` (with
-  `transaction_mode` set to `none`).  To keep such a pipeline running,
-  synchronize the connector, or remove `distributed`.
-
-- Behavior change (Kafka input connector): with `synchronize_partitions`,
-  the connector now ingests all of the records whose timestamps are less
-  than the earliest of its partitions' latest timestamps plus the
-  table's `LATENESS` (for an integer column, set `lateness_unit_ms`),
-  instead of one record at a time while every partition has a record
-  waiting.  A partition that has received all of its records no longer
-  stops the other partitions.
-
 - Connectors: the Avro input format refuses a schema with a recursive type (a
   named type that contains itself) or a `fixed` type larger than 512 MiB, also
   in fields that the table does not use.  Before, a message for such a schema
   could stop the pipeline.
-
-- Connectors: one output batch bigger than `max_queued_records` no longer
-  stops the pipeline until the output connector writes all of it.  The
-  pipeline now waits only when the queued records are in two or more batches.
-  Before, a pipeline in which each transaction's output was bigger than the
-  limit waited for each transaction's output before it started on the next,
-  so output and processing did not overlap.  An output connector can now
-  queue up to two such batches, where before it queued one.  See
-  [`max_queued_records`](/connectors#max_queued_records).
-
-- Enterprise (multihost): the Kafka output connector supports
-  `distributed: true` when it has an `index` and no `postprocessor`.  Each
-  host writes the part of the output on its own workers, divided by the index
-  key, so all of the updates to one key come from one host.  See
-  [Distributed connectors](/connectors/sinks/kafka#distributed-connectors).
-  Before, `distributed` had no effect on a Kafka output connector.  A
-  connector that already sets it, with an `index`, now runs on every host,
-  and the first restart after the upgrade writes all of the index to the
-  topic again.
-
-- DBSP startup storage accounting now includes checkpoint files in nested directories and continues past unreadable child directories.
 
 - The PostgreSQL output connector has a new option, `max_retries`. By
   default, the connector now writes a batch again until it succeeds, for each
@@ -89,6 +51,46 @@ Source edition can be found on github.
   Before, the checkpoints of a multihost pipeline stayed in the bucket
   forever. Each host keeps its part of the newest checkpoint that all hosts
   published, because a restore uses that checkpoint.
+
+## v0.395.0
+
+- Incompatible change (connectors): a distributed input connector that
+  feeds a table with `LATENESS` now fails to start, unless it synchronizes
+  its hosts, because a host that reads ahead of the others could make
+  their input late.  A distributed Kafka connector can now set
+  `synchronize_partitions` to synchronize its hosts, and a distributed
+  Delta Lake or Iceberg connector can now set `timestamp_column` (with
+  `transaction_mode` set to `none`).  To keep such a pipeline running,
+  synchronize the connector, or remove `distributed`.
+
+- Behavior change (Kafka input connector): with `synchronize_partitions`,
+  the connector now ingests all of the records whose timestamps are less
+  than the earliest of its partitions' latest timestamps plus the
+  table's `LATENESS` (for an integer column, set `lateness_unit_ms`),
+  instead of one record at a time while every partition has a record
+  waiting.  A partition that has received all of its records no longer
+  stops the other partitions.
+
+- Connectors: one output batch bigger than `max_queued_records` no longer
+  stops the pipeline until the output connector writes all of it.  The
+  pipeline now waits only when the queued records are in two or more batches.
+  Before, a pipeline in which each transaction's output was bigger than the
+  limit waited for each transaction's output before it started on the next,
+  so output and processing did not overlap.  An output connector can now
+  queue up to two such batches, where before it queued one.  See
+  [`max_queued_records`](/connectors#max_queued_records).
+
+- Enterprise (multihost): the Kafka output connector supports
+  `distributed: true` when it has an `index` and no `postprocessor`.  Each
+  host writes the part of the output on its own workers, divided by the index
+  key, so all of the updates to one key come from one host.  See
+  [Distributed connectors](/connectors/sinks/kafka#distributed-connectors).
+  Before, `distributed` had no effect on a Kafka output connector.  A
+  connector that already sets it, with an `index`, now runs on every host,
+  and the first restart after the upgrade writes all of the index to the
+  topic again.
+
+- DBSP startup storage accounting now includes checkpoint files in nested directories and continues past unreadable child directories.
 
 ## v0.394.0
 
