@@ -1,6 +1,7 @@
 package org.dbsp.sqlCompiler.compiler.ir;
 
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
 import org.dbsp.sqlCompiler.compiler.sql.tools.ExpressionBuilder;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.CanonicalForm;
@@ -9,6 +10,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.inner.SimplifyConditionals;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -89,6 +91,29 @@ public class TestSimplifyConditionals extends BaseSQLTests {
                     0
                 } else {
                     2
+                }))""", result.toString());
+    }
+
+    @Test
+    public void testNotNullFieldRead() {
+        DBSPCompiler compiler = this.testCompiler();
+        DBSPTypeTuple type = new DBSPTypeTuple(CalciteObject.EMPTY, true, List.of(b.i32n(), b.i32()));
+        // |x: &Tup2?<i32?, i32>| if (*x).is_none() { Some((*x).1.unwrap()) } else { Some((*x).1.unwrap()) }
+        var clo = b.closure(type, x -> b.ifThenElse(
+                x.deepCopy().deref().is_null(),
+                b.unwrap(x.deepCopy().deref().field(1)).some(),
+                b.unwrap(x.deepCopy().deref().field(1)).some()));
+
+        SimplifyConditionals sc = new SimplifyConditionals(compiler);
+        CanonicalForm cf = new CanonicalForm(compiler);
+        var result = cf.apply(sc.apply(clo));
+        // Only the negative branch knows that x is not NULL
+        Assert.assertEquals("""
+                (|p0: &Tup2?<i32?, i32>|
+                (if (*p0).is_none() {
+                    Some(((*p0).1).expect("null"))
+                } else {
+                    ((*p0).1)
                 }))""", result.toString());
     }
 
