@@ -36,6 +36,17 @@ fn all_workers() -> Range<usize> {
     0..Runtime::num_workers()
 }
 
+/// Returns the persistent id of the shard of the stream with persistent id
+/// `name` over `workers`.  A shard over all workers keeps the plain `.shard`
+/// suffix, for compatibility with existing checkpoints.
+fn shard_persistent_id(name: &str, workers: &Range<usize>) -> String {
+    if *workers == all_workers() {
+        format!("{name}.shard")
+    } else {
+        format!("{name}.shard-{}-{}", workers.start, workers.end)
+    }
+}
+
 /// Builder for sharding a batch or pairs.
 pub struct Sharder<'a, C, B> {
     stream: &'a Stream<C, B>,
@@ -150,7 +161,7 @@ where
                     output.set_persistent_id(
                         self.stream
                             .get_persistent_id()
-                            .map(|name| format!("{name}.shard"))
+                            .map(|name| shard_persistent_id(&name, &self.workers))
                             .as_deref(),
                     )
                 },
@@ -178,6 +189,10 @@ where
         }
 
         let location = Location::caller();
+        let persistent_id = self
+            .stream
+            .get_persistent_id()
+            .map(|name| shard_persistent_id(&name, &self.workers));
 
         let (sender, receiver) = new_exchange_operators(
             Some(location),
@@ -199,12 +214,7 @@ where
             .circuit()
             .add_exchange(sender, receiver, self.stream);
 
-        output.set_persistent_id(
-            self.stream
-                .get_persistent_id()
-                .map(|name| format!("{name}.shard"))
-                .as_deref(),
-        );
+        output.set_persistent_id(persistent_id.as_deref());
         output
     }
 }
@@ -692,9 +702,34 @@ where
 #[cfg(test)]
 mod tests {
     use crate::{
-        Circuit, RootCircuit, Runtime, operator::Generator, trace::BatchReader,
-        typed_batch::OrdIndexedZSet, utils::Tup2,
+        Circuit, RootCircuit, Runtime, circuit::CircuitConfig, operator::Generator,
+        trace::BatchReader, typed_batch::OrdIndexedZSet, utils::Tup2,
     };
+
+    /// Checks that one stream sharded to two worker ranges builds without a
+    /// duplicate persistent id (issue #8257).  Without the streaming exchange,
+    /// a gather to some workers and an integral over all workers each shard
+    /// the stream, as `gather_output_to_host` does on multihost.
+    #[test]
+    fn shard_to_two_worker_ranges() {
+        let config = CircuitConfig::with_workers(4).with_streaming_exchange(false);
+        let (_dbsp, (part, all)) = Runtime::init_circuit(config, |circuit| {
+            // An input stream is already sharded over all workers, so map it
+            // to get a stream that is not.
+            let (input, _input_handle) = circuit.add_input_zset::<i32>();
+            let stream = input.map(|x| x + 1);
+            stream.set_persistent_id(Some("stream"));
+            stream.shard_workers_accumulate(2..4);
+            stream.shard_workers_accumulate_integrate_trace(0..4);
+            Ok((
+                stream.shard_workers(2..4).get_persistent_id(),
+                stream.shard_workers(0..4).get_persistent_id(),
+            ))
+        })
+        .unwrap();
+        assert_eq!(part.as_deref(), Some("stream.shard-2-4"));
+        assert_eq!(all.as_deref(), Some("stream.shard"));
+    }
 
     #[test]
     fn test_shard() {
