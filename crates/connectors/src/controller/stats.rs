@@ -3866,8 +3866,10 @@ mod test {
     use std::sync::{Arc, atomic::Ordering};
     use uuid::Uuid;
 
+    /// Ranges that touch or overlap are merged, and the limit merges the
+    /// oldest ranges and loses no dropped step.
     #[test]
-    fn dropped_steps_merge_and_keep_the_newest_ranges() {
+    fn dropped_steps_merge_and_keep_each_dropped_step() {
         use feldera_types::adapter_stats::{DroppedSteps, MAX_DROPPED_STEP_RANGES};
 
         let range = |first_step, last_step| DroppedSteps {
@@ -3882,13 +3884,23 @@ mod test {
         for step in (0..=MAX_DROPPED_STEP_RANGES as u64).rev() {
             DroppedSteps::merge_ranges(&mut ranges, [range(20 + 2 * step, 20 + 2 * step)]);
         }
+        // Over the limit, the two oldest ranges become one: no step is lost.
         assert_eq!(ranges.len(), MAX_DROPPED_STEP_RANGES);
-        assert_eq!(ranges.first(), Some(&range(22, 22)));
+        assert_eq!(ranges.first(), Some(&range(2, 22)));
         assert!(
             ranges
                 .windows(2)
                 .all(|pair| pair[0].last_step < pair[1].first_step)
         );
+        let dropped = (2..=10).chain((0..=MAX_DROPPED_STEP_RANGES as u64).map(|i| 20 + 2 * i));
+        for step in dropped {
+            assert!(
+                ranges
+                    .iter()
+                    .any(|r| (r.first_step..=r.last_step).contains(&step)),
+                "step {step} left the list"
+            );
+        }
     }
 
     /// The status of an output endpoint, with no controller.

@@ -674,10 +674,17 @@ pub const MAX_DROPPED_STEP_RANGES: usize = 100;
 
 impl DroppedSteps {
     /// Adds `other` to `ranges`, merges the ranges that touch or overlap, and
-    /// keeps the [`MAX_DROPPED_STEP_RANGES`] ranges with the highest steps.
+    /// keeps at most [`MAX_DROPPED_STEP_RANGES`] ranges.
+    ///
+    /// Over the limit, the two ranges with the lowest steps become one range,
+    /// which also has the steps between them. No dropped step leaves the list,
+    /// so a step that is in no range was not dropped.
     pub fn merge_ranges(ranges: &mut Vec<Self>, other: impl IntoIterator<Item = Self>) {
         Self::union_ranges(ranges, other);
-        ranges.drain(..ranges.len().saturating_sub(MAX_DROPPED_STEP_RANGES));
+        while ranges.len() > MAX_DROPPED_STEP_RANGES {
+            let second = ranges.remove(1);
+            ranges[0].last_step = second.last_step;
+        }
     }
 
     /// Adds `other` to `ranges` and merges the ranges that touch or overlap,
@@ -712,11 +719,12 @@ pub struct ExternalOutputEndpointStatus {
     /// The steps whose output the connector did not write completely, in
     /// ascending order.
     ///
-    /// The list covers the current run of the pipeline. Each host keeps the
-    /// 100 ranges with the highest steps, and the status of a multihost
-    /// pipeline has the union of the lists of its hosts. Compare the ranges
-    /// with the `step` of a completion token to find the input whose output
-    /// can be missing.
+    /// The list covers the current run of the pipeline. Each host keeps at
+    /// most 100 ranges: over that limit, the two ranges with the lowest steps
+    /// become one range that also has the steps between them. The status of
+    /// a multihost pipeline has the union of the lists of its hosts. Compare
+    /// the ranges with the `step` of a completion token to find the input
+    /// whose output can be missing.
     #[serde(default)]
     pub dropped_steps: Vec<DroppedSteps>,
     /// Recent encoding errors on this endpoint.

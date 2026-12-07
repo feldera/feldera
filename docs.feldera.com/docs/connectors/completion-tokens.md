@@ -105,7 +105,7 @@ pipeline still has, which can be a later step.
 |---|---|
 | A step can have input of more than one request | The check can name a request whose output was written. |
 | The `step` of the previous token was read late | `P` can be too high, and the check can then miss a dropped step. |
-| Range history | Each host keeps its 100 newest ranges for this connector. The combined list includes the ranges from all hosts. A restart clears the list. When the pipeline restores errors from a checkpoint, it also clears their `step` fields. |
+| Range history | Each host keeps at most 100 ranges for this connector. Over that limit, the two oldest ranges become one range, which also has the steps between them. So a step that is in no range was not dropped, and an old range can have steps that were written. The combined list includes the ranges from all hosts. A restart clears the list. When the pipeline restores errors from a checkpoint, it also clears their `step` fields. |
 | Transactions | The output of a transaction leaves at its commit. If the connector drops that output, the range has all the steps of the transaction. |
 | Output buffer | If the connector drops a flush of its output buffer, the range has all the steps since the previous flush. |
 | Initial snapshot | If the connector drops its initial snapshot, the range starts at step 0, because a snapshot has the output of all earlier input. |

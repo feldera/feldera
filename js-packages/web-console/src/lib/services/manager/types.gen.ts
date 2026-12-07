@@ -4432,11 +4432,12 @@ export type OutputEndpointStatus = {
    * The steps whose output the connector did not write completely, in
    * ascending order.
    *
-   * The list covers the current run of the pipeline. Each host keeps the
-   * 100 ranges with the highest steps, and the status of a multihost
-   * pipeline has the union of the lists of its hosts. Compare the ranges
-   * with the `step` of a completion token to find the input whose output
-   * can be missing.
+   * The list covers the current run of the pipeline. Each host keeps at
+   * most 100 ranges: over that limit, the two ranges with the lowest steps
+   * become one range that also has the steps between them. The status of
+   * a multihost pipeline has the union of the lists of its hosts. Compare
+   * the ranges with the `step` of a completion token to find the input
+   * whose output can be missing.
    */
   dropped_steps?: Array<DroppedSteps>
   /**

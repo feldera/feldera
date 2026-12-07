@@ -13605,7 +13605,7 @@
             "items": {
               "$ref": "#/components/schemas/DroppedSteps"
             },
-            "description": "The steps whose output the connector did not write completely, in\nascending order.\n\nThe list covers the current run of the pipeline. Each host keeps the\n100 ranges with the highest steps, and the status of a multihost\npipeline has the union of the lists of its hosts. Compare the ranges\nwith the `step` of a completion token to find the input whose output\ncan be missing."
+            "description": "The steps whose output the connector did not write completely, in\nascending order.\n\nThe list covers the current run of the pipeline. Each host keeps at\nmost 100 ranges: over that limit, the two ranges with the lowest steps\nbecome one range that also has the steps between them. The status of\na multihost pipeline has the union of the lists of its hosts. Compare\nthe ranges with the `step` of a completion token to find the input\nwhose output can be missing."
           },
           "encode_errors": {
             "type": "array",
