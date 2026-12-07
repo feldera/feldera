@@ -210,6 +210,13 @@ right. Go to **Manage API Keys** and click **Generate new key**.
 
 :::
 
+:::tip
+
+For a CI job or another program that runs without a person, use a short-lived token in place of an API key.
+Refer to [Machine-to-machine authentication](/get-started/enterprise/authentication/machine-to-machine).
+
+:::
+
 ### Authenticating with a short-lived token
 
 Workloads can use short lived bearer tokens from a file, typically an OIDC identity token
@@ -225,8 +232,9 @@ export FELDERA_OIDC_TOKEN_FILE="$AWS_WEB_IDENTITY_TOKEN_FILE"
 fda --host https://feldera.internal pipelines
 ```
 
-The instance accepts such a token only where an OIDC trust matches its issuer, subject and audience; see
-`fda oidc-trust create --help`. `--oidc-token-file` and `--auth` are mutually exclusive.
+The instance accepts such a token only where an OIDC trust matches its issuer, subject and audience. Refer to
+[Machine-to-machine authentication](/get-started/enterprise/authentication/machine-to-machine) for how to create a
+trust. `--oidc-token-file` and `--auth` are mutually exclusive.
 
 ### Connecting to HTTPS with a custom CA
 

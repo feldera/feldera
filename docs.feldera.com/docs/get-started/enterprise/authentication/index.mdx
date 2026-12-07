@@ -6,9 +6,11 @@ Feldera supports authentication through OIDC/OAuth2 providers, enabling secure m
 
 ## Authentication model
 
-Feldera API supports two authentication types:
+Feldera API supports three authentication types:
 
 - OIDC: Requests should include a valid OIDC Access token in the `Authorization` HTTP header in the shape `Bearer <token>`
+
+- OIDC trust: A program, for example a CI job or a Kubernetes service, sends a short-lived token that its own platform issues. A trust relationship in the tenant accepts the token. Refer to [Machine-to-machine authentication](/get-started/enterprise/authentication/machine-to-machine).
 
 - API key: Authorized Feldera users can generate API keys to be included in the `Authorization` HTTP header in the shape `Bearer <token>`
 
