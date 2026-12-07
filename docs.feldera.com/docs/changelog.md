@@ -18,6 +18,11 @@ Source edition can be found on github.
   `COALESCE(k, '')`, or remove the rows with `WHERE k IS NOT NULL`.  See
   [NULL map keys](/sql/map#null-map-keys).
 
+- Connectors: each error in the connector status now has a `fatal` flag.  The
+  flag stays after the pipeline resumes from a checkpoint.  For errors from
+  older checkpoints without this flag, the status reports `fatal: false`.
+  `fatal_error` shows the first fatal error of the current run only, as before.
+
 - Incompatible change: `GET /v0/pipelines/{name}/samply_profile?latest=true`
   returns 204 No Content without a `Retry-After` header when no Samply
   profile was collected. Before, it returned 400 with `NoSamplyProfile`.
@@ -160,11 +165,6 @@ Source edition can be found on github.
   instead of one record at a time while every partition has a record
   waiting.  A partition that has received all of its records no longer
   stops the other partitions.
-
-- Connectors: each error in the connector status now has a `fatal` flag.  The
-  flag stays after the pipeline resumes from a checkpoint.  For errors from
-  older checkpoints without this flag, the status reports `fatal: false`.
-  `fatal_error` shows the first fatal error of the current run only, as before.
 
 - Connectors: one output batch bigger than `max_queued_records` no longer
   stops the pipeline until the output connector writes all of it.  The
