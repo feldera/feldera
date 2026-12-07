@@ -3436,6 +3436,64 @@ pub mod tests {
             lock.rollback().unwrap();
         }
 
+        /// A writer removes its rows from the live count when PostgreSQL rejects a statement.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn progress_counter_discards_rejected_attempt_before_batch_end(
+            engine: &dyn ConnectorTestEngine,
+        ) {
+            use feldera_adapterlib::test::wait;
+            use std::time::Duration;
+
+            let mut client = pg_client();
+            client
+                .batch_execute("SET statement_timeout = '10s'")
+                .unwrap();
+            setup_table(&mut client);
+            // Each new row flushes the previous row. Row 2 flushes row 1 and triggers the check.
+            let batch = build_insert_batch(engine, &make_records(3));
+            client
+                .batch_execute(&format!(
+                    r#"ALTER TABLE "{TEST_TABLE}" ADD CONSTRAINT reject_id_one CHECK (id <> 1)"#
+                ))
+                .unwrap();
+
+            let (sender, receiver) = crossbeam::channel::bounded(1);
+            std::thread::spawn(move || {
+                let mut observer = pg_client();
+                let mut endpoint = make_endpoint_flush_every(1, 1);
+                endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+                endpoint.encode(batch).unwrap();
+                // Row 0 is in the count when the session of the writer shows
+                // that PostgreSQL rejected row 1.
+                let aborted = format!(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE state = 'idle in transaction (aborted)' \
+                     AND pid <> pg_backend_pid() AND query LIKE '%{TEST_TABLE}%'"
+                );
+                let rejected = wait(
+                    || observer.query_one(&aborted, &[]).unwrap().get::<_, i64>(0) == 1,
+                    30_000,
+                )
+                .is_ok();
+                let discarded = wait(|| records_written(&endpoint) == 0, 10_000).is_ok();
+                let result = endpoint.finish_batch();
+                drop(endpoint);
+                let _ = sender.send((rejected, discarded, result));
+            });
+
+            let reply = receiver.recv_timeout(Duration::from_secs(60));
+            client
+                .batch_execute(&format!(
+                    r#"ALTER TABLE "{TEST_TABLE}" DROP CONSTRAINT reject_id_one"#
+                ))
+                .unwrap();
+            let (rejected, discarded, result) = reply.expect("the writer did not finish the batch");
+            assert!(rejected, "PostgreSQL did not reject row 1");
+            assert!(discarded, "the rejected rows stayed in the live count");
+            let error = result.expect_err("the batch must fail after PostgreSQL rejects row 1");
+            assert!(error.to_string().contains("PostgreSQL rejected"), "{error}");
+        }
+
         #[test]
         #[serial_test::serial]
         fn test_progress_counter_batch_start_resets() {
