@@ -158,11 +158,15 @@ Source edition can be found on github.
   results do not change.  The statistics in the Delta log and in Iceberg
   manifests do not change.
 
-- Enterprise (Kubernetes): the Kubernetes runner refuses to start if the
+- Incompatible change (Enterprise, Kubernetes): the Kubernetes runner
+  refuses to start if the
   [network policy](/get-started/enterprise/helm-chart-reference#network-policy)
   has a field that it does not know, for example `port:` in place of
   `ports:`.  Before, the runner ignored such a field, so a rule with a
-  misspelled field could admit more traffic than intended.
+  misspelled field could admit more traffic than intended.  Before you
+  upgrade, check `pipeline.networkPolicy.extraIngress` and fix or remove
+  any field that the runner does not know.  The runner's log names the
+  field.
 
 ## v0.395.0
 
