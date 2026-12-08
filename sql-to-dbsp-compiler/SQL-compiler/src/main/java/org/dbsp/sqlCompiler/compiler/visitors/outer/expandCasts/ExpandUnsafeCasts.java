@@ -118,6 +118,18 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
             expression = new DBSPBinaryExpression(node,
                     new DBSPTypeArray(variantType, vecType.mayBeNull),
                     DBSPOpcode.ARRAY_CONVERT, source, converter);
+        } else if (source.type.is(DBSPTypeMap.class)) {
+            DBSPTypeMap mapType = source.type.to(DBSPTypeMap.class);
+            if (!ExpandCasts.containsTuple(mapType)) {
+                // Without a ROW the runtime encodes the map directly
+                return null;
+            }
+            // The runtime cannot encode a ROW, so convert a key or value that holds one to VARIANT first
+            DBSPType keyType = mapType.getKeyType();
+            if (ExpandCasts.containsTuple(keyType))
+                keyType = variantType;
+            expression = source.cast(node,
+                    new DBSPTypeMap(keyType, variantType, mapType.mayBeNull), UNSAFE);
         } else {
             return null;
         }

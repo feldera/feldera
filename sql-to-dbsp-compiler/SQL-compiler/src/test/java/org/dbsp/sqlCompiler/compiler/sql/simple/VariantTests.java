@@ -1091,6 +1091,39 @@ public class VariantTests extends SqlIoTest {
     }
 
     @Test
+    public void testCastMapOfRowToVariant() {
+        var ccs = this.getCCS("""
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE TYPE w AS (m MAP<VARCHAR, cd>);
+                CREATE TABLE DATA(m MAP<VARCHAR, cd>, n MAP<VARCHAR, cd>, wc w);
+                CREATE VIEW OUT AS SELECT
+                  TO_JSON(CAST(m AS VARIANT)) AS j,
+                  TO_JSON(CAST(MAP['x', m] AS VARIANT)) AS mm,
+                  TO_JSON(CAST(MAP['x', ARRAY[m['k']]] AS VARIANT)) AS ma,
+                  TO_JSON(CAST(wc AS VARIANT)) AS wm,
+                  TO_JSON(CAST(n AS VARIANT)) AS n,
+                  (CAST(CAST(m AS VARIANT) AS MAP<VARCHAR, VARIANT>)['k'])['kind'] = CAST('a' AS VARIANT) AS rt
+                FROM DATA;""").withStringTrim();
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP['k', ROW('a', 'on')], NULL, ROW(MAP['k', ROW('a', 'on')]))", """
+                 j | mm | ma | wm | n | rt
+                --------------------------------
+                 {"k":{"kind":"a","status":"on"}}| {"x":{"k":{"kind":"a","status":"on"}}}| {"x":[{"kind":"a","status":"on"}]}| {"m":{"k":{"kind":"a","status":"on"}}}| null| true""");
+    }
+
+    @Test
+    public void testCastMapWithRowKeyToVariant() {
+        var ccs = this.getCCS("""
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE TABLE DATA(m MAP<cd, INT>);
+                CREATE VIEW OUT AS SELECT CAST(m AS VARIANT) IS NULL AS n,
+                  CAST(CAST(m AS VARIANT) AS MAP<cd, INT>) = m AS rt FROM DATA;""");
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP[ROW('a', 'on'), 1])", """
+                 n | rt
+                --------
+                 false | true""");
+    }
+
+    @Test
     public void issue8300() {
         // SAFE_CAST to a nested container keeps a NULL or mismatched inner container as a NULL element.
         // Validated on DuckDB with TRY_CAST.
