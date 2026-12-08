@@ -34,7 +34,8 @@
     onScrollPausedChange
   }: {
     changeStream: ChangeStreamData
-    /** Whether the pipeline is running. The banner then says that live data is arriving. */
+    /** Whether the pipeline is running. The banner then says that live data is arriving, unless
+     *  the user scrolled up and so paused the streams. */
     live?: boolean
     /** Fired whenever scroll-pause toggles: `true` when the user scrolls up off the
      *  bottom, `false` when the view sticks to the bottom again. */
@@ -86,8 +87,9 @@
     </WarningBanner>
   {:else}
     <WarningBanner variant="info">
-      Changes since {changeStream.since.toLocaleTimeString()}.{live ? ' Receiving live data.' : ''} Some
-      changes can be missing.
+      Changes since {changeStream.since.toLocaleTimeString()}.{live && reverseScroll.stickToBottom
+        ? ' Receiving live data.'
+        : ''} Some changes can be missing.
     </WarningBanner>
   {/if}
   <List itemSize={28} itemCount={changeStream.rows.length} stickyIndices={changeStream.headers}>
@@ -98,6 +100,7 @@
         }
       }}
       <div
+        data-testid="box-changestream-scroll"
         class="scrollbar h-full overflow-auto"
         use:reverseScroll.action
         {onscroll}

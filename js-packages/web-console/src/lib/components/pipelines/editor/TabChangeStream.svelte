@@ -34,6 +34,7 @@
    */
 
   import type { ChangeStreamData, Row } from '#lib/components/pipelines/editor/ChangeStream.svelte'
+  import { ServerDate } from '#lib/compositions/serverTime.ts'
 
   type RelationInfo = {
     pipelineName: string
@@ -72,7 +73,7 @@
     rows: [],
     headers: [],
     totalSkippedBytes: 0,
-    since: new Date()
+    since: new ServerDate()
   })
 
   const bufferSize = 10000
@@ -626,7 +627,7 @@
   {:else if Object.values(pipelinesRelations[tenantName]?.[pipelineId] ?? {}).some((r) => r.selected)}
     {#if isInteractive}
       {@render illustratedHint(
-        'No changes yet. Inserts, updates, and deletes will be displayed here as they happen. To see all rows, run the Ad-Hoc Queries.'
+        'No changes yet. Inserts, updates, and deletes will be displayed here as they happen. To see all rows of materialized tables and views, run the Ad-Hoc Queries.'
       )}
     {:else}
       {@render illustratedHint('The selected tables and views have not emitted any new changes')}
