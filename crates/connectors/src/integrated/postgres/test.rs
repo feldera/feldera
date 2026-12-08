@@ -1211,12 +1211,9 @@ pub fn error_message_is_bounded(engine: &dyn PipelineTestEngine) {
          so this test would pass without truncation"
     );
 
-    let fatal_error = fatal_error.expect("endpoint reported no fatal error");
-    assert!(
-        fatal_error.len() <= MAX_CONNECTOR_ERROR_LEN,
-        "fatal_error is {} bytes",
-        fatal_error.len()
-    );
+    // The connector drops the batch and writes the next one, so no error is
+    // fatal.
+    assert_eq!(fatal_error, None);
 }
 
 /// Serializes `data` as the newline-delimited JSON into a temp file the file input reads.
@@ -2611,6 +2608,30 @@ impl PoolerTest {
             .then(|| health.description.unwrap_or_default())
     }
 
+    /// The fatal error of the endpoint, if any.
+    fn fatal_error(&self) -> Option<String> {
+        let status = self.controller.status();
+        let outputs = status.output_status();
+        outputs
+            .values()
+            .next()
+            .expect("output endpoint")
+            .fatal_error()
+    }
+
+    /// The message of the latest error with `tag`, if any.
+    fn last_error(&self, tag: &str) -> Option<String> {
+        let status = self.controller.status();
+        let outputs = status.output_status();
+        let endpoint = outputs.values().next().expect("output endpoint");
+        let errors = endpoint.transport_errors.lock().unwrap().to_api_type();
+        errors
+            .into_iter()
+            .filter(|e| e.tag.as_deref() == Some(tag))
+            .max_by_key(|e| e.index)
+            .map(|e| e.message)
+    }
+
     /// Whether the endpoint reported an error that contains `text`, such as
     /// `E08P01` for a SQLSTATE. With a `tag`, only an error with that tag
     /// counts.
@@ -3036,15 +3057,8 @@ pub fn prepare_failure_on_an_open_session_uses_the_attempts(engine: &dyn Pipelin
     wait(|| test.batch_processed(), 120_000)
         .expect("timeout: the connector did not give up on the batch");
 
-    let fatal_error = {
-        let status = test.controller.status();
-        let outputs = status.output_status();
-        outputs
-            .values()
-            .next()
-            .expect("output endpoint")
-            .fatal_error()
-    };
+    let fatal_error = test.fatal_error();
+    let batch_error = test.last_error("pg_batch_end");
     let health = test.unhealthy_because();
     let _ = test.controller.stop();
     let health = health.expect("the connector dropped a batch, yet it reports itself as healthy");
@@ -3061,12 +3075,14 @@ pub fn prepare_failure_on_an_open_session_uses_the_attempts(engine: &dyn Pipelin
 
     // The last attempt failed at the prepare, so the cause is the prepare
     // error, not the error of the first write.
-    let fatal_error = fatal_error.expect("the connector must report the batch that it dropped");
+    // The connector writes the next batch, so the error is not fatal.
+    assert_eq!(fatal_error, None);
+    let batch_error = batch_error.expect("the connector must report the batch that it dropped");
     assert!(
-        fatal_error.contains("after 10 attempts")
-            && fatal_error.contains("E57014")
-            && fatal_error.contains("error preparing statements"),
-        "the error must give the number of attempts and the cause: {fatal_error}"
+        batch_error.contains("after 10 attempts")
+            && batch_error.contains("E57014")
+            && batch_error.contains("error preparing statements"),
+        "the error must give the number of attempts and the cause: {batch_error}"
     );
     assert_eq!(pg_row_count(&test.url, &test.table.name), 0);
 }
@@ -3083,22 +3099,17 @@ pub fn zero_max_retries_drops_the_batch_at_the_first_failure(engine: &dyn Pipeli
     wait(|| test.batch_processed(), 10_000)
         .expect("timeout: the connector did not drop the batch at once");
 
-    let fatal_error = {
-        let status = test.controller.status();
-        let outputs = status.output_status();
-        outputs
-            .values()
-            .next()
-            .expect("output endpoint")
-            .fatal_error()
-    };
+    let fatal_error = test.fatal_error();
+    let batch_error = test.last_error("pg_batch_end");
     let _ = test.controller.stop();
 
     assert_eq!(test.pooler.counts.rejected_writes.lock().unwrap().len(), 1);
-    let fatal_error = fatal_error.expect("the connector must report the batch that it dropped");
+    // The connector writes the next batch, so the error is not fatal.
+    assert_eq!(fatal_error, None);
+    let batch_error = batch_error.expect("the connector must report the batch that it dropped");
     assert!(
-        fatal_error.contains("after 1 attempt,") && fatal_error.contains("E25006"),
-        "{fatal_error}"
+        batch_error.contains("after 1 attempt,") && batch_error.contains("E25006"),
+        "{batch_error}"
     );
     assert_eq!(pg_row_count(&test.url, &test.table.name), 0);
 }
@@ -3117,19 +3128,21 @@ pub fn next_batch_writes_after_a_permanent_prepare_error(engine: &dyn PipelineTe
     test.controller.start();
 
     wait(|| test.batch_processed(), 60_000).expect("the first batch did not finish");
-    let (fatal_error, errors) = {
+    let (fatal_error, prepare_error, errors) = {
         let outputs = test.controller.status().output_status();
         let endpoint = outputs.values().next().expect("output endpoint");
         (
-            endpoint
-                .fatal_error()
+            endpoint.fatal_error(),
+            test.last_error("pg_conn_retry")
                 .expect("the connector must report the failed prepare"),
             endpoint.transport_errors.lock().unwrap().to_api_type(),
         )
     };
+    // The connector writes the next batch, so the errors are not fatal.
+    assert_eq!(fatal_error, None);
     assert!(
-        fatal_error.contains("E42P01") && fatal_error.contains("error preparing statements"),
-        "{fatal_error}"
+        prepare_error.contains("E42P01") && prepare_error.contains("error preparing statements"),
+        "{prepare_error}"
     );
     let batch_error = errors
         .into_iter()

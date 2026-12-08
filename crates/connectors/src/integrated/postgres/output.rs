@@ -466,9 +466,9 @@ impl PostgresWorker {
         };
 
         // Retrying the statement here cannot work: recovering takes a new
-        // transaction and a fresh encode, which `write_batch` drives.
-        let recoverable = e.should_retry();
-
+        // transaction and a fresh encode, which `write_batch` drives.  An
+        // error that cannot be retried drops the batch, but the connector
+        // writes the next one, so the error is not fatal either way.
         let Some(controller) = self.controller.upgrade() else {
             tracing::warn!("controller is shutting down: aborting");
             return;
@@ -476,7 +476,7 @@ impl PostgresWorker {
         controller.output_transport_error(
             self.endpoint_id,
             &self.endpoint_name,
-            !recoverable,
+            false,
             e.inner(),
             Some("pg_exec"),
         );
@@ -737,10 +737,12 @@ These statements were successfully prepared before reconnecting. Does the table 
                     let error = e.error.inner();
                     let reported = anyhow!("{error}");
                     if let Some(controller) = self.controller.upgrade() {
+                        // A permanent failure drops the batch, but the
+                        // connector writes the next one, so it is not fatal.
                         controller.output_transport_error(
                             self.endpoint_id,
                             &self.endpoint_name,
-                            !retry,
+                            false,
                             reported,
                             Some("pg_conn_retry"),
                         );
@@ -1783,10 +1785,12 @@ impl OutputConsumer for PostgresOutputEndpoint {
             }
             Err(err) => {
                 self.health.lock().batch_end(Some(&err));
+                // The connector writes the next batch, so the error is not
+                // fatal.
                 controller.output_transport_error(
                     self.endpoint_id,
                     &self.endpoint_name,
-                    true,
+                    false,
                     anyhow!("failed to commit changes to Postgres: {err:#}"),
                     Some("pg_batch_end"),
                 );
