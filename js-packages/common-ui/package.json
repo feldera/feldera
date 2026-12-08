@@ -12,12 +12,14 @@
     "@sveltejs/package": "^3.0.1",
     "@sveltejs/vite-plugin-svelte": "^7.0.0",
     "@tailwindcss/vite": "^4.1.17",
+    "@vitest/browser-playwright": "^4.1.12",
     "colorizr": "4.0.1",
     "d3-format": "3.1.2",
     "dayjs": "1.11.19",
     "flowbite-svelte": "^1.31.0",
     "monaco-editor": "0.55.1",
     "paneforge": "1.0.2",
+    "playwright": "1.58.2",
     "publint": "^0.3.15",
     "runed": "0.37.1",
     "strip-ansi": "7.1.2",
@@ -28,7 +30,8 @@
     "ts-pattern": "5.9.0",
     "typescript": "^6.0.0",
     "virtua": "0.48.6",
-    "vite": "8.2.4"
+    "vite": "8.2.4",
+    "vitest": "^4.1.12"
   },
   "peerDependencies": {
     "@monaco-editor/loader": "1.7.0",
@@ -94,6 +97,7 @@
     "prepare": "bun run build:self",
     "check": "bun run deps && bun run check:self",
     "check:self": "svelte-check --threshold error",
+    "test": "bun run deps && vitest --run",
     "check:watch": "bun run deps && svelte-check --threshold error --watch",
     "format": "biome check --write ."
   },

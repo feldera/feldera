@@ -1,12 +1,14 @@
 <script lang="ts">
   import felderaApiJsonSchemas from 'virtual:felderaApiJsonSchemas.json'
-  import { MonacoEditor } from 'common-ui'
+  import { MonacoEditor, registerFelderaMonaco } from 'common-ui'
   import * as MonacoImports from 'monaco-editor'
   import { editor } from 'monaco-editor'
   import { useCodeEditorSettings } from '#lib/compositions/pipelines/useCodeEditorSettings.svelte.ts'
   import { useDarkMode } from '#lib/compositions/useDarkMode.svelte.ts'
   import { useSkeletonTheme } from '#lib/compositions/useSkeletonTheme.svelte.ts'
   import { isMonacoEditorDisabled } from '#lib/functions/monacoEditor.ts'
+
+  registerFelderaMonaco()
 
   let {
     filePath,

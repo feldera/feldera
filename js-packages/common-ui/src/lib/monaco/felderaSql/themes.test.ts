@@ -1,30 +1,24 @@
 import * as monaco from 'monaco-editor'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import {
-  FELDERA_DARK_THEME,
-  FELDERA_LIGHT_THEME,
-  felderaMonacoThemes,
-  HIGHLIGHT_DARK,
-  HIGHLIGHT_LIGHT,
-  registerFelderaMonacoThemes
-} from './sqlCodeTheme.js'
+import { FELDERA_SQL_LANGUAGE_ID } from './language'
+import { registerFelderaMonaco } from './register'
+import { FELDERA_DARK_THEME, FELDERA_LIGHT_THEME, felderaMonacoThemes } from './themes'
 
 // Selection colours must keep the source range clearly visible on top of the editor
 // background (issue #6404). The first block pins the theme data; the second mounts a real
 // Monaco editor in the browser to confirm the registered theme actually paints the selection
 // in the expected colour, not just the data we hand to `defineTheme`.
 
+const HIGHLIGHT_LIGHT = '#add6ff90'
+const HIGHLIGHT_DARK = '#264f7890'
+
 describe('feldera monaco theme data', () => {
   const themes = felderaMonacoThemes()
 
-  it("uses the pipeline editor's exact colours and theme names — single source of truth", () => {
-    // These values are identical to those in
-    // js-packages/web-console/src/lib/components/pipelines/editor/CodeEditor.svelte. If you
-    // change one location, change the other.
-    expect(HIGHLIGHT_LIGHT).toBe('#add6ff90')
-    expect(HIGHLIGHT_DARK).toBe('#264f7890')
+  it('names the themes feldera-light and feldera-dark', () => {
     expect(FELDERA_LIGHT_THEME).toBe('feldera-light')
     expect(FELDERA_DARK_THEME).toBe('feldera-dark')
+    expect(Object.keys(themes)).toEqual([FELDERA_LIGHT_THEME, FELDERA_DARK_THEME])
   })
 
   it('overrides `editor.inactiveSelectionBackground` for both bases', () => {
@@ -38,14 +32,14 @@ describe('feldera monaco theme data', () => {
     )
   })
 
-  it('keeps the SQL string token tint shared with the pipeline editor', () => {
+  it('colors SQL strings and JSON keys from the palette', () => {
     expect(themes[FELDERA_LIGHT_THEME]?.rules).toContainEqual({
       token: 'string.sql',
-      foreground: '#7a3d00'
+      foreground: '#5B6B22'
     })
     expect(themes[FELDERA_DARK_THEME]?.rules).toContainEqual({
-      token: 'string.sql',
-      foreground: '#d9731a'
+      token: 'string.key.json',
+      foreground: '#9DC0D4'
     })
   })
 })
@@ -55,13 +49,13 @@ describe('feldera-light selection rendering (live monaco)', () => {
   let editor: monaco.editor.IStandaloneCodeEditor
 
   beforeEach(() => {
-    registerFelderaMonacoThemes()
+    registerFelderaMonaco()
     container = document.createElement('div')
     container.style.cssText = 'width: 800px; height: 200px; position: absolute; top: 0; left: 0;'
     document.body.appendChild(container)
     editor = monaco.editor.create(container, {
       value: 'select 1 from t',
-      language: 'sql',
+      language: FELDERA_SQL_LANGUAGE_ID,
       theme: FELDERA_LIGHT_THEME,
       automaticLayout: false,
       minimap: { enabled: false },

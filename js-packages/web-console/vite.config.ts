@@ -164,7 +164,7 @@ export default defineConfig(async () => {
       }),
       svg(),
       monaco({
-        languages: ['json', 'sql', 'rust', 'graphql'],
+        languages: ['json', 'rust', 'graphql'],
         features: [
           'browser',
           'clipboard',
