@@ -152,9 +152,7 @@ public class OptimizeProjections extends CircuitCloneWithGraphsVisitor {
             projection.apply(thisFunction);
             if ((sourceFunction.body.is(DBSPBaseTupleExpression.class) && projection.isProjection)
                     || !isExpensive) {
-                DBSPExpression argument = new DBSPRawTupleExpression(
-                        sourceFunction.body.field(0).borrow(),
-                        sourceFunction.body.field(1).borrow());
+                DBSPExpression argument = sourceFunction.body.createKVRefRawTuple();
                 DBSPExpression apply = thisFunction.call(argument).reduce(this.compiler());
                 newFunction = apply.closure(sourceFunction.parameters);
             } else {
@@ -166,9 +164,7 @@ public class OptimizeProjections extends CircuitCloneWithGraphsVisitor {
                 DBSPLetExpression let = new DBSPLetExpression(var,
                         sourceFunction.body,
                         new DBSPLetExpression(thisFunction.parameters[0].asVariable(),
-                        new DBSPRawTupleExpression(
-                                var.field(0).borrow(),
-                                var.field(1).borrow()),
+                        var.createKVRefRawTuple(),
                                 thisFunction.body));
                 newFunction = let.closure(sourceFunction.parameters);
             }

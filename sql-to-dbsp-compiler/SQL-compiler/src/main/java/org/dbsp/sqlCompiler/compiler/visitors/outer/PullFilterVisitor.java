@@ -84,9 +84,7 @@ public class PullFilterVisitor extends CircuitCloneWithGraphsVisitor {
                 if (source.node().is(DBSPMapOperator.class)) {
                     newFilter = filterClosure.applyAfter(this.compiler, mapClosure, Maybe.YES);
                 } else {
-                    DBSPExpression argument = new DBSPRawTupleExpression(
-                            mapClosure.body.field(0).borrow(),
-                            mapClosure.body.field(1).borrow());
+                    DBSPExpression argument = mapClosure.body.createKVRefRawTuple();
                     DBSPExpression apply = filterClosure.call(argument).reduce(this.compiler());
                     newFilter = apply.closure(mapClosure.parameters);
                 }
