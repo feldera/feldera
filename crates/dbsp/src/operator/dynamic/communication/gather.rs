@@ -31,6 +31,17 @@ circuit_cache_key!(GatherId<C, D>((StreamId, usize) => Stream<C, D>));
 circuit_cache_key!(local GatherDataId<T>(usize => Arc<GatherData<(T, bool)>>));
 circuit_cache_key!(MultihostGatherId<C, D>((GlobalNodeId, usize) => Stream<C, D>));
 
+/// Returns the persistent id of the multihost gather to `receiver_worker` of
+/// the stream with persistent id `name`.  A gather to worker 0 keeps the plain
+/// `.gather` suffix, for compatibility with existing checkpoints.
+fn multihost_gather_persistent_id(name: &str, receiver_worker: usize) -> String {
+    if receiver_worker == 0 {
+        format!("{name}.gather")
+    } else {
+        format!("{name}.gather-{receiver_worker}")
+    }
+}
+
 impl<C, B> Stream<C, B>
 where
     C: Circuit,
@@ -171,7 +182,7 @@ where
                     });
                     output.set_persistent_id(
                         self.get_persistent_id()
-                            .map(|name| format!("{name}.gather"))
+                            .map(|name| multihost_gather_persistent_id(&name, receiver_worker))
                             .as_deref(),
                     )
                 },
@@ -506,5 +517,35 @@ where
 {
     async fn eval(&mut self) -> T {
         T::dyn_empty(&self.factories)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Circuit, RootCircuit, operator::Generator, typed_batch::OrdZSet,
+        utils::test::multihost::run_on_hosts,
+    };
+
+    /// Checks that one stream gathered to two workers on multihost builds
+    /// without a duplicate persistent id.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn multihost_gather_to_two_workers() {
+        run_on_hosts(4, 2, || {
+            let (circuit, (first, other)) = RootCircuit::build(|circuit| {
+                let stream =
+                    circuit.add_source(Generator::new(|| OrdZSet::<u64>::from_keys((), vec![])));
+                stream.set_persistent_id(Some("stream"));
+                Ok((
+                    stream.gather(0).get_persistent_id(),
+                    stream.gather(2).get_persistent_id(),
+                ))
+            })
+            .unwrap();
+            assert_eq!(first.as_deref(), Some("stream.gather"));
+            assert_eq!(other.as_deref(), Some("stream.gather-2"));
+            circuit.transaction().unwrap();
+        });
     }
 }
