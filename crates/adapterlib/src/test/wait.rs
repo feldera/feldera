@@ -42,8 +42,14 @@ where
     let start = Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
 
-    while !predicate() {
-        if start.elapsed() >= timeout {
+    loop {
+        // The clock is read first: a predicate that becomes true during a
+        // pause of this thread is not reported as a timeout.
+        let timed_out = start.elapsed() >= timeout;
+        if predicate() {
+            break;
+        }
+        if timed_out {
             return Err(());
         }
         sleep(Duration::from_millis(10));
@@ -64,8 +70,14 @@ where
     let start = Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
 
-    while !predicate().await {
-        if start.elapsed() >= timeout {
+    loop {
+        // The clock is read first: a predicate that becomes true during a
+        // pause of this thread is not reported as a timeout.
+        let timed_out = start.elapsed() >= timeout;
+        if predicate().await {
+            break;
+        }
+        if timed_out {
             return Err(());
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -81,7 +93,31 @@ fn elapsed_ms(start: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::timeout_ms_from;
+    use super::{timeout_ms_from, wait};
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    /// A predicate that turns true while the thread was paused past the
+    /// timeout is not a timeout.
+    #[test]
+    fn a_pause_past_the_timeout_checks_the_predicate_again() {
+        let mut calls = 0;
+        let result = wait(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    // The condition becomes true during this pause.
+                    sleep(Duration::from_millis(50));
+                    false
+                } else {
+                    true
+                }
+            },
+            20,
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+    }
 
     /// Without the variable the waits take 600 s; with it, its value.
     #[test]

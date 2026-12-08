@@ -10,6 +10,13 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Connectors: the DynamoDB output connector has a new gauge,
+  `dynamodb_output_workers_waiting_for_slot`, the number of worker threads
+  that wait for a write slot right now.  The existing
+  `dynamodb_output_semaphore_wait_microseconds` histogram records a wait only
+  when it ends, so a wait behind a chunk that retries without end did not show.
+  See [Retries and health](/connectors/sinks/dynamodb#retries-and-health).
+
 - Incompatible change (SQL): `GEOGRAPHY` is now the name of a built-in type,
   which Feldera does not support yet.  To use a user-defined type named
   `geography`, write its name in quotes, as in `c "geography"`.  Before,

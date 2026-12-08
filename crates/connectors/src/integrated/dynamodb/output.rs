@@ -314,9 +314,10 @@ impl DynamoDBWorker {
 
         // Block until a write slot is free, then drain any completed tasks before spawning.
         let wait_start = Instant::now();
-        let permit = TOKIO
-            .block_on(Arc::clone(&self.write_semaphore).acquire_owned())
-            .map_err(|_| anyhow!("DynamoDB write semaphore closed"))?;
+        self.metrics.start_slot_wait();
+        let permit = TOKIO.block_on(Arc::clone(&self.write_semaphore).acquire_owned());
+        self.metrics.end_slot_wait();
+        let permit = permit.map_err(|_| anyhow!("DynamoDB write semaphore closed"))?;
         self.metrics.record_semaphore_wait(wait_start.elapsed());
         // A chunk that gave up is reported at the batch end. This chunk is
         // still sent, so that one failure does not drop the rest of the step.

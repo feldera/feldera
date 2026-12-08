@@ -3419,16 +3419,14 @@ mod retry_tests {
         // No report before the threshold. `gate.entered()` only proves the
         // chunk reached its wait, not that this thread resumed in time to
         // look, so a stalled runner skips the check instead of failing it
-        // (see #7828).
+        // (see #7828). The reports are read before the clock: a report read
+        // before a time under the threshold came before the threshold.
+        let reports = harness.publisher.reports();
         if start.elapsed() < threshold {
-            assert!(harness.publisher.reports().is_empty());
+            assert!(reports.is_empty(), "{reports:?}");
         }
         // The report comes during the wait, not at the next retry.
-        let since = std::time::Instant::now();
-        while harness.publisher.reports().is_empty() {
-            assert!(since.elapsed() < Duration::from_secs(10), "no report");
-            sleep(Duration::from_millis(10));
-        }
+        wait(|| !harness.publisher.reports().is_empty(), 10_000).expect("no report");
         let reports = harness.publisher.reports();
         assert!(
             reports[0]
@@ -3798,7 +3796,7 @@ pub fn dynamodb_output_reports_health_through_a_throttling_outage(engine: &dyn P
         || connector_metric(&*metrics, "dynamodb_output_retries_total") >= 4.0,
         60_000,
     )
-    .expect("the connector did not retry twice per worker");
+    .expect("the connector did not start four retries in total");
     assert_eq!(output_health(&controller), Some(false));
     assert_eq!(
         connector_metric(&*metrics, "dynamodb_output_retrying_chunks"),
@@ -3877,6 +3875,12 @@ fn stop_during_an_unbounded_outage(engine: &dyn PipelineTestEngine, write_mode: 
         connector_metric(&*metrics, "dynamodb_output_retrying_chunks"),
         1.0
     );
+    // The worker holds the second chunk and waits for the slot of the first.
+    wait(
+        || connector_metric(&*metrics, "dynamodb_output_workers_waiting_for_slot") == 1.0,
+        60_000,
+    )
+    .expect("the worker never waited for a write slot");
 
     // Stop on another thread, so that a regression fails this test rather
     // than hanging the run.
