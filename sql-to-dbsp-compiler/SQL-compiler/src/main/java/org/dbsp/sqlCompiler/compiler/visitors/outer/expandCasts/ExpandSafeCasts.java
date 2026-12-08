@@ -76,7 +76,9 @@ public class ExpandSafeCasts extends ExpressionTranslator {
 
         DBSPVariablePath var = source.ref().var();
         DBSPExpression convertValue = var.deref();
-        if (convertValue.getType().is(DBSPTypeBaseType.class))
+        // The conversion takes the element by value; an ARRAY conversion copies its own source
+        if (convertValue.getType().is(DBSPTypeBaseType.class) || convertValue.getType().is(DBSPTypeMap.class)
+                || source.sameType(dest.withMayBeNull(true)))
             convertValue = convertValue.applyCloneIfNeeded();
         // Safe casts require the destination type to always be NULL
         var cast = convertValue.cast(node, dest.withMayBeNull(true), ExpandSafeCasts.SAFE);

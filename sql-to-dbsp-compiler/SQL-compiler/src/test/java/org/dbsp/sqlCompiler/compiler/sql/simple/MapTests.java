@@ -251,4 +251,22 @@ public class MapTests extends SqlIoTest {
                  {1: 4}
                 (1 row)""");
     }
+
+    @Test
+    public void testCastMapKeyWithRowValue() {
+        // A ROW, ARRAY or MAP value is copied out of the map before its conversion
+        var ccs = this.getCCS("""
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE TABLE DATA(m MAP<VARCHAR, INT ARRAY>, mm MAP<VARCHAR, MAP<VARCHAR, INT>>, am MAP<VARCHAR, INT> ARRAY);
+                CREATE VIEW OUT AS SELECT
+                  (CAST(MAP['k', CAST(ROW('a', 'on') AS cd)] AS MAP<VARCHAR, cd>)['k']).kind AS k,
+                  SAFE_CAST(m AS MAP<CHAR(2), INT ARRAY>)['ab'][1] AS s,
+                  SAFE_CAST(mm AS MAP<VARCHAR, MAP<VARCHAR, BIGINT>>)['a']['b'] AS sm,
+                  SAFE_CAST(am AS MAP<VARCHAR, BIGINT> ARRAY)[1]['b'] AS sa
+                FROM DATA;""").withStringTrim();
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP['ab', ARRAY[1]], MAP['a', MAP['b', 1]], ARRAY[MAP['b', 1]])", """
+                 k | s | sm | sa
+                -----------------
+                 a | 1 | 1  | 1""");
+    }
 }
