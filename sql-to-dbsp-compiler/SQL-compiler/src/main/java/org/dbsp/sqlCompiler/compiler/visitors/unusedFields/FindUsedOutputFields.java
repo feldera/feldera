@@ -197,9 +197,7 @@ public class FindUsedOutputFields extends CircuitVisitor {
             return projection.applyAfter(this.compiler, function, Maybe.YES);
         }
         DBSPClosureExpression projection = Objects.requireNonNull(outputUse.getProjection(2));
-        DBSPExpression argument = new DBSPRawTupleExpression(
-                function.body.field(0).borrow(),
-                function.body.field(1).borrow());
+        DBSPExpression argument = function.body.createKVRefRawTuple();
         return projection.call(argument).reduce(this.compiler).closure(function.parameters);
     }
 

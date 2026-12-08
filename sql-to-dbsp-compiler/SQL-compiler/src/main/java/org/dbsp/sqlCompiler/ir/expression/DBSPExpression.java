@@ -101,6 +101,11 @@ public abstract class DBSPExpression
         return new DBSPBorrowExpression(this);
     }
 
+    /** {@code (&this.0, &this.1)}: the key and the value of an element of an indexed Z-set, as references */
+    public DBSPRawTupleExpression createKVRefRawTuple() {
+        return new DBSPRawTupleExpression(this.field(0).borrow(), this.field(1).borrow());
+    }
+
     @CheckReturnValue
     public DBSPExpression wrapBoolIfNeeded() {
         DBSPType type = this.getType();

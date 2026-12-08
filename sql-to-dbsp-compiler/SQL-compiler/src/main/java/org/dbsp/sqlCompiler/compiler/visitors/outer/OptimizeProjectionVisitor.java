@@ -25,7 +25,6 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPFlatmap;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIndexedZSetExpression;
-import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.util.Maybe;
@@ -184,9 +183,7 @@ public class OptimizeProjectionVisitor extends CircuitCloneWithGraphsVisitor {
         final DBSPClosureExpression function = operator.getClosureFunction();
         if (function.parameters.length != 1)
             throw new InternalCompilerError("Expected closure with 1 parameter", operator);
-        final DBSPExpression argument = new DBSPRawTupleExpression(
-                joinFunction.body.field(0).borrow(),
-                joinFunction.body.field(1).borrow());
+        final DBSPExpression argument = joinFunction.body.createKVRefRawTuple();
         final DBSPExpression apply = function.call(argument).reduce(compiler);
         final DBSPClosureExpression newFunction = apply.closure(joinFunction.parameters);
         final DBSPJoinBaseOperator join = source.as(DBSPJoinBaseOperator.class);
@@ -252,9 +249,7 @@ public class OptimizeProjectionVisitor extends CircuitCloneWithGraphsVisitor {
         DBSPClosureExpression function = operator.getClosureFunction();
         if (function.parameters.length != 1)
             throw new InternalCompilerError("Expected closure with 1 parameter", operator);
-        DBSPExpression argument = new DBSPRawTupleExpression(
-                joinFunction.body.field(0).borrow(),
-                joinFunction.body.field(1).borrow());
+        DBSPExpression argument = joinFunction.body.createKVRefRawTuple();
         DBSPExpression apply = function.call(argument).reduce(reporter);
         DBSPClosureExpression newFunction = apply.closure(joinFunction.parameters);
         CalciteRelNode node = operator.getRelNode().after(source.getRelNode());

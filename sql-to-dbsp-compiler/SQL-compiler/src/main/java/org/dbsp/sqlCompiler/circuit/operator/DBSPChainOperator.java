@@ -131,14 +131,7 @@ public class DBSPChainOperator extends DBSPUnaryOperator implements ILinear {
         }
 
         DBSPExpression call(DBSPCompiler compiler, DBSPClosureExpression closure, DBSPExpression arg) {
-            if (arg.getType().is(DBSPTypeRawTuple.class)) {
-                return closure.call(new DBSPRawTupleExpression(
-                        arg.field(0).borrow(),
-                        arg.field(1).borrow()))
-                        .reduce(compiler);
-            } else {
-                return closure.call(arg.borrow()).reduce(compiler);
-            }
+            return closure.callOnElement(arg).reduce(compiler);
         }
 
         public boolean containsFilter() {
@@ -271,9 +264,7 @@ public class DBSPChainOperator extends DBSPUnaryOperator implements ILinear {
                             composed = comp.closure().applyAfter(compiler, last.closure(), Maybe.MAYBE);
                         } else {
                             DBSPClosureExpression lastFunction = last.closure();
-                            DBSPExpression argument = new DBSPRawTupleExpression(
-                                    lastFunction.body.field(0).borrow(),
-                                    lastFunction.body.field(1).borrow());
+                            DBSPExpression argument = lastFunction.body.createKVRefRawTuple();
                             DBSPExpression apply = comp.closure().call(argument);
                             composed = apply.reduce(compiler)
                                     .closure(lastFunction.parameters);

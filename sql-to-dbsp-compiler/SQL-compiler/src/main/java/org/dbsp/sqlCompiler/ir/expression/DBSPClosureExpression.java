@@ -39,6 +39,7 @@ import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeAny;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeFunction;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
 import org.dbsp.util.IIndentStream;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Maybe;
@@ -219,6 +220,14 @@ public final class DBSPClosureExpression extends DBSPExpression {
                 return true;
             return !Expensive.isExpensive(compiler, before);
         }
+    }
+
+    /** This closure applied to an element of a collection: an element (key, value) of an indexed Z-set
+     * as {@code (&key, &value)}, any other element as a reference */
+    public DBSPExpression callOnElement(DBSPExpression element) {
+        if (element.getType().is(DBSPTypeRawTuple.class))
+            return this.call(element.createKVRefRawTuple());
+        return this.call(element.borrow());
     }
 
     /** Compose this closure by applying it after the 'before'
