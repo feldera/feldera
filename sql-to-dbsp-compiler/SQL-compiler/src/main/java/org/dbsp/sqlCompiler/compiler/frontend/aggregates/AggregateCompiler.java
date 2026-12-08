@@ -57,6 +57,7 @@ import org.dbsp.sqlCompiler.ir.aggregate.LinearAggregate;
 import org.dbsp.sqlCompiler.ir.aggregate.MinMaxAggregate;
 import org.dbsp.sqlCompiler.ir.aggregate.NonLinearAggregate;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPApplyMethodExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBinaryExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
@@ -107,6 +108,7 @@ import java.util.function.Consumer;
 
 import static org.dbsp.sqlCompiler.ir.type.DBSPTypeCode.INT64;
 import static org.dbsp.sqlCompiler.ir.type.DBSPTypeCode.SEMIGROUP;
+import static org.dbsp.sqlCompiler.ir.type.DBSPTypeCode.USER;
 
 /** Compiles SQL aggregate functions. */
 public class AggregateCompiler implements ICompilerComponent {
@@ -896,6 +898,48 @@ public class AggregateCompiler implements ICompilerComponent {
         return sqrtValue.cast(this.node, this.nullableResultType, DBSPCastExpression.CastType.SqlUnsafe);
     }
 
+    /** {@code type::default()}, with the path segments {@code type} and {@code default} */
+    static DBSPExpression defaultOf(DBSPTypeUser type) {
+        DBSPPath path = new DBSPPath(type.name, "default");
+        return new DBSPApplyExpression(new DBSPPathExpression(DBSPTypeAny.getDefault(), path), type);
+    }
+
+    /** Variance of floating-point values: folds the values into {@code Moments}
+     * (count, sum, and sum of squared deviations from the mean), which keep
+     * their precision when the values are large and their deviations small.
+     * The fold uses the Youngs-Cramer update, and the semigroup uses the pairwise
+     * merge of Chan, Golub, and LeVeque; Postgres uses the same algorithm for DOUBLE. */
+    IAggregate doFpVariance(boolean isSamp, boolean sqrt) {
+        DBSPTypeUser momentsType = new DBSPTypeUser(this.node, USER, "Moments", false);
+        DBSPExpression zero = defaultOf(momentsType);
+
+        // increment = |m, v, w| if filter(v) && !v.is_null() { m.add(cast(v.field, f64), w) } else { m }
+        DBSPVariablePath moments = momentsType.var();
+        DBSPExpression value = this.getAggregatedValue().cast(
+                this.node, new DBSPTypeDouble(this.node, false), DBSPCastExpression.CastType.SqlUnsafe);
+        DBSPExpression add = new DBSPApplyMethodExpression(this.node, "add", momentsType,
+                moments, value, this.compiler.weightVar);
+        DBSPExpression increment = new DBSPIfExpression(
+                this.node, this.combinedFilter(), add, moments.applyCloneIfNeeded());
+
+        // post = |m| cast(sqrt(m.variance(isSamp)), result_type); sqrt only for the standard deviation
+        DBSPVariablePath postVar = momentsType.var();
+        DBSPType resultType = new DBSPTypeDouble(this.node, true);
+        DBSPExpression result = new DBSPApplyMethodExpression(this.node, "variance", resultType,
+                postVar, new DBSPBoolLiteral(isSamp));
+        if (sqrt)
+            result = ExpressionCompiler.compilePolymorphicFunction(
+                    false, "sqrt", this.node, resultType, Linq.list(result), 1);
+        DBSPClosureExpression post = result
+                .cast(this.node, this.nullableResultType, DBSPCastExpression.CastType.SqlUnsafe)
+                .closure(postVar);
+        DBSPExpression postZero = DBSPLiteral.none(this.nullableResultType);
+
+        DBSPTypeUser semigroup = new DBSPTypeUser(this.node, SEMIGROUP, "MomentsSemigroup", false);
+        return new NonLinearAggregate(
+                this.node, zero, this.makeRowClosure(increment, moments), post, postZero, semigroup);
+    }
+
     IAggregate doVariance(SqlAvgAggFunction function) {
         final SqlKind kind = function.getKind();
         Utilities.enforce(kind == SqlKind.STDDEV_POP || kind == SqlKind.STDDEV_SAMP ||
@@ -936,6 +980,8 @@ public class AggregateCompiler implements ICompilerComponent {
             DBSPClosureExpression post = postBody.closure(postVar);
             DBSPClosureExpression map = mapBody.closure(this.v);
             return new LinearAggregate(node, map, post, postZero);
+        } else if (this.fp()) {
+            return this.doFpVariance(isSamp, sqrt);
         } else {
             // Compute 3 sums: Sum(value^2), Sum(value), Count(value)
             DBSPExpression zero = new DBSPTupleExpression(
@@ -1055,6 +1101,43 @@ public class AggregateCompiler implements ICompilerComponent {
         return result.cast(this.node, this.nullableResultType, DBSPCastExpression.CastType.SqlUnsafe);
     }
 
+    /** COVAR_POP, COVAR_SAMP, REGR_SXX, and REGR_SYY of floating-point values: folds the
+     * pairs (a, b) into {@code CoMoments} (count, sum of a, sum of b, and co-moment, the sum of
+     * (a - mean of a) * (b - mean of b)), with the algorithm of {@link #doFpVariance}.
+     *
+     * @param condition Rows that satisfy this condition are aggregated. */
+    IAggregate doFpCovariance(SqlKind kind, DBSPExpression a, DBSPExpression b, DBSPExpression condition) {
+        DBSPTypeUser coMomentsType = new DBSPTypeUser(this.node, USER, "CoMoments", false);
+        DBSPExpression zero = defaultOf(coMomentsType);
+
+        // increment = |m, v, w| if condition { m.add(cast(a, f64), cast(b, f64), w) } else { m }
+        DBSPType doubleType = new DBSPTypeDouble(this.node, false);
+        DBSPVariablePath coMoments = coMomentsType.var();
+        DBSPExpression add = new DBSPApplyMethodExpression(this.node, "add", coMomentsType, coMoments,
+                a.cast(this.node, doubleType, DBSPCastExpression.CastType.SqlUnsafe),
+                b.cast(this.node, doubleType, DBSPCastExpression.CastType.SqlUnsafe),
+                this.compiler.weightVar);
+        DBSPExpression increment = new DBSPIfExpression(
+                this.node, condition, add, coMoments.applyCloneIfNeeded());
+
+        // post = |m| cast(m.covariance(kind == COVAR_SAMP), result_type) for COVAR_POP and COVAR_SAMP;
+        // post = |m| cast(m.sum_of_products(), result_type) for REGR_SXX and REGR_SYY
+        DBSPVariablePath postVar = coMomentsType.var();
+        DBSPType resultType = doubleType.withMayBeNull(true);
+        DBSPExpression result = (kind == SqlKind.COVAR_POP || kind == SqlKind.COVAR_SAMP) ?
+                new DBSPApplyMethodExpression(this.node, "covariance", resultType,
+                        postVar, new DBSPBoolLiteral(kind == SqlKind.COVAR_SAMP)) :
+                new DBSPApplyMethodExpression(this.node, "sum_of_products", resultType, postVar);
+        DBSPClosureExpression post = result
+                .cast(this.node, this.nullableResultType, DBSPCastExpression.CastType.SqlUnsafe)
+                .closure(postVar);
+        DBSPExpression postZero = DBSPLiteral.none(this.nullableResultType);
+
+        DBSPTypeUser semigroup = new DBSPTypeUser(this.node, SEMIGROUP, "CoMomentsSemigroup", false);
+        return new NonLinearAggregate(
+                this.node, zero, this.makeRowClosure(increment, coMoments), post, postZero, semigroup);
+    }
+
     /** Implements COVAR_POP, COVAR_SAMP, REGR_SXX, and REGR_SYY.
      * All of them aggregate only rows where both arguments are non-NULL. */
     IAggregate doCovariance(SqlCovarAggFunction function) {
@@ -1074,6 +1157,12 @@ public class AggregateCompiler implements ICompilerComponent {
         final DBSPExpression bothNonNull = ExpressionCompiler.makeBinaryExpression(
                 this.node, DBSPTypeBool.create(false), DBSPOpcode.AND,
                 y.is_null().not(), x.is_null().not());
+        // filter(v) && both_non_null(v)
+        DBSPExpression condition = bothNonNull;
+        DBSPExpression filter = this.filterArgument();
+        if (filter != null)
+            condition = ExpressionCompiler.makeBinaryExpression(
+                    this.node, DBSPTypeBool.create(false), DBSPOpcode.AND, filter, condition);
 
         if (this.linear()) {
             // map = |v| {
@@ -1084,11 +1173,6 @@ public class AggregateCompiler implements ICompilerComponent {
             //       1 )}
             DBSPExpression typedZero = this.partialResultType
                     .withMayBeNull(false).to(IsNumericType.class).getZero();
-            DBSPExpression condition = bothNonNull;
-            DBSPExpression filter = this.filterArgument();
-            if (filter != null)
-                condition = ExpressionCompiler.makeBinaryExpression(
-                        this.node, DBSPTypeBool.create(false), DBSPOpcode.AND, filter, condition);
 
             DBSPExpression castA = a.cast(
                     this.node, typedZero.getType(), DBSPCastExpression.CastType.SqlUnsafe);
@@ -1111,6 +1195,8 @@ public class AggregateCompiler implements ICompilerComponent {
             DBSPClosureExpression post = postBody.closure(postVar);
             DBSPClosureExpression map = mapBody.closure(this.v);
             return new LinearAggregate(node, map, post, postZero);
+        } else if (this.fp()) {
+            return this.doFpCovariance(kind, a, b, condition);
         } else {
             // Compute 4 sums: Sum(a*b), Sum(a), Sum(b), Count of rows with both non-NULL
             DBSPExpression zero = new DBSPTupleExpression(

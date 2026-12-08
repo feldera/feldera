@@ -3078,4 +3078,64 @@ public class IncrementalRegressionTests extends SqlIoTest {
                 NULL    | 5    | 1  | 1 | -1
                  paid   | 5    | 1  | 1 | -1"""));
     }
+
+    /** Variance of large DOUBLE values with small deviations.
+     * Validated on Postgres */
+    @Test
+    public void issue8258() {
+        var ccs = this.getCCS("""
+                CREATE TABLE samples (example INT NOT NULL, t BIGINT NOT NULL, x DOUBLE NOT NULL);
+                CREATE VIEW wins AS
+                SELECT t, CAST(ROUND(vp, 2) AS VARCHAR) AS vp, CAST(ROUND(sp, 4) AS VARCHAR) AS sp
+                FROM (SELECT t, VAR_POP(x) OVER w AS vp, STDDEV_POP(x) OVER w AS sp
+                      FROM samples
+                      WINDOW w AS (PARTITION BY example ORDER BY t ROWS BETWEEN 4 PRECEDING AND CURRENT ROW))
+                WHERE t >= 4;""").withStringTrim();
+        ccs.stepWeightOne("""
+                INSERT INTO samples VALUES (1, 0, 1445191307978), (1, 1, 1445191308963),
+                (1, 2, 1445191308963), (1, 3, 1445191309228), (1, 4, 1445191310353);""", """
+                 t | vp        | sp
+                ---------------------------
+                 4 | 576554.0  | 759.3115""");
+        ccs.stepWeightOne("INSERT INTO samples VALUES (1, 5, 1445191311377);", """
+                 t | vp        | sp
+                ---------------------------
+                 5 | 903673.76 | 950.6176""");
+
+        ccs = this.getCCS("""
+                CREATE TABLE s (g INT NOT NULL, x DOUBLE NOT NULL);
+                CREATE VIEW groups AS
+                SELECT g, CAST(ROUND(VAR_POP(x), 2) AS VARCHAR) AS vp,
+                       CAST(ROUND(VAR_SAMP(x), 2) AS VARCHAR) AS vs,
+                       CAST(ROUND(STDDEV_POP(x), 4) AS VARCHAR) AS sp,
+                       CAST(ROUND(STDDEV_SAMP(x), 4) AS VARCHAR) AS ss
+                FROM s GROUP BY g;""").withStringTrim();
+        ccs.stepWeightOne("""
+                INSERT INTO s VALUES (1, 1609459229000), (1, 1609459236000), (1, 1609459243000),
+                (1, 1609459244000), (1, 1609459247000), (2, 1609459229000);""", """
+                 g | vp         | vs         | sp        | ss
+                -------------------------------------------------------
+                 1 | 42160000.0 | 52700000.0 | 6493.0732 | 7259.4766
+                 2 | 0.0        |NULL        | 0.0       |NULL""");
+    }
+
+    /** Window variance of integers, where some frames hold only NULL values.
+     * Validated on Postgres */
+    @Test
+    public void issue8258a() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s (t INT NOT NULL, x INT);
+                CREATE VIEW v AS
+                SELECT t, VAR_POP(x) OVER w AS vp, VAR_SAMP(x) OVER w AS vs
+                FROM s
+                WINDOW w AS (ORDER BY t ROWS BETWEEN 2 PRECEDING AND CURRENT ROW);""");
+        ccs.stepWeightOne("INSERT INTO s VALUES (1, NULL), (2, 2), (3, 4), (4, NULL), (5, 6);", """
+                 t | vp | vs
+                -------------
+                 1 |NULL|NULL
+                 2 | 0  |NULL
+                 3 | 1  | 2
+                 4 | 1  | 2
+                 5 | 1  | 2""");
+    }
 }

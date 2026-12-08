@@ -19,6 +19,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStringLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
+import org.dbsp.sqlCompiler.ir.path.DBSPPath;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeStruct;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
@@ -217,7 +218,8 @@ public class ExpandSafeCasts extends ExpressionTranslator {
         }
 
         DBSPType resultType = new DBSPTypeSqlResult(type);
-        DBSPExpression result = new DBSPApplyExpression("Tup" + type.size() + "::from_results", resultType, fields);
+        DBSPPath fromResults = new DBSPPath("Tup" + type.size(), "from_results");
+        DBSPExpression result = new DBSPApplyExpression(fromResults.toExpression(), resultType, fields);
         result = result.cast(node, type, UNWRAP);
         if (source.getType().mayBeNull) {
             if (type.mayBeNull) {
