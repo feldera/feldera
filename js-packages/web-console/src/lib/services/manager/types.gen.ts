@@ -1116,11 +1116,37 @@ export type ConnectorError = {
   timestamp: string
 }
 
+/**
+ * Health of a connector: see `ConnectorHealthStatus`.
+ */
 export type ConnectorHealth = {
+  /**
+   * Why the connector is unhealthy, for example the error of the operation
+   * that it retries.
+   */
   description?: string | null
   status: ConnectorHealthStatus
 }
 
+/**
+ * Whether a connector can send or receive data now.
+ *
+ * Health is one of three ways that a connector reports a problem:
+ *
+ * | Report | Meaning | Data lost |
+ * |---|---|---|
+ * | Fatal error | The connector stopped and sends or receives nothing more | Everything after the error |
+ * | Non-fatal error | The connector could not send or receive some data, and continues | That data |
+ * | Unhealthy | The connector cannot send or receive now, but it retries or runs slower | None |
+ *
+ * A connector that becomes able to send or receive again reports
+ * `Healthy`.  Health is for problems without data loss, so a connector that
+ * loses data reports an error.
+ *
+ * Health describes only a running connector.  A fatal error does not change
+ * the health, so a connector that stopped can still show `Healthy`.  Check
+ * for a fatal error first.
+ */
 export type ConnectorHealthStatus = 'Healthy' | 'Unhealthy'
 
 /**
@@ -3433,12 +3459,17 @@ export type InputEndpointStatus = {
   endpoint_name: string
   /**
    * The first fatal error that occurred at the endpoint.
+   *
+   * After a fatal error, the connector sends or receives no more data.
+   * The pipeline continues to run.
    */
   fatal_error?: string | null
   health?: ConnectorHealth | null
   metrics: InputEndpointMetrics
   /**
    * Recent parse errors on this endpoint.
+   *
+   * The connector skips the input that it cannot parse.
    */
   parse_errors?: Array<ConnectorError> | null
   /**
@@ -3448,6 +3479,10 @@ export type InputEndpointStatus = {
   paused: boolean
   /**
    * Recent transport errors on this endpoint.
+   *
+   * The list includes fatal and non-fatal errors.  A non-fatal error means
+   * that the connector could not send or receive some data, and
+   * continues.
    */
   transport_errors?: Array<ConnectorError> | null
 }
@@ -4415,6 +4450,8 @@ export type OutputEndpointStatus = {
   config: ShortEndpointConfig
   /**
    * Recent encoding errors on this endpoint.
+   *
+   * The connector does not send the output that it cannot encode.
    */
   encode_errors?: Array<ConnectorError> | null
   /**
@@ -4423,6 +4460,9 @@ export type OutputEndpointStatus = {
   endpoint_name: string
   /**
    * The first fatal error that occurred at the endpoint.
+   *
+   * After a fatal error, the connector sends or receives no more data.
+   * The pipeline continues to run.
    */
   fatal_error?: string | null
   health?: ConnectorHealth | null
@@ -4436,6 +4476,10 @@ export type OutputEndpointStatus = {
   paused?: boolean
   /**
    * Recent transport errors on this endpoint.
+   *
+   * The list includes fatal and non-fatal errors.  A non-fatal error means
+   * that the connector could not send or receive some data, and
+   * continues.
    */
   transport_errors?: Array<ConnectorError> | null
 }

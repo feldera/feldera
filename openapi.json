@@ -10251,12 +10251,14 @@
       },
       "ConnectorHealth": {
         "type": "object",
+        "description": "Health of a connector: see `ConnectorHealthStatus`.",
         "required": [
           "status"
         ],
         "properties": {
           "description": {
             "type": "string",
+            "description": "Why the connector is unhealthy, for example the error of the operation\nthat it retries.",
             "nullable": true
           },
           "status": {
@@ -10266,6 +10268,7 @@
       },
       "ConnectorHealthStatus": {
         "type": "string",
+        "description": "Whether a connector can send or receive data now.\n\nHealth is one of three ways that a connector reports a problem:\n\n| Report | Meaning | Data lost |\n|---|---|---|\n| Fatal error | The connector stopped and sends or receives nothing more | Everything after the error |\n| Non-fatal error | The connector could not send or receive some data, and continues | That data |\n| Unhealthy | The connector cannot send or receive now, but it retries or runs slower | None |\n\nA connector that becomes able to send or receive again reports\n`Healthy`.  Health is for problems without data loss, so a connector that\nloses data reports an error.\n\nHealth describes only a running connector.  A fatal error does not change\nthe health, so a connector that stopped can still show `Healthy`.  Check\nfor a fatal error first.",
         "enum": [
           "Healthy",
           "Unhealthy"
@@ -12634,7 +12637,7 @@
           },
           "fatal_error": {
             "type": "string",
-            "description": "The first fatal error that occurred at the endpoint.",
+            "description": "The first fatal error that occurred at the endpoint.\n\nAfter a fatal error, the connector sends or receives no more data.\nThe pipeline continues to run.",
             "nullable": true
           },
           "health": {
@@ -12653,7 +12656,7 @@
             "items": {
               "$ref": "#/components/schemas/ConnectorError"
             },
-            "description": "Recent parse errors on this endpoint.",
+            "description": "Recent parse errors on this endpoint.\n\nThe connector skips the input that it cannot parse.",
             "nullable": true
           },
           "paused": {
@@ -12665,7 +12668,7 @@
             "items": {
               "$ref": "#/components/schemas/ConnectorError"
             },
-            "description": "Recent transport errors on this endpoint.",
+            "description": "Recent transport errors on this endpoint.\n\nThe list includes fatal and non-fatal errors.  A non-fatal error means\nthat the connector could not send or receive some data, and\ncontinues.",
             "nullable": true
           }
         }
@@ -13764,7 +13767,7 @@
             "items": {
               "$ref": "#/components/schemas/ConnectorError"
             },
-            "description": "Recent encoding errors on this endpoint.",
+            "description": "Recent encoding errors on this endpoint.\n\nThe connector does not send the output that it cannot encode.",
             "nullable": true
           },
           "endpoint_name": {
@@ -13773,7 +13776,7 @@
           },
           "fatal_error": {
             "type": "string",
-            "description": "The first fatal error that occurred at the endpoint.",
+            "description": "The first fatal error that occurred at the endpoint.\n\nAfter a fatal error, the connector sends or receives no more data.\nThe pipeline continues to run.",
             "nullable": true
           },
           "health": {
@@ -13796,7 +13799,7 @@
             "items": {
               "$ref": "#/components/schemas/ConnectorError"
             },
-            "description": "Recent transport errors on this endpoint.",
+            "description": "Recent transport errors on this endpoint.\n\nThe list includes fatal and non-fatal errors.  A non-fatal error means\nthat the connector could not send or receive some data, and\ncontinues.",
             "nullable": true
           }
         }

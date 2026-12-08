@@ -413,6 +413,31 @@ output buffer:
 See [Delta Lake output connector documentation](/connectors/sinks/delta)
 for an example of configuring the output buffer.
 
+## Errors and health
+
+A connector reports a problem in one of three ways.  The
+[input](/api/get-input-status) and [output](/api/get-output-status) connector
+status shows each of them, and so do the pipeline statistics.
+
+| Report | Status field | Meaning | Data lost |
+|---|---|---|---|
+| Fatal error | `fatal_error` | The connector stopped. It sends or receives no more data. | All data after the error |
+| Non-fatal error | `transport_errors`, `parse_errors`, `encode_errors` | The connector could not send or receive some data. It continues with the next data. | That data |
+| Unhealthy | `health` | The connector cannot send or receive data now, or it runs slower than normal. It retries until it can, then it reports healthy again. | None |
+
+The pipeline continues to run after a connector reports a fatal error.  The
+other connectors continue to work, but the connector with the fatal error does
+nothing more until the pipeline restarts.  To recover, correct the cause of
+the error and then restart the pipeline.
+
+The health describes only a running connector.  A fatal error does not
+change the health, so a connector that stopped can still show healthy.
+Check `fatal_error` first.
+
+A connector that is unhealthy for a long time can slow the pipeline down,
+because input or output waits for it.  The `description` of the health status
+tells why the connector is unhealthy.
+
 ## Additional resources
 
 For more information, see:

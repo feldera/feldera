@@ -164,16 +164,40 @@ pub struct CircuitInputWatermark {
     pub processed_at: DateTime<Utc>,
 }
 
+/// Whether a connector can send or receive data now.
+///
+/// Health is one of three ways that a connector reports a problem:
+///
+/// | Report | Meaning | Data lost |
+/// |---|---|---|
+/// | Fatal error | The connector stopped and sends or receives nothing more | Everything after the error |
+/// | Non-fatal error | The connector could not send or receive some data, and continues | That data |
+/// | Unhealthy | The connector cannot send or receive now, but it retries or runs slower | None |
+///
+/// A connector that becomes able to send or receive again reports
+/// `Healthy`.  Health is for problems without data loss, so a connector that
+/// loses data reports an error.
+///
+/// Health describes only a running connector.  A fatal error does not change
+/// the health, so a connector that stopped can still show `Healthy`.  Check
+/// for a fatal error first.
 #[derive(Debug, Default, Deserialize, Serialize, ToSchema, Clone)]
 pub enum ConnectorHealthStatus {
+    /// The connector sends or receives data normally.
     #[default]
     Healthy,
+    /// The connector cannot send or receive data now, or runs slower than
+    /// normal, but it has lost no data.  It retries until it can.
     Unhealthy,
 }
 
+/// Health of a connector: see `ConnectorHealthStatus`.
 #[derive(Debug, Default, Deserialize, Serialize, ToSchema, Clone)]
 pub struct ConnectorHealth {
+    /// Whether the connector can send or receive data now.
     pub status: ConnectorHealthStatus,
+    /// Why the connector is unhealthy, for example the error of the operation
+    /// that it retries.
     pub description: Option<String>,
 }
 
@@ -321,14 +345,28 @@ pub struct ExternalInputEndpointStatus {
     #[schema(value_type = InputEndpointMetrics)]
     pub metrics: ExternalInputEndpointMetrics,
     /// The first fatal error that occurred at the endpoint.
+    ///
+    /// After a fatal error, the connector sends or receives no more data.
+    /// The pipeline continues to run.
     pub fatal_error: Option<String>,
     /// Recent parse errors on this endpoint.
+    ///
+    /// The connector skips the input that it cannot parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parse_errors: Option<Vec<ConnectorError>>,
     /// Recent transport errors on this endpoint.
+    ///
+    /// The list includes fatal and non-fatal errors.  A non-fatal error means
+    /// that the connector could not send or receive some data, and
+    /// continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_errors: Option<Vec<ConnectorError>>,
     /// Health status of the connector.
+    ///
+    /// Unhealthy means that the connector cannot send or receive data now,
+    /// but retries and has lost no data.  See `ConnectorHealthStatus`.
+    ///
+    /// This describes only a running connector: check `fatal_error` first.
     #[serde(default)]
     pub health: Option<ConnectorHealth>,
     /// Endpoint has been paused by the user.  A distributed connector in a
@@ -657,14 +695,28 @@ pub struct ExternalOutputEndpointStatus {
     #[schema(value_type = OutputEndpointMetrics)]
     pub metrics: ExternalOutputEndpointMetrics,
     /// The first fatal error that occurred at the endpoint.
+    ///
+    /// After a fatal error, the connector sends or receives no more data.
+    /// The pipeline continues to run.
     pub fatal_error: Option<String>,
     /// Recent encoding errors on this endpoint.
+    ///
+    /// The connector does not send the output that it cannot encode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encode_errors: Option<Vec<ConnectorError>>,
     /// Recent transport errors on this endpoint.
+    ///
+    /// The list includes fatal and non-fatal errors.  A non-fatal error means
+    /// that the connector could not send or receive some data, and
+    /// continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_errors: Option<Vec<ConnectorError>>,
     /// Health status of the connector.
+    ///
+    /// Unhealthy means that the connector cannot send or receive data now,
+    /// but retries and has lost no data.  See `ConnectorHealthStatus`.
+    ///
+    /// This describes only a running connector: check `fatal_error` first.
     #[serde(default)]
     pub health: Option<ConnectorHealth>,
     /// Endpoint has been paused by the user.

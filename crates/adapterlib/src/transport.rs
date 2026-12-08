@@ -1493,13 +1493,20 @@ pub trait InputConsumer: Send + Sync + DynClone {
         None
     }
 
-    /// Endpoint failed.
+    /// Reports an error of the endpoint.
     ///
-    /// Reports that the endpoint failed and that it will not queue any more
-    /// data.
+    /// - With `fatal`, the endpoint stopped and will not queue any more data.
+    ///   The endpoint must stop after it reports a fatal error: the consumer
+    ///   records the error and, if the endpoint is in a transaction, commits
+    ///   the input that the endpoint queued before, but does not stop the
+    ///   endpoint.
+    /// - Without `fatal`, the endpoint could not receive some data and lost
+    ///   it, and it continues.
     ///
-    /// Optional tag that can be used for additional context
-    /// e.g. for rate limiting
+    /// A problem that the endpoint retries with no data loss is not an
+    /// error: report it with [`Self::update_connector_health`].
+    ///
+    /// The optional `tag` groups errors of one kind, e.g., for rate limiting.
     fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>);
 
     /// Reports an endpoint failure as a diagnostic.
@@ -1529,6 +1536,11 @@ pub trait InputConsumer: Send + Sync + DynClone {
     }
 
     /// Updates the health status of the connector.
+    ///
+    /// An endpoint that cannot receive data now, but retries with no data
+    /// loss, reports itself unhealthy while it retries and healthy again once
+    /// it succeeds.  Data loss is an error, not a health status: report it
+    /// with [`Self::error`].
     fn update_connector_health(&self, health: ConnectorHealth);
 }
 
@@ -1774,9 +1786,18 @@ pub trait OutputEndpointCallbacks: Send + Sync {
     /// Reports an asynchronous error, i.e., an error that happens outside the
     /// context of the [`OutputEndpoint::push_buffer`] method. For instance, a
     /// reliable message bus like Kafka may notify the endpoint about a failure
-    /// to deliver a previously sent message via an async callback. `fatal`
-    /// indicates an error that the endpoint cannot recover from. The optional
-    /// `tag` groups errors of one kind, e.g., for rate limiting.
+    /// to deliver a previously sent message via an async callback.
+    ///
+    /// - With `fatal`, the endpoint stopped and will not send any more data.
+    ///   The endpoint must stop after it reports a fatal error: the controller
+    ///   only records the error.
+    /// - Without `fatal`, the endpoint could not send some data and lost it,
+    ///   and it continues.
+    ///
+    /// A problem that the endpoint retries with no data loss is not an
+    /// error: report it with [`Self::update_connector_health`].
+    ///
+    /// The optional `tag` groups errors of one kind, e.g., for rate limiting.
     fn error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>);
 
     /// Reports an endpoint diagnostic through [`Self::error`] by default.
@@ -1795,6 +1816,9 @@ pub trait OutputEndpointCallbacks: Send + Sync {
     /// that waits for a broker to come back, reports itself unhealthy while it
     /// waits and healthy again once it succeeds. The status is visible in the
     /// pipeline statistics.
+    ///
+    /// Unhealthy means no data loss.  Data loss is an error, not a health
+    /// status: report it with [`Self::error`].
     fn update_connector_health(&self, health: ConnectorHealth);
 
     /// Registers connector-specific metrics for Prometheus export.
