@@ -377,12 +377,7 @@ impl RedisOutputEndpoint {
             }
 
             retries += 1;
-            // The first retry usually only replaces a connection that the
-            // server closed, so it does not wait.
-            let delay = match retries {
-                1 => Duration::ZERO,
-                n => calculate_backoff_delay(n - 2),
-            };
+            let delay = retry_delay(retries);
             let of_limit = self
                 .max_retries
                 .map_or_else(String::new, |max| format!(" of {max}"));
@@ -445,6 +440,17 @@ impl RedisOutputEndpoint {
             });
         }
         self.unhealthy = failure.is_some();
+    }
+}
+
+/// The wait before retry number `retry`, from 1. The first retry usually only
+/// replaces a connection that the server closed, so it does not wait.
+pub(super) fn retry_delay(retry: u32) -> Duration {
+    match retry {
+        0 | 1 => Duration::ZERO,
+        // `calculate_backoff_delay` reaches its 32s ceiling at 6. A larger
+        // value can overflow its shift: 62 and 63 give no wait at all.
+        n => calculate_backoff_delay((n - 2).min(6)),
     }
 }
 
