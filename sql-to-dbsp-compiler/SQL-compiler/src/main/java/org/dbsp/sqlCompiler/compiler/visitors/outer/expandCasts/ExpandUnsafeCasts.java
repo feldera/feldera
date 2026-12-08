@@ -102,6 +102,9 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
                 values.add(rec);
             }
             expression = new DBSPMapExpression(type, keys, values);
+            if (source.type.mayBeNull)
+                // A NULL ROW is a VARIANT null, not a ROW of nulls
+                expression = new DBSPIfExpression(node, source.is_null(), type.none(), expression);
         } else if (source.type.is(DBSPTypeArray.class)) {
             // Convert a vector by converting all elements to Variant
             DBSPTypeArray vecType = source.type.to(DBSPTypeArray.class);

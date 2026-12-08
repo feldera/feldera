@@ -817,6 +817,11 @@ CREATE TYPE t AS (sa s ARRAY);
 SELECT TO_JSON(CAST(t(ARRAY[s(2, 'a', ARRAY[1, NULL, 3]), s(3, 'b', ARRAY())]) AS VARIANT));
 {"sa":[{"a":[1,NULL,3],"i":2,"s":"a"},{"a":[],"i":3,"s":"b"}]}
 
+-- A NULL structure converts to a VARIANT null, but a structure whose
+-- fields are all NULL converts to an object
+SELECT TO_JSON(CAST(s(NULL, NULL, NULL) AS VARIANT));
+{"a":null,"i":null,"s":null}
+
 SELECT CAST(CAST(MAP['i', 0] AS VARIANT) AS s)
 -- produces a structure S(I=0, A=NULL, S=NULL); missing fields are set to 'NULL'
 
