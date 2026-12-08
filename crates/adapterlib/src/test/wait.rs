@@ -93,7 +93,8 @@ fn elapsed_ms(start: Instant) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{timeout_ms_from, wait};
+    use super::{async_wait, timeout_ms_from, wait};
+    use std::cell::Cell;
     use std::thread::sleep;
     use std::time::Duration;
 
@@ -117,6 +118,28 @@ mod tests {
         );
         assert!(result.is_ok());
         assert_eq!(calls, 2);
+    }
+
+    /// The same as above, for `async_wait`.
+    #[tokio::test]
+    async fn an_async_pause_past_the_timeout_checks_the_predicate_again() {
+        let calls = Cell::new(0);
+        let result = async_wait(
+            || async {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    // The condition becomes true during this pause.
+                    sleep(Duration::from_millis(50));
+                    false
+                } else {
+                    true
+                }
+            },
+            20,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(calls.get(), 2);
     }
 
     /// Without the variable the waits take 600 s; with it, its value.
