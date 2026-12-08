@@ -1,21 +1,18 @@
-<script lang="ts" module>
+<script lang="ts">
   import {
     FELDERA_DARK_THEME,
     FELDERA_LIGHT_THEME,
-    registerFelderaMonacoThemes
-  } from './sqlCodeTheme'
-
-  // Define the themes once per module load — Monaco's `defineTheme` is idempotent, and the
-  // values here match the pipeline editor's registration so co-mounting both views is safe.
-  registerFelderaMonacoThemes()
-</script>
-
-<script lang="ts">
-  import { MonacoEditor, setSelections } from 'common-ui'
+    FELDERA_SQL_LANGUAGE_ID,
+    MonacoEditor,
+    registerFelderaMonaco,
+    setSelections
+  } from 'common-ui'
   import * as monaco from 'monaco-editor'
   import type { SourcePositionRange } from 'profiler-lib'
   import { untrack } from 'svelte'
   import type { SourceFile } from '../functions/processZipBundle'
+
+  registerFelderaMonaco()
 
   interface Props {
     /** The view reads `name` and `language` once, at mount. `name` is the URI of the Monaco
@@ -42,7 +39,11 @@
   // disposes the model when it unmounts.
   const { name, language } = untrack(() => file)
   const modelUri = monaco.Uri.parse(`inmemory://profiler/${name}`)
-  const model = monaco.editor.createModel('', language, modelUri)
+  const model = monaco.editor.createModel(
+    '',
+    language === 'sql' ? FELDERA_SQL_LANGUAGE_ID : language,
+    modelUri
+  )
 
   $effect(() => {
     if (model.getValue() !== file.code) {

@@ -17,6 +17,14 @@ describe('SourceCodeView', () => {
     expect(modelOf('udf.rs')).toBeNull()
   })
 
+  it('shows SQL with the Feldera SQL tokenizer', () => {
+    const view = render(SourceCodeView, {
+      file: { name: 'program.sql', language: 'sql', code: 'SELECT 1;' }
+    })
+    expect(modelOf('program.sql')?.getLanguageId()).toBe('feldera-sql')
+    view.unmount()
+  })
+
   it('shows the new code when the file changes', async () => {
     const file = { name: 'udf.rs', language: 'rust', code: 'pub fn f() {}' } as const
     const view = render(SourceCodeView, { file })

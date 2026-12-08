@@ -42,6 +42,12 @@ export {
   themeNames
 } from './MonacoEditorRunes.svelte'
 export { type CodePosition, type CodeRange, setSelections } from './monaco'
+export {
+  FELDERA_DARK_THEME,
+  FELDERA_LIGHT_THEME,
+  FELDERA_SQL_LANGUAGE_ID,
+  registerFelderaMonaco
+} from './monaco/felderaSql'
 export { default as OverlayDrawer } from './OverlayDrawer.svelte'
 export { default as PersistentContent } from './PersistentContent.svelte'
 export { default as PipelineEventHistory } from './PipelineEventHistory.svelte'

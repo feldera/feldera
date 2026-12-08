@@ -139,7 +139,7 @@
             patch({ programCode }, true)
           }
         },
-        language: 'sql' as const,
+        language: 'feldera-sql' as const,
         markers: ((errors) =>
           errors ? { [felderaCompilerMarkerSource]: extractErrorMarkers(errors) } : undefined)(
           programErrors['program.sql']

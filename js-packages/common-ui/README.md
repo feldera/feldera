@@ -17,7 +17,7 @@ import { SegmentedControl, TabsPanel, PersistentContent, MonacoEditor } from 'co
 | Group | Components |
 |---|---|
 | Controls | `SegmentedControl`, `Select`, `TabsPanel`, `Popover`, `Tooltip` |
-| Editor | `MonacoEditorRunes` and `monaco.ts`, a runes-based Monaco wrapper |
+| Editor | `MonacoEditorRunes` and `monaco.ts`, a runes-based Monaco wrapper. `monaco/felderaSql` has the `feldera-sql` language, whose word lists `scripts/felderaSql/build-sql-vocabulary.ts` generates from the SQL reference, and the `feldera-light` and `feldera-dark` themes. Call `registerFelderaMonaco()` before the first model that uses them. |
 | Layout | `Drawer` shows a resizable side panel on wide screens (`InlineDrawer`) and an overlay on tablets and phones (`OverlayDrawer`). `InlineDropdown` toggles content under a header. `useIsMobile.svelte` has the screen-size media queries. |
 | Layout helpers | `PersistentContent` and `persistentRect.svelte` for content that must survive conditional re-renders (see those files for details). `ANSIDecoratedText` renders ANSI-colored log output. |
 | Buttons | `ClipboardCopyButton`. `ClickFeedback` shows a short confirmation state after a click. |

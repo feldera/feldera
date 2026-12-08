@@ -5,12 +5,12 @@
 <script lang="ts">
   import CodeEditor from '#lib/components/pipelines/editor/CodeEditor.svelte'
 
-  let { code }: { code: string } = $props()
+  let { code, class: sizeClass = 'h-96 w-200' }: { code: string; class?: string } = $props()
 
   const files = [
     {
       name: 'program.sql',
-      language: 'sql' as const,
+      language: 'feldera-sql' as const,
       access: {
         get current() {
           return code
@@ -24,7 +24,7 @@
   let currentFileName = $state('program.sql')
 </script>
 
-<div class="h-96 w-200">
+<div class={sizeClass}>
   <CodeEditor path="fixture-pipeline" {files} bind:currentFileName autoSave={false}>
     {#snippet codeEditor(textEditor)}
       {@render textEditor()}
