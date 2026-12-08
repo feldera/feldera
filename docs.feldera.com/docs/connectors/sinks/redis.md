@@ -26,6 +26,14 @@ You must ensure that the selected columns form a **unique key**. Using a non-uni
 * `key_separator` - Separator used to join multiple components into a single key.
   `:` by default.
 * TLS parameters. See [TLS](#tls).
+* `max_retries` - Maximum number of retries of a batch after its first attempt.
+  `10` by default. `0` permits no retry. `null` retries until the write
+  succeeds or the pipeline stops. See [Connection and retries](#connection-and-retries).
+* `timeout` - Time limit for each network operation, for example `"60s"`.
+  `"60s"` by default. The connector waits at most this long to connect, and
+  at most this long for each read or write. Redis replies to a batch only
+  after it runs the full transaction, so set a value that is longer than your
+  largest batch takes.
 
 ### Format parameters
 
@@ -151,3 +159,34 @@ form this key by defining the `key_separator` field in the connector definition.
 
 The key will be as follows: `c0:c1`
 
+## Connection and retries
+
+The connector writes each batch of updates as one Redis transaction
+(`MULTI`/`EXEC`) on one long-lived connection. It opens a new connection only
+after an error.
+
+When a write fails because of a network error, a timeout, or a temporary
+server state such as `LOADING`, the connector opens a new connection and
+writes the batch again:
+
+| Retry  | Wait before the retry                    |
+|--------|------------------------------------------|
+| 1      | None                                     |
+| 2      | 0.5s                                     |
+| 3      | 1s                                       |
+| 4 to 7 | Twice the previous wait                  |
+| 8+     | 32s                                      |
+
+Each wait also has up to 25% random jitter, but no wait is longer than 32s.
+
+A retry is safe: a batch only sets and deletes keys, so to write it again
+gives the same result. This is also true when Redis applied the first attempt
+but the reply did not arrive.
+
+While retries fail, the connector shows as unhealthy in the pipeline
+statistics, with the last error. It shows as healthy again when a subsequent
+batch succeeds. The pipeline waits for the connector while it retries.
+
+When the retries are used up, or the error is one that a retry cannot fix,
+the connector reports an error and the batch is lost. The connector is not
+fault tolerant.

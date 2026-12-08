@@ -4553,7 +4553,6 @@ dependencies = [
  "postgres-types 0.2.14 (registry+https://github.com/rust-lang/crates.io-index)",
  "pretty_assertions",
  "proptest",
- "r2d2",
  "rand 0.8.6",
  "rcgen",
  "rdkafka",
@@ -10498,17 +10497,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74765f6d916ee2faa39bc8e68e4f3ed8949b48cccdac59983d287a7cb71ce9c5"
 
 [[package]]
-name = "r2d2"
-version = "0.8.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51de85fb3fb6524929c8a2eb85e6b6d363de4e8c48f9e2c2eac4944abc181c93"
-dependencies = [
- "log",
- "parking_lot 0.12.4",
- "scheduled-thread-pool",
-]
-
-[[package]]
 name = "radium"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10770,7 +10758,6 @@ dependencies = [
  "itoa",
  "num-bigint 0.4.8",
  "percent-encoding",
- "r2d2",
  "rustls",
  "rustls-native-certs 0.8.1",
  "ryu",
@@ -11736,15 +11723,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1f29ebaa345f945cec9fbbc532eb307f0fdad8161f281b6369539c8d84876b3d"
 dependencies = [
  "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "scheduled-thread-pool"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cbc66816425a074528352f5789333ecff06ca41b36b0b0efdfbb29edc391a19"
-dependencies = [
- "parking_lot 0.12.4",
 ]
 
 [[package]]

@@ -5774,6 +5774,41 @@ export type RedisOutputConfig = {
    * ":" by default.
    */
   key_separator?: string
+  /**
+   * Maximum number of retries of a batch after its first attempt.
+   *
+   * The connector writes each batch as one Redis transaction (`MULTI`/`EXEC`)
+   * on one long-lived connection. When an attempt fails because of a network
+   * error, a timeout, or a temporary server state such as `LOADING`, the
+   * connector opens a new connection and writes the batch again. The first
+   * retry starts immediately. Each subsequent retry waits longer than the
+   * previous one: 0.5s, then 1s, 2s, and so on, up to 32s.
+   *
+   * A retry is safe: a batch only sets and deletes keys, so to write it again
+   * gives the same result. This is also true when Redis applied the first
+   * attempt but the reply did not arrive.
+   *
+   * `0` permits no retry. `null` retries until the write succeeds or the
+   * pipeline stops, and the pipeline waits for the connector during that time.
+   * When the retries are used up, the connector reports an error and the
+   * batch is lost. An error that a retry cannot fix, such as a command that
+   * Redis rejects, loses the batch immediately.
+   *
+   * The connector reports itself unhealthy when a retry also fails, and
+   * healthy again when a subsequent batch succeeds. Defaults to `10`.
+   */
+  max_retries?: number | null
+  /**
+   * Time limit for each network operation, for example `60s`.
+   *
+   * The connector waits at most this long to connect to Redis, and at most
+   * this long for each read or write on the connection. Redis replies to a
+   * batch only after it runs the full transaction, so set a value that is
+   * longer than your largest batch takes. When the time limit expires, the
+   * attempt fails and the connector retries it (see `max_retries`).
+   * Defaults to `60s`.
+   */
+  timeout?: string | null
 }
 
 export type Rel = {
