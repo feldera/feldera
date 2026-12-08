@@ -158,6 +158,12 @@ Source edition can be found on github.
   results do not change.  The statistics in the Delta log and in Iceberg
   manifests do not change.
 
+- Enterprise (Kubernetes): the Kubernetes runner refuses to start if the
+  [network policy](/get-started/enterprise/helm-chart-reference#network-policy)
+  has a field that it does not know, for example `port:` in place of
+  `ports:`.  Before, the runner ignored such a field, so a rule with a
+  misspelled field could admit more traffic than intended.
+
 ## v0.395.0
 
 - Incompatible change (connectors): a distributed input connector that
