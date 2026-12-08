@@ -1,11 +1,25 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
 import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
+import { ServerDate } from '#lib/compositions/serverTime.ts'
 
+// The egress streams stay open, and the tests push changes into the latest one
+const egress = vi.hoisted(() => ({
+  controllers: [] as ReadableStreamDefaultController<Uint8Array>[]
+}))
 vi.mock('#lib/compositions/usePipelineManager.svelte.ts', () => ({
-  usePipelineManager: () => ({ relationEgressStream: async () => new Error('no stream in test') })
+  usePipelineManager: () => ({
+    relationEgressStream: async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          egress.controllers.push(controller)
+        }
+      })
+      return { stream, cancel: () => {} }
+    }
+  })
 }))
 
 import TabChangeStream, { hasSelectedRelations } from './TabChangeStream.svelte'
@@ -15,11 +29,56 @@ const pipelineProp = (id: string, name: string, status: string) => ({
     id,
     name,
     status,
-    programInfo: { schema: { inputs: [{ name: 't1', fields: [] }], outputs: [] } }
+    programInfo: {
+      schema: {
+        inputs: [
+          {
+            name: 't1',
+            fields: [{ name: 'c1', case_sensitive: false, columntype: { type: 'INTEGER' } }]
+          }
+        ],
+        outputs: []
+      }
+    }
   } as unknown as ExtendedPipeline
 })
 
+const sendInsert = () =>
+  egress.controllers
+    .at(-1)!
+    .enqueue(
+      new TextEncoder().encode(JSON.stringify({ json_data: [{ insert: { c1: 1 } }] }) + '\n')
+    )
+
+const sinceBanner = (since: Date) => `Changes since ${since.toLocaleTimeString()}.`
+
+// The selections stay in module state after unmount and count toward the HTTP stream limit, so
+// each test forgets its pipelines through the delete callbacks, even when it fails
+let renderedNames: string[] = []
+const renderTab = (name: string, status: string) => {
+  renderedNames.push(name)
+  return render(TabChangeStream, { pipeline: pipelineProp(name, name, status) })
+}
+
+// Tick the relation, then show the change stream: the test viewport is narrow, so the tab shows
+// the mobile layout
+const followRelation = async () => {
+  await page.getByRole('checkbox').first().click()
+  await page.getByText('Data stream').click()
+}
+
 describe('TabChangeStream.svelte', () => {
+  afterEach(async () => {
+    ServerDate.sync(Date.now())
+    vi.useRealTimers()
+    for (const name of renderedNames) {
+      for (const callback of usePipelineActionCallbacks().getAll('', 'delete')) {
+        await callback(name)
+      }
+    }
+    renderedNames = []
+  })
+
   it('mounts and lists the relations of a stopped pipeline', async () => {
     render(TabChangeStream, {
       pipeline: pipelineProp('p-changestream-mount', 'p-changestream-mount', 'Stopped')
@@ -69,15 +128,77 @@ describe('TabChangeStream.svelte', () => {
     ['Suspended', 'The selected tables and views have not emitted any new changes'],
     ['Stopped', 'The selected tables and views have not emitted any new changes']
   ])('shows the empty-stream hint of a %s pipeline', async (status, hint) => {
-    const id = `p-changestream-empty-${status}`
-    render(TabChangeStream, { pipeline: pipelineProp(id, id, status) })
-    await page.getByRole('checkbox').first().click()
-    // The test viewport is narrow, so the tab shows the mobile layout
-    await page.getByText('Data stream').click()
+    renderTab(`p-changestream-empty-${status}`, status)
+    await followRelation()
 
     await expect.element(page.getByText(hint)).toBeInTheDocument()
-    // The selections stay in module state after unmount and count toward the HTTP stream limit
+  })
+
+  it('says it receives live data when a Running pipeline sends changes', async () => {
+    renderTab('p-changestream-live-running', 'Running')
+    await followRelation()
+    sendInsert()
+
+    await expect
+      .element(page.getByText('Receiving live data. Some changes can be missing.'))
+      .toBeInTheDocument()
+  })
+
+  it('does not say it receives live data when a Paused pipeline sends changes', async () => {
+    renderTab('p-changestream-live-paused', 'Paused')
+    await followRelation()
+    sendInsert()
+
+    await expect.element(page.getByText('Some changes can be missing.')).toBeInTheDocument()
+    await expect.element(page.getByText('Receiving live data.')).not.toBeInTheDocument()
+  })
+
+  it('shows the changes since the time when all relations were unticked', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const [first, second] = [new Date(2026, 11, 8, 13, 0, 0), new Date(2026, 11, 8, 14, 0, 0)]
+    vi.setSystemTime(first)
+    renderTab('p-changestream-since-untick', 'Running')
+    await followRelation()
+    sendInsert()
+    await expect.element(page.getByText(sinceBanner(first))).toBeInTheDocument()
+
+    vi.setSystemTime(second)
     await page.getByText('Tables and Views', { exact: true }).click()
     await page.getByRole('checkbox').first().click()
+    await followRelation()
+    sendInsert()
+
+    await expect.element(page.getByText(sinceBanner(second))).toBeInTheDocument()
+  })
+
+  it('shows the changes since the time when the streams restarted', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const [first, second] = [new Date(2026, 11, 8, 13, 0, 0), new Date(2026, 11, 8, 14, 0, 0)]
+    vi.setSystemTime(first)
+    const name = 'p-changestream-since-restart'
+    renderTab(name, 'Running')
+    await followRelation()
+    sendInsert()
+    await expect.element(page.getByText(sinceBanner(first))).toBeInTheDocument()
+
+    vi.setSystemTime(second)
+    for (const callback of usePipelineActionCallbacks().getAll(name, 'start_paused')) {
+      await callback(name)
+    }
+    sendInsert()
+
+    await expect.element(page.getByText(sinceBanner(second))).toBeInTheDocument()
+  })
+
+  it('shows the time of the changes on the server clock', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const [client, server] = [new Date(2026, 11, 8, 13, 0, 0), new Date(2026, 11, 8, 14, 0, 0)]
+    vi.setSystemTime(client)
+    ServerDate.sync(server)
+    renderTab('p-changestream-since-server', 'Running')
+    await followRelation()
+    sendInsert()
+
+    await expect.element(page.getByText(sinceBanner(server))).toBeInTheDocument()
   })
 })
