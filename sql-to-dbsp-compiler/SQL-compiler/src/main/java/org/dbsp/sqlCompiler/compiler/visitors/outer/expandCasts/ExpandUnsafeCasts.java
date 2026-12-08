@@ -247,8 +247,24 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
 
     @Nullable DBSPExpression convertToMap(CalciteObject node, final DBSPExpression source, DBSPTypeMap type) {
         DBSPType sourceType = source.getType();
-        if (!sourceType.is(DBSPTypeMap.class))
+        DBSPExpression mapSource;
+        if (sourceType.is(DBSPTypeVariant.class)) {
+            if (!ExpandCasts.containsTuple(type))
+                // Default conversion is fine
+                return null;
+            // Like ARRAY: convert to a MAP of VARIANT first, then convert each value
+            DBSPType keyType = type.getKeyType();
+            if (ExpandCasts.containsTuple(keyType))
+                keyType = DBSPTypeVariant.create(false);
+            // Nullable if the target is: a VARIANT that is not a map gives NULL, not a panic
+            mapSource = source.cast(node, new DBSPTypeMap(keyType, DBSPTypeVariant.create(false),
+                    sourceType.mayBeNull || type.mayBeNull), UNSAFE);
+            sourceType = mapSource.getType();
+        } else if (sourceType.is(DBSPTypeMap.class)) {
+            mapSource = source.applyClone();
+        } else {
             return null;
+        }
 
         DBSPTypeMap sourceMap = sourceType.to(DBSPTypeMap.class);
         DBSPClosureExpression convertKey = this.converterFunction(node, sourceMap.getKeyType(), type.getKeyType());
@@ -257,7 +273,7 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
         DBSPType convertedType = new DBSPTypeMap(type.getKeyType(), type.getValueType(), sourceType.mayBeNull);
         return new DBSPBinaryExpression(node,
                 convertedType, DBSPOpcode.MAP_CONVERT,
-                source.applyClone(), new DBSPRawTupleExpression(convertKey, convertValue));
+                mapSource, new DBSPRawTupleExpression(convertKey, convertValue));
     }
 
     @Override
