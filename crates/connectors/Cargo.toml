@@ -252,7 +252,8 @@ tokio-postgres = { workspace = true, features = [
     "with-chrono-0_4",
 ] }
 num-bigint = { workspace = true }
-redis = { workspace = true, features = ["tls-rustls"], optional = true }
+# `tokio-rustls-comp` gives the asynchronous connections of the Redis output TLS.
+redis = { workspace = true, features = ["aio", "tokio-comp", "tls-rustls", "tokio-rustls-comp"], optional = true }
 async-channel = { workspace = true }
 threadpool = { workspace = true }
 postgres = { workspace = true }

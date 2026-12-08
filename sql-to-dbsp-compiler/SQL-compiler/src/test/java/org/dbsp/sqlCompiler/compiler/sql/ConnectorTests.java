@@ -1994,7 +1994,7 @@ public class ConnectorTests extends BaseSQLTests {
                     "max_retries": -1
                   }
                 }""",
-                "\"max_retries\" must be between 0 and 4294967295, or null for no limit; got -1");
+                "\"max_retries\" must be a whole number between 0 and 4294967295, or null for no limit; got -1");
     }
 
     @Test
@@ -2008,6 +2008,58 @@ public class ConnectorTests extends BaseSQLTests {
                   }
                 }""",
                 "\"timeout\": duration is empty");
+    }
+
+    @Test
+    public void redisOutputStringMaxRetries() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_retries": "10"
+                  }
+                }""",
+                "\"max_retries\" must be a whole number between 0 and 4294967295, or null for no limit; got \"10\"");
+    }
+
+    @Test
+    public void redisOutputFractionalMaxRetries() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_retries": 1.5
+                  }
+                }""",
+                "\"max_retries\" must be a whole number between 0 and 4294967295, or null for no limit; got 1.5");
+    }
+
+    @Test
+    public void redisOutputZeroTimeout() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "timeout": "0s"
+                  }
+                }""",
+                "it must be greater than 0, for example \"10s\"");
+    }
+
+    @Test
+    public void redisOutputNumericTimeout() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "timeout": 30
+                  }
+                }""",
+                "\"timeout\" must be a duration string, for example \"10s\"; got 30");
     }
 
     // ---- Clock transport config ----
