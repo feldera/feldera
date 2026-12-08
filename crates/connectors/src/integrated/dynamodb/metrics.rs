@@ -55,6 +55,11 @@ pub(crate) struct DynamoDBOutputMetrics {
     /// microseconds.
     semaphore_wait_ms: ExponentialHistogram,
 
+    /// Worker threads that wait for a write slot right now.  The histogram
+    /// above records a wait only when it ends, so a wait behind a chunk that
+    /// retries without end shows only here.
+    workers_waiting_for_slot: AtomicU64,
+
     /// `BatchWriteItem` / `TransactWriteItems` requests submitted.  This is the
     /// DynamoDB request count that drives both cost and throttling.
     write_chunks: AtomicU64,
@@ -108,6 +113,18 @@ impl DynamoDBOutputMetrics {
         self.oversized_items_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record that a worker starts to wait for a write slot.
+    pub(super) fn start_slot_wait(&self) {
+        self.workers_waiting_for_slot
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record that a worker stopped waiting for a write slot.
+    pub(super) fn end_slot_wait(&self) {
+        self.workers_waiting_for_slot
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
     /// Record the time a worker spent blocked acquiring a write slot.
     pub(super) fn record_semaphore_wait(&self, elapsed: Duration) {
         self.semaphore_wait_ms.record_duration(elapsed);
@@ -150,6 +167,12 @@ impl ConnectorMetrics for DynamoDBOutputMetrics {
                 "Number of DynamoDB write chunks in a retry loop right now.",
                 ValueType::Gauge,
                 self.retrying_chunks.load(Ordering::Relaxed) as f64,
+            ),
+            (
+                "dynamodb_output_workers_waiting_for_slot",
+                "Number of worker threads that wait for a write slot right now.",
+                ValueType::Gauge,
+                self.workers_waiting_for_slot.load(Ordering::Relaxed) as f64,
             ),
             (
                 "dynamodb_output_throttled_items_total",

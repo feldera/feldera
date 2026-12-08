@@ -117,9 +117,13 @@ budget, and the description of that retry includes the refused token.
 Metrics prefixed `dynamodb_output_` show the retries: `retries_total` counts
 each retry as it starts, `retrying_chunks` is the number of chunks in a retry
 loop right now, `throttled_items_total` counts items returned as unprocessed,
-`transact_write_failures_total` counts failed `TransactWriteItems` calls, and
+`transact_write_failures_total` counts failed `TransactWriteItems` calls,
 `failed_items_total` counts the records the connector discarded, which
-excludes the records in flight at a stop.
+excludes the records in flight at a stop, and `workers_waiting_for_slot` is the
+number of worker threads that wait for a write slot right now. The
+`semaphore_wait_microseconds` histogram records a wait only when it ends, so
+a worker that waits behind a chunk in a long retry loop shows only in
+`workers_waiting_for_slot`.
 
 ## Conditional writes
 
