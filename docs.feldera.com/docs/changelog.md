@@ -61,6 +61,13 @@ Source edition can be found on github.
   initial snapshot, or is the first step that it sees.  Before, completion
   tokens could wait until the next commit.
 
+- Connectors: the status of each output connector now has `dropped_steps`,
+  the steps whose output the connector did not write completely, and each
+  connector error of an output connector has the `step` of its batch.
+  Together with the `step` of a completion token, they show which requests
+  can have missing output.  See
+  [Find requests with dropped output](/connectors/completion-tokens#find-requests-with-dropped-output).
+
 - The PostgreSQL output connector has a new option, `max_retries`. By
   default, the connector now writes a batch again until it succeeds, for each
   failure that can go away, and reports itself as unhealthy in the meantime.

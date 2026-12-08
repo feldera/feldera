@@ -882,6 +882,7 @@ impl OutputConsumer for DynamoDBOutputEndpoint {
                 if let Some(controller) = self.controller.upgrade() {
                     // A chunk exhausted its retries or hit a permanent error.
                     // Its items were dropped and counted in `failed_items`.
+                    controller.output_batch_dropped(self.endpoint_id);
                     controller.output_transport_error(
                         self.endpoint_id,
                         &self.endpoint_name,

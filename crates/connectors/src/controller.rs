@@ -84,7 +84,7 @@ use feldera_storage::metrics::{
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::{
-    ConnectorHealth, ExternalControllerStatus, ExternalInputEndpointStatus,
+    ConnectorHealth, DroppedSteps, ExternalControllerStatus, ExternalInputEndpointStatus,
     ExternalOutputEndpointStatus,
 };
 use feldera_types::checkpoint::{CheckpointActivity, HostInfo};
@@ -168,6 +168,17 @@ mod validate;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod test;
+
+/// Where the encoder of a new output endpoint comes from.
+enum OutputEndpointSource {
+    /// A transport endpoint, with the encoder of its format.
+    Transport(Box<dyn OutputEndpoint>),
+    /// An integrated connector, which the controller creates from the config.
+    Integrated,
+    /// An encoder that a test makes, in the shape of an integrated connector.
+    #[cfg(any(test, feature = "testing"))]
+    TestEncoder(Box<dyn FnOnce(EndpointId) -> Box<dyn Encoder>>),
+}
 
 /// The step a controller that has initiated `initiated` steps is feeding.
 ///
@@ -1242,7 +1253,7 @@ impl Controller {
         self.inner.add_output_endpoint(
             endpoint_name,
             endpoint_config,
-            Some(endpoint),
+            OutputEndpointSource::Transport(endpoint),
             initial_statistics,
             Arc::default(),
         )
@@ -7866,6 +7877,48 @@ impl OutputEndpoints {
     }
 }
 
+/// The steps whose output an output endpoint has not delivered yet.
+///
+/// The output thread uses it to give each batch the range of steps that the
+/// batch carries, for [`DroppedSteps`].
+#[derive(Default)]
+struct PendingSteps {
+    /// The highest `total_processed_steps` that the thread reported for the endpoint.
+    settled: Option<Step>,
+    /// The step of the first queue entry, used until a step is settled.
+    first_popped: Option<Step>,
+}
+
+impl PendingSteps {
+    /// The thread took the queue entry of `step`.
+    fn popped(&mut self, step: Step) {
+        self.first_popped.get_or_insert(step);
+    }
+
+    /// The steps of a batch whose last step is `last_step`.
+    fn range(&self, batch_type: OutputBatchType, last_step: Step) -> DroppedSteps {
+        let first_step = match batch_type {
+            // A snapshot has the output of all earlier steps.
+            OutputBatchType::Snapshot => 0,
+            OutputBatchType::Delta => self
+                .settled
+                .map(|step| step.saturating_add(1))
+                .or(self.first_popped)
+                .unwrap_or(last_step)
+                .min(last_step),
+        };
+        DroppedSteps {
+            first_step,
+            last_step,
+        }
+    }
+
+    /// The thread reported `step` as processed. A lower value than before has no effect.
+    fn settle(&mut self, step: Step) {
+        self.settled = self.settled.max(Some(step));
+    }
+}
+
 /// Buffer used by the output endpoint thread to accumulate outputs.
 struct OutputBuffer {
     #[allow(unused)]
@@ -9700,7 +9753,10 @@ impl ControllerInner {
         self.add_output_endpoint(
             endpoint_name,
             endpoint_config,
-            endpoint,
+            endpoint.map_or(
+                OutputEndpointSource::Integrated,
+                OutputEndpointSource::Transport,
+            ),
             initial_statistics,
             redactor,
         )
@@ -9787,7 +9843,7 @@ impl ControllerInner {
         self: &Arc<Self>,
         endpoint_name: &str,
         endpoint_config: &OutputEndpointConfig,
-        endpoint: Option<Box<dyn OutputEndpoint>>,
+        endpoint: OutputEndpointSource,
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
         redactor: Arc<SecretRedactor>,
     ) -> Result<EndpointId, ControllerError> {
@@ -9889,8 +9945,6 @@ impl ControllerInner {
         let endpoint_id = self.next_output_id.fetch_add(1, Ordering::AcqRel);
         let endpoint_name_str = endpoint_name.to_string();
 
-        let self_weak = Arc::downgrade(self);
-
         // `connector_definition_changed` is true when the endpoint's config or
         // associated relation changed across this checkpoint restart. It feeds
         // the integrated-sink lifecycle decision (re-truncate vs reopen), the
@@ -9961,10 +10015,10 @@ impl ControllerInner {
         }
         let guard = RemoveEndpointGuard::new(&self.status, endpoint_id);
 
-        let (encoder, command_handler) = if let Some(mut endpoint) = endpoint {
+        let transport_encoder = |mut endpoint: Box<dyn OutputEndpoint>| {
             endpoint
                 .connect(Arc::new(OutputCallbacks {
-                    controller: self_weak,
+                    controller: Arc::downgrade(self),
                     endpoint_id,
                     endpoint_name: endpoint_name_str,
                 }))
@@ -10060,9 +10114,9 @@ impl ControllerInner {
                 endpoint_config.connector_config.index.is_some(),
             )?;
 
-            (encoder, command_handler)
-        } else {
-            // `endpoint` is `None` - instantiate an integrated endpoint.
+            Ok((encoder, command_handler))
+        };
+        let integrated_encoder = || {
             if endpoint_config.connector_config.postprocessor.is_some() {
                 return Err(ControllerError::PostprocessorCreateError {
                     endpoint_name: endpoint_name.to_string(),
@@ -10090,7 +10144,7 @@ impl ControllerInner {
                 &resolved_connector_config,
                 &handles.key_schema,
                 &handles.value_schema,
-                self_weak,
+                Arc::downgrade(self),
                 self.shutdown_token().clone(),
                 continue_previous_state,
                 endpoint_config.connector_config.index.is_some(),
@@ -10100,7 +10154,14 @@ impl ControllerInner {
 
             let command_handler = endpoint.command_handler();
 
-            (endpoint.into_encoder(), command_handler)
+            Ok((endpoint.into_encoder(), command_handler))
+        };
+
+        let (encoder, command_handler) = match endpoint {
+            OutputEndpointSource::Transport(endpoint) => transport_encoder(endpoint)?,
+            OutputEndpointSource::Integrated => integrated_encoder()?,
+            #[cfg(any(test, feature = "testing"))]
+            OutputEndpointSource::TestEncoder(make_encoder) => (make_encoder(endpoint_id), None),
         };
 
         let parker = Parker::new();
@@ -10270,15 +10331,20 @@ impl ControllerInner {
         endpoint.unparker.unpark();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_batch_to_encoder(
         batch: &Arc<dyn SerBatchReader>,
         batch_type: OutputBatchType,
         endpoint_id: EndpointId,
         endpoint_name: &str,
         encoder: &mut dyn Encoder,
+        steps: DroppedSteps,
         transaction: u64,
         controller: &ControllerInner,
     ) {
+        if let Some(endpoint) = controller.status.output_status().get(&endpoint_id) {
+            endpoint.batch_start(steps);
+        }
         encoder.consumer().batch_start(transaction, batch_type);
         // Clone, so this function never frees the batch.  A large free can take
         // seconds, and a free here can stop the circuit from making progress.
@@ -10295,6 +10361,9 @@ impl ControllerInner {
             }
         });
         encoder.consumer().batch_end();
+        if let Some(endpoint) = controller.status.output_status().get(&endpoint_id) {
+            endpoint.batch_end();
+        }
     }
 
     /// Main loop for the output thread. Drains batches from the endpoint's
@@ -10318,6 +10387,7 @@ impl ControllerInner {
         let mut output_buffer = OutputBuffer::new(&endpoint_name);
         // The buffer must not report older counts than the endpoint status.
         output_buffer.record_unbuffered(controller.status.output_processed_records(&endpoint_id));
+        let mut pending = PendingSteps::default();
 
         loop {
             // This thread is an aux thread of the engine, which joins its aux
@@ -10365,6 +10435,8 @@ impl ControllerInner {
                     endpoint_id,
                     &endpoint_name,
                     encoder.as_mut(),
+                    // The range has the steps of an open transaction too: the flush cannot tell them apart.
+                    pending.range(OutputBatchType::Delta, output_buffer.buffered_step),
                     output_buffer.buffered_transaction,
                     &controller,
                 );
@@ -10378,6 +10450,11 @@ impl ControllerInner {
                 controller
                     .status
                     .output_buffered_batches(endpoint_id, output_buffer.buffered_processed_records);
+                pending.settle(
+                    output_buffer
+                        .buffered_processed_records
+                        .total_processed_steps,
+                );
                 controller.circuit_thread_unparker.unpark();
 
                 // Guard (no effect): fails to compile if `snapshot` is moved
@@ -10395,6 +10472,7 @@ impl ControllerInner {
                 // buffer; we will check if the buffer needs to be flushed at the next iteration of
                 // the loop.  If buffering is disabled, push the buffer directly to the encoder.
 
+                pending.popped(step);
                 let num_records = data.as_ref().map_or(0, |b| b.len());
 
                 // trace!("Pushing {num_records} records to output endpoint {endpoint_name}");
@@ -10421,6 +10499,9 @@ impl ControllerInner {
                             endpoint_id,
                             output_buffer.buffered_processed_records,
                         );
+                        if let Some(processed) = processed_records {
+                            pending.settle(processed.total_processed_steps);
+                        }
                     }
                 } else {
                     // Skip empty batches: each transaction must open exactly one
@@ -10436,6 +10517,7 @@ impl ControllerInner {
                             endpoint_id,
                             &endpoint_name,
                             encoder.as_mut(),
+                            pending.range(batch_type, step),
                             transaction,
                             &controller,
                         );
@@ -10459,6 +10541,9 @@ impl ControllerInner {
                         &controller.circuit_thread_unparker,
                     );
                     output_buffer.record_unbuffered(processed_records);
+                    if let Some(processed) = processed_records {
+                        pending.settle(processed.total_processed_steps);
+                    }
 
                     // Guard (no effect): fails to compile if `data` is moved
                     // earlier.  Free the batch after `output_batch`.
@@ -10759,6 +10844,17 @@ impl ControllerInner {
             Arc::new(ControllerError::encode_error(endpoint_name, error)),
             tag,
         );
+    }
+
+    /// Records that the batch in the connector lost output, for `dropped_steps`.
+    ///
+    /// A connector calls this on the output thread when it gives up on all
+    /// or a part of the batch and reports the failure as not fatal. A call
+    /// from another thread, or with no batch in the connector, has no effect.
+    pub fn output_batch_dropped(&self, endpoint_id: EndpointId) {
+        if let Some(endpoint) = self.status.output_status().get(&endpoint_id) {
+            endpoint.record_batch_error(true);
+        }
     }
 
     /// Process an output transport error.
@@ -11737,13 +11833,16 @@ impl OutputProbe {
     /// Reports an error from the endpoint, unless the pipeline is shutting
     /// down.  An endpoint that a shutdown cuts short fails its current
     /// batch, which is not an endpoint fault: see `push_batch_to_encoder`.
-    fn endpoint_error(&self, error: AnyError, tag: &str) {
+    fn endpoint_error(&self, error: AnyError, tag: &str, write_failed: bool) {
         if self.controller.shutdown_token().is_cancelled() {
             debug!(
                 "{}: endpoint gave up on the shutdown: {error}",
                 self.endpoint_name
             );
         } else {
+            if write_failed {
+                self.controller.output_batch_dropped(self.endpoint_id);
+            }
             self.controller.output_transport_error(
                 self.endpoint_id,
                 &self.endpoint_name,
@@ -11764,7 +11863,7 @@ impl OutputConsumer for OutputProbe {
         self.endpoint
             .batch_start(step, batch_type)
             .unwrap_or_else(|e| {
-                self.endpoint_error(e, "outprobe_batch_start");
+                self.endpoint_error(e, "outprobe_batch_start", false);
             })
     }
 
@@ -11782,7 +11881,7 @@ impl OutputConsumer for OutputProbe {
                     .output_buffer(self.endpoint_id, num_bytes, num_records);
             }
             Err(error) => {
-                self.endpoint_error(error, "outprobe_push_buf");
+                self.endpoint_error(error, "outprobe_push_buf", true);
             }
         }
     }
@@ -11804,14 +11903,14 @@ impl OutputConsumer for OutputProbe {
                     .output_buffer(self.endpoint_id, num_bytes, num_records);
             }
             Err(error) => {
-                self.endpoint_error(error, "outprobe_push_key");
+                self.endpoint_error(error, "outprobe_push_key", true);
             }
         }
     }
 
     fn batch_end(&mut self) {
         self.endpoint.batch_end().unwrap_or_else(|e| {
-            self.endpoint_error(e, "outprobe_batch_end");
+            self.endpoint_error(e, "outprobe_batch_end", true);
         })
     }
 

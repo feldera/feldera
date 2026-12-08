@@ -210,6 +210,17 @@ pub struct ConnectorError {
     /// The tag is used to group errors by their type.
     pub tag: Option<String>,
 
+    /// The last step of the batch that the output connector was writing when
+    /// it reported the error.
+    ///
+    /// Set only for an error that an output connector reports on the output
+    /// thread of the pipeline while it writes a batch. Not set for an input
+    /// connector, and for an error that a connector reports later or from a
+    /// thread of its own. A restart from a checkpoint clears this field in
+    /// restored errors.
+    #[serde(default)]
+    pub step: Option<u64>,
+
     /// Error message.
     pub message: String,
 
@@ -645,6 +656,53 @@ pub struct ExternalOutputEndpointMetrics {
     pub batch_records_written: Option<u64>,
 }
 
+/// A range of steps whose output an output connector did not write completely.
+///
+/// While the connector wrote a batch with the output of these steps, the
+/// encoder failed, a write returned an error, or the connector reported a
+/// fatal transport error.
+#[derive(Debug, Deserialize, Serialize, ToSchema, Clone, PartialEq, Eq)]
+pub struct DroppedSteps {
+    /// The first step of the range.
+    pub first_step: u64,
+    /// The last step of the range, included in the range.
+    pub last_step: u64,
+}
+
+/// The number of ranges of dropped steps that an output endpoint keeps.
+pub const MAX_DROPPED_STEP_RANGES: usize = 100;
+
+impl DroppedSteps {
+    /// Adds `other` to `ranges`, merges the ranges that touch or overlap, and
+    /// keeps at most [`MAX_DROPPED_STEP_RANGES`] ranges.
+    ///
+    /// Over the limit, the two ranges with the lowest steps become one range,
+    /// which also has the steps between them. No dropped step leaves the list,
+    /// so a step that is in no range was not dropped.
+    pub fn merge_ranges(ranges: &mut Vec<Self>, other: impl IntoIterator<Item = Self>) {
+        Self::union_ranges(ranges, other);
+        while ranges.len() > MAX_DROPPED_STEP_RANGES {
+            let second = ranges.remove(1);
+            ranges[0].last_step = second.last_step;
+        }
+    }
+
+    /// Adds `other` to `ranges` and merges the ranges that touch or overlap,
+    /// with no limit: the union of the lists of several hosts.
+    fn union_ranges(ranges: &mut Vec<Self>, other: impl IntoIterator<Item = Self>) {
+        ranges.extend(other);
+        ranges.sort_unstable_by_key(|range| range.first_step);
+        ranges.dedup_by(|next, previous| {
+            if next.first_step <= previous.last_step.saturating_add(1) {
+                previous.last_step = previous.last_step.max(next.last_step);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 /// Output endpoint status information.
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[schema(as = OutputEndpointStatus)]
@@ -658,6 +716,17 @@ pub struct ExternalOutputEndpointStatus {
     pub metrics: ExternalOutputEndpointMetrics,
     /// The first fatal error that occurred at the endpoint.
     pub fatal_error: Option<String>,
+    /// The steps whose output the connector did not write completely, in
+    /// ascending order.
+    ///
+    /// The list covers the current run of the pipeline. Each host keeps at
+    /// most 100 ranges: over that limit, the two ranges with the lowest steps
+    /// become one range that also has the steps between them. The status of
+    /// a multihost pipeline has the union of the lists of its hosts. Compare
+    /// the ranges with the `step` of a completion token to find the input
+    /// whose output can be missing.
+    #[serde(default)]
+    pub dropped_steps: Vec<DroppedSteps>,
     /// Recent encoding errors on this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encode_errors: Option<Vec<ConnectorError>>,
@@ -734,6 +803,7 @@ impl ExternalOutputEndpointStatus {
             config: _,
             metrics,
             fatal_error,
+            dropped_steps,
             encode_errors,
             transport_errors,
             health,
@@ -743,6 +813,7 @@ impl ExternalOutputEndpointStatus {
         if self.fatal_error.is_none() {
             self.fatal_error = fatal_error;
         }
+        DroppedSteps::union_ranges(&mut self.dropped_steps, dropped_steps);
         merge_errors(&mut self.encode_errors, encode_errors);
         merge_errors(&mut self.transport_errors, transport_errors);
         self.health = merge_health(self.health.take(), health);
@@ -973,6 +1044,7 @@ mod tests {
                 .with_timezone(&Utc),
             index: 1,
             tag: None,
+            step: None,
             message: "boom".to_string(),
             fatal: false,
         };
@@ -1033,6 +1105,7 @@ mod tests {
                 timestamp: time(secs),
                 index: 0,
                 tag: None,
+                step: None,
                 message: message.into(),
                 fatal: false,
             }
@@ -1270,11 +1343,92 @@ mod tests {
                     batch_records_written: None,
                 },
                 fatal_error: None,
+                dropped_steps: Vec::new(),
                 encode_errors: None,
                 transport_errors: None,
                 health: Some(ConnectorHealth::healthy()),
                 paused: true,
             }
+        }
+
+        #[test]
+        fn output_merges_dropped_steps() {
+            use super::super::DroppedSteps;
+
+            let range = |first_step, last_step| DroppedSteps {
+                first_step,
+                last_step,
+            };
+            let mut a = output_status(9, 0);
+            a.dropped_steps = vec![range(2, 4), range(9, 9)];
+            let mut b = output_status(9, 0);
+            b.dropped_steps = vec![range(1, 2), range(5, 6), range(8, 8)];
+            a.merge(b);
+            assert_eq!(a.dropped_steps, [range(1, 6), range(8, 9)]);
+        }
+
+        #[test]
+        fn dropped_step_union_is_independent_of_host_order() {
+            use super::super::{DroppedSteps, MAX_DROPPED_STEP_RANGES};
+
+            let point = |step| DroppedSteps {
+                first_step: step,
+                last_step: step,
+            };
+            let last = 2 * MAX_DROPPED_STEP_RANGES as u64;
+            let hosts = [
+                (2..=last).step_by(2).map(point).collect::<Vec<_>>(),
+                vec![point(last + 2), point(last + 4)],
+                vec![
+                    DroppedSteps {
+                        first_step: 5,
+                        last_step: 7,
+                    },
+                    point(last + 6),
+                ],
+            ];
+            let mut expected = vec![
+                point(2),
+                DroppedSteps {
+                    first_step: 4,
+                    last_step: 8,
+                },
+            ];
+            expected.extend((10..=last + 6).step_by(2).map(point));
+
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut merged = output_status(last + 6, 0);
+                for host in order {
+                    let mut status = output_status(last + 6, 0);
+                    status.dropped_steps.clone_from(&hosts[host]);
+                    merged.merge(status);
+                }
+                assert_eq!(
+                    merged.dropped_steps.len(),
+                    expected.len(),
+                    "host order {order:?}"
+                );
+                assert_eq!(merged.dropped_steps, expected, "host order {order:?}");
+            }
+        }
+
+        #[test]
+        fn output_reads_old_status_and_error() {
+            let mut old = serde_json::to_value(output_status(1, 0)).unwrap();
+            old.as_object_mut().unwrap().remove("dropped_steps");
+            old["transport_errors"] = json!([{
+                "timestamp": time(1), "index": 1, "message": "write failed"
+            }]);
+            let status: ExternalOutputEndpointStatus = serde_json::from_value(old).unwrap();
+            assert!(status.dropped_steps.is_empty());
+            assert_eq!(status.transport_errors.unwrap()[0].step, None);
         }
 
         /// The parts of a distributed output connector add up their counts,

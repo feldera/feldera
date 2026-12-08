@@ -76,6 +76,47 @@ of a token does not report such errors. For each output connector, use the
 `fatal_error` for the current run, and the error list, which keeps its `fatal`
 flags after a resume.
 
+## Find requests with dropped output
+
+The status of each output connector has the list `dropped_steps`. Each entry
+is a range of steps, from `first_step` to `last_step` (both included), whose
+output the connector did not write completely. The status of a completion
+token has the `step` in which the pipeline processed the last input of the
+token. Compare the two to find the requests whose output can be missing:
+
+1. When the token of a request is complete, read its `step` from
+   `/completion_status` and keep it. Call it `S`.
+2. Choose a lower bound `P`. If the previous request on the same input
+   connector ended before this request started, use its saved step. If the
+   requests overlap, as with parallel HTTP uploads, use a step you knew was
+   complete before this upload started. Use 0 for the first request or if
+   you do not have a safe lower bound.
+3. Read `dropped_steps` of each output connector from the
+   [connector status](/api/get-output-status) endpoint or from `/stats`.
+4. If a range has `first_step <= S` and `last_step >= P`, output of the
+   request can be missing in the data sink of that connector.
+
+Read the `step` of a token soon after the token is complete. The pipeline
+keeps only the newest complete token of each input connector. For an older
+token, `/completion_status` returns the step of the next token that the
+pipeline still has, which can be a later step.
+
+| Limit | Effect |
+|---|---|
+| A step can have input of more than one request | The check can name a request whose output was written. |
+| The `step` of the previous token was read late | `P` can be too high, and the check can then miss a dropped step. |
+| Range history | Each host keeps at most 100 ranges for this connector. Over that limit, the two oldest ranges become one range, which also has the steps between them. So a step that is in no range was not dropped, and an old range can have steps that were written. The combined list includes the ranges from all hosts. A restart clears the list. When the pipeline restores errors from a checkpoint, it also clears their `step` fields. |
+| Transactions | The output of a transaction leaves at its commit. If the connector drops that output, the range has all the steps of the transaction. |
+| Output buffer | If the connector drops a flush of its output buffer, the range has all the steps since the previous flush. |
+| Initial snapshot | If the connector drops its initial snapshot, the range starts at step 0, because a snapshot has the output of all earlier input. |
+| The connector reports the failure later, or from a thread of its own | The steps are not in the list, and the error has no `step`. Only an error that the connector reports while it writes the batch, on the output thread of the pipeline, puts steps in the list. The Kafka output connectors can report a delivery failure in this way. |
+| Kind of error | The pipeline records the batch if encoding fails or if the sink returns an error from a write. It also records the batch for a fatal transport error, which Postgres reports when it gives up. Delta Lake, Iceberg, and DynamoDB explicitly report when they give up on all or part of a batch. A non-fatal transport error alone does not add the batch. |
+| Skipped rows | A connector can skip a row and write the rest of the batch. The list omits these row errors. For example, the Postgres connector can skip a row with a duplicate key. |
+| Distributed Delta Lake | The connector commits the files in a later step, after it writes the batch. The list omits a failure of that commit. |
+
+When an error of an output connector has a `step`, it is the `last_step` of
+the range of its batch.
+
 ## Waiting for output on an HTTP stream
 
 For an [HTTP output connector](/connectors/sinks/http), "written to the
