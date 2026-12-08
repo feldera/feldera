@@ -1033,6 +1033,47 @@ public class VariantTests extends SqlIoTest {
     }
 
     @Test
+    public void testCastVariantToMapOfRow() {
+        var ccs = this.getCCS("""
+                CREATE TABLE DATA(encoded VARCHAR);
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE TYPE w AS (m MAP<VARCHAR, cd>);
+                CREATE TYPE contact AS (name VARCHAR, email VARCHAR, phone VARCHAR, kind VARCHAR, tags VARCHAR ARRAY);
+                CREATE LOCAL VIEW P AS SELECT PARSE_JSON(encoded) AS v FROM DATA;
+                CREATE VIEW OUT AS SELECT
+                  (CAST(v['m'] AS MAP<VARCHAR, cd>)['k']).kind AS m,
+                  (SAFE_CAST(v['m'] AS MAP<VARCHAR, cd>)['k']).status AS sm,
+                  (CAST(v['mm'] AS MAP<VARCHAR, MAP<VARCHAR, cd>>)['x']['k']).kind AS mm,
+                  (CAST(v['ma'] AS MAP<VARCHAR, cd ARRAY>)['k'][2]).kind AS ma,
+                  (SAFE_CAST(v['ma'] AS MAP<VARCHAR, cd ARRAY>)['k'][1]).status AS sma,
+                  (CAST(v['w'] AS w).m['k']).kind AS wm,
+                  (CAST(v['c'] AS MAP<VARCHAR, contact>)['p']).tags[2] AS c,
+                  (CAST(v['bad'] AS MAP<VARCHAR, cd>)['k']).kind AS bad,
+                  CAST(v['missing'] AS MAP<VARCHAR, cd>) IS NULL AS missing,
+                  (SAFE_CAST(v['aa'] AS cd ARRAY ARRAY)[1][1]).kind AS aa,
+                  CAST(v['bad'] AS MAP<VARCHAR, cd>)['k'] IS NULL AS badrow,
+                  (CAST(ARRAY[v['m']] AS MAP<VARCHAR, cd> ARRAY)[1]['k']).kind AS um,
+                  CAST(ARRAY[CAST(5 AS VARIANT)] AS MAP<VARCHAR, cd> ARRAY)[1] IS NULL AS unm,
+                  CAST(v['aa'] AS MAP<VARCHAR, cd>) IS NULL AS notmap,
+                  SAFE_CAST(v['aa'] AS MAP<VARCHAR, cd>) IS NULL AS snotmap,
+                  (CAST(PARSE_JSON('{"k": {"kind": "z"}}') AS MAP<VARCHAR, cd>)['k']).kind AS nn
+                FROM P;""").withStringTrim();
+        String data = """
+                '{"m": {"k": {"kind": "a", "status": "on"}},
+                  "mm": {"x": {"k": {"kind": "b", "status": "off"}}},
+                  "ma": {"k": [{"kind": "c", "status": "on"}, {"kind": "d", "status": null}]},
+                  "w": {"m": {"k": {"kind": "e", "status": "on"}}},
+                  "c": {"p": {"name": "n", "email": "e", "phone": "1", "kind": "home", "tags": ["t1", "t2"]}},
+                  "bad": {"k": 5},
+                  "aa": [[{"kind": "f", "status": "on"}]]}'""";
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (" + data + ")",
+                """
+                 m | sm | mm | ma | sma | wm | c  | bad  | missing | aa | badrow | um | unm  | notmap | snotmap | nn
+                -------------------------------------------------------------------------------------------------
+                 a | on | b  | d  | on  | e  | t2 |NULL| true    | f  | false  | a  | true | true   | true    | z""");
+    }
+
+    @Test
     public void issue5938() {
         // type -> Variant -> string
         this.qst("""

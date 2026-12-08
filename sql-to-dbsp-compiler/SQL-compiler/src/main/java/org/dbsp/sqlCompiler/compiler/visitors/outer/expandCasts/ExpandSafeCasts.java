@@ -112,7 +112,8 @@ public class ExpandSafeCasts extends ExpressionTranslator {
                 return null;
             } else {
                 // Convert to a Vector of VARIANT, and then...
-                DBSPTypeArray vecVType = new DBSPTypeArray(DBSPTypeVariant.create(false), sourceType.mayBeNull);
+                // Nullable: a safe cast must produce a nullable type, also from a NOT NULL VARIANT
+                DBSPTypeArray vecVType = new DBSPTypeArray(DBSPTypeVariant.create(false), true);
                 DBSPExpression vecV = source.cast(node, vecVType, SAFE);
                 // ...convert each element recursively to the target element type
                 DBSPExpression convert = this.converterFunction(
@@ -163,8 +164,21 @@ public class ExpandSafeCasts extends ExpressionTranslator {
     DBSPExpression convertToMap(
             CalciteObject node, DBSPExpression source, DBSPTypeMap type) {
         DBSPType sourceType = source.getType();
-        if (!sourceType.is(DBSPTypeMap.class))
+        if (sourceType.is(DBSPTypeVariant.class)) {
+            if (!ExpandCasts.containsTuple(type))
+                // Default conversion is fine
+                return null;
+            // Like ARRAY: convert to a MAP of VARIANT first, then convert each value
+            DBSPType keyType = type.getKeyType();
+            if (ExpandCasts.containsTuple(keyType))
+                keyType = DBSPTypeVariant.create(false);
+            // Nullable: a safe cast must produce a nullable type
+            source = source.cast(node,
+                    new DBSPTypeMap(keyType, DBSPTypeVariant.create(false), true), SAFE);
+            sourceType = source.getType();
+        } else if (!sourceType.is(DBSPTypeMap.class)) {
             return null;
+        }
 
         DBSPTypeMap sourceMap = sourceType.to(DBSPTypeMap.class);
         DBSPClosureExpression convertKey = this.converterFunction(node, sourceMap.getKeyType(), type.getKeyType());
