@@ -1587,6 +1587,9 @@ struct SparkTable {
     rows: Vec<(i64, String)>,
     #[serde(default)]
     row_count: usize,
+    /// `(id, v as JSON, tail)` of every row of the `variant` table.
+    #[serde(default)]
+    variant_rows: Vec<(i64, String, String)>,
 }
 
 /// Build Spark table `name` (a `--table` of the script). Each case builds its
@@ -1814,6 +1817,75 @@ pub fn rest_follow_v3_reads_every_type(engine: &dyn PipelineTestEngine) {
     let expected = output_zset(&relation, snapshot_file.path());
     assert_eq!(expected.len(), types.row_count);
     assert_eq!(output_zset(&relation, json_file.path()), expected);
+}
+
+/// The columns of `create_v3_tables.py --table=variant` that Feldera reads:
+/// all but the shredded column `w`.
+pub fn v3_variant_relation() -> Relation {
+    Relation::new(
+        "iceberg_v3_variant".into(),
+        vec![
+            Field::new("id".into(), ColumnType::bigint(false)),
+            Field::new("v".into(), ColumnType::variant(true)),
+            Field::new("tail".into(), ColumnType::varchar(true)),
+        ],
+        false,
+        BTreeMap::new(),
+    )
+}
+
+/// Shredded VARIANT columns put variant bounds in the manifests; rows must match Spark.
+#[engine_test(cfg(feature = "iceberg-tests-follow"), services(S3))]
+pub fn rest_follow_v3_reads_shredded_variant(engine: &dyn PipelineTestEngine) {
+    let variant = &spark_table("variant");
+    let relation = v3_variant_relation();
+    let rows: Vec<Value> = variant
+        .variant_rows
+        .iter()
+        .map(|(id, v, tail)| {
+            json!({"id": id, "v": serde_json::from_str::<Value>(v).unwrap(), "tail": tail})
+        })
+        .collect();
+    let expected = expected_zset(&relation, &rows);
+    assert_eq!(expected.len(), variant.row_count);
+
+    let (snapshot_file, _metrics) = iceberg_snapshot_to_json(
+        engine,
+        &relation,
+        &[],
+        rest_follow_config_with(
+            &variant.table,
+            "snapshot",
+            "snapshot_id",
+            json!(variant.end_snapshot_id),
+        ),
+    );
+    assert_eq!(output_zset(&relation, snapshot_file.path()), expected);
+
+    let mut config = rest_follow_config_with(
+        &variant.table,
+        "snapshot_and_follow",
+        "snapshot_id",
+        json!(variant.start_snapshot_id),
+    );
+    config["end_snapshot_id"] = json!(variant.end_snapshot_id);
+    let json_file = NamedTempFile::new().unwrap();
+    let (pipeline, err_receiver) = iceberg_input_pipeline(
+        engine,
+        &relation,
+        &[],
+        config,
+        &json_file.path().display().to_string(),
+    );
+    pipeline.start();
+    wait(
+        || pipeline.status().pipeline_complete() || !err_receiver.is_empty(),
+        120_000,
+    )
+    .expect("timed out following the table");
+    assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
+    assert_eq!(output_zset(&relation, json_file.path()), expected);
+    pipeline.stop().unwrap();
 }
 
 /// Follow a V3 table through a copy-on-write DELETE by Iceberg 1.9, which

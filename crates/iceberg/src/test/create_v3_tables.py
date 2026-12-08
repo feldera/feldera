@@ -6,6 +6,8 @@
   copy-on-write DELETE.
 * `v3_types`: a V3 table with a column of each type that Spark writes, and
   merge-on-read DELETE and UPDATE.
+* `v3_variant`: a V3 table with a shredded VARIANT column, and merge-on-read
+  DELETE and UPDATE. Iceberg 1.12 writes its manifests with variant bounds.
 * `leftover_old`, then `leftover_new`: one V3 table. Iceberg 1.9 leaves a
   deletion vector in the table when a copy-on-write DELETE removes its data
   file. Iceberg 1.10 then drops that vector in a later commit.
@@ -25,11 +27,15 @@ from pyspark.sql import SparkSession
 ICEBERG_VERSION = "1.10.0"
 # The last release before writers had to remove the vector of a removed file.
 OLD_ICEBERG_VERSION = "1.9.2"
+# The first release that shreds variants is 1.11; 1.11.0 fails on a shredded DECIMAL.
+SHREDDING_ICEBERG_VERSION = "1.12.0"
 CATALOG = "rest"
 CREATED_AT = "TIMESTAMP_NTZ '2024-01-01 00:00:00'"
 
 
-def spark_session(warehouse: str, old_writer: bool) -> SparkSession:
+def spark_session(
+    warehouse: str, old_writer: bool, version: str = ICEBERG_VERSION
+) -> SparkSession:
     # The warehouse scheme picks the file IO: GCS in CI, S3 (MinIO) locally.
     gcs = warehouse.startswith("gs://")
     bundle = "iceberg-gcp-bundle" if gcs else "iceberg-aws-bundle"
@@ -37,7 +43,7 @@ def spark_session(warehouse: str, old_writer: bool) -> SparkSession:
     if old_writer:
         version, runtime = OLD_ICEBERG_VERSION, "iceberg-spark-runtime-3.5_2.12"
     else:
-        version, runtime = ICEBERG_VERSION, "iceberg-spark-runtime-4.0_2.13"
+        runtime = "iceberg-spark-runtime-4.0_2.13"
     catalog = f"spark.sql.catalog.{CATALOG}"
     builder = (
         SparkSession.builder.master("local[2]")
@@ -344,9 +350,56 @@ def build_types(spark, table: str) -> dict:
     }
 
 
+def build_variant(spark, table: str) -> dict:
+    spark.sql(f"DROP TABLE IF EXISTS {table} PURGE")
+    # Shredding writes variant bounds; the 1.12 vectorized reader fails on them.
+    spark.sql(f"""
+        CREATE TABLE {table} (id BIGINT NOT NULL, w VARIANT, v VARIANT, tail STRING)
+        USING iceberg
+        TBLPROPERTIES (
+            'format-version' = '3',
+            'write.delete.mode' = 'merge-on-read',
+            'write.update.mode' = 'merge-on-read',
+            'write.parquet.shred-variants' = 'true',
+            'read.parquet.vectorization.enabled' = 'false')
+    """)
+    # Mixed shapes for `v`; `w` is never read, so the read skips a shredded column.
+    spark.sql(f"""
+        INSERT INTO {table}
+        SELECT id, parse_json(concat('{{"k": ', id, ', "m": "w', id, '"}}')),
+            parse_json(CASE id % 4
+            WHEN 3 THEN concat('[', id, ', "x", null, true]')
+            WHEN 2 THEN concat('{{"a": "s', id, '", "b": {{"c": [1, 2]}}}}')
+            ELSE concat('{{"a": ', id, ', "b": {{"c": [', id, ', ', id + 1,
+                        ']}}, "d": ', IF(id % 2 = 0, 'true', 'null'), '}}')
+            END), concat('t', id)
+        FROM (SELECT /*+ REPARTITION_BY_RANGE(4, id) */ id FROM range(0, 40))
+    """)
+    start = current_snapshot_id(spark, table)
+    spark.sql(f"DELETE FROM {table} WHERE id % 5 = 0")
+    spark.sql(f"""
+        UPDATE {table} SET v = parse_json('{{"a": -1, "u": ["x", "y"]}}')
+        WHERE id % 7 = 1
+    """)
+    # Field ids 2 and 3 are `w` and `v`.
+    bounds = spark.sql(f"SELECT lower_bounds FROM {table}.files").collect()
+    assert any(3 in (row["lower_bounds"] or {}) for row in bounds), (
+        "the writer wrote no variant bounds"
+    )
+    rows = spark.sql(f"SELECT id, to_json(v) AS v, tail FROM {table}").collect()
+    return {
+        "table": table,
+        "start_snapshot_id": start,
+        "end_snapshot_id": current_snapshot_id(spark, table),
+        "variant_rows": [(row["id"], row["v"], row["tail"]) for row in rows],
+        "row_count": len(rows),
+    }
+
+
 BUILDERS = {
     "v3": ("v3_dv", build_v3),
     "types": ("v3_types", build_types),
+    "variant": ("v3_variant", build_variant),
     "v2": ("v2_mor", build_v2),
     "leftover_old": ("leftover", build_leftover_old),
     "leftover_new": ("leftover", build_leftover_new),
@@ -360,7 +413,8 @@ def main():
     args = parser.parse_args()
 
     warehouse = os.getenv("FELDERA_ICEBERG_WAREHOUSE", "s3://test/iceberg-follow")
-    spark = spark_session(warehouse, old_writer=args.table == "leftover_old")
+    version = SHREDDING_ICEBERG_VERSION if args.table == "variant" else ICEBERG_VERSION
+    spark = spark_session(warehouse, args.table == "leftover_old", version)
     spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {CATALOG}.{args.namespace}")
     name, build = BUILDERS[args.table]
     result = build(spark, f"{CATALOG}.{args.namespace}.{name}")

@@ -1283,6 +1283,43 @@ deserialize_table_record!(IcebergSparkTestStruct["IcebergSparkTestStruct", SqlVa
     (string_struct_map, "string_struct_map", false, BTreeMap<String, TestStruct>, |_| None)
 });
 
+/// The columns of `create_v3_tables.py --table=variant` that Feldera reads.
+#[derive(
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    Clone,
+    Hash,
+    SizeOf,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+    IsNone,
+    OrdRepr,
+)]
+#[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
+pub struct IcebergVariantTestStruct {
+    pub id: i64,
+    pub v: Option<SqlVariant>,
+    pub tail: Option<String>,
+}
+
+serialize_table_record!(IcebergVariantTestStruct[3]{
+    id["id"]: i64,
+    v["v"]: Option<SqlVariant>,
+    tail["tail"]: Option<String>
+});
+
+deserialize_table_record!(IcebergVariantTestStruct["IcebergVariantTestStruct", SqlVariant, 3] {
+    (id, "id", false, i64, |_| None),
+    (v, "v", true, Option<SqlVariant>, |_| Some(None)),
+    (tail, "tail", true, Option<String>, |_| Some(None))
+});
+
 /// [`TestStruct`] with nullable fields: Unity Catalog refuses NOT NULL fields in a struct in
 /// an array or a map value.
 #[derive(

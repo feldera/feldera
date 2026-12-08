@@ -7001,7 +7001,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/feldera/iceberg-rust?rev=6cca8cdec6881d057581bdf9cc21c3ad426c0283#6cca8cdec6881d057581bdf9cc21c3ad426c0283"
+source = "git+https://github.com/feldera/iceberg-rust?rev=5632df10058c2b092a3210daf8f7dc94adff5981#5632df10058c2b092a3210daf8f7dc94adff5981"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -7062,7 +7062,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-glue"
 version = "0.10.1"
-source = "git+https://github.com/feldera/iceberg-rust?rev=6cca8cdec6881d057581bdf9cc21c3ad426c0283#6cca8cdec6881d057581bdf9cc21c3ad426c0283"
+source = "git+https://github.com/feldera/iceberg-rust?rev=5632df10058c2b092a3210daf8f7dc94adff5981#5632df10058c2b092a3210daf8f7dc94adff5981"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7078,7 +7078,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.10.1"
-source = "git+https://github.com/feldera/iceberg-rust?rev=6cca8cdec6881d057581bdf9cc21c3ad426c0283#6cca8cdec6881d057581bdf9cc21c3ad426c0283"
+source = "git+https://github.com/feldera/iceberg-rust?rev=5632df10058c2b092a3210daf8f7dc94adff5981#5632df10058c2b092a3210daf8f7dc94adff5981"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7100,7 +7100,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-s3tables"
 version = "0.10.1"
-source = "git+https://github.com/feldera/iceberg-rust?rev=6cca8cdec6881d057581bdf9cc21c3ad426c0283#6cca8cdec6881d057581bdf9cc21c3ad426c0283"
+source = "git+https://github.com/feldera/iceberg-rust?rev=5632df10058c2b092a3210daf8f7dc94adff5981#5632df10058c2b092a3210daf8f7dc94adff5981"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -7112,7 +7112,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.12.0"
-source = "git+https://github.com/feldera/datafusion-iceberg.git?rev=fe5a68146085273fd2350f04f5805964fa23b494#fe5a68146085273fd2350f04f5805964fa23b494"
+source = "git+https://github.com/feldera/datafusion-iceberg.git?rev=833f01d66bd20fe8dcfc1deff73ddc0d1de50080#833f01d66bd20fe8dcfc1deff73ddc0d1de50080"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7129,7 +7129,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.10.1"
-source = "git+https://github.com/feldera/iceberg-rust?rev=6cca8cdec6881d057581bdf9cc21c3ad426c0283#6cca8cdec6881d057581bdf9cc21c3ad426c0283"
+source = "git+https://github.com/feldera/iceberg-rust?rev=5632df10058c2b092a3210daf8f7dc94adff5981#5632df10058c2b092a3210daf8f7dc94adff5981"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7139,7 +7139,7 @@ dependencies = [
 [[package]]
 name = "iceberg-storage-opendal"
 version = "0.10.1"
-source = "git+https://github.com/feldera/iceberg-rust?rev=6cca8cdec6881d057581bdf9cc21c3ad426c0283#6cca8cdec6881d057581bdf9cc21c3ad426c0283"
+source = "git+https://github.com/feldera/iceberg-rust?rev=5632df10058c2b092a3210daf8f7dc94adff5981#5632df10058c2b092a3210daf8f7dc94adff5981"
 dependencies = [
  "anyhow",
  "async-trait",
