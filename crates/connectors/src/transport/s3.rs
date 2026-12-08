@@ -569,7 +569,7 @@ impl S3InputReader {
                                 let mut retry_counter = 0;
                                 // Max backoff duration is 20 seconds.
                                 let backoff = |count: u32| {
-                                    Duration::from_millis((100 * 2_u64.pow(count)).max(20000))
+                                    Duration::from_millis((100 * 2_u64.pow(count)).min(20000))
                                 };
 
                                 loop {
