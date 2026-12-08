@@ -86,7 +86,7 @@ each connector shows its own reference in errors and health descriptions.
 | Connector or format | Credential fields replaced in diagnostics | Stays visible |
 |---|---|---|
 | Kafka | SASL password, TLS private key and key passwords, OAuth client secret and JWT assertion private key/passphrase; also fault-tolerance consumer/producer options | |
-| Postgres and Redis | the credentials of a connection string: a URL with userinfo or a query as a whole, and the `password` and `sslpassword` values of a libpq keyword string; Postgres inline TLS client key | a connection string without credentials |
+| Postgres and Redis | the credentials of a connection string: a URL with userinfo or a query as a whole, and the `password` and `sslpassword` values of a libpq keyword string; Postgres and Redis inline TLS client key | a connection string without credentials |
 | S3 and DynamoDB | AWS secret access key and credential-bearing endpoint URLs | |
 | Delta Lake | Known object-store secret keys, session/bearer tokens, SAS tokens, client secrets, service-account keys, customer encryption keys, and Unity catalog access tokens and client secrets, including supported aliases | |
 | Iceberg | Catalog credentials/tokens, authentication headers, and known FileIO credential keys | |

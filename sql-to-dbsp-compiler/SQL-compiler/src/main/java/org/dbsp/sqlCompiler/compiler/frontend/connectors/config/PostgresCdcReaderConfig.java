@@ -21,7 +21,7 @@ public class PostgresCdcReaderConfig implements IValidateConfig {
 
     @Nullable @JsonProperty("run_source_migrations") public Boolean runSourceMigrations = null;
 
-    // TLS fields (inlined from PostgresTlsConfig)
+    // TLS fields (inlined from TlsConfig)
     @Nullable @JsonProperty("ssl_ca_pem")                    public String sslCaPem = null;
     @Nullable @JsonProperty("ssl_ca_location")               public String sslCaLocation = null;
     @Nullable @JsonProperty("ssl_client_pem")                public String sslClientPem = null;

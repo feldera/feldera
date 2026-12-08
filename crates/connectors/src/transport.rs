@@ -270,6 +270,7 @@ pub fn output_transport_config_to_endpoint(
         #[cfg(feature = "with-redis")]
         TransportConfig::RedisOutput(config) => Ok(Some(Box::new(RedisOutputEndpoint::new(
             config,
+            endpoint_name,
             redactor.clone(),
         )?))),
         #[cfg(feature = "with-s2")]
@@ -460,6 +461,7 @@ mod tests {
                 json!({"connection_string": format!("redis://localhost/?protocol={protocol}")}),
             )
             .unwrap(),
+            "redis_out",
             endpoint_redactor(protocol, reference),
         )
         .err()

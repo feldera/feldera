@@ -5249,51 +5249,6 @@ export type PostgresReaderConfig = {
 }
 
 /**
- * TLS/SSL configuration for PostgreSQL connectors.
- */
-export type PostgresTlsConfig = {
-  /**
-   * Path to a file containing a sequence of CA certificates in PEM format.
-   */
-  ssl_ca_location?: string | null
-  /**
-   * A sequence of CA certificates in PEM format.
-   */
-  ssl_ca_pem?: string | null
-  /**
-   * The path to the certificate chain file.
-   * The file must contain a sequence of PEM-formatted certificates,
-   * the first being the leaf certificate, and the remainder forming
-   * the chain of certificates up to and including the trusted root certificate.
-   */
-  ssl_certificate_chain_location?: string | null
-  /**
-   * The client certificate key in PEM format.
-   */
-  ssl_client_key?: string | null
-  /**
-   * Path to the client certificate key.
-   */
-  ssl_client_key_location?: string | null
-  /**
-   * Path to the client certificate.
-   */
-  ssl_client_location?: string | null
-  /**
-   * The client certificate in PEM format.
-   */
-  ssl_client_pem?: string | null
-  /**
-   * True to enable hostname verification when using TLS. True by default.
-   *
-   * When false, the certificate chain is still verified against the
-   * trusted CA; only the requirement that the server name appears in the
-   * certificate is lifted.
-   */
-  verify_hostname?: boolean | null
-}
-
-/**
  * PostgreSQL write mode.
  *
  * Determines how the PostgreSQL output connector writes data to the target table.
@@ -5770,7 +5725,47 @@ export type PubSubInputConfig = {
  */
 export type RedisOutputConfig = {
   /**
-   * The URL format: `redis://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
+   * Path to a file containing a sequence of CA certificates in PEM format.
+   */
+  ssl_ca_location?: string | null
+  /**
+   * A sequence of CA certificates in PEM format.
+   */
+  ssl_ca_pem?: string | null
+  /**
+   * The path to the certificate chain file.
+   * The file must contain a sequence of PEM-formatted certificates,
+   * the first being the leaf certificate, and the remainder forming
+   * the chain of certificates up to and including the trusted root certificate.
+   */
+  ssl_certificate_chain_location?: string | null
+  /**
+   * The client certificate key in PEM format.
+   */
+  ssl_client_key?: string | null
+  /**
+   * Path to the client certificate key.
+   */
+  ssl_client_key_location?: string | null
+  /**
+   * Path to the client certificate.
+   */
+  ssl_client_location?: string | null
+  /**
+   * The client certificate in PEM format.
+   */
+  ssl_client_pem?: string | null
+  /**
+   * True to enable hostname verification when using TLS. True by default.
+   *
+   * When false, the certificate chain is still verified against the
+   * trusted CA; only the requirement that the server name appears in the
+   * certificate is lifted.
+   */
+  verify_hostname?: boolean | null
+} & {
+  /**
+   * The URL format: `redis[s]://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
    * This is parsed by the [redis](https://docs.rs/redis/latest/redis/#connection-parameters) crate.
    */
   connection_string: string
@@ -7382,6 +7377,53 @@ export type Tls = {
    * are not signed by a public CA.
    */
   root_certificates_file?: string
+}
+
+/**
+ * TLS/SSL configuration of the Postgres and Redis connectors.
+ *
+ * Each connector page in the documentation says which options it supports.
+ */
+export type TlsConfig = {
+  /**
+   * Path to a file containing a sequence of CA certificates in PEM format.
+   */
+  ssl_ca_location?: string | null
+  /**
+   * A sequence of CA certificates in PEM format.
+   */
+  ssl_ca_pem?: string | null
+  /**
+   * The path to the certificate chain file.
+   * The file must contain a sequence of PEM-formatted certificates,
+   * the first being the leaf certificate, and the remainder forming
+   * the chain of certificates up to and including the trusted root certificate.
+   */
+  ssl_certificate_chain_location?: string | null
+  /**
+   * The client certificate key in PEM format.
+   */
+  ssl_client_key?: string | null
+  /**
+   * Path to the client certificate key.
+   */
+  ssl_client_key_location?: string | null
+  /**
+   * Path to the client certificate.
+   */
+  ssl_client_location?: string | null
+  /**
+   * The client certificate in PEM format.
+   */
+  ssl_client_pem?: string | null
+  /**
+   * True to enable hostname verification when using TLS. True by default.
+   *
+   * When false, the certificate chain is still verified against the
+   * trusted CA; only the requirement that the server name appears in the
+   * certificate is lifted.
+   */
+  verify_hostname?: boolean | null
 }
 
 /**

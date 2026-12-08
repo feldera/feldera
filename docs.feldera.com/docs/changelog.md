@@ -39,6 +39,11 @@ Source edition can be found on github.
   connector now writes one Kafka transaction for each step that has output,
   which can increase the transaction and message rate.
 
+- Connectors: the Redis output connector supports TLS.  Use the `rediss://`
+  scheme in `connection_string`.  The TLS options of the Postgres connectors,
+  such as `ssl_ca_pem` and `ssl_client_key`, set a private CA and a client
+  certificate.  See [TLS](/connectors/sinks/redis#tls).
+
 - Deprecation (SQL): `NULL` map keys are deprecated.  A `MAP` constructor
   such as `MAP[k, v]`, or a `MAP(sub-query)`, still creates a map with a
   `NULL` key when the key is `NULL`, but the pipeline now logs an error

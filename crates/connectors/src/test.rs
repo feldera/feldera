@@ -41,6 +41,7 @@ pub mod render;
 pub mod rows;
 mod service;
 pub mod suites;
+pub mod tls;
 
 pub use feldera_macros::engine_test;
 pub use harness::{CaseFn, CaseLock, EngineCase, run_suites};

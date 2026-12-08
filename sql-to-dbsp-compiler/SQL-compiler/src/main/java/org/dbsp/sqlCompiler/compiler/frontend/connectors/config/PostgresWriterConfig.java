@@ -31,7 +31,7 @@ public class PostgresWriterConfig implements IValidateConfig {
     @JsonProperty("cdc_ts_column")
     public String cdcTsColumn = DEFAULT_CDC_TS_COLUMN;
 
-    // TLS fields (inlined from PostgresTlsConfig)
+    // TLS fields (inlined from TlsConfig)
     @Nullable @JsonProperty("ssl_ca_pem")                    public String sslCaPem = null;
     @Nullable @JsonProperty("ssl_ca_location")               public String sslCaLocation = null;
     @Nullable @JsonProperty("ssl_client_pem")                public String sslClientPem = null;
