@@ -1,7 +1,32 @@
 use super::tls::TlsConfig;
 use crate::secret::Secret;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+use crate::{
+    duration::{ConfigDuration, LegacyUnit},
+    duration_setting,
+};
+
+duration_setting!(duration_timeout, "timeout", LegacyUnit::Secs);
+
+/// Default time limit for each network operation of the Redis output connector.
+pub const DEFAULT_REDIS_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(60);
+
+/// Ten retries wait about two minutes in total (0s, 0.5s, 1s, ... up to 32s):
+/// long enough for a Redis restart or failover, short enough that a server
+/// that stays down does not stop the pipeline for long. Set `max_retries` to
+/// `null` for no limit.
+fn default_max_retries() -> Option<u32> {
+    Some(10)
+}
+
+// The default as the OpenAPI schema shows it.
+fn default_timeout() -> String {
+    DEFAULT_REDIS_TIMEOUT.to_string()
+}
 
 /// Redis output connector configuration.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
@@ -22,6 +47,54 @@ pub struct RedisOutputConfig {
     #[serde(flatten)]
     #[schema(inline)]
     pub tls: TlsConfig,
+
+    /// Maximum number of retries of a batch after its first attempt.
+    ///
+    /// The connector writes each batch as one Redis transaction (`MULTI`/`EXEC`)
+    /// on one long-lived connection. When an attempt fails because of a network
+    /// error, a timeout, or a temporary server state such as `LOADING`, the
+    /// connector opens a new connection and writes the batch again. The first
+    /// retry starts immediately. Each subsequent retry waits longer than the
+    /// previous one: 0.5s, then 1s, 2s, and so on, up to 32s.
+    ///
+    /// A retry is safe: a batch only sets and deletes keys, so to write it again
+    /// gives the same result. This is also true when Redis applied the first
+    /// attempt but the reply did not arrive.
+    ///
+    /// `0` permits no retry. `null` retries until the write succeeds or the
+    /// pipeline stops, and the pipeline waits for the connector during that time.
+    /// When the retries are used up, the connector reports an error and the
+    /// batch is lost. An error that a retry cannot fix, such as a command that
+    /// Redis rejects, loses the batch immediately.
+    ///
+    /// The connector reports itself unhealthy when a retry also fails, and
+    /// healthy again when a subsequent batch succeeds. Defaults to `10`.
+    #[serde(default = "default_max_retries")]
+    #[schema(default = default_max_retries)]
+    pub max_retries: Option<u32>,
+
+    /// Time limit for each network operation, for example `60s`.
+    ///
+    /// The connector waits at most this long to connect to Redis, and at most
+    /// this long for each read or write on the connection. Redis replies to a
+    /// batch only after it runs the full transaction, so set a value that is
+    /// longer than your largest batch takes. When the time limit expires, the
+    /// attempt fails and the connector retries it (see `max_retries`).
+    /// Defaults to `60s`.
+    #[serde(
+        default,
+        deserialize_with = "duration_timeout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(value_type = Option<String>, default = default_timeout)]
+    pub timeout: Option<ConfigDuration>,
+}
+
+impl RedisOutputConfig {
+    /// The time limit in effect for each network operation.
+    pub fn timeout(&self) -> Duration {
+        self.timeout.unwrap_or(DEFAULT_REDIS_TIMEOUT).into()
+    }
 }
 
 fn default_separator() -> String {

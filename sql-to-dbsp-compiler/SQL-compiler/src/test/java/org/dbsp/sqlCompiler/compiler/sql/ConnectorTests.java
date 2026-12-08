@@ -1971,6 +1971,45 @@ public class ConnectorTests extends BaseSQLTests {
                 }""");
     }
 
+    @Test
+    public void redisOutputRetryConfig() {
+        cleanViewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_retries": null,
+                    "timeout": "2m"
+                  }
+                }""");
+    }
+
+    @Test
+    public void redisOutputNegativeMaxRetries() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "max_retries": -1
+                  }
+                }""",
+                "\"max_retries\" must be between 0 and 4294967295, or null for no limit; got -1");
+    }
+
+    @Test
+    public void redisOutputMalformedTimeout() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "redis://localhost:6379/0",
+                    "timeout": ""
+                  }
+                }""",
+                "\"timeout\": duration is empty");
+    }
+
     // ---- Clock transport config ----
 
     @Test
