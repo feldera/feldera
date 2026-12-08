@@ -1,16 +1,21 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
+import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainValuesOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinBaseOperator;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.sql.tools.Change;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.SeparateIntegrators;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
@@ -25,6 +30,7 @@ import org.junit.Test;
 import java.io.PrintStream;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 import java.util.function.BiFunction;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
@@ -977,5 +983,199 @@ public class IncrementalRegression2Tests extends SqlIoTest {
                   ARRAY(SELECT u.v FROM T u WHERE u.grp = t.id ORDER BY u.id) AS c
                 FROM T t;""",
                 "Not yet implemented: It looks like the compiler could not decorrelate this query.");
+    }
+
+    /** Counts the binary joins and collects the star joins of a circuit */
+    static class CountJoins extends CircuitVisitor {
+        int binaryJoins = 0;
+        final List<DBSPStarJoinBaseOperator> starJoins = new ArrayList<>();
+
+        CountJoins(DBSPCompiler compiler) {
+            super(compiler);
+        }
+
+        @Override
+        public void postorder(DBSPJoinBaseOperator join) {
+            this.binaryJoins++;
+        }
+
+        @Override
+        public void postorder(DBSPStarJoinBaseOperator join) {
+            this.starJoins.add(join);
+        }
+    }
+
+    @Test
+    public void latestVersionStarJoin() {
+        // The latest version of each uid, joined on uid with aggregates of the same table
+        var ccs = this.getCCS("""
+                CREATE TABLE t(uid BIGINT, version BIGINT, add_version BIGINT, moment BIGINT, deleted BIGINT, x INT);
+                CREATE VIEW latest AS
+                SELECT s.uid, s.version, s.x, c.created
+                FROM (SELECT t.*, ROW_NUMBER() OVER (PARTITION BY uid ORDER BY moment DESC, version DESC) AS rn
+                      FROM t WHERE version IS NOT NULL) AS s
+                JOIN (SELECT uid, MIN(CASE WHEN version = add_version THEN moment END) AS created
+                      FROM t WHERE version IS NOT NULL
+                      GROUP BY uid HAVING NOT BOOL_OR(deleted IS NOT NULL AND version = deleted)) AS c
+                ON s.uid = c.uid
+                WHERE s.rn = 1;""");
+        // Validated on Postgres
+        ccs.step("""
+                INSERT INTO t VALUES (1, 1, 1, 10, NULL, 100), (1, 2, 1, 20, NULL, 101), (2, 1, 1, 5, NULL, 200),
+                  (2, 2, 1, 5, NULL, 201), (3, 1, 1, 1, NULL, 300), (3, 2, 1, 2, 2, 301), (NULL, 1, 1, 1, NULL, 400),
+                  (4, NULL, 1, 9, NULL, 500), (4, 1, NULL, 3, NULL, 501);""", """
+                 uid | version | x   | created | weight
+                -----------------------------------------
+                 1   | 2       | 101 | 10      | 1
+                 2   | 2       | 201 | 5       | 1
+                 4   | 1       | 501 |NULL     | 1""");
+        ccs.step("INSERT INTO t VALUES (1, 3, 1, 30, NULL, 102);", """
+                 uid | version | x   | created | weight
+                -----------------------------------------
+                 1   | 2       | 101 | 10      | -1
+                 1   | 3       | 102 | 10      | 1""");
+        ccs.step("REMOVE FROM t VALUES (3, 2, 1, 2, 2, 301);", """
+                 uid | version | x   | created | weight
+                -----------------------------------------
+                 3   | 1       | 300 | 1       | 1""");
+        ccs.step("INSERT INTO t VALUES (2, 3, 1, 6, 3, 202);", """
+                 uid | version | x   | created | weight
+                -----------------------------------------
+                 2   | 2       | 201 | 5       | -1""");
+        // One star join reads the output integrals of the TopK and of the aggregates
+        CountJoins joins = new CountJoins(ccs.compiler);
+        ccs.visit(joins);
+        Assert.assertEquals(0, joins.binaryJoins);
+        Assert.assertEquals(1, joins.starJoins.size());
+        for (OutputPort input: joins.starJoins.get(0).inputs)
+            Assert.assertTrue(SeparateIntegrators.hasPostIntegrator(input.simpleNode()));
+    }
+
+    @Test
+    public void filterBetweenJoins() {
+        // Table a has two rows with key 1, so the filter, which reads both inputs of the inner join,
+        // stays between the joins
+        var ccs = this.getCCS("""
+                CREATE TABLE a(k INT, x INT, ua INT);
+                CREATE TABLE b(k INT, y INT, ub INT);
+                CREATE TABLE c(k INT, z INT, uc INT);
+                CREATE VIEW v AS
+                SELECT ab.k, ab.x, ab.y, c.z
+                FROM (SELECT a.k, a.x, b.y FROM a JOIN b ON a.k = b.k WHERE a.x + b.y > 10) AS ab
+                JOIN c ON ab.k = c.k;""");
+        // Validated on Postgres
+        ccs.step("""
+                INSERT INTO a VALUES (1, 5, 0), (1, 9, 0), (2, 3, 0), (NULL, 20, 0), (3, 10, 0);
+                INSERT INTO b VALUES (1, 6, 0), (2, 4, 0), (NULL, 1, 0), (3, 1, 0);
+                INSERT INTO c VALUES (1, 100, 0), (2, 200, 0), (NULL, 300, 0), (3, 300, 0);""", """
+                 k | x  | y | z   | weight
+                ----------------------------
+                 1 | 5  | 6 | 100 | 1
+                 1 | 9  | 6 | 100 | 1
+                 3 | 10 | 1 | 300 | 1""");
+        ccs.step("INSERT INTO b VALUES (2, 8, 0);", """
+                 k | x | y | z   | weight
+                --------------------------
+                 2 | 3 | 8 | 200 | 1""");
+        ccs.step("REMOVE FROM c VALUES (1, 100, 0);", """
+                 k | x | y | z   | weight
+                --------------------------
+                 1 | 5 | 6 | 100 | -1
+                 1 | 9 | 6 | 100 | -1""");
+        CountJoins joins = new CountJoins(ccs.compiler);
+        ccs.visit(joins);
+        Assert.assertEquals(2, joins.binaryJoins);
+        Assert.assertEquals(0, joins.starJoins.size());
+    }
+
+    @Test
+    public void filtersBeforeAndAfterRootJoin() {
+        // The join key is the primary key of the tables, so the filter of ab moves after the star join.  The
+        // filter of v reads two inputs of the root join; one filter-map star join checks both
+        var ccs = this.getCCS("""
+                CREATE TABLE a(k INT NOT NULL PRIMARY KEY, x INT, ua INT);
+                CREATE TABLE b(k INT NOT NULL PRIMARY KEY, y INT, ub INT);
+                CREATE TABLE c(k INT NOT NULL PRIMARY KEY, z INT, uc INT);
+                CREATE VIEW v AS
+                SELECT ab.k, ab.x, ab.y, c.z
+                FROM (SELECT a.k, a.x, b.y FROM a JOIN b ON a.k = b.k WHERE a.x + b.y > 10) AS ab
+                JOIN c ON ab.k = c.k
+                WHERE ab.y = c.z OR c.z = 0;""");
+        // Validated on Postgres
+        ccs.step("""
+                INSERT INTO a VALUES (1, 5, 0), (2, 3, 0), (3, 10, 0);
+                INSERT INTO b VALUES (1, 6, 0), (2, 4, 0), (3, 1, 0);
+                INSERT INTO c VALUES (1, 6, 0), (2, 0, 0), (3, 300, 0);""", """
+                 k | x | y | z | weight
+                ------------------------
+                 1 | 5 | 6 | 6 | 1""");
+        ccs.step("""
+                INSERT INTO a VALUES (4, 20, 0);
+                INSERT INTO b VALUES (4, 1, 0);
+                INSERT INTO c VALUES (4, 0, 0);""", """
+                 k | x  | y | z | weight
+                -------------------------
+                 4 | 20 | 1 | 0 | 1""");
+        CountJoins joins = new CountJoins(ccs.compiler);
+        ccs.visit(joins);
+        Assert.assertEquals(0, joins.binaryJoins);
+        Assert.assertEquals(1, joins.starJoins.size());
+        // Each input keeps only the column that v reads
+        for (OutputPort input: joins.starJoins.get(0).inputs)
+            Assert.assertEquals(1, input.getOutputIndexedZSetType().elementType.to(DBSPTypeTuple.class).size());
+        // The operations that read the output of the star join
+        List<String> readers = new ArrayList<>();
+        ccs.visit(new CircuitVisitor(ccs.compiler) {
+            @Override
+            public void postorder(DBSPSimpleOperator operator) {
+                for (OutputPort input: operator.inputs)
+                    if (input.node().is(DBSPStarJoinBaseOperator.class))
+                        readers.add(operator.operation);
+            }
+        });
+        Assert.assertFalse(readers.toString(), readers.contains("filter") || readers.contains("flat_map"));
+    }
+
+    @Test
+    public void filterBetweenJoinsSharedIndex() {
+        // CreateStarJoins runs after the view operator of ab is removed and the indexes are narrowed.
+        // View w reads another column of a with the same key, so the star join of v reads a shared index.
+        // The join key is the primary key of the tables, so the filter of ab moves after the star join.
+        var ccs = this.getCCS("""
+                CREATE TABLE a(k INT NOT NULL PRIMARY KEY, x INT, y INT);
+                CREATE TABLE b(k INT NOT NULL PRIMARY KEY, y INT);
+                CREATE TABLE c(k INT NOT NULL PRIMARY KEY, z INT);
+                CREATE TABLE d(k INT, q INT);
+                CREATE LOCAL VIEW ab AS SELECT a.k, a.x, b.y FROM a JOIN b ON a.k = b.k WHERE a.x + b.y > 10;
+                CREATE VIEW v AS SELECT ab.k, ab.x, ab.y, c.z FROM ab JOIN c ON ab.k = c.k;
+                CREATE VIEW w AS SELECT a.y, d.q FROM a JOIN d ON a.k = d.k;""");
+        CountJoins joins = new CountJoins(ccs.compiler);
+        ccs.visit(joins);
+        Assert.assertEquals(1, joins.starJoins.size());
+        Assert.assertEquals(3, joins.starJoins.get(0).inputs.size());
+    }
+
+    @Test
+    public void joinOnAggregateValue() {
+        // The join key of the aggregate side is a value of the aggregate
+        var ccs = this.getCCS("""
+                CREATE TABLE t(k INT, v INT);
+                CREATE TABLE u(s INT, w INT);
+                CREATE VIEW sums AS
+                SELECT a.k, a.s, u.w FROM (SELECT k, SUM(v) AS s FROM t GROUP BY k) AS a JOIN u ON a.s = u.s;""");
+        // Validated on Postgres
+        ccs.step("""
+                INSERT INTO t VALUES (1, 2), (1, 3), (2, 10), (NULL, 5);
+                INSERT INTO u VALUES (5, 50), (10, 100), (NULL, 0);""", """
+                 k   | s  | w   | weight
+                --------------------------
+                 1   | 5  | 50  | 1
+                 2   | 10 | 100 | 1
+                NULL | 5  | 50  | 1""");
+        ccs.step("INSERT INTO t VALUES (2, -5);", """
+                 k | s  | w   | weight
+                ------------------------
+                 2 | 10 | 100 | -1
+                 2 | 5  | 50  | 1""");
     }
 }

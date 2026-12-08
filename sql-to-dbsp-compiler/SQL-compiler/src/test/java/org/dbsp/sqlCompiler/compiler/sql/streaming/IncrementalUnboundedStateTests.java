@@ -1035,25 +1035,20 @@ public class IncrementalUnboundedStateTests extends StreamingTestBase {
     public void sessionKeepsItsInput() {
         // SESSION is built on a LAG partitioned by the session key and ordered by ts, an
         // aggregate of the bounds of each session, and a join.  The waterline of ts bounds the
-        // state of the LAG, but the aggregate and the join keep every row; the warnings point at
-        // the SESSION call
+        // state of the LAG and of the aggregate, but the star join of the rows with the bounds
+        // keeps every row; the warning points at the SESSION call
         this.assertUnboundedStateWarnings("""
                 CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, k INT);
                 CREATE VIEW V AS SELECT * FROM
                 TABLE(SESSION(TABLE T, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));""",
                 """
                 (no input file): Unbounded state
-                (no input file):3:7: warning: Unbounded state: The state of an aggregate in the code implementing view 'v' may grow without bound
+                (no input file):3:7: warning: Unbounded state: The state of a JOIN in the code implementing view 'v' may grow without bound
                     2|CREATE VIEW V AS SELECT * FROM
                     3|TABLE(SESSION(TABLE T, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));
                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
                 Silence these warnings with SET FELDERA_IGNORE_WARNING_UNBOUNDED_STATE = ON
                 See https://docs.feldera.com/sql/streaming#unbounded-state-warnings
-                (no input file): Unbounded state
-                (no input file):3:7: warning: Unbounded state: The state of a JOIN in the code implementing view 'v' may grow without bound
-                    2|CREATE VIEW V AS SELECT * FROM
-                    3|TABLE(SESSION(TABLE T, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));
-                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
                 """);
     }
 

@@ -1,25 +1,36 @@
 package org.dbsp.sqlCompiler.compiler.visitors.outer;
 
 import org.dbsp.sqlCompiler.circuit.OutputPort;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPDifferentiateOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinIndexOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.frontend.ExpressionCompiler;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.EquivalenceContext;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.Expensive;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing.ShareOutputIntegrators;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.KeyAnalysis;
+import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
-import org.dbsp.sqlCompiler.ir.expression.NoExpression;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.dbsp.util.Linq;
-import org.dbsp.util.Maybe;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -30,125 +41,256 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** Recognize patterns of trees of joins that can be converted into a single @{link DBSPStarJoinOperator}
- * (or {@link DBSPStarJoinIndexOperator}).
- * This pass runs before incrementalization, so it looks for {@link DBSPStreamJoinOperator} and other
- * non-incremental operators.
+/** Replaces a tree of joins on the same key by one {@link DBSPStarJoinOperator}, or by one
+ * {@link DBSPStarJoinIndexOperator} when the root join produces an indexed Z-set.  The pass runs after
+ * incrementalization: it replaces {@link DBSPJoinOperator} and {@link DBSPJoinIndexOperator}, which
+ * read and produce changes, as star joins do.
  *
- * <p>What makes this pass more complicated is the reverse engineering of the keys.  In a star
- * join all keys are obtained from the input collections, but in a tree of joins the keys for
- * the lower joins are produced from fields of the inner collections.  These keys must be translated
- * into accesses to the input collections of the tree -- if possible.  If not possible, this tree of
- * joins cannot be implemented as a {@link DBSPStarJoinOperator}. */
+ * <p>Example: a, b and c are indexed by the same key k.
+ * <pre>
+ * ab = join(a, b)       |k, va, vb| Tup3::new(*k, (*va).x, (*vb).y)
+ * f  = filter(ab)       |r| (*r).1 + (*r).2 > 10
+ * i  = map_index(f)     |r| ((*r).0, Tup2::new((*r).1, (*r).2))
+ * v  = join(i, c)       |k, vi, vc| Tup3::new((*vi).0, (*vi).1, (*vc).z)
+ * </pre>
+ * becomes
+ * <pre>
+ * v  = inner_star_join_flatmap(a, b, c)
+ *        row:     |k, va, vb, vc| Tup4::new(*k, *va, *vb, *vc)
+ *        filter:  |r| (*r).1.x + (*r).2.y > 10
+ *        map:     |r| Tup3::new((*r).1.x, (*r).2.y, (*r).3.z)
+ * </pre>
+ *
+ * <p>Between a join of the tree and each of its inputs there is a chain of single-consumer maps, index
+ * maps and filters, like f and i above.  The chain starts at another join of the tree, at an operator
+ * that keeps the integral of its output, such as an aggregate, or at an input of the star join.  The
+ * pass evaluates each chain on the key and the values of the star join inputs; the key that the chain
+ * computes must be the key of those inputs, maybe with some fields cast to types that differ only in
+ * nullability.  The filters move after the star join, which becomes a {@link DBSPStarJoinFilterMapOperator};
+ * this needs a root join that produces a Z-set, and inputs for which the join key is a key. */
 public class CreateStarJoins extends Passes {
     public CreateStarJoins(DBSPCompiler compiler) {
         super("CreateStarJoins", compiler);
         Graph g = new Graph(compiler);
         this.add(g);
-        FindJoinTrees fjt = new FindJoinTrees(compiler, g.graphs);
+        KeyAnalysis keys = new KeyAnalysis(compiler);
+        this.add(keys);
+        FindJoinTrees fjt = new FindJoinTrees(compiler, g.graphs, keys);
         this.add(fjt);
         this.add(new ReplaceStarJoins(compiler, fjt.joinTrees));
     }
 
+    /** Fresh variables for the parameters of a star join that reads {@code inputs}, which all have the same
+     * key type: a reference to a key, then a reference to a value of each input */
+    static DBSPVariablePath[] freshStarJoinVariables(List<OutputPort> inputs) {
+        DBSPVariablePath[] result = new DBSPVariablePath[inputs.size() + 1];
+        result[0] = inputs.get(0).getOutputIndexedZSetType().keyType.ref().var();
+        for (int i = 0; i < inputs.size(); i++)
+            result[i + 1] = inputs.get(i).getOutputIndexedZSetType().elementType.ref().var();
+        return result;
+    }
+
     /**
-     * Represents a JoinTree that can be synthesized as a StarJoin.
-     * The requirement is for all keys to have the same type.
+     * An abstract representation of the result computed by a star join over {@code inputs}: for each choice
+     * of one element (k, vi) of each input i, all with the same key k, that satisfies {@code filter}, the
+     * collection holds {@code function(k, v1, ..., vn)}.
      *
-     * @param root     Join operator at the root.
-     * @param realRoot Real operator in tree which is the root; can be {@link DBSPMapIndexOperator} after a join.
-     * @param closure  Closure that can be used for the StarJoin equivalent to this tree.
-     * @param inputs   Inputs to the star join operator.
-     * @param left     Left subtree, if any.
-     * @param right    Right subtree, if any.
+     * @param inputs   Star join inputs; all have the same key type K, and input i has values of type Vi.
+     * @param function {@code |k: &K, v1: &V1, ..., vn: &Vn| -> E}: the element of the collection, a row of a
+     *                 Z-set or a pair (key, value) of an indexed Z-set.
+     * @param filter   {@code |k: &K, v1: &V1, ..., vn: &Vn| -> bool}: true for the choices that produce an
+     *                 element; null if it is always true.
+     * @param tree     The join tree whose output the collection reads; null if it reads no join tree.
      */
-    record JoinTree(DBSPJoinBaseOperator root, DBSPSimpleOperator realRoot,
-                    DBSPClosureExpression closure, List<OutputPort> inputs,
-                    @Nullable JoinTree left, @Nullable JoinTree right) {
+    record StarJoinResult(List<OutputPort> inputs, DBSPClosureExpression function,
+                          @Nullable DBSPClosureExpression filter, @Nullable JoinTree tree) {
+        StarJoinResult {
+            Utilities.enforce(function.parameters.length == inputs.size() + 1);
+        }
+
+        /** The result of a star join over the single input {@code input}: the elements of {@code input},
+         * unchanged */
+        static StarJoinResult ofInput(OutputPort input) {
+            DBSPVariablePath[] params = freshStarJoinVariables(List.of(input));
+            DBSPClosureExpression function = new DBSPRawTupleExpression(params[0].deref(), params[1].deref())
+                    .closure(params);
+            return new StarJoinResult(List.of(input), function, null, null);
+        }
+
+        DBSPType keyType() {
+            return this.inputs.get(0).getOutputIndexedZSetType().keyType;
+        }
+
+        /** The closure that applies {@code function} to the fields of a value of type {@code rowType} */
+        private static DBSPClosureExpression onFields(
+                DBSPCompiler compiler, DBSPClosureExpression function, DBSPType rowType) {
+            DBSPVariablePath var = rowType.ref().var();
+            DBSPExpression[] fields = new DBSPExpression[function.parameters.length];
+            for (int i = 0; i < fields.length; i++)
+                fields[i] = var.deref().field(i).borrow();
+            return function.call(fields).reduce(compiler).closure(var);
+        }
+
+        /** The operator that computes this result, with output type {@code outputType}.  The operator reads
+         * {@code inputs}, which replace the inputs of this result in the circuit that contains the operator. */
+        DBSPSimpleOperator build(
+                DBSPCompiler compiler, CalciteRelNode node, DBSPType outputType, List<OutputPort> inputs) {
+            if (this.filter != null) {
+                Utilities.enforce(outputType.is(DBSPTypeZSet.class));
+                // The star join computes the row (key, value of each input); the filter and the map read the row
+                DBSPVariablePath[] params = freshStarJoinVariables(this.inputs);
+                DBSPClosureExpression row = new DBSPTupleExpression(
+                        Linq.map(params, p -> p.deref().applyCloneIfNeeded(), DBSPExpression.class))
+                        .closure(params);
+                DBSPClosureExpression filter = onFields(compiler, this.filter, row.getResultType());
+                DBSPClosureExpression map = onFields(compiler, this.function, row.getResultType());
+                return new DBSPStarJoinFilterMapOperator(node, outputType, row, filter, map, inputs);
+            }
+            if (outputType.is(DBSPTypeIndexedZSet.class))
+                return new DBSPStarJoinIndexOperator(node, outputType, this.function, inputs);
+            return new DBSPStarJoinOperator(node, outputType, this.function, inputs);
+        }
+    }
+
+    /**
+     * A tree of joins that a star join can compute.
+     *
+     * @param root   Join operator at the root.
+     * @param result The output of the root, as the result of a star join over the inputs of the tree.
+     */
+    record JoinTree(DBSPJoinBaseOperator root, StarJoinResult result) {
         JoinTree {
-            Utilities.enforce(closure.parameters.length == inputs.size() + 1);
+            // A tree with a filter becomes a filter-map star join, which produces a Z-set
+            Utilities.enforce(result.filter == null || root.is(DBSPJoinOperator.class));
         }
 
         @Override
         public String toString() {
-            return "realRoot=" + this.realRoot + ", inputs=" + this.inputs;
+            return "root=" + this.root + ", inputs=" + this.result.inputs;
         }
 
         int size() {
-            return this.inputs.size() - 1;
+            return this.result.inputs.size() - 1;
         }
 
-        /** Create a new JoinTree
-         *
-         * @param root       Root join for this tree
-         * @param realRoot   Real operator at the root; can be a {@link DBSPMapIndexOperator} after a join.
-         * @param leftChild  Left child tree; may be null.
-         * @param rightChild Right child tree.
-         * @return           The new JoinTree created, with the closure synthesized for a star join.
-         */
+        /** Create the JoinTree of {@code root}, whose inputs are computed by {@code left} and {@code right} */
         static JoinTree create(
-                DBSPCompiler compiler,
-                DBSPJoinBaseOperator root,
-                DBSPSimpleOperator realRoot,
-                @Nullable JoinTree leftChild,
-                @Nullable JoinTree rightChild) {
-            final List<OutputPort> newInputs = new ArrayList<>();
-            final DBSPExpression left, right;
-            DBSPVariablePath key = root.getKeyType().ref().var();
-            List<DBSPVariablePath> vars = new ArrayList<>();
-            vars.add(key);
+                DBSPCompiler compiler, DBSPJoinBaseOperator root, StarJoinResult left, StarJoinResult right) {
+            Utilities.enforce(left.keyType().sameType(right.keyType()));
+            List<OutputPort> inputs = new ArrayList<>(left.inputs);
+            inputs.addAll(right.inputs);
+            DBSPVariablePath[] params = freshStarJoinVariables(inputs);
+            // Each collection reads the key and the values of its own inputs
+            DBSPExpression[] leftArgs = new DBSPExpression[left.inputs.size() + 1];
+            System.arraycopy(params, 0, leftArgs, 0, leftArgs.length);
+            DBSPExpression[] rightArgs = new DBSPExpression[right.inputs.size() + 1];
+            rightArgs[0] = params[0];
+            System.arraycopy(params, leftArgs.length, rightArgs, 1, right.inputs.size());
 
-            if (leftChild != null) {
-                newInputs.addAll(leftChild.inputs);
-                List<DBSPVariablePath> leftVars = Linq.map(leftChild.inputs,
-                        i -> i.getOutputIndexedZSetType().elementType.ref().var());
-                vars.addAll(leftVars);
+            DBSPExpression leftElement = left.function.call(leftArgs).reduce(compiler);
+            DBSPExpression rightElement = right.function.call(rightArgs).reduce(compiler);
+            // Both collections compute the same join key from the key of the inputs
+            DBSPExpression output = root.getClosureFunction().call(
+                    leftElement.field(0).borrow(), leftElement.field(1).borrow(), rightElement.field(1).borrow());
+            DBSPClosureExpression closure = output.reduce(compiler).closure(params);
 
-                leftVars.add(0, key);
-                left = leftChild.closure()
-                        .call(Linq.map(leftVars, v -> v.to(DBSPExpression.class)))
-                        .field(1)
-                        .borrow()
-                        .reduce(compiler);
-            } else {
-                newInputs.add(root.left());
-                DBSPVariablePath var = root.left().getOutputIndexedZSetType().elementType.ref().var();
-                vars.add(var);
-                left = var;
-            }
-            if (rightChild != null) {
-                newInputs.addAll(rightChild.inputs);
-                List<DBSPVariablePath> rightVars = Linq.map(rightChild.inputs,
-                        i -> i.getOutputIndexedZSetType().elementType.ref().var());
-                vars.addAll(rightVars);
+            List<DBSPExpression> predicates = new ArrayList<>();
+            if (left.filter != null)
+                predicates.add(left.filter.call(leftArgs).reduce(compiler));
+            if (right.filter != null)
+                predicates.add(right.filter.call(rightArgs).reduce(compiler));
+            DBSPClosureExpression filter = predicates.isEmpty() ? null :
+                    ExpressionCompiler.conjunction(predicates).closure(params);
+            return new JoinTree(root, new StarJoinResult(inputs, closure, filter, null));
+        }
+    }
 
-                rightVars.add(0, key);
-                right = rightChild.closure()
-                        .call(Linq.map(rightVars, v -> v.to(DBSPExpression.class)))
-                        .field(1)
-                        .borrow()
-                        .reduce(compiler);
-            } else {
-                newInputs.add(root.right());
-                DBSPVariablePath var = root.right().getOutputIndexedZSetType().elementType.ref().var();
-                vars.add(var);
-                right = var;
-            }
-
-            DBSPVariablePath[] params = vars.toArray(DBSPVariablePath[]::new);
-            DBSPClosureExpression closure = root.getClosureFunction().call(key, left, right).closure(params);
-            return new JoinTree(root, realRoot, closure, newInputs, leftChild, rightChild);
+    /**
+     * Single-consumer filters, cheap maps and index maps that compute a join input from {@code top}.
+     *
+     * @param top       Output that the first operator reads; the join input when there are no operators.
+     * @param operators The operators, in order from {@code top} to the join input.
+     */
+    record Chain(OutputPort top, List<DBSPSimpleOperator> operators) {
+        /** True if {@code operator} can be an operator of a chain: a filter, or a map or index map
+         * whose function is cheap */
+        static boolean isLink(DBSPCompiler compiler, DBSPSimpleOperator operator) {
+            if (operator.is(DBSPFilterOperator.class))
+                return true;
+            // Each use of a field computed by a map repeats its expression
+            return (operator.is(DBSPMapOperator.class) || operator.is(DBSPMapIndexOperator.class)) &&
+                    !Expensive.isExpensive(compiler, operator.getFunction());
         }
 
-        DBSPType getKeyType() {
-            return this.root.getKeyType();
+        /** The longest chain that computes {@code input} */
+        static Chain ending(DBSPCompiler compiler, CircuitGraph graph, OutputPort input) {
+            List<DBSPSimpleOperator> operators = new ArrayList<>();
+            OutputPort port = input;
+            while (port.isSimpleNode() && graph.getFanout(port.node()) == 1 && isLink(compiler, port.simpleNode())) {
+                operators.add(0, port.simpleNode());
+                port = port.simpleNode().inputs.get(0);
+            }
+            return new Chain(port, operators);
+        }
+
+        /** True if {@code key} is the key that {@code params[0]} refers to, with some fields cast
+         * to types that differ only in nullability.  The key may read all {@code params}. */
+        private static boolean isKeyUpToNullability(DBSPExpression key, DBSPVariablePath[] params) {
+            DBSPVariablePath var = params[0];
+            if (EquivalenceContext.equiv(key.closure(params), var.deref().applyCloneIfNeeded().closure(params)))
+                return true;
+            DBSPTupleExpression tuple = key.as(DBSPTupleExpression.class);
+            DBSPTypeTuple keyType = var.getType().deref().as(DBSPTypeTuple.class);
+            if (tuple == null || keyType == null || tuple.getType().mayBeNull || tuple.size() != keyType.size())
+                return false;
+            for (int i = 0; i < tuple.size(); i++) {
+                DBSPExpression field = tuple.get(i);
+                // Such a cast returns its source, or fails when the source is NULL
+                while (field.is(DBSPCastExpression.class)) {
+                    DBSPCastExpression cast = field.to(DBSPCastExpression.class);
+                    if (cast.safe != DBSPCastExpression.CastType.SqlUnsafe ||
+                            !cast.getType().sameTypeIgnoringNullability(cast.source.getType()))
+                        return false;
+                    field = cast.source;
+                }
+                DBSPExpression keyField = var.deref().field(i).applyCloneIfNeeded();
+                if (!EquivalenceContext.equiv(field.closure(params), keyField.closure(params)))
+                    return false;
+            }
+            return true;
+        }
+
+        /** The result of a star join over the inputs of {@code start} that computes {@code start} followed by
+         * this chain: its function applies the maps of the chain after the function of {@code start}, and its
+         * filter also checks the filters of the chain.  Null if no star join over these inputs can compute it. */
+        @Nullable
+        StarJoinResult tryApplyAfter(DBSPCompiler compiler, StarJoinResult start) {
+            DBSPVariablePath[] params = freshStarJoinVariables(start.inputs);
+            DBSPExpression element = start.function.call(params).reduce(compiler);
+            List<DBSPExpression> predicates = new ArrayList<>();
+            if (start.filter != null)
+                predicates.add(start.filter.call(params).reduce(compiler));
+            for (DBSPSimpleOperator operator: this.operators) {
+                DBSPExpression result = operator.getClosureFunction().callOnElement(element).reduce(compiler);
+                if (operator.is(DBSPFilterOperator.class))
+                    predicates.add(result);
+                else
+                    element = result;
+            }
+            DBSPExpression key = element.field(0).reduce(compiler);
+            if (!isKeyUpToNullability(key, params))
+                return null;
+            DBSPExpression value = element.field(1).reduce(compiler);
+            DBSPClosureExpression function = new DBSPRawTupleExpression(key, value).closure(params);
+            DBSPClosureExpression filter = predicates.isEmpty() ? null :
+                    ExpressionCompiler.conjunction(predicates).closure(params);
+            return new StarJoinResult(start.inputs, function, filter, start.tree);
         }
     }
 
     static class JoinTrees {
-        /** For each operator that corresponds to a join tree, the largest join tree rooted there.
-         * The key can be a {@link DBSPMapIndexOperator}, a {@link DBSPStreamJoinOperator} or
-         * a {@link DBSPStreamJoinIndexOperator}. */
-        final Map<DBSPSimpleOperator, JoinTree> treeByRoot;
+        /** Maps each join operator to the largest join tree rooted there. */
+        final Map<DBSPJoinBaseOperator, JoinTree> treeByRoot;
         /** The set of join operators which have a join tree but are not a child of another join tree */
         final Set<DBSPJoinBaseOperator> maximalJoinRoots;
 
@@ -168,10 +310,12 @@ public class CreateStarJoins extends Passes {
 
     static class FindJoinTrees extends CircuitWithGraphsVisitor {
         final JoinTrees joinTrees;
+        final KeyAnalysis keys;
 
-        public FindJoinTrees(DBSPCompiler compiler, CircuitGraphs graphs) {
+        public FindJoinTrees(DBSPCompiler compiler, CircuitGraphs graphs, KeyAnalysis keys) {
             super(compiler, graphs);
             this.joinTrees = new JoinTrees();
+            this.keys = keys;
         }
 
         @Override
@@ -180,84 +324,81 @@ public class CreateStarJoins extends Passes {
             return VisitDecision.STOP;
         }
 
-        @Nullable
-        JoinTree checkInput(DBSPJoinBaseOperator join, int input) {
-            OutputPort in = join.inputs.get(input);
+        /** Input {@code input} of {@code join}, as the result of a star join */
+        StarJoinResult asStarJoinResult(DBSPJoinBaseOperator join, int input) {
+            OutputPort port = join.inputs.get(input);
+            StarJoinResult direct = StarJoinResult.ofInput(port);
             CircuitGraph graph = this.getGraph();
-            if (graph.getFanout(in.node()) != 1 || !in.isSimpleNode())
-                return null;
+            Chain chain = Chain.ending(this.compiler, graph, port);
+            OutputPort top = chain.top();
+            if (!top.isSimpleNode())
+                return direct;
 
-            JoinTree tree = this.joinTrees.get(in.simpleNode());
-            if (tree == null) {
-                return null;
+            StarJoinResult result = null;
+            JoinTree tree = this.joinTrees.get(top.simpleNode());
+            if (tree != null) {
+                if (graph.getFanout(top.node()) == 1)
+                    result = chain.tryApplyAfter(this.compiler,
+                            new StarJoinResult(tree.result.inputs, tree.result.function, tree.result.filter, tree));
+            } else if (!chain.operators().isEmpty() && ShareOutputIntegrators.sharesOutputIntegrator(top.node())) {
+                // The star join shares the integral that the producer keeps of its output
+                result = chain.tryApplyAfter(this.compiler, StarJoinResult.ofInput(top));
             }
-
-            Utilities.enforce(tree.root.is(DBSPStreamJoinIndexOperator.class));
-            if (!tree.getKeyType().sameType(join.getKeyType()))
-                return null;
-
-            // Check if the key produced by the joinIndex operator is the same as the input key of the join
-            DBSPClosureExpression closure = tree.root.getClosureFunction();
-            DBSPVariablePath var = closure.getResultType().ref().var();
-            DBSPClosureExpression project = var.deref().field(0).closure(var);
-            DBSPClosureExpression keyPart = project.applyAfter(this.compiler, closure, Maybe.YES);
-            // Substitute data fields with some "constants"
-            DBSPVariablePath keyVar = keyPart.parameters[0].getType().var();
-            DBSPExpression leftData = new NoExpression(keyPart.parameters[1].getType());
-            DBSPExpression rightData = new NoExpression(keyPart.parameters[2].getType());
-            DBSPClosureExpression keyToKeyFunction = keyPart
-                    .call(keyVar, leftData, rightData)
-                    .closure(keyVar)
-                    .reduce(this.compiler)
-                    .to(DBSPClosureExpression.class);
-            boolean isIdentity = RemoveIdentityOperators.isIdentityFunction(keyToKeyFunction);
-            if (!isIdentity)
-                return null;
-            return tree;
+            if (result == null)
+                return direct;
+            // A tree with a filter becomes a filter-map star join, which produces a Z-set: its root join
+            // must also produce a Z-set
+            if (result.filter != null && !join.is(DBSPJoinOperator.class))
+                return direct;
+            return result;
         }
 
-        void processStreamJoin(DBSPJoinBaseOperator operator) {
-            JoinTree left = this.checkInput(operator, 0);
-            JoinTree right = this.checkInput(operator, 1);
-            JoinTree tree = JoinTree.create(this.compiler, operator, operator, left, right);
-            if (left != null)
+        /** True if the join key is a key of each input of {@code collections} */
+        boolean joinKeyIsKey(StarJoinResult... collections) {
+            for (StarJoinResult collection: collections)
+                for (OutputPort input: collection.inputs)
+                    if (!this.keys.getKeys(input).hasKeyWithinIndex())
+                        return false;
+            return true;
+        }
+
+        void processJoin(DBSPJoinBaseOperator operator) {
+            StarJoinResult left = this.asStarJoinResult(operator, 0);
+            StarJoinResult right = this.asStarJoinResult(operator, 1);
+            if (!left.keyType().sameType(right.keyType())) {
+                // Keep the collections whose inputs are indexed by the key of the join
+                if (!left.keyType().sameType(operator.getKeyType()))
+                    left = StarJoinResult.ofInput(operator.left());
+                if (!right.keyType().sameType(operator.getKeyType()))
+                    right = StarJoinResult.ofInput(operator.right());
+            }
+            // A filter moves after the star join only if the join key is a key of each input: the star join
+            // then computes at most one combination of rows for a key that the filter rejects
+            if ((left.filter != null || right.filter != null) && !this.joinKeyIsKey(left, right)) {
+                if (left.filter != null)
+                    left = StarJoinResult.ofInput(operator.left());
+                if (right.filter != null)
+                    right = StarJoinResult.ofInput(operator.right());
+            }
+            JoinTree tree = JoinTree.create(this.compiler, operator, left, right);
+            if (left.tree != null)
                 // We have found a bigger tree
-                this.joinTrees.maximalJoinRoots.remove(left.root);
-            if (right != null)
+                this.joinTrees.maximalJoinRoots.remove(left.tree.root);
+            if (right.tree != null)
                 // We have found a bigger tree
-                this.joinTrees.maximalJoinRoots.remove(right.root);
+                this.joinTrees.maximalJoinRoots.remove(right.tree.root);
             this.joinTrees.maximalJoinRoots.add(operator);
             Utilities.putNew(this.joinTrees.treeByRoot, operator, tree);
         }
 
         @Override
-        public void postorder(DBSPStreamJoinIndexOperator operator) {
-            this.processStreamJoin(operator);
+        public void postorder(DBSPJoinIndexOperator operator) {
+            this.processJoin(operator);
         }
 
         @Override
-        public void postorder(DBSPStreamJoinOperator operator) {
-            this.processStreamJoin(operator);
-        }
-
-        @Override
-        public void postorder(DBSPMapIndexOperator operator) {
-            // If the input is a Join which has an attached JoinTree, create a JoinTree for this operator
-            // as if this was a DBSPStreamJoinIndex operator instead of a MapIndex following a StreamJoin.
-            if (operator.input().node().is(DBSPStreamJoinOperator.class)) {
-                DBSPStreamJoinOperator join = operator.input().node().to(DBSPStreamJoinOperator.class);
-                CircuitGraph graph = this.getGraph();
-                if (graph.getFanout(join) == 1) {
-                    JoinTree tree = this.joinTrees.get(join);
-                    if (tree != null) {
-                        var joinIndex = OptimizeProjectionVisitor.mapIndexAfterJoin(this.compiler, join, operator)
-                                .to(DBSPStreamJoinIndexOperator.class);
-                        JoinTree result = JoinTree.create(this.compiler, joinIndex, operator, tree.left, tree.right);
-                        Utilities.putNew(this.joinTrees.treeByRoot, operator, result);
-                    }
-                }
-            }
-            super.postorder(operator);
+        public void postorder(DBSPJoinOperator operator) {
+            this.processJoin(operator);
         }
     }
 
@@ -276,28 +417,18 @@ public class CreateStarJoins extends Passes {
                 return;
             }
 
-            // Star joins consume and produce deltas. The join tree carries whole collections.
-            var node = operator.getRelNode();
-            List<OutputPort> deltas = new ArrayList<>();
-            for (var input: tree.inputs) {
-                var diff = new DBSPDifferentiateOperator(node, this.mapped(input));
-                this.addOperator(diff);
-                deltas.add(diff.outputPort());
-            }
-            var star = operator.is(DBSPStreamJoinIndexOperator.class)
-                    ? new DBSPStarJoinIndexOperator(node, operator.outputType, tree.closure, deltas)
-                    : new DBSPStarJoinOperator(node, operator.outputType, tree.closure, deltas);
-            this.addOperator(star);
-            this.map(operator, new DBSPIntegrateOperator(node, star.outputPort()));
+            List<OutputPort> inputs = Linq.map(tree.result.inputs, this::mapped);
+            this.map(operator,
+                    tree.result.build(this.compiler, operator.getRelNode(), operator.outputType, inputs));
         }
 
         @Override
-        public void postorder(DBSPStreamJoinOperator operator) {
+        public void postorder(DBSPJoinOperator operator) {
             this.replaceJoinTree(operator);
         }
 
         @Override
-        public void postorder(DBSPStreamJoinIndexOperator operator) {
+        public void postorder(DBSPJoinIndexOperator operator) {
             this.replaceJoinTree(operator);
         }
     }
