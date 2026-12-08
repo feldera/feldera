@@ -1124,6 +1124,39 @@ public class VariantTests extends SqlIoTest {
     }
 
     @Test
+    public void testCastNullRowToVariant() {
+        var ccs = this.getCCS("""
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE TABLE DATA(m MAP<VARCHAR, cd>, r cd, a cd ARRAY);
+                CREATE VIEW OUT AS SELECT
+                  TO_JSON(CAST(m AS VARIANT)) AS m,
+                  TO_JSON(CAST(r AS VARIANT)) AS r,
+                  TO_JSON(CAST(a AS VARIANT)) AS a
+                FROM DATA;""").withStringTrim();
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP['k', NULL, 'l', ROW('a', 'on')], NULL, ARRAY[NULL, ROW('b', 'off')])", """
+                 m | r | a
+                -----------
+                 {"k":null,"l":{"kind":"a","status":"on"}}| null| [null,{"kind":"b","status":"off"}]""");
+        // A ROW with NULL fields is not a NULL ROW
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP['k', ROW(NULL, NULL)], ROW(NULL, NULL), ARRAY[ROW(NULL, NULL)])", """
+                 m | r | a
+                -----------
+                 {"k":{"kind":null,"status":null}}| {"kind":null,"status":null}| [{"kind":null,"status":null}]""");
+    }
+
+    @Test
+    public void testCastNullFieldsRowLiteralToVariant() {
+        // The example in docs/sql/json.md; a literal goes through constant folding
+        var ccs = this.getCCS("""
+                CREATE TYPE sx AS (i INT, s VARCHAR, a INT ARRAY);
+                CREATE VIEW V AS SELECT TO_JSON(CAST(sx(NULL, NULL, NULL) AS VARIANT)) AS j;""");
+        ccs.stepWeightOne("", """
+                 j
+                ---
+                 {"a":null,"i":null,"s":null}""");
+    }
+
+    @Test
     public void issue8300() {
         // SAFE_CAST to a nested container keeps a NULL or mismatched inner container as a NULL element.
         // Validated on DuckDB with TRY_CAST.
