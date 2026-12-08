@@ -114,7 +114,7 @@ public class ShareOutputIntegrators extends CircuitCloneVisitor {
     /** True if a join that reads the output of the operator shares the integrator that the
      * operator keeps, instead of integrating that output again.
      * @param operator  Operator producing an indexed collection. */
-    static boolean sharesOutputIntegrator(DBSPOperator operator) {
+    public static boolean sharesOutputIntegrator(DBSPOperator operator) {
         // Unfortunately this does not apply to DBSPSourceMapOperators,
         // since these do not have their output integrators in the right place.
         return operator.is(IHasPostIntegrator.class) &&

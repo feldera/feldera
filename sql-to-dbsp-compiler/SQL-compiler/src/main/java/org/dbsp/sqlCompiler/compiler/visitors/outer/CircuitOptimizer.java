@@ -142,7 +142,6 @@ public class CircuitOptimizer extends Passes {
         this.addWithMultisets(multisets -> new PropagateConstants(compiler, multisets));
         this.add(new PropagateEmptySources(compiler));
         this.add(new MergeSums(compiler));
-        this.add(new Conditional(compiler, new CreateStarJoins(compiler), () -> !this.compiler.metadata.noStarJoins()));
         this.add(new OptimizeWithGraph(compiler, g -> new RemoveNoops(compiler, g)));
         AnalyzedSet<DBSPOperator> operatorsAnalyzed = new AnalyzedSet<>();
         this.add(new OptimizeWithGraph(compiler,
@@ -181,6 +180,8 @@ public class CircuitOptimizer extends Passes {
         this.add(new OptimizeWithGraph(compiler, g -> new PullFilterVisitor(compiler, g)));
         this.add(new OptimizeWithGraph(compiler,
                 g -> new OptimizeProjections(compiler, true, g, operatorsAnalyzed)));
+        // A star join replaces joins that read and produce changes
+        this.add(new Conditional(compiler, new CreateStarJoins(compiler), () -> !this.compiler.metadata.noStarJoins()));
         this.add(new ShareIndexes(compiler));
         // Windows share an input only if the operators computing it are shared.  For the filters
         // that ImplementNow generates this happens once the projections above them have been

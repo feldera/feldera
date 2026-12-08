@@ -7,6 +7,7 @@ import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitTransform;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing.ShareIndexes;
 import org.dbsp.sqlCompiler.ir.type.CollectionShape;
 import org.dbsp.sqlCompiler.ir.type.CollectionShape.Column;
 import org.junit.Assert;
@@ -18,8 +19,8 @@ import java.util.List;
 import java.util.Objects;
 
 /** Tests for {@link NonNullColumns}.  Each test compiles a program with the analysis hooked into the
- * optimizer before {@link LeftJoinChains}, and lists the columns of view v that never hold NULL,
- * whether by type or by the analysis. */
+ * optimizer before {@link LeftJoinChains}, or before {@link ShareIndexes} in an incremental compilation,
+ * and lists the columns of view v that never hold NULL, whether by type or by the analysis. */
 public class NonNullColumnsTests extends SqlIoTest {
     static final String TABLES = """
             CREATE TABLE m(a INT NOT NULL, b INT, c INT);
@@ -62,14 +63,18 @@ public class NonNullColumnsTests extends SqlIoTest {
         }
     }
 
-    private void assertNonNull(String view, String expected) {
-        DBSPCompiler compiler = this.testCompiler();
+    private static void assertNonNull(
+            DBSPCompiler compiler, Class<? extends CircuitTransform> anchor, String view, String expected) {
         Analyzed analyzed = new Analyzed(compiler);
-        compiler.optimizerHook = optimizer -> optimizer.insertBefore(LeftJoinChains.class, analyzed);
+        compiler.optimizerHook = optimizer -> optimizer.insertBefore(anchor, analyzed);
         compiler.submitStatementsForCompilation(TABLES + view);
         Assert.assertNotNull(compiler.getFinalCircuit(false));
-        Assert.assertNotNull("The optimizer did not reach LeftJoinChains", analyzed.circuit);
+        Assert.assertNotNull("The optimizer did not reach " + anchor.getSimpleName(), analyzed.circuit);
         Assert.assertEquals(expected, analyzed.viewNonNull());
+    }
+
+    private void assertNonNull(String view, String expected) {
+        assertNonNull(this.testCompiler(), LeftJoinChains.class, view, expected);
     }
 
     @Test
@@ -103,10 +108,12 @@ public class NonNullColumnsTests extends SqlIoTest {
     }
 
     /** The two joins on the same non-null key form a star join, which gets the facts of the values
-     * of its inputs: the filter on m.b runs before the joins. */
+     * of its inputs: the filter on m.b runs before the joins.  Star joins replace incremental joins. */
     @Test
     public void starJoinValues() {
-        this.assertNonNull("""
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.options.languageOptions.incrementalize = true;
+        assertNonNull(compiler, ShareIndexes.class, """
                 CREATE VIEW v AS SELECT m.a, m.b, o.c FROM m JOIN m AS o ON m.a = o.a JOIN m AS r ON o.a = r.a
                 WHERE m.b IS NOT NULL;""",
                 "[0, 1]");

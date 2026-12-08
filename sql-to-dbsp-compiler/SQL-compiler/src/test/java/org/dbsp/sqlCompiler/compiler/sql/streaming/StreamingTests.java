@@ -518,9 +518,9 @@ public class StreamingTests extends StreamingTestBase {
 
             @Override
             public void endVisit() {
-                // 3 for the inputs of the DISTINCTs, 3 for the outputs of the aggregates, which
-                // the joins share, and 1 for the output of the first join
-                Assert.assertEquals(7, this.integrate_trace);
+                // 3 for the inputs of the DISTINCTs and 3 for the outputs of the aggregates,
+                // which the star join reads
+                Assert.assertEquals(6, this.integrate_trace);
             }
         };
         ccs.visit(visitor);

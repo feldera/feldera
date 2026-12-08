@@ -36,8 +36,7 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.util.IIndentStream;
 import org.dbsp.util.Utilities;
 
-/** A special case of a PathExpression in Rust which refers to a variable by name.
- * More convenient that using always Paths. */
+/** A reference to a declaration by its name, e.g., to a closure parameter or a let variable. */
 public final class DBSPVariablePath extends DBSPExpression {
     public final String variable;
     static long crtId = 0;
