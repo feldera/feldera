@@ -14994,7 +14994,7 @@
         "allOf": [
           {
             "type": "object",
-            "description": "TLS/SSL configuration for PostgreSQL connectors.",
+            "description": "TLS/SSL configuration of the Postgres and Redis connectors.\n\nEach connector page in the documentation says which options it supports.",
             "properties": {
               "ssl_ca_location": {
                 "type": "string",
@@ -15078,7 +15078,7 @@
         "allOf": [
           {
             "type": "object",
-            "description": "TLS/SSL configuration for PostgreSQL connectors.",
+            "description": "TLS/SSL configuration of the Postgres and Redis connectors.\n\nEach connector page in the documentation says which options it supports.",
             "properties": {
               "ssl_ca_location": {
                 "type": "string",
@@ -15142,52 +15142,6 @@
         ],
         "description": "Postgres input connector configuration."
       },
-      "PostgresTlsConfig": {
-        "type": "object",
-        "description": "TLS/SSL configuration for PostgreSQL connectors.",
-        "properties": {
-          "ssl_ca_location": {
-            "type": "string",
-            "description": "Path to a file containing a sequence of CA certificates in PEM format.",
-            "nullable": true
-          },
-          "ssl_ca_pem": {
-            "type": "string",
-            "description": "A sequence of CA certificates in PEM format.",
-            "nullable": true
-          },
-          "ssl_certificate_chain_location": {
-            "type": "string",
-            "description": "The path to the certificate chain file.\nThe file must contain a sequence of PEM-formatted certificates,\nthe first being the leaf certificate, and the remainder forming\nthe chain of certificates up to and including the trusted root certificate.",
-            "nullable": true
-          },
-          "ssl_client_key": {
-            "type": "string",
-            "description": "The client certificate key in PEM format.",
-            "nullable": true
-          },
-          "ssl_client_key_location": {
-            "type": "string",
-            "description": "Path to the client certificate key.",
-            "nullable": true
-          },
-          "ssl_client_location": {
-            "type": "string",
-            "description": "Path to the client certificate.",
-            "nullable": true
-          },
-          "ssl_client_pem": {
-            "type": "string",
-            "description": "The client certificate in PEM format.",
-            "nullable": true
-          },
-          "verify_hostname": {
-            "type": "boolean",
-            "description": "True to enable hostname verification when using TLS. True by default.\n\nWhen false, the certificate chain is still verified against the\ntrusted CA; only the requirement that the server name appears in the\ncertificate is lifted.",
-            "nullable": true
-          }
-        }
-      },
       "PostgresWriteMode": {
         "type": "string",
         "description": "PostgreSQL write mode.\n\nDetermines how the PostgreSQL output connector writes data to the target table.",
@@ -15200,7 +15154,7 @@
         "allOf": [
           {
             "type": "object",
-            "description": "TLS/SSL configuration for PostgreSQL connectors.",
+            "description": "TLS/SSL configuration of the Postgres and Redis connectors.\n\nEach connector page in the documentation says which options it supports.",
             "properties": {
               "ssl_ca_location": {
                 "type": "string",
@@ -15746,21 +15700,71 @@
         }
       },
       "RedisOutputConfig": {
-        "type": "object",
-        "description": "Redis output connector configuration.",
-        "required": [
-          "connection_string"
-        ],
-        "properties": {
-          "connection_string": {
-            "type": "string",
-            "description": "The URL format: `redis://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`\nThis is parsed by the [redis](https://docs.rs/redis/latest/redis/#connection-parameters) crate."
+        "allOf": [
+          {
+            "type": "object",
+            "description": "TLS/SSL configuration of the Postgres and Redis connectors.\n\nEach connector page in the documentation says which options it supports.",
+            "properties": {
+              "ssl_ca_location": {
+                "type": "string",
+                "description": "Path to a file containing a sequence of CA certificates in PEM format.",
+                "nullable": true
+              },
+              "ssl_ca_pem": {
+                "type": "string",
+                "description": "A sequence of CA certificates in PEM format.",
+                "nullable": true
+              },
+              "ssl_certificate_chain_location": {
+                "type": "string",
+                "description": "The path to the certificate chain file.\nThe file must contain a sequence of PEM-formatted certificates,\nthe first being the leaf certificate, and the remainder forming\nthe chain of certificates up to and including the trusted root certificate.",
+                "nullable": true
+              },
+              "ssl_client_key": {
+                "type": "string",
+                "description": "The client certificate key in PEM format.",
+                "nullable": true
+              },
+              "ssl_client_key_location": {
+                "type": "string",
+                "description": "Path to the client certificate key.",
+                "nullable": true
+              },
+              "ssl_client_location": {
+                "type": "string",
+                "description": "Path to the client certificate.",
+                "nullable": true
+              },
+              "ssl_client_pem": {
+                "type": "string",
+                "description": "The client certificate in PEM format.",
+                "nullable": true
+              },
+              "verify_hostname": {
+                "type": "boolean",
+                "description": "True to enable hostname verification when using TLS. True by default.\n\nWhen false, the certificate chain is still verified against the\ntrusted CA; only the requirement that the server name appears in the\ncertificate is lifted.",
+                "nullable": true
+              }
+            }
           },
-          "key_separator": {
-            "type": "string",
-            "description": "Separator used to join multiple components into a single key.\n\":\" by default."
+          {
+            "type": "object",
+            "required": [
+              "connection_string"
+            ],
+            "properties": {
+              "connection_string": {
+                "type": "string",
+                "description": "The URL format: `redis[s]://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`\nThis is parsed by the [redis](https://docs.rs/redis/latest/redis/#connection-parameters) crate."
+              },
+              "key_separator": {
+                "type": "string",
+                "description": "Separator used to join multiple components into a single key.\n\":\" by default."
+              }
+            }
           }
-        }
+        ],
+        "description": "Redis output connector configuration."
       },
       "Rel": {
         "type": "object",
@@ -17665,6 +17669,52 @@
             "type": "string",
             "description": "Path to a PEM file with additional root certificates to trust when\nverifying the server certificate, for servers whose certificates\nare not signed by a public CA.",
             "example": "/path/to/ca.crt"
+          }
+        }
+      },
+      "TlsConfig": {
+        "type": "object",
+        "description": "TLS/SSL configuration of the Postgres and Redis connectors.\n\nEach connector page in the documentation says which options it supports.",
+        "properties": {
+          "ssl_ca_location": {
+            "type": "string",
+            "description": "Path to a file containing a sequence of CA certificates in PEM format.",
+            "nullable": true
+          },
+          "ssl_ca_pem": {
+            "type": "string",
+            "description": "A sequence of CA certificates in PEM format.",
+            "nullable": true
+          },
+          "ssl_certificate_chain_location": {
+            "type": "string",
+            "description": "The path to the certificate chain file.\nThe file must contain a sequence of PEM-formatted certificates,\nthe first being the leaf certificate, and the remainder forming\nthe chain of certificates up to and including the trusted root certificate.",
+            "nullable": true
+          },
+          "ssl_client_key": {
+            "type": "string",
+            "description": "The client certificate key in PEM format.",
+            "nullable": true
+          },
+          "ssl_client_key_location": {
+            "type": "string",
+            "description": "Path to the client certificate key.",
+            "nullable": true
+          },
+          "ssl_client_location": {
+            "type": "string",
+            "description": "Path to the client certificate.",
+            "nullable": true
+          },
+          "ssl_client_pem": {
+            "type": "string",
+            "description": "The client certificate in PEM format.",
+            "nullable": true
+          },
+          "verify_hostname": {
+            "type": "boolean",
+            "description": "True to enable hostname verification when using TLS. True by default.\n\nWhen false, the certificate chain is still verified against the\ntrusted CA; only the requirement that the server name appears in the\ncertificate is lifted.",
+            "nullable": true
           }
         }
       },

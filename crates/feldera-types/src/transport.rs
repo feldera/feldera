@@ -14,6 +14,7 @@ pub mod pubsub;
 pub mod redis;
 pub mod s2;
 pub mod s3;
+pub mod tls;
 pub mod url;
 
 pub(crate) mod object_store;

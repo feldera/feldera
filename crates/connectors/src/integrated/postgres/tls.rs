@@ -1,5 +1,8 @@
+use crate::tls::{
+    parse_certs, parse_private_key, resolve_ca_pem, resolve_chain_pem, resolve_client_cert_pem,
+    resolve_client_key_pem,
+};
 use anyhow::{Context, Result as AnyResult};
-use feldera_types::secret::Secret;
 use feldera_types::transport::postgres::PostgresTlsConfig;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -9,82 +12,6 @@ use rustls::{
 };
 use std::sync::Arc;
 use tokio_postgres_rustls::MakeRustlsConnect;
-
-/// Resolves the configured certificate-authority certificate(s) to PEM text.
-///
-/// `ssl_ca_pem` (inline PEM) takes precedence over `ssl_ca_location` (a path to
-/// a PEM file), which is read from disk. Returns `None` when neither is set,
-/// meaning TLS should be disabled.
-pub(crate) fn resolve_ca_pem(
-    config: &PostgresTlsConfig,
-    endpoint_name: &str,
-) -> AnyResult<Option<String>> {
-    match (&config.ssl_ca_pem, &config.ssl_ca_location) {
-        (Some(pem), Some(_)) => {
-            tracing::warn!(
-                "postgres {endpoint_name}: both `ssl_ca_pem` and `ssl_ca_location` are provided; using `ssl_ca_pem`"
-            );
-            Ok(Some(pem.clone()))
-        }
-        (Some(pem), None) => Ok(Some(pem.clone())),
-        (None, Some(location)) => {
-            let pem = std::fs::read_to_string(location).with_context(|| {
-                format!(
-                    "postgres {endpoint_name}: failed to read CA certificate file at `ssl_ca_location` ('{location}')"
-                )
-            })?;
-            Ok(Some(pem))
-        }
-        (None, None) => Ok(None),
-    }
-}
-
-/// Resolves the client certificate chain, preferring inline PEM over a path.
-fn resolve_client_cert_pem(config: &PostgresTlsConfig) -> AnyResult<Option<String>> {
-    match (&config.ssl_client_pem, &config.ssl_client_location) {
-        (Some(pem), Some(_)) => {
-            tracing::warn!(
-                "postgres: both `ssl_client_pem` and `ssl_client_location` are provided; using `ssl_client_pem`"
-            );
-            Ok(Some(pem.clone()))
-        }
-        (Some(pem), None) => Ok(Some(pem.clone())),
-        (None, Some(location)) => Ok(Some(
-            std::fs::read_to_string(location)
-                .with_context(|| format!("failed to read client certificate at '{location}'"))?,
-        )),
-        (None, None) => Ok(None),
-    }
-}
-
-/// Resolves the client private key, preferring inline PEM over a path.
-fn resolve_client_key_pem(config: &PostgresTlsConfig) -> AnyResult<Option<Secret>> {
-    match (&config.ssl_client_key, &config.ssl_client_key_location) {
-        (Some(key), Some(_)) => {
-            tracing::warn!(
-                "postgres: both `ssl_client_key` and `ssl_client_key_location` are provided; using `ssl_client_key`"
-            );
-            Ok(Some(key.clone()))
-        }
-        (Some(key), None) => Ok(Some(key.clone())),
-        (None, Some(location)) => Ok(Some(
-            std::fs::read_to_string(location)
-                .with_context(|| format!("failed to read client private key at '{location}'"))?
-                .into(),
-        )),
-        (None, None) => Ok(None),
-    }
-}
-
-/// Parses every certificate in `pem`.
-fn parse_certs(pem: &str, what: &str) -> AnyResult<Vec<CertificateDer<'static>>> {
-    let certs: Result<Vec<_>, _> = rustls_pemfile::certs(&mut pem.as_bytes()).collect();
-    let certs = certs.with_context(|| format!("failed to parse {what} as PEM certificates"))?;
-    if certs.is_empty() {
-        anyhow::bail!("{what} contains no certificates");
-    }
-    Ok(certs)
-}
 
 /// Builds a [`MakeRustlsConnect`] from the given TLS configuration.
 ///
@@ -141,20 +68,16 @@ pub(crate) fn make_tls_connector(
     };
 
     // A client certificate needs its key, and the chain file extends it.
-    let config = match (resolve_client_cert_pem(tls)?, resolve_client_key_pem(tls)?) {
+    let config = match (
+        resolve_client_cert_pem(tls, endpoint_name)?,
+        resolve_client_key_pem(tls, endpoint_name)?,
+    ) {
         (Some(cert_pem), Some(key_pem)) => {
             let mut chain = parse_certs(&cert_pem, "client certificate")?;
-            if let Some(location) = &tls.ssl_certificate_chain_location {
-                let chain_pem = std::fs::read_to_string(location)
-                    .with_context(|| format!("failed to read certificate chain at '{location}'"))?;
+            if let Some(chain_pem) = resolve_chain_pem(tls, endpoint_name)? {
                 chain.extend(parse_certs(&chain_pem, "certificate chain")?);
             }
-            // Only the PEM parser reads the secret to build the rustls key.
-            // This call does not format or log it. Parse errors report only a
-            // PEM marker line or a base64 error kind and omit the decoded key bytes.
-            let key = rustls_pemfile::private_key(&mut key_pem.expose_secret().as_bytes())
-                .context("failed to parse client private key as PEM")?
-                .context("client private key PEM contains no key")?;
+            let key = parse_private_key(&key_pem)?;
             builder
                 .with_client_auth_cert(chain, key)
                 .context("failed to configure client certificate authentication")?
@@ -243,72 +166,7 @@ pub(crate) fn make_etl_tls_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_resolve_ca_pem_none_by_default() {
-        assert!(
-            resolve_ca_pem(&PostgresTlsConfig::default(), "test")
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_resolve_ca_pem_inline() {
-        let pem = resolve_ca_pem(
-            &PostgresTlsConfig {
-                ssl_ca_pem: Some("inline-pem".to_string()),
-                ..Default::default()
-            },
-            "test",
-        )
-        .unwrap();
-        assert_eq!(pem.as_deref(), Some("inline-pem"));
-    }
-
-    #[test]
-    fn test_resolve_ca_pem_reads_location() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ca.pem");
-        let contents = "-----BEGIN CERTIFICATE-----\nfromfile\n-----END CERTIFICATE-----";
-        std::fs::write(&path, contents).unwrap();
-
-        let pem = resolve_ca_pem(
-            &PostgresTlsConfig {
-                ssl_ca_location: Some(path.to_string_lossy().into_owned()),
-                ..Default::default()
-            },
-            "test",
-        )
-        .unwrap();
-        assert_eq!(pem.as_deref(), Some(contents));
-    }
-
-    #[test]
-    fn test_resolve_ca_pem_inline_takes_precedence() {
-        let pem = resolve_ca_pem(
-            &PostgresTlsConfig {
-                ssl_ca_pem: Some("inline-pem".to_string()),
-                ssl_ca_location: Some("/does/not/exist.pem".to_string()),
-                ..Default::default()
-            },
-            "test",
-        )
-        .unwrap();
-        assert_eq!(pem.as_deref(), Some("inline-pem"));
-    }
-
-    #[test]
-    fn test_resolve_ca_pem_missing_file_errors() {
-        let result = resolve_ca_pem(
-            &PostgresTlsConfig {
-                ssl_ca_location: Some("/does/not/exist.pem".to_string()),
-                ..Default::default()
-            },
-            "test",
-        );
-        assert!(result.is_err());
-    }
+    use crate::test::tls::TestPki;
 
     #[cfg(feature = "with-postgres-cdc")]
     #[test]
@@ -394,6 +252,131 @@ mod tests {
         let skip = SkipHostnameVerification(inner);
         assert!(verify(&skip, &leaf, "other.example").is_ok());
         assert!(verify(&skip, &leaf, "server.example").is_ok());
+    }
+
+    /// Connects with `tls`, as the Postgres connectors do, to a TLS server
+    /// that requires a client certificate. Returns the length of the client
+    /// certificate chain that the server accepted, or the server's error.
+    async fn client_cert_handshake(
+        tls: &PostgresTlsConfig,
+        server: Arc<rustls::ServerConfig>,
+    ) -> Result<usize, String> {
+        use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || -> Result<usize, String> {
+            let (mut tcp, _) = listener.accept().map_err(|e| e.to_string())?;
+            let mut conn = rustls::ServerConnection::new(server).map_err(|e| e.to_string())?;
+            while conn.is_handshaking() {
+                conn.complete_io(&mut tcp).map_err(|e| e.to_string())?;
+            }
+            Ok(conn.peer_certificates().map_or(0, |chain| chain.len()))
+        });
+
+        let mut connector = make_tls_connector(tls, "test").unwrap().unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let connect =
+            MakeTlsConnect::<tokio::net::TcpStream>::make_tls_connect(&mut connector, "localhost")
+                .unwrap();
+        // In TLS 1.3 the client finishes before the server checks the client
+        // certificate, so the server reports the result. Keep the stream open
+        // until then.
+        let _stream = connect.connect(tcp).await;
+        server.join().unwrap()
+    }
+
+    /// The client certificate, its key, and the chain come from files. An
+    /// intermediate CA signed the certificate, so the server accepts it only
+    /// with the chain.
+    #[tokio::test]
+    async fn test_client_certificate_files_and_chain() {
+        let pki = TestPki::generate();
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, contents: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            Some(path.to_string_lossy().into_owned())
+        };
+        let mut tls = PostgresTlsConfig {
+            ssl_ca_pem: Some(pki.ca_pem.clone()),
+            ssl_client_location: file("client.pem", &pki.chained_client_cert_pem),
+            ssl_client_key_location: file("client.key", &pki.chained_client_key_pem),
+            ssl_certificate_chain_location: file("chain.pem", &pki.intermediate_pem),
+            ..Default::default()
+        };
+        assert_eq!(
+            client_cert_handshake(&tls, pki.server_config(true)).await,
+            Ok(2)
+        );
+
+        tls.ssl_certificate_chain_location = None;
+        assert!(
+            client_cert_handshake(&tls, pki.server_config(true))
+                .await
+                .is_err()
+        );
+    }
+
+    /// Inline values win over files, which the connector then does not read.
+    #[tokio::test]
+    async fn test_client_certificate_inline_wins_over_files() {
+        let pki = TestPki::generate();
+        let tls = PostgresTlsConfig {
+            ssl_ca_pem: Some(pki.ca_pem.clone()),
+            ssl_client_pem: Some(pki.client_cert_pem.clone()),
+            ssl_client_location: Some("/nonexistent/client.pem".to_string()),
+            ssl_client_key: Some(pki.client_key_pem.clone().into()),
+            ssl_client_key_location: Some("/nonexistent/client.key".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            client_cert_handshake(&tls, pki.server_config(true)).await,
+            Ok(1)
+        );
+    }
+
+    /// A client certificate, key, or chain file that cannot be read fails,
+    /// and the error names the option.
+    #[test]
+    fn test_unreadable_client_files_name_the_option() {
+        let pki = TestPki::generate();
+        let missing = || Some("/nonexistent/file.pem".to_string());
+        let inline = PostgresTlsConfig {
+            ssl_ca_pem: Some(pki.ca_pem.clone()),
+            ssl_client_pem: Some(pki.client_cert_pem.clone()),
+            ssl_client_key: Some(pki.client_key_pem.clone().into()),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                PostgresTlsConfig {
+                    ssl_client_pem: None,
+                    ssl_client_location: missing(),
+                    ..inline.clone()
+                },
+                "ssl_client_location",
+            ),
+            (
+                PostgresTlsConfig {
+                    ssl_client_key: None,
+                    ssl_client_key_location: missing(),
+                    ..inline.clone()
+                },
+                "ssl_client_key_location",
+            ),
+            (
+                PostgresTlsConfig {
+                    ssl_certificate_chain_location: missing(),
+                    ..inline.clone()
+                },
+                "ssl_certificate_chain_location",
+            ),
+        ];
+        for (tls, option) in cases {
+            let err = make_tls_connector(&tls, "test").err().unwrap();
+            assert!(format!("{err:#}").contains(option), "{option}: {err:#}");
+        }
     }
 
     /// The chain is still verified: a certificate from an untrusted CA fails

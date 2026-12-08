@@ -515,7 +515,7 @@ It contains the following fields:
         feldera_types::transport::postgres::PostgresCdcMemoryBackpressureConfig,
         feldera_types::transport::postgres::PostgresWriterConfig,
         feldera_types::transport::postgres::PostgresWriteMode,
-        feldera_types::transport::postgres::PostgresTlsConfig,
+        feldera_types::transport::tls::TlsConfig,
         feldera_types::transport::redis::RedisOutputConfig,
         feldera_types::transport::http::Chunk,
         feldera_types::transport::clock::ClockConfig,

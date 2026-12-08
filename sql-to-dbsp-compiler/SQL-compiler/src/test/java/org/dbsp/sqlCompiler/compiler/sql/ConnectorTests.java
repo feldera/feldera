@@ -108,6 +108,18 @@ public class ConnectorTests extends BaseSQLTests {
                 expectedMessages);
     }
 
+    /** Like {@link #viewConnectorTest}, but asserts that the config draws no warning. */
+    private void cleanViewConnectorTest(String connectorBody) {
+        runCleanConnectorTest(
+                "CREATE TABLE T (x INT);\n" +
+                "CREATE VIEW V WITH (\n" +
+                "  'connectors' = '[{\n" +
+                "    \"name\": \"c\",\n" +
+                indent4(connectorBody) + "\n" +
+                "  }]'\n" +
+                ") AS SELECT * FROM T;");
+    }
+
     // ---- Connector structure validation ----
 
     @Test
@@ -1935,6 +1947,26 @@ public class ConnectorTests extends BaseSQLTests {
                   "config": {
                     "connection_string": "redis://localhost:6379/0",
                     "key_separator": "|"
+                  }
+                }""");
+    }
+
+    /** The TLS options, which the Redis connector shares with Postgres, draw no warning. */
+    @Test
+    public void redisOutputTlsConfig() {
+        cleanViewConnectorTest("""
+                "transport": {
+                  "name": "redis_output",
+                  "config": {
+                    "connection_string": "rediss://localhost:6380/0",
+                    "ssl_ca_pem": "ca",
+                    "ssl_ca_location": null,
+                    "ssl_client_location": "/client.crt",
+                    "ssl_client_pem": null,
+                    "ssl_client_key_location": "/client.key",
+                    "ssl_client_key": null,
+                    "ssl_certificate_chain_location": "/chain.pem",
+                    "verify_hostname": true
                   }
                 }""");
     }

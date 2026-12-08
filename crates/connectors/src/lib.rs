@@ -160,6 +160,7 @@ pub mod integrated;
 pub mod postprocess;
 pub mod preprocess;
 pub mod server;
+pub(crate) mod tls;
 pub mod transport;
 pub(crate) mod util;
 

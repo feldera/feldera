@@ -76,6 +76,7 @@ testing = [
     "dep:feldera-macros",
     "dep:libtest-mimic",
     "dep:wiremock",
+    "dep:rcgen",
 ]
 with-s2 = ["s2-sdk"]
 # Run delta table tests against an S3 bucket.  Requires S3 authentication key
@@ -180,6 +181,8 @@ parquet-variant-compute = { workspace = true, optional = true }
 parquet-variant-json = { workspace = true, optional = true }
 mockall = { workspace = true, optional = true }
 wiremock = { workspace = true, optional = true }
+# Certificates for the TLS cases of the Redis suite.
+rcgen = { workspace = true, optional = true }
 actix-test = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 postgres-types = { version = "0.2.9", features = ["derive"], optional = true }
@@ -249,7 +252,7 @@ tokio-postgres = { workspace = true, features = [
     "with-chrono-0_4",
 ] }
 num-bigint = { workspace = true }
-redis = { workspace = true, features = ["r2d2"], optional = true }
+redis = { workspace = true, features = ["r2d2", "tls-rustls"], optional = true }
 r2d2 = { workspace = true, optional = true }
 async-channel = { workspace = true }
 threadpool = { workspace = true }

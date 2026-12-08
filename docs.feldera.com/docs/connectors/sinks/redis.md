@@ -17,19 +17,83 @@ You must ensure that the selected columns form a **unique key**. Using a non-uni
 
 * `connection_string` - Redis connection string.
   The connection string follows the following format:
-  `redis://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
+  `redis[s]://[<username>][:<password>@]<hostname>[:port][/[<db>][?protocol=<protocol>]]`
   This is parsed by the `redis` crate
   (See docs: [Connection Parameters](https://docs.rs/redis/latest/redis/#connection-parameters)).
+  Use the `rediss` scheme to connect with TLS. See [TLS](#tls).
 
 ### Optional Transport Parameters
 * `key_separator` - Separator used to join multiple components into a single key.
   `:` by default.
+* TLS parameters. See [TLS](#tls).
 
 ### Format parameters
 
 > Currently, only the `json` format is supported.
 
 * `key_fields` - A **list** of columns used to form the `key` used in Redis.
+
+## TLS
+
+To connect with TLS, use the `rediss` scheme in `connection_string`, for
+example `rediss://cache.example.com:6380/0`. Managed services such as Azure
+Cache for Redis, Amazon ElastiCache, and Google Memorystore use TLS when
+in-transit encryption is on. Azure Cache for Redis uses port 6380 for TLS.
+
+By default, the connector verifies the server certificate against the system
+root certificates. If a private CA signed the server certificate, supply the CA
+certificate. If the server requires client certificates (mTLS), supply a client
+certificate and its key.
+
+| Parameter                 | Description |
+|---------------------------|-------------|
+| `ssl_ca_pem`              | A sequence of CA certificates in PEM format. These certificates replace the system root certificates. |
+| `ssl_ca_location`         | Path to a file with a sequence of CA certificates in PEM format. These certificates replace the system root certificates. |
+| `ssl_client_pem`          | The client certificate chain in PEM format. |
+| `ssl_client_location`     | Path to a file with the client certificate chain in PEM format. |
+| `ssl_client_key`          | The client private key in PEM format. |
+| `ssl_client_key_location` | Path to a file with the client private key in PEM format. |
+| `ssl_certificate_chain_location` | Path to a file with more certificates in PEM format. The connector sends them after the client certificate. |
+
+The [Postgres output connector](/connectors/sinks/postgresql#connecting-with-tls--ssl)
+uses the same parameters. The Redis connector does not support
+`verify_hostname: false`.
+
+Rules:
+
+* The TLS parameters are valid only with the `rediss` scheme.
+* Set at most one of the inline parameter and the `_location` parameter for
+  each item.
+* Set the client certificate and the client key together.
+* `ssl_certificate_chain_location` needs a client certificate.
+* The connector does not support the `#insecure` fragment of the `redis`
+  crate, which turns off the verification of the server certificate. For a
+  server with a self-signed or private CA, supply the CA certificate.
+
+:::note
+The connector reads the system root certificates each time it opens a
+connection, also when `ssl_ca_pem` or `ssl_ca_location` is set. If the system
+certificate store has a file that the connector cannot read or parse, the
+connection fails, and the error points to that file, not to the configured CA.
+:::
+
+Use a [secret reference](/connectors/secret-references) for `ssl_client_key`.
+The connector errors and logs do not show the client key, inline or from a
+secret reference.
+
+Example with a private CA and a client certificate:
+
+```json
+"transport": {
+  "name": "redis_output",
+  "config": {
+    "connection_string": "rediss://10.0.0.5:6378/0",
+    "ssl_ca_pem": "${secret:kubernetes:redis-tls/ca.crt}",
+    "ssl_client_pem": "${secret:kubernetes:redis-tls/tls.crt}",
+    "ssl_client_key": "${secret:kubernetes:redis-tls/tls.key}"
+  }
+}
+```
 
 ## Example
 
