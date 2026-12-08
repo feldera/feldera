@@ -1336,6 +1336,69 @@ where
     }
 }
 
+/// Bitwise operations that merge the partial results of BIT_AND, BIT_OR, and BIT_XOR.
+#[doc(hidden)]
+pub trait BitAggregate {
+    fn bit_and(&self, other: &Self) -> Self;
+    fn bit_or(&self, other: &Self) -> Self;
+    fn bit_xor(&self, other: &Self) -> Self;
+}
+
+#[doc(hidden)]
+impl<T: PrimInt> BitAggregate for T {
+    fn bit_and(&self, other: &Self) -> Self {
+        *self & *other
+    }
+    fn bit_or(&self, other: &Self) -> Self {
+        *self | *other
+    }
+    fn bit_xor(&self, other: &Self) -> Self {
+        *self ^ *other
+    }
+}
+
+#[doc(hidden)]
+impl BitAggregate for ByteArray {
+    fn bit_and(&self, other: &Self) -> Self {
+        self.and(other)
+    }
+    fn bit_or(&self, other: &Self) -> Self {
+        self.or(other)
+    }
+    fn bit_xor(&self, other: &Self) -> Self {
+        self.xor(other)
+    }
+}
+
+/// Declares a semigroup over `Option<T>` that merges with a [`BitAggregate`] operation;
+/// None, the result of no values, is the identity.
+macro_rules! bit_semigroup {
+    ($name: ident, $op: ident) => {
+        #[derive(Clone)]
+        #[doc(hidden)]
+        pub struct $name<T>(PhantomData<T>);
+
+        #[doc(hidden)]
+        impl<T> Semigroup<Option<T>> for $name<T>
+        where
+            T: BitAggregate + Clone,
+        {
+            #[doc(hidden)]
+            fn combine(left: &Option<T>, right: &Option<T>) -> Option<T> {
+                match (left, right) {
+                    (None, _) => right.clone(),
+                    (_, None) => left.clone(),
+                    (Some(x), Some(y)) => Some(x.$op(y)),
+                }
+            }
+        }
+    };
+}
+
+bit_semigroup!(BitAndSemigroup, bit_and);
+bit_semigroup!(BitOrSemigroup, bit_or);
+bit_semigroup!(BitXorSemigroup, bit_xor);
+
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct PairSemigroup<T, R, TS, RS>(PhantomData<(T, R, TS, RS)>);
