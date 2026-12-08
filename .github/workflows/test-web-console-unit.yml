@@ -36,6 +36,11 @@ jobs:
         run: bun run test
         working-directory: js-packages/common-lib
 
+      - name: Run common-ui vitest unit tests
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: bun run test
+        working-directory: js-packages/common-ui
+
       - name: Run vitest unit & component tests
         if: ${{ vars.CI_DRY_RUN != 'true' }}
         run: bun run test-unit

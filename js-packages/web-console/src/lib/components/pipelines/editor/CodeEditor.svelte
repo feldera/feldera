@@ -22,46 +22,7 @@
     delete openFiles[filePath]
   }
 
-  MonacoImports.editor.defineTheme('feldera-light', {
-    base: 'vs',
-    inherit: true,
-    rules: [{ token: 'string.sql', foreground: '#7a3d00' }],
-    colors: {
-      // White, like the panel it sits in, rather than the tinted page behind the panel.
-      'editor.background': '#ffffff',
-      'editor.inactiveSelectionBackground': '#add6ff90', // More visible selection when editor is not focused
-      // Mark the cursor's line with a faint fill instead of Monaco's border above and below it
-      'editor.lineHighlightBackground': '#f5f5f5',
-      'editor.lineHighlightBorder': '#00000000',
-      // Faint scrollbar and minimap sliders that darken on hover, instead of solid grey blocks
-      'scrollbarSlider.background': '#00000014',
-      'scrollbarSlider.hoverBackground': '#00000029',
-      'scrollbarSlider.activeBackground': '#00000038',
-      'minimapSlider.background': '#0000000d',
-      'minimapSlider.hoverBackground': '#0000001a',
-      'minimapSlider.activeBackground': '#00000024',
-      'scrollbar.shadow': '#00000000'
-    }
-  })
-
-  MonacoImports.editor.defineTheme('feldera-dark', {
-    base: 'vs-dark',
-    inherit: true,
-    rules: [{ token: 'string.sql', foreground: '#d9731a' }],
-    colors: {
-      'editor.background': getThemeColor('--body-background-color-dark').format('hex'),
-      'editor.inactiveSelectionBackground': '#264f7890', // More visible selection when editor is not focused
-      'editor.lineHighlightBackground': '#ffffff0a',
-      'editor.lineHighlightBorder': '#00000000',
-      'scrollbarSlider.background': '#ffffff1a',
-      'scrollbarSlider.hoverBackground': '#ffffff2e',
-      'scrollbarSlider.activeBackground': '#ffffff3d',
-      'minimapSlider.background': '#ffffff0f',
-      'minimapSlider.hoverBackground': '#ffffff1c',
-      'minimapSlider.activeBackground': '#ffffff26',
-      'scrollbar.shadow': '#00000000'
-    }
-  })
+  registerFelderaMonaco()
 </script>
 
 <script lang="ts">
@@ -69,7 +30,12 @@
   import { DecoupledStateProxy } from '#lib/compositions/decoupledState.svelte.ts'
   import { useDarkMode } from '#lib/compositions/useDarkMode.svelte.ts'
   import { isMonacoEditorDisabled } from '#lib/functions/monacoEditor.ts'
-  import { getThemeColor, MonacoEditor, setSelections as setEditorSelections } from 'common-ui'
+  import {
+    FELDERA_SQL_LANGUAGE_ID,
+    MonacoEditor,
+    registerFelderaMonaco,
+    setSelections as setEditorSelections
+  } from 'common-ui'
   import * as MonacoImports from 'monaco-editor'
   import { editor, KeyCode, KeyMod } from 'monaco-editor'
   import type { EditorLanguage } from 'monaco-editor/esm/metadata.js'
@@ -105,7 +71,7 @@
     files: {
       name: string
       access: { current: string }
-      language?: EditorLanguage
+      language?: EditorLanguage | typeof FELDERA_SQL_LANGUAGE_ID
       markers?: Record<string, editor.IMarkerData[]>
       behaviorOnConflict?: 'auto-pull' | 'auto-push' | 'promt'
       placeholder?: string

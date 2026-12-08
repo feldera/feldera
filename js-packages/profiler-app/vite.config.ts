@@ -15,11 +15,12 @@ export default defineConfig({
     svg(),
     // Bundle only the Monaco languages and features that the read-only SourceCodeView of
     // profiler-layout uses, and inline the workers so that `viteSingleFile` makes one
-    // self-contained file. SourceCodeView shows TOML with the `graphql` grammar.
-    // The plugin neuters `vs/language/<x>/` dynamic imports for any language not
-    // listed here, so MonacoEditor's optional JSON-schema field costs nothing.
+    // self-contained file. SourceCodeView shows TOML with the `graphql` grammar, and SQL with
+    // the `feldera-sql` tokenizer of common-ui, which Monaco does not load. The plugin replaces
+    // `vs/language/<x>/` dynamic imports for any language not listed here, so MonacoEditor's
+    // optional JSON-schema field costs nothing.
     monaco({
-      languages: ['sql', 'rust', 'graphql'],
+      languages: ['rust', 'graphql'],
       features: ['browser', 'clipboard', 'find', 'wordHighlighter'],
       inlineWorkers: true
     }),

@@ -139,15 +139,15 @@
       // cached measurement at the cost of a small per-render measurement.
       // Proper fix to try once a Windows test machine is available: drop this
       // option and instead `await document.fonts.ready` before
-      // `monaco.editor.create`. (The `loadingdone` handler below already calls
-      // `monaco.editor.remeasureFonts()` after a webfont swap.)
+      // `monaco.editor.create`. The `loadingdone` handler below calls
+      // `monaco.editor.remeasureFonts()` after a webfont swap.
       disableMonospaceOptimizations: true,
       ...options,
       model: null
     })
 
-    // A web font is fetched only when text first uses it, after the editor has
-    // already measured the fallback font. Measure again once the font is in.
+    // The browser fetches a web font when text first uses it, after the editor
+    // measured the fallback font. Measure again when the font has loaded.
     document.fonts.addEventListener('loadingdone', remeasureFonts)
 
     onready(editor)

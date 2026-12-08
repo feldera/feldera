@@ -3,7 +3,7 @@
  * The test drives a real Monaco editor and reads back the text it selected.
  */
 
-import { setSelections } from 'common-ui'
+import { FELDERA_SQL_LANGUAGE_ID, registerFelderaMonaco, setSelections } from 'common-ui'
 import * as monaco from 'monaco-editor'
 import { SourcePositionRange } from 'profiler-lib'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -22,11 +22,12 @@ let editor: monaco.editor.IStandaloneCodeEditor | undefined
 let container: HTMLElement | undefined
 
 const open = () => {
+  registerFelderaMonaco()
   container = document.createElement('div')
   container.style.width = '600px'
   container.style.height = '200px'
   document.body.appendChild(container)
-  editor = monaco.editor.create(container, { value: CODE, language: 'sql' })
+  editor = monaco.editor.create(container, { value: CODE, language: FELDERA_SQL_LANGUAGE_ID })
   return editor
 }
 
