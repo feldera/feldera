@@ -101,7 +101,8 @@ const stubHeaderBuilder = (relationName: string) => () => headerRow(relationName
 const emptyChangeStream = (): ChangeStreamData => ({
   rows: [],
   headers: [],
-  totalSkippedBytes: 0
+  totalSkippedBytes: 0,
+  since: new Date()
 })
 
 describe('parseStream', () => {

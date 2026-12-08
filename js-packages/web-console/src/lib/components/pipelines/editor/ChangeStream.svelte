@@ -8,6 +8,8 @@
     rows: Row[]
     headers: number[]
     totalSkippedBytes: number
+    /** The time when the buffer was last cleared. The rows are the changes after this time. */
+    since: Date
   }
 </script>
 
@@ -28,9 +30,12 @@
 
   let {
     changeStream,
+    live = false,
     onScrollPausedChange
   }: {
     changeStream: ChangeStreamData
+    /** Whether the pipeline is running. The banner then says that live data is arriving. */
+    live?: boolean
     /** Fired whenever scroll-pause toggles: `true` when the user scrolls up off the
      *  bottom, `false` when the view sticks to the bottom again. */
     onScrollPausedChange?: (paused: boolean) => void
@@ -76,9 +81,13 @@
 <div class="relative flex w-full flex-1 flex-col">
   {#if changeStream.totalSkippedBytes}
     <WarningBanner>
-      Receiving changes faster than can be displayed. Skipping some records to keep up, {humanSize(
-        changeStream.totalSkippedBytes
-      )} in total.
+      Changes since {changeStream.since.toLocaleTimeString()}. Receiving changes faster than can be
+      displayed. Skipping some records to keep up, {humanSize(changeStream.totalSkippedBytes)} in total.
+    </WarningBanner>
+  {:else}
+    <WarningBanner variant="info">
+      Changes since {changeStream.since.toLocaleTimeString()}.{live ? ' Receiving live data.' : ''} Some
+      changes can be missing.
     </WarningBanner>
   {/if}
   <List itemSize={28} itemCount={changeStream.rows.length} stickyIndices={changeStream.headers}>
@@ -142,12 +151,12 @@
           <td class="w-20 px-3">
             {#if 'insert' in row}
               <span
-                class="inline-flex h-5 items-center rounded px-1.5 text-xs font-medium {statusToneColors
+                class="inline-flex h-5 items-center rounded px-1.5 font-medium {statusToneColors
                   .jade.chip}">Insert</span
               >
             {:else}
               <span
-                class="inline-flex h-5 items-center rounded px-1.5 text-xs font-medium {statusToneColors
+                class="inline-flex h-5 items-center rounded px-1.5 font-medium {statusToneColors
                   .error.chip}">Delete</span
               >
             {/if}

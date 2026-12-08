@@ -68,6 +68,13 @@
   // Separate getRows as a $state avoids burdening rows array itself with reactivity overhead
   const getChangeStream = new Ref(changeStream)
 
+  const emptyChangeStream = (): ChangeStreamData => ({
+    rows: [],
+    headers: [],
+    totalSkippedBytes: 0,
+    since: new Date()
+  })
+
   const bufferSize = 10000
   // Drop the rows of one relation, and keep the rows of the others
   const dropRelationRows = (tenantName: string, pipelineId: string, relationName: string) => {
@@ -219,7 +226,8 @@
     tenantName: string,
     pipelineId: string
   ) => {
-    changeStream[tenantName][pipelineId] = { rows: [], headers: [], totalSkippedBytes: 0 } // Clear row buffer when starting pipeline again
+    // Show only the changes that arrive after the streams start
+    changeStream[tenantName][pipelineId] = emptyChangeStream()
     const relations = Object.entries(pipelinesRelations[tenantName]?.[pipelineId] ?? {})
       .filter((relation) => relation[1].selected)
       .map((relation) => relation[0])
@@ -301,7 +309,7 @@
     if (!changeStream[tenantName]) {
       changeStream[tenantName] = {}
     }
-    changeStream[tenantName][pipelineId] = { rows: [], headers: [], totalSkippedBytes: 0 }
+    changeStream[tenantName][pipelineId] = emptyChangeStream()
   }
   // Stop the streams of the pipeline and forget its state, its name and its callback
   const forgetPipeline = (tenantName: string, pipelineId: string) => {
@@ -567,8 +575,7 @@
             if (isAnySelected) {
               dropRelationRows(tenantName, pipelineId, relation.relationName)
             } else {
-              changeStream[tenantName][pipelineId].rows = []
-              changeStream[tenantName][pipelineId].headers = []
+              changeStream[tenantName][pipelineId] = emptyChangeStream()
             }
             getChangeStream.current = changeStream
           }
@@ -606,6 +613,7 @@
     {#key `${tenantName}::${pipelineId}`}
       <ChangeStream
         changeStream={getChangeStream.current[tenantName][pipelineId]}
+        live={pipeline.current.status === 'Running'}
         onScrollPausedChange={(paused) => {
           if (paused) {
             pauseSelectedStreams(tenantName, pipelineId)
@@ -616,24 +624,33 @@
       ></ChangeStream>
     {/key}
   {:else if Object.values(pipelinesRelations[tenantName]?.[pipelineId] ?? {}).some((r) => r.selected)}
-    <span class="p-2 text-surface-600-400">
-      The selected tables and views have not emitted any new changes
-    </span>
+    {#if isInteractive}
+      {@render illustratedHint(
+        'No changes yet. Inserts, updates, and deletes will be displayed here as they happen. To see all rows, run the Ad-Hoc Queries.'
+      )}
+    {:else}
+      {@render illustratedHint('The selected tables and views have not emitted any new changes')}
+    {/if}
   {:else}
-    <!-- The viewBox crops the drawing's empty margins, so it and the hint centre as one block. -->
-    <div class="flex h-full flex-1 flex-col items-center justify-center gap-4 p-2 text-center">
-      {#if darkMode.current === 'dark'}
-        <ChangeStreamDark viewBox="30 40 216 104" class="h-[104px] w-[216px] max-w-full"
-        ></ChangeStreamDark>
-      {:else}
-        <ChangeStreamLight viewBox="30 40 216 104" class="h-[104px] w-[216px] max-w-full"
-        ></ChangeStreamLight>
-      {/if}
-      <span class="text-surface-600-400">
-        Select tables and views to see the record updates as they are emitted
-      </span>
-    </div>
+    {@render illustratedHint(
+      'Select tables and views to see the record updates as they are emitted'
+    )}
   {/if}
+{/snippet}
+
+{#snippet illustratedHint(text: string)}
+  <!-- The viewBox crops the empty margins of the drawing, so the drawing and the text centre as
+       one block. -->
+  <div class="flex h-full flex-1 flex-col items-center justify-center gap-4 p-2 text-center">
+    {#if darkMode.current === 'dark'}
+      <ChangeStreamDark viewBox="30 40 216 104" class="h-[104px] w-[216px] max-w-full"
+      ></ChangeStreamDark>
+    {:else}
+      <ChangeStreamLight viewBox="30 40 216 104" class="h-[104px] w-[216px] max-w-full"
+      ></ChangeStreamLight>
+    {/if}
+    <span class="text-surface-800-200">{text}</span>
+  </div>
 {/snippet}
 
 {#if deleted}

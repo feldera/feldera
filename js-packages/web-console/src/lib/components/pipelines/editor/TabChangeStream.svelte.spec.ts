@@ -62,4 +62,22 @@ describe('TabChangeStream.svelte', () => {
     expect(startPaused).toHaveLength(1)
     expect(startPaused).not.toContain(staleStartPaused[0])
   })
+
+  it.each([
+    ['Running', 'No changes yet.'],
+    ['Paused', 'No changes yet.'],
+    ['Suspended', 'The selected tables and views have not emitted any new changes'],
+    ['Stopped', 'The selected tables and views have not emitted any new changes']
+  ])('shows the empty-stream hint of a %s pipeline', async (status, hint) => {
+    const id = `p-changestream-empty-${status}`
+    render(TabChangeStream, { pipeline: pipelineProp(id, id, status) })
+    await page.getByRole('checkbox').first().click()
+    // The test viewport is narrow, so the tab shows the mobile layout
+    await page.getByText('Data stream').click()
+
+    await expect.element(page.getByText(hint)).toBeInTheDocument()
+    // The selections stay in module state after unmount and count toward the HTTP stream limit
+    await page.getByText('Tables and Views', { exact: true }).click()
+    await page.getByRole('checkbox').first().click()
+  })
 })
