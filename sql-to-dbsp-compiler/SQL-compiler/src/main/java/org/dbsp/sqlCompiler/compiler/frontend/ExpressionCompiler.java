@@ -432,6 +432,17 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         }
     }
 
+    /** AND a list of Boolean expressions */
+    public static DBSPExpression conjunction(List<DBSPExpression> operands) {
+        if (operands.size() == 1)
+            return operands.get(0);
+        boolean nullable = false;
+        for (DBSPExpression operand : operands)
+            nullable |= operand.getType().mayBeNull;
+        return makeBinaryExpressions(
+                operands.get(0).getNode(), DBSPTypeBool.create(nullable), DBSPOpcode.AND, operands);
+    }
+
     @SuppressWarnings("unused")
     public static boolean needCommonType(DBSPOpcode opcode, DBSPType result, DBSPType left, DBSPType right) {
         if (opcode == DBSPOpcode.CONCAT) return false;

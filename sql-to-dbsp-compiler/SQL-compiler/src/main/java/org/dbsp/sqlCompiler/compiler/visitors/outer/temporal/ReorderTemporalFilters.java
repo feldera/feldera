@@ -23,7 +23,6 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnaryExpression;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
-import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.util.Logger;
 import org.dbsp.util.Utilities;
 import org.dbsp.util.Maybe;
@@ -75,17 +74,6 @@ public class ReorderTemporalFilters extends Passes {
                 return unary;
         }
         return null;
-    }
-
-    /** AND a list of Boolean expressions */
-    static DBSPExpression conjunction(List<DBSPExpression> operands) {
-        if (operands.size() == 1)
-            return operands.get(0);
-        boolean nullable = false;
-        for (DBSPExpression operand : operands)
-            nullable |= operand.getType().mayBeNull;
-        return ExpressionCompiler.makeBinaryExpressions(
-                operands.get(0).getNode(), DBSPTypeBool.create(nullable), DBSPOpcode.AND, operands);
     }
 
     /**
@@ -187,7 +175,7 @@ public class ReorderTemporalFilters extends Passes {
         if (reordered.equals(all))
             return body;
 
-        DBSPExpression result = conjunction(reordered);
+        DBSPExpression result = ExpressionCompiler.conjunction(reordered);
         if (wrap != null)
             result = new DBSPUnaryExpression(
                     wrap.getNode(), wrap.getType(), DBSPOpcode.WRAP_BOOL, result);
