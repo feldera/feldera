@@ -241,4 +241,57 @@ public class BalanceSetOperationsTests extends SqlIoTest {
                  side | b
                 -----------""");
     }
+
+    /** A long chain in parentheses keeps the grouping of the source, and has the rows of the short chain
+     * with the same grouping.  In this grouping each BIGINT in the parentheses is cast to REAL first,
+     * and 123456789 becomes 123456792.  The program:
+     * <pre>
+     * CREATE TABLE t(b BIGINT, r REAL, d DOUBLE);
+     * CREATE LOCAL VIEW oracle AS SELECT DISTINCT CAST(c AS BIGINT) AS c FROM (
+     *     SELECT d AS c FROM t UNION ALL (SELECT r FROM t UNION ALL SELECT b FROM t)) AS s;
+     * CREATE LOCAL VIEW tested AS SELECT DISTINCT CAST(c AS BIGINT) AS c FROM (
+     *     SELECT d AS c FROM t UNION ALL (SELECT r FROM t
+     *         UNION ALL SELECT b FROM t ...       -- 101 queries
+     *     )) AS s;
+     * CREATE VIEW D AS ...
+     * </pre> */
+    @Test
+    public void testParenthesizedMixedTypes() {
+        String oracle = "SELECT d AS c FROM t UNION ALL (SELECT r FROM t UNION ALL SELECT b FROM t)";
+        String tested = "SELECT d AS c FROM t UNION ALL (SELECT r FROM t UNION ALL " +
+                chain(101, i -> "SELECT b FROM t", "UNION ALL") + ")";
+        var ccs = this.getCCS("CREATE TABLE t(b BIGINT, r REAL, d DOUBLE);\n" + differenceViews(
+                "SELECT DISTINCT CAST(c AS BIGINT) AS c FROM (" + oracle + ") AS s",
+                "SELECT DISTINCT CAST(c AS BIGINT) AS c FROM (" + tested + ") AS s"));
+        ccs.stepWeightOne("INSERT INTO t VALUES(123456789, 0, 0);", """
+                 side | c
+                -----------""");
+    }
+
+    /** A long chain in parentheses that is an operand of another long chain also keeps the grouping
+     * of the source.  The program:
+     * <pre>
+     * CREATE TABLE t(b BIGINT, r REAL, d DOUBLE);
+     * CREATE LOCAL VIEW oracle AS SELECT DISTINCT CAST(c AS BIGINT) AS c FROM (
+     *     SELECT d AS c FROM t UNION ALL (SELECT r FROM t UNION ALL SELECT b FROM t)) AS s;
+     * CREATE LOCAL VIEW tested AS SELECT DISTINCT CAST(c AS BIGINT) AS c FROM (
+     *     SELECT d AS c FROM t
+     *     UNION ALL SELECT d FROM t ...           -- 101 queries
+     *     UNION ALL (SELECT r FROM t
+     *         UNION ALL SELECT b FROM t ...       -- 101 queries
+     *     )) AS s;
+     * CREATE VIEW D AS ...
+     * </pre> */
+    @Test
+    public void testNestedParenthesizedMixedTypes() {
+        String oracle = "SELECT d AS c FROM t UNION ALL (SELECT r FROM t UNION ALL SELECT b FROM t)";
+        String tested = chain(101, i -> i == 0 ? "SELECT d AS c FROM t" : "SELECT d FROM t", "UNION ALL") +
+                " UNION ALL (SELECT r FROM t UNION ALL " + chain(101, i -> "SELECT b FROM t", "UNION ALL") + ")";
+        var ccs = this.getCCS("CREATE TABLE t(b BIGINT, r REAL, d DOUBLE);\n" + differenceViews(
+                "SELECT DISTINCT CAST(c AS BIGINT) AS c FROM (" + oracle + ") AS s",
+                "SELECT DISTINCT CAST(c AS BIGINT) AS c FROM (" + tested + ") AS s"));
+        ccs.stepWeightOne("INSERT INTO t VALUES(123456789, 0, 0);", """
+                 side | c
+                -----------""");
+    }
 }
