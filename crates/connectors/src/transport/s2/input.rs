@@ -1012,13 +1012,12 @@ async fn replay_checkpoint(
                         consumer.parse_errors(errors);
                         if let Some(mut buffer) = buffer {
                             buffer.hash(&mut hasher);
-                            if let Err(e) = buffer.flush() {
-                                consumer.report_diagnostic(
-                                    true,
-                                    ConnectorDiagnostic::from_anyhow(e, redactor),
-                                    None,
-                                );
-                            }
+                            // The caller reports the error as fatal.
+                            buffer.flush().map_err(|e| {
+                                e.context(format!(
+                                    "S2 replay failed to flush record {expected_seq}"
+                                ))
+                            })?;
                         }
                         let amt = BufferSize {
                             records: 1,

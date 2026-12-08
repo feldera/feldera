@@ -539,6 +539,48 @@ async fn replay_partial_transient_resumes_without_duplicates() {
     assert_eq!(inputs[1].stop.limits.count, Some(2));
 }
 
+/// A replayed record that cannot be flushed into the circuit is a fatal error,
+/// and the replay stops there.
+#[tokio::test]
+async fn replay_flush_failure_is_fatal() {
+    let stream = Arc::new(FakeS2Stream::new(vec![FakeAction::Session(Ok(
+        FakeSession::Events(vec![Ok(batch(vec![(0, b"a"), (1, b"b")], None))]),
+    ))]));
+    let (sender, receiver) = unbounded_channel();
+    let consumer = RecordingConsumer::new();
+    consumer.allow_errors();
+    let parser = FailingFlushParser::default();
+    let handle = spawn_worker_with_parser(
+        stream,
+        consumer.clone(),
+        parser.clone(),
+        receiver,
+        S2CheckpointMetadata {
+            seq_num_range: 0..0,
+            position_resolved: false,
+        },
+        S2StartFrom::Beginning,
+    );
+    sender
+        .send(InputReaderCommand::Replay {
+            metadata: serde_json::to_value(S2CheckpointMetadata {
+                seq_num_range: 0..2,
+                position_resolved: true,
+            })
+            .unwrap(),
+            data: RmpValue::Nil,
+        })
+        .unwrap();
+    let error = timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("the replay continued after a failed flush")
+        .unwrap()
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("flush failed"), "{error:#}");
+    assert_eq!(parser.parsed(), 1);
+    assert_eq!(consumer.replayed_count(), 0);
+}
+
 #[tokio::test]
 async fn replay_gap_short_and_read_unwritten_are_fatal() {
     let cases = vec![
@@ -613,7 +655,7 @@ fn spawn_worker(
 fn spawn_worker_with_parser(
     stream: Arc<FakeS2Stream>,
     consumer: RecordingConsumer,
-    parser: RecordingParser,
+    parser: impl Parser + 'static,
     receiver: UnboundedReceiver<InputReaderCommand>,
     metadata: S2CheckpointMetadata,
     start_from: S2StartFrom,
@@ -814,6 +856,56 @@ impl InputConsumer for RecordingConsumer {
     fn completion_watcher(
         &self,
     ) -> Option<tokio::sync::watch::Receiver<feldera_types::coordination::Completion>> {
+        None
+    }
+}
+
+/// A parser that counts the records that it parses and gives each one a buffer
+/// that fails to flush.
+#[derive(Clone, Default)]
+struct FailingFlushParser(Arc<Mutex<usize>>);
+
+impl FailingFlushParser {
+    fn parsed(&self) -> usize {
+        *self.0.lock().unwrap()
+    }
+}
+
+impl Parser for FailingFlushParser {
+    fn parse(
+        &mut self,
+        _data: &[u8],
+        _metadata: Option<ConnectorMetadata>,
+    ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+        *self.0.lock().unwrap() += 1;
+        (Some(Box::new(FailingFlushBuffer)), Vec::new())
+    }
+    fn stage(&self, _buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+        panic!("stage not used")
+    }
+    fn splitter(&self) -> Box<dyn Splitter> {
+        panic!("splitter not used")
+    }
+    fn fork(&self) -> Box<dyn Parser> {
+        Box::new(self.clone())
+    }
+}
+
+/// A buffer of one record that fails to flush.
+struct FailingFlushBuffer;
+
+impl InputBuffer for FailingFlushBuffer {
+    fn flush(&mut self) -> AnyResult<()> {
+        Err(anyhow!("flush failed"))
+    }
+    fn len(&self) -> BufferSize {
+        BufferSize {
+            records: 1,
+            bytes: 1,
+        }
+    }
+    fn hash(&self, _hasher: &mut dyn Hasher) {}
+    fn take_some(&mut self, _n: usize) -> Option<Box<dyn InputBuffer>> {
         None
     }
 }
