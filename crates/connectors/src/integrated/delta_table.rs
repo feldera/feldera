@@ -1,4 +1,5 @@
 mod bounded_upload;
+mod column_mapping;
 mod deletion_vector;
 mod field_id_adapter;
 pub(crate) mod input;
