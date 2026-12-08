@@ -903,6 +903,43 @@ public class WindowTests extends ScottBaseTests {
                 WINDOW w AS (PARTITION BY p ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW);""");
     }
 
+    /** Bitwise aggregates in windows whose frames merge partial results, some of them NULL.
+     * Integer results validated on Postgres */
+    @Test
+    public void bitAggregates() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s (t INT NOT NULL, x INT);
+                CREATE VIEW v AS
+                SELECT t, BIT_AND(x) OVER w AS a, BIT_OR(x) OVER w AS o, BIT_XOR(x) OVER w AS x
+                FROM s
+                WINDOW w AS (ORDER BY t ROWS BETWEEN 2 PRECEDING AND CURRENT ROW);""");
+        ccs.stepWeightOne("INSERT INTO s VALUES (1, NULL), (2, 12), (3, NULL), (4, 10), (5, 6), (6, NULL), (7, 3);", """
+                 t | a  | o  | x
+                -----------------
+                 1 |NULL|NULL|NULL
+                 2 | 12 | 12 | 12
+                 3 | 12 | 12 | 12
+                 4 | 8  | 14 | 6
+                 5 | 2  | 14 | 12
+                 6 | 2  | 14 | 12
+                 7 | 2  | 7  | 5""");
+
+        ccs = this.getCCS("""
+                CREATE TABLE s (t INT NOT NULL, b BINARY(1));
+                CREATE VIEW v AS
+                SELECT t, TO_HEX(BIT_AND(b) OVER w) AS a, TO_HEX(BIT_OR(b) OVER w) AS o,
+                       TO_HEX(BIT_XOR(b) OVER w) AS x
+                FROM s
+                WINDOW w AS (ORDER BY t ROWS BETWEEN 2 PRECEDING AND CURRENT ROW);""").withStringTrim();
+        ccs.stepWeightOne("INSERT INTO s VALUES (1, x'12'), (2, NULL), (3, x'21'), (4, x'30');", """
+                 t | a  | o  | x
+                -----------------
+                 1 | 12 | 12 | 12
+                 2 | 12 | 12 | 12
+                 3 | 00 | 33 | 33
+                 4 | 20 | 31 | 11""");
+    }
+
     /** RANK and DENSE_RANK are 1 for each row when their ORDER BY keys are constant in each partition. */
     @Test
     public void issue7677() {

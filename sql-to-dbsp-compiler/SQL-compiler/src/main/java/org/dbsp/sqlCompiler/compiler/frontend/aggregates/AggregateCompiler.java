@@ -244,6 +244,12 @@ public class AggregateCompiler implements ICompilerComponent {
             case BIT_XOR -> DBSPOpcode.AGG_XOR;
             default -> throw new UnimplementedException("Aggregation function not yet implemented", node);
         };
+        // The semigroup merges partial results with the same operation as the increment
+        String semigroupName = switch (opcode) {
+            case AGG_OR -> "BitOrSemigroup";
+            case AGG_AND -> "BitAndSemigroup";
+            default -> "BitXorSemigroup";
+        };
 
         if (opcode == DBSPOpcode.AGG_XOR) {
             // This function returns if (w % 2 == 0) { 0 } else { aggregateValue }
@@ -255,8 +261,8 @@ public class AggregateCompiler implements ICompilerComponent {
         }
         increment = this.incrementOperation(this.node, opcode,
                 this.nullableResultType, accumulator, aggregatedValue, this.filterArgument());
-        DBSPTypeUser semigroup = new DBSPTypeUser(CalciteObject.EMPTY, SEMIGROUP, "UnimplementedSemigroup",
-                false, accumulator.getType());
+        DBSPTypeUser semigroup = new DBSPTypeUser(CalciteObject.EMPTY, SEMIGROUP, semigroupName,
+                false, accumulator.getType().withMayBeNull(false));
         this.setResult(new NonLinearAggregate(
                 this.node, zero, this.makeRowClosure(increment, accumulator), zero, semigroup));
     }
