@@ -398,6 +398,7 @@ where
         self.dyn_shard_accumulate_integrate_trace_inner(factories, false)
     }
 
+    /// See [`Stream::shard_accumulate_integrate_trace_legacy`].
     #[track_caller]
     pub fn dyn_shard_accumulate_integrate_trace_legacy(
         &self,
