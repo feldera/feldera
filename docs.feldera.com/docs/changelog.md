@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (SQL): a `NULL` value of a user-defined type (`ROW`)
+  converts to a `VARIANT` null when cast to `VARIANT`, also inside an
+  `ARRAY` or a `MAP`.  Before, it converted to an object whose fields are
+  all `null`.  A non-`NULL` value whose fields are `NULL` still converts
+  to that object.
+
 - Enterprise (Kubernetes): with the Helm value `pipeline.binaryCache: s3`, a
   pipeline pod keeps a copy of its binary and program info in `binary-cache/`
   of the pipeline's S3 [checkpoint sync](/pipelines/checkpoint-sync) bucket.
