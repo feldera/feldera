@@ -11,8 +11,10 @@ import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.frontend.ExpressionCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.Expensive;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
@@ -20,10 +22,12 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.NoExpression;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.dbsp.util.Logger;
 import org.dbsp.util.Maybe;
 import org.dbsp.util.Utilities;
 
+import javax.annotation.Nullable;
 import java.util.List;
 
 /**
@@ -32,6 +36,7 @@ import java.util.List;
  * <li>For simple joins attempt to pull the filter on one or both sides of the join
  * <li>Combine a {@link DBSPJoinOperator}, {@link DBSPLeftJoinOperator} or {@link DBSPStarJoinOperator}
  *  followed by a {@link DBSPFilterOperator} into a JoinFilterMap version of the same operator.
+ * <li>Add a {@link DBSPFilterOperator} that follows a JoinFilterMap operator to the filter of that operator.
  * <uil> */
 public class FilterJoinVisitor extends CircuitCloneWithGraphsVisitor {
     public FilterJoinVisitor(DBSPCompiler compiler, CircuitGraphs graphs) {
@@ -142,6 +147,21 @@ public class FilterJoinVisitor extends CircuitCloneWithGraphsVisitor {
         return false;
     }
 
+    /** {@code filter AND (condition \circ map)}, or {@code filter AND condition} when {@code map} is null. */
+    private DBSPClosureExpression andCondition(
+            DBSPClosureExpression filter, @Nullable DBSPClosureExpression map, DBSPClosureExpression condition) {
+        DBSPVariablePath row = filter.parameters[0].getType().var();
+        DBSPExpression output = map == null ? row : map.call(row).borrow();
+        DBSPExpression conjunction = ExpressionCompiler.conjunction(List.of(filter.call(row), condition.call(output)));
+        return conjunction.reduce(this.compiler()).closure(row);
+    }
+
+    /** True if {@code map} is expensive: the filter of a JoinFilterMap operator that checks a condition
+     * on the output repeats the map */
+    private boolean isExpensive(@Nullable DBSPClosureExpression map) {
+        return map != null && Expensive.isExpensive(this.compiler(), map);
+    }
+
     @Override
     public void postorder(DBSPFilterOperator operator) {
         OutputPort source = this.mapped(operator.input());
@@ -184,6 +204,39 @@ public class FilterJoinVisitor extends CircuitCloneWithGraphsVisitor {
                             .copyAnnotations(operator);
             this.map(operator, result);
             return;
+        } else if (source.node().is(DBSPJoinFilterMapOperator.class) && (inputFanout == 1)) {
+            DBSPJoinFilterMapOperator join = source.node().to(DBSPJoinFilterMapOperator.class);
+            if (join.filter != null && !this.isExpensive(join.map)) {
+                DBSPSimpleOperator result =
+                        new DBSPJoinFilterMapOperator(join.getRelNode(), join.getOutputZSetType(), join.getFunction(),
+                                this.andCondition(join.filter, join.map, operator.getClosureFunction()), join.map,
+                                join.left(), join.right(), join.balanced)
+                                .copyAnnotations(join).copyAnnotations(operator);
+                this.map(operator, result);
+                return;
+            }
+        } else if (source.node().is(DBSPLeftJoinFilterMapOperator.class) && (inputFanout == 1)) {
+            DBSPLeftJoinFilterMapOperator join = source.node().to(DBSPLeftJoinFilterMapOperator.class);
+            if (join.filter != null && !this.isExpensive(join.map)) {
+                DBSPSimpleOperator result =
+                        new DBSPLeftJoinFilterMapOperator(join.getRelNode(), join.getOutputZSetType(), join.getFunction(),
+                                this.andCondition(join.filter, join.map, operator.getClosureFunction()), join.map,
+                                join.left(), join.right(), join.balanced)
+                                .copyAnnotations(join).copyAnnotations(operator);
+                this.map(operator, result);
+                return;
+            }
+        } else if (source.node().is(DBSPStarJoinFilterMapOperator.class) && (inputFanout == 1)) {
+            DBSPStarJoinFilterMapOperator join = source.node().to(DBSPStarJoinFilterMapOperator.class);
+            if (join.filter != null && !this.isExpensive(join.map) && join.outputType.is(DBSPTypeZSet.class)) {
+                DBSPSimpleOperator result =
+                        new DBSPStarJoinFilterMapOperator(join.getRelNode(), join.outputType, join.getClosureFunction(),
+                                this.andCondition(join.filter, join.map, operator.getClosureFunction()), join.map,
+                                join.inputs)
+                                .copyAnnotations(join).copyAnnotations(operator);
+                this.map(operator, result);
+                return;
+            }
         }
         super.postorder(operator);
     }
