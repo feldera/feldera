@@ -36,6 +36,7 @@ and [Arrow types](https://docs.rs/arrow/latest/arrow/datatypes/enum.DataType.htm
 | `MAP`                                                           | `Map`                                                                      |
 | `VARIANT`                                                       | `Utf8` (JSON-encoded string, see [VARIANT documentation](/sql/json))       |
 
+The input format reads an `INT96` timestamp, which Spark writes, as `Timestamp(Microsecond, None)`.
 
 ## Output configuration
 

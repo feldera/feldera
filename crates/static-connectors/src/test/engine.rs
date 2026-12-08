@@ -138,6 +138,7 @@ impl StaticTestEngine {
         );
         engine.serve::<TestStruct2>(parquet::relation(), BTreeMap::new());
         engine.serve::<records::ParquetVariant>(parquet::variant_relation(), BTreeMap::new());
+        engine.serve::<records::ParquetInt96>(parquet::int96_relation(), BTreeMap::new());
         engine.serve::<TestStruct2>(arrow_ipc::assorted_relation(), BTreeMap::new());
         engine.serve::<records::EveryType>(arrow_ipc::every_type_relation(), BTreeMap::new());
         engine.serve::<crate::test::TestStructSoftDelete>(

@@ -18,7 +18,7 @@ use feldera_adapterlib::{
 };
 use feldera_types::{
     config::{FormatConfig, InputEndpointConfig},
-    program_schema::{ColumnType, Field, Relation},
+    program_schema::{ColumnType, Field, Relation, SqlIdentifier},
 };
 use parquet::{
     arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder},
@@ -69,6 +69,29 @@ pub fn variant_relation() -> Relation {
             Field::new("id".into(), ColumnType::bigint(false)),
             Field::new("v".into(), ColumnType::variant(true)),
             Field::new("json_v".into(), ColumnType::variant(true)),
+        ],
+        false,
+        BTreeMap::new(),
+    )
+}
+
+/// The columns of `testdata/spark_int96_9999_12_31.parquet`.
+pub fn int96_relation() -> Relation {
+    Relation::new(
+        "parquet_int96".into(),
+        vec![
+            Field::new(
+                SqlIdentifier::new("BIG_DATE", true),
+                ColumnType::timestamp(true),
+            ),
+            Field::new(
+                SqlIdentifier::new("NORMAL_DATE", true),
+                ColumnType::timestamp(true),
+            ),
+            Field::new(
+                SqlIdentifier::new("SOME_VALUE", true),
+                ColumnType::int(true),
+            ),
         ],
         false,
         BTreeMap::new(),
@@ -130,6 +153,44 @@ pub fn input_uncompressed(engine: &dyn ConnectorTestEngine) {
 #[engine_test]
 pub fn input_snappy(engine: &dyn ConnectorTestEngine) {
     check_input(engine, Compression::SNAPPY);
+}
+
+/// Spark's INT96 timestamps read as microseconds, so 9999-12-31 does not wrap to 1816.
+#[engine_test]
+pub fn input_int96_timestamps(engine: &dyn ConnectorTestEngine) {
+    // From delta-rs crates/test/tests/data/table_with_edge_timestamps (Spark, INT96).
+    let path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/spark_int96_9999_12_31.parquet"
+    ));
+    let relation = int96_relation();
+    let pipeline = input_pipeline(
+        engine,
+        &relation,
+        &InputOptions::default(),
+        file_input(path, None),
+    )
+    .unwrap();
+    pipeline.reader.extend();
+    let updates = wait_for_rows(pipeline.collection.as_ref(), 1, || {
+        pipeline.reader.queue(false);
+        let errors = pipeline
+            .parser
+            .state()
+            .parser_result
+            .clone()
+            .unwrap_or_default();
+        assert!(errors.is_empty(), "parse errors: {errors:?}");
+    });
+    let expected = Updates::from_json(
+        published_schema(&relation),
+        &[(
+            1,
+            r#"{"BIG_DATE": "9999-12-31T00:00:00", "NORMAL_DATE": "2022-01-01T00:00:00", "SOME_VALUE": 1}"#,
+        )],
+    )
+    .unwrap();
+    assert_eq!(updates, expected);
 }
 
 /// A deletion can't be written as Parquet; encoding one fails the batch
