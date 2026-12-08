@@ -367,26 +367,28 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         // Similarly STDDEV_POP and STDDEV_SAMP, VAR_POP and VAR_SAMP.
         registerOp(SqlStdOperatorTable.AVG,
                 new ConvertletTable.AvgVarianceConvertlet(SqlKind.AVG));
-        registerOp(SqlStdOperatorTable.STDDEV_POP,
-                new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_POP));
-        registerOp(SqlStdOperatorTable.STDDEV_SAMP,
-                new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_SAMP));
-        registerOp(SqlStdOperatorTable.STDDEV,
-                new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_SAMP));
-        registerOp(SqlStdOperatorTable.VAR_POP,
-                new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_POP));
-        registerOp(SqlStdOperatorTable.VAR_SAMP,
-                new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_SAMP));
-        registerOp(SqlStdOperatorTable.VARIANCE,
-                new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_SAMP));
-        registerOp(SqlStdOperatorTable.COVAR_POP,
-                new ConvertletTable.RegrCovarianceConvertlet(SqlKind.COVAR_POP));
-        registerOp(SqlStdOperatorTable.COVAR_SAMP,
-                new ConvertletTable.RegrCovarianceConvertlet(SqlKind.COVAR_SAMP));
-        registerOp(SqlStdOperatorTable.REGR_SXX,
-                new ConvertletTable.RegrCovarianceConvertlet(SqlKind.REGR_SXX));
-        registerOp(SqlStdOperatorTable.REGR_SYY,
-                new ConvertletTable.RegrCovarianceConvertlet(SqlKind.REGR_SYY));
+        // Feldera computes the variance and covariance of FP values without the sums of
+        // products, which cancel catastrophically when the values are large and close.
+        // registerOp(SqlStdOperatorTable.STDDEV_POP,
+        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_POP));
+        // registerOp(SqlStdOperatorTable.STDDEV_SAMP,
+        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_SAMP));
+        // registerOp(SqlStdOperatorTable.STDDEV,
+        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_SAMP));
+        // registerOp(SqlStdOperatorTable.VAR_POP,
+        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_POP));
+        // registerOp(SqlStdOperatorTable.VAR_SAMP,
+        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_SAMP));
+        // registerOp(SqlStdOperatorTable.VARIANCE,
+        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_SAMP));
+        // registerOp(SqlStdOperatorTable.COVAR_POP,
+        //         new ConvertletTable.RegrCovarianceConvertlet(SqlKind.COVAR_POP));
+        // registerOp(SqlStdOperatorTable.COVAR_SAMP,
+        //         new ConvertletTable.RegrCovarianceConvertlet(SqlKind.COVAR_SAMP));
+        // registerOp(SqlStdOperatorTable.REGR_SXX,
+        //         new ConvertletTable.RegrCovarianceConvertlet(SqlKind.REGR_SXX));
+        // registerOp(SqlStdOperatorTable.REGR_SYY,
+        //         new ConvertletTable.RegrCovarianceConvertlet(SqlKind.REGR_SYY));
 
         final SqlRexConvertlet floorCeilConvertlet = new ConvertletTable.FloorCeilConvertlet();
         registerOp(SqlStdOperatorTable.FLOOR, floorCeilConvertlet);

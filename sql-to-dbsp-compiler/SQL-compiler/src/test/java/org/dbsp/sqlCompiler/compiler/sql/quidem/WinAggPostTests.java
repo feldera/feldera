@@ -423,6 +423,9 @@ public class WinAggPostTests extends PostBaseTests {
                 -- REGR_SYY(x, y) = REGR_COUNT(x, y) * VAR_POP(x, x)
                 ---- COVAR_POP(x, y) = (SUM(x * y) - SUM(x, y) * SUM(y, x) / REGR_COUNT(x, y)) / REGR_COUNT(x, y)
                 ---- VAR_POP(y, y) = (SUM(y * y, x) - SUM(y, x) * SUM(y, x) / REGR_COUNT(x, y)) / REGR_COUNT(x, y)
+                -- Feldera computes REGR_SXX(y, x) as SUM(x * x) - SUM(x) * SUM(x) / REGR_COUNT(y, x)
+                -- with one integer division, as for GROUP BY; the exact results are 66.67 and 3016.67,
+                -- and Calcite's expansion gives 66 and 3015.
                 select emps.age, emps.deptno,
                  regr_sxx(emps.age, emps.deptno) over() as "regr_sxx(age, deptno)",
                  regr_syy(emps.age, emps.deptno) over() as "regr_syy(age, deptno)"
@@ -430,11 +433,11 @@ public class WinAggPostTests extends PostBaseTests {
                 +-----+--------+-----------------------+-----------------------+
                 | AGE | DEPTNO | regr_sxx(age, deptno) | regr_syy(age, deptno) |
                 +-----+--------+-----------------------+-----------------------+
-                |   5 |     20 |                    66 |                  3015 |
-                |  25 |     10 |                    66 |                  3015 |
-                |  80 |     20 |                    66 |                  3015 |
-                |     |     40 |                    66 |                  3015 |
-                |     |     40 |                    66 |                  3015 |
+                |   5 |     20 |                    67 |                  3017 |
+                |  25 |     10 |                    67 |                  3017 |
+                |  80 |     20 |                    67 |                  3017 |
+                |     |     40 |                    67 |                  3017 |
+                |     |     40 |                    67 |                  3017 |
                 +-----+--------+-----------------------+-----------------------+
                 (5 rows)
 

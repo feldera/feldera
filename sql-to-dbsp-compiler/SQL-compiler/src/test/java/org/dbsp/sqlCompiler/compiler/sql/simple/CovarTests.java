@@ -127,8 +127,62 @@ public class CovarTests extends SqlIoTest {
                 CREATE TABLE T(y INT, x DOUBLE);
                 CREATE VIEW V AS SELECT COVAR_POP(y, x), COVAR_POP(x, y) FROM T;""");
         ccs.stepWeightOne("INSERT INTO T VALUES (0, 0.1), (100, 0.2), (200, 0.3), (300, 0.4);", """
-                 c1   | c2 
+                 c1   | c2
                 -------------
                  12.5 | 12.5""");
+    }
+
+    /** Large DOUBLE values with small deviations */
+    @Test
+    public void largeCloseValues() {
+        String table = "CREATE TABLE s (t INT NOT NULL, y DOUBLE NOT NULL, x DOUBLE NOT NULL);\n";
+        String insert = """
+                INSERT INTO s VALUES (0, 1609459229000, 1445191307978), (1, 1609459236000, 1445191308963),
+                (2, 1609459243000, 1445191308963), (3, 1609459244000, 1445191309228),
+                (4, 1609459247000, 1445191310353), (5, 1609459250000, 1445191311377);""";
+        String columns = """
+                CAST(ROUND(cp, 2) AS VARCHAR) AS cp, CAST(ROUND(cs, 2) AS VARCHAR) AS cs,
+                CAST(ROUND(sxx, 2) AS VARCHAR) AS sxx, CAST(ROUND(syy, 2) AS VARCHAR) AS syy
+                """;
+        var ccs = this.getCCS(table + "CREATE VIEW v AS SELECT " + columns + """
+                 FROM (SELECT COVAR_POP(y, x) AS cp, COVAR_SAMP(y, x) AS cs,
+                       REGR_SXX(y, x) AS sxx, REGR_SYY(y, x) AS syy
+                       FROM s);""").withStringTrim();
+        ccs.stepWeightOne(insert, """
+                 cp        | cs        | sxx       | syy
+                -------------------------------------------------
+                 6856500.0 | 8227800.0 | 7214770.0 | 297500000.0""");
+
+        ccs = this.getCCS(table + "CREATE VIEW v AS SELECT t, " + columns + """
+                 FROM (SELECT t, COVAR_POP(y, x) OVER w AS cp, COVAR_SAMP(y, x) OVER w AS cs,
+                       REGR_SXX(y, x) OVER w AS sxx, REGR_SYY(y, x) OVER w AS syy
+                       FROM s
+                       WINDOW w AS (ORDER BY t ROWS BETWEEN 4 PRECEDING AND CURRENT ROW))
+                WHERE t >= 4;""").withStringTrim();
+        ccs.stepWeightOne(insert, """
+                 t | cp        | cs        | sxx       | syy
+                -----------------------------------------------------
+                 4 | 4351800.0 | 5439750.0 | 2882770.0 | 210800000.0
+                 5 | 3730800.0 | 4663500.0 | 4518368.8 | 110000000.0""");
+    }
+
+    /** Window over integers, where some frames hold rows with a NULL argument */
+    @Test
+    public void windowNulls() {
+        var ccs = this.getCCS("""
+                CREATE TABLE s (t INT NOT NULL, y INT, x INT);
+                CREATE VIEW v AS
+                SELECT t, COVAR_POP(y, x) OVER w AS cp, COVAR_SAMP(y, x) OVER w AS cs,
+                       REGR_SXX(y, x) OVER w AS sxx, REGR_SYY(y, x) OVER w AS syy
+                FROM s
+                WINDOW w AS (ORDER BY t ROWS BETWEEN 2 PRECEDING AND CURRENT ROW);""");
+        ccs.stepWeightOne("INSERT INTO s VALUES (1, 1, NULL), (2, 2, 4), (3, 4, 2), (4, NULL, 8), (5, 6, 6);", """
+                 t | cp | cs | sxx | syy
+                -------------------------
+                 1 |NULL|NULL|NULL |NULL
+                 2 | 0  |NULL| 0   | 0
+                 3 | -1 | -2 | 2   | 2
+                 4 | -1 | -2 | 2   | 2
+                 5 | 2  | 4  | 8   | 2""");
     }
 }

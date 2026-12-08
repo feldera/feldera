@@ -37,6 +37,9 @@ pub use interval::*;
 pub mod map;
 pub use map::*;
 #[doc(hidden)]
+pub mod moments;
+pub use moments::*;
+#[doc(hidden)]
 pub mod operators;
 pub use operators::*;
 #[doc(hidden)]
@@ -1313,6 +1316,7 @@ pub fn zset_size<K>(set: &WSet<K>) -> i64 {
 
 //////////////////////// Semigroup implementations
 
+/// Semigroup of sums that ignore NULL values: None is the sum of no values.
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct DefaultOptSemigroup<T>(PhantomData<T>);
@@ -1325,8 +1329,8 @@ where
     #[doc(hidden)]
     fn combine(left: &Option<T>, right: &Option<T>) -> Option<T> {
         match (left, right) {
-            (None, _) => None,
-            (_, None) => None,
+            (None, _) => right.clone(),
+            (_, None) => left.clone(),
             (Some(x), Some(y)) => Some(x.add_by_ref(y)),
         }
     }
