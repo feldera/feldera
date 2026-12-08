@@ -2,7 +2,7 @@
 //! they do not need a Redis server and can make the connection fail on
 //! purpose.
 
-use super::output::RedisOutputEndpoint;
+use super::output::{RedisOutputEndpoint, retry_delay};
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
 use anyhow::{Error as AnyError, Result as AnyResult};
 use feldera_adapterlib::metrics::ConnectorMetrics;
@@ -50,6 +50,8 @@ struct Behavior {
 #[derive(Default)]
 struct ServerState {
     connections: usize,
+    /// `EXEC` commands received.
+    transactions: usize,
     /// Key and value of each `SET` in an applied transaction, in order.
     committed: Vec<(String, String)>,
 }
@@ -102,6 +104,10 @@ impl FakeRedis {
         self.state.lock().unwrap().connections
     }
 
+    fn transactions(&self) -> usize {
+        self.state.lock().unwrap().transactions
+    }
+
     fn committed(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().committed.clone()
     }
@@ -144,6 +150,9 @@ fn serve(
     let mut rejected = false;
     while let Some(command) = read_command(&mut reader) {
         let _busy = busy.lock().unwrap();
+        if command[0].eq_ignore_ascii_case(b"EXEC") {
+            state.lock().unwrap().transactions += 1;
+        }
         let reply = match command[0].to_ascii_uppercase().as_slice() {
             b"AUTH" if behavior.reject_auth => {
                 "-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_string()
@@ -624,6 +633,32 @@ fn shutdown_ends_a_wait_for_a_busy_server() {
         "{:?}",
         start.elapsed()
     );
+}
+
+/// A batch without updates does not go to Redis. redis-rs also skips an empty
+/// pipeline, so this holds even without the early return in `batch_end`.
+#[test]
+fn does_not_send_an_empty_batch() {
+    let server = FakeRedis::start(Behavior::default());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+
+    write_empty_batch(&mut endpoint).unwrap();
+    write_batch(&mut endpoint, "k", "v").unwrap();
+
+    assert_eq!(server.transactions(), 1);
+}
+
+/// Retries wait from 0.5s up to 32s, also after many retries with no limit.
+#[test]
+fn retry_delays_stay_within_bounds() {
+    assert_eq!(retry_delay(1), Duration::ZERO);
+    for retry in [2, 3, 8, 63, 64, 65, 66, u32::MAX] {
+        let delay = retry_delay(retry);
+        assert!(
+            delay >= Duration::from_millis(500) && delay <= Duration::from_secs(32),
+            "retry {retry}: {delay:?}"
+        );
+    }
 }
 
 #[test]
