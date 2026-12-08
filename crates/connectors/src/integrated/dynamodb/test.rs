@@ -3811,6 +3811,10 @@ pub fn dynamodb_output_reports_health_through_a_throttling_outage(engine: &dyn P
     // The endpoint thread counts the records after the workers report health.
     wait(|| transmitted_records(&controller) == 2, 60_000)
         .expect("the controller did not count the two records");
+    assert_eq!(
+        connector_metric(&*metrics, "dynamodb_output_workers_waiting_for_slot"),
+        0.0
+    );
     assert!(connector_metric(&*metrics, "dynamodb_output_retries_total") >= 4.0);
     assert_eq!(
         connector_metric(&*metrics, "dynamodb_output_failed_items_total"),
@@ -3892,6 +3896,11 @@ fn stop_during_an_unbounded_outage(engine: &dyn PipelineTestEngine, write_mode: 
         10_000,
     )
     .expect("the retry loop did not end");
+    wait(
+        || connector_metric(&*metrics, "dynamodb_output_workers_waiting_for_slot") == 0.0,
+        10_000,
+    )
+    .expect("the worker still waits for a write slot");
     assert_eq!(
         connector_metric(&*metrics, "dynamodb_output_failed_items_total"),
         0.0
