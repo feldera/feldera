@@ -31,6 +31,15 @@ use tokio::sync::Mutex;
 use tokio::sync::watch::{Receiver as WatchReceiver, channel as watch_channel, error::RecvError};
 use tracing::{Instrument, error, info_span};
 
+/// How long to wait before retry number `retries` (counting from 0) of a
+/// failed request: 100 ms, doubled for each retry, at most 20 s.
+fn retry_backoff(retries: u32) -> Duration {
+    const MAX: Duration = Duration::from_secs(20);
+    // 2^8 * 100 ms is already more than `MAX`, so a larger shift changes
+    // nothing, and the cap keeps the shift from overflowing.
+    Duration::from_millis(100 << retries.min(16)).min(MAX)
+}
+
 /// Number of object paths in the queue.
 /// Must be small, since these paths are considered in-progress and
 /// written as part of step metadata.
@@ -567,10 +576,6 @@ impl S3InputReader {
                             ) -> Result<GetObjectOutput, anyhow::Error>
                             {
                                 let mut retry_counter = 0;
-                                // Max backoff duration is 20 seconds.
-                                let backoff = |count: u32| {
-                                    Duration::from_millis((100 * 2_u64.pow(count)).min(20000))
-                                };
 
                                 loop {
                                     match client
@@ -580,7 +585,7 @@ impl S3InputReader {
                                         Ok(object) => return Ok(object),
                                         Err(e) => {
                                             if retry_counter < max_retries {
-                                                let backoff_duration = backoff(retry_counter);
+                                                let backoff_duration = retry_backoff(retry_counter);
                                                 tracing::warn!(
                                                     "could not fetch object '{key}': {e:?}; retrying ({retry_counter}/{max_retries}) in {backoff_duration:?}",
                                                 );
@@ -972,6 +977,7 @@ pub mod test {
         test::{engine_test, parser, published_schema, run_async_on},
         transport::s3::{MockS3Client, S3InputReader},
     };
+    use anyhow::anyhow;
     use arrow::{array::AsArray, datatypes::Int64Type};
     use aws_sdk_s3::{
         operation::{
@@ -1473,6 +1479,44 @@ pub mod test {
                 .expect("the connector reports no error for a missing bucket"),
             (true, "NoSuchBucket".to_string())
         );
+    }
+
+    #[test]
+    fn retry_backoff_doubles_up_to_20_seconds() {
+        // Only `cargo test` builds this case, so a module import would be unused elsewhere.
+        use crate::transport::s3::retry_backoff;
+
+        let millis = |retries| retry_backoff(retries).as_millis();
+        assert_eq!(
+            (0..9).map(millis).collect::<Vec<_>>(),
+            [100, 200, 400, 800, 1600, 3200, 6400, 12800, 20000]
+        );
+        // A large `max_retries` must not overflow.
+        assert_eq!(millis(64), 20000);
+        assert_eq!(millis(u32::MAX), 20000);
+    }
+
+    /// An object whose first fetch fails is fetched again after a short wait, and its rows
+    /// arrive.
+    #[engine_test]
+    pub fn get_object_retry(engine: &dyn ConnectorTestEngine) {
+        let mut mock = MockS3Client::default();
+        mock.expect_get_object_keys()
+            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
+            .return_once(|_, _, _, _| Ok((vec!["obj1".to_string()], None)));
+        let mut sequence = mockall::Sequence::new();
+        mock.expect_get_object()
+            .with(eq("test-bucket"), eq("obj1"), eq(0), eq(&None))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, _, _, _| Err(anyhow!("connection reset")));
+        mock.expect_get_object()
+            .with(eq("test-bucket"), eq("obj1"), eq(0), eq(&None))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, _, _, _| Ok(object("1\n2\n")));
+        // The first retry waits 100 ms, far less than the time that `check` gives the rows.
+        check(engine, MULTI_KEY_CONFIG, mock, 1..3);
     }
 
     /// An object that fails to read is skipped, and the next object still arrives.
