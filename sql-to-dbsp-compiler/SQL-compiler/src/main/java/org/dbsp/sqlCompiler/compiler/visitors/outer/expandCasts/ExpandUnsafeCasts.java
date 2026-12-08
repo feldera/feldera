@@ -203,11 +203,13 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
                 return null;
             } else {
                 // Convert to a Vector of VARIANT, and then...
-                DBSPTypeArray vecVType = new DBSPTypeArray(DBSPTypeVariant.create(false), sourceType.mayBeNull);
+                // Nullable if the target is: a VARIANT that is not an array gives NULL, not a panic
+                boolean mayBeNull = sourceType.mayBeNull || type.mayBeNull;
+                DBSPTypeArray vecVType = new DBSPTypeArray(DBSPTypeVariant.create(false), mayBeNull);
                 DBSPExpression vecV = source.cast(node, vecVType, UNSAFE);
                 // ...convert each element recursively to the target element type
                 DBSPExpression convert = this.converterFunction(node, vecVType.getElementType(), type.getElementType());
-                DBSPType arrType = new DBSPTypeArray(type.getElementType(), sourceType.mayBeNull);
+                DBSPType arrType = new DBSPTypeArray(type.getElementType(), mayBeNull);
                 source = new DBSPBinaryExpression(node, arrType, DBSPOpcode.ARRAY_CONVERT, vecV, convert);
             }
             return source.cast(node, type, UNSAFE);

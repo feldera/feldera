@@ -1074,6 +1074,23 @@ public class VariantTests extends SqlIoTest {
     }
 
     @Test
+    public void testCastNotArrayVariantToRowArrays() {
+        // The internal cast of each element is unsafe; a VARIANT that is not an array gives NULL
+        var ccs = this.getCCS("""
+                CREATE TABLE DATA(encoded VARCHAR);
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE LOCAL VIEW P AS SELECT PARSE_JSON(encoded) AS v FROM DATA;
+                CREATE VIEW OUT AS SELECT
+                  CAST(ARRAY[CAST(5 AS VARIANT)] AS cd ARRAY ARRAY)[1] IS NULL AS una,
+                  (CAST(ARRAY[v['a']] AS cd ARRAY ARRAY)[1][1]).kind AS ua
+                FROM P;""").withStringTrim();
+        ccs.stepWeightOne("INSERT INTO DATA VALUES ('{\"a\": [{\"kind\": \"a\", \"status\": \"on\"}]}')", """
+                 una  | ua
+                -----------
+                 true | a""");
+    }
+
+    @Test
     public void issue8300() {
         // SAFE_CAST to a nested container keeps a NULL or mismatched inner container as a NULL element.
         // Validated on DuckDB with TRY_CAST.
