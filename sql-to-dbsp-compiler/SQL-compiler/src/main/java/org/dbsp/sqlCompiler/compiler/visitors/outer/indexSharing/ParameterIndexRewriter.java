@@ -3,31 +3,27 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.indexSharing;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.ExpressionTranslator;
-import org.dbsp.sqlCompiler.compiler.visitors.inner.ResolveReferences;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.SimplifyConditionals;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
-import org.dbsp.sqlCompiler.ir.expression.DBSPDerefExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
-import org.dbsp.sqlCompiler.ir.expression.DBSPFieldExpression;
-import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
+import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRef;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.util.Utilities;
-import org.dbsp.util.Linq;
 
 /** Rewrites a closure whose parameters read the values of {@link DBSPMapIndexOperator}s so that
  * they read the wider values of the shared MapIndexes that replace them. */
 class ParameterIndexRewriter extends ExpressionTranslator {
-    final ResolveReferences resolver;
     /** Key is a parameter to replace; value is a fresh variable of the shared value type
      * together with a map from a field index in the original value to the index of the same
-     * field in the shared value.  A field entry {@code a -> b} turns {@code (*param).a} into
-     * {@code (*var).b}. */
+     * field in the shared value. */
     final ReplaceSharedIndexes.ParameterIndexMapSet rewriteMap;
 
     public ParameterIndexRewriter(DBSPCompiler compiler, ReplaceSharedIndexes.ParameterIndexMapSet rewriteMap) {
         super(compiler);
-        this.resolver = new ResolveReferences(compiler, false);
         this.rewriteMap = rewriteMap;
     }
 
@@ -35,8 +31,7 @@ class ParameterIndexRewriter extends ExpressionTranslator {
     public IDBSPInnerNode apply(IDBSPInnerNode node) {
         IDBSPInnerNode result = super.apply(node);
         if (node.is(DBSPClosureExpression.class)) {
-            // The closure reads the same fields from a wider value, so it computes the same
-            // result.
+            // The closure computes its result from the same value, rebuilt from the wider value
             DBSPType before = node.to(DBSPClosureExpression.class).getResultType();
             DBSPType after = result.to(DBSPClosureExpression.class).getResultType();
             Utilities.enforce(after.sameType(before),
@@ -46,53 +41,31 @@ class ParameterIndexRewriter extends ExpressionTranslator {
         return result;
     }
 
-    @Override
-    public void startVisit(IDBSPInnerNode node) {
-        super.startVisit(node);
-        this.resolver.apply(node);
-    }
-
-    @Override
-    public void postorder(DBSPVariablePath var) {
-        if (this.maybeGet(var) != null) {
-            // Already translated
-            return;
+    /** The value of type {@code type} built from the fields of the shared value that {@code map} lists */
+    private DBSPExpression narrowValue(DBSPTypeTupleBase type, ReplaceSharedIndexes.ParameterIndexMap map) {
+        DBSPExpression[] fields = new DBSPExpression[type.size()];
+        for (int i = 0; i < fields.length; i++) {
+            final int field = i;
+            Integer wideField = map.indexRemap().get(field);
+            Utilities.enforce(wideField != null, () -> "The shared value does not hold field " + field);
+            // A field of a nullable value is nullable
+            DBSPExpression read = map.var().deepCopy().deref().field(wideField).applyCloneIfNeeded();
+            boolean nullable = type.getFieldType(field).mayBeNull;
+            if (!nullable && read.getType().mayBeNull)
+                // The value is read only when it is not NULL
+                read = read.neverFailsUnwrap(read.getNode());
+            else if (nullable && !read.getType().mayBeNull)
+                read = read.some();
+            fields[field] = read;
         }
-        var decl = this.resolver.reference.getDeclaration(var);
-        if (decl.is(DBSPParameter.class)) {
-            var map = this.rewriteMap.get(decl.to(DBSPParameter.class));
-            if (map != null) {
-                this.map(var, map.var().deepCopy());
-                return;
-            }
-        }
-        super.postorder(var);
-    }
-
-    @Override
-    public void postorder(DBSPFieldExpression field) {
-        if (this.maybeGet(field) != null) {
-            // Already translated
-            return;
-        }
-        if (field.expression.is(DBSPDerefExpression.class)) {
-            var deref = field.expression.to(DBSPDerefExpression.class);
-            if (deref.expression.is(DBSPVariablePath.class)) {
-                var var = deref.expression.to(DBSPVariablePath.class);
-                var decl = this.resolver.reference.getDeclaration(var);
-                if (decl.is(DBSPParameter.class)) {
-                    var map = this.rewriteMap.get(decl.to(DBSPParameter.class));
-                    if (map != null) {
-                        Integer newField = map.indexRemap().get(field.fieldNo);
-                        if (newField == null)
-                            newField = field.fieldNo;
-                        this.map(field, map.var().deepCopy().deref().field(newField));
-                        return;
-                    }
-                }
-            }
-        }
-        super.postorder(field);
+        DBSPExpression value = type.withMayBeNull(false).to(DBSPTypeTupleBase.class).makeTuple(fields);
+        if (!type.mayBeNull)
+            return value;
+        DBSPExpression wide = map.var().deepCopy().deref();
+        if (!wide.getType().mayBeNull)
+            return value.some();
+        // if (*w).is_none() { None } else { Some(Tup::new(..)) }
+        return new DBSPIfExpression(wide.getNode(), wide.is_null(), type.none(), value.some());
     }
 
     @Override
@@ -101,15 +74,33 @@ class ParameterIndexRewriter extends ExpressionTranslator {
             // Already translated
             return;
         }
-        DBSPExpression body = this.getE(closure.body);
-        DBSPParameter[] parameters = Linq.map(closure.parameters, this::rewriteParameter, DBSPParameter.class);
-        this.map(closure, new DBSPClosureExpression(closure.getNode(), body, parameters));
-    }
-
-    DBSPParameter rewriteParameter(DBSPParameter parameter) {
-        var map = this.rewriteMap.get(parameter);
-        if (map == null)
-            return parameter;
-        return map.var().asParameter();
+        DBSPClosureExpression translated = new DBSPClosureExpression(
+                closure.getNode(), this.getE(closure.body), closure.parameters);
+        DBSPParameter[] parameters = new DBSPParameter[closure.parameters.length];
+        DBSPExpression[] arguments = new DBSPExpression[closure.parameters.length];
+        boolean rewritten = false;
+        for (int i = 0; i < parameters.length; i++) {
+            DBSPParameter parameter = closure.parameters[i];
+            var map = this.rewriteMap.get(parameter);
+            if (map == null) {
+                parameters[i] = parameter;
+                arguments[i] = parameter.asVariable();
+                continue;
+            }
+            rewritten = true;
+            parameters[i] = map.var().asParameter();
+            DBSPType type = parameter.getType();
+            DBSPExpression value = this.narrowValue(type.derefIfNeeded().to(DBSPTypeTupleBase.class), map);
+            arguments[i] = type.is(DBSPTypeRef.class) ? value.borrow() : value;
+        }
+        if (!rewritten) {
+            this.map(closure, translated);
+            return;
+        }
+        // The simplifications turn the reads of the rebuilt value into reads of the shared value,
+        // e.g., (*v).0 into (*w).2, and (*v).is_none() into (*w).is_none()
+        DBSPExpression call = translated.call(arguments).reduce(this.compiler).closure(parameters);
+        DBSPExpression simplified = new SimplifyConditionals(this.compiler).apply(call).to(DBSPExpression.class);
+        this.map(closure, simplified.reduce(this.compiler));
     }
 }

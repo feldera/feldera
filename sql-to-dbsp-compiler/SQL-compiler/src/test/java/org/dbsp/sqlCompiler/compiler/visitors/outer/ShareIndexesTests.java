@@ -58,6 +58,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /** Tests for {@link ShareIndexes} and {@link ShareOutputIntegrators}. */
@@ -480,15 +481,21 @@ public class ShareIndexesTests extends StreamingTestBase {
         return result;
     }
 
-    /** Add to {@code circuit} an index of {@code source} on its first column whose value is column {@code valueColumn} */
-    private static OutputPort index(DBSPCircuit circuit, DBSPSourceMultisetOperator source, int valueColumn) {
+    /** Add to {@code circuit} an index of {@code source} on its first column whose value is column {@code valueColumn},
+     * in a nullable tuple if {@code nullableValue} */
+    private static OutputPort index(
+            DBSPCircuit circuit, DBSPSourceMultisetOperator source, int valueColumn, boolean nullableValue) {
         DBSPVariablePath row = source.getOutputZSetElementType().ref().var();
         DBSPClosureExpression function = new DBSPRawTupleExpression(
                 new DBSPTupleExpression(row.deref().field(0)),
-                new DBSPTupleExpression(row.deref().field(valueColumn))).closure(row);
+                new DBSPTupleExpression(List.of(row.deref().field(valueColumn)), nullableValue)).closure(row);
         DBSPMapIndexOperator result = new DBSPMapIndexOperator(CalciteEmptyRel.INSTANCE, function, source.outputPort());
         circuit.addOperator(result);
         return result.outputPort();
+    }
+
+    private static OutputPort index(DBSPCircuit circuit, DBSPSourceMultisetOperator source, int valueColumn) {
+        return index(circuit, source, valueColumn, false);
     }
 
     /** Add to {@code circuit} a view of {@code input} */
@@ -682,5 +689,62 @@ public class ShareIndexesTests extends StreamingTestBase {
         // The shared value of T holds 'a' and 's'
         Assert.assertEquals(2, joins.get(0).left().getOutputIndexedZSetType().elementType
                 .to(DBSPTypeTuple.class).size());
+    }
+
+    /** Two joins read indexes of T on k, whose values are nullable if {@code nullable}.  The first
+     * join gives its whole T value to a function f. */
+    private void joinReadingWholeValueShares(boolean nullable) {
+        DBSPCompiler compiler = this.testCompiler();
+        DBSPCircuit circuit = new DBSPCircuit(new ProgramMetadata(), false);
+        DBSPSourceMultisetOperator t = table(circuit, "T", "k", "a", "s");
+        DBSPSourceMultisetOperator s = table(circuit, "S", "k", "b");
+
+        List<OutputPort> wholeInputs = Linq.list(index(circuit, t, 1, nullable), index(circuit, s, 1));
+        DBSPType value = wholeInputs.get(0).getOutputIndexedZSetType().elementType;
+        DBSPVariablePath key = wholeInputs.get(0).getOutputIndexedZSetType().keyType.ref().var();
+        DBSPVariablePath left = value.ref().var();
+        DBSPVariablePath right = wholeInputs.get(1).getOutputIndexedZSetType().elementType.ref().var();
+        DBSPClosureExpression wholeFunction = new DBSPTupleExpression(
+                new DBSPApplyExpression("f", INT, left.deref()), right.deref().field(0))
+                .closure(key, left, right);
+        List<OutputPort> fieldInputs = Linq.list(index(circuit, t, 2, nullable), index(circuit, s, 1));
+        List<DBSPClosureExpression> functions = List.of(wholeFunction, firstFields(fieldInputs));
+        List<List<OutputPort>> inputs = List.of(wholeInputs, fieldInputs);
+        for (int i = 0; i < inputs.size(); i++) {
+            DBSPClosureExpression function = functions.get(i);
+            DBSPJoinOperator join = new DBSPJoinOperator(CalciteEmptyRel.INSTANCE,
+                    new DBSPTypeZSet(function.getResultType()), function,
+                    inputs.get(i).get(0), inputs.get(i).get(1), false);
+            circuit.addOperator(join);
+            view(circuit, "J" + i, join);
+        }
+
+        DBSPCircuit shared = new ShareIndexes(compiler).apply(circuit);
+        List<DBSPJoinBaseOperator> joins = operators(shared, DBSPJoinBaseOperator.class);
+        Assert.assertEquals(2, joins.size());
+        // Both joins read one index of T, whose value holds 'a' and 's'
+        Assert.assertSame(joins.get(0).left().node(), joins.get(1).left().node());
+        Assert.assertEquals(2, joins.get(0).left().getOutputIndexedZSetType().elementType
+                .to(DBSPTypeTuple.class).size());
+        // f receives a value of the type of the index it read before the sharing
+        List<DBSPApplyExpression> calls = new ArrayList<>();
+        for (DBSPJoinBaseOperator join : joins) {
+            DBSPExpression first = Objects.requireNonNull(
+                    join.getClosureFunction().body.to(DBSPTupleExpression.class).fields)[0];
+            if (first.is(DBSPApplyExpression.class))
+                calls.add(first.to(DBSPApplyExpression.class));
+        }
+        Assert.assertEquals(1, calls.size());
+        Assert.assertTrue(calls.get(0).arguments[0].getType().sameType(value));
+    }
+
+    @Test
+    public void joinReadingWholeValueShares() {
+        this.joinReadingWholeValueShares(false);
+    }
+
+    @Test
+    public void joinReadingWholeNullableValueShares() {
+        this.joinReadingWholeValueShares(true);
     }
 }
