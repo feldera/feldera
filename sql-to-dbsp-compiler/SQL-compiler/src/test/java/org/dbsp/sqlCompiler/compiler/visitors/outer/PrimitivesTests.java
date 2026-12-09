@@ -2,6 +2,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import org.dbsp.sqlCompiler.CompilerMain;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.annotation.CompactName;
@@ -33,6 +34,7 @@ import org.dbsp.sqlCompiler.compiler.ViewMetadata;
 import org.dbsp.sqlCompiler.compiler.backend.Gen2JsonVisitor;
 import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
 import org.dbsp.sqlCompiler.compiler.backend.ToJsonOuterVisitor;
+import org.dbsp.sqlCompiler.compiler.errors.CompilerMessages;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
@@ -58,6 +60,9 @@ import org.dbsp.util.Utilities;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.File;
+import java.io.IOException;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -384,18 +389,13 @@ public class PrimitivesTests extends SqlIoTest {
                 parsed.get("mir").get(name).get("operation").asText());
     }
 
-    /** A compiler for the Gen-2 engine whose optimizer ends with {@link Gen2Lowering}, which the
-     * optimizer does not run by default yet. */
+    /** A compiler for the Gen-2 engine. */
     DBSPCompiler gen2Compiler(String sql) {
         CompilerOptions options = this.testOptions();
         options.ioOptions.gen2 = true;
         options.languageOptions.incrementalize = true;
         options.ioOptions.checkSerialization = true;
         DBSPCompiler compiler = new DBSPCompiler(options);
-        // TODO: remove this hook, which exists for testing and debugging, once the optimizer
-        // runs Gen2Lowering again.
-        compiler.optimizerHook = optimizer ->
-                optimizer.insertAfter(CircuitStatistics.class, new Gen2Lowering(compiler));
         compiler.submitStatementsForCompilation(sql);
         return compiler;
     }
@@ -406,8 +406,16 @@ public class PrimitivesTests extends SqlIoTest {
         return circuit;
     }
 
+    /** The circuit that the Gen-2 engine runs: the final circuit, lowered as the Gen-2 backend
+     * lowers it.  Fails if the lowered circuit does not survive a round trip through JSON. */
+    static DBSPCircuit lowered(DBSPCompiler compiler) {
+        DBSPCircuit circuit = new Gen2Lowering(compiler).apply(finalCircuit(compiler));
+        new TestSerialize(compiler).apply(circuit);
+        return circuit;
+    }
+
     DBSPCircuit gen2Circuit(String sql) {
-        return finalCircuit(this.gen2Compiler(sql));
+        return lowered(this.gen2Compiler(sql));
     }
 
     static String hash(DBSPOperator operator) {
@@ -430,7 +438,7 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE TABLE t(k INT, v INT) WITH ('append_only' = 'true');
                 CREATE VIEW mn AS SELECT k, MIN(v) FROM t GROUP BY k;
                 CREATE VIEW mx AS SELECT k, MAX(v) FROM t GROUP BY k;""");
-        DBSPCircuit circuit = finalCircuit(compiler);
+        DBSPCircuit circuit = lowered(compiler);
         JsonNode json = gen2Json(compiler, circuit);
         Map<Long, String> classes = new HashMap<>();
         Map<Long, Integer> positions = new HashMap<>();
@@ -580,7 +588,7 @@ public class PrimitivesTests extends SqlIoTest {
     @Test
     public void gen2JsonJoinReadsIntegralAfterStep() throws JsonProcessingException {
         DBSPCompiler compiler = this.gen2Compiler(ISSUE_8088);
-        JsonNode json = gen2Json(compiler, finalCircuit(compiler));
+        JsonNode json = gen2Json(compiler, lowered(compiler));
         Map<Long, String> classes = new HashMap<>();
         for (JsonNode operator: json.get("allOperators"))
             classes.put(operator.get("id").asLong(), operator.get("class").asText());
@@ -648,22 +656,6 @@ public class PrimitivesTests extends SqlIoTest {
         return result;
     }
 
-    /** Records the persistent ids of the circuit that it receives. */
-    static class RecordIds implements CircuitTransform {
-        final Set<String> ids = new HashSet<>();
-
-        @Override
-        public DBSPCircuit apply(DBSPCircuit circuit) {
-            this.ids.addAll(persistentIds(circuit));
-            return circuit;
-        }
-
-        @Override
-        public String getName() {
-            return "RecordIds";
-        }
-    }
-
     /** The lowering keeps every persistent id of the circuit: as in dbsp, the sum of a join and
      * the kernel of a chain aggregate have the id of the operator that they replace. */
     @Test
@@ -671,13 +663,11 @@ public class PrimitivesTests extends SqlIoTest {
         DBSPCompiler compiler = this.gen2Compiler(JOINS + """
                 CREATE TABLE t(k INT, v INT) WITH ('append_only' = 'true');
                 CREATE VIEW mn AS SELECT k, MIN(v) FROM t GROUP BY k;""");
-        RecordIds beforeLowering = new RecordIds();
-        // Inserted after CircuitStatistics, ahead of the lowering that gen2Compiler adds there
-        compiler.optimizerHook = compiler.optimizerHook.andThen(
-                optimizer -> optimizer.insertAfter(CircuitStatistics.class, beforeLowering));
-        Set<String> afterLowering = persistentIds(finalCircuit(compiler));
-        Assert.assertFalse(beforeLowering.ids.isEmpty());
-        Assert.assertTrue(afterLowering.containsAll(beforeLowering.ids));
+        DBSPCircuit circuit = finalCircuit(compiler);
+        Set<String> beforeLowering = persistentIds(circuit);
+        Set<String> afterLowering = persistentIds(new Gen2Lowering(compiler).apply(circuit));
+        Assert.assertFalse(beforeLowering.isEmpty());
+        Assert.assertTrue(afterLowering.containsAll(beforeLowering));
     }
 
     /** The lowering copies the operator that garbage-collects the input of the aggregate of a
@@ -689,6 +679,37 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE VIEW v AS SELECT * FROM
                 TABLE(SESSION(TABLE t, DESCRIPTOR(ts), DESCRIPTOR(k), INTERVAL 10 MINUTES));""");
         Assert.assertFalse(all(circuit, DBSPIntegrateTraceRetainNValuesOperator.class).isEmpty());
+    }
+
+    /** The name of the stream that 'operator', an operator of the circuit IR, computes. */
+    static String streamName(JsonNode operator) {
+        for (JsonNode annotation : operator.get("annotations"))
+            if (annotation.get("class").asText().equals(CompactName.class.getSimpleName()))
+                return annotation.get("name").asText();
+        throw new AssertionError("No compact name: " + operator);
+    }
+
+    /** Under {@code --gen2} the compiler writes the dataflow of the lowered circuit: the engine
+     * finds the source positions of a stream in the dataflow by the stream's name. */
+    @Test
+    public void gen2DataflowDescribesLoweredCircuit() throws IOException, SQLException {
+        File script = createInputScript(JOINS);
+        File ir = File.createTempFile("circuit", ".json", new File("."));
+        ir.deleteOnExit();
+        File dataflow = File.createTempFile("dataflow", ".json", new File("."));
+        dataflow.deleteOnExit();
+        CompilerMessages messages = CompilerMain.execute(
+                "-i", "--gen2", "--dataflow", dataflow.getPath(), "-o", ir.getPath(), script.getPath());
+        Assert.assertEquals(0, messages.exitCode);
+        JsonNode mir = Utilities.deterministicObjectMapper().readTree(dataflow).get("mir");
+        JsonNode operators = Utilities.deterministicObjectMapper().readTree(ir).get("allOperators");
+        Set<String> classes = new HashSet<>();
+        for (JsonNode operator : operators) {
+            classes.add(operator.get("class").asText());
+            String name = streamName(operator);
+            Assert.assertTrue(name + " is not in the dataflow", mir.has(name));
+        }
+        Assert.assertTrue(classes.contains(Gen2JsonVisitor.INTEGRAL));
     }
 
     static Set<String> integralIds(DBSPCircuit circuit) {
