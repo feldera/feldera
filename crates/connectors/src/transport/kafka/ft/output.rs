@@ -1049,7 +1049,7 @@ impl KafkaOutputEndpoint {
                 // would read an older position and write committed output
                 // again.  See the `substep` documentation.
                 bail!(
-                    "Kafka output transport in exactly once fault-tolerant mode does not support messages with a key but no value (tombstones), which the 'confluent_jdbc' and 'redis' formats produce for deletions. Use a format that represents a deletion with a value, such as 'debezium', or at-least-once fault tolerance."
+                    "Kafka output transport in exactly once fault-tolerant mode does not support messages with a key but no value (tombstones). If the connector uses the JSON format with an 'index', set 'tombstones_on_delete' to false in the format configuration; the connector still writes each deletion as an event with a value. The 'confluent_jdbc' and 'redis' formats write a deletion only as a tombstone: use a format that writes a deletion with a value, such as 'debezium', or use at-least-once fault tolerance."
                 );
             };
             // Headers count toward `message.max.bytes`, so include the
