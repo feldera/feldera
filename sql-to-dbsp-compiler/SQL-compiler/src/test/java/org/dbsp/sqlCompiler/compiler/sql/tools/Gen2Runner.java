@@ -1,6 +1,5 @@
 package org.dbsp.sqlCompiler.compiler.sql.tools;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.util.RawValue;
@@ -337,7 +336,7 @@ public final class Gen2Runner {
         // The steps write the table `now` themselves, as the tests of the static engine do, so
         // the controller's clock stays off.
         config.putObject("dev_tweaks").put("gen2_wall_clock", false);
-        config.putRawValue("program_ir", new RawValue(programIr(testCase.ccs)));
+        config.set("program_ir", programIr(testCase.ccs));
         config.putObject("inputs");
         config.set("outputs", outputs);
         return MAPPER.writeValueAsString(config);
@@ -347,15 +346,17 @@ public final class Gen2Runner {
      * {@code --dataflow}, {@code -js}, and {@code --gen2} outputs, which describe the lowered
      * circuit.  The circuit IR is spliced in as written: parsing it would round decimals that
      * do not fit a double. */
-    private static String programIr(CompilerCircuitStream ccs) throws IOException {
+    private static ObjectNode programIr(CompilerCircuitStream ccs) throws IOException {
         DBSPCircuit lowered = new Gen2Lowering(ccs.compiler).apply(ccs.circuit);
         StringBuilder dataflow = new StringBuilder();
         ccs.compiler.getDataflow(dataflow, lowered);
-        JsonNode mir = MAPPER.readTree(dataflow.toString()).get("mir");
         ToJsonOuterVisitor visitor = Gen2JsonVisitor.create(ccs.compiler, 1);
         visitor.apply(lowered);
-        return "{\"mir\":" + mir + ",\"program_schema\":" + ccs.compiler.metadata.asJson()
-                + ",\"circuit_ir\":" + visitor.getJsonString() + "}";
+        ObjectNode result = MAPPER.createObjectNode();
+        result.set("mir", MAPPER.readTree(dataflow.toString()).get("mir"));
+        result.set("program_schema", ccs.compiler.metadata.asJson());
+        result.putRawValue("circuit_ir", new RawValue(visitor.getJsonString()));
+        return result;
     }
 
     private static Path outputFile(Path outputDirectory, int view) {
