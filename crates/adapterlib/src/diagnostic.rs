@@ -1,5 +1,7 @@
 //! The [`ConnectorDiagnostic`] type, with which a connector reports an error.
 
+use crate::errors::controller::{ConfigError, ControllerError};
+use anyhow::{Error as AnyError, anyhow};
 use feldera_types::library_error::LibraryError;
 use feldera_types::secret_redaction::SecretRedactor;
 use serde::Serialize;
@@ -22,7 +24,8 @@ use std::fmt::{self, Write};
 /// assert_eq!(diagnostic.message(), "cannot read table 'orders'");
 /// ```
 ///
-/// No constructor takes a formatted string or an arbitrary error:
+/// No constructor takes a formatted string. [`Self::from_anyhow`] requires the
+/// endpoint redactor and always redacts the error text.
 ///
 /// ```compile_fail,E0308
 /// use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
@@ -45,6 +48,12 @@ impl ConnectorDiagnostic {
         Self {
             message: error.text_for_endpoint(redactor),
         }
+    }
+
+    /// Starts a diagnostic from an `anyhow` error. The error and its causes go
+    /// through the credential scrub and `redactor`.
+    pub fn from_anyhow(error: anyhow::Error, redactor: &SecretRedactor) -> Self {
+        Self::from_library(&LibraryError::from(error), redactor)
     }
 
     /// Starts a diagnostic with a fixed message.
@@ -89,7 +98,8 @@ impl ConnectorDiagnostic {
     /// Appends the redacted library error and its causes.
     pub fn library(mut self, error: &LibraryError, redactor: &SecretRedactor) -> Self {
         self.message.push_str(": ");
-        self.message.push_str(&error.text_for_endpoint(redactor));
+        self.message
+            .push_str(Self::from_library(error, redactor).message());
         self
     }
 
@@ -113,9 +123,72 @@ impl fmt::Debug for ConnectorDiagnostic {
 
 impl std::error::Error for ConnectorDiagnostic {}
 
+/// Replaces the error text inside a [`ControllerError`] with a diagnostic.
+///
+/// The variant stays, so the controller still sees a transport or a
+/// configuration error. Any other error becomes a diagnostic.
+pub fn redact_controller_error(error: AnyError, redactor: &SecretRedactor) -> AnyError {
+    let diagnostic = |error| ConnectorDiagnostic::from_anyhow(error, redactor);
+    match error.downcast::<ControllerError>() {
+        Ok(ControllerError::InputTransportError {
+            endpoint_name,
+            fatal,
+            error,
+        }) => ControllerError::input_transport_error(
+            &endpoint_name,
+            fatal,
+            AnyError::new(diagnostic(error)),
+        )
+        .into(),
+        Ok(ControllerError::Config { mut config_error }) => {
+            if let ConfigError::InvalidTransportConfig { error, .. } = &mut *config_error {
+                *error = diagnostic(anyhow!(std::mem::take(error)))
+                    .message()
+                    .to_owned();
+            }
+            ControllerError::Config { config_error }.into()
+        }
+        Ok(other) => other.into(),
+        Err(error) => AnyError::new(diagnostic(error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transport error and a configuration error keep their variant, and
+    /// each text shows the endpoint reference.
+    #[test]
+    fn redact_controller_error_keeps_the_variant() {
+        let value = "diagnostic-controller-error-token";
+        let reference = "${secret:kubernetes:controller/error}";
+        let redactor = SecretRedactor::new();
+        redactor.register(reference, value);
+
+        let transport = ControllerError::input_transport_error("in", true, anyhow!(value));
+        let error = redact_controller_error(transport.into(), &redactor);
+        match error.downcast::<ControllerError>().unwrap() {
+            ControllerError::InputTransportError { fatal, error, .. } => {
+                assert!(fatal);
+                assert_eq!(error.to_string(), reference);
+            }
+            other => panic!("unexpected variant: {other}"),
+        }
+
+        let config = ControllerError::invalid_transport_configuration("in", value);
+        let error = redact_controller_error(config.into(), &redactor);
+        match error.downcast::<ControllerError>().unwrap() {
+            ControllerError::Config { config_error } => match *config_error {
+                ConfigError::InvalidTransportConfig { error, .. } => assert_eq!(error, reference),
+                other => panic!("unexpected variant: {other}"),
+            },
+            other => panic!("unexpected variant: {other}"),
+        }
+
+        let plain = redact_controller_error(anyhow!(value), &redactor);
+        assert_eq!(plain.to_string(), reference);
+    }
 
     /// A library error keeps its context and uses the endpoint reference.
     #[test]
@@ -126,6 +199,18 @@ mod tests {
         redactor.register(reference, value);
         let error = LibraryError::from(anyhow::anyhow!(value).context("unknown option"));
         let diagnostic = ConnectorDiagnostic::from_library(&error, &redactor);
+        assert_eq!(diagnostic.message(), format!("unknown option: {reference}"));
+    }
+
+    /// An anyhow error keeps its context and uses the endpoint reference for its cause.
+    #[test]
+    fn from_anyhow_redacts_the_endpoint_value() {
+        let value = "diagnostic-anyhow-only-token";
+        let reference = "${secret:kubernetes:anyhow/option}";
+        let redactor = SecretRedactor::new();
+        redactor.register(reference, value);
+        let error = anyhow::anyhow!(value).context("unknown option");
+        let diagnostic = ConnectorDiagnostic::from_anyhow(error, &redactor);
         assert_eq!(diagnostic.message(), format!("unknown option: {reference}"));
     }
 

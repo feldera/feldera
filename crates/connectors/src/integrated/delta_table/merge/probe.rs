@@ -39,6 +39,7 @@ use futures::StreamExt;
 use futures::stream::{self, TryStreamExt};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::statistics::StatisticsConverter;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::file::metadata::ParquetMetaData;
 use tokio_util::task::AbortOnDropHandle;
@@ -50,6 +51,7 @@ use super::key::KeyEncoder;
 use super::prune::{KeyStats, PartitionFilter, may_contain};
 use super::tombstone::Tombstones;
 use super::{retry_io, transient};
+use crate::format::parquet::int96_as_micros;
 
 /// Bytes of a data file's tail to fetch when opening it.
 ///
@@ -498,14 +500,18 @@ async fn probe_file(
         Some(size) => FOOTER_SIZE_HINT.min(size as usize),
         None => FOOTER_SIZE_HINT,
     });
-    let builder = ParquetRecordBatchStreamBuilder::new(reader)
+    // Spark writes a `timestamp` key as INT96; decoded as nanoseconds it would not match the
+    // table's microsecond UTC key type.
+    let metadata = ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::new())
         .await
+        .and_then(|metadata| int96_as_micros(metadata, Some("UTC".into())))
         .map_err(|e| {
             transient(format!(
                 "failed to open Delta data file '{}': {e}",
                 candidate.path
             ))
         })?;
+    let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata);
 
     let selected = select_row_groups(chunk, candidate, &builder, encoder, prune_on_stats);
     let total_groups = builder.metadata().row_groups().len();
@@ -1834,6 +1840,91 @@ mod test {
         let mut chunk = LookupChunk::new(usize::MAX);
         chunk
             .extend(&encoder.encode_columns(&[ids]).unwrap())
+            .unwrap();
+        chunk.sort();
+
+        let mut tombstones = Tombstones::new();
+        let metrics = locate(
+            Arc::new(chunk),
+            candidates,
+            table.object_store(),
+            encoder,
+            4,
+            Pruning::new(true, None),
+            &mut tombstones,
+        )
+        .await
+        .unwrap();
+        assert_eq!(metrics.rows_located, 1, "{metrics:?}");
+    }
+
+    /// A `timestamp` key Spark stored as INT96 is found, 9999-12-31 included.
+    #[tokio::test]
+    async fn an_int96_timestamp_key_is_found() {
+        use arrow::array::TimestampMicrosecondArray;
+        use arrow::datatypes::{Field as ArrowField, Schema as ArrowSchema, TimeUnit};
+        use deltalake::kernel::{DataType as DeltaDataType, PrimitiveType};
+
+        let dir = TempDir::new().unwrap();
+        let mut table = CreateBuilder::new()
+            .with_location(dir.path().to_str().unwrap())
+            .with_columns([StructField::new(
+                "BIG_DATE",
+                DeltaDataType::Primitive(PrimitiveType::Timestamp),
+                true,
+            )])
+            .await
+            .unwrap();
+        // From delta-rs crates/test/tests/data/table_with_edge_timestamps (Spark, INT96).
+        let size = std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/testdata/spark_int96_9999_12_31.parquet"
+            ),
+            dir.path().join("spark.parquet"),
+        )
+        .unwrap();
+        let add = serde_json::json!({"add": {"path": "spark.parquet", "partitionValues": {},
+            "size": size, "modificationTime": 0, "dataChange": true}});
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000001.json"),
+            format!("{add}\n"),
+        )
+        .unwrap();
+        table.update_incremental(None).await.unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "BIG_DATE",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        )]));
+        let relation = Relation {
+            name: SqlIdentifier::new("k", false),
+            fields: vec![Field::new(
+                SqlIdentifier::new("BIG_DATE", true),
+                ColumnType::timestamp(true),
+            )],
+            materialized: false,
+            properties: Default::default(),
+            primary_key: None,
+        };
+        let encoder = Arc::new(KeyEncoder::new(&relation, &schema).unwrap());
+        let candidates: Arc<Vec<Candidate>> =
+            candidates_from_log(table.snapshot().unwrap(), &encoder, true, |_| {
+                Default::default()
+            })
+            .into();
+        let max_date = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let key: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![max_date]).with_timezone("UTC"));
+        let mut chunk = LookupChunk::new(usize::MAX);
+        chunk
+            .extend(&encoder.encode_columns(&[key]).unwrap())
             .unwrap();
         chunk.sort();
 

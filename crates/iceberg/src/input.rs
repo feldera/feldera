@@ -12,6 +12,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::arrow::array::RecordBatch;
 use datafusion::common::DataFusionError;
 use datafusion::prelude::{DataFrame, SQLOptions, SessionConfig, SessionContext};
+use feldera_adapterlib::diagnostic::{redact_controller_error, ConnectorDiagnostic};
 use feldera_adapterlib::{
     catalog::{ArrowStream, InputCollectionHandle},
     errors::journal::ControllerError,
@@ -37,6 +38,7 @@ use feldera_adapterlib::{
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::coordination::InputFloor;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::{
     config::{FtModel, PipelineConfig},
     program_schema::{Field, Relation},
@@ -1047,6 +1049,7 @@ impl IcebergInputEndpoint {
         runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         consumer: Box<dyn InputConsumer>,
         distributed: Option<DistributedInput>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         let mut config = config.clone();
         apply_fileio_defaults(&mut config.fileio_config);
@@ -1058,6 +1061,7 @@ impl IcebergInputEndpoint {
                 runtime_env,
                 consumer,
                 distributed,
+                redactor,
             )),
         }
     }
@@ -1079,11 +1083,10 @@ impl IntegratedInputEndpoint for IcebergInputEndpoint {
         input_handle: &InputCollectionHandle,
         resume_info: Option<JsonValue>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        Ok(Box::new(IcebergInputReader::new(
-            &self.inner,
-            input_handle,
-            resume_info,
-        )?))
+        Ok(Box::new(
+            IcebergInputReader::new(&self.inner, input_handle, resume_info)
+                .map_err(|e| redact_controller_error(e, &self.inner.redactor))?,
+        ))
     }
 }
 
@@ -1358,6 +1361,7 @@ struct IcebergInputEndpointInner {
     /// For a distributed connector, this host's part of the input and the
     /// snapshot that host 0 chose.
     distributed: Option<DistributedInput>,
+    redactor: Arc<SecretRedactor>,
 
     /// On host 0 of a distributed connector, the ID of the snapshot that it
     /// reads, for the other hosts to read too (see
@@ -1399,6 +1403,7 @@ impl IcebergInputEndpointInner {
         runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
         consumer: Box<dyn InputConsumer>,
         distributed: Option<DistributedInput>,
+        redactor: Arc<SecretRedactor>,
     ) -> Self {
         // A distributed connector that reads its snapshot in timestamp order
         // on more than one host orders its input with the other hosts.
@@ -1437,6 +1442,7 @@ impl IcebergInputEndpointInner {
             last_checkpointable_status: Mutex::new(IcebergResumeInfo::initial()),
             catchup_state: Mutex::new(CatchupFollowState::default()),
             distributed,
+            redactor,
             startup_choice: Mutex::new(None),
             started_snapshot_transaction: Mutex::new(None),
         }
@@ -1774,7 +1780,13 @@ impl IcebergInputEndpointInner {
     ) {
         self.read_ordered_snapshot_inner(used_columns, snapshot_id, input_stream, schema, receiver)
             .await
-            .unwrap_or_else(|e| self.consumer.error(true, e, None));
+            .unwrap_or_else(|e| {
+                self.consumer.report_diagnostic(
+                    true,
+                    ConnectorDiagnostic::from_anyhow(e, &self.redactor),
+                    None,
+                )
+            });
     }
 
     async fn read_ordered_snapshot_inner(
@@ -2321,6 +2333,7 @@ impl IcebergInputEndpointInner {
                 return Err(anyhow!(message));
             }
             let backoff_delay = calculate_backoff_delay(retry_count - 1);
+            let message = self.redactor.redact(&message);
             warn!(
                 "iceberg {}: {message}; retrying in {backoff_delay:?}",
                 self.endpoint_name
@@ -2635,6 +2648,7 @@ impl IcebergInputEndpointInner {
                         return Err(anyhow!(message));
                     }
                     let backoff_delay = calculate_backoff_delay(retry_count - 1);
+                    let message = self.redactor.redact(&message);
                     warn!(
                         "iceberg {}: {message}; retrying in {backoff_delay:?}",
                         self.endpoint_name
@@ -2659,7 +2673,11 @@ impl IcebergInputEndpointInner {
             .follow_loop_inner(used_columns, start_snapshot_id, input_stream, receiver)
             .await
         {
-            self.consumer.error(true, e, Some("iceberg-follow"));
+            self.consumer.report_diagnostic(
+                true,
+                ConnectorDiagnostic::from_anyhow(e, &self.redactor),
+                Some("iceberg-follow"),
+            );
         }
     }
 
@@ -3006,8 +3024,8 @@ impl IcebergInputEndpointInner {
                     let backoff_delay = calculate_backoff_delay(retry_count);
                     retry_count += 1;
                     warn!(
-                        "iceberg {}: error opening table: '{e}'; retrying in {backoff_delay:?} (attempt {retry_count})",
-                        self.endpoint_name
+                        "iceberg {}: error opening table: '{}'; retrying in {backoff_delay:?} (attempt {retry_count})",
+                        self.endpoint_name, self.redactor.redact(&e.to_string())
                     );
                     sleep(backoff_delay).await;
                 }
@@ -3309,8 +3327,14 @@ impl IcebergInputEndpointInner {
         let df = match self.datafusion.sql_with_options(query, options).await {
             Ok(df) => df,
             Err(e) => {
-                self.consumer
-                    .error(true, anyhow!("error compiling query '{query}': {e}"), None);
+                self.consumer.report_diagnostic(
+                    true,
+                    ConnectorDiagnostic::from_anyhow(
+                        anyhow!("error compiling query '{query}': {e}"),
+                        &self.redactor,
+                    ),
+                    None,
+                );
                 return;
             }
         };
@@ -3403,8 +3427,14 @@ impl IcebergInputEndpointInner {
                             format!("error retrieving {descr} after {retry_count} attempt(s): {e}");
                         self.consumer
                             .update_connector_health(ConnectorHealth::unhealthy(&message));
-                        self.consumer
-                            .error(true, anyhow!(message.clone()), Some("iceberg-read"));
+                        self.consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(
+                                anyhow!(message.clone()),
+                                &self.redactor,
+                            ),
+                            Some("iceberg-read"),
+                        );
                         return Err(anyhow!(message));
                     }
                     let backoff_delay = calculate_backoff_delay(retry_count - 1);
@@ -3413,6 +3443,7 @@ impl IcebergInputEndpointInner {
                     );
                     self.consumer
                         .update_connector_health(ConnectorHealth::unhealthy(&message));
+                    let message = self.redactor.redact(&message);
                     warn!("iceberg {}: {message}", self.endpoint_name);
                     sleep(backoff_delay).await;
                 }
@@ -5139,6 +5170,7 @@ mod distributed_tests {
             Arc::new(RuntimeEnv::default()),
             Box::new(consumer),
             shard.map(|shard| DistributedInput { shard, choice }),
+            Default::default(),
         )
     }
 

@@ -341,6 +341,15 @@ record! {
 }
 
 record! {
+    /// A row of [`parquet::int96_relation`](crate::test::suites::parquet::int96_relation).
+    ParquetInt96["parquet_int96"] {
+        big_date: Option<Timestamp> = "BIG_DATE", |_| Some(None),
+        normal_date: Option<Timestamp> = "NORMAL_DATE", |_| Some(None),
+        some_value: Option<i32> = "SOME_VALUE", |_| Some(None),
+    }
+}
+
+record! {
     /// A row of [`datagen::real_relation`](crate::test::suites::datagen::real_relation).
     DatagenReal["datagen_real"] {
         double: F64 = "double", |_| None,

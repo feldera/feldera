@@ -37,8 +37,10 @@ use deltalake::operations::create::CreateBuilder;
 use deltalake::operations::write::writer::{ArrowWriterOptions, DeltaWriter, WriterConfig};
 use deltalake::protocol::{DeltaOperation, SaveMode};
 use deltalake::{DeltaTable, DeltaTableError};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::OutputBatchType;
 use feldera_types::program_schema::{ColumnType, SqlType};
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::serde_with_context::serde_config::{
     BinaryFormat, DecimalFormat, UuidFormat, VariantFormat,
 };
@@ -228,6 +230,7 @@ pub(super) fn check_checkpoint_protection(table: &DeltaTable) -> AnyResult<()> {
 }
 
 struct DeltaTableWriterInner {
+    redactor: Arc<SecretRedactor>,
     endpoint_id: EndpointId,
     endpoint_name: String,
     config: DeltaTableWriterConfig,
@@ -370,14 +373,21 @@ impl DeltaTableWriter {
         is_index: bool,
         output_buffered: bool,
         part: Option<OutputPart>,
+        redactor: Arc<SecretRedactor>,
     ) -> Result<Self, ControllerError> {
-        config
-            .validate()
-            .map_err(|e| ControllerError::invalid_transport_configuration(endpoint_name, &e))?;
+        config.validate().map_err(|e| {
+            ControllerError::invalid_transport_configuration(
+                endpoint_name,
+                ConnectorDiagnostic::from_anyhow(anyhow!(e), &redactor).message(),
+            )
+        })?;
         if part.is_some() && config.is_merge() {
             return Err(ControllerError::invalid_transport_configuration(
                 endpoint_name,
-                "a distributed connector does not support 'update_mode: merge'",
+                ConnectorDiagnostic::fixed(
+                    "a distributed connector does not support 'update_mode: merge'",
+                )
+                .message(),
             ));
         }
 
@@ -390,10 +400,13 @@ impl DeltaTableWriter {
         if threads > 1 && !is_index {
             return Err(ControllerError::invalid_transport_configuration(
                 endpoint_name,
-                "Parallel writes (threads > 1) require the view to have a unique key to \
+                ConnectorDiagnostic::fixed(
+                    "Parallel writes (threads > 1) require the view to have a unique key to \
                  ensure correct ordering of inserts and deletes. Please specify the `index` \
                  property in the connector configuration. For more details, see: \
                  https://docs.feldera.com/connectors/unique_keys",
+                )
+                .message(),
             ));
         }
 
@@ -425,12 +438,15 @@ impl DeltaTableWriter {
             .map(|f| (f.name.name(), &f.columntype))
             .collect();
 
+        let report = |error| anyhow::Error::new(ConnectorDiagnostic::from_anyhow(error, &redactor));
         for f in arrow_schema.fields.iter() {
             let mut data_type = DataType::try_from_arrow(f.data_type()).map_err(|e| {
                 ControllerError::output_transport_error(
                     endpoint_name,
                     true,
-                    anyhow!("error converting arrow field '{f}' to a Delta Lake field: {e}"),
+                    report(anyhow!(
+                        "error converting arrow field '{f}' to a Delta Lake field: {e}"
+                    )),
                 )
             })?;
             if parquet_variant && let Some(sql_type) = sql_types.get(f.name()) {
@@ -438,10 +454,10 @@ impl DeltaTableWriter {
                     ControllerError::output_transport_error(
                         endpoint_name,
                         true,
-                        anyhow!(
+                        report(anyhow!(
                             "error declaring the Delta type of column '{}': {e}",
                             f.name()
-                        ),
+                        )),
                     )
                 })?;
             }
@@ -452,6 +468,7 @@ impl DeltaTableWriter {
             endpoint_id,
             endpoint_name: endpoint_name.to_string(),
             config: config.clone(),
+            redactor: redactor.clone(),
             row_schema,
             arrow_schema,
             struct_fields,
@@ -491,14 +508,14 @@ impl DeltaTableWriter {
                 ControllerError::output_transport_error(
                     endpoint_name,
                     true,
-                    anyhow!(
+                    report(anyhow!(
                         "{}",
                         table_error_text(
                             "error creating or opening delta table",
                             &config.uri,
                             &e.to_string()
                         )
-                    ),
+                    )),
                 )
             })?;
 
@@ -512,7 +529,10 @@ impl DeltaTableWriter {
 
         let merge = if config.is_merge() {
             Some(build_merge_writer(&inner, &task.delta_table).map_err(|e| {
-                ControllerError::invalid_transport_configuration(endpoint_name, &format!("{e:#}"))
+                ControllerError::invalid_transport_configuration(
+                    endpoint_name,
+                    ConnectorDiagnostic::from_anyhow(e, &redactor).message(),
+                )
             })?)
         } else {
             None
@@ -655,6 +675,7 @@ macro_rules! retry {
                         );
 
                         $self.inner.set_health($self.inner.retry_health(&message));
+                        let message = $self.inner.redactor.redact(&message);
                         warn!("delta_table {}: {message}", &$self.inner.endpoint_name);
 
                         sleep(backoff).await;
@@ -1069,14 +1090,19 @@ impl WriterTask {
             }
             Err(e) if checkpoint_due(&self.delta_table, version) => {
                 let message = checkpoint_failure_message(version, &format!("{e:?}"));
-                warn!("delta_table {}: {message}", &self.inner.endpoint_name);
+                warn!(
+                    "delta_table {}: {}",
+                    &self.inner.endpoint_name,
+                    self.inner.redactor.redact(&message)
+                );
                 self.checkpoint_owed = Some(message);
             }
             // A short read or cleanup error: the next commit reloads the table, and
             // the next cleanup removes what this one left.
             Err(e) => warn!(
-                "delta_table {}: committed table version {version}, but its post-commit hook failed (no checkpoint was due: reloading or cleaning up the log failed): {e:?}",
-                &self.inner.endpoint_name
+                "delta_table {}: committed table version {version}, but its post-commit hook failed (no checkpoint was due: reloading or cleaning up the log failed): {}",
+                &self.inner.endpoint_name,
+                self.inner.redactor.redact(&format!("{e:?}"))
             ),
         }
 
@@ -1099,9 +1125,10 @@ impl WriterTask {
                 self.checkpoint_owed = None;
             }
             Err(e) => warn!(
-                "delta_table {}: error writing the owed checkpoint at table version {}: {e:?}",
+                "delta_table {}: error writing the owed checkpoint at table version {}: {}",
                 &self.inner.endpoint_name,
-                self.current_version()
+                self.current_version(),
+                self.inner.redactor.redact(&format!("{e:?}"))
             ),
         }
     }
@@ -1299,6 +1326,7 @@ async fn encode_and_write_range(
                         "Delta table write failed (attempt {retry_count}, retrying in {backoff:?}): {e:?}"
                     );
                     inner.set_health(inner.retry_health(&message));
+                    let message = inner.redactor.redact(&message);
                     warn!("delta_table {}: {message}", inner.endpoint_name);
 
                     sleep(backoff).await;
@@ -1519,7 +1547,7 @@ async fn stream_encode_and_write(
                 inner.endpoint_id,
                 &inner.endpoint_name,
                 false,
-                e,
+                anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &inner.redactor)),
                 Some("delta_uniqueness_violation"),
             );
         }
@@ -1618,7 +1646,11 @@ impl OutputConsumer for DeltaTableWriter {
             // endpoint fault, and the batch is discarded either way.  The
             // Parquet files it wrote are orphans that `VACUUM` collects.
             if self.inner.shutdown.is_cancelled() {
-                info!("delta_table {}: {e}", &self.inner.endpoint_name);
+                info!(
+                    "delta_table {}: {}",
+                    &self.inner.endpoint_name,
+                    self.inner.redactor.redact(&e.to_string())
+                );
                 return;
             }
             self.give_up(&e);
@@ -1627,7 +1659,7 @@ impl OutputConsumer for DeltaTableWriter {
                     self.inner.endpoint_id,
                     &self.inner.endpoint_name,
                     false,
-                    e,
+                    anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &self.inner.redactor)),
                     Some("delta_batch_end"),
                 )
             };
@@ -1651,7 +1683,7 @@ impl OutputConsumer for DeltaTableWriter {
         let _span = info_span!(
             "delta_output",
             endpoint = &*self.inner.endpoint_name,
-            table = &*self.inner.config.uri,
+            table = %self.inner.config.display_uri(),
         )
         .entered();
 
@@ -1671,26 +1703,34 @@ impl OutputConsumer for DeltaTableWriter {
                 self.inner
                     .set_health(waiting_health(&health, waited, count, reported));
             };
+            let mut commit = |payloads: Vec<serde_json::Value>| {
+                let mut all = Vec::new();
+                for payload in payloads {
+                    let adds = serde_json::from_value::<Vec<Add>>(payload)?;
+                    for add in &adds {
+                        check_part_file(&add.path)?;
+                    }
+                    all.extend(adds);
+                }
+                if all.is_empty() {
+                    return Ok(());
+                }
+                // Panic safety: block_on() panics if called from a tokio async context.
+                // steps_processed() is called from the dedicated output thread.
+                TOKIO.block_on(self.task.commit_with_retry(&all))
+            };
             part.commit(
                 count,
                 payload,
                 &self.inner.shutdown,
                 &mut on_wait,
                 |payloads| {
-                    let mut all = Vec::new();
-                    for payload in payloads {
-                        let adds = serde_json::from_value::<Vec<Add>>(payload)?;
-                        for add in &adds {
-                            check_part_file(&add.path)?;
-                        }
-                        all.extend(adds);
-                    }
-                    if all.is_empty() {
-                        return Ok(());
-                    }
-                    // Panic safety: block_on() panics if called from a tokio async context.
-                    // steps_processed() is called from the dedicated output thread.
-                    TOKIO.block_on(self.task.commit_with_retry(&all))
+                    commit(payloads).map_err(|e| {
+                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(
+                            e,
+                            &self.inner.redactor,
+                        ))
+                    })
                 },
             )
         });
@@ -1712,7 +1752,11 @@ impl OutputConsumer for DeltaTableWriter {
             // The Parquet files of an uncommitted transaction are orphans that `VACUUM`
             // collects.
             Err(e) if self.inner.shutdown.is_cancelled() => {
-                info!("delta_table {}: {e:#}", &self.inner.endpoint_name)
+                info!(
+                    "delta_table {}: {}",
+                    &self.inner.endpoint_name,
+                    self.inner.redactor.redact(&format!("{e:#}"))
+                )
             }
             Err(e) => {
                 self.give_up(&e);
@@ -1721,7 +1765,10 @@ impl OutputConsumer for DeltaTableWriter {
                         self.inner.endpoint_id,
                         &self.inner.endpoint_name,
                         false,
-                        e,
+                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(
+                            e,
+                            &self.inner.redactor,
+                        )),
                         Some("delta_commit"),
                     )
                 }
@@ -1882,7 +1929,7 @@ impl DeltaTableWriter {
                         inner.endpoint_id,
                         &inner.endpoint_name,
                         false,
-                        e,
+                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &inner.redactor)),
                         Some("delta_uniqueness_violation"),
                     );
                 }
@@ -2037,6 +2084,7 @@ impl DeltaTableWriter {
                          retrying in {backoff:?}): {e:?}"
                     );
                     inner.set_health(inner.retry_health(&message));
+                    let message = inner.redactor.redact(&message);
                     warn!("delta_table {}: {message}", inner.endpoint_name);
                     let shutdown = inner.shutdown.clone();
                     // Constructed inside the runtime, which `sleep` requires.
@@ -2179,15 +2227,17 @@ impl Encoder for DeltaTableWriter {
     }
 
     fn encode(&mut self, batch: Arc<dyn SerBatchReader>) -> AnyResult<()> {
+        let redactor = self.inner.redactor.clone();
+        let report = |e| anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &redactor));
         let result = if self.merge.is_some() {
-            self.encode_merge(batch)
+            self.encode_merge(batch).map_err(report)
         } else {
-            self.encode_append(batch)
+            self.encode_append(batch).map_err(report)
         };
         if let Err(error) = &result {
             self.give_up(error);
             if self.part.is_some() {
-                self.part_error.get_or_insert_with(|| format!("{error:#}"));
+                self.part_error.get_or_insert_with(|| error.to_string());
             }
         }
         result
@@ -2282,6 +2332,20 @@ pub mod parallel {
     };
     use tempfile::TempDir;
     use tokio_util::sync::CancellationToken;
+
+    /// The output constructor reports an invalid log_retention_duration with its endpoint reference.
+    #[test]
+    fn delta_table_output_redacts_retention_duration() {
+        let value = "invalid-retention-literal";
+        let reference = "${secret:kubernetes:delta_table/retention_duration}";
+        let transport = json!({"name": "delta_table_output", "config": {"uri": "memory://test", "log_retention_duration": value}});
+        assert_eq!(
+            crate::integrated::tests::output_open_error(transport, reference, value),
+            format!(
+                r#"invalid controller configuration: invalid transport configuration for endpoint 'test_output': invalid 'log_retention_duration' value '{reference}': expected the value to start with lowercase "interval" (e.g. "interval 30 days")"#
+            )
+        );
+    }
 
     /// The index of [`value_relation`] on `bigint`.
     pub fn key_relation() -> Relation {
@@ -2514,6 +2578,7 @@ pub mod parallel {
             indexed,
             true,
             None,
+            Default::default(),
         )
     }
 
@@ -2560,6 +2625,7 @@ pub mod parallel {
             true,
             true,
             None,
+            Default::default(),
         )
         .expect("failed to create merge endpoint")
     }
@@ -2595,6 +2661,7 @@ pub mod parallel {
                 leader_host: 1,
                 role: OutputPartRole::Follower(PeerClient::new(&vec![url; 2], None, None).unwrap()),
             }),
+            Arc::default(),
         )
         .unwrap();
 
@@ -2661,6 +2728,7 @@ pub mod parallel {
             false,
             false,
             Some(part),
+            Default::default(),
         )
         .expect("the follower should initialize without the table");
         assert!(
@@ -2689,6 +2757,9 @@ pub mod parallel {
         let uri = dir.path().join("table");
         let uri = uri.to_str().unwrap();
         let leader = Arc::new(CommitLeader::new(2, 0).with_wait_warning(Duration::from_millis(1)));
+        let redactor = Arc::new(feldera_types::secret_redaction::SecretRedactor::new());
+        let reference = "${secret:kubernetes:delta_table/path}";
+        redactor.register(reference, uri);
         let mut endpoint = DeltaTableWriter::new(
             EndpointId::default(),
             "test_endpoint",
@@ -2707,6 +2778,7 @@ pub mod parallel {
                 leader_host: 0,
                 role: OutputPartRole::Leader(leader.clone()),
             }),
+            redactor,
         )
         .unwrap();
         let version = endpoint.task.delta_table.version().unwrap();
@@ -2801,6 +2873,14 @@ pub mod parallel {
         assert_eq!(follower.join().unwrap(), Ok(()));
         assert_eq!(endpoint.task.delta_table.version(), Some(version + 1));
         assert_eq!(last_health(&endpoint), Ok(()));
+
+        // The follower receives the leader's error when its payload contains an invalid action.
+        let payload = json!([uri]);
+        let follower = std::thread::spawn(move || TOKIO.block_on(leader.report(1, 4, Ok(payload))));
+        endpoint.consumer().steps_processed(4);
+        let error = follower.join().unwrap().unwrap_err();
+        assert!(error.contains(reference), "{error}");
+        assert!(!error.contains(uri), "{error}");
     }
 
     /// A leader that waits for the other parts to report a large step reports the wait, but the
@@ -5824,6 +5904,7 @@ pub mod parallel {
             false,
             true,
             None,
+            Default::default(),
         );
         assert!(
             result.is_err(),
@@ -5911,6 +5992,25 @@ pub mod parallel {
     #[engine_test]
     pub fn multiple_batches_multi_thread(engine: &dyn ConnectorTestEngine) {
         multiple_batches_test(engine, 4);
+    }
+
+    /// Replacing the opened table directory with a file makes the writer report its path.
+    #[engine_test]
+    pub fn delta_table_output_redacts_failed_write_path(engine: &dyn ConnectorTestEngine) {
+        let dir = TempDir::new().unwrap();
+        let table = dir.path().join("private-delta-table");
+        let uri = table.to_str().unwrap();
+        let mut endpoint = make_endpoint(1, uri, true);
+        let reference = "${secret:kubernetes:delta/output_path}";
+        endpoint.inner.redactor.register(reference, uri);
+        std::fs::remove_dir_all(&table).unwrap();
+        std::fs::write(&table, b"").unwrap();
+
+        endpoint.consumer().batch_start(0, OutputBatchType::Delta);
+        let batch = build_insert_batch(engine, &make_records(1));
+        let text = endpoint.encode(batch).unwrap_err().to_string();
+        assert!(text.contains("write task(s) failed"), "{text}");
+        assert!(text.contains(reference) && !text.contains(uri), "{text}");
     }
 
     /// Write to a read-only directory should fail with no retries.
@@ -6012,6 +6112,7 @@ pub mod parallel {
             true,
             true,
             None,
+            Default::default(),
         )
         .expect("failed to create endpoint");
 
@@ -6170,6 +6271,7 @@ pub mod parallel {
             true,
             true,
             None,
+            Default::default(),
         )
         .expect("failed to create endpoint");
 
@@ -6399,6 +6501,7 @@ pub mod parallel {
             true,
             true,
             None,
+            Default::default(),
         )
         .expect("failed to create endpoint");
 

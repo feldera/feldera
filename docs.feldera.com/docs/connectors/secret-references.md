@@ -60,15 +60,16 @@ action instead of quoting the rejected value, including for short secrets.
 JSON log fields are redacted before serialization adds JSON escaping.
 
 An error from a driver or client library can echo the connection string or
-the option value it was given. The Postgres connectors show errors from the
-Postgres driver through a wrapper whose text has connection passwords,
-`password=` values and rejected Kafka option values removed and registered
-secret values replaced, so a log line or a message that includes the error
-is safe. The wrapper keeps the raw error in a private field, for code that
-checks its kind or code, and never prints it. Errors from the replication
-library of the Postgres CDC connector, and library errors in other
-connectors, still show as the library writes them, within the registry's
-limits.
+the option value it was given. Connectors report errors through a wrapper
+that first replaces the secret values of the connector, then removes
+connection passwords, `password=` values and rejected Kafka option values
+that are not registered. The wrapper keeps the raw error in a private
+field, for code that checks its kind or code, and never prints it. Postgres
+output wraps errors from connection string parsing, connection setup, SQL
+statements, and transaction rollback, and Postgres CDC wraps errors from
+connection setup and some catalog queries. Neither connector reports errors
+as connector diagnostics yet, so other library errors appear as the library
+writes them, within the registry's redaction limits.
 
 The pipeline also registers values from declared credential fields and replaces
 matching diagnostic text with `[REDACTED]`. The same length and token limits

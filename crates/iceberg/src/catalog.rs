@@ -1,6 +1,7 @@
 //! Iceberg catalog clients, shared by the input and output connectors.
 
 use anyhow::{anyhow, Result as AnyResult};
+use feldera_types::secret::Secret;
 use feldera_types::transport::iceberg::{
     GlueCatalogConfig, IcebergCatalogType, RestCatalogConfig, S3TablesCatalogConfig,
 };
@@ -73,6 +74,12 @@ pub(crate) struct CatalogConfig<'a> {
     pub fileio: &'a HashMap<String, String>,
 }
 
+fn insert_secret(props: &mut HashMap<String, String>, key: &str, secret: &Option<Secret>) {
+    if let Some(secret) = secret {
+        props.insert(key.to_string(), secret.expose_secret().to_owned());
+    }
+}
+
 impl CatalogConfig<'_> {
     /// Connects to the catalog.
     pub(crate) async fn load(&self) -> AnyResult<Arc<dyn Catalog>> {
@@ -92,10 +99,10 @@ impl CatalogConfig<'_> {
                 set(GLUE_CATALOG_PROP_CATALOG_ID, &glue.id);
                 set(GLUE_CATALOG_PROP_URI, &glue.endpoint);
                 set(AWS_ACCESS_KEY_ID, &glue.access_key_id);
-                set(AWS_SECRET_ACCESS_KEY, &glue.secret_access_key);
-                set(AWS_SESSION_TOKEN, &glue.session_token);
                 set(AWS_PROFILE_NAME, &glue.profile_name);
                 set(AWS_REGION_NAME, &glue.region);
+                insert_secret(&mut props, AWS_SECRET_ACCESS_KEY, &glue.secret_access_key);
+                insert_secret(&mut props, AWS_SESSION_TOKEN, &glue.session_token);
                 let catalog = GlueCatalogBuilder::default()
                     .with_storage_factory(storage_factory())
                     .load("glue".to_string(), props)
@@ -112,11 +119,11 @@ impl CatalogConfig<'_> {
                 set(REST_CATALOG_PROP_WAREHOUSE, &rest.warehouse);
                 set("audience", &rest.audience);
                 set("resource", &rest.resource);
-                set("credential", &rest.credential);
                 set("oauth2-server-uri", &rest.oauth2_server_uri);
                 set("prefix", &rest.prefix);
                 set("scope", &rest.scope);
-                set("token", &rest.token);
+                insert_secret(&mut props, "credential", &rest.credential);
+                insert_secret(&mut props, "token", &rest.token);
                 set_rest_auth_type(&mut props, rest);
                 for (header, value) in rest.headers.iter().flatten() {
                     props.insert(format!("header.{header}"), value.clone());
@@ -143,10 +150,18 @@ impl CatalogConfig<'_> {
                 // These keys authenticate the S3 Tables API client. The `s3.*` FileIO
                 // keys authenticate reads of the table's files. Each ignores the other's.
                 set(S3TABLES_PROP_ACCESS_KEY_ID, &s3tables.access_key_id);
-                set(S3TABLES_PROP_SECRET_ACCESS_KEY, &s3tables.secret_access_key);
-                set(S3TABLES_PROP_SESSION_TOKEN, &s3tables.session_token);
                 set(S3TABLES_PROP_PROFILE_NAME, &s3tables.profile_name);
                 set(S3TABLES_PROP_REGION_NAME, &s3tables.region);
+                insert_secret(
+                    &mut props,
+                    S3TABLES_PROP_SECRET_ACCESS_KEY,
+                    &s3tables.secret_access_key,
+                );
+                insert_secret(
+                    &mut props,
+                    S3TABLES_PROP_SESSION_TOKEN,
+                    &s3tables.session_token,
+                );
                 let catalog = S3TablesCatalogBuilder::default()
                     .with_storage_factory(storage_factory())
                     .load("s3tables".to_string(), props)

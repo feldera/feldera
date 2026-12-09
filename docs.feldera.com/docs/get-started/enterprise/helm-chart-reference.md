@@ -329,7 +329,7 @@ pipeline:
                 feldera.com/sidecar-of: "{id}"
 ```
 
-The runner ignores fields that it does not know. For example, a rule with `port:` instead of `ports:` admits its peers on all ports.
+The runner refuses to start if the policy has a field that it does not know, for example `port:` in place of `ports:`. Its log names the field.
 
 The policy finds the pipeline's pods by their label `feldera.com/pipeline-id`. A custom pipeline template (`kubernetesRunner.allowCustomPipelineTemplate`) must keep this label on its pods, with the value `{id}`.
 

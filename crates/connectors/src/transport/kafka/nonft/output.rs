@@ -1,12 +1,13 @@
 use crate::transport::kafka::metrics::KafkaOutputMetrics;
 use crate::transport::kafka::producer_creation_error;
 use crate::transport::kafka::{
-    DeferredLogging, OauthbearerAuth, PemToLocation, buffered_bytes, build_headers, diagnostic,
+    DeferredLogging, OauthbearerAuth, PemToLocation, buffered_bytes, build_headers,
     generate_oauthbearer_token, kafka_send, rdkafka_loglevel_from, resolve_oauthbearer_auth,
 };
 use crate::util::MemoryUseReporter;
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow, bail};
+use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::secret_redaction::SecretRedactor;
@@ -150,7 +151,10 @@ impl KafkaOutputContext {
                 if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
                     cb.report_diagnostic(
                         false,
-                        diagnostic(AnyError::new(error.clone()), &self.redactor),
+                        ConnectorDiagnostic::from_anyhow(
+                            AnyError::new(error.clone()),
+                            &self.redactor,
+                        ),
                         Some("kafka_nonft_delivery"),
                     );
                 }
@@ -242,7 +246,7 @@ impl ClientContext for KafkaOutputContext {
         if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
             cb.report_diagnostic(
                 fatal,
-                diagnostic(
+                ConnectorDiagnostic::from_anyhow(
                     anyhow!("Kafka producer error: {error}; Reason: {reason}"),
                     &self.redactor,
                 ),
@@ -304,7 +308,7 @@ impl KafkaOutputEndpoint {
         redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         Self::create(config, endpoint_name, shutdown, redactor.clone())
-            .map_err(|e| AnyError::new(diagnostic(e, &redactor)))
+            .map_err(|e| AnyError::new(ConnectorDiagnostic::from_anyhow(e, &redactor)))
     }
 
     fn create(
@@ -450,7 +454,7 @@ impl OutputEndpoint for KafkaOutputEndpoint {
                     "error retrieving metadata for topic '{}': {e}",
                     self.config.topic
                 );
-                AnyError::new(diagnostic(error, &context.redactor))
+                AnyError::new(ConnectorDiagnostic::from_anyhow(error, &context.redactor))
             })?;
         callbacks.set_custom_metrics(context.metrics.clone());
         *context.callbacks.write().unwrap() = Some(callbacks);
@@ -466,8 +470,12 @@ impl OutputEndpoint for KafkaOutputEndpoint {
         let record = <BaseRecord<(), [u8], ()>>::to(&self.config.topic)
             .payload(buffer)
             .headers(self.headers.clone());
-        self.send(record)
-            .map_err(|e| AnyError::new(diagnostic(e, &self.kafka_producer.context().redactor)))
+        self.send(record).map_err(|e| {
+            AnyError::new(ConnectorDiagnostic::from_anyhow(
+                e,
+                &self.kafka_producer.context().redactor,
+            ))
+        })
     }
 
     fn push_key(
@@ -494,8 +502,12 @@ impl OutputEndpoint for KafkaOutputEndpoint {
         }
 
         record = record.headers(all_headers);
-        self.send(record)
-            .map_err(|e| AnyError::new(diagnostic(e, &self.kafka_producer.context().redactor)))
+        self.send(record).map_err(|e| {
+            AnyError::new(ConnectorDiagnostic::from_anyhow(
+                e,
+                &self.kafka_producer.context().redactor,
+            ))
+        })
     }
 
     /// Waits until Kafka has acknowledged or failed every record sent so far.
@@ -523,7 +535,10 @@ impl OutputEndpoint for KafkaOutputEndpoint {
                     state.pending.len(),
                     self.config.topic
                 );
-                return Err(AnyError::new(diagnostic(error, &context.redactor)));
+                return Err(AnyError::new(ConnectorDiagnostic::from_anyhow(
+                    error,
+                    &context.redactor,
+                )));
             }
             state = context
                 .delivery_done

@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (SQL): `GEOGRAPHY` is now the name of a built-in type,
+  which Feldera does not support yet.  To use a user-defined type named
+  `geography`, write its name in quotes, as in `c "geography"`.  Before,
+  `c geography` was accepted.  Tables and columns named `geography` are
+  unchanged.
+
 - Behavior change (Kafka output connector): when the pipeline uses the
   `exactly_once` fault tolerance model, the pipeline now ignores
   [`enable_output_buffer`](/connectors#configuring-the-output-buffer) on a
@@ -167,6 +173,16 @@ Source edition can be found on github.
   results do not change.  The statistics in the Delta log and in Iceberg
   manifests do not change.
 
+- Incompatible change (Enterprise, Kubernetes): the Kubernetes runner
+  refuses to start if the
+  [network policy](/get-started/enterprise/helm-chart-reference#network-policy)
+  has a field that it does not know, for example `port:` in place of
+  `ports:`.  Before, the runner ignored such a field, so a rule with a
+  misspelled field could admit more traffic than intended.  Before you
+  upgrade, check `pipeline.networkPolicy.extraIngress` and fix or remove
+  any field that the runner does not know.  The runner's log names the
+  field.
+
 ## v0.395.0
 
 - Incompatible change (connectors): a distributed input connector that
@@ -191,19 +207,29 @@ Source edition can be found on github.
   `PostgresTlsConfig.ssl_client_key` and `PubSubInputConfig.credentials` have
   type `Option<Secret>`. NATS uses `Option<Secret>` for `Auth.jwt`, `Auth.nkey`,
   and `Auth.token`, and `Secret` for `UserAndPassword.password` and
-  `Credentials::FromString`. The debug output of a `Secret` shows `[REDACTED]`.
+  `Credentials::FromString`. Iceberg uses `Option<Secret>` for `secret_access_key` and
+  `session_token` in `GlueCatalogConfig` and `S3TablesCatalogConfig`, and for
+  `credential` and `token` in `RestCatalogConfig`.
+  `S3InputConfig.aws_secret_access_key` and `DynamoDBWriterConfig.aws_secret_access_key`
+  also have type `Option<Secret>`. The debug output of a `Secret` shows `[REDACTED]`.
   Use `Secret::new(value)` to create a secret and `expose_secret()` to read it.
   The JSON configuration, the REST API, and the OpenAPI schema do not change.
 
-- Rust API change (`dbsp_connectors` and `feldera-adapterlib` crates):
+- Rust API change (`dbsp_connectors`, `feldera-adapterlib`, `feldera-datagen`, and `feldera-iceberg` crates):
   `input_transport_config_to_endpoint`, `output_transport_config_to_endpoint`,
   `create_integrated_input_endpoint`, and `create_integrated_output_endpoint`
   each take the endpoint secret redactor as a new argument.
   `InputEndpointStatus::new` and `ControllerStatus::add_output` take it too.
+  So do the constructors for `DeltaTableInputEndpoint`, `DeltaTableWriter`,
+  `IcebergInputEndpoint`, `IcebergOutputEndpoint`, `ClockEndpoint`,
+  `GeneratorEndpoint`, and `DynamoDBOutputEndpoint`.
+  `InputTransportFactory::endpoint` also takes the redactor.
   `InputConsumer::report_diagnostic` and `OutputEndpointCallbacks::report_diagnostic`
   forward the message to `error` by default. `ConnectorDiagnostic::from_library`
-  keeps the error and its causes and applies the endpoint redactor.
-  S2, Pub/Sub, NATS, and Kafka transport errors now show the full cause chain in the controller message and error details.
+  and `ConnectorDiagnostic::from_anyhow` redact the error and its causes with the endpoint redactor.
+  For transport errors, the controller message and the error details show the same text.
+  Both show the error and the causes the connector reports. This applies to all
+  connectors except Postgres output and Postgres CDC input.
   This Rust API change needs no configuration change.
 
 - Connectors: if a Postgres query fails after startup, the message shows

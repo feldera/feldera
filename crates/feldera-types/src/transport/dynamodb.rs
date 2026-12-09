@@ -1,3 +1,4 @@
+use crate::secret::Secret;
 use crate::size::{ConfigSize, LegacySizeUnit};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -95,7 +96,8 @@ pub struct DynamoDBWriterConfig {
     pub aws_access_key_id: Option<String>,
 
     /// AWS secret access key.
-    pub aws_secret_access_key: Option<String>,
+    #[schema(value_type = Option<String>)]
+    pub aws_secret_access_key: Option<Secret>,
 
     /// Maximum number of write requests in one DynamoDB write call.
     ///
@@ -296,7 +298,9 @@ impl crate::sensitive::SensitiveValues for DynamoDBWriterConfig {
     fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
         crate::sensitive::visit_optional(
             "aws_secret_access_key",
-            self.aws_secret_access_key.as_deref(),
+            self.aws_secret_access_key
+                .as_ref()
+                .map(Secret::expose_secret),
             visit,
         );
         if let Some(url) = &self.endpoint_url {
@@ -308,6 +312,26 @@ impl crate::sensitive::SensitiveValues for DynamoDBWriterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The AWS secret key round-trips through JSON and stays hidden in Debug.
+    #[test]
+    fn aws_secret_key_round_trip_and_debug() {
+        for key in ["literal-dynamodb-key", "${secret:kubernetes:name/key}"] {
+            let config: DynamoDBWriterConfig = serde_json::from_value(serde_json::json!({
+                "region": "r", "table": "t", "aws_secret_access_key": key
+            }))
+            .unwrap();
+            let json = serde_json::to_value(&config).unwrap();
+            assert_eq!(json["aws_secret_access_key"], key);
+            assert_eq!(
+                serde_json::from_value::<DynamoDBWriterConfig>(json).unwrap(),
+                config
+            );
+            let debug = format!("{config:?}");
+            assert!(!debug.contains(key), "{debug}");
+            assert!(debug.contains("[REDACTED]"), "{debug}");
+        }
+    }
 
     fn config(write_mode: DynamoDBWriteMode, batch_size: Option<usize>) -> DynamoDBWriterConfig {
         DynamoDBWriterConfig {

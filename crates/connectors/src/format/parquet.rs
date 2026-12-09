@@ -8,6 +8,7 @@ use arrow::datatypes::{
     TimeUnit,
 };
 use bytes::Bytes;
+use datafusion::datasource::physical_plan::parquet::Int96Coercer;
 use erased_serde::Serialize as ErasedSerialize;
 use feldera_adapterlib::ConnectorMetadata;
 use feldera_adapterlib::catalog::StagedBuffers;
@@ -18,7 +19,11 @@ use feldera_types::serde_with_context::serde_config::{
 };
 use feldera_types::serde_with_context::{DateFormat, SqlSerdeConfig, TimeFormat, TimestampFormat};
 use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
+    ParquetRecordBatchReaderBuilder,
+};
+use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
 use serde::Deserialize;
 use serde_arrow::schema::SerdeArrowSchema;
@@ -54,6 +59,35 @@ pub const fn default_arrow_serde_config() -> &'static SqlSerdeConfig {
         positional_fields: false,
         absent_columns: None,
     }
+}
+
+/// Retype `metadata`'s INT96 columns as microsecond timestamps with `timezone`.
+///
+/// arrow-rs decodes INT96 as nanoseconds, which wrap outside 1677..2262: Spark's 9999-12-31 reads as 1816.
+pub(crate) fn int96_as_micros(
+    metadata: ArrowReaderMetadata,
+    timezone: Option<Arc<str>>,
+) -> Result<ArrowReaderMetadata, ParquetError> {
+    let Some(schema) = Int96Coercer::new(
+        metadata.parquet_schema(),
+        metadata.schema(),
+        &TimeUnit::Microsecond,
+    )
+    .with_timezone(timezone)
+    .coerce() else {
+        return Ok(metadata);
+    };
+    ArrowReaderMetadata::try_new(
+        Arc::clone(metadata.metadata()),
+        ArrowReaderOptions::new().with_schema(Arc::new(schema)),
+    )
+}
+
+fn open_parquet_reader(data: Bytes) -> Result<ParquetRecordBatchReader, ParquetError> {
+    let metadata = ArrowReaderMetadata::load(&data, ArrowReaderOptions::new())?;
+    ParquetRecordBatchReaderBuilder::new_with_metadata(data, int96_as_micros(metadata, None)?)
+        .with_batch_size(1_000_000)
+        .build()
 }
 
 /// CSV format parser.
@@ -112,7 +146,7 @@ impl Parser for ParquetParser {
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
         let bytes = Bytes::copy_from_slice(data);
 
-        let parquet_reader = match ParquetRecordBatchReader::try_new(bytes, 1_000_000) {
+        let parquet_reader = match open_parquet_reader(bytes) {
             Ok(parquet_reader) => parquet_reader,
             Err(e) => {
                 return (
