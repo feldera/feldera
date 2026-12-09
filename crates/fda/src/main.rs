@@ -1690,6 +1690,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
             silent_bootstrap,
             concurrent_bootstrap,
             no_dismiss_error,
+            staged_version,
         } => {
             if initial != "standby" && initial != "paused" && initial != "running" {
                 eprintln!("Unsupported `--initial`: {}", initial);
@@ -1765,7 +1766,8 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
             };
 
             let mut print_every_30_seconds = Instant::now();
-            let mut compiling = true;
+            // A staged start replaces the active program, so it does not wait for its compilation
+            let mut compiling = staged_version.is_none();
             while compiling {
                 let pc = client
                     .get_pipeline()
@@ -1806,14 +1808,18 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                 trace!("{:#?}", response);
             }
 
-            let response = client
+            let mut request = client
                 .post_pipeline_start()
                 .pipeline_name(name.clone())
                 .initial(&initial)
                 .bootstrap_policy(&bootstrap_policy)
                 .silent_bootstrap(silent_bootstrap)
                 .concurrent_bootstrap(concurrent_bootstrap)
-                .dismiss_error(false) // It has already been separately dismissed
+                .dismiss_error(false); // It has already been separately dismissed
+            if let Some(version) = staged_version {
+                request = request.staged_program_version(version);
+            }
+            let response = request
                 .send()
                 .await
                 .map_err(handle_errors_fatal(
@@ -2040,6 +2046,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                     silent_bootstrap,
                     concurrent_bootstrap,
                     no_dismiss_error,
+                    staged_version: None,
                 },
                 client,
             ))
@@ -2666,6 +2673,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                         silent_bootstrap,
                         concurrent_bootstrap,
                         no_dismiss_error,
+                        staged_version: None,
                     },
                     client,
                 ))
@@ -3671,6 +3679,75 @@ async fn program(format: OutputFormat, action: ProgramAction, client: Client) {
                 }
             }
         }
+        ProgramAction::Stage {
+            name,
+            program_path,
+            udf_rs,
+            udf_toml,
+            stdin,
+        } => {
+            let (Ok(program_code), Ok(udf_rust), Ok(udf_toml)) = (
+                read_program_code(program_path, stdin).await,
+                read_file(udf_rs).await,
+                read_file(udf_toml).await,
+            ) else {
+                // Already reported error in read_program_code or read_file.
+                std::process::exit(1);
+            };
+            let response = client
+                .patch_staged_program()
+                .pipeline_name(name)
+                .body(PatchStagedProgram {
+                    program_code,
+                    udf_rust,
+                    udf_toml,
+                    program_config: None,
+                })
+                .send()
+                .await
+                .map_err(handle_errors_fatal(
+                    client.baseurl().to_string(),
+                    "Failed to stage the program",
+                    1,
+                ))
+                .unwrap()
+                .into_inner();
+            match format {
+                OutputFormat::Text => match &response.staged_program {
+                    Some(staged) => {
+                        println!("Program staged as version {}.", staged.program_version.0)
+                    }
+                    None => println!(
+                        "The program is the same as the active program. No program is staged."
+                    ),
+                },
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&response)
+                            .expect("Failed to serialize the pipeline")
+                    );
+                }
+                _ => {
+                    eprintln!("Unsupported output format: {}", format);
+                    std::process::exit(1);
+                }
+            }
+        }
+        ProgramAction::DiscardStaged { name } => {
+            client
+                .delete_staged_program()
+                .pipeline_name(name)
+                .send()
+                .await
+                .map_err(handle_errors_fatal(
+                    client.baseurl().to_string(),
+                    "Failed to discard the staged program",
+                    1,
+                ))
+                .unwrap();
+            println!("Staged program discarded.");
+        }
         ProgramAction::Status { name } => {
             let response = client
                 .get_pipeline()
@@ -3693,6 +3770,14 @@ async fn program(format: OutputFormat, action: ProgramAction, client: Client) {
                         response.program_version.0,
                         response.program_status_since
                     );
+                    if let Some(staged) = &response.staged_program {
+                        println!(
+                            "Staged: {:#?} (version {}, last updated {})",
+                            staged.program_status,
+                            staged.program_version.0,
+                            staged.program_status_since
+                        );
+                    }
                 }
                 OutputFormat::Json => {
                     println!(

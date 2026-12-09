@@ -10,6 +10,13 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Unstable feature `staged_program`: a new program can compile while the
+  pipeline runs its active program, and the next start uses it without a
+  compilation.  Use `PATCH /v0/pipelines/{name}/staged` and
+  `/start?staged_program_version=N`, `Pipeline.stage()` in the Python SDK, or
+  `fda program stage`.  See
+  [Compiling a new program before the restart](/pipelines/modifying#compiling-a-new-program-before-the-restart).
+
 - Connectors: the DynamoDB output connector has a new gauge,
   `dynamodb_output_workers_waiting_for_slot`, the number of worker threads
   that wait for a write slot right now.  The existing
