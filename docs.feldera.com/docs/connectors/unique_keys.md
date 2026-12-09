@@ -78,6 +78,8 @@ The specific behavior of this transformation depends on the data format and tran
   `"update_format": "insert_delete"`.
 - [Postgres output connector](/connectors/sinks/postgresql)
 - [Delta Lake output connector](/connectors/sinks/delta)
+- [Iceberg output connector](/connectors/sinks/iceberg)
+- [DynamoDB output connector](/connectors/sinks/dynamodb)
 
 :::info
 
