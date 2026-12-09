@@ -217,6 +217,45 @@ Full or partial updates are also supported if the table has a [primary key](/sql
 ```
 The `vendor_id` column must be a primary key. The vendors table may have more columns, but only the `vendor_address` column will be updated by the update event above. An `update` payload that contains all of the table columns is equivalent to an `insert`.  In a program that sets [`FELDERA_LAZY_UPSERT`](/sql/grammar#experimental-options) to `ON`, a table with a primary key and no `LATENESS` column rejects `update` events; send an `insert` of the whole row instead, which replaces the row with the same key.
 
+#### Output with an index
+
+An output connector writes each change to a view as a `delete` event or an
+`insert` event, and puts up to `buffer_size_records` events in each message. A
+Kafka output connector with an
+[`index`](/connectors/unique_keys#views-with-unique-keys) instead writes one
+message for each key that a step changes. The message key holds the columns of
+the index as a JSON object, and the message value holds one event:
+
+| Change | Message key | Message value |
+|---|---|---|
+| Insert | `{"id":1}` | `{"insert":{"id":1,"s":"new"}}` |
+| Update | `{"id":1}` | `{"insert":{"id":1,"s":"new"}}` |
+| Delete | `{"id":1}` | `{"delete":{"id":1,"s":"old"}}` |
+
+An update is an `insert` event with the new row, which replaces the row with
+the same key. The last message of a key therefore either holds the whole row
+or is a `delete` event, so that the topic can use log compaction. A table with
+a primary key on the index columns that reads the topic in the insert/delete
+format holds the rows of the view.
+
+To write a tombstone after each `delete` event, set
+`"tombstones_on_delete": true` in the format configuration. A tombstone is a
+message with the same key and a null value, which lets log compaction remove
+the deleted key from the topic. With this setting, the connector writes two
+messages for a deleted key, in this order:
+
+| Message | Message key | Message value |
+|---|---|---|
+| `delete` event | `{"id":1}` | `{"delete":{"id":1,"s":"old"}}` |
+| Tombstone | `{"id":1}` | No value (null) |
+
+A Kafka output connector in a pipeline with exactly-once fault tolerance
+cannot write tombstones (see [Message keys with exactly-once fault
+tolerance](/connectors/sinks/kafka#message-keys-with-exactly-once-fault-tolerance)).
+
+A connector with an `index` ignores `buffer_size_records`. Only the Kafka
+output transport supports the insert/delete format with an `index`.
+
 ### The raw format
 
 This format is applicable to append-only event streams where rows can only
@@ -365,7 +404,7 @@ CREATE TABLE part (
 - `update_format`: Choose data change event format for this connector. Supported values are `insert_delete` and `raw`. The default is `insert_delete`.
 - `array`: Whether to enable array encoding. The default is `false`.
 - `lines`: How many input lines may be part of a JSON value. The default, `multiple`, allows individual JSON values to span multiple lines. Specify `single` to limit support to newline-delimited JSON (NDJSON), a subset of JSON which does not allow a new-line inside a value.
-- `buffer_size_records`: Maximum number of records to batch into a single output message (output connectors only). When this threshold is reached, the encoder flushes the buffer to the transport. The default is `10000`.
+- `buffer_size_records`: Maximum number of records to batch into a single output message (output connectors only). When this threshold is reached, the encoder flushes the buffer to the transport. The default is `10000`. A connector with an `index` writes one record in each message and ignores this option.
 
 See also the [input/output connector tutorial](/tutorials/basics/part3.md).
 

@@ -71,7 +71,13 @@ impl OutputFormat for JsonOutputFormat {
             json_config.update_format = JsonUpdateFormat::Redis;
         };
 
-        validate(&json_config, endpoint_name, is_index, value_schema)?;
+        validate(
+            &json_config,
+            endpoint_name,
+            is_index,
+            &config.transport,
+            value_schema,
+        )?;
 
         // Snowflake and Debezium require one record per message.
         if matches!(
@@ -97,23 +103,52 @@ impl OutputFormat for JsonOutputFormat {
     }
 }
 
+/// Checks the configuration of a JSON encoder.
+///
+/// # Arguments
+///
+/// * `config` - The format configuration of the connector.
+/// * `endpoint_name` - The name of the output endpoint, for error messages.
+/// * `is_index` - Whether the connector has an `index`.
+/// * `transport` - The transport that the encoder writes to.
+/// * `value_schema` - The relation whose rows the encoder writes.
+///
+/// # Returns
+///
+/// An error that names the first invalid option, if any.
 fn validate(
     config: &JsonEncoderConfig,
     endpoint_name: &str,
     is_index: bool,
+    transport: &TransportConfig,
     value_schema: &Relation,
 ) -> Result<(), ControllerError> {
     if is_index {
-        if !matches!(config.update_format, JsonUpdateFormat::Debezium) {
+        if !matches!(
+            config.update_format,
+            JsonUpdateFormat::InsertDelete | JsonUpdateFormat::Debezium
+        ) {
             return Err(ControllerError::invalid_encoder_configuration(
                 endpoint_name,
-                "JSON encoder supports 'index' only with the 'debezium' update format",
+                "JSON encoder supports 'index' only with the 'insert_delete' and 'debezium' update formats",
             ));
         }
         if config.key_fields.is_some() {
             return Err(ControllerError::invalid_encoder_configuration(
                 endpoint_name,
                 "'key_fields' cannot be used with 'index': the columns of the index are the key",
+            ));
+        }
+        // A transport that cannot send a message key fails each indexed message.
+        if matches!(config.update_format, JsonUpdateFormat::InsertDelete)
+            && !matches!(transport, TransportConfig::KafkaOutput(_))
+        {
+            return Err(ControllerError::invalid_encoder_configuration(
+                endpoint_name,
+                &format!(
+                    "the 'insert_delete' update format with an 'index' writes a key in each message, which the '{}' transport cannot send: use the 'kafka_output' transport or remove 'index'",
+                    transport.name()
+                ),
             ));
         }
     } else if config.tombstones_on_delete.is_some() {
@@ -190,7 +225,7 @@ pub(crate) struct JsonEncoder {
     config: JsonEncoderConfig,
     input_is_indexed: bool,
     /// The key relation of the index that the connector's `index` property names. With an
-    /// index, the encoder writes one Debezium record for each key.
+    /// index, the encoder writes one message for each key.
     index: Option<Relation>,
     view_name: SqlIdentifier,
     value_schema_str: Option<String>,
@@ -261,71 +296,70 @@ impl JsonEncoder {
         }
     }
 
-    /// Encodes each key of the indexed `batch` as one Debezium record, keyed by the index
-    /// columns: `c` with `after` for an insert, `d` with `before` for a delete, and `u` with
-    /// both for an update. A `d` record is followed by a tombstone, unless
-    /// `tombstones_on_delete` is `false`.
+    /// Encodes each key of the indexed `batch` as one message, keyed by the index columns.
+    ///
+    /// The value of the message holds one event, in the connector's update format. A
+    /// tombstone, which is a message with the same key and no value, follows each deletion
+    /// when `tombstones_on_delete` is `true`. This is the default of the `debezium` update
+    /// format only.
+    ///
+    /// # Arguments
+    ///
+    /// * `batch` - The changes of one step to the index.
+    ///
+    /// # Returns
+    ///
+    /// An error if a key of the batch has more than one old or new row, or if a message
+    /// does not fit in the transport's buffer. The first error ends the batch: the messages
+    /// of the keys before it are written, and the keys after it are not.
     fn encode_indexed(&mut self, batch: Arc<dyn SerBatchReader>) -> AnyResult<()> {
-        let index_name = &self.index.as_ref().unwrap().name;
-        let tombstones = self.config.tombstones_on_delete.unwrap_or(true);
+        let index_name = self.index.as_ref().unwrap().name.clone();
+        let default_tombstones = matches!(self.config.update_format, JsonUpdateFormat::Debezium);
+        let tombstones = self
+            .config
+            .tombstones_on_delete
+            .unwrap_or(default_tombstones);
         let mut cursor =
             batch.cursor(RecordFormat::Json(self.config.json_flavor.clone().unwrap()))?;
 
         while cursor.key_valid() {
             let Some(operation) =
-                indexed_operation_type(&self.view_name, index_name, cursor.as_mut())?
+                indexed_operation_type(&self.view_name, &index_name, cursor.as_mut())?
             else {
                 cursor.step_key()?;
                 continue;
             };
 
-            let key = &mut self.key_buffer;
-            key.clear();
-            match &self.key_schema_str {
-                Some(schema) => write!(key, r#"{{"schema":{schema},"payload":"#)?,
-                None => key.extend_from_slice(br#"{"payload":"#),
-            }
-            cursor.serialize_key(key)?;
-            key.push(b'}');
-
-            let value = &mut self.buffer;
-            value.clear();
+            self.key_buffer.clear();
+            self.buffer.clear();
             if self.config.array {
-                value.push(b'[');
+                self.buffer.push(b'[');
             }
-            let start = value.len();
-            let op = match operation {
-                IndexedOperationType::Insert => "c",
-                IndexedOperationType::Delete => "d",
-                IndexedOperationType::Upsert => "u",
-            };
-            match &self.value_schema_str {
-                Some(schema) => write!(value, r#"{{"schema":{schema},"payload":{{"op":"{op}""#)?,
-                None => write!(value, r#"{{"payload":{{"op":"{op}""#)?,
-            }
-            // `indexed_operation_type` leaves at most one value of each weight.
-            for (field, weight) in [("before", -1), ("after", 1)] {
-                cursor.rewind_vals();
-                while cursor.val_valid() {
-                    if cursor.weight() == weight {
-                        write!(value, r#","{field}":"#)?;
-                        cursor.serialize_val(value)?;
-                    }
-                    cursor.step_val();
+            let start = self.buffer.len();
+            match self.config.update_format {
+                JsonUpdateFormat::InsertDelete => {
+                    self.write_indexed_insert_delete(cursor.as_mut(), &operation)?
                 }
+                JsonUpdateFormat::Debezium => {
+                    self.write_indexed_debezium(cursor.as_mut(), &operation)?
+                }
+                // `validate` rejects an index with any other format.
+                ref update_format => bail!(
+                    "internal error: the JSON encoder cannot write the '{update_format}' update format with an index"
+                ),
             }
-            value.extend_from_slice(b"}}");
 
             // The message holds the key and the value with its closing `]` or `\n`.
-            let required = self.key_buffer.len() + value.len() + 1;
+            let required = self.key_buffer.len() + self.buffer.len() + 1;
             if required > self.max_buffer_size {
                 return Err(record_too_long(
                     self.max_buffer_size,
                     required,
-                    &value[start..],
+                    &self.buffer[start..],
                 ));
             }
-            value.push(if self.config.array { b']' } else { b'\n' });
+            self.buffer
+                .push(if self.config.array { b']' } else { b'\n' });
 
             self.output_consumer
                 .push_key(Some(&self.key_buffer), Some(&self.buffer), &[], 1);
@@ -336,6 +370,101 @@ impl JsonEncoder {
             }
             cursor.step_key()?;
         }
+
+        Ok(())
+    }
+
+    /// Writes the `insert_delete` message of the cursor's current key: the key to
+    /// `self.key_buffer`, and the event to the end of `self.buffer`.
+    ///
+    /// The key is the index columns as a JSON object, such as `{"id":1}`. The event is
+    /// `{"insert": <new row>}` for an insert or an update, and `{"delete": <old row>}` for a
+    /// delete. An update is an insert, which replaces the row with the same key, so that the
+    /// last event of a key holds the whole row.
+    ///
+    /// # Arguments
+    ///
+    /// * `cursor` - A cursor of an indexed batch, at the key to encode.
+    /// * `operation` - The change to the key, which [`indexed_operation_type`] returns.
+    ///
+    /// # Returns
+    ///
+    /// An error if the key or the row cannot be serialized.
+    fn write_indexed_insert_delete(
+        &mut self,
+        cursor: &mut dyn SerCursor,
+        operation: &IndexedOperationType,
+    ) -> AnyResult<()> {
+        cursor.serialize_key(&mut self.key_buffer)?;
+
+        let (event, weight) = match operation {
+            IndexedOperationType::Insert | IndexedOperationType::Upsert => ("insert", 1),
+            IndexedOperationType::Delete => ("delete", -1),
+        };
+        write!(self.buffer, r#"{{"{event}":"#)?;
+        // `indexed_operation_type` leaves one value of this weight.
+        cursor.rewind_vals();
+        while cursor.val_valid() {
+            if cursor.weight() == weight {
+                cursor.serialize_val(&mut self.buffer)?;
+            }
+            cursor.step_val();
+        }
+        self.buffer.push(b'}');
+
+        Ok(())
+    }
+
+    /// Writes the Debezium message of the cursor's current key: the key to `self.key_buffer`,
+    /// and the event to the end of `self.buffer`.
+    ///
+    /// The key is the index columns, in a `payload`. The event is `c` with `after` for an
+    /// insert, `d` with `before` for a delete, and `u` with both for an update. In the
+    /// `kafka_connect_json_converter` flavor, the key and the event also hold their schemas.
+    ///
+    /// # Arguments
+    ///
+    /// * `cursor` - A cursor of an indexed batch, at the key to encode.
+    /// * `operation` - The change to the key, which [`indexed_operation_type`] returns.
+    ///
+    /// # Returns
+    ///
+    /// An error if the key or a row cannot be serialized.
+    fn write_indexed_debezium(
+        &mut self,
+        cursor: &mut dyn SerCursor,
+        operation: &IndexedOperationType,
+    ) -> AnyResult<()> {
+        let key = &mut self.key_buffer;
+        match &self.key_schema_str {
+            Some(schema) => write!(key, r#"{{"schema":{schema},"payload":"#)?,
+            None => key.extend_from_slice(br#"{"payload":"#),
+        }
+        cursor.serialize_key(key)?;
+        key.push(b'}');
+
+        let value = &mut self.buffer;
+        let op = match operation {
+            IndexedOperationType::Insert => "c",
+            IndexedOperationType::Delete => "d",
+            IndexedOperationType::Upsert => "u",
+        };
+        match &self.value_schema_str {
+            Some(schema) => write!(value, r#"{{"schema":{schema},"payload":{{"op":"{op}""#)?,
+            None => write!(value, r#"{{"payload":{{"op":"{op}""#)?,
+        }
+        // `indexed_operation_type` leaves at most one value of each weight.
+        for (field, weight) in [("before", -1), ("after", 1)] {
+            cursor.rewind_vals();
+            while cursor.val_valid() {
+                if cursor.weight() == weight {
+                    write!(value, r#","{field}":"#)?;
+                    cursor.serialize_val(value)?;
+                }
+                cursor.step_val();
+            }
+        }
+        value.extend_from_slice(b"}}");
 
         Ok(())
     }
@@ -648,6 +777,7 @@ pub mod test {
     use serde_json::{Value, json};
     use std::{
         borrow::Cow,
+        collections::BTreeMap,
         sync::{Arc, Mutex},
     };
 
@@ -1070,11 +1200,17 @@ pub mod test {
         relations::basic_key("json_output_key")
     }
 
-    /// Returns the error of a JSON encoder with `format_config` on [`relation`], if any. With
-    /// `is_index`, the encoder is attached to the index [`key_relation`].
+    /// Returns the error of a JSON encoder with `format_config` on [`relation`] that writes to a
+    /// file, if any. With `is_index`, the encoder is attached to the index [`key_relation`].
     fn encoder_error(format_config: Value, is_index: bool) -> Option<String> {
+        let transport = json!({ "name": "file_output", "config": { "path": "/dev/null" } });
+        encoder_error_on(transport, format_config, is_index)
+    }
+
+    /// Like [`encoder_error`], for an encoder that writes to `transport`.
+    fn encoder_error_on(transport: Value, format_config: Value, is_index: bool) -> Option<String> {
         let mut connector = json!({
-            "transport": { "name": "file_output", "config": { "path": "/dev/null" } },
+            "transport": transport,
             "format": { "name": "json", "config": format_config },
         });
         if is_index {
@@ -1094,16 +1230,17 @@ pub mod test {
             .map(|error| error.to_string())
     }
 
-    /// With an index, the encoder takes only the Debezium format, without `key_fields`.
+    /// With an index, the encoder takes only the insert/delete and Debezium formats, without
+    /// `key_fields`.
     #[engine_test]
-    pub fn index_requires_debezium_without_key_fields(_engine: &dyn ConnectorTestEngine) {
+    pub fn index_requires_a_keyed_format_without_key_fields(_engine: &dyn ConnectorTestEngine) {
         let indexed_encoder_error = |format_config| encoder_error(format_config, true);
         assert_eq!(
-            indexed_encoder_error(json!({"update_format": "insert_delete"})).as_deref(),
+            indexed_encoder_error(json!({"update_format": "snowflake"})).as_deref(),
             Some(
                 "invalid controller configuration: invalid format configuration for output \
-                 endpoint 'test_output': JSON encoder supports 'index' only with the 'debezium' \
-                 update format"
+                 endpoint 'test_output': JSON encoder supports 'index' only with the \
+                 'insert_delete' and 'debezium' update formats"
             )
         );
         assert_eq!(
@@ -1119,6 +1256,27 @@ pub mod test {
             indexed_encoder_error(json!({"update_format": "debezium"})),
             None
         );
+    }
+
+    /// With an index, the insert/delete format is valid only on the Kafka transport, which
+    /// sends the key of each message.
+    #[engine_test]
+    pub fn insert_delete_index_requires_kafka(_engine: &dyn ConnectorTestEngine) {
+        let config = json!({"update_format": "insert_delete"});
+        assert_eq!(
+            encoder_error(config.clone(), true).as_deref(),
+            Some(
+                "invalid controller configuration: invalid format configuration for output \
+                 endpoint 'test_output': the 'insert_delete' update format with an 'index' \
+                 writes a key in each message, which the 'file_output' transport cannot send: \
+                 use the 'kafka_output' transport or remove 'index'"
+            )
+        );
+        let kafka = json!({
+            "name": "kafka_output",
+            "config": { "bootstrap.servers": "localhost:9092", "topic": "json_output" },
+        });
+        assert_eq!(encoder_error_on(kafka, config, true), None);
     }
 
     /// `tombstones_on_delete` is valid only with an index.
@@ -1213,6 +1371,15 @@ pub mod test {
             key_fields: None,
             tombstones_on_delete,
         };
+        indexed_encoder_with(config, consumer)
+    }
+
+    /// Returns an encoder with `config` of the index [`key_relation`] on [`relation`] that
+    /// writes to `consumer`, and the messages that it writes.
+    fn indexed_encoder_with(
+        config: JsonEncoderConfig,
+        consumer: MockOutputConsumer,
+    ) -> (JsonEncoder, Output) {
         let output = consumer.data.clone();
         let encoder = JsonEncoder::new(
             Box::new(consumer),
@@ -1339,52 +1506,244 @@ pub mod test {
         }
     }
 
-    /// With an index, a message fits in the transport's buffer when its key, its value, and the
-    /// closing `\n` of the value fit.
-    #[engine_test]
-    pub fn debezium_indexed_record_too_long(engine: &dyn ConnectorTestEngine) {
-        let rows = [(1, r#"{"id": 0, "b": true, "i": null, "s": "foo"}"#)];
-        let (mut encoder, output) = indexed_encoder(None, MockOutputConsumer::new());
-        let messages = encode_indexed(engine, &mut encoder, &output, &rows).unwrap();
-        let (key, value) = &messages[0];
-        let size = key.len() + value.as_ref().unwrap().len();
-
-        let consumer = MockOutputConsumer::with_max_buffer_size_bytes(size);
-        let (mut encoder, output) = indexed_encoder(None, consumer);
-        let fitting = encode_indexed(engine, &mut encoder, &output, &rows).unwrap();
-        assert_eq!(fitting, messages);
-
-        let consumer = MockOutputConsumer::with_max_buffer_size_bytes(size - 1);
-        let (mut encoder, output) = indexed_encoder(None, consumer);
-        let error = encode_indexed(engine, &mut encoder, &output, &rows).unwrap_err();
-        let expected = format!(
-            "JSON record exceeds maximum buffer size supported by the output transport. Max \
-             supported buffer size is {} bytes, but the following record requires {size} bytes: ",
-            size - 1
-        );
-        assert!(error.to_string().starts_with(&expected), "{error}");
+    /// Returns an encoder that writes `update_format` for the index [`key_relation`] on
+    /// [`relation`] to `consumer`, and the messages that it writes.
+    fn indexed_format_encoder(
+        update_format: JsonUpdateFormat,
+        consumer: MockOutputConsumer,
+    ) -> (JsonEncoder, Output) {
+        let config = JsonEncoderConfig {
+            update_format,
+            json_flavor: None,
+            buffer_size_records: 1,
+            array: false,
+            key_fields: None,
+            tombstones_on_delete: None,
+        };
+        indexed_encoder_with(config, consumer)
     }
 
-    /// With an index, a key with two new values is an error.
+    /// With an index, a message fits in the transport's buffer when its key, its value, and the
+    /// closing `\n` of the value fit. A longer message is an error in each update format.
     #[engine_test]
-    pub fn debezium_indexed_non_unique_key(engine: &dyn ConnectorTestEngine) {
-        let (mut encoder, output) = indexed_encoder(None, MockOutputConsumer::new());
-        let error = encode_indexed(
-            engine,
-            &mut encoder,
-            &output,
-            &[
-                (1, r#"{"id": 0, "b": true, "i": null, "s": "foo"}"#),
-                (1, r#"{"id": 0, "b": false, "i": null, "s": "foo"}"#),
-            ],
-        )
-        .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Error description: Multiple new values for the same key."),
-            "{error}"
+    pub fn indexed_record_too_long(engine: &dyn ConnectorTestEngine) {
+        let rows = [(1, r#"{"id": 0, "b": true, "i": null, "s": "foo"}"#)];
+        for update_format in [Debezium, InsertDelete] {
+            let encode = |consumer: MockOutputConsumer| {
+                let (mut encoder, output) = indexed_format_encoder(update_format.clone(), consumer);
+                encode_indexed(engine, &mut encoder, &output, &rows)
+            };
+            let messages = encode(MockOutputConsumer::new()).unwrap();
+            let (key, value) = &messages[0];
+            let size = key.len() + value.as_ref().unwrap().len();
+
+            let fitting = encode(MockOutputConsumer::with_max_buffer_size_bytes(size)).unwrap();
+            assert_eq!(fitting, messages, "{update_format}");
+
+            let error =
+                encode(MockOutputConsumer::with_max_buffer_size_bytes(size - 1)).unwrap_err();
+            let expected = format!(
+                "JSON record exceeds maximum buffer size supported by the output transport. Max \
+                 supported buffer size is {} bytes, but the following record requires {size} \
+                 bytes: ",
+                size - 1
+            );
+            assert!(
+                error.to_string().starts_with(&expected),
+                "{update_format}: {error}"
+            );
+        }
+    }
+
+    /// With an index, a key with two new values is an error in each update format.
+    #[engine_test]
+    pub fn indexed_non_unique_key(engine: &dyn ConnectorTestEngine) {
+        for update_format in [Debezium, InsertDelete] {
+            let (mut encoder, output) =
+                indexed_format_encoder(update_format.clone(), MockOutputConsumer::new());
+            let error = encode_indexed(
+                engine,
+                &mut encoder,
+                &output,
+                &[
+                    (1, r#"{"id": 0, "b": true, "i": null, "s": "foo"}"#),
+                    (1, r#"{"id": 0, "b": false, "i": null, "s": "foo"}"#),
+                ],
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Error description: Multiple new values for the same key."),
+                "{update_format}: {error}"
+            );
+        }
+    }
+
+    /// Returns an insert/delete encoder of the index [`key_relation`] on [`relation`], and the
+    /// messages that it writes.
+    fn insert_delete_indexed_encoder(
+        array: bool,
+        tombstones_on_delete: Option<bool>,
+    ) -> (JsonEncoder, Output) {
+        let config = JsonEncoderConfig {
+            update_format: InsertDelete,
+            json_flavor: None,
+            // An encoder with an index writes one record in each message.
+            buffer_size_records: 3,
+            array,
+            key_fields: None,
+            tombstones_on_delete,
+        };
+        indexed_encoder_with(config, MockOutputConsumer::new())
+    }
+
+    /// With an index, each key that a step changes is one insert/delete message keyed by the
+    /// index columns: `insert` with the new row for an insert or an update, and `delete` with
+    /// the old row for a delete, with no tombstone. Each value is one line.
+    #[engine_test]
+    pub fn insert_delete_indexed(engine: &dyn ConnectorTestEngine) {
+        let (mut encoder, output) = insert_delete_indexed_encoder(false, None);
+        let key = |id: i64| json!({"id": id});
+
+        let old_0 = r#"{"id": 0, "b": true, "i": null, "s": "foo"}"#;
+        let new_0 = r#"{"id": 0, "b": false, "i": 5, "s": "foo"}"#;
+        let old_1 = r#"{"id": 1, "b": false, "i": 10, "s": "bar"}"#;
+        let row = |row: &str| serde_json::from_str::<Value>(row).unwrap();
+
+        let steps = [
+            (
+                vec![(1, old_0), (1, old_1)],
+                vec![
+                    (key(0), json!({"insert": row(old_0)})),
+                    (key(1), json!({"insert": row(old_1)})),
+                ],
+            ),
+            (
+                vec![(-1, old_0), (1, new_0), (-1, old_1)],
+                vec![
+                    (key(0), json!({"insert": row(new_0)})),
+                    (key(1), json!({"delete": row(old_1)})),
+                ],
+            ),
+            (
+                vec![(-1, new_0)],
+                vec![(key(0), json!({"delete": row(new_0)}))],
+            ),
+        ];
+        for (step, (rows, expected)) in steps.into_iter().enumerate() {
+            let messages = encode_indexed(engine, &mut encoder, &output, &rows).unwrap();
+            assert_eq!(messages_json(&messages), expected, "step {step}");
+            for (_key, value) in &messages {
+                let value = value.as_ref().unwrap();
+                let newlines = value.iter().filter(|byte| **byte == b'\n').count();
+                assert_eq!((newlines, value.last()), (1, Some(&b'\n')), "step {step}");
+            }
+        }
+    }
+
+    /// With `array`, the value of each indexed insert/delete message is an array of one event.
+    /// With `tombstones_on_delete`, a tombstone follows a delete.
+    #[engine_test]
+    pub fn insert_delete_indexed_array_with_tombstones(engine: &dyn ConnectorTestEngine) {
+        let (mut encoder, output) = insert_delete_indexed_encoder(true, Some(true));
+        let row = r#"{"id": 0, "b": true, "i": null, "s": "foo"}"#;
+        let row_json: Value = serde_json::from_str(row).unwrap();
+        let key = json!({"id": 0});
+
+        let messages = encode_indexed(engine, &mut encoder, &output, &[(1, row)]).unwrap();
+        assert_eq!(
+            messages_json(&messages),
+            [(key.clone(), json!([{"insert": row_json}]))]
         );
+
+        let messages = encode_indexed(engine, &mut encoder, &output, &[(-1, row)]).unwrap();
+        assert_eq!(
+            messages_json(&messages),
+            [
+                (key.clone(), json!([{"delete": row_json}])),
+                (key, Value::Null)
+            ]
+        );
+    }
+
+    /// Random histories of a keyed view, encoded with an index in the insert/delete format.
+    ///
+    /// Each step writes one message for each key that it changes, and the key of the message
+    /// is the same text each time. A consumer that applies each message to the row of its key,
+    /// replacing the row on `insert` and removing it on `delete`, holds the view after each
+    /// step, and each `delete` holds the row that it removes. The keys whose last message is an
+    /// `insert`, with the rows of those messages, are the final view, which is what a consumer
+    /// of a compacted topic reads.
+    #[engine_test]
+    pub fn random_insert_delete_indexed(engine: &dyn ConnectorTestEngine) {
+        // Each step maps some keys to the value of their column `i`, or to `None` for no row.
+        let histories = prop::collection::vec(
+            prop::collection::btree_map(0..5i64, prop::option::of(0..3i64), 1..5),
+            1..8,
+        );
+        proptest!(|(history in histories)| {
+            let (mut encoder, output) = insert_delete_indexed_encoder(false, None);
+            // The view, the consumer's copy of it, and the last event of each key, all by the
+            // text of the message key.
+            let mut view: BTreeMap<String, Value> = BTreeMap::new();
+            let mut replica: BTreeMap<String, Value> = BTreeMap::new();
+            let mut last_events: BTreeMap<String, Value> = BTreeMap::new();
+
+            for step in history {
+                let mut changes: Vec<(i64, String)> = Vec::new();
+                let mut changed_keys = 0;
+                for (id, i) in step {
+                    let key = format!(r#"{{"id":{id}}}"#);
+                    let new = i.map(|i| json!({"id": id, "b": true, "i": i, "s": "row"}));
+                    let old = match &new {
+                        Some(new) => view.insert(key, new.clone()),
+                        None => view.remove(&key),
+                    };
+                    if old == new {
+                        continue;
+                    }
+                    changed_keys += 1;
+                    changes.extend(old.map(|old| (-1, old.to_string())));
+                    changes.extend(new.map(|new| (1, new.to_string())));
+                }
+                if changes.is_empty() {
+                    continue;
+                }
+                let changes: Vec<(i64, &str)> = changes
+                    .iter()
+                    .map(|(weight, row)| (*weight, row.as_str()))
+                    .collect();
+                let messages = encode_indexed(engine, &mut encoder, &output, &changes).unwrap();
+                prop_assert_eq!(messages.len(), changed_keys);
+
+                for (key, value) in messages {
+                    let key = String::from_utf8(key).unwrap();
+                    let event: Value = serde_json::from_slice(&value.unwrap()).unwrap();
+                    let members = event.as_object().unwrap();
+                    prop_assert_eq!(members.len(), 1, "{}", &event);
+                    let (name, row) = members.iter().next().unwrap();
+                    match name.as_str() {
+                        "insert" => {
+                            replica.insert(key.clone(), row.clone());
+                        }
+                        "delete" => {
+                            let removed = replica.remove(&key);
+                            prop_assert_eq!(removed.as_ref(), Some(row));
+                        }
+                        _ => prop_assert!(false, "unexpected event {}", &event),
+                    }
+                    last_events.insert(key, event);
+                }
+                prop_assert_eq!(&replica, &view);
+            }
+
+            let compacted: BTreeMap<String, Value> = last_events
+                .into_iter()
+                .filter_map(|(key, event)| Some((key, event.get("insert")?.clone())))
+                .collect();
+            prop_assert_eq!(compacted, view);
+        });
     }
 
     /// Redis output keys a record by its key fields: a delete has no value, and an insert's
