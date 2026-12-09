@@ -816,6 +816,7 @@ fn limited_optional_storage_status_details() -> impl Strategy<Value = Option<ser
                 size: None,
                 steps: Some(v.1),
                 processed_records: None,
+                multihost_uuid: None,
             }];
             Some(serde_json::to_value(&StorageStatusDetails { checkpoints }).unwrap())
         }
@@ -4147,6 +4148,7 @@ async fn pipeline_deployment() {
                 size: None,
                 steps: None,
                 processed_records: None,
+                multihost_uuid: None,
             }],
         })
         .unwrap(),
@@ -4188,6 +4190,7 @@ async fn pipeline_deployment() {
                 size: None,
                 steps: None,
                 processed_records: None,
+                multihost_uuid: None,
             }],
         })
         .unwrap(),

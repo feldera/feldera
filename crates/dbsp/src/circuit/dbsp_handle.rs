@@ -2618,6 +2618,7 @@ pub struct CheckpointBuilder<'a> {
     name: Option<String>,
     steps: Option<u64>,
     processed_records: Option<u64>,
+    multihost_uuid: Option<Uuid>,
 }
 
 impl<'a> CheckpointBuilder<'a> {
@@ -2627,6 +2628,7 @@ impl<'a> CheckpointBuilder<'a> {
             name: None,
             steps: None,
             processed_records: None,
+            multihost_uuid: None,
         }
     }
 
@@ -2650,6 +2652,15 @@ impl<'a> CheckpointBuilder<'a> {
     pub fn with_processed_records(self, processed_records: u64) -> Self {
         Self {
             processed_records: Some(processed_records),
+            ..self
+        }
+    }
+
+    /// Marks the checkpoint to be created as part of the multihost checkpoint
+    /// `multihost_uuid`, if it is `Some`.
+    pub fn with_multihost_uuid(self, multihost_uuid: Option<Uuid>) -> Self {
+        Self {
+            multihost_uuid,
             ..self
         }
     }
@@ -2710,6 +2721,7 @@ impl<'a> CheckpointBuilder<'a> {
             name: self.name,
             steps: self.steps,
             processed_records: self.processed_records,
+            multihost_uuid: self.multihost_uuid,
         })
     }
 }
@@ -2739,6 +2751,7 @@ pub struct CheckpointCommitter {
     name: Option<String>,
     steps: Option<u64>,
     processed_records: Option<u64>,
+    multihost_uuid: Option<Uuid>,
 }
 
 impl CheckpointCommitter {
@@ -2864,6 +2877,7 @@ impl CheckpointCommitter {
             self.name,
             self.steps,
             self.processed_records,
+            self.multihost_uuid,
         )?;
         Ok(CheckpointPublisher {
             checkpointer: self.checkpointer,
@@ -3664,6 +3678,39 @@ pub(crate) mod tests {
             dbsp.restored_batch_versions(),
             &RestoredBatchVersions::from([(version, n_batches)])
         );
+    }
+
+    /// A checkpoint records the multihost UUID that it is given, also in the
+    /// catalog that a restart reads.
+    #[test]
+    fn checkpoint_records_multihost_uuid() {
+        let temp = tempdir().expect("Can't create temp dir for storage");
+        let (mut dbsp, _) = mkcircuit(mkconfig(temp.path())).unwrap();
+        dbsp.transaction().unwrap();
+        let multihost_uuid = Uuid::now_v7();
+        let with = dbsp
+            .checkpoint()
+            .with_multihost_uuid(Some(multihost_uuid))
+            .run()
+            .expect("commit failed");
+        assert_eq!(with.multihost_uuid, Some(multihost_uuid));
+        dbsp.transaction().unwrap();
+        let without = dbsp.checkpoint().run().expect("commit failed");
+        assert_eq!(without.multihost_uuid, None);
+        drop(dbsp);
+
+        let (mut dbsp, _) = mkcircuit(mkconfig(temp.path())).unwrap();
+        let listed: Vec<_> = dbsp
+            .list_checkpoints()
+            .unwrap()
+            .into_iter()
+            .map(|cpm| (cpm.uuid, cpm.multihost_uuid))
+            .collect();
+        assert!(
+            listed.contains(&(with.uuid, Some(multihost_uuid))),
+            "{listed:?}"
+        );
+        assert!(listed.contains(&(without.uuid, None)), "{listed:?}");
     }
 
     #[test]

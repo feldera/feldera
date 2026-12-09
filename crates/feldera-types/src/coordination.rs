@@ -68,7 +68,10 @@
 //! The coordinator is responsible for coordinating checkpoints as well.  It
 //! reads a stream of [CheckpointCoordination] updates from each pipeline to
 //! track the status.  To execute a checkpoint, it calls
-//! `/coordination/checkpoint/prepare` on each pipeline.  The pipelines may
+//! `/coordination/checkpoint/prepare` on each pipeline, with the same
+//! `multihost_uuid` for every pipeline in the body, which each pipeline records
+//! in its checkpoint's [CheckpointMetadata](crate::checkpoint::CheckpointMetadata)
+//! so that the checkpoints of the pipelines can be matched.  The pipelines may
 //! update their status to indicate that some of their input connectors have
 //! barriers; if so, then the coordinator should force steps until the barriers
 //! are cleared.  When all of the pipelines are ready, the coordinator uses

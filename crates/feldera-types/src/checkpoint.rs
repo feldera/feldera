@@ -173,6 +173,75 @@ pub struct CheckpointMetadata {
     pub steps: Option<u64>,
     /// Total number of records processed.
     pub processed_records: Option<u64>,
+    /// The UUID of the multihost checkpoint that this checkpoint is part of.
+    ///
+    /// The coordinator gives the same value to each host of a multihost
+    /// pipeline, so this identifies the checkpoints of the hosts that go
+    /// together.  `None` for a single-host pipeline, and for a checkpoint that
+    /// a legacy coordinator or pipeline made.
+    pub multihost_uuid: Option<Uuid>,
+}
+
+impl CheckpointMetadata {
+    /// Returns the key that matches this checkpoint with the checkpoints of
+    /// the other hosts of a multihost pipeline, or `None` for a very old
+    /// checkpoint.
+    pub fn multihost_key(&self) -> Option<MultihostCheckpointKey> {
+        Some(MultihostCheckpointKey {
+            multihost_uuid: self.multihost_uuid,
+            steps: self.steps?,
+            fingerprint: self.fingerprint,
+        })
+    }
+}
+
+/// Identifies a multihost checkpoint, that is, the checkpoints of the hosts of
+/// a multihost pipeline that go together.
+///
+/// The order of the keys is the order in which the checkpoints were made, as
+/// far as the keys can tell.  This is important because a restore of the
+/// latest checkpoint takes the newest key that every host has.  Keys sort
+/// from oldest to newest:
+///
+/// - A key with a `multihost_uuid` is newer than a key without one, because
+///   only newer versions write one.  Keys with one sort by it, and the
+///   coordinator makes it with [Uuid::now_v7], so this is the order in which
+///   the coordinator made the checkpoints.
+///
+/// - Keys without a `multihost_uuid`, from older versions, sort by step count.
+///   Two checkpoints of different runs can have the same step count, so this
+///   is only a fallback.
+///
+/// If the coordinator goes back to a legacy version, the checkpoints that it
+/// makes have no `multihost_uuid`.  After the coordinator goes forward again,
+/// these checkpoints sort as older than the checkpoints from before the
+/// downgrade, so a restore of the latest checkpoint can take an older one.
+/// A fallback to the step count for keys with and without a `multihost_uuid`
+/// is not possible, because the order would not be transitive.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MultihostCheckpointKey {
+    // The order of the fields sets the order of the keys.
+    /// See [CheckpointMetadata::multihost_uuid].
+    pub multihost_uuid: Option<Uuid>,
+    /// Total number of steps made.
+    pub steps: u64,
+    /// Fingerprint of the circuit, so that only checkpoints of the same
+    /// circuit match.
+    pub fingerprint: u64,
+}
+
+impl std::fmt::Display for MultihostCheckpointKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} steps and fingerprint {}",
+            self.steps, self.fingerprint
+        )?;
+        if let Some(multihost_uuid) = self.multihost_uuid {
+            write!(f, " (multihost checkpoint {multihost_uuid})")?;
+        }
+        Ok(())
+    }
 }
 
 /// Identifies a host within a multihost pipeline.
@@ -362,6 +431,48 @@ mod tests {
         let deps: CheckpointDependencies = serde_json::from_str(&json).unwrap();
         assert_eq!(deps.state_files(), state_files.as_slice());
         assert_eq!(deps.batches(), batches.as_slice());
+    }
+
+    /// A catalog entry from before `multihost_uuid` parses, and its key falls
+    /// back to the step count.
+    #[test]
+    fn metadata_without_multihost_uuid_parses() {
+        let md: CheckpointMetadata = serde_json::from_str(
+            r#"{"uuid":"00000000-0000-0000-0000-000000000001","identifier":null,
+                "fingerprint":7,"size":null,"steps":3,"processed_records":null}"#,
+        )
+        .unwrap();
+        assert_eq!(md.multihost_uuid, None);
+        assert_eq!(
+            md.multihost_key(),
+            Some(MultihostCheckpointKey {
+                multihost_uuid: None,
+                steps: 3,
+                fingerprint: 7
+            })
+        );
+        let md = CheckpointMetadata { steps: None, ..md };
+        assert_eq!(md.multihost_key(), None);
+    }
+
+    /// Keys sort in the order in which the checkpoints were made.
+    #[test]
+    fn multihost_key_order() {
+        let key = |multihost_uuid, steps| MultihostCheckpointKey {
+            multihost_uuid,
+            steps,
+            fingerprint: 1,
+        };
+        let (older, newer) = (Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2)));
+        // Legacy keys sort by step count.
+        assert!(key(None, 1) < key(None, 2));
+        // A key with a `multihost_uuid` is newer than a legacy key.
+        assert!(key(None, 1000) < key(older, 1));
+        // After a restore from an older checkpoint, the newer checkpoint can
+        // have fewer steps.
+        assert!(key(older, 100) < key(newer, 50));
+        // Checkpoints of different runs can have the same step count.
+        assert_ne!(key(older, 5), key(newer, 5));
     }
 
     #[test]

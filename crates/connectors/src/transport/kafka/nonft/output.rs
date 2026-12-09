@@ -1,7 +1,7 @@
 use crate::transport::kafka::metrics::KafkaOutputMetrics;
 use crate::transport::kafka::producer_creation_error;
 use crate::transport::kafka::{
-    DeferredLogging, OauthbearerAuth, PemToLocation, buffered_bytes, build_headers,
+    DeferredLogging, OauthbearerAuth, PemToLocation, buffered_bytes, build_headers, diagnostic,
     generate_oauthbearer_token, kafka_send, rdkafka_loglevel_from, resolve_oauthbearer_auth,
 };
 use crate::util::MemoryUseReporter;
@@ -9,6 +9,7 @@ use crate::{OutputEndpoint, OutputEndpointCallbacks};
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow, bail};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::kafka::{KafkaOutputConfig, check_kafka_options};
 use rdkafka::client::OAuthToken;
 use rdkafka::message::{Header, OwnedHeaders};
@@ -74,6 +75,7 @@ struct KafkaOutputContext {
     delivery_done: Condvar,
 
     deferred_logging: DeferredLogging,
+    redactor: Arc<SecretRedactor>,
 
     oauthbearer_config: OauthbearerAuth,
 
@@ -83,7 +85,7 @@ struct KafkaOutputContext {
 }
 
 impl KafkaOutputContext {
-    fn new(kafka_config: &KafkaOutputConfig) -> AnyResult<Self> {
+    fn new(kafka_config: &KafkaOutputConfig, redactor: Arc<SecretRedactor>) -> AnyResult<Self> {
         let oauthbearer_config = resolve_oauthbearer_auth(
             &kafka_config.kafka_options,
             kafka_config.oauth_provider,
@@ -97,6 +99,7 @@ impl KafkaOutputContext {
             delivery_state: Mutex::new(DeliveryState::default()),
             delivery_done: Condvar::new(),
             deferred_logging: DeferredLogging::new(),
+            redactor,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
         })
@@ -134,17 +137,20 @@ impl KafkaOutputContext {
                 // one fact that the pipeline is stopping.
                 self.metrics.delivery_errors.fetch_add(1, Ordering::Relaxed);
                 debug!(
-                    "a record queued for topic '{}' was purged at shutdown: {error}",
-                    self.topic
+                    "{}",
+                    self.redactor.redact(&format!(
+                        "a record queued for topic '{}' was purged at shutdown: {error}",
+                        self.topic
+                    ))
                 );
                 return;
             }
             Some(error) => {
                 self.metrics.delivery_errors.fetch_add(1, Ordering::Relaxed);
                 if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
-                    cb.error(
+                    cb.report_diagnostic(
                         false,
-                        AnyError::new(error.clone()),
+                        diagnostic(AnyError::new(error.clone()), &self.redactor),
                         Some("kafka_nonft_delivery"),
                     );
                 }
@@ -212,7 +218,10 @@ impl ClientContext for KafkaOutputContext {
             // so the log says why the pipeline stalled.
             let _guard = span(&self.topic);
             warn!(
-                "Kafka producer lost its broker connection and is reconnecting: {error}; {reason}"
+                "{}",
+                self.redactor.redact(&format!(
+                    "Kafka producer lost its broker connection and is reconnecting: {error}; {reason}"
+                ))
             );
             return;
         }
@@ -231,9 +240,12 @@ impl ClientContext for KafkaOutputContext {
         }
 
         if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
-            cb.error(
+            cb.report_diagnostic(
                 fatal,
-                anyhow!("Kafka producer error: {error}; Reason: {reason}"),
+                diagnostic(
+                    anyhow!("Kafka producer error: {error}; Reason: {reason}"),
+                    &self.redactor,
+                ),
                 Some("kafka_nonft_producer"),
             );
         }
@@ -286,9 +298,20 @@ fn span(topic: &str) -> EnteredSpan {
 
 impl KafkaOutputEndpoint {
     pub fn new(
+        config: KafkaOutputConfig,
+        endpoint_name: &str,
+        shutdown: CancellationToken,
+        redactor: Arc<SecretRedactor>,
+    ) -> AnyResult<Self> {
+        Self::create(config, endpoint_name, shutdown, redactor.clone())
+            .map_err(|e| AnyError::new(diagnostic(e, &redactor)))
+    }
+
+    fn create(
         mut config: KafkaOutputConfig,
         endpoint_name: &str,
         shutdown: CancellationToken,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         let _guard = span(&config.topic);
         // Create Kafka producer configuration.
@@ -314,7 +337,7 @@ impl KafkaOutputEndpoint {
         }
 
         // Context object to intercept message delivery events.
-        let context = KafkaOutputContext::new(&config)?;
+        let context = KafkaOutputContext::new(&config, redactor)?;
 
         let message_max_bytes = client_config
             .get("message.max.bytes")
@@ -413,8 +436,8 @@ impl OutputEndpoint for KafkaOutputEndpoint {
         //
         // We don't actually care about the metadata.
         let _guard = span(&self.config.topic);
-        self.kafka_producer
-            .context()
+        let context = self.kafka_producer.context();
+        context
             .deferred_logging
             .with_deferred_logging(|| {
                 self.kafka_producer.client().fetch_metadata(
@@ -423,12 +446,12 @@ impl OutputEndpoint for KafkaOutputEndpoint {
                 )
             })
             .map_err(|e| {
-                anyhow!(
+                let error = anyhow!(
                     "error retrieving metadata for topic '{}': {e}",
                     self.config.topic
-                )
+                );
+                AnyError::new(diagnostic(error, &context.redactor))
             })?;
-        let context = self.kafka_producer.context();
         callbacks.set_custom_metrics(context.metrics.clone());
         *context.callbacks.write().unwrap() = Some(callbacks);
         Ok(())
@@ -444,6 +467,7 @@ impl OutputEndpoint for KafkaOutputEndpoint {
             .payload(buffer)
             .headers(self.headers.clone());
         self.send(record)
+            .map_err(|e| AnyError::new(diagnostic(e, &self.kafka_producer.context().redactor)))
     }
 
     fn push_key(
@@ -471,6 +495,7 @@ impl OutputEndpoint for KafkaOutputEndpoint {
 
         record = record.headers(all_headers);
         self.send(record)
+            .map_err(|e| AnyError::new(diagnostic(e, &self.kafka_producer.context().redactor)))
     }
 
     /// Waits until Kafka has acknowledged or failed every record sent so far.
@@ -493,11 +518,12 @@ impl OutputEndpoint for KafkaOutputEndpoint {
         let mut state = context.delivery_state.lock().unwrap();
         while !state.pending.is_empty() {
             if self.shutdown.is_cancelled() {
-                bail!(
+                let error = anyhow!(
                     "gave up waiting for {} records to reach Kafka topic '{}' because the pipeline is shutting down",
                     state.pending.len(),
                     self.config.topic
                 );
+                return Err(AnyError::new(diagnostic(error, &context.redactor)));
             }
             state = context
                 .delivery_done
@@ -532,7 +558,7 @@ mod tests {
 
     fn context() -> (KafkaOutputContext, Arc<RecordingCallbacks>) {
         let config = serde_json::from_value(serde_json::json!({"topic": "test"})).unwrap();
-        let context = KafkaOutputContext::new(&config).unwrap();
+        let context = KafkaOutputContext::new(&config, Arc::default()).unwrap();
         let callbacks = Arc::new(RecordingCallbacks::default());
         *context.callbacks.write().unwrap() = Some(callbacks.clone());
         (context, callbacks)

@@ -113,11 +113,37 @@ pub(super) fn endpoint(
         serde_json::from_value(config).unwrap(),
         "test_endpoint",
         CancellationToken::new(),
+        Arc::default(),
     )
     .unwrap();
     let callbacks = Arc::new(RecordingCallbacks::default());
     endpoint.connect(callbacks.clone()).unwrap();
     (endpoint, callbacks)
+}
+
+/// A topic with a NUL byte makes `connect` fail without a broker.
+/// The error must show the reference, not the topic.
+#[test]
+fn connect_redacts_invalid_topic() {
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+    use feldera_types::secret_redaction::SecretRedactor;
+
+    let topic = "private-output\0topic";
+    let reference = "${secret:kubernetes:kafka-output/topic}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, topic);
+    let config = serde_json::from_value(json!({"topic": topic, "bootstrap.servers": ""})).unwrap();
+    let mut endpoint =
+        KafkaOutputEndpoint::new(config, "test_endpoint", CancellationToken::new(), redactor)
+            .unwrap();
+    let error = endpoint
+        .connect(Arc::new(RecordingCallbacks::default()))
+        .unwrap_err();
+    let diagnostic = error.downcast::<ConnectorDiagnostic>().unwrap();
+    assert_eq!(
+        diagnostic.message(),
+        format!("error retrieving metadata for topic '{reference}': FFI nul error")
+    );
 }
 
 #[test]
@@ -169,7 +195,9 @@ fn a_broker_outage_stalls_the_sink_and_loses_nothing() {
     }))
     .unwrap();
     let shutdown = CancellationToken::new();
-    let mut endpoint = KafkaOutputEndpoint::new(config, "test_endpoint", shutdown.clone()).unwrap();
+    let mut endpoint =
+        KafkaOutputEndpoint::new(config, "test_endpoint", shutdown.clone(), Arc::default())
+            .unwrap();
     let callbacks = Arc::new(RecordingCallbacks::default());
     endpoint.connect(callbacks.clone()).unwrap();
 

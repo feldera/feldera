@@ -3392,13 +3392,31 @@ pub mod test_http_helpers {
         /// Takes a checkpoint on every host, as the coordinator does, and
         /// returns each host's checkpoint id.
         pub(crate) async fn checkpoint(&self) -> Vec<Uuid> {
+            self.checkpoint_metadata(Some(Uuid::now_v7()))
+                .await
+                .into_iter()
+                .map(|cpm| cpm.uuid)
+                .collect()
+        }
+
+        /// Takes a checkpoint on every host, as the coordinator does, and
+        /// returns each host's checkpoint.  Sends `multihost_uuid` in the
+        /// prepare request, or no body if it is `None`, as a legacy
+        /// coordinator does.
+        pub(crate) async fn checkpoint_metadata(
+            &self,
+            multihost_uuid: Option<Uuid>,
+        ) -> Vec<feldera_types::checkpoint::CheckpointMetadata> {
             use feldera_types::coordination::CheckpointCoordination;
             for server in &self.servers {
-                let response = server
-                    .post("/coordination/checkpoint/prepare")
-                    .send()
-                    .await
-                    .unwrap();
+                let request = server.post("/coordination/checkpoint/prepare");
+                let request = match multihost_uuid {
+                    Some(multihost_uuid) => {
+                        request.send_json(&json!({ "multihost_uuid": multihost_uuid }))
+                    }
+                    None => request.send(),
+                };
+                let response = request.await.unwrap();
                 assert!(response.status().is_success());
             }
             self.wait_checkpoint_status(CheckpointCoordination::Ready)
@@ -3423,7 +3441,12 @@ pub mod test_http_helpers {
                     .json()
                     .await
                     .unwrap();
-                ids.push(checkpoints.last().expect("the host has a checkpoint").uuid);
+                ids.push(
+                    checkpoints
+                        .last()
+                        .expect("the host has a checkpoint")
+                        .clone(),
+                );
             }
             ids
         }
@@ -5742,11 +5765,30 @@ async fn coordination_checkpoint_status(
     ))
 }
 
+/// Request body for `POST /coordination/checkpoint/prepare`.
+///
+/// The body is optional, because a legacy coordinator sends none.
+#[derive(Deserialize)]
+struct CoordinationCheckpointPrepareBody {
+    /// The UUID of the multihost checkpoint, the same for every host.
+    multihost_uuid: Option<Uuid>,
+}
+
 #[post("/coordination/checkpoint/prepare")]
 async fn coordination_checkpoint_prepare(
     state: WebData<ServerState>,
+    body: web::Bytes,
 ) -> Result<HttpResponse, PipelineError> {
-    state.controller()?.prepare_checkpoint();
+    let multihost_uuid = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<CoordinationCheckpointPrepareBody>(&body)
+            .map_err(|error| PipelineError::InvalidParam {
+                error: format!("invalid checkpoint prepare request: {error}"),
+            })?
+            .multihost_uuid
+    };
+    state.controller()?.prepare_checkpoint(multihost_uuid);
     Ok(HttpResponse::Ok().finish())
 }
 
@@ -8951,6 +8993,58 @@ pub mod test_http {
             })
             .await
             .expect("every part should be healthy once a step commits");
+        });
+    }
+
+    /// Every host of a multihost pipeline records the `multihost_uuid` that the coordinator
+    /// sends with the prepare request, and records none if the coordinator sends no body.
+    #[engine_test(requires(Storage, Checkpoints, Multihost))]
+    pub fn multihost_checkpoint_records_multihost_uuid(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+            let tempdir = TempDir::new().unwrap();
+            let dirs: Vec<_> = (0..2)
+                .map(|host| {
+                    let dir = tempdir.path().join(format!("host{host}"));
+                    std::fs::create_dir(&dir).unwrap();
+                    dir
+                })
+                .collect();
+            let mut pipeline = MultihostTestPipeline::start_with_storage(
+                engine,
+                2,
+                2,
+                &multihost_config(),
+                &[("test_output1", 0)],
+                &dirs,
+                None,
+            )
+            .await
+            .unwrap();
+            pipeline.step().await;
+
+            let multihost_uuid = Uuid::now_v7();
+            let checkpoints = pipeline.checkpoint_metadata(Some(multihost_uuid)).await;
+            for cpm in &checkpoints {
+                assert_eq!(cpm.multihost_uuid, Some(multihost_uuid), "{checkpoints:?}");
+            }
+            assert_ne!(checkpoints[0].uuid, checkpoints[1].uuid);
+
+            pipeline.step().await;
+            let checkpoints = pipeline.checkpoint_metadata(None).await;
+            for cpm in &checkpoints {
+                assert_eq!(cpm.multihost_uuid, None, "{checkpoints:?}");
+            }
+
+            // A prepare request with a body that does not parse fails.
+            let response = pipeline.servers[0]
+                .post("/coordination/checkpoint/prepare")
+                .send_json(&json!({ "multihost_uuid": "not a uuid" }))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+            pipeline.stop(engine, &dirs).await;
         });
     }
 

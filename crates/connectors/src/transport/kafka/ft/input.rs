@@ -3,7 +3,7 @@ use crate::transport::kafka::buffered_bytes;
 use crate::transport::kafka::client_creation_error;
 use crate::transport::kafka::ft::count_partitions_in_topic;
 use crate::transport::kafka::{
-    OauthbearerAuth, generate_oauthbearer_token, resolve_oauthbearer_auth,
+    OauthbearerAuth, diagnostic, generate_oauthbearer_token, resolve_oauthbearer_auth,
 };
 use crate::util::MemoryUseReporter;
 use crate::{InputBuffer, Parser};
@@ -28,6 +28,7 @@ use feldera_adapterlib::utils::datafusion::{integer_lateness, lateness_micros, l
 use feldera_types::config::FtModel;
 use feldera_types::coordination::{InputFloor, InputShard, OrderKey};
 use feldera_types::program_schema::{Field, Relation, SqlType};
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::kafka::{
     CompiledHeaderFilter, KafkaInputConfig, KafkaStartFromConfig, check_kafka_options,
 };
@@ -84,6 +85,7 @@ type HeaderPairs<'a> = SmallVec<[(&'a str, Option<&'a [u8]>); 8]>;
 
 pub struct KafkaFtInputEndpoint {
     config: KafkaInputConfig,
+    redactor: Arc<SecretRedactor>,
 
     /// For a distributed connector, the partitions that this host reads.
     shard: Option<InputShard>,
@@ -93,9 +95,16 @@ impl KafkaFtInputEndpoint {
     pub fn new(
         mut config: KafkaInputConfig,
         shard: Option<InputShard>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<KafkaFtInputEndpoint> {
-        config.validate()?;
-        Ok(KafkaFtInputEndpoint { config, shard })
+        config
+            .validate()
+            .map_err(|e| AnyError::new(diagnostic(e, &redactor)))?;
+        Ok(KafkaFtInputEndpoint {
+            config,
+            shard,
+            redactor,
+        })
     }
 }
 
@@ -189,6 +198,7 @@ struct KafkaFtInputContext {
     endpoint: Mutex<Weak<KafkaFtInputReaderInner>>,
 
     deferred_logging: DeferredLogging,
+    redactor: Arc<SecretRedactor>,
 
     oauthbearer_config: OauthbearerAuth,
 
@@ -198,7 +208,7 @@ struct KafkaFtInputContext {
 }
 
 impl KafkaFtInputContext {
-    fn new(kafka_config: &KafkaInputConfig) -> AnyResult<Self> {
+    fn new(kafka_config: &KafkaInputConfig, redactor: Arc<SecretRedactor>) -> AnyResult<Self> {
         let oauthbearer_config = resolve_oauthbearer_auth(
             &kafka_config.kafka_options,
             kafka_config.oauth_provider,
@@ -208,6 +218,7 @@ impl KafkaFtInputContext {
         Ok(Self {
             endpoint: Mutex::new(Weak::new()),
             deferred_logging: DeferredLogging::new(),
+            redactor,
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
@@ -419,6 +430,14 @@ impl KafkaFtInputReaderInner {
     ) -> AnyResult<()> {
         let topic = &config.topic;
 
+        let report_error = |fatal, error, tag| {
+            consumer.report_diagnostic(
+                fatal,
+                diagnostic(error, &self.kafka_consumer.context().redactor),
+                tag,
+            )
+        };
+
         // Start reading the partitions either at the resume point or at the
         // beginning.
         let mut command_receiver = InputCommandReceiver::<Metadata, ()>::new(command_receiver);
@@ -610,7 +629,7 @@ impl KafkaFtInputReaderInner {
                 }
                 Err(e) => {
                     let (fatal, e) = self.refine_error(e);
-                    consumer.error(fatal, e, Some("kafka-poll"));
+                    report_error(fatal, e, Some("kafka-poll"));
                     if fatal {
                         return Ok(());
                     }
@@ -680,7 +699,9 @@ impl KafkaFtInputReaderInner {
                         total += amt;
                         hasher.add(partition, &msg.buffer);
                         consumer.buffered(amt);
-                        consumer.check_flush(msg.buffer.flush());
+                        if let Err(e) = msg.buffer.flush() {
+                            report_error(true, e, None);
+                        }
                         if offset == max {
                             incomplete_partitions.remove(partition);
                         }
@@ -721,7 +742,7 @@ impl KafkaFtInputReaderInner {
                 match self.poll_main() {
                     Some(Err(e)) => {
                         let (fatal, e) = self.refine_error(e);
-                        consumer.error(fatal, e, Some("kafka-poll"));
+                        report_error(fatal, e, Some("kafka-poll"));
                         if fatal {
                             return Ok(());
                         }
@@ -900,7 +921,9 @@ impl KafkaFtInputReaderInner {
                     InputReaderCommand::Pause => running = false,
                     InputReaderCommand::Queue { .. } => {
                         let mut buffer = stager.pop_staged_buffer(&*parser);
-                        consumer.check_flush(buffer.buffers.flush());
+                        if let Err(e) = buffer.buffers.flush() {
+                            report_error(true, e, None);
+                        }
                         let metadata = serde_json::to_value(&Metadata {
                             offsets: buffer.offsets,
                             shard,
@@ -980,7 +1003,7 @@ impl KafkaFtInputReaderInner {
                 None => (),
                 Some(Err(e)) => {
                     let (fatal, e) = self.refine_error(e);
-                    consumer.error(fatal, e, Some("kafka-poll"));
+                    report_error(fatal, e, Some("kafka-poll"));
                     if fatal {
                         return Ok(());
                     }
@@ -996,7 +1019,7 @@ impl KafkaFtInputReaderInner {
                 let (fatal, _e) = self.refine_error(error);
                 // `reason` contains a human-readable description of the
                 // error.
-                consumer.error(fatal, anyhow!(reason), None);
+                report_error(fatal, anyhow!(reason), None);
                 if fatal {
                     return Ok(());
                 }
@@ -1143,6 +1166,7 @@ impl KafkaFtInputReader {
     fn new(
         config: KafkaInputConfig,
         shard: Option<&InputShard>,
+        redactor: Arc<SecretRedactor>,
         consumer: Box<dyn InputConsumer>,
         mut parser: Box<dyn Parser>,
         schema: &Relation,
@@ -1188,7 +1212,7 @@ impl KafkaFtInputReader {
         //
         // This has the desirable side effect of ensuring that we can reach the
         // broker and failing with an error if we cannot.
-        let context = KafkaFtInputContext::new(&config)?;
+        let context = KafkaFtInputContext::new(&config, redactor.clone())?;
         let kafka_consumer = BaseConsumer::from_config_and_context(&client_config, context)
             .map_err(client_creation_error)?;
 
@@ -1254,7 +1278,7 @@ impl KafkaFtInputReader {
                         resume_info,
                         latest_offsets,
                     ) {
-                        consumer.error(true, e, None);
+                        consumer.report_diagnostic(true, diagnostic(e, &redactor), None);
                     }
                     tracing::info!("kafka input complete")
                 }
@@ -1283,14 +1307,17 @@ impl TransportInputEndpoint for KafkaFtInputEndpoint {
         schema: Relation,
         resume_info: Option<serde_json::Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
-        Ok(Box::new(KafkaFtInputReader::new(
+        let reader = KafkaFtInputReader::new(
             self.config.clone(),
             self.shard.as_ref(),
+            self.redactor.clone(),
             consumer,
             parser,
             &schema,
             resume_info,
-        )?))
+        )
+        .map_err(|e| AnyError::new(diagnostic(e, &self.redactor)))?;
+        Ok(Box::new(reader))
     }
 }
 
@@ -1919,7 +1946,11 @@ impl PartitionReceiver {
             }
             Err(e) => {
                 let (fatal, e) = refine_kafka_error(base_consumer.client(), e);
-                consumer.error(fatal, e, Some("kafka-msg"));
+                consumer.report_diagnostic(
+                    fatal,
+                    diagnostic(e, &base_consumer.context().redactor),
+                    Some("kafka-msg"),
+                );
                 if fatal {
                     self.fatal_error.store(true, Ordering::Relaxed);
                 }

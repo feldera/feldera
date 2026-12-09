@@ -1,6 +1,6 @@
 use crate::transport::kafka::metrics::KafkaOutputMetrics;
 use crate::transport::kafka::{
-    OauthbearerAuth, SendError, buffered_bytes, generate_oauthbearer_token, kafka_send,
+    OauthbearerAuth, SendError, buffered_bytes, diagnostic, generate_oauthbearer_token, kafka_send,
     resolve_oauthbearer_auth,
 };
 use crate::util::MemoryUseReporter;
@@ -9,6 +9,7 @@ use anyhow::{Context, Error as AnyError, Result as AnyResult, anyhow, bail};
 use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
 use feldera_adapterlib::transport::OutputBatchType;
 use feldera_types::adapter_stats::ConnectorHealth;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::kafka::KafkaOutputConfig;
 use rdkafka::client::OAuthToken;
 use rdkafka::config::RDKafkaLogLevel;
@@ -388,6 +389,17 @@ impl KafkaOutputEndpoint {
         config: KafkaOutputConfig,
         shutdown: CancellationToken,
         spill_dir: Option<PathBuf>,
+        redactor: Arc<SecretRedactor>,
+    ) -> AnyResult<Self> {
+        Self::create(config, shutdown, spill_dir, redactor.clone())
+            .map_err(|e| AnyError::new(diagnostic(e, &redactor)))
+    }
+
+    fn create(
+        config: KafkaOutputConfig,
+        shutdown: CancellationToken,
+        spill_dir: Option<PathBuf>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         let _guard = span(&config.topic);
         let ft = config.clone().fault_tolerance.unwrap_or_default();
@@ -433,7 +445,7 @@ impl KafkaOutputEndpoint {
         // mutual exclusion with other instances of ourselves and any other
         // producers cooperating with us by using the same `transactional.id`.
         let metrics = Arc::new(KafkaFtOutputMetrics::default());
-        let context = DataProducerContext::new(&config, metrics.clone())?;
+        let context = DataProducerContext::new(&config, metrics.clone(), redactor.clone())?;
         let kafka_producer =
             ThreadedProducer::from_config_and_context(&common.producer_config, context)
                 .map_err(producer_creation_error)?;
@@ -447,7 +459,7 @@ impl KafkaOutputEndpoint {
         // Read the number of partitions and the next step number.  We do this
         // after initializing transactions to avoid a race.
         let (n_partitions, next_transaction) =
-            Self::read_next_transaction(&common.seekable_consumer_config, &config)?;
+            Self::read_next_transaction(&common.seekable_consumer_config, &config, redactor)?;
 
         Ok(Self {
             kafka_producer,
@@ -502,7 +514,7 @@ impl KafkaOutputEndpoint {
     /// owns the `transactional.id` now, and taking it back would fence that
     /// one in turn.
     fn fail_fatally<T>(&self, description: String) -> AnyResult<T> {
-        error!("{description}");
+        error!("{}", self.context().redactor.redact(&description));
         self.context().report_fatal(&description);
         while !self.shutdown.is_cancelled() {
             sleep(SHUTDOWN_POLL);
@@ -673,9 +685,13 @@ impl KafkaOutputEndpoint {
             self.refusals.aborts,
             self.spool.len()
         );
-        error!("{description}");
+        error!("{}", self.context().redactor.redact(&description));
         if let Some(cb) = self.context().callbacks.read().unwrap().as_ref() {
-            cb.error(false, anyhow!(description), Some("kafka_ft_replay"));
+            cb.report_diagnostic(
+                false,
+                diagnostic(anyhow!(description), &self.context().redactor),
+                Some("kafka_ft_replay"),
+            );
         }
     }
 
@@ -754,9 +770,10 @@ impl KafkaOutputEndpoint {
     fn read_next_transaction(
         seekable_consumer_config: &ClientConfig,
         kafka_config: &KafkaOutputConfig,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<(usize, u64)> {
         let topic = &kafka_config.topic;
-        let context = DataConsumerContext::new(|error| warn!("{error}"), kafka_config)?;
+        let context = DataConsumerContext::new(|error| warn!("{error}"), kafka_config, redactor)?;
         let consumer = BaseConsumer::from_config_and_context(seekable_consumer_config, context)
             .map_err(client_creation_error)?;
         let n_partitions = count_partitions_in_topic(&consumer, topic)?;
@@ -796,28 +813,8 @@ impl KafkaOutputEndpoint {
         }
         Ok((n_partitions, next_transaction))
     }
-}
 
-impl OutputEndpoint for KafkaOutputEndpoint {
-    fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> AnyResult<()> {
-        debug_assert_eq!(self.state, State::New);
-        let _guard = span(&self.topic);
-        self.state = State::Connected;
-
-        callbacks.set_custom_metrics(self.metrics.clone());
-        *self.kafka_producer.context().callbacks.write().unwrap() = Some(callbacks);
-        Ok(())
-    }
-
-    fn max_buffer_size_bytes(&self) -> usize {
-        self.max_message_size
-    }
-
-    fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
-        self.push_key(None, Some(buffer), &[])
-    }
-
-    fn push_key(
+    fn send_key(
         &mut self,
         provided_key: Option<&[u8]>,
         val: Option<&[u8]>,
@@ -965,7 +962,7 @@ impl OutputEndpoint for KafkaOutputEndpoint {
         Ok(())
     }
 
-    fn batch_end(&mut self) -> AnyResult<()> {
+    fn finish_batch(&mut self) -> AnyResult<()> {
         let _guard = span(&self.topic);
         // See `push_key` for why no batch can be open.
         let State::BatchOpen(position) = self.state else {
@@ -993,6 +990,41 @@ impl OutputEndpoint for KafkaOutputEndpoint {
             self.clear_spool();
         }
         result
+    }
+}
+
+impl OutputEndpoint for KafkaOutputEndpoint {
+    fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> AnyResult<()> {
+        debug_assert_eq!(self.state, State::New);
+        let _guard = span(&self.topic);
+        self.state = State::Connected;
+
+        callbacks.set_custom_metrics(self.metrics.clone());
+        *self.kafka_producer.context().callbacks.write().unwrap() = Some(callbacks);
+        Ok(())
+    }
+
+    fn max_buffer_size_bytes(&self) -> usize {
+        self.max_message_size
+    }
+
+    fn push_buffer(&mut self, buffer: &[u8]) -> AnyResult<()> {
+        self.push_key(None, Some(buffer), &[])
+    }
+
+    fn push_key(
+        &mut self,
+        key: Option<&[u8]>,
+        val: Option<&[u8]>,
+        headers: &[(&str, Option<&[u8]>)],
+    ) -> AnyResult<()> {
+        self.send_key(key, val, headers)
+            .map_err(|e| AnyError::new(diagnostic(e, &self.context().redactor)))
+    }
+
+    fn batch_end(&mut self) -> AnyResult<()> {
+        self.finish_batch()
+            .map_err(|e| AnyError::new(diagnostic(e, &self.context().redactor)))
     }
 
     fn batch_start(&mut self, transaction: u64, _batch_type: OutputBatchType) -> AnyResult<()> {
@@ -1026,7 +1058,8 @@ impl OutputEndpoint for KafkaOutputEndpoint {
                 );
             }
             self.clear_spool();
-            self.drive(transaction, Phase::Begin { replay: false })?;
+            self.drive(transaction, Phase::Begin { replay: false })
+                .map_err(|e| AnyError::new(diagnostic(e, &self.context().redactor)))?;
         } else if first_transaction {
             info!(
                 "dropping transactions {transaction}..{} that were already output in a previous run",
@@ -1069,6 +1102,7 @@ struct DataProducerContext {
     callbacks: RwLock<Option<Arc<dyn OutputEndpointCallbacks>>>,
 
     deferred_logging: DeferredLogging,
+    redactor: Arc<SecretRedactor>,
 
     oauthbearer_config: OauthbearerAuth,
 
@@ -1099,6 +1133,7 @@ impl DataProducerContext {
     fn new(
         kafka_config: &KafkaOutputConfig,
         metrics: Arc<KafkaFtOutputMetrics>,
+        redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         let oauthbearer_config = resolve_oauthbearer_auth(
             &kafka_config.kafka_options,
@@ -1109,6 +1144,7 @@ impl DataProducerContext {
         Ok(Self {
             callbacks: RwLock::new(None),
             deferred_logging: DeferredLogging::new(),
+            redactor,
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
@@ -1125,12 +1161,13 @@ impl DataProducerContext {
     /// Reports a record that a replay found refused and drops.
     fn report_refused_record(&self, error: &AnyError) {
         if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
-            cb.error(
+            let error = anyhow!(
+                "cannot replay a record to Kafka topic '{}': {error:#}; the record is being dropped; check message limits and topic configuration",
+                self.topic
+            );
+            cb.report_diagnostic(
                 false,
-                anyhow!(
-                    "cannot replay a record to Kafka topic '{}': {error:#}; the record is being dropped; check message limits and topic configuration",
-                    self.topic
-                ),
+                diagnostic(error, &self.redactor),
                 Some("kafka_ft_replay"),
             );
         }
@@ -1173,7 +1210,11 @@ impl DataProducerContext {
         health.fatal = Some(description.to_owned());
         health.unhealthy = true;
         if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
-            cb.error(true, anyhow!("{description}"), Some("kafka_ft_fatal"));
+            cb.report_diagnostic(
+                true,
+                diagnostic(anyhow!("{description}"), &self.redactor),
+                Some("kafka_ft_fatal"),
+            );
         }
         self.publish(ConnectorHealth::unhealthy(description));
     }
@@ -1195,7 +1236,10 @@ impl ClientContext for DataProducerContext {
             // librdkafka reconnects, and the commit loop replays whatever the
             // outage breaks, so no output is lost.
             warn!(
-                "Kafka producer lost its broker connection and is reconnecting: {error}; {reason}"
+                "{}",
+                self.redactor.redact(&format!(
+                    "Kafka producer lost its broker connection and is reconnecting: {error}; {reason}"
+                ))
             );
             return;
         }
@@ -1208,13 +1252,16 @@ impl ClientContext for DataProducerContext {
                 self.topic
             ));
         } else if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
-            cb.error(
+            cb.report_diagnostic(
                 false,
-                anyhow!("Kafka producer error: {error}; Reason: {reason}"),
+                diagnostic(
+                    anyhow!("Kafka producer error: {error}; Reason: {reason}"),
+                    &self.redactor,
+                ),
                 Some("kafka_ft_err"),
             );
         } else {
-            warn!("{error}");
+            warn!("{}", self.redactor.redact(&error.to_string()));
         }
     }
 
@@ -1263,8 +1310,11 @@ impl ProducerContext for DataProducerContext {
                 }
                 drop(failures);
                 debug!(
-                    "a delivery to topic '{}' failed ({error}); the transaction will be sent again",
-                    self.topic
+                    "{}",
+                    self.redactor.redact(&format!(
+                        "a delivery to topic '{}' failed ({error}); the transaction will be sent again",
+                        self.topic
+                    ))
                 );
             }
         }
@@ -1277,6 +1327,7 @@ where
 {
     error_cb: F,
     deferred_logging: DeferredLogging,
+    redactor: Arc<SecretRedactor>,
     oauthbearer_config: OauthbearerAuth,
     memory_use_reporter: Mutex<MemoryUseReporter>,
     topic: String,
@@ -1286,7 +1337,11 @@ impl<F> DataConsumerContext<F>
 where
     F: Fn(AnyError) + Send + Sync,
 {
-    fn new(error_cb: F, kafka_config: &KafkaOutputConfig) -> AnyResult<Self> {
+    fn new(
+        error_cb: F,
+        kafka_config: &KafkaOutputConfig,
+        redactor: Arc<SecretRedactor>,
+    ) -> AnyResult<Self> {
         let oauthbearer_config = resolve_oauthbearer_auth(
             &kafka_config.kafka_options,
             kafka_config.oauth_provider,
@@ -1296,6 +1351,7 @@ where
         Ok(Self {
             error_cb,
             deferred_logging: DeferredLogging::new(),
+            redactor,
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
@@ -1314,7 +1370,7 @@ where
             .rdkafka_error_code()
             .is_some_and(|code| code == RDKafkaErrorCode::Fatal);
         if !fatal {
-            (self.error_cb)(anyhow!(reason.to_string()));
+            (self.error_cb)(anyhow!(self.redactor.redact(reason).into_owned()));
         } else {
             // The caller will detect this later and bail out with it as its
             // final action.

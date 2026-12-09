@@ -731,7 +731,10 @@ pub type StartCompactionCallbackFn = Box<dyn FnOnce(Result<(), ControllerError>)
 /// uses a callback embedded in the command to reply.
 enum Command {
     JsonProfile(JsonProfileCallbackFn),
-    Checkpoint(CheckpointCallbackFn),
+    /// Requests a checkpoint.  `Some(uuid)` makes it part of the multihost
+    /// checkpoint `uuid`.  `None` is for a single-host pipeline, or for a
+    /// legacy coordinator that sends no UUID.
+    Checkpoint(Option<Uuid>, CheckpointCallbackFn),
     Suspend(SuspendCallbackFn),
     SyncCheckpoint((uuid::Uuid, SyncCheckpointCallbackFn)),
     Rebalance(RebalanceCallbackFn),
@@ -936,7 +939,7 @@ impl Command {
     pub fn flush(self) {
         match self {
             Command::JsonProfile(callback) => callback(Err(ControllerError::ControllerExit)),
-            Command::Checkpoint(callback) => {
+            Command::Checkpoint(_, callback) => {
                 callback(Err(Arc::new(ControllerError::ControllerExit)))
             }
             Command::Suspend(callback) => callback(Err(Arc::new(ControllerError::ControllerExit))),
@@ -1437,16 +1440,20 @@ impl Controller {
     /// The callback-based nature of this function makes it useful in
     /// asynchronous contexts.
     pub fn start_checkpoint(&self, cb: CheckpointCallbackFn) {
-        self.inner.send_command(Command::Checkpoint(cb));
+        self.inner.send_command(Command::Checkpoint(None, cb));
     }
 
     /// Prepares for a checkpoint operation.  The checkpoint will not actually
     /// start until it is later released with [Self::release_checkpoint].
-    pub fn prepare_checkpoint(&self) {
+    ///
+    /// The coordinator of a multihost pipeline gives each host the same
+    /// `multihost_uuid`, which the checkpoint records.
+    pub fn prepare_checkpoint(&self, multihost_uuid: Option<Uuid>) {
         self.inner
             .coordination_prepare_checkpoint
             .store(true, Ordering::Release);
-        self.start_checkpoint(Box::new(|_| ()));
+        self.inner
+            .send_command(Command::Checkpoint(multihost_uuid, Box::new(|_| ())));
     }
 
     /// Returns an object for monitoring progress of [Self::prepare_checkpoint].
@@ -4859,7 +4866,7 @@ impl CircuitThread {
         {
             match request {
                 CheckpointRequest::Scheduled => (),
-                CheckpointRequest::CheckpointCommand(callback) => callback(result.clone()),
+                CheckpointRequest::CheckpointCommand(_, callback) => callback(result.clone()),
                 CheckpointRequest::SuspendCommand(callback) => {
                     // Terminate the circuit only on a *successful* suspend, and
                     // record that the suspend is the reason: that is what lets
@@ -4890,9 +4897,12 @@ impl CircuitThread {
         while let Ok(command) = self.command_receiver.try_recv() {
             match command {
                 Command::JsonProfile(reply_callback) => reply_callback(self.circuit.json_profile()),
-                Command::Checkpoint(reply_callback) => {
+                Command::Checkpoint(multihost_uuid, reply_callback) => {
                     self.checkpoint_requests
-                        .push(CheckpointRequest::CheckpointCommand(reply_callback));
+                        .push(CheckpointRequest::CheckpointCommand(
+                            multihost_uuid,
+                            reply_callback,
+                        ));
                 }
                 Command::Suspend(reply_callback) => {
                     self.checkpoint_requests
@@ -5642,7 +5652,9 @@ impl CircuitThread {
 
 enum CheckpointRequest {
     Scheduled,
-    CheckpointCommand(CheckpointCallbackFn),
+    /// A checkpoint command, as part of the multihost checkpoint with the given
+    /// UUID if it is `Some`.
+    CheckpointCommand(Option<Uuid>, CheckpointCallbackFn),
     SuspendCommand(SuspendCallbackFn),
 }
 
@@ -5650,7 +5662,7 @@ impl CheckpointRequest {
     pub fn flush(self) {
         match self {
             CheckpointRequest::Scheduled => (),
-            CheckpointRequest::CheckpointCommand(callback) => {
+            CheckpointRequest::CheckpointCommand(_, callback) => {
                 callback(Err(Arc::new(ControllerError::ControllerExit)))
             }
             CheckpointRequest::SuspendCommand(callback) => {
@@ -12039,9 +12051,20 @@ impl RunningCheckpoint {
         };
         let written_before = WRITE_BLOCKS_BYTES.sum();
         let start_checkpoint = Instant::now();
-        let committer = circuit
-            .circuit
-            .prepare_checkpoint(circuit.step, processed_records)?;
+        // One checkpoint satisfies all the pending requests.  The newest
+        // coordinator request names the multihost checkpoint.
+        let multihost_uuid = circuit
+            .checkpoint_requests
+            .iter()
+            .rev()
+            .find_map(|request| match request {
+                CheckpointRequest::CheckpointCommand(multihost_uuid, _) => *multihost_uuid,
+                _ => None,
+            });
+        let committer =
+            circuit
+                .circuit
+                .prepare_checkpoint(circuit.step, processed_records, multihost_uuid)?;
         let checkpoint = Checkpoint {
             circuit: None,
             step: circuit.step,

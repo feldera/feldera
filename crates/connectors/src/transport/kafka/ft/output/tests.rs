@@ -24,6 +24,34 @@ mod proxy;
 mod real;
 
 const TOPIC: &str = "ft_test_topic";
+const TOPIC_REFERENCE: &str = "${secret:kubernetes:kafka-replay/topic}";
+
+/// The producer reports the endpoint reference for an unsupported SASL mechanism.
+#[test]
+fn new_redacts_unsupported_sasl_mechanism() {
+    use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+
+    let mechanism = "PRIVATE-MECHANISM";
+    let reference = "${secret:kubernetes:kafka-ft-output/mechanism}";
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(reference, mechanism);
+    let config = serde_json::from_value(json!({
+        "topic": TOPIC,
+        "security.protocol": "SASL_PLAINTEXT",
+        "sasl.mechanism": mechanism,
+    }))
+    .unwrap();
+    let error = KafkaOutputEndpoint::new(config, CancellationToken::new(), None, redactor)
+        .err()
+        .expect("unsupported SASL mechanism");
+    let diagnostic = error.downcast::<ConnectorDiagnostic>().unwrap();
+    assert_eq!(
+        diagnostic.message(),
+        format!(
+            "error creating Kafka producer: Client creation error: Unsupported SASL mechanism: {reference}"
+        )
+    );
+}
 
 /// A connected sink on `cluster` with a one second transaction timeout, so
 /// that a delivery failure turns into an abortable transaction quickly. The
@@ -31,6 +59,17 @@ const TOPIC: &str = "ft_test_topic";
 /// at most about 100 ms old (the default is 10 s).
 fn endpoint(
     cluster: &MockCluster<'_, DefaultProducerContext>,
+) -> (
+    KafkaOutputEndpoint,
+    Arc<RecordingCallbacks>,
+    CancellationToken,
+) {
+    endpoint_with_redactor(cluster, Arc::default())
+}
+
+fn endpoint_with_redactor(
+    cluster: &MockCluster<'_, DefaultProducerContext>,
+    redactor: Arc<SecretRedactor>,
 ) -> (
     KafkaOutputEndpoint,
     Arc<RecordingCallbacks>,
@@ -48,7 +87,7 @@ fn endpoint(
     }))
     .unwrap();
     let shutdown = CancellationToken::new();
-    let mut endpoint = KafkaOutputEndpoint::new(config, shutdown.clone(), None).unwrap();
+    let mut endpoint = KafkaOutputEndpoint::new(config, shutdown.clone(), None, redactor).unwrap();
     let callbacks = Arc::new(RecordingCallbacks::default());
     endpoint.connect(callbacks.clone()).unwrap();
     (endpoint, callbacks, shutdown)
@@ -382,7 +421,8 @@ fn proxy_passes_end_txn_errors_and_holds_the_success() {
         }
     }))
     .unwrap();
-    let mut endpoint = KafkaOutputEndpoint::new(config, CancellationToken::new(), None).unwrap();
+    let mut endpoint =
+        KafkaOutputEndpoint::new(config, CancellationToken::new(), None, Arc::default()).unwrap();
     let callbacks = Arc::new(RecordingCallbacks::default());
     endpoint.connect(callbacks.clone()).unwrap();
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
@@ -536,13 +576,47 @@ fn an_unclassified_error_retains_the_batch_until_shutdown() {
     assert_eq!(endpoint.next_transaction, 0);
 }
 
+fn assert_replay_refusal(callbacks: &RecordingCallbacks) {
+    let errors = callbacks.errors();
+    let replay_errors: Vec<_> = errors
+        .iter()
+        .filter(|(_, tag, _)| *tag == Some("kafka_ft_replay"))
+        .collect();
+    let [(fatal, _, error)] = replay_errors[..] else {
+        panic!("one replay error expected, got {replay_errors:?}");
+    };
+    assert!(error.contains("being dropped"), "{error}");
+    assert!(!fatal);
+    assert!(
+        error.contains(TOPIC_REFERENCE) && !error.contains(TOPIC),
+        "{error}"
+    );
+}
+
+/// A replay that refuses an oversized record reports the endpoint's topic reference.
+#[test]
+fn replay_refusal_redacts_the_topic() {
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(TOPIC_REFERENCE, TOPIC);
+    let config = serde_json::from_value(json!({"topic": TOPIC})).unwrap();
+    let context = DataProducerContext::new(&config, Arc::default(), redactor).unwrap();
+    let callbacks = Arc::new(RecordingCallbacks::default());
+    *context.callbacks.write().unwrap() = Some(callbacks.clone());
+    context.report_refused_record(&AnyError::new(KafkaError::MessageProduction(
+        RDKafkaErrorCode::MessageSizeTooLarge,
+    )));
+    assert_replay_refusal(&callbacks);
+}
+
 /// A record appended after the transaction broke is first sent by the
 /// replay. When that send refuses it, the sink reports it once, even when a
 /// second abort replays the spool again.
 #[test]
 fn replay_reports_a_record_first_refused_after_an_abort() {
     let cluster = cluster();
-    let (mut endpoint, callbacks, _shutdown) = endpoint(&cluster);
+    let redactor = Arc::new(SecretRedactor::new());
+    redactor.register(TOPIC_REFERENCE, TOPIC);
+    let (mut endpoint, callbacks, _shutdown) = endpoint_with_redactor(&cluster, redactor);
     endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
     endpoint.push_buffer(b"first").unwrap();
     // While `needs_abort` is set, as after a send that found the transaction
@@ -579,16 +653,7 @@ fn replay_reports_a_record_first_refused_after_an_abort() {
         callbacks.metric("kafka_output_transaction_aborts_total"),
         callbacks.errors()
     );
-    let errors = callbacks.errors();
-    let replay_errors: Vec<_> = errors
-        .iter()
-        .filter(|(_, tag, _)| *tag == Some("kafka_ft_replay"))
-        .collect();
-    let [(_, _, error)] = replay_errors[..] else {
-        panic!("one replay error expected, got {replay_errors:?}");
-    };
-    assert!(error.contains("being dropped"), "{error}");
-    assert!(error.contains(TOPIC), "{error}");
+    assert_replay_refusal(&callbacks);
     assert!(endpoint.spool.is_empty());
     // The mock broker keeps the aborted attempts visible. The committed
     // attempt is the last one, and no attempt carried the refused record.

@@ -244,12 +244,14 @@ impl CircuitDriver for StaticCircuitDriver {
         &mut self,
         steps: u64,
         processed_records: u64,
+        multihost_uuid: Option<Uuid>,
     ) -> Result<Box<dyn CheckpointCommitter>, ControllerError> {
         let committer = self
             .handle
             .checkpoint()
             .with_steps(steps)
             .with_processed_records(processed_records)
+            .with_multihost_uuid(multihost_uuid)
             .prepare()
             .map_err(ControllerError::dbsp_error)?;
         // dbsp prepares a checkpoint only with storage, so this does not fail.
