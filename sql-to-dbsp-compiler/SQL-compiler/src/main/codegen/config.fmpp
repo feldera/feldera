@@ -161,6 +161,7 @@ data: {
       "G"
       "GENERAL"
       "GENERATED"
+      "GEOGRAPHY"
       "GEOMETRY"
       "GO"
       "GOTO"
@@ -407,6 +408,16 @@ data: {
       # not in core, added in babel
       "IF"
 #     "SEMI" # reserved: the LEFT SEMI JOIN production consumes it
+
+      # not in babel: Calcite reserves the names of the days, but uses them
+      # only after "WEEK(", where no identifier can appear
+      "FRIDAY"
+      "MONDAY"
+      "SATURDAY"
+      "SUNDAY"
+      "THURSDAY"
+      "TUESDAY"
+      "WEDNESDAY"
 
       # The following keywords are reserved in core Calcite,
       # are reserved in some version of SQL,

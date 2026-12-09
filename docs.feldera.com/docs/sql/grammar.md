@@ -811,11 +811,6 @@ The body of a lambda expression cannot contain:
 An aggregate function can compute an argument of a higher-order
 function, as in `TRANSFORM(ARRAY_AGG(x), e -> e * 2)`.
 
-In an `ORDER BY` clause, the body of a lambda expression can refer
-only to lambda parameters.  To use a column, give it as an argument
-of the higher-order function, as in `ORDER BY ARRAY_EXISTS(T.a, e -> e = 2)`.
-See [CALCITE-7941](https://issues.apache.org/jira/browse/CALCITE-7941).
-
 ## Setting options
 
 ```
@@ -934,23 +929,23 @@ only when it is written as a [quoted identifier](identifiers.md), as in
 | C | `CALL`, `CASE`, `CREATE`, `CROSS`, `CURRENT`, `CURSOR` |
 | D | `DATE`, `DATEADD`, `DATEDIFF`, `DATEPART`, `DATETIME`, `DATE_PART`, `DEFAULT`, `DEFINE`, `DELETE`, `DESCRIBE`, `DISTINCT`, `DROP` |
 | E | `END-EXEC`, `EXCEPT`, `EXPLAIN` |
-| F | `FETCH`, `FOREIGN`, `FRIDAY`, `FROM`, `FULL` |
+| F | `FETCH`, `FOREIGN`, `FROM`, `FULL` |
 | G | `GROUP`, `GROUPING` |
 | H | `HAVING` |
 | I | `IN`, `INDEX`, `INNER`, `INSERT`, `INTERSECT`, `INTERVAL`, `INTO` |
 | J | `JOIN` |
 | L | `LATENESS`, `LATERAL`, `LEFT`, `LIMIT` |
-| M | `MATCH_CONDITION`, `MATCH_RECOGNIZE`, `MATERIALIZED`, `MEASURE`, `MERGE`, `MINUS`, `MONDAY` |
+| M | `MATCH_CONDITION`, `MATCH_RECOGNIZE`, `MATERIALIZED`, `MEASURE`, `MERGE`, `MINUS` |
 | N | `NATURAL`, `NEW`, `NEXT`, `NULL` |
 | O | `OFFSET`, `ON`, `ORDER`, `ORDINAL`, `OUTER`, `OVER` |
 | P | `PARTITION`, `PATTERN`, `PRIMARY` |
 | Q | `QUALIFY` |
 | R | `RANGE`, `REMOVE`, `RIGHT`, `ROLLUP`, `ROW`, `ROWS` |
-| S | `SAFE_CAST`, `SAFE_OFFSET`, `SAFE_ORDINAL`, `SATURDAY`, `SELECT`, `SEMI`, `SET`, `SKIP`, `SOME`, `STREAM`, `SUNDAY` |
-| T | `TABLE`, `TABLESAMPLE`, `THEN`, `THURSDAY`, `TIME`, `TIMESTAMP`, `TRY_CAST`, `TUESDAY` |
+| S | `SAFE_CAST`, `SAFE_OFFSET`, `SAFE_ORDINAL`, `SELECT`, `SEMI`, `SET`, `SKIP`, `SOME`, `STREAM` |
+| T | `TABLE`, `TABLESAMPLE`, `THEN`, `TIME`, `TIMESTAMP`, `TRY_CAST` |
 | U | `UNION`, `UNNEST`, `UNSIGNED`, `UPDATE`, `USING`, `UUID` |
 | V | `VALUES`, `VARIANT` |
-| W | `WEDNESDAY`, `WHEN`, `WHERE`, `WINDOW`, `WITH` |
+| W | `WHEN`, `WHERE`, `WINDOW`, `WITH` |
 
 Feldera reserves far fewer words than the SQL standard does; `AND`,
 `CAST`, `COUNT`, `SUM`, `VARCHAR`, and several hundred other standard

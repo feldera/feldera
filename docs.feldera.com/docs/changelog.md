@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (SQL): `GEOGRAPHY` is now the name of a built-in type,
+  which Feldera does not support yet.  To use a user-defined type named
+  `geography`, write its name in quotes, as in `c "geography"`.  Before,
+  `c geography` was accepted.  Tables and columns named `geography` are
+  unchanged.
+
 - Behavior change (Kafka output connector): when the pipeline uses the
   `exactly_once` fault tolerance model, the pipeline now ignores
   [`enable_output_buffer`](/connectors#configuring-the-output-buffer) on a
