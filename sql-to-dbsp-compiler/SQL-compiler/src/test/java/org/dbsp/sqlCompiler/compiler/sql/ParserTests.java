@@ -595,6 +595,19 @@ public class ParserTests {
                 "SELECT contains_substr(s, 'cd', json_scope => 'JSON_KEYS') FROM T"));
     }
 
+    @Test
+    public void weekdayKeywordTest() throws SqlParseException {
+        // Calcite reserves the names of the days; Feldera does not
+        for (String keyword: new String[] {
+                "MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY" })
+            this.columnNamed(keyword);
+
+        // A day name is still a time frame after WEEK(
+        SqlToRelCompiler compiler = this.getCompiler();
+        SqlNode node = compiler.parse("SELECT EXTRACT(WEEK(MONDAY) FROM d), monday FROM T");
+        Assert.assertTrue(node.toString(), node.toString().contains("WEEK_MONDAY"));
+    }
+
     /** Words that need double quotes to serve as identifiers, extracted from the parser implementation. */
     static Set<String> reservedKeywords() {
         SqlAbstractParserImpl.Metadata metadata =

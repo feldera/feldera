@@ -237,8 +237,58 @@ public class LambdaClosureTests extends SqlIoTest {
         this.statementsFailingInCompilation(TABLES + """
                 CREATE VIEW V AS SELECT ARRAY_EXISTS(ARRAY[1], e -> e = SUM(x) OVER (ORDER BY x)) FROM T;""",
                 "Windowed aggregate expression is illegal in lambda expression");
+        // In ORDER BY, the alias S stands for SUM(x)
         this.statementsFailingInCompilation(TABLES + """
-                CREATE VIEW V AS SELECT x FROM T ORDER BY ARRAY_EXISTS(a, e -> e = x) LIMIT 1;""",
-                "Lambda expression in ORDER BY clause can read only lambda parameters");
+                CREATE VIEW V AS SELECT SUM(x) AS s FROM T GROUP BY a
+                ORDER BY ARRAY_EXISTS(a, e -> e = s) LIMIT 1;""",
+                "Aggregate expression is illegal in lambda expression");
+    }
+
+    @Test
+    public void testOrderByReadsColumn() {
+        // Validated on DuckDB
+        var ccs = this.getCCS(TABLES + """
+                CREATE VIEW V AS SELECT x FROM T ORDER BY ARRAY_EXISTS(a, e -> e = x) DESC LIMIT 1;""");
+        ccs.stepWeightOne(DATA, """
+                 x
+                ---
+                 2""");
+    }
+
+    @Test
+    public void testOrderByReadsAlias() {
+        // Validated on DuckDB
+        var ccs = this.getCCS(TABLES + """
+                CREATE VIEW V AS SELECT x + 1 AS y FROM T ORDER BY ARRAY_EXISTS(a, e -> e = y) DESC LIMIT 1;""");
+        ccs.stepWeightOne(DATA, """
+                 y
+                ---
+                 3""");
+    }
+
+    @Test
+    public void testOrderByCallsFunctionWithoutParentheses() {
+        // Validated on DuckDB, which writes PI()
+        var ccs = this.getCCS(TABLES + """
+                CREATE VIEW V AS SELECT x FROM T ORDER BY ARRAY_EXISTS(a, e -> e > PI) DESC LIMIT 1;""");
+        ccs.stepWeightOne("INSERT INTO T VALUES(ARRAY[2], 1), (ARRAY[4], 2);", """
+                 x
+                ---
+                 2""");
+    }
+
+    @Test
+    public void testNestedInFilter() {
+        // Validated on DuckDB; C2 compares each element of b with itself
+        var ccs = this.getCCS("""
+                CREATE TABLE T(a INT ARRAY, b INT ARRAY);
+                CREATE VIEW V AS SELECT
+                  COUNT(*) FILTER (WHERE ARRAY_EXISTS(a, x -> ARRAY_EXISTS(b, y -> y > x))) AS c1,
+                  COUNT(*) FILTER (WHERE ARRAY_EXISTS(a, x -> ARRAY_EXISTS(b, y -> y > y))) AS c2
+                FROM T;""");
+        ccs.stepWeightOne("INSERT INTO T VALUES(ARRAY[1, 5], ARRAY[3]), (ARRAY[2], ARRAY[4]);", """
+                 c1 | c2
+                ---------
+                 2  | 0""");
     }
 }
