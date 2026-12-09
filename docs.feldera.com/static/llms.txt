@@ -47,9 +47,9 @@ To build something, start with [How to build a use case](https://docs.feldera.co
 - [Unsupported operations](https://docs.feldera.com/sql/unsupported-operations): What Feldera does not support yet.
 
 ## Connectors and formats
-- [Connectors](https://docs.feldera.com/connectors/): Attach inputs and outputs to tables and views.
+- [Connectors](https://docs.feldera.com/connectors/): Attach inputs and outputs to tables and views. A table lists the systems that Feldera reads from and writes to, with the status of each, including MySQL, Oracle and SQL Server through Debezium.
 - [Input connectors](https://docs.feldera.com/connectors/sources/): Delta Lake, Iceberg, Kafka, PostgreSQL and CDC, Debezium, S3, HTTP, Pub/Sub, NATS and more.
-- [Output connectors](https://docs.feldera.com/connectors/sinks/): Delta Lake, Kafka, PostgreSQL, Redis, HTTP and more.
+- [Output connectors](https://docs.feldera.com/connectors/sinks/): Delta Lake, Kafka, PostgreSQL, Iceberg, Snowflake, Redis, HTTP and more.
 - [Secret references](https://docs.feldera.com/connectors/secret-references): Keep credentials out of SQL.
 - [Formats](https://docs.feldera.com/formats/): JSON, Avro, Parquet and CSV.
 
