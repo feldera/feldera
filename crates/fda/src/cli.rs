@@ -718,6 +718,10 @@ pub enum PipelineAction {
         /// Do not dismiss any deployment error before starting.
         #[arg(long, default_value_t = false)]
         no_dismiss_error: bool,
+        /// Start with the staged program of this version instead of the active
+        /// program. The pipeline must be stopped. See `fda program stage`.
+        #[arg(long, conflicts_with = "recompile")]
+        staged_version: Option<i64>,
     },
     /// Approve pipeline changes. Called in the AwaitingApproval state to allow
     /// the pipeline to proceed with bootstrapping the modified components.
@@ -1306,6 +1310,38 @@ pub enum ProgramAction {
         /// * fda program get p2 | fda program set p1 -s
         #[arg(verbatim_doc_comment, short = 's', long, default_value_t = false)]
         stdin: bool,
+    },
+    /// Stage a program that replaces the active program at the next start.
+    ///
+    /// The staged program compiles while the pipeline continues to run the
+    /// active program. When it compiles, stop the pipeline and run
+    /// `fda start <name> --staged-version <version>`. That start does not
+    /// compile. Requires the unstable feature `staged_program`.
+    ///
+    /// A file that is not given keeps its staged value, or its active value if
+    /// no program is staged.
+    Stage {
+        /// The name of the pipeline.
+        #[arg(value_hint = ValueHint::Other, add = ArgValueCompleter::new(pipeline_names))]
+        name: String,
+        /// A path to a file containing the SQL code.
+        #[arg(value_hint = ValueHint::FilePath, conflicts_with = "stdin")]
+        program_path: Option<String>,
+        /// A path to a file containing the Rust UDF functions.
+        #[arg(short = 'u', long, value_hint = ValueHint::FilePath, conflicts_with = "stdin")]
+        udf_rs: Option<String>,
+        /// A path to the TOML file containing the dependencies for the UDF functions.
+        #[arg(short = 't', long, value_hint = ValueHint::FilePath, conflicts_with = "stdin")]
+        udf_toml: Option<String>,
+        /// Read the SQL program code from stdin.
+        #[arg(short = 's', long, default_value_t = false)]
+        stdin: bool,
+    },
+    /// Delete the staged program. The active program does not change.
+    DiscardStaged {
+        /// The name of the pipeline.
+        #[arg(value_hint = ValueHint::Other, add = ArgValueCompleter::new(pipeline_names))]
+        name: String,
     },
     /// Retrieve the configuration of the program.
     #[clap(aliases = &["cfg"])]

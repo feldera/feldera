@@ -1,9 +1,10 @@
-from http import HTTPStatus
+from datetime import datetime
 
 import pytest
 
 from feldera.enums import PipelineStatus
 from feldera.pipeline_builder import PipelineBuilder
+from feldera.rest.errors import FelderaAPIError
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT, enterprise_only
@@ -12,10 +13,6 @@ from .helper import (
     API_PREFIX,
     gen_pipeline_name,
     get,
-    get_pipeline,
-    patch_json,
-    post_no_body,
-    wait_for_condition,
     wait_until_compiled,
 )
 
@@ -48,23 +45,8 @@ def start_running_pipeline(pipeline_name: str, **runtime_config):
 
 def stage_and_compile(pipeline) -> int:
     """Stage SQL_V2 on the running pipeline and wait until it compiles."""
-    r = patch_json(
-        f"{API_PREFIX}/pipelines/{pipeline.name}/staged", {"program_code": SQL_V2}
-    )
-    assert r.status_code == HTTPStatus.OK, r.text
-    staged_version = r.json()["staged_program"]["program_version"]
+    staged_version = pipeline.stage(sql=SQL_V2, timeout_s=600.0)
     assert staged_version == pipeline.program_version() + 1
-
-    def staged_status():
-        info = get_pipeline(pipeline.name, "status").json()
-        return info["staged_program"]["program_status"]
-
-    wait_for_condition(
-        "the staged program compiles",
-        lambda: staged_status() == "Success",
-        timeout_s=600.0,
-        poll_interval_s=1.0,
-    )
 
     # The active program ran during the compilation.
     assert pipeline.status() == PipelineStatus.RUNNING
@@ -73,24 +55,17 @@ def stage_and_compile(pipeline) -> int:
 
 
 def start_staged(pipeline, staged_version: int, expected: PipelineStatus):
-    staged = get_pipeline(pipeline.name, "status").json()["staged_program"]
-    r = post_no_body(
-        f"{API_PREFIX}/pipelines/{pipeline.name}/start"
-        f"?staged_program_version={staged_version}"
-    )
-    assert r.status_code == HTTPStatus.ACCEPTED, r.text
-    wait_for_condition(
-        f"the pipeline with the staged program becomes {expected}",
-        lambda: pipeline.status() == expected,
-        timeout_s=300.0,
-        poll_interval_s=1.0,
-    )
-    info = get_pipeline(pipeline.name, "all").json()
-    assert info["program_version"] == staged_version
-    assert info["program_code"] == SQL_V2
-    assert "staged_program" not in info
+    staged = pipeline.staged_program()
+    assert staged["program_code"] == SQL_V2
+    pipeline.start(staged_program_version=staged_version, timeout_s=300.0)
+    assert pipeline.status() == expected
+    assert pipeline.program_version() == staged_version
+    assert pipeline.program_code() == SQL_V2
+    assert pipeline.staged_program() is None
     # A compilation at start would change this timestamp.
-    assert info["program_status_since"] == staged["program_status_since"]
+    assert pipeline.program_status_since() == datetime.fromisoformat(
+        staged["program_status_since"]
+    )
 
 
 @gen_pipeline_name
@@ -123,3 +98,34 @@ def test_staged_program_bootstraps_from_checkpoint(pipeline_name):
     pipeline.wait_for_status(PipelineStatus.RUNNING, timeout=300)
 
     assert list(pipeline.query("SELECT y FROM v2")) == [{"y": 2}]
+
+
+@gen_pipeline_name
+def test_staged_program_discard_and_errors(pipeline_name):
+    """The SDK discards a staged program, reports a failed compilation, and refuses its start."""
+    pipeline = start_running_pipeline(pipeline_name)
+
+    # Staging the active program stages nothing.
+    active_code = pipeline.program_code()
+    assert pipeline.stage(sql=active_code) is None
+    assert pipeline.staged_program() is None
+
+    staged_version = pipeline.stage(sql=SQL_V2, wait=False)
+    assert pipeline.staged_program()["program_version"] == staged_version
+    pipeline.discard_staged_program()
+    assert pipeline.staged_program() is None
+    with pytest.raises(FelderaAPIError) as err:
+        pipeline.discard_staged_program()
+    assert err.value.error_code == "StagedProgramNotFound"
+
+    with pytest.raises(RuntimeError, match="SqlError"):
+        pipeline.stage(sql="CREATE VIEW broken AS SELECT * FROM missing;")
+
+    pipeline.stop(force=True)
+    with pytest.raises(FelderaAPIError) as err:
+        pipeline.start(
+            staged_program_version=pipeline.staged_program()["program_version"]
+        )
+    assert err.value.error_code == "StagedProgramNotReady"
+    assert pipeline.status() == PipelineStatus.STOPPED
+    assert pipeline.program_code() == active_code

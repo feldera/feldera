@@ -494,6 +494,21 @@ value](/get-started/enterprise/helm-chart-reference#miscellaneous) (or to the
    If the staged program changed after step 2, the start fails with `StagedProgramVersionMismatch`
    and the pipeline stays stopped. Go back to step 2.
 
+The Python SDK and the `fda` CLI do the same steps:
+
+```python
+version = pipeline.stage(sql=new_sql)  # Waits until the staged program compiles
+pipeline.stop(force=False)
+pipeline.start(staged_program_version=version)
+```
+
+```bash
+fda program stage my-pipeline new_program.sql
+fda program status my-pipeline  # Shows the staged version and its status
+fda stop my-pipeline --checkpoint
+fda start my-pipeline --staged-version 5
+```
+
 Bootstrapping applies to a staged program in the same way as to a program that you change with
 `PATCH`.
 
