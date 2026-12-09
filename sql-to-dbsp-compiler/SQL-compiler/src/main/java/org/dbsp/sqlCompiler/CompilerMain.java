@@ -41,6 +41,7 @@ import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.errors.CompilerMessages;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitPostfix;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.Gen2Lowering;
 import org.dbsp.util.IIndentStream;
 import org.dbsp.util.IndentStream;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitorProfiles;
@@ -188,6 +189,10 @@ public class CompilerMain {
         if (compiler.hasErrors())
             return compiler.messages;
         Utilities.enforce(circuit != null);
+        if (this.options.ioOptions.gen2)
+            // Before all outputs: the Gen-2 engine finds the source position of a stream
+            // in the dataflow by the stream's name, which the lowering changes
+            circuit = new Gen2Lowering(compiler).apply(circuit);
         if (this.options.ioOptions.emitJsonSchema != null) {
             try {
                 PrintStream outputStream = new PrintStream(

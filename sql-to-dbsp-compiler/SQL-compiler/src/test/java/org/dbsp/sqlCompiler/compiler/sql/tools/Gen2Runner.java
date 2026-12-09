@@ -14,6 +14,7 @@ import org.dbsp.sqlCompiler.compiler.backend.Gen2JsonVisitor;
 import org.dbsp.sqlCompiler.compiler.backend.ToJsonOuterVisitor;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.RelColumnMetadata;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.Gen2Lowering;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.util.ExplicitShuffle;
 import org.dbsp.util.IdShuffle;
@@ -343,14 +344,16 @@ public final class Gen2Runner {
     }
 
     /** The configuration's {@code program_ir}, as the platform composes it from the compiler's
-     * {@code --dataflow}, {@code -js}, and {@code --gen2} outputs.  The circuit IR is spliced in
-     * as written: parsing it would round decimals that do not fit a double. */
+     * {@code --dataflow}, {@code -js}, and {@code --gen2} outputs, which describe the lowered
+     * circuit.  The circuit IR is spliced in as written: parsing it would round decimals that
+     * do not fit a double. */
     private static String programIr(CompilerCircuitStream ccs) throws IOException {
+        DBSPCircuit lowered = new Gen2Lowering(ccs.compiler).apply(ccs.circuit);
         StringBuilder dataflow = new StringBuilder();
-        ccs.compiler.getDataflow(dataflow, ccs.circuit);
+        ccs.compiler.getDataflow(dataflow, lowered);
         JsonNode mir = MAPPER.readTree(dataflow.toString()).get("mir");
         ToJsonOuterVisitor visitor = Gen2JsonVisitor.create(ccs.compiler, 1);
-        visitor.apply(ccs.circuit);
+        visitor.apply(lowered);
         return "{\"mir\":" + mir + ",\"program_schema\":" + ccs.compiler.metadata.asJson()
                 + ",\"circuit_ir\":" + visitor.getJsonString() + "}";
     }
