@@ -20,7 +20,7 @@ development means that Feldera does not have the connector yet.
 
 | System | Status | Input | Output |
 |--------|--------|-------|--------|
-| Amazon S3 | Available | [S3 input](/connectors/sources/s3) | Through [Delta Lake output](/connectors/sinks/delta) |
+| Amazon S3 | Available | [S3 input](/connectors/sources/s3) | Through [Delta Lake output](/connectors/sinks/delta) or [Iceberg output](/connectors/sinks/iceberg) (preview) |
 | Apache Iceberg | Available | [Iceberg input](/connectors/sources/iceberg) (preview) | [Iceberg output](/connectors/sinks/iceberg) (preview) |
 | Azure Blob Storage | Available | Through [Delta Lake input](/connectors/sources/delta) | Through [Delta Lake output](/connectors/sinks/delta) |
 | Confluent JDBC | Available | | [Confluent JDBC output](/connectors/sinks/confluent-jdbc) |
@@ -29,19 +29,19 @@ development means that Feldera does not have the connector yet.
 | Delta Lake | Available | [Delta Lake input](/connectors/sources/delta) | [Delta Lake output](/connectors/sinks/delta) |
 | DynamoDB | Available | | [DynamoDB output](/connectors/sinks/dynamodb) (preview) |
 | Files | Available | [File input](/connectors/sources/file) | [File output](/connectors/sinks/file) |
-| Google Cloud Storage | Available | Through [Delta Lake input](/connectors/sources/delta) or [Iceberg input](/connectors/sources/iceberg) | Through [Delta Lake output](/connectors/sinks/delta) |
+| Google Cloud Storage | Available | Through [Delta Lake input](/connectors/sources/delta) or [Iceberg input](/connectors/sources/iceberg) | Through [Delta Lake output](/connectors/sinks/delta) or [Iceberg output](/connectors/sinks/iceberg) (preview) |
 | Google Pub/Sub | Available | [Pub/Sub input](/connectors/sources/pubsub) | |
 | HTTP | Available | [HTTP input](/connectors/sources/http)<br/>[HTTP GET (URL) input](/connectors/sources/http-get) | [HTTP output](/connectors/sinks/http) |
 | Kafka | Available | [Kafka input](/connectors/sources/kafka) | [Kafka output](/connectors/sinks/kafka) |
-| MySQL | Available | Through [Debezium input](/connectors/sources/debezium) | |
+| MySQL | Available | Through [Debezium input](/connectors/sources/debezium) | Through [Confluent JDBC output](/connectors/sinks/confluent-jdbc) |
 | NATS | Available | [NATS input](/connectors/sources/nats) | [NATS output](/connectors/sinks/nats) |
-| Oracle | Available | Through [Debezium input](/connectors/sources/debezium) | |
+| Oracle | Available | Through [Debezium input](/connectors/sources/debezium) | Through [Confluent JDBC output](/connectors/sinks/confluent-jdbc) |
 | PostgreSQL | Available | [PostgreSQL input](/connectors/sources/postgresql)<br/>[PostgreSQL CDC input](/connectors/sources/postgresql-cdc) (preview) | [PostgreSQL output](/connectors/sinks/postgresql) |
 | Redis | Available | | [Redis output](/connectors/sinks/redis) (preview) |
 | Redpanda | Available | Through [Kafka input](/connectors/sources/kafka) | Through [Kafka output](/connectors/sinks/kafka) |
 | S2 | Available | [S2 input](/connectors/sources/s2) (experimental) | [S2 output](/connectors/sinks/s2) (experimental) |
 | Snowflake | Available | In development | [Snowflake output](/connectors/sinks/snowflake) (experimental) |
-| SQL Server | Available | Through [Debezium input](/connectors/sources/debezium) | |
+| SQL Server | Available | Through [Debezium input](/connectors/sources/debezium) | Through [Confluent JDBC output](/connectors/sinks/confluent-jdbc) |
 | ClickHouse | In development | In development | In development |
 
 See [feature maturity](/feature-maturity) for what preview and experimental mean.
