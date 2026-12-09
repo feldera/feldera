@@ -1699,8 +1699,11 @@ fn output_keyed_refused_test() {
     let error = endpoint
         .push_key(Some(b"key".as_slice()), None, &[])
         .unwrap_err();
+    // The error names the JSON format option that turns tombstones off.
     assert!(
-        error.to_string().contains("tombstones"),
+        error
+            .to_string()
+            .contains("(tombstones). If the connector uses the JSON format with an 'index', set 'tombstones_on_delete' to false"),
         "unexpected error: {error}"
     );
     let error = endpoint
