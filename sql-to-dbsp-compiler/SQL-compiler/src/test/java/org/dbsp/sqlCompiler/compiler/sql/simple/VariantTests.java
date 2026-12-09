@@ -1074,6 +1074,37 @@ public class VariantTests extends SqlIoTest {
     }
 
     @Test
+    public void issue8300() {
+        // SAFE_CAST to a nested container keeps a NULL or mismatched inner container as a NULL element.
+        // Validated on DuckDB with TRY_CAST.
+        var ccs = this.getCCS("""
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE TABLE DATA(encoded VARCHAR, a VARCHAR ARRAY ARRAY);
+                CREATE LOCAL VIEW P AS SELECT PARSE_JSON(encoded) AS v, a FROM DATA;
+                CREATE LOCAL VIEW C AS SELECT
+                  SAFE_CAST(v['c'] AS cd ARRAY ARRAY) AS c,
+                  SAFE_CAST(v['e'] AS MAP<VARCHAR, cd ARRAY>) AS e,
+                  SAFE_CAST(v['f'] AS MAP<VARCHAR, MAP<VARCHAR, cd>>) AS f,
+                  SAFE_CAST(a AS INT ARRAY ARRAY) AS a
+                FROM P;
+                CREATE VIEW OUT AS SELECT
+                  TO_JSON(CAST(c AS VARIANT)) AS c,
+                  CARDINALITY(e) AS e_size, e['x'] IS NULL AND e['z'] IS NULL AS e_nulls, (e['y'][1]).kind AS e_y,
+                  CARDINALITY(f) AS f_size, f['x'] IS NULL AND f['z'] IS NULL AS f_nulls, (f['y']['k']).kind AS f_y,
+                  TO_JSON(CAST(a AS VARIANT)) AS a
+                FROM C;""").withStringTrim();
+        String data = """
+                '{"c": [null, 5, [{"kind": "a"}]],
+                  "e": {"x": null, "y": [{"kind": "b"}], "z": 5},
+                  "f": {"x": null, "y": {"k": {"kind": "c"}}, "z": 5}}', ARRAY[NULL, ARRAY['1']]""";
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (" + data + ")",
+                """
+                 c                                        | e_size | e_nulls | e_y | f_size | f_nulls | f_y | a
+                -------------------------------------------------------------------------------------------------------
+                 [null,null,[{"kind":"a","status":null}]] | 3      | true    | b   | 3      | true    | c   | [null,[1]]""");
+    }
+
+    @Test
     public void issue5938() {
         // type -> Variant -> string
         this.qst("""

@@ -1,6 +1,6 @@
 // Array operations
 
-use crate::error::{SqlResult, SqlRuntimeError};
+use crate::error::SqlResult;
 use crate::{ConcatSemigroup, Semigroup, Weight, some_function1, some_function2, some_function3};
 use dbsp::CmpFunc;
 use itertools::Itertools;
@@ -105,8 +105,8 @@ where
     F: Fn(&T) -> SqlResult<S>,
 {
     match vec {
-        // Treat like an error; the result will be unwrapped to None anyway
-        None => Err(SqlRuntimeError::from_strng("")),
+        // A NULL array converts to NULL, so a NULL element of a nested array stays NULL
+        None => Ok(None),
         Some(vec) => array_map_safe__(vec, f),
     }
 }
