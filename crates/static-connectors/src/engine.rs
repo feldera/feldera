@@ -36,8 +36,9 @@ use crate::storage::{StaticStorage, publish_with_state};
 use dbsp::Error as DbspError;
 use dbsp_connectors::engine::{
     Checkpoint, CheckpointCommitter, CheckpointPublisher, CircuitDriver, CircuitFactory,
-    CircuitParams, Engine, EngineCircuit, EngineMetrics, EngineRuntime, JsonProfileChunks,
-    OpenStorageFn, PipelineStorage, ProgramLoader, RuntimeGauges, TransactionCommitMetadata,
+    CircuitParams, Engine, EngineCircuit, EngineMetrics, EngineRuntime, Initiators,
+    JsonProfileChunks, OpenStorageFn, PipelineStorage, ProgramLoader, RuntimeGauges,
+    TransactionCommitMetadata,
 };
 
 /// Builds the circuit of a pipeline that the SQL compiler compiled, from dbsp's configuration,
@@ -206,9 +207,11 @@ struct StaticCircuitDriver {
 }
 
 impl CircuitDriver for StaticCircuitDriver {
-    /// The static engine takes no commit state, so `commit` is `None`.
+    /// The static engine resumes no transaction, so it ignores `initiators`, and it takes no
+    /// commit state, so `commit` is `None`.
     fn transaction(
         &mut self,
+        _initiators: &Initiators,
         _commit: Option<TransactionCommitMetadata>,
     ) -> Result<(), ControllerError> {
         self.handle
@@ -216,7 +219,8 @@ impl CircuitDriver for StaticCircuitDriver {
             .map_err(ControllerError::dbsp_error)
     }
 
-    fn start_transaction(&mut self) -> Result<(), ControllerError> {
+    /// The static engine resumes no transaction, so it ignores `initiators`.
+    fn start_transaction(&mut self, _initiators: &Initiators) -> Result<(), ControllerError> {
         self.handle
             .start_transaction()
             .map_err(ControllerError::dbsp_error)

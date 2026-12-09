@@ -150,15 +150,26 @@ pub trait CircuitDriver {
     ///
     /// # Arguments
     ///
+    /// * `initiators` - Who starts the transaction, as for [`Self::start_transaction`].
     /// * `commit` - The controller's state after the transaction, for a driver whose
     ///   [`Self::takes_commit_state`] is true, and `None` for any other driver.
     fn transaction(
         &mut self,
+        initiators: &Initiators,
         commit: Option<TransactionCommitMetadata>,
     ) -> Result<(), ControllerError>;
 
     /// Opens a transaction, which spans steps until its commit ends.
-    fn start_transaction(&mut self) -> Result<(), ControllerError>;
+    ///
+    /// An engine that resumes the transaction that was open when the pipeline stopped records
+    /// `initiators`, so that it can report them ([`OpenTransaction::initiators`]). It records
+    /// them before any of the transaction's input can reach its stable storage.
+    ///
+    /// # Arguments
+    ///
+    /// * `initiators` - Who starts the transaction: no initiator for a transaction that the
+    ///   controller starts on its own.
+    fn start_transaction(&mut self, initiators: &Initiators) -> Result<(), ControllerError>;
 
     /// Starts the commit of the open transaction, which the following steps carry out.
     ///
@@ -188,6 +199,19 @@ pub trait CircuitDriver {
     /// of it. The transaction is the controller's next one.
     fn open_transaction(&self) -> Option<OpenTransaction> {
         None
+    }
+
+    /// Drops the transaction that the engine resumed ([`Self::open_transaction`]), with all of
+    /// its input, and goes back to the last transaction that committed: the next transaction
+    /// starts with no input. The controller calls it when the circuit is built, before any
+    /// transaction starts, instead of resuming a transaction that the API started, and then
+    /// starts each input endpoint at its position in the checkpoint.
+    ///
+    /// By default it fails: an engine that resumes a transaction can also drop it.
+    fn roll_back(&mut self) -> Result<(), ControllerError> {
+        Err(ControllerError::NotImplemented(
+            "Dropping the transaction that was open at a stop",
+        ))
     }
 
     /// Runs a step of the open transaction. Blocks until the engine makes progress or
@@ -298,6 +322,65 @@ pub struct OpenTransaction {
     /// Whether the transaction's input had ended: its commit had started. The transaction
     /// takes no more input, so the controller commits it before its input endpoints start.
     pub input_ended: bool,
+
+    /// Who started the transaction or joined it, as the engine recorded it in every process
+    /// that ran the transaction ([`CircuitDriver::start_transaction`],
+    /// [`EngineRuntime::record_join`]). The controller drops a transaction that the API
+    /// started ([`CircuitDriver::roll_back`]): the client that started it learns of the
+    /// restart when its commit fails, and runs the transaction again.
+    pub initiators: Initiators,
+}
+
+/// Who started a transaction or joined it: the API, and each input endpoint, with the label
+/// that the endpoint gave. A transaction that the controller starts on its own has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Initiators {
+    /// Whether the API started the transaction or joined it.
+    pub api: bool,
+
+    /// Each input endpoint that started the transaction or joined it, by the endpoint's name,
+    /// with the label that the endpoint gave, if any.
+    pub connectors: BTreeMap<String, Option<String>>,
+}
+
+impl Initiators {
+    /// Returns whether the transaction has no initiator: the controller started it on its
+    /// own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dbsp_connectors::engine::Initiators;
+    ///
+    /// assert!(Initiators::default().is_empty());
+    /// assert!(!Initiators { api: true, ..Initiators::default() }.is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        !self.api && self.connectors.is_empty()
+    }
+
+    /// Adds the initiators of `other`, as the records of one transaction add up; a label of
+    /// `other` replaces the label of the same endpoint.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use dbsp_connectors::engine::Initiators;
+    ///
+    /// let mut all = Initiators { api: true, ..Initiators::default() };
+    /// all.merge(&Initiators {
+    ///     connectors: [("delta".to_string(), Some("snapshot-0".to_string()))].into(),
+    ///     ..Initiators::default()
+    /// });
+    /// assert!(all.api);
+    /// assert_eq!(all.connectors["delta"].as_deref(), Some("snapshot-0"));
+    /// ```
+    pub fn merge(&mut self, other: &Initiators) {
+        self.api |= other.api;
+        for (name, label) in &other.connectors {
+            self.connectors.insert(name.clone(), label.clone());
+        }
+    }
 }
 
 impl OpenTransaction {
@@ -522,6 +605,17 @@ pub trait EngineRuntime: Send + Sync {
     /// inputs.
     fn has_wall_clock(&self) -> bool {
         true
+    }
+
+    /// Records that the API or an input endpoint joined the transaction that started last
+    /// ([`CircuitDriver::start_transaction`]), which is still open: `initiators` holds every
+    /// initiator of the transaction now. The controller calls it on the thread of the API
+    /// request or of the endpoint, before the joiner's input can reach the transaction. An
+    /// error makes the controller refuse the join.
+    ///
+    /// By default it records nothing.
+    fn record_join(&self, _initiators: &Initiators) -> Result<(), ControllerError> {
+        Ok(())
     }
 
     /// Returns the source of the output of `connector`, if the engine keeps the output of its

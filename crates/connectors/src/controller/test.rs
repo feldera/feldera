@@ -20,8 +20,8 @@ use crate::{
     },
     engine::{
         CheckpointCommitter, CircuitDriver, CircuitFactory, EngineCircuit, EngineMetrics,
-        EngineRuntime, JsonProfileChunks, NextOutput, OpenInput, OpenTransaction, OutputBatch,
-        OutputConnector, OutputSource, PipelineStorage, TransactionCommitMetadata,
+        EngineRuntime, Initiators, JsonProfileChunks, NextOutput, OpenInput, OpenTransaction,
+        OutputBatch, OutputConnector, OutputSource, PipelineStorage, TransactionCommitMetadata,
     },
     format::{LineSplitter, SpongeSplitter},
     preprocess::{DecryptionPreprocessorFactory, PassthroughPreprocessorFactory},
@@ -2014,11 +2014,19 @@ pub fn an_output_source_hears_of_no_removal_when_the_pipeline_stops(
 /// transactions.
 #[derive(Clone, Debug)]
 enum DriverCall {
-    /// `transaction`, with the state that the controller handed over.
-    Transaction(Option<Box<TransactionCommitMetadata>>),
+    /// `record_join` of the engine's runtime, with every initiator of the
+    /// transaction, for a runtime that records joins.
+    Join(Initiators),
 
-    /// `start_transaction`.
-    Start,
+    /// `roll_back`.
+    RollBack,
+
+    /// `transaction`, with who starts the transaction and the state that the
+    /// controller handed over.
+    Transaction(Initiators, Option<Box<TransactionCommitMetadata>>),
+
+    /// `start_transaction`, with who starts the transaction.
+    Start(Initiators),
 
     /// `start_commit_transaction`, with the state that the controller handed
     /// over.
@@ -2026,6 +2034,18 @@ enum DriverCall {
 
     /// `prepare_checkpoint`.
     Checkpoint,
+}
+
+impl DriverCall {
+    /// Who starts the transaction that the call starts, if it starts one.
+    fn initiators(&self) -> Option<&Initiators> {
+        match self {
+            DriverCall::Start(initiators) | DriverCall::Transaction(initiators, _) => {
+                Some(initiators)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The driver of an engine, which also records the calls that start and commit
@@ -2070,16 +2090,20 @@ impl RecordingDriver {
 impl CircuitDriver for RecordingDriver {
     fn transaction(
         &mut self,
+        initiators: &Initiators,
         commit: Option<TransactionCommitMetadata>,
     ) -> Result<(), ControllerError> {
         self.refuse(commit.as_ref())?;
-        self.record(DriverCall::Transaction(commit.map(Box::new)));
-        self.engine.transaction(None)
+        self.record(DriverCall::Transaction(
+            initiators.clone(),
+            commit.map(Box::new),
+        ));
+        self.engine.transaction(initiators, None)
     }
 
-    fn start_transaction(&mut self) -> Result<(), ControllerError> {
-        self.record(DriverCall::Start);
-        self.engine.start_transaction()
+    fn start_transaction(&mut self, initiators: &Initiators) -> Result<(), ControllerError> {
+        self.record(DriverCall::Start(initiators.clone()));
+        self.engine.start_transaction(initiators)
     }
 
     fn start_commit_transaction(
@@ -2097,6 +2121,12 @@ impl CircuitDriver for RecordingDriver {
 
     fn open_transaction(&self) -> Option<OpenTransaction> {
         self.open.clone()
+    }
+
+    /// The engine resumed no transaction of its own, so there is none to drop.
+    fn roll_back(&mut self) -> Result<(), ControllerError> {
+        self.record(DriverCall::RollBack);
+        Ok(())
     }
 
     fn step(&mut self, max_wait: Duration) -> Result<bool, ControllerError> {
@@ -2210,6 +2240,70 @@ impl CircuitDriver for RecordingDriver {
     }
 }
 
+/// The runtime of an engine, which also records the joins of transactions in
+/// the calls of a [`RecordingDriver`].
+struct RecordingRuntime {
+    /// The engine's own runtime.
+    engine: Arc<dyn EngineRuntime>,
+
+    /// The calls of the driver, which the joins go into.
+    calls: Arc<Mutex<Vec<DriverCall>>>,
+
+    /// Whether the runtime fails to record each join.
+    refuses: bool,
+}
+
+impl EngineRuntime for RecordingRuntime {
+    fn shutdown_token(&self) -> CancellationToken {
+        self.engine.shutdown_token()
+    }
+
+    fn spawn_aux_thread(
+        &self,
+        name: &str,
+        parker: Parker,
+        f: Box<dyn FnOnce(Parker) + Send>,
+    ) -> Result<(), ControllerError> {
+        self.engine.spawn_aux_thread(name, parker, f)
+    }
+
+    fn memory_pressure(&self) -> Option<(MemoryPressure, u64)> {
+        self.engine.memory_pressure()
+    }
+
+    fn set_memory_limit(&self, max_rss: Option<u64>, container_limit: Option<u64>) {
+        self.engine.set_memory_limit(max_rss, container_limit)
+    }
+
+    fn metrics(&self) -> EngineMetrics {
+        self.engine.metrics()
+    }
+
+    fn has_wall_clock(&self) -> bool {
+        self.engine.has_wall_clock()
+    }
+
+    fn output_source(
+        &self,
+        connector: &OutputConnector<'_>,
+    ) -> Result<Option<Box<dyn OutputSource>>, ControllerError> {
+        self.engine.output_source(connector)
+    }
+
+    fn record_join(&self, initiators: &Initiators) -> Result<(), ControllerError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(DriverCall::Join(initiators.clone()));
+        if self.refuses {
+            return Err(ControllerError::not_supported(
+                "the runtime refuses the join",
+            ));
+        }
+        self.engine.record_join(initiators)
+    }
+}
+
 /// The name of the input endpoint that the tests of the commit state feed.
 const COMMIT_STATE_INPUT: &str = "manual";
 
@@ -2228,6 +2322,12 @@ struct CommitStateTest {
 
     /// More settings of the pipeline, as a JSON object.
     settings: serde_json::Value,
+
+    /// Whether the engine's runtime records the joins of transactions.
+    records_joins: bool,
+
+    /// Whether the engine fails to record each join, for a runtime that records joins.
+    refuses_joins: bool,
 }
 
 impl CommitStateTest {
@@ -2239,6 +2339,8 @@ impl CommitStateTest {
             refuses: false,
             auto_transactions: true,
             settings: json!({}),
+            records_joins: false,
+            refuses_joins: false,
         }
     }
 }
@@ -2259,6 +2361,8 @@ fn start_commit_state_test(
         refuses,
         auto_transactions,
         settings,
+        records_joins,
+        refuses_joins,
     } = test;
     let mut config = json!({
         "name": "test",
@@ -2289,6 +2393,14 @@ fn start_commit_state_test(
                 runtime,
                 catalog,
             } = factory(params)?;
+            let runtime: Arc<dyn EngineRuntime> = match records_joins {
+                true => Arc::new(RecordingRuntime {
+                    engine: runtime,
+                    calls: calls.clone(),
+                    refuses: refuses_joins,
+                }),
+                false => runtime,
+            };
             Ok(EngineCircuit {
                 driver: Box::new(RecordingDriver {
                     engine: driver,
@@ -2437,7 +2549,7 @@ fn an_open_transaction_moves_its_inputs_past_the_checkpoint() {
             ("a".to_string(), input(Some(json!(5)), 3)),
             ("b".to_string(), input(None, 2)),
         ]),
-        input_ended: false,
+        ..OpenTransaction::default()
     };
     super::resume_open_input(&open, &mut input_metadata, &mut input_statistics);
     assert_eq!(
@@ -2464,7 +2576,7 @@ pub fn an_open_transaction_resumes_its_inputs_after_what_it_holds(engine: &dyn P
     };
     let open = OpenTransaction {
         inputs: BTreeMap::from([("file_in".to_string(), input)]),
-        input_ended: false,
+        ..OpenTransaction::default()
     };
     let (controller, calls) = start_open_transaction_test(engine, open, file.path());
     let commit = commit_after_the_file(&controller, &calls, &file);
@@ -2496,13 +2608,16 @@ pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn P
     let open = OpenTransaction {
         inputs: BTreeMap::from([("file_in".to_string(), input)]),
         input_ended: true,
+        ..OpenTransaction::default()
     };
     let (controller, calls) = start_open_transaction_test(engine, open, file.path());
     {
         let calls = calls.lock().unwrap();
-        let [DriverCall::Transaction(Some(resumed)), ..] = calls.as_slice() else {
+        let [DriverCall::Transaction(begun, Some(resumed)), ..] = calls.as_slice() else {
             panic!("the first call commits the open transaction: {calls:?}");
         };
+        // The controller started the transaction on its own when it resumed it.
+        assert!(begun.is_empty(), "{begun:?}");
         let state = &resumed.state;
         assert_eq!(
             (
@@ -2526,6 +2641,272 @@ pub fn an_open_transaction_whose_input_ended_commits_at_the_start(engine: &dyn P
     controller.stop().unwrap();
 }
 
+/// An engine resumed a transaction that the API started: the controller drops it instead of
+/// resuming it, whether its input had ended or not. The input endpoint starts at its position
+/// in the checkpoint, which is the start of its file here, and none of the dropped input
+/// counts as processed.
+#[engine_test]
+pub fn an_open_transaction_that_the_api_started_is_rolled_back(engine: &dyn PipelineTestEngine) {
+    for input_ended in [false, true] {
+        let (file, held) = open_transaction_input();
+        // More records than the endpoint reads, so that a controller that resumed the dropped
+        // transaction would count more than the file holds.
+        let input = OpenInput {
+            position: Some(held),
+            records: 30,
+            repeats: false,
+        };
+        let open = OpenTransaction {
+            inputs: BTreeMap::from([("file_in".to_string(), input)]),
+            input_ended,
+            initiators: Initiators {
+                api: true,
+                ..Initiators::default()
+            },
+        };
+        let (controller, calls) = start_open_transaction_test(engine, open, file.path());
+        let commit = commit_after_the_file(&controller, &calls, &file);
+        let ended = format!("input ended: {input_ended}");
+        assert_eq!(commit.state.processed_records, 6, "{ended}");
+        let endpoint = controller.input_endpoint_id_by_name("file_in").unwrap();
+        let read = controller.status().input_status()[&endpoint]
+            .metrics
+            .total_records
+            .load(Ordering::Acquire);
+        // The endpoint read the whole file; one that resumed would read three records.
+        assert_eq!(read, 6, "{ended}");
+        let recorded = calls.lock().unwrap().clone();
+        assert!(
+            matches!(recorded.first(), Some(DriverCall::RollBack)),
+            "{ended}: {recorded:?}"
+        );
+        assert_eq!(
+            commit_states(&calls)[0].state.transaction_number,
+            1,
+            "{ended}"
+        );
+        controller.stop().unwrap();
+    }
+}
+
+/// The configuration of an input endpoint that starts transactions of its own.
+fn transactional_input_config() -> InputEndpointConfig {
+    commit_state_input_config()
+}
+
+/// Adds an input endpoint named `name` that starts transactions of its own to `controller`.
+fn add_transactional_input(controller: &Controller, name: &str) -> TransactionalInputEndpoint {
+    let endpoint = TransactionalInputEndpoint::new();
+    controller
+        .add_input_endpoint(
+            name,
+            transactional_input_config(),
+            Box::new(endpoint.clone()),
+            None,
+        )
+        .unwrap();
+    endpoint
+}
+
+/// The initiators of a transaction that one input endpoint started, with its label.
+fn started_by_endpoint(name: &str, label: &str) -> Initiators {
+    Initiators {
+        connectors: BTreeMap::from([(name.to_string(), Some(label.to_string()))]),
+        ..Initiators::default()
+    }
+}
+
+/// Asks for steps until the driver has recorded a call that satisfies `holds`.
+fn wait_for_call(
+    controller: &Controller,
+    calls: &Mutex<Vec<DriverCall>>,
+    what: &str,
+    holds: impl Fn(&DriverCall) -> bool,
+) {
+    wait(
+        || {
+            controller.request_step();
+            calls.lock().unwrap().iter().any(&holds)
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .unwrap_or_else(|()| panic!("the driver never saw {what}"));
+}
+
+/// The controller tells the driver who starts each transaction with the call that starts it:
+/// no initiator for a transaction that it starts on its own, the API for one that the API
+/// starts, and an input endpoint, with its label, for one that the endpoint starts.
+#[engine_test]
+pub fn each_transaction_records_who_starts_it(engine: &dyn PipelineTestEngine) {
+    let (controller, manual, calls) = start_commit_state_test(
+        engine,
+        // A step with no transaction runs one that starts and commits at once, so no
+        // automatic transaction is committing when the endpoint starts one.
+        CommitStateTest {
+            auto_transactions: false,
+            ..CommitStateTest::new()
+        },
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    commit_state_after_record(&controller, &manual, &calls, 1);
+
+    start_api_transaction(&controller);
+    manual.push("2,true,,foo\n");
+    wait(
+        || controller.status().num_total_processed_records() == 2,
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction of the API did not take the record");
+    commit_api_transaction(&controller);
+
+    let endpoint = add_transactional_input(&controller, "transactional");
+    endpoint.start_transaction("label");
+    endpoint.push("3,true,,foo\n");
+    endpoint.commit_transaction();
+    let by_endpoint = started_by_endpoint("transactional", "label");
+    wait_for_call(
+        &controller,
+        &calls,
+        "the start of the endpoint's transaction",
+        |call| call.initiators() == Some(&by_endpoint),
+    );
+    controller.stop().unwrap();
+
+    let recorded = calls.lock().unwrap().clone();
+    let begins: Vec<&Initiators> = recorded.iter().filter_map(DriverCall::initiators).collect();
+    let api = Initiators {
+        api: true,
+        ..Initiators::default()
+    };
+    assert!(begins.contains(&&Initiators::default()), "{begins:?}");
+    assert!(begins.contains(&&api), "{begins:?}");
+    assert!(begins.contains(&&by_endpoint), "{begins:?}");
+}
+
+/// An initiator that joins a transaction that has started is recorded before the join returns,
+/// with every initiator of the transaction: the engine recorded the others when the
+/// transaction started.
+#[engine_test]
+pub fn a_join_of_a_started_transaction_is_recorded(engine: &dyn PipelineTestEngine) {
+    let (controller, _manual, calls) = start_commit_state_test(
+        engine,
+        // A step with no transaction runs one that starts and commits at once, so no
+        // automatic transaction is committing when the endpoint starts one.
+        CommitStateTest {
+            records_joins: true,
+            auto_transactions: false,
+            ..CommitStateTest::new()
+        },
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    let endpoint = add_transactional_input(&controller, "transactional");
+    endpoint.start_transaction("label");
+    endpoint.push("1,true,,foo\n");
+    let by_endpoint = started_by_endpoint("transactional", "label");
+    wait_for_call(
+        &controller,
+        &calls,
+        "the start of the endpoint's transaction",
+        |call| call.initiators() == Some(&by_endpoint),
+    );
+    wait(
+        || controller.inner.get_transaction_state().is_started(),
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction of the endpoint never started");
+
+    controller.start_transaction().unwrap();
+    let joined = Initiators {
+        api: true,
+        ..by_endpoint
+    };
+    let recorded = calls.lock().unwrap().clone();
+    assert!(
+        recorded
+            .iter()
+            .any(|call| matches!(call, DriverCall::Join(initiators) if *initiators == joined)),
+        "{recorded:?}"
+    );
+
+    endpoint.commit_transaction();
+    commit_api_transaction(&controller);
+    controller.stop().unwrap();
+}
+
+/// A join that the engine fails to record fails, and leaves the transaction as it was: the
+/// API is then no initiator of it, and an input endpoint reports the error, and its input
+/// lands in the transaction without it. The transaction commits once the endpoint that
+/// started it commits.
+#[engine_test]
+pub fn a_join_that_the_engine_fails_to_record_fails(engine: &dyn PipelineTestEngine) {
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (controller, _manual, calls) = start_commit_state_test(
+        engine,
+        CommitStateTest {
+            records_joins: true,
+            refuses_joins: true,
+            auto_transactions: false,
+            ..CommitStateTest::new()
+        },
+        Box::new({
+            let errors = errors.clone();
+            move |error, _| errors.lock().unwrap().push(error.to_string())
+        }),
+    );
+    let first = add_transactional_input(&controller, "first");
+    first.start_transaction("label");
+    first.push("1,true,,foo\n");
+    wait_for_call(
+        &controller,
+        &calls,
+        "the start of the endpoint's transaction",
+        |call| {
+            call.initiators()
+                .is_some_and(|initiators| initiators.connectors.contains_key("first"))
+        },
+    );
+    wait(
+        || controller.inner.get_transaction_state().is_started(),
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction of the endpoint never started");
+
+    assert!(controller.start_transaction().is_err());
+    // The API has no transaction to commit.
+    assert!(
+        controller
+            .start_commit_transaction(TransactionToCommit::Open)
+            .is_err()
+    );
+
+    let second = add_transactional_input(&controller, "second");
+    second.start_transaction("other");
+    second.push("2,true,,foo\n");
+    wait(
+        || {
+            controller.request_step();
+            errors
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|error| error.contains("initiate a transaction"))
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the endpoint reported no failed join");
+
+    first.commit_transaction();
+    wait(
+        || {
+            controller.request_step();
+            controller.inner.get_transaction_state() == TransactionState::None
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction did not commit when the endpoint that started it committed");
+    controller.stop().unwrap();
+}
+
 /// The configuration of the input endpoint [`COMMIT_STATE_INPUT`].
 fn commit_state_input_config() -> InputEndpointConfig {
     serde_json::from_value(json!({
@@ -2543,7 +2924,7 @@ fn commit_states(calls: &Mutex<Vec<DriverCall>>) -> Vec<TransactionCommitMetadat
         .unwrap()
         .iter()
         .filter_map(|call| match call {
-            DriverCall::Transaction(Some(commit)) | DriverCall::StartCommit(Some(commit)) => {
+            DriverCall::Transaction(_, Some(commit)) | DriverCall::StartCommit(Some(commit)) => {
                 Some((**commit).clone())
             }
             _ => None,
@@ -2689,7 +3070,7 @@ pub fn the_driver_gets_the_controllers_state_with_each_commit(engine: &dyn Pipel
     assert!(
         !recorded.iter().any(|call| matches!(
             call,
-            DriverCall::Transaction(None) | DriverCall::StartCommit(None)
+            DriverCall::Transaction(_, None) | DriverCall::StartCommit(None)
         )),
         "a commit started without the controller's state: {recorded:?}"
     );
@@ -2711,7 +3092,7 @@ pub fn the_driver_gets_the_controllers_state_with_each_commit(engine: &dyn Pipel
         .filter(|&index| {
             matches!(
                 &recorded[index],
-                DriverCall::Transaction(Some(commit)) | DriverCall::StartCommit(Some(commit))
+                DriverCall::Transaction(_, Some(commit)) | DriverCall::StartCommit(Some(commit))
                     if commit.state.transaction_number == number
             )
         })
@@ -2720,7 +3101,7 @@ pub fn the_driver_gets_the_controllers_state_with_each_commit(engine: &dyn Pipel
         panic!("the transaction has {} states", states.len());
     };
     match &recorded[index - 1..=index] {
-        [DriverCall::Start, DriverCall::StartCommit(Some(commit))] => {
+        [DriverCall::Start(_), DriverCall::StartCommit(Some(commit))] => {
             assert_eq!(commit.state.processed_records, 5)
         }
         other => panic!("the driver saw {other:?}"),
@@ -2890,13 +3271,13 @@ pub fn the_driver_gets_the_state_of_a_transaction_that_commits_at_once(
     assert!(
         !recorded
             .iter()
-            .any(|call| matches!(call, DriverCall::Start | DriverCall::StartCommit(_))),
+            .any(|call| matches!(call, DriverCall::Start(_) | DriverCall::StartCommit(_))),
         "the pipeline ran a transaction in two calls: {recorded:?}"
     );
     assert!(
         recorded
             .iter()
-            .all(|call| matches!(call, DriverCall::Transaction(Some(_)))),
+            .all(|call| matches!(call, DriverCall::Transaction(_, Some(_)))),
         "a transaction ran without the controller's state: {recorded:?}"
     );
     controller.stop().unwrap();
@@ -2924,7 +3305,7 @@ pub fn a_driver_that_takes_no_commit_state_gets_none(engine: &dyn PipelineTestEn
     assert!(
         recorded.iter().any(|call| matches!(
             call,
-            DriverCall::Transaction(_) | DriverCall::StartCommit(_)
+            DriverCall::Transaction(..) | DriverCall::StartCommit(_)
         )),
         "the driver committed no transaction"
     );
@@ -2961,7 +3342,7 @@ pub fn a_refused_commit_state_fails_the_pipeline(engine: &dyn PipelineTestEngine
     assert!(
         !recorded.iter().any(|call| matches!(
             call,
-            DriverCall::Transaction(_) | DriverCall::StartCommit(_)
+            DriverCall::Transaction(..) | DriverCall::StartCommit(_)
         )),
         "a transaction committed although the driver refused its state: {recorded:?}"
     );
