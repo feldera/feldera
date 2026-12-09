@@ -880,6 +880,7 @@ metrics"""
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
         reloadable_tables: Optional[List[str]] = None,
+        staged_program_version: Optional[int] = None,
     ):
         """
         .. _start:
@@ -910,6 +911,8 @@ metrics"""
             `CREATE TABLE T1` and `MyTable` for `CREATE TABLE "MyTable"`.
             None by default: ALLOW bootstraps without a check. If no tables are
             acceptable to reload, set `reloadable_tables=[]`.
+        :param staged_program_version: Start with the staged program of this
+            version instead of the active program: see :meth:`stage`.
         :raises RuntimeError: If the pipeline is not in STOPPED state.
         :raises TableReloadNotAllowedError: If a modified table is not in
             `reloadable_tables`, or the pipeline cannot compute the program
@@ -928,6 +931,7 @@ metrics"""
             timeout_s=timeout_s,
             dismiss_error=dismiss_error,
             reloadable_tables=reloadable_tables,
+            staged_program_version=staged_program_version,
         )
 
     def start_paused(
@@ -939,6 +943,7 @@ metrics"""
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
         reloadable_tables: Optional[List[str]] = None,
+        staged_program_version: Optional[int] = None,
     ):
         """
         Starts the pipeline in the paused state.
@@ -956,6 +961,8 @@ metrics"""
             set False to make it fail in that case. True by default.
         :param reloadable_tables: Tables that bootstrapping may reload. See
             :meth:`start`.
+        :param staged_program_version: Start with the staged program of this
+            version instead of the active program: see :meth:`stage`.
         """
 
         return self.client.start_pipeline_as_paused(
@@ -967,6 +974,7 @@ metrics"""
             timeout_s=timeout_s,
             dismiss_error=dismiss_error,
             reloadable_tables=reloadable_tables,
+            staged_program_version=staged_program_version,
         )
 
     def start_standby(
@@ -978,6 +986,7 @@ metrics"""
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
         reloadable_tables: Optional[List[str]] = None,
+        staged_program_version: Optional[int] = None,
     ):
         """
         Starts the pipeline in the standby state.
@@ -995,6 +1004,8 @@ metrics"""
             set False to make it fail in that case. True by default.
         :param reloadable_tables: Tables that bootstrapping may reload. See
             :meth:`start`.
+        :param staged_program_version: Start with the staged program of this
+            version instead of the active program: see :meth:`stage`.
         """
 
         self.client.start_pipeline_as_standby(
@@ -1006,6 +1017,7 @@ metrics"""
             timeout_s=timeout_s,
             dismiss_error=dismiss_error,
             reloadable_tables=reloadable_tables,
+            staged_program_version=staged_program_version,
         )
 
     def restart(
@@ -1917,6 +1929,77 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
             description=description,
             tags=tags,
         )
+
+    def stage(
+        self,
+        sql: Optional[str] = None,
+        udf_rust: Optional[str] = None,
+        udf_toml: Optional[str] = None,
+        program_config: Optional[Mapping[str, Any]] = None,
+        wait: bool = True,
+        timeout_s: Optional[float] = None,
+    ) -> Optional[int]:
+        """
+        Stage a program that replaces the active program at the next start.
+
+        The staged program compiles while the pipeline continues to run the
+        active program. To make it active, stop the pipeline and give the
+        returned version to :meth:`start` as ``staged_program_version``. The
+        start then does not compile. Requires the unstable feature
+        ``staged_program``.
+
+        Only the provided attributes change. The others keep their staged
+        value, or their active value if no program is staged.
+
+        :param sql: The SQL code of the program.
+        :param udf_rust: The Rust code of the user-defined functions.
+        :param udf_toml: The Rust dependencies of the user-defined functions,
+            in ``Cargo.toml`` format.
+        :param program_config: The compilation configuration of the program.
+        :param wait: Set True to wait until the staged program compiles. True
+            by default.
+        :param timeout_s: The maximum time in seconds to wait for the
+            compilation. ``None`` waits without a limit.
+        :return: The version of the staged program, or ``None`` if the program
+            is the same as the active program. Then the pipeline has no staged
+            program.
+        :raises RuntimeError: If ``wait`` is True and the staged program fails
+            to compile, or a different program replaces it during the wait.
+        """
+
+        staged = self.client.stage_program(
+            self.name,
+            sql=sql,
+            udf_rust=udf_rust,
+            udf_toml=udf_toml,
+            program_config=program_config,
+        )
+        if staged is None:
+            return None
+        if wait:
+            staged = self.client.wait_for_staged_program(
+                self.name, timeout_s, expected=staged
+            )
+        return staged["program_version"]
+
+    def staged_program(self) -> Optional[dict]:
+        """
+        Return the staged program of the pipeline, or ``None`` if no program is
+        staged. See :meth:`stage`.
+        """
+
+        self.refresh(PipelineFieldSelector.ALL)
+        return getattr(self._inner, "staged_program", None)
+
+    def discard_staged_program(self):
+        """
+        Delete the staged program of the pipeline. The active program does not
+        change.
+
+        :raises FelderaAPIError: If the pipeline has no staged program.
+        """
+
+        self.client.discard_staged_program(self.name)
 
     def update_runtime(self):
         """

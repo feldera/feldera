@@ -587,6 +587,121 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             idempotent=True,
         )
 
+    def stage_program(
+        self,
+        name: str,
+        sql: Optional[str] = None,
+        udf_rust: Optional[str] = None,
+        udf_toml: Optional[str] = None,
+        program_config: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[dict]:
+        """
+        Stage a program that replaces the active program at the next start.
+        The staged program compiles while the pipeline continues to run the
+        active program. Requires the unstable feature ``staged_program``.
+
+        A field left as ``None`` keeps its staged value, or its active value
+        if no program is staged.
+
+        :param name: The name of the pipeline
+        :return: The staged program, or ``None`` if the program is the same as
+            the active program. Then the pipeline has no staged program.
+        """
+
+        resp = self.http.patch(
+            path=f"/pipelines/{name}/staged",
+            body={
+                "program_code": sql,
+                "udf_rust": udf_rust,
+                "udf_toml": udf_toml,
+                "program_config": program_config,
+            },
+        )
+        return resp.get("staged_program")
+
+    def discard_staged_program(self, name: str):
+        """
+        Delete the staged program of a pipeline. The active program does not
+        change.
+
+        :param name: The name of the pipeline
+        :raises FelderaAPIError: If the pipeline has no staged program.
+        """
+
+        self.http.delete(path=f"/pipelines/{name}/staged")
+
+    def wait_for_staged_program(
+        self,
+        name: str,
+        timeout_s: Optional[float] = None,
+        poll_interval_s: float = 1.0,
+        expected: Optional[Mapping[str, Any]] = None,
+    ) -> dict:
+        """
+        Wait until the staged program of a pipeline compiles.
+
+        :param name: The name of the pipeline
+        :param timeout_s: The maximum time in seconds to wait. ``None`` waits
+            without a limit.
+        :param poll_interval_s: The time in seconds between two status checks.
+        :param expected: The staged program to wait for, as
+            :meth:`stage_program` returns it. If set, the wait fails when a
+            different program replaces it.
+        :return: The staged program, with status ``Success``.
+        :raises RuntimeError: If the pipeline has no staged program, the
+            staged program fails to compile, or a different program replaces
+            ``expected``.
+        :raises TimeoutError: If the staged program does not compile in time.
+        """
+
+        compiling = ["Pending", "CompilingSql", "SqlCompiled", "CompilingRust"]
+        start_time = time.monotonic()
+        while True:
+            p = self.get_pipeline(name, PipelineFieldSelector.STATUS)
+            staged = getattr(p, "staged_program", None)
+            if staged is None:
+                raise RuntimeError(f"Pipeline {name} has no staged program")
+            if (
+                expected is not None
+                and staged["program_version"] != expected["program_version"]
+            ):
+                # The manager stages the same program again at a new platform
+                # version. Only a different program is an error.
+                full = getattr(
+                    self.get_pipeline(name, PipelineFieldSelector.ALL),
+                    "staged_program",
+                    None,
+                )
+                fields = ["program_code", "udf_rust", "udf_toml", "program_config"]
+                if full is None or any(full.get(f) != expected.get(f) for f in fields):
+                    raise RuntimeError(
+                        f"A different program replaced version "
+                        f"{expected['program_version']} of the staged program of "
+                        f"pipeline {name} during the wait"
+                    )
+                expected = full
+                continue
+            status = staged["program_status"]
+            if status == "Success":
+                return staged
+            if status not in compiling:
+                # Only the `all` selector returns the compilation errors.
+                full = getattr(
+                    self.get_pipeline(name, PipelineFieldSelector.ALL),
+                    "staged_program",
+                    None,
+                )
+                raise RuntimeError(
+                    f"The staged program of pipeline {name} failed to compile: "
+                    f"{status}\n{(full or staged).get('program_error')}"
+                )
+            if timeout_s is not None and time.monotonic() - start_time > timeout_s:
+                raise TimeoutError(
+                    f"Timed out waiting for the staged program of pipeline "
+                    f"{name} to compile"
+                )
+            time.sleep(poll_interval_s)
+
     def get_pipeline_deployment(self, name: str) -> dict:
         """
         Get the desired and current CPU, memory, and storage of each host of the pipeline
@@ -712,6 +827,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
         reloadable_tables: Optional[List[str]] = None,
+        staged_program_version: Optional[int] = None,
     ) -> Optional[PipelineStatus]:
         """
 
@@ -756,6 +872,9 @@ Reason: The pipeline is in a STOPPED state due to the following error:
 
         if concurrent_bootstrap:
             start_params["concurrent_bootstrap"] = "true"
+
+        if staged_program_version is not None:
+            start_params["staged_program_version"] = str(staged_program_version)
 
         # Desired-state setters (start/pause/stop): repeating the request
         # yields the same desired state, so a dropped connection is safe to
@@ -804,6 +923,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
         reloadable_tables: Optional[List[str]] = None,
+        staged_program_version: Optional[int] = None,
     ) -> Optional[PipelineStatus]:
         """
 
@@ -816,6 +936,8 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             set False to make it fail in that case. True by default.
         :param reloadable_tables: Tables that bootstrapping may reload, with
             `bootstrap_policy=BootstrapPolicy.ALLOW`. See `Pipeline.start`.
+        :param staged_program_version: Start with the staged program of this
+            version: see :meth:`stage_program`. The pipeline must be stopped.
         """
 
         return self._inner_start_pipeline(
@@ -828,6 +950,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             timeout_s,
             dismiss_error,
             reloadable_tables,
+            staged_program_version,
         )
 
     def start_pipeline_as_paused(
@@ -840,6 +963,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         timeout_s: float | None = None,
         dismiss_error: bool = True,
         reloadable_tables: Optional[List[str]] = None,
+        staged_program_version: Optional[int] = None,
     ) -> Optional[PipelineStatus]:
         """
         :param pipeline_name: The name of the pipeline to start as paused.
@@ -851,6 +975,8 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             set False to make it fail in that case. True by default.
         :param reloadable_tables: Tables that bootstrapping may reload, with
             `bootstrap_policy=BootstrapPolicy.ALLOW`. See `Pipeline.start`.
+        :param staged_program_version: Start with the staged program of this
+            version: see :meth:`stage_program`. The pipeline must be stopped.
         """
 
         return self._inner_start_pipeline(
@@ -863,6 +989,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             timeout_s,
             dismiss_error,
             reloadable_tables,
+            staged_program_version,
         )
 
     def start_pipeline_as_standby(
@@ -875,6 +1002,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         timeout_s: Optional[float] = None,
         dismiss_error: bool = True,
         reloadable_tables: Optional[List[str]] = None,
+        staged_program_version: Optional[int] = None,
     ):
         """
         :param pipeline_name: The name of the pipeline to start as standby.
@@ -886,6 +1014,8 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             set False to make it fail in that case. True by default.
         :param reloadable_tables: Tables that bootstrapping may reload, with
             `bootstrap_policy=BootstrapPolicy.ALLOW`. See `Pipeline.start`.
+        :param staged_program_version: Start with the staged program of this
+            version: see :meth:`stage_program`. The pipeline must be stopped.
         """
 
         self._inner_start_pipeline(
@@ -898,6 +1028,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             timeout_s,
             dismiss_error,
             reloadable_tables,
+            staged_program_version,
         )
 
     def resume_pipeline(

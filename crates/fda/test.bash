@@ -105,6 +105,25 @@ done
 fda program status pbad | grep "SqlError"
 fda program errors pbad | grep -i "error:"
 fda --format json program errors pbad | jq -e '.sql_compilation.messages | length > 0'
+
+# Staged program: it compiles beside the active program, and the start uses it without a compilation
+fail_on_success fda program discard-staged pbad
+STAGED_VERSION=`fda --format json program stage pbad program.sql | jq -e '.staged_program.program_version'`
+for _ in {1..600}; do
+  if fda --format json program status pbad | jq -e '.staged_program.program_status == "Success"'; then
+    break
+  fi
+  sleep 1
+done
+fda program status pbad | grep "Staged: Success (version $STAGED_VERSION"
+fail_on_success fda start pbad --staged-version $((STAGED_VERSION + 1))
+fda start pbad --staged-version $STAGED_VERSION
+compare_output "fda program get pbad" "cat program.sql"
+fda --format json program status pbad | jq -e '.staged_program == null'
+fda stop pbad
+fda program stage pbad bad-program.sql
+fda program discard-staged pbad
+fda --format json program status pbad | jq -e '.staged_program == null'
 fda delete --force pbad
 
 fda create pudf program.sql --udf-toml udf.toml --udf-rs udf.rs

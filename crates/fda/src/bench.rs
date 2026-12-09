@@ -544,6 +544,7 @@ pub(crate) async fn bench(client: Client, format: OutputFormat, args: BenchmarkA
             silent_bootstrap: false,
             concurrent_bootstrap: false,
             no_dismiss_error: false,
+            staged_version: None,
         },
         client.clone(),
     ))
