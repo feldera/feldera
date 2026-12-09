@@ -1,6 +1,6 @@
 //! Functions for manipulating maps
 
-use crate::error::{SqlResult, SqlRuntimeError};
+use crate::error::SqlResult;
 use crate::{Array, ConcatSemigroup, Semigroup, Weight, some_function1, some_function2};
 use dbsp::utils::Tup2;
 use std::collections::BTreeMap;
@@ -137,8 +137,8 @@ where
     G: Fn(&V0) -> SqlResult<V1>,
 {
     match map {
-        // Treat like an error; the result will be unwrapped to None anyway
-        None => Err(SqlRuntimeError::from_strng("")),
+        // A NULL map converts to NULL, so a NULL value of a nested map stays NULL
+        None => Ok(None),
         Some(map) => map_map_safe__(map, f),
     }
 }
