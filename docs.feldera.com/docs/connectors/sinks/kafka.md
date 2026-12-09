@@ -61,7 +61,8 @@ supplies a message key:
 
 - **No key** (for example, JSON with `insert_delete`): the position is the
   message key, and messages are spread across partitions in turn.
-- **A key** (for example, JSON `debezium`, or JSON or Avro with `key_fields`):
+- **A key** (for example, JSON `debezium`, JSON `insert_delete` with an
+  `index`, or JSON or Avro with `key_fields`):
   the format's key is the message key, and the position is in a header named
   `__feldera_position`, ahead of any other headers. Kafka assigns the
   partition from the key, so all messages with the same key go to the same
@@ -82,6 +83,11 @@ with a value, and then a tombstone. With exactly-once fault tolerance, set
 `"tombstones_on_delete": false` in its format configuration. Otherwise the
 connector writes the `d` events and reports an error for each tombstone. See
 [the Debezium format](/formats/json#the-debezium-format).
+
+The JSON `insert_delete` format with an `index` writes each deletion as a
+`delete` event with a value. It writes tombstones only when
+`"tombstones_on_delete"` is `true`. See [Output with an
+index](/formats/json#output-with-an-index).
 
 ## Delivery, retries, and backpressure
 

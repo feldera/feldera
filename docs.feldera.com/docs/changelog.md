@@ -218,6 +218,12 @@ Source edition can be found on github.
   producer already committed it. See
   [Exactly-once delivery and recovery](/connectors/sinks/kafka#exactly-once-delivery-and-recovery).
 
+- Connectors: a Kafka output connector with the JSON `insert_delete` update
+  format accepts an `index`.  It then writes one message for each key that a
+  step changes, with the index columns as the message key, and writes an
+  update as one `insert` event.  See [Output with an
+  index](/formats/json#output-with-an-index).
+
 ## v0.395.0
 
 - Incompatible change (connectors): a distributed input connector that

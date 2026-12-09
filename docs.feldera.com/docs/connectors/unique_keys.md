@@ -73,6 +73,9 @@ The specific behavior of this transformation depends on the data format and tran
 - Kafka output connectors configured with the [JSON
   format](/formats/json#the-debezium-format) and `"update_format": "debezium"`.
   With exactly once fault tolerance, set `"tombstones_on_delete": false`.
+- Kafka output connectors configured with the [JSON
+  format](/formats/json#output-with-an-index) and
+  `"update_format": "insert_delete"`.
 - [Postgres output connector](/connectors/sinks/postgresql)
 - [Delta Lake output connector](/connectors/sinks/delta)
 
@@ -155,6 +158,14 @@ With the Debezium update format, the connector writes one change event for each 
 `op` set to `c`, `u`, or `d`, and keys each Kafka message by the index columns. After each
 `d` event, the connector also writes a tombstone. See the
 [JSON format documentation](/formats/json#the-debezium-format).
+
+With the insert/delete update format, the connector writes one event for each key, and keys
+each Kafka message by the index columns. The event is `insert` with the new row for an insert
+or an update, and `delete` with the old row for a delete. See [Output with an
+index](/formats/json#output-with-an-index).
+
+The following example uses the Debezium update format. For the insert/delete update format,
+set the format configuration to `{"update_format": "insert_delete"}`.
 
 ```sql
 CREATE TABLE t (id INT NOT NULL PRIMARY KEY, s VARCHAR);

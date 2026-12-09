@@ -201,6 +201,11 @@ pub enum JsonFlavor {
 pub struct JsonEncoderConfig {
     pub update_format: JsonUpdateFormat,
     pub json_flavor: Option<JsonFlavor>,
+
+    /// Maximum number of records in one output message.
+    ///
+    /// A connector with an `index` writes one record in each message and ignores this option,
+    /// as do the `debezium`, `snowflake`, and `redis` update formats.
     pub buffer_size_records: usize,
     pub array: bool,
 
@@ -213,10 +218,11 @@ pub struct JsonEncoderConfig {
     /// This option is only valid with the `debezium` update format.
     pub key_fields: Option<Vec<String>>,
 
-    /// When this option is `true`, a `d` event is followed by a tombstone: a message with the
+    /// When this option is `true`, a deletion is followed by a tombstone: a message with the
     /// same key and a null value. Log compaction in Kafka uses tombstones to remove deleted keys.
     ///
-    /// This option is only valid with an `index`. The default is `true`.
+    /// This option is only valid with an `index`. The default is `true` for the `debezium`
+    /// update format and `false` for the `insert_delete` update format.
     pub tombstones_on_delete: Option<bool>,
 }
 
