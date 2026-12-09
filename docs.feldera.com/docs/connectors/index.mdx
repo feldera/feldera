@@ -4,11 +4,19 @@ A Feldera pipeline can process data from multiple heterogeneous sources and
 produce outputs to multiple heterogeneous destinations. To this end it relies
 on a growing library of **[input](sources)** and **[output](sinks)** connectors.
 
-## Connector status by system
+## Systems that Feldera connects to
 
-Feldera connects to the systems below. Some have their own connector. Others work through
-another connector, for example MySQL through Debezium. Connectors marked In development
-are not available yet.
+Feldera reads data from Kafka, PostgreSQL, Delta Lake, Apache Iceberg, Amazon S3, and the
+other systems in this table. Feldera writes view changes to Kafka, PostgreSQL, Delta Lake,
+Apache Iceberg, Snowflake, and other systems.
+
+Some systems do not have their own Feldera connector. Feldera connects to them through the
+connector for a related system. For example, Feldera reads change data capture (CDC) streams
+from MySQL, Oracle, and SQL Server through the Debezium connector. Feldera reads and writes
+Databricks tables through the Delta Lake connectors.
+
+In the Status column, Available means that you can use a connector for the system now. In
+development means that Feldera does not have the connector yet.
 
 | System | Status | Input | Output |
 |--------|--------|-------|--------|
