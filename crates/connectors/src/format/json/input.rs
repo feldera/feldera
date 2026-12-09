@@ -9,11 +9,16 @@ use crate::{
     format::{InputFormat, ParseError, Parser},
 };
 use erased_serde::Serialize as ErasedSerialize;
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use feldera_adapterlib::ConnectorMetadata;
 use feldera_adapterlib::catalog::StagedBuffers;
-use feldera_adapterlib::format::Splitter;
+use feldera_adapterlib::format::{OrderingRange, ParseResult, Splitter, validate_ordering_column};
 use feldera_types::format::json::{JsonLines, JsonParserConfig, JsonUpdateFormat};
+use feldera_types::program_schema::{Field, SqlType};
+use feldera_types::serde_with_context::{DateFormat, SqlSerdeConfig, TimestampFormat};
 use serde::Deserialize;
+use serde::Deserializer as _;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Value as JsonValue, json};
 use serde_urlencoded::Deserializer as UrlDeserializer;
@@ -263,11 +268,216 @@ fn looks_like_insert_delete_envelope(update: &RawValue) -> bool {
         })
 }
 
+#[derive(Clone)]
+struct JsonOrderingConfig {
+    field: Field,
+    serde_config: SqlSerdeConfig,
+}
+
+fn deserialize_timestamp_micros<'de, D>(
+    deserializer: D,
+    format: TimestampFormat,
+) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match format {
+        TimestampFormat::Default | TimestampFormat::Rfc3339 => {
+            let s: Cow<'de, str> = Deserialize::deserialize(deserializer)?;
+            let s = s.trim();
+            if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+                return Ok(dt.to_utc().timestamp_micros());
+            }
+            for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+                if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+                    return Ok(ndt.and_utc().timestamp_micros());
+                }
+            }
+            Err(serde::de::Error::custom(format!(
+                "invalid timestamp string '{s}'"
+            )))
+        }
+        TimestampFormat::String(fmt) => {
+            let s: Cow<'de, str> = Deserialize::deserialize(deserializer)?;
+            NaiveDateTime::parse_from_str(s.trim(), fmt)
+                .map(|ndt| ndt.and_utc().timestamp_micros())
+                .map_err(|e| {
+                    serde::de::Error::custom(format!("invalid timestamp string '{s}': {e}"))
+                })
+        }
+        TimestampFormat::MillisSinceEpoch => {
+            let millis: i64 = Deserialize::deserialize(deserializer)?;
+            millis
+                .checked_mul(1000)
+                .ok_or_else(|| serde::de::Error::custom("timestamp milliseconds overflow"))
+        }
+        TimestampFormat::MicrosSinceEpoch => Deserialize::deserialize(deserializer),
+        TimestampFormat::MicrosSinceEpochOrString(fmt) => {
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum MicrosOrStr<'a> {
+                Micros(i64),
+                Str(Cow<'a, str>),
+            }
+            match MicrosOrStr::deserialize(deserializer)? {
+                MicrosOrStr::Micros(m) => Ok(m),
+                MicrosOrStr::Str(s) => NaiveDateTime::parse_from_str(s.trim(), fmt)
+                    .map(|ndt| ndt.and_utc().timestamp_micros())
+                    .map_err(|e| {
+                        serde::de::Error::custom(format!("invalid timestamp string '{s}': {e}"))
+                    }),
+            }
+        }
+    }
+}
+
+fn deserialize_date_days<'de, D>(
+    deserializer: D,
+    format: DateFormat,
+) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match format {
+        DateFormat::String(fmt) => {
+            let s: Cow<'de, str> = Deserialize::deserialize(deserializer)?;
+            NaiveDate::parse_from_str(s.trim(), fmt)
+                .map(|d| d.signed_duration_since(NaiveDate::default()).num_days())
+                .map_err(|e| serde::de::Error::custom(format!("invalid date string '{s}': {e}")))
+        }
+        DateFormat::DaysSinceEpoch => i32::deserialize(deserializer).map(i64::from),
+    }
+}
+
+fn deserialize_order_key<'de, D>(
+    deserializer: D,
+    sql_type: SqlType,
+    serde_config: &'de SqlSerdeConfig,
+) -> Result<feldera_types::coordination::OrderKey, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use feldera_types::coordination::OrderKey;
+    match sql_type {
+        SqlType::TinyInt => i8::deserialize(deserializer).map(|v| OrderKey::from_i64(v.into())),
+        SqlType::SmallInt => i16::deserialize(deserializer).map(|v| OrderKey::from_i64(v.into())),
+        SqlType::Int => i32::deserialize(deserializer).map(|v| OrderKey::from_i64(v.into())),
+        SqlType::BigInt => i64::deserialize(deserializer).map(OrderKey::from_i64),
+        SqlType::UTinyInt => u8::deserialize(deserializer).map(|v| OrderKey::U64(v.into())),
+        SqlType::USmallInt => u16::deserialize(deserializer).map(|v| OrderKey::U64(v.into())),
+        SqlType::UInt => u32::deserialize(deserializer).map(|v| OrderKey::U64(v.into())),
+        SqlType::UBigInt => u64::deserialize(deserializer).map(OrderKey::U64),
+        SqlType::Timestamp => {
+            deserialize_timestamp_micros(deserializer, serde_config.timestamp_format.clone())
+                .map(OrderKey::from_i64)
+        }
+        SqlType::Date => {
+            deserialize_date_days(deserializer, serde_config.date_format.clone())
+                .map(OrderKey::from_i64)
+        }
+        _ => Err(serde::de::Error::custom(format!(
+            "unsupported SQL type for ordering key: {sql_type}"
+        ))),
+    }
+}
+
+struct OrderKeySeed<'a> {
+    sql_type: SqlType,
+    serde_config: &'a SqlSerdeConfig,
+}
+
+impl<'de> DeserializeSeed<'de> for OrderKeySeed<'de> {
+    type Value = Option<feldera_types::coordination::OrderKey>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptVisitor<'de> {
+            sql_type: SqlType,
+            serde_config: &'de SqlSerdeConfig,
+        }
+
+        impl<'de> Visitor<'de> for OptVisitor<'de> {
+            type Value = Option<feldera_types::coordination::OrderKey>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an optional ordering key")
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                deserialize_order_key(deserializer, self.sql_type, self.serde_config).map(Some)
+            }
+        }
+
+        deserializer.deserialize_option(OptVisitor {
+            sql_type: self.sql_type,
+            serde_config: self.serde_config,
+        })
+    }
+}
+
+fn extract_json_order_key<'a>(
+    val: &'a RawValue,
+    ordering: &'a JsonOrderingConfig,
+) -> Result<Option<feldera_types::coordination::OrderKey>, serde_json::Error> {
+    struct RecordVisitor<'a> {
+        ordering: &'a JsonOrderingConfig,
+    }
+
+    impl<'de> Visitor<'de> for RecordVisitor<'de> {
+        type Value = Option<feldera_types::coordination::OrderKey>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut key_value = None;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                let matches = if self.ordering.field.name.case_sensitive {
+                    key == self.ordering.field.name.name()
+                } else {
+                    key.eq_ignore_ascii_case(&self.ordering.field.name.name())
+                };
+                if matches {
+                    key_value = map.next_value_seed(OrderKeySeed {
+                        sql_type: self.ordering.field.columntype.typ,
+                        serde_config: &self.ordering.serde_config,
+                    })?;
+                } else {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(key_value)
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(val.get());
+    deserializer.deserialize_map(RecordVisitor { ordering })
+}
+
 struct JsonParser {
     /// Input handle to push parsed data to.
     input_stream: Box<dyn DeCollectionStream>,
     config: JsonParserConfig,
     last_event_number: u64,
+    ordering: Option<JsonOrderingConfig>,
+    current_range: Option<OrderingRange>,
 }
 
 impl JsonParser {
@@ -288,7 +498,28 @@ impl JsonParser {
             input_stream,
             config,
             last_event_number: 0,
+            ordering: None,
+            current_range: None,
         }
+    }
+
+    fn record_ordering_key(&mut self, val: &RawValue) -> Result<(), ParseError> {
+        let Some(ordering) = &self.ordering else {
+            return Ok(());
+        };
+        let key = extract_json_order_key(val, ordering).map_err(|e| {
+            ParseError::text_event_error(
+                "failed to extract ordering key from JSON record",
+                e,
+                self.last_event_number + 1,
+                Some(val.get()),
+                None,
+            )
+        })?;
+        if let Some(key) = key {
+            OrderingRange::extend(&mut self.current_range, OrderingRange::singleton(key));
+        }
+        Ok(())
     }
 
     fn delete(
@@ -296,6 +527,7 @@ impl JsonParser {
         val: &RawValue,
         metadata: &Option<ConnectorMetadata>,
     ) -> Result<(), ParseError> {
+        let old_len = self.input_stream.len().records;
         self.input_stream
             .delete(val.get().as_bytes(), metadata)
             .map_err(|e| {
@@ -306,7 +538,12 @@ impl JsonParser {
                     Some(val.get()),
                     None,
                 )
-            })
+            })?;
+        if let Err(e) = self.record_ordering_key(val) {
+            self.input_stream.truncate(old_len);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn insert(
@@ -314,6 +551,7 @@ impl JsonParser {
         val: &RawValue,
         metadata: &Option<ConnectorMetadata>,
     ) -> Result<(), ParseError> {
+        let old_len = self.input_stream.len().records;
         self.input_stream
             .insert(val.get().as_bytes(), metadata)
             .map_err(|e| {
@@ -324,7 +562,12 @@ impl JsonParser {
                     Some(val.get()),
                     None,
                 )
-            })
+            })?;
+        if let Err(e) = self.record_ordering_key(val) {
+            self.input_stream.truncate(old_len);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn update(
@@ -332,6 +575,7 @@ impl JsonParser {
         val: &RawValue,
         metadata: &Option<ConnectorMetadata>,
     ) -> Result<(), ParseError> {
+        let old_len = self.input_stream.len().records;
         self.input_stream
             .update(val.get().as_bytes(), metadata)
             .map_err(|e| {
@@ -342,7 +586,12 @@ impl JsonParser {
                     Some(val.get()),
                     None,
                 )
-            })
+            })?;
+        if let Err(e) = self.record_ordering_key(val) {
+            self.input_stream.truncate(old_len);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn apply_update<'de, F>(
@@ -365,6 +614,7 @@ impl JsonParser {
                 Ok(updates) => {
                     let mut error = false;
                     let old_n_records = self.input_stream.len().records;
+                    let old_range = self.current_range.clone();
                     for update in updates {
                         if let Err(e) = update.apply(self, metadata) {
                             error = true;
@@ -374,6 +624,7 @@ impl JsonParser {
                     }
                     if error {
                         self.input_stream.truncate(old_n_records);
+                        self.current_range = old_range;
                     }
                 }
             };
@@ -405,6 +656,25 @@ impl Parser for JsonParser {
         data: &[u8],
         metadata: Option<ConnectorMetadata>,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+        let result = self.parse_ordered(data, metadata);
+        (result.buffer, result.errors)
+    }
+
+    fn configure_ordering(&mut self, column: &Field) -> Result<(), ControllerError> {
+        validate_ordering_column(column)?;
+        self.ordering = Some(JsonOrderingConfig {
+            field: column.clone(),
+            serde_config: SqlSerdeConfig::from(self.config.json_flavor.clone()),
+        });
+        Ok(())
+    }
+
+    fn parse_ordered(
+        &mut self,
+        data: &[u8],
+        metadata: Option<ConnectorMetadata>,
+    ) -> ParseResult {
+        self.current_range = None;
         let mut errors = Vec::new();
 
         let mut stream = serde_json::Deserializer::from_slice(data).into_iter::<&RawValue>();
@@ -456,7 +726,18 @@ impl Parser for JsonParser {
             }
         }
 
-        (self.input_stream.take_all(), errors)
+        let buffer = self.input_stream.take_all();
+        let ordering_range = if buffer.is_some() {
+            self.current_range.take()
+        } else {
+            self.current_range = None;
+            None
+        };
+        ParseResult {
+            buffer,
+            ordering_range,
+            errors,
+        }
     }
 
     fn stage(&self, buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
@@ -464,7 +745,13 @@ impl Parser for JsonParser {
     }
 
     fn fork(&self) -> Box<dyn Parser> {
-        Box::new(Self::new(self.input_stream.fork(), self.config.clone()))
+        Box::new(Self {
+            input_stream: self.input_stream.fork(),
+            config: self.config.clone(),
+            last_event_number: 0,
+            ordering: self.ordering.clone(),
+            current_range: None,
+        })
     }
 
     fn splitter(&self) -> Box<dyn Splitter> {
@@ -1422,5 +1709,265 @@ pub mod test {
             let mut splitter = JsonSplitter::default();
             assert_ne!(splitter.input(&[c]), Some(0));
         }
+    }
+
+    #[engine_test]
+    fn json_ordering_range_raw_array_rollback_and_fork(engine: &dyn ConnectorTestEngine) {
+        use feldera_adapterlib::format::OrderingRange;
+        use feldera_types::coordination::OrderKey;
+
+        let rel = relation();
+        let ordering_col = Field::new("i".into(), ColumnType::int(false)).with_lateness("10");
+        let collection = engine
+            .input_collection(&rel, &InputOptions::default())
+            .unwrap();
+
+        // Raw, non-array: single, negative/positive, multiple top-level docs.
+        let cfg = FormatConfig {
+            name: Cow::from("json"),
+            config: serde_json::to_value(JsonParserConfig {
+                update_format: Raw,
+                array: false,
+                lines: Multiple,
+                ..JsonParserConfig::default()
+            })
+            .unwrap(),
+        };
+        let mut p = parser(collection.as_ref(), &cfg);
+        p.configure_ordering(&ordering_col).unwrap();
+
+        let res = p.parse_ordered(br#"{"b": true, "i": -50, "s": "a"}"#, None);
+        assert!(res.errors.is_empty());
+        assert!(res.buffer.is_some());
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange::singleton(OrderKey::from_i64(-50)))
+        );
+
+        let res = p.parse_ordered(
+            br#"{"b": true, "i": 100} {"b": false, "i": -10} {"b": true, "i": 25}"#,
+            None,
+        );
+        assert!(res.errors.is_empty());
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange {
+                min: OrderKey::from_i64(-10),
+                max: OrderKey::from_i64(100),
+            })
+        );
+
+        // `fork()` preserves ordering configuration.
+        let mut forked = p.fork();
+        let res = forked.parse_ordered(br#"{"b": true, "i": 42}"#, None);
+        assert!(res.errors.is_empty());
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange::singleton(OrderKey::from_i64(42)))
+        );
+
+        // Array mode with rollback: first top-level array succeeds [20, 20],
+        // second top-level array fails partway [1, "bad"] and rolls back.
+        let array_cfg = FormatConfig {
+            name: Cow::from("json"),
+            config: serde_json::to_value(JsonParserConfig {
+                update_format: Raw,
+                array: true,
+                lines: Multiple,
+                ..JsonParserConfig::default()
+            })
+            .unwrap(),
+        };
+        let mut ap = parser(collection.as_ref(), &array_cfg);
+        ap.configure_ordering(&ordering_col).unwrap();
+
+        let res = ap.parse_ordered(
+            br#"[{"b": true, "i": 100}, {"b": true, "i": 5}, {"b": false, "i": 50}]"#,
+            None,
+        );
+        assert!(res.errors.is_empty());
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange {
+                min: OrderKey::from_i64(5),
+                max: OrderKey::from_i64(100),
+            })
+        );
+
+        let res = ap.parse_ordered(br#"[{"b": true, "i": 10}, {"b": true, "i": "not_an_int"}]"#, None);
+        assert!(!res.errors.is_empty());
+        assert!(res.buffer.is_none());
+        assert_eq!(res.ordering_range, None);
+
+        let res = ap.parse_ordered(
+            br#"[{"b": true, "i": 20}] [{"b": true, "i": 1}, {"b": true, "i": "bad"}]"#,
+            None,
+        );
+        assert!(!res.errors.is_empty());
+        assert_eq!(res.buffer.as_ref().unwrap().len().records, 1);
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange::singleton(OrderKey::from_i64(20)))
+        );
+    }
+
+    #[engine_test]
+    fn json_ordering_range_insert_delete_and_debezium(engine: &dyn ConnectorTestEngine) {
+        use feldera_adapterlib::format::OrderingRange;
+        use feldera_types::coordination::OrderKey;
+
+        let rel = relation();
+        let ordering_col = Field::new("i".into(), ColumnType::int(false)).with_lateness("10");
+        let collection = engine
+            .input_collection(&rel, &InputOptions::default())
+            .unwrap();
+
+        // InsertDelete: insert and delete.
+        let ins_del_cfg = FormatConfig {
+            name: Cow::from("json"),
+            config: serde_json::to_value(JsonParserConfig {
+                update_format: InsertDelete,
+                array: false,
+                lines: Multiple,
+                ..JsonParserConfig::default()
+            })
+            .unwrap(),
+        };
+        let mut p = parser(collection.as_ref(), &ins_del_cfg);
+        p.configure_ordering(&ordering_col).unwrap();
+
+        let res = p.parse_ordered(
+            br#"{"insert": {"b": true, "i": 30}} {"delete": {"b": true, "i": 10}}"#,
+            None,
+        );
+        assert!(res.errors.is_empty());
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange {
+                min: OrderKey::from_i64(10),
+                max: OrderKey::from_i64(30),
+            })
+        );
+
+        // Debezium: before+after, delete, and partial failure (before succeeds, after fails).
+        let deb_cfg = FormatConfig {
+            name: Cow::from("json"),
+            config: serde_json::to_value(JsonParserConfig {
+                update_format: Debezium,
+                array: false,
+                lines: Multiple,
+                ..JsonParserConfig::default()
+            })
+            .unwrap(),
+        };
+        let mut dp = parser(collection.as_ref(), &deb_cfg);
+        dp.configure_ordering(&ordering_col).unwrap();
+
+        let res = dp.parse_ordered(
+            br#"{"payload": {"op": "u", "before": {"b": true, "i": 10}, "after": {"b": false, "i": 50}}}"#,
+            None,
+        );
+        assert!(res.errors.is_empty());
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange {
+                min: OrderKey::from_i64(10),
+                max: OrderKey::from_i64(50),
+            })
+        );
+
+        let res = dp.parse_ordered(
+            br#"{"payload": {"op": "d", "before": {"b": true, "i": 25}, "after": null}}"#,
+            None,
+        );
+        assert!(res.errors.is_empty());
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange::singleton(OrderKey::from_i64(25)))
+        );
+
+        // Partial failure: `before` succeeds (i=15), `after` fails (missing required `i`).
+        let res = dp.parse_ordered(
+            br#"{"payload": {"op": "u", "before": {"b": true, "i": 15}, "after": {"b": true}}}"#,
+            None,
+        );
+        assert!(!res.errors.is_empty());
+        assert_eq!(res.buffer.as_ref().unwrap().len().records, 1);
+        assert_eq!(
+            res.ordering_range,
+            Some(OrderingRange::singleton(OrderKey::from_i64(15)))
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn json_ordering_range_types_and_null() {
+        use super::{JsonOrderingConfig, extract_json_order_key};
+        use feldera_types::coordination::OrderKey;
+        use feldera_types::format::json::JsonFlavor;
+        use feldera_types::serde_with_context::SqlSerdeConfig;
+        use serde_json::value::RawValue;
+
+        let raw = |s: &str| RawValue::from_string(s.to_string()).unwrap();
+
+        // NULL and signed integers.
+        let int_cfg = JsonOrderingConfig {
+            field: Field::new("ts".into(), ColumnType::bigint(true)),
+            serde_config: SqlSerdeConfig::from(JsonFlavor::Default),
+        };
+        assert_eq!(
+            extract_json_order_key(&raw(r#"{"ts": null}"#), &int_cfg).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_json_order_key(&raw(r#"{"other": 1}"#), &int_cfg).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_json_order_key(&raw(r#"{"TS": -42}"#), &int_cfg).unwrap(),
+            Some(OrderKey::from_i64(-42))
+        );
+
+        // Unsigned integers.
+        let u64_cfg = JsonOrderingConfig {
+            field: Field::new("u".into(), ColumnType::ubigint(false)),
+            serde_config: SqlSerdeConfig::from(JsonFlavor::Default),
+        };
+        assert_eq!(
+            extract_json_order_key(&raw(r#"{"u": 18446744073709551615}"#), &u64_cfg).unwrap(),
+            Some(OrderKey::U64(u64::MAX))
+        );
+
+        // TIMESTAMP (Default RFC3339 and MillisSinceEpoch).
+        let ts_cfg = JsonOrderingConfig {
+            field: Field::new("ts".into(), ColumnType::timestamp(false)),
+            serde_config: SqlSerdeConfig::from(JsonFlavor::Default),
+        };
+        let expected_us = DateTime::parse_from_rfc3339("2020-01-01T00:00:01Z")
+            .unwrap()
+            .timestamp_micros();
+        assert_eq!(
+            extract_json_order_key(&raw(r#"{"ts": "2020-01-01T00:00:01Z"}"#), &ts_cfg).unwrap(),
+            Some(OrderKey::from_i64(expected_us))
+        );
+
+        let millis_cfg = JsonOrderingConfig {
+            field: Field::new("ts".into(), ColumnType::timestamp(false)),
+            serde_config: SqlSerdeConfig::from(JsonFlavor::KafkaConnectJsonConverter),
+        };
+        assert_eq!(
+            extract_json_order_key(&raw(r#"{"ts": 1234}"#), &millis_cfg).unwrap(),
+            Some(OrderKey::from_i64(1_234_000))
+        );
+
+        // DATE.
+        let date_cfg = JsonOrderingConfig {
+            field: Field::new("d".into(), ColumnType::date(false)),
+            serde_config: SqlSerdeConfig::from(JsonFlavor::Default),
+        };
+        assert_eq!(
+            extract_json_order_key(&raw(r#"{"d": "1970-01-11"}"#), &date_cfg).unwrap(),
+            Some(OrderKey::from_i64(10))
+        );
     }
 }

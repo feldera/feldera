@@ -970,12 +970,18 @@ impl StagedBuffers for DummyStagedBuffers {
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-struct DummyParser(Arc<DummyInputReceiverInner>);
+struct DummyParser {
+    receiver: Arc<DummyInputReceiverInner>,
+    ordering_column: Option<Field>,
+}
 
 impl DummyParser {
     #[cfg_attr(not(test), allow(dead_code))]
     fn new(receiver: &DummyInputReceiver) -> Self {
-        Self(receiver.inner.clone())
+        Self {
+            receiver: receiver.inner.clone(),
+            ordering_column: None,
+        }
     }
 }
 
@@ -987,11 +993,48 @@ impl Parser for DummyParser {
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
         (
             Some(Box::new(DummyInputBuffer {
-                receiver: self.0.clone(),
+                receiver: self.receiver.clone(),
                 data: Some(String::from_utf8_lossy(data).into_owned()),
             })),
             Vec::new(),
         )
+    }
+
+    fn configure_ordering(&mut self, column: &Field) -> Result<(), ControllerError> {
+        feldera_adapterlib::format::validate_ordering_column(column)?;
+        self.ordering_column = Some(column.clone());
+        Ok(())
+    }
+
+    fn parse_ordered(
+        &mut self,
+        data: &[u8],
+        metadata: Option<ConnectorMetadata>,
+    ) -> feldera_adapterlib::format::ParseResult {
+        let (buffer, errors) = self.parse(data, metadata);
+        let ordering_range = if self.ordering_column.is_some() {
+            let text = String::from_utf8_lossy(data);
+            let mut range = None;
+            for line in text.lines() {
+                if let Some(first) = line.split(',').next()
+                    && let Ok(val) = first.trim().parse::<i64>()
+                {
+                    let key = feldera_types::coordination::OrderKey::from_i64(val);
+                    feldera_adapterlib::format::OrderingRange::extend(
+                        &mut range,
+                        feldera_adapterlib::format::OrderingRange::singleton(key),
+                    );
+                }
+            }
+            range
+        } else {
+            None
+        };
+        feldera_adapterlib::format::ParseResult {
+            buffer,
+            ordering_range,
+            errors,
+        }
     }
 
     fn splitter(&self) -> Box<dyn Splitter> {
@@ -999,7 +1042,10 @@ impl Parser for DummyParser {
     }
 
     fn fork(&self) -> Box<dyn Parser> {
-        Box::new(Self(self.0.clone()))
+        Box::new(Self {
+            receiver: self.receiver.clone(),
+            ordering_column: self.ordering_column.clone(),
+        })
     }
 
     fn stage(&self, buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
@@ -1008,7 +1054,7 @@ impl Parser for DummyParser {
                 .into_iter()
                 .filter_map(|buffer| buffer.data)
                 .collect(),
-            handle: self.0.clone(),
+            handle: self.receiver.clone(),
         })
     }
 }
@@ -3647,9 +3693,10 @@ mod distributed {
     use super::*;
     use crate::transport::kafka::KafkaFtInputEndpoint;
     use crate::transport::kafka::ft::input::{
-        admits_rank, kafka_lateness_slack, partition_floor, rank, record_skipped,
+        admits_range, kafka_lateness_slack, partition_floor, select_ordering_column,
         select_partitions, synchronized_floor, unflushed_floor,
     };
+    use feldera_adapterlib::format::OrderingRange;
     use feldera_types::coordination::{InputDistribution, InputFloor, InputShard, OrderKey};
     use rdkafka::producer::Producer;
 
@@ -3752,70 +3799,126 @@ mod distributed {
         InputFloor::Key(OrderKey::from_i64(timestamp))
     }
 
-    /// A message ranks with the highest timestamp before it in its partition,
-    /// including messages that the header filter skipped, but a skipped
-    /// message does not raise the rank of the messages before it.
-    #[test]
-    fn skipped_messages_rank_the_messages_after_them() {
-        let skipped = BTreeMap::from([(5, 100)]);
-        assert_eq!(rank(10, &skipped, 4, 20), 20);
-        assert_eq!(rank(10, &skipped, 6, 20), 100);
-        assert_eq!(rank(30, &BTreeMap::new(), 6, 20), 30);
-    }
-
-    /// The skipped messages between two queued messages share one entry,
-    /// with the highest of their timestamps, so that the entries are no more
-    /// than the queued messages.
-    #[test]
-    fn skipped_messages_share_an_entry_per_gap() {
-        let mut skipped = BTreeMap::new();
-        // Messages 1 and 2 are queued, and 3 to 5 are skipped.
-        record_skipped(&mut skipped, 2, 3, 30);
-        record_skipped(&mut skipped, 2, 4, 50);
-        record_skipped(&mut skipped, 2, 5, 40);
-        assert_eq!(skipped, BTreeMap::from([(3, 50)]));
-        // Message 6 is queued, and 7 is skipped.
-        record_skipped(&mut skipped, 6, 7, 10);
-        assert_eq!(skipped, BTreeMap::from([(3, 50), (7, 10)]));
-        // Message 6 ranks with the first run, and a message after 7 with
-        // both.
-        assert_eq!(rank(0, &skipped, 6, 20), 50);
-        assert_eq!(rank(0, &skipped, 8, 20), 50);
-        assert_eq!(rank(0, &skipped, 2, 20), 20);
-    }
-
     /// A partition's oldest staged message that is not flushed yet holds its
     /// floor down.
     #[test]
     fn staged_messages_hold_the_floor() {
-        assert_eq!(unflushed_floor(Some(5), &key(9)), key(5));
-        assert_eq!(unflushed_floor(None, &key(9)), key(9));
-        assert_eq!(unflushed_floor(Some(5), &InputFloor::Done), key(5));
         assert_eq!(
-            unflushed_floor(Some(5), &InputFloor::NotReady),
+            unflushed_floor(Some(OrderKey::from_i64(5)), &key(9)),
+            key(5)
+        );
+        assert_eq!(unflushed_floor(None, &key(9)), key(9));
+        assert_eq!(
+            unflushed_floor(Some(OrderKey::from_i64(5)), &InputFloor::Done),
+            key(5)
+        );
+        assert_eq!(
+            unflushed_floor(Some(OrderKey::from_i64(5)), &InputFloor::NotReady),
             InputFloor::NotReady
         );
     }
 
-    /// A floor admits ranks up to one millisecond short of the slack past it,
-    /// or up to itself without slack.
+    /// A floor admits a buffer only if its minimum key is at or above the
+    /// floor and its running maximum is within `slack` past the floor.
     #[test]
-    fn floor_admits_ranks_within_the_slack() {
+    fn floor_admits_ranges_within_the_slack() {
         let floor = key(100);
-        assert!(admits_rank(&floor, 100, 0));
-        assert!(!admits_rank(&floor, 101, 0));
-        assert!(admits_rank(&floor, 109, 10));
-        assert!(!admits_rank(&floor, 110, 10));
-        assert!(!admits_rank(&InputFloor::NotReady, i64::MIN, 10));
-        assert!(admits_rank(&InputFloor::Done, i64::MAX, 0));
-        assert!(admits_rank(&key(i64::MAX), i64::MAX, 10));
+        let singleton = |v| OrderingRange::singleton(OrderKey::from_i64(v));
+        assert!(admits_range(
+            &floor,
+            &singleton(100),
+            &OrderKey::from_i64(100),
+            0
+        ));
+        assert!(!admits_range(
+            &floor,
+            &singleton(101),
+            &OrderKey::from_i64(101),
+            0
+        ));
+        assert!(admits_range(
+            &floor,
+            &singleton(109),
+            &OrderKey::from_i64(109),
+            10
+        ));
+        assert!(!admits_range(
+            &floor,
+            &singleton(110),
+            &OrderKey::from_i64(110),
+            10
+        ));
+        // A buffer [85, 105] with floor=100 and slack=10 has max <= 109, but
+        // min=85 < 100 is already too old and must not be admitted.
+        let wide_range = OrderingRange {
+            min: OrderKey::from_i64(85),
+            max: OrderKey::from_i64(105),
+        };
+        assert!(!admits_range(
+            &floor,
+            &wide_range,
+            &OrderKey::from_i64(105),
+            10
+        ));
+        // A buffer [100, 105] with running_max=110 (from an earlier higher key)
+        // must wait until the floor admits running_max.
+        let ok_range = OrderingRange {
+            min: OrderKey::from_i64(100),
+            max: OrderKey::from_i64(105),
+        };
+        assert!(!admits_range(
+            &floor,
+            &ok_range,
+            &OrderKey::from_i64(110),
+            10
+        ));
+        assert!(!admits_range(
+            &InputFloor::NotReady,
+            &singleton(i64::MIN),
+            &OrderKey::from_i64(i64::MIN),
+            10
+        ));
+        assert!(admits_range(
+            &InputFloor::Done,
+            &singleton(i64::MAX),
+            &OrderKey::from_i64(i64::MAX),
+            0
+        ));
+        assert!(admits_range(
+            &key(i64::MAX),
+            &singleton(i64::MAX),
+            &OrderKey::from_i64(i64::MAX),
+            10
+        ));
     }
 
-    /// The slack is the shortest `LATENESS` of the table's `TIMESTAMP` and
-    /// `DATE` columns, and of its integer columns if `lateness_unit_ms` gives
-    /// their units, or 0 if it has none or one cannot be evaluated.
+    /// The slack is computed in the `OrderKey` units of the selected `LATENESS`
+    /// column: microseconds for `TIMESTAMP`, days for `DATE`, and integer units
+    /// for integer columns.
     #[test]
-    fn slack_is_the_shortest_time_lateness() {
+    fn slack_uses_lateness_column_units() {
+        use feldera_types::program_schema::{ColumnType, Field};
+
+        let ts = Field::new("a".into(), ColumnType::timestamp(false))
+            .with_lateness("INTERVAL '1' HOUR");
+        assert_eq!(kafka_lateness_slack("t", &ts), 3_600_000_000);
+
+        let date =
+            Field::new("d".into(), ColumnType::date(false)).with_lateness("INTERVAL '2' DAY");
+        assert_eq!(kafka_lateness_slack("t", &date), 2);
+
+        let int_col = Field::new("i".into(), ColumnType::bigint(false)).with_lateness("60000");
+        assert_eq!(kafka_lateness_slack("t", &int_col), 60_000);
+
+        let unsupported_lateness = Field::new("b".into(), ColumnType::timestamp(false))
+            .with_lateness("INTERVAL '5 10:10' DAY TO MINUTE");
+        assert_eq!(kafka_lateness_slack("t", &unsupported_lateness), 0);
+    }
+
+    /// `select_ordering_column` requires a unique `LATENESS` column (or
+    /// `timestamp_column` to disambiguate) of a supported SQL type.
+    #[test]
+    fn select_ordering_column_validation() {
         use feldera_types::program_schema::{ColumnType, Field, Relation, SqlIdentifier};
 
         let table = |fields: Vec<Field>| {
@@ -3829,31 +3932,56 @@ mod distributed {
         let ts = |name: &str, lateness: &str| {
             Field::new(name.into(), ColumnType::timestamp(false)).with_lateness(lateness)
         };
-        let table1 = table(vec![
+
+        // 0 LATENESS columns -> error.
+        let no_lateness = table(vec![Field::new("a".into(), ColumnType::timestamp(false))]);
+        assert!(select_ordering_column(&config(json!({"synchronize_partitions": true})), &no_lateness).is_err());
+
+        // 1 LATENESS column -> selected.
+        let one = table(vec![ts("a", "INTERVAL '1' HOUR")]);
+        assert_eq!(
+            select_ordering_column(&config(json!({"synchronize_partitions": true})), &one)
+                .unwrap()
+                .unwrap()
+                .name
+                .name(),
+            "a"
+        );
+
+        // Multiple LATENESS columns without `timestamp_column` -> error.
+        let two = table(vec![
             ts("a", "INTERVAL '1' HOUR"),
-            Field::new("d".into(), ColumnType::date(false)).with_lateness("INTERVAL '1' DAY"),
-            // An integer's LATENESS is in the column's units, so it counts
-            // only with `lateness_unit_ms`.
             Field::new("i".into(), ColumnType::bigint(false)).with_lateness("5"),
         ]);
-        assert_eq!(kafka_lateness_slack("t", &table1, None), 3_600_000);
-        assert_eq!(kafka_lateness_slack("t", &table1, Some(1000)), 5_000);
-        let integers = table(vec![
-            Field::new("i".into(), ColumnType::bigint(false)).with_lateness("60000"),
-        ]);
-        assert_eq!(kafka_lateness_slack("t", &integers, None), 0);
-        assert_eq!(kafka_lateness_slack("t", &integers, Some(1)), 60_000);
-        assert_eq!(
-            kafka_lateness_slack("t", &integers, Some(u64::MAX)),
-            i64::MAX
+        assert!(
+            select_ordering_column(&config(json!({"synchronize_partitions": true})), &two).is_err()
         );
-        let no_lateness = table(vec![Field::new("a".into(), ColumnType::timestamp(false))]);
-        assert_eq!(kafka_lateness_slack("t", &no_lateness, Some(1)), 0);
-        let unsupported = table(vec![
-            ts("a", "INTERVAL '1' HOUR"),
-            ts("b", "INTERVAL '5 10:10' DAY TO MINUTE"),
+
+        // Multiple LATENESS columns with `timestamp_column` -> selected.
+        let selected = select_ordering_column(
+            &config(json!({"synchronize_partitions": true, "timestamp_column": "i"})),
+            &two,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected.name.name(), "i");
+
+        // `timestamp_column` without `synchronize_partitions` -> error.
+        assert!(
+            select_ordering_column(&config(json!({"timestamp_column": "i"})), &two).is_err()
+        );
+
+        // Unsupported SQL type -> error.
+        let varchar_lateness = table(vec![
+            Field::new("s".into(), ColumnType::varchar(false)).with_lateness("'a'"),
         ]);
-        assert_eq!(kafka_lateness_slack("t", &unsupported, None), 0);
+        assert!(
+            select_ordering_column(
+                &config(json!({"synchronize_partitions": true})),
+                &varchar_lateness
+            )
+            .is_err()
+        );
     }
 
     /// A host's floor is the lowest of its partitions' floors.
@@ -3871,38 +3999,60 @@ mod distributed {
         assert_eq!(synchronized_floor([]), InputFloor::Done);
     }
 
-    /// A partition's floor is the rank of its next message, or the latest
-    /// timestamp that it received if it has none queued.
+    /// A partition's floor is the minimum key of its queued messages, or the
+    /// latest max key that it received if no keyed message is queued.
     #[test]
-    fn partition_floor_is_the_next_rank() {
-        // The next message's timestamp, if it is the highest so far.
-        assert_eq!(partition_floor(5, Some(7), Some(9), false), key(7));
-        // The latest timestamp, if no message is queued, because the
-        // messages that arrive later have ranks of at least that.
-        assert_eq!(partition_floor(9, None, Some(9), false), key(9));
-        // Nothing, if the partition has received nothing.
-        assert_eq!(
-            partition_floor(i64::MIN, None, None, false),
-            InputFloor::NotReady
-        );
-        // Messages without timestamps count as `i64::MIN`.
-        assert_eq!(
-            partition_floor(i64::MIN, Some(i64::MIN), Some(i64::MIN), false),
-            key(i64::MIN)
-        );
-        // A partition that has ended holds back nothing once it is empty.
-        assert_eq!(partition_floor(9, None, Some(9), true), InputFloor::Done);
-        assert_eq!(partition_floor(5, Some(7), Some(9), true), key(7));
+    fn partition_floor_is_the_next_min() {
+        let k = OrderKey::from_i64;
+        // The queued minimum key.
+        assert_eq!(partition_floor(Some(k(7)), Some(k(9)), false), key(7));
+        // The latest max key, if no keyed message is queued.
+        assert_eq!(partition_floor(None, Some(k(9)), false), key(9));
+        // Nothing, if the partition has received no keyed message.
+        assert_eq!(partition_floor(None, None, false), InputFloor::NotReady);
+        // A partition that has ended holds back nothing once no keyed message is queued.
+        assert_eq!(partition_floor(None, Some(k(9)), true), InputFloor::Done);
+        assert_eq!(partition_floor(None, None, true), InputFloor::Done);
+        assert_eq!(partition_floor(Some(k(7)), Some(k(9)), true), key(7));
     }
 
-    /// When the timestamps in a partition go backward, the messages after the
-    /// backward step rank with the higher timestamp before them, because the
-    /// reader can stage them only after it.
+    /// Multi-host floor coordination with multi-record ranges, backward
+    /// payload keys, and keyless messages (tombstones/filtered/empty).
     #[test]
-    fn partition_floor_ranks_past_backward_timestamps() {
-        // The partition read a message stamped 50, and the next one is
-        // stamped 1.
-        assert_eq!(partition_floor(50, Some(1), Some(50), false), key(50));
+    fn multihost_floor_protocol_invariants() {
+        let k = OrderKey::from_i64;
+        let range = |min, max| OrderingRange {
+            min: k(min),
+            max: k(max),
+        };
+
+        // Host A has queued [90, 95] then [100, 100]; Host B has [100, 100].
+        // Global floor is min(90, 100) = 90.
+        let host_a_unadmitted = partition_floor(Some(k(90)), Some(k(100)), false);
+        let host_b_unadmitted = partition_floor(Some(k(100)), Some(k(100)), false);
+        let global_floor = synchronized_floor([host_a_unadmitted.clone(), host_b_unadmitted]);
+        assert_eq!(global_floor, key(90));
+
+        // With slack=10, Host A admits [90, 95] (min=90 >= 90, max=95 <= 99).
+        assert!(admits_range(&global_floor, &range(90, 95), &k(95), 10));
+        // While [90, 95] is staged (unflushed), Host A's unflushed floor stays
+        // at 90 (its minimum staged key), NOT 95 or 100!
+        let host_a_unflushed = unflushed_floor(Some(k(90)), &key(100));
+        assert_eq!(host_a_unflushed, key(90));
+
+        // Backward payload key within a partition: message 0 had max=100,
+        // message 1 has [95, 98], so running_max=100.
+        // At floor=95, slack=4 (limit=98): range.max=98 <= 98, but
+        // running_max=100 > 98, so message 1 must wait for running_max.
+        assert!(!admits_range(&key(95), &range(95, 98), &k(100), 4));
+        // At floor=95, slack=10 (limit=104): both min >= 95 and running_max <= 104 hold.
+        assert!(admits_range(&key(95), &range(95, 98), &k(100), 10));
+
+        // Keyless messages (tombstones, empty, header-filtered) never
+        // fabricate a floor from Kafka timestamps: before any keyed message,
+        // the floor is NotReady; at EOF it becomes Done.
+        assert_eq!(partition_floor(None, None, false), InputFloor::NotReady);
+        assert_eq!(partition_floor(None, None, true), InputFloor::Done);
     }
 
     fn create_reader(
@@ -4275,7 +4425,13 @@ mod unsorted_partitions {
         DummyInputReceiver,
         Box<dyn InputReader>,
     ) {
-        create_reader_for(topic, extra_config, Relation::empty(), resume_info)
+        let schema = Relation::new(
+            feldera_types::program_schema::SqlIdentifier::new("t", false),
+            vec![Field::new("id".into(), ColumnType::bigint(false)).with_lateness("0")],
+            false,
+            BTreeMap::new(),
+        );
+        create_reader_for(topic, extra_config, schema, resume_info)
     }
 
     /// Like [create_reader], for a table with schema `schema`.
@@ -4408,7 +4564,7 @@ mod unsorted_partitions {
         let (_endpoint, receiver, reader) =
             create_reader(TOPIC, json!({"synchronize_partitions": true}), None);
         receiver.set_coordinated(2);
-        let floor = |id| InputFloor::Key(OrderKey::from_i64(base + id));
+        let floor = |id| InputFloor::Key(OrderKey::from_i64(id));
         reader.set_input_floor(floor(1));
         reader.extend();
         receiver.expect_buffering(2);
@@ -4465,19 +4621,16 @@ mod unsorted_partitions {
 
         let schema = Relation::new(
             SqlIdentifier::new("t", false),
-            vec![
-                Field::new("ts".into(), ColumnType::timestamp(false))
-                    .with_lateness("interval '10 milliseconds'"),
-            ],
+            vec![Field::new("id".into(), ColumnType::bigint(false)).with_lateness("10")],
             false,
             BTreeMap::new(),
         );
         let (_endpoint, receiver, reader) =
             create_reader_for(TOPIC, json!({"synchronize_partitions": true}), schema, None);
         receiver.set_coordinated(100);
-        reader.set_input_floor(InputFloor::Key(OrderKey::from_i64(base)));
+        reader.set_input_floor(InputFloor::Key(OrderKey::from_i64(0)));
         reader.extend();
-        // Records 0 to 9 are within 10 ms of the floor.
+        // Records 0 to 9 are within 10 of the floor.
         receiver.expect_buffering(10);
         reader.queue(false);
         let metadata = Metadata {

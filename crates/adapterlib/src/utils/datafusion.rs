@@ -582,6 +582,19 @@ pub fn lateness_millis(lateness: &str) -> Result<i64, AnyError> {
     )
 }
 
+/// Returns the length, in microseconds, of `lateness`, the `LATENESS` of a
+/// `TIMESTAMP` column as the program schema gives it, such as
+/// `INTERVAL '1' HOUR`.
+pub fn lateness_micros(lateness: &str) -> Result<i64, AnyError> {
+    const BASE: &str = "timestamp '2097-02-01 00:00:00'";
+    evaluate_lateness(
+        lateness,
+        &format!(
+            "select cast((cast({BASE} + {lateness} as bigint) - cast({BASE} as bigint)) / 1000 as string)"
+        ),
+    )
+}
+
 /// Returns the value of `lateness`, the `LATENESS` of an integer column as the
 /// program schema gives it, such as `60000`.  It is in the column's own units.
 pub fn integer_lateness(lateness: &str) -> Result<i64, AnyError> {

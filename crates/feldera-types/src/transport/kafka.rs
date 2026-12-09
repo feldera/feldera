@@ -200,21 +200,21 @@ pub struct KafkaInputConfig {
     #[serde(default)]
     pub synchronize_partitions: bool,
 
-    /// With `synchronize_partitions`, the number of milliseconds in one unit
-    /// of an integer column with `LATENESS` in the table, if the column's
-    /// values follow the Kafka event timestamps in those units.  For example,
-    /// set it to 1 for a column of milliseconds, or 1000 for a column of
-    /// seconds.
-    ///
-    /// The connector ingests records up to the table's `LATENESS` past the
-    /// earliest timestamp that it may still receive.  A `TIMESTAMP` or `DATE`
-    /// column's `LATENESS` is an interval, so the connector knows its length
-    /// in milliseconds, but an integer column's `LATENESS` is in the column's
-    /// own units.  Without this option, the connector does not use an integer
-    /// column's `LATENESS`, which is always safe but can make a distributed
-    /// connector ingest one timestamp at a time.
+    /// Deprecated: `synchronize_partitions` now derives ordering and lateness
+    /// directly from the table's `LATENESS` column in that column's own units,
+    /// so `lateness_unit_ms` is no longer needed and is ignored.  Retained for
+    /// backward compatibility with existing configurations.
     #[serde(default)]
     pub lateness_unit_ms: Option<u64>,
+
+    /// With `synchronize_partitions`, the name of the table column with
+    /// `LATENESS` to use for ordering records across partitions.
+    ///
+    /// When omitted, the connector uses the table's unique `LATENESS` column.
+    /// Required when `synchronize_partitions` is `true` and the table has more
+    /// than one column with `LATENESS`.
+    #[serde(default)]
+    pub timestamp_column: Option<String>,
 
     /// Drop incoming messages whose Kafka headers do not satisfy this filter.
     ///
@@ -253,6 +253,7 @@ impl KafkaInputConfig {
             include_topic: None,
             synchronize_partitions: false,
             lateness_unit_ms: None,
+            timestamp_column: None,
             header_filter: None,
         }
     }
@@ -1148,6 +1149,8 @@ mod compat {
         synchronize_partitions: bool,
         #[serde(default)]
         lateness_unit_ms: Option<u64>,
+        #[serde(default)]
+        timestamp_column: Option<String>,
         #[serde(default, with = "crate::serde_via_value")]
         header_filter: Option<super::HeaderFilter>,
     }
@@ -1232,6 +1235,7 @@ mod compat {
                 include_topic: compat.include_topic,
                 synchronize_partitions: compat.synchronize_partitions,
                 lateness_unit_ms: compat.lateness_unit_ms,
+                timestamp_column: compat.timestamp_column,
                 header_filter: compat.header_filter,
             })
         }
@@ -1266,6 +1270,7 @@ impl std::fmt::Debug for KafkaInputConfig {
             include_topic,
             synchronize_partitions,
             lateness_unit_ms,
+            timestamp_column,
             header_filter,
         } = self;
         f.debug_struct("KafkaInputConfig")
@@ -1289,6 +1294,7 @@ impl std::fmt::Debug for KafkaInputConfig {
             .field("include_topic", include_topic)
             .field("synchronize_partitions", synchronize_partitions)
             .field("lateness_unit_ms", lateness_unit_ms)
+            .field("timestamp_column", timestamp_column)
             .field("header_filter", header_filter)
             .finish()
     }

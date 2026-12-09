@@ -11,10 +11,12 @@ use apache_avro::{
 };
 use erased_serde::Serialize as ErasedSerialize;
 use feldera_adapterlib::catalog::StagedBuffers;
+use feldera_adapterlib::format::{OrderingRange, ParseResult, validate_ordering_column};
 use feldera_adapterlib::{ConnectorMetadata, catalog::AvroSchemaRefs};
 use feldera_types::{
+    coordination::OrderKey,
     format::avro::{AvroParserConfig, AvroUpdateFormat},
-    program_schema::Relation,
+    program_schema::{Field, Relation, SqlType},
     serde_with_context::{
         DateFormat, SqlSerdeConfig, TimeFormat, TimestampFormat,
         serde_config::{BinaryFormat, DecimalFormat, UuidFormat, VariantFormat},
@@ -38,7 +40,12 @@ use tracing::{debug, info, warn};
 // `ControllerError` type.  There are multiple concurrent refactorings of this crate
 // going on at the moment, so we'll do this later.
 
-use super::{resolve_ref, schema::schema_unwrap_optional, schema_registry_settings};
+use super::{
+    coercion::{Coerced, Coercion, field_coercion},
+    resolve_ref,
+    schema::{lookup_field, schema_unwrap_optional},
+    schema_registry_settings,
+};
 
 pub const fn avro_de_config() -> &'static SqlSerdeConfig {
     &SqlSerdeConfig {
@@ -99,6 +106,153 @@ impl InputFormat for AvroInputFormat {
     }
 }
 
+#[derive(Clone)]
+struct AvroOrderingLookup {
+    field_index: usize,
+    field_name: String,
+    coercion: Option<Coercion>,
+}
+
+#[derive(Clone)]
+struct AvroOrderingConfig {
+    field: Field,
+    lookup: Option<AvroOrderingLookup>,
+}
+
+fn compute_avro_ordering_lookup(
+    value_schema: &AvroSchema,
+    refs: &AvroSchemaRefs,
+    field: &Field,
+) -> Option<AvroOrderingLookup> {
+    let resolved = resolve_ref(value_schema, refs).ok()?;
+    let AvroSchema::Record(record_schema) = resolved else {
+        return None;
+    };
+    let record_field = lookup_field(&record_schema.fields, field)?;
+    let field_index = record_schema
+        .fields
+        .iter()
+        .position(|f| f.name == record_field.name)?;
+    let coercion = field_coercion(&record_field.custom_attributes, &record_field.schema, refs);
+    Some(AvroOrderingLookup {
+        field_index,
+        field_name: record_field.name.clone(),
+        coercion,
+    })
+}
+
+fn extract_avro_order_key(
+    record: &AvroValue,
+    ordering: &AvroOrderingConfig,
+) -> Result<Option<OrderKey>, String> {
+    let Some(lookup) = &ordering.lookup else {
+        return Ok(None);
+    };
+    let AvroValue::Record(fields) = record else {
+        return Err(format!("expected an Avro record, but found '{record:?}'"));
+    };
+    let mut val = match fields.get(lookup.field_index) {
+        Some((name, val)) if name == &lookup.field_name => val,
+        _ => match fields.iter().find(|(name, _)| name == &lookup.field_name) {
+            Some((_, val)) => val,
+            None => return Ok(None),
+        },
+    };
+    while let AvroValue::Union(_, inner) = val {
+        val = inner;
+    }
+    if matches!(val, AvroValue::Null) {
+        return Ok(None);
+    }
+    if let Some(coercion) = lookup.coercion {
+        return match coercion.coerce(val)? {
+            Coerced::I64(micros) => Ok(Some(OrderKey::from_i64(micros))),
+            Coerced::Str(s) => Err(format!(
+                "unexpected coerced string '{s}' for ordering column '{}'",
+                ordering.field.name.sql_name()
+            )),
+        };
+    }
+
+    match ordering.field.columntype.typ {
+        SqlType::TinyInt | SqlType::SmallInt | SqlType::Int | SqlType::BigInt => {
+            let v = match val {
+                AvroValue::Int(v) => i64::from(*v),
+                AvroValue::Long(v) => *v,
+                other => {
+                    return Err(format!(
+                        "expected integer value for ordering column '{}', found '{other:?}'",
+                        ordering.field.name.sql_name()
+                    ));
+                }
+            };
+            Ok(Some(OrderKey::from_i64(v)))
+        }
+        SqlType::UTinyInt | SqlType::USmallInt | SqlType::UInt | SqlType::UBigInt => {
+            let v = match val {
+                AvroValue::Int(v) => u64::try_from(*v).map_err(|_| {
+                    format!(
+                        "negative value {v} for unsigned ordering column '{}'",
+                        ordering.field.name.sql_name()
+                    )
+                })?,
+                AvroValue::Long(v) => u64::try_from(*v).map_err(|_| {
+                    format!(
+                        "negative value {v} for unsigned ordering column '{}'",
+                        ordering.field.name.sql_name()
+                    )
+                })?,
+                other => {
+                    return Err(format!(
+                        "expected unsigned integer value for ordering column '{}', found '{other:?}'",
+                        ordering.field.name.sql_name()
+                    ));
+                }
+            };
+            Ok(Some(OrderKey::U64(v)))
+        }
+        SqlType::Timestamp => {
+            let micros = match val {
+                AvroValue::TimestampMicros(m)
+                | AvroValue::LocalTimestampMicros(m)
+                | AvroValue::Long(m) => *m,
+                AvroValue::TimestampMillis(m) | AvroValue::LocalTimestampMillis(m) => {
+                    m.checked_mul(1000).ok_or_else(|| {
+                        format!(
+                            "timestamp value {m}ms overflows microseconds for ordering column '{}'",
+                            ordering.field.name.sql_name()
+                        )
+                    })?
+                }
+                other => {
+                    return Err(format!(
+                        "expected timestamp value for ordering column '{}', found '{other:?}'",
+                        ordering.field.name.sql_name()
+                    ));
+                }
+            };
+            Ok(Some(OrderKey::from_i64(micros)))
+        }
+        SqlType::Date => {
+            let days = match val {
+                AvroValue::Date(d) | AvroValue::Int(d) => i64::from(*d),
+                AvroValue::Long(d) => *d,
+                other => {
+                    return Err(format!(
+                        "expected date value for ordering column '{}', found '{other:?}'",
+                        ordering.field.name.sql_name()
+                    ));
+                }
+            };
+            Ok(Some(OrderKey::from_i64(days)))
+        }
+        other => Err(format!(
+            "unsupported SQL type {other} for ordering column '{}'",
+            ordering.field.name.sql_name()
+        )),
+    }
+}
+
 struct AvroParser {
     endpoint_name: String,
     sr_settings: Option<SrSettings>,
@@ -110,6 +264,9 @@ struct AvroParser {
     schema_id: Option<u32>,
     schema: Option<AvroSchema>,
     last_event_number: u64,
+
+    ordering: Option<AvroOrderingConfig>,
+    current_range: Option<OrderingRange>,
 
     /// Schema cache shared between all clones of this connector.
     ///
@@ -199,6 +356,8 @@ impl AvroParser {
             relation_schema: relation_schema.clone(),
             schema: None,
             last_event_number: 0,
+            ordering: None,
+            current_range: None,
             schema_cache: Arc::new(Mutex::new(HashMap::new())),
         };
 
@@ -264,8 +423,30 @@ impl AvroParser {
         self.input_stream
             .configure_schema(value_schema, refs)
             .map_err(|e| ControllerError::schema_validation_error(&e.to_string()))?;
+        if let Some(ordering) = &mut self.ordering {
+            ordering.lookup =
+                compute_avro_ordering_lookup(value_schema, refs, &ordering.field);
+        }
         self.schema = Some(schema);
 
+        Ok(())
+    }
+
+    fn record_ordering_key(&mut self, record: &AvroValue, data: &[u8]) -> Result<(), ParseError> {
+        let Some(ordering) = &self.ordering else {
+            return Ok(());
+        };
+        let key = extract_avro_order_key(record, ordering).map_err(|e| {
+            ParseError::bin_event_error(
+                format!("error extracting ordering key from Avro record: {e}"),
+                self.last_event_number,
+                data,
+                None,
+            )
+        })?;
+        if let Some(key) = key {
+            OrderingRange::extend(&mut self.current_range, OrderingRange::singleton(key));
+        }
         Ok(())
     }
 
@@ -462,7 +643,8 @@ impl AvroParser {
                         data,
                         None,
                     )
-                })?
+                })?;
+                self.record_ordering_key(&avro_value, data)?;
             }
             AvroUpdateFormat::Debezium => {
                 let (before, after) = Self::extract_debezium_values(&avro_value)?;
@@ -485,6 +667,7 @@ impl AvroParser {
                             None,
                         )
                     })?;
+                    self.record_ordering_key(before, data)?;
                 }
                 if let Some(after) = after {
                     self.input_stream.insert(after, after_bytes, &metadata).map_err(|e| {
@@ -497,6 +680,7 @@ impl AvroParser {
                                 None,
                             )
                         })?;
+                    self.record_ordering_key(after, data)?;
                 }
             }
             AvroUpdateFormat::ConfluentJdbc => {
@@ -626,11 +810,57 @@ impl Parser for AvroParser {
         data: &[u8],
         metadata: Option<ConnectorMetadata>,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+        let result = self.parse_ordered(data, metadata);
+        (result.buffer, result.errors)
+    }
+
+    fn configure_ordering(&mut self, column: &Field) -> Result<(), ControllerError> {
+        validate_ordering_column(column)?;
+        let lookup = if let Some(schema) = &self.schema {
+            let resolved = ResolvedSchema::try_from(schema).map_err(|e| {
+                ControllerError::invalid_parser_configuration(
+                    &self.endpoint_name,
+                    &format!("error resolving Avro schema: {e}"),
+                )
+            })?;
+            let refs: AvroSchemaRefs = resolved
+                .get_names()
+                .iter()
+                .map(|(name, schema)| (name.clone(), (*schema).clone()))
+                .collect();
+            let value_schema = self.value_schema(schema)?;
+            compute_avro_ordering_lookup(value_schema, &refs, column)
+        } else {
+            None
+        };
+        self.ordering = Some(AvroOrderingConfig {
+            field: column.clone(),
+            lookup,
+        });
+        Ok(())
+    }
+
+    fn parse_ordered(
+        &mut self,
+        data: &[u8],
+        metadata: Option<ConnectorMetadata>,
+    ) -> ParseResult {
+        self.current_range = None;
         let errors = self
             .input(data, metadata)
             .map_or_else(|e| vec![e], |_| Vec::new());
         let buffer = self.input_stream.take_all();
-        (buffer, errors)
+        let ordering_range = if buffer.is_some() {
+            self.current_range.take()
+        } else {
+            self.current_range = None;
+            None
+        };
+        ParseResult {
+            buffer,
+            ordering_range,
+            errors,
+        }
     }
 
     fn fork(&self) -> Box<dyn Parser> {
@@ -644,6 +874,8 @@ impl Parser for AvroParser {
             relation_schema: self.relation_schema.clone(),
             schema: self.schema.clone(),
             last_event_number: 0,
+            ordering: self.ordering.clone(),
+            current_range: None,
             schema_cache: self.schema_cache.clone(),
         })
     }

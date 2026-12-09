@@ -123,7 +123,7 @@ pub fn validate_decodable_schema(
 const DEFAULT_MAX_ALLOCATION_BYTES: usize = 512 * 1024 * 1024;
 
 /// Find a field in a record schema.
-fn lookup_field<'a>(fields: &'a [RecordField], field: &'a Field) -> Option<&'a RecordField> {
+pub(super) fn lookup_field<'a>(fields: &'a [RecordField], field: &'a Field) -> Option<&'a RecordField> {
     let name = field.name.name();
 
     // TODO: check `record_field.aliases`.

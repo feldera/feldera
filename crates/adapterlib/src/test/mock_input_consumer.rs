@@ -328,6 +328,25 @@ impl Parser for MockInputParser {
         (buffer, errors)
     }
 
+    fn configure_ordering(
+        &mut self,
+        column: &feldera_types::program_schema::Field,
+    ) -> Result<(), crate::errors::controller::ControllerError> {
+        self.0.lock().unwrap().parser.configure_ordering(column)
+    }
+
+    fn parse_ordered(
+        &mut self,
+        data: &[u8],
+        metadata: Option<ConnectorMetadata>,
+    ) -> crate::format::ParseResult {
+        let mut state = self.0.lock().unwrap();
+        state.data.extend_from_slice(data);
+        let result = state.parser.parse_ordered(data, metadata);
+        state.parser_result = Some(result.errors.clone());
+        result
+    }
+
     fn fork(&self) -> Box<dyn Parser> {
         let state = self.0.lock().unwrap();
         Box::new(Self::new(state.parser.fork()))

@@ -12,7 +12,8 @@ use crate::catalog::StagedBuffers;
 use anyhow::Result as AnyResult;
 use erased_serde::Serialize as ErasedSerialize;
 use feldera_types::config::ConnectorConfig;
-use feldera_types::program_schema::Relation;
+use feldera_types::coordination::OrderKey;
+use feldera_types::program_schema::{Field, Relation, SqlType};
 use feldera_types::serde_with_context::FieldParseError;
 use serde::Serialize;
 use serde::de::StdError;
@@ -350,6 +351,67 @@ impl InputBuffer for StagedInputBuffer {
     }
 }
 
+/// Minimum and maximum ordering keys extracted from the records in an
+/// [InputBuffer].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderingRange {
+    pub min: OrderKey,
+    pub max: OrderKey,
+}
+
+impl OrderingRange {
+    /// Creates an [OrderingRange] for a single key.
+    pub fn singleton(key: OrderKey) -> Self {
+        Self {
+            min: key.clone(),
+            max: key,
+        }
+    }
+
+    /// Merges two [OrderingRange]s into a range covering both.
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    /// Extends an optional [OrderingRange] with `other`.
+    pub fn extend(range: &mut Option<Self>, other: Self) {
+        *range = Some(match range.take() {
+            Some(current) => current.merge(other),
+            None => other,
+        });
+    }
+}
+
+/// Returns an error if `column` does not have a SQL type supported for
+/// payload-derived ordering (`TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`,
+/// `UTINYINT`, `USMALLINT`, `UINTEGER`, `UBIGINT`, `TIMESTAMP`, or `DATE`).
+pub fn validate_ordering_column(column: &Field) -> Result<(), ControllerError> {
+    if column.columntype.is_integral_type()
+        || matches!(column.columntype.typ, SqlType::Timestamp | SqlType::Date)
+    {
+        Ok(())
+    } else {
+        Err(ControllerError::invalid_parser_configuration(
+            "",
+            &format!(
+                "column '{}' has unsupported type {} for 'synchronize_partitions'; supported types are integer types, TIMESTAMP, and DATE",
+                column.name.sql_name(),
+                column.columntype.typ,
+            ),
+        ))
+    }
+}
+
+/// Result of parsing a chunk of input data with optional ordering extraction.
+pub struct ParseResult {
+    pub buffer: Option<Box<dyn InputBuffer>>,
+    pub ordering_range: Option<OrderingRange>,
+    pub errors: Vec<ParseError>,
+}
+
 /// Parses raw bytes into database records.
 ///
 /// `Send` but not `Sync`: a parser owns its input stream, and an engine may
@@ -367,6 +429,37 @@ pub trait Parser: Send {
         data: &[u8],
         metadata: Option<ConnectorMetadata>,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>);
+
+    /// Configures the parser to extract [`OrderingRange`]s for `column` when
+    /// [`Parser::parse_ordered`] is called.
+    ///
+    /// Returns an error if this parser does not support ordering extraction or
+    /// if `column` has an unsupported type.
+    fn configure_ordering(&mut self, column: &Field) -> Result<(), ControllerError> {
+        let _ = column;
+        Err(ControllerError::invalid_parser_configuration(
+            "",
+            "this input format does not support 'synchronize_partitions' ordering extraction",
+        ))
+    }
+
+    /// Like [`Parser::parse`], and also returns the [`OrderingRange`] of the
+    /// records in the returned buffer, if ordering extraction is configured.
+    ///
+    /// The default implementation delegates to [`Parser::parse`] and returns
+    /// `ordering_range: None`.
+    fn parse_ordered(
+        &mut self,
+        data: &[u8],
+        metadata: Option<ConnectorMetadata>,
+    ) -> ParseResult {
+        let (buffer, errors) = self.parse(data, metadata);
+        ParseResult {
+            buffer,
+            ordering_range: None,
+            errors,
+        }
+    }
 
     /// Stages all of the `buffers`, which must have been obtained from this
     /// [Parser] or one forked from this one, into a [StagedBuffers] that may
@@ -416,6 +509,19 @@ impl Parser for StreamingPreprocessedParser {
         data: &[u8],
         metadata: Option<ConnectorMetadata>,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+        let result = self.parse_ordered(data, metadata);
+        (result.buffer, result.errors)
+    }
+
+    fn configure_ordering(&mut self, column: &Field) -> Result<(), ControllerError> {
+        self.parser.configure_ordering(column)
+    }
+
+    fn parse_ordered(
+        &mut self,
+        data: &[u8],
+        metadata: Option<ConnectorMetadata>,
+    ) -> ParseResult {
         let (pre_data, mut pre_errors) = self.transition_counter.count(|| {
             // Track the progress of the preprocessor call using transition_counter
             self.preprocessor
@@ -423,17 +529,29 @@ impl Parser for StreamingPreprocessedParser {
         });
         self.stream_splitter.append(&pre_data);
         let mut parsed: Vec<Box<dyn InputBuffer>> = Vec::new();
+        let mut ordering_range: Option<OrderingRange> = None;
         while let Some(chunk) = self.stream_splitter.next(true) {
-            let (parsed_data, mut parse_errors) = self.parser.parse(chunk, metadata.clone());
-            pre_errors.append(&mut parse_errors);
-            if let Some(data) = parsed_data {
+            let mut result = self.parser.parse_ordered(chunk, metadata.clone());
+            pre_errors.append(&mut result.errors);
+            if let Some(data) = result.buffer {
                 parsed.push(data);
+                if let Some(range) = result.ordering_range {
+                    OrderingRange::extend(&mut ordering_range, range);
+                }
             }
         }
         if parsed.is_empty() {
-            (None, pre_errors)
+            ParseResult {
+                buffer: None,
+                ordering_range: None,
+                errors: pre_errors,
+            }
         } else {
-            (Some(Box::new(parsed)), pre_errors)
+            ParseResult {
+                buffer: Some(Box::new(parsed)),
+                ordering_range,
+                errors: pre_errors,
+            }
         }
     }
 
@@ -487,6 +605,19 @@ impl Parser for MessageOrientedPreprocessedParser {
         data: &[u8],
         metadata: Option<ConnectorMetadata>,
     ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+        let result = self.parse_ordered(data, metadata);
+        (result.buffer, result.errors)
+    }
+
+    fn configure_ordering(&mut self, column: &Field) -> Result<(), ControllerError> {
+        self.parser.configure_ordering(column)
+    }
+
+    fn parse_ordered(
+        &mut self,
+        data: &[u8],
+        metadata: Option<ConnectorMetadata>,
+    ) -> ParseResult {
         let (pre_data, mut pre_errors) = self.transition_counter.count(|| {
             // Track the progress of the preprocessor call using transition_counter
             self.preprocessor
@@ -494,22 +625,34 @@ impl Parser for MessageOrientedPreprocessedParser {
         });
         let mut parser_splitter = self.parser.splitter();
         let mut parsed: Vec<Box<dyn InputBuffer>> = Vec::new();
+        let mut ordering_range: Option<OrderingRange> = None;
         let mut remaining = pre_data.as_slice();
         // Use the parser to divide the message received from the preprocessor into chunks and parse each of them
         while !remaining.is_empty() {
             let chunk;
             let split_offset = parser_splitter.input(remaining).unwrap_or(remaining.len());
             (chunk, remaining) = remaining.split_at(split_offset);
-            let (parsed_data, mut parse_errors) = self.parser.parse(chunk, metadata.clone());
-            pre_errors.append(&mut parse_errors);
-            if let Some(data) = parsed_data {
+            let mut result = self.parser.parse_ordered(chunk, metadata.clone());
+            pre_errors.append(&mut result.errors);
+            if let Some(data) = result.buffer {
                 parsed.push(data);
+                if let Some(range) = result.ordering_range {
+                    OrderingRange::extend(&mut ordering_range, range);
+                }
             }
         }
         if parsed.is_empty() {
-            (None, pre_errors)
+            ParseResult {
+                buffer: None,
+                ordering_range: None,
+                errors: pre_errors,
+            }
         } else {
-            (Some(Box::new(parsed)), pre_errors)
+            ParseResult {
+                buffer: Some(Box::new(parsed)),
+                ordering_range,
+                errors: pre_errors,
+            }
         }
     }
 

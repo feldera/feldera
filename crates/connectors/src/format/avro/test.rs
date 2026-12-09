@@ -2053,3 +2053,268 @@ pub fn random_confluent_output_indexed(engine: &dyn ConnectorTestEngine) {
         }
     });
 }
+
+#[engine_test]
+fn avro_ordering_range_raw_debezium_and_schema_change(engine: &dyn ConnectorTestEngine) {
+    use apache_avro::{to_avro_datum, types::Record};
+    use feldera_adapterlib::format::OrderingRange;
+    use feldera_types::coordination::OrderKey;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let relation = temporal_relation();
+    let id_col = Field::new("id".into(), ColumnType::bigint(false)).with_lateness("10");
+    let ts_col = Field::new("ts_opt".into(), ColumnType::timestamp(true))
+        .with_lateness("INTERVAL '1' HOUR");
+    let dt_col =
+        Field::new("dt".into(), ColumnType::date(false)).with_lateness("INTERVAL '1' DAY");
+    let schema_str = r#"{
+        "type": "record",
+        "name": "AvroTemporal",
+        "fields": [
+            {"name": "id", "type": "long"},
+            {"name": "ts_millis", "type": "long", "logicalType": "timestamp-millis"},
+            {"name": "ts_micros", "type": "long", "logicalType": "timestamp-micros"},
+            {"name": "ts_nanos", "type": "long", "connect.name": "io.debezium.time.NanoTimestamp"},
+            {"name": "ts_zoned", "type": "string", "connect.name": "io.debezium.time.ZonedTimestamp"},
+            {"name": "ts_connect", "type": "long", "connect.name": "org.apache.kafka.connect.data.Timestamp"},
+            {"name": "ts_opt", "type": ["null", {"type": "long", "logicalType": "timestamp-micros"}]},
+            {"name": "t_millis", "type": "int", "logicalType": "time-millis"},
+            {"name": "t_micros", "type": "long", "logicalType": "time-micros"},
+            {"name": "t_nanos", "type": "long", "connect.name": "io.debezium.time.NanoTime"},
+            {"name": "t_zoned", "type": "string", "connect.name": "io.debezium.time.ZonedTime"},
+            {"name": "t_connect", "type": "int", "connect.name": "org.apache.kafka.connect.data.Time"},
+            {"name": "dt", "type": "int", "logicalType": "date"}
+        ]
+    }"#;
+    let avro_schema = AvroSchema::parse_str(schema_str).unwrap();
+    let mut cfg = config(AvroUpdateFormat::Raw, schema_str);
+    cfg.skip_schema_id = true;
+
+    let collection = engine
+        .input_collection(&relation, &InputOptions::default())
+        .unwrap();
+    let mut p = parser(collection.as_ref(), &format(&cfg));
+    p.configure_ordering(&id_col).unwrap();
+
+    let make_msg = |id: i64, ts_opt: Option<i64>, dt: i32| {
+        let mut rec = Record::new(&avro_schema).unwrap();
+        rec.put("id", Value::Long(id));
+        rec.put("ts_millis", Value::TimestampMillis(1000));
+        rec.put("ts_micros", Value::TimestampMicros(1_000_000));
+        rec.put("ts_nanos", Value::Long(1_000_000_000));
+        rec.put("ts_zoned", Value::String("2020-01-01T00:00:00Z".to_string()));
+        rec.put("ts_connect", Value::Long(1000));
+        rec.put(
+            "ts_opt",
+            match ts_opt {
+                Some(v) => Value::Union(1, Box::new(Value::TimestampMicros(v))),
+                None => Value::Union(0, Box::new(Value::Null)),
+            },
+        );
+        rec.put("t_millis", Value::TimeMillis(0));
+        rec.put("t_micros", Value::TimeMicros(0));
+        rec.put("t_nanos", Value::Long(0));
+        rec.put("t_zoned", Value::String("00:00:00Z".to_string()));
+        rec.put("t_connect", Value::Int(0));
+        rec.put("dt", Value::Date(dt));
+        to_avro_datum(&avro_schema, rec).unwrap()
+    };
+
+    // Negative, positive, and fork.
+    let res = p.parse_ordered(&make_msg(-25, Some(1_000_000), 10), None);
+    assert!(res.errors.is_empty());
+    assert_eq!(
+        res.ordering_range,
+        Some(OrderingRange::singleton(OrderKey::from_i64(-25)))
+    );
+
+    let mut forked = p.fork();
+    let res = forked.parse_ordered(&make_msg(99, None, 30), None);
+    assert!(res.errors.is_empty());
+    assert_eq!(
+        res.ordering_range,
+        Some(OrderingRange::singleton(OrderKey::from_i64(99)))
+    );
+
+    // TIMESTAMP (including NULL) and DATE ordering.
+    let mut pt = parser(collection.as_ref(), &format(&cfg));
+    pt.configure_ordering(&ts_col).unwrap();
+    let res = pt.parse_ordered(&make_msg(1, Some(5_500_000), 10), None);
+    assert!(res.errors.is_empty());
+    assert_eq!(
+        res.ordering_range,
+        Some(OrderingRange::singleton(OrderKey::from_i64(5_500_000)))
+    );
+    let res = pt.parse_ordered(&make_msg(1, None, 10), None);
+    assert!(res.errors.is_empty());
+    assert_eq!(res.ordering_range, None);
+
+    let mut pd = parser(collection.as_ref(), &format(&cfg));
+    pd.configure_ordering(&dt_col).unwrap();
+    let res = pd.parse_ordered(&make_msg(1, None, 42), None);
+    assert!(res.errors.is_empty());
+    assert_eq!(
+        res.ordering_range,
+        Some(OrderingRange::singleton(OrderKey::from_i64(42)))
+    );
+
+    // Debezium: before + after and delete.
+    let deb_schema_str = format!(
+        r#"{{
+            "type": "record",
+            "name": "Envelope",
+            "fields": [
+                {{"name": "after", "type": ["null", {schema_str}], "default": null}},
+                {{"name": "before", "type": ["null", "AvroTemporal"], "default": null}}
+            ]
+        }}"#
+    );
+    let deb_schema = AvroSchema::parse_str(&deb_schema_str).unwrap();
+    let mut deb_cfg = config(AvroUpdateFormat::Debezium, &deb_schema_str);
+    deb_cfg.skip_schema_id = true;
+    let mut deb_p = parser(collection.as_ref(), &format(&deb_cfg));
+    deb_p.configure_ordering(&id_col).unwrap();
+
+    let make_val = |id: i64| {
+        let mut rec = Record::new(&avro_schema).unwrap();
+        rec.put("id", Value::Long(id));
+        rec.put("ts_millis", Value::TimestampMillis(1000));
+        rec.put("ts_micros", Value::TimestampMicros(1_000_000));
+        rec.put("ts_nanos", Value::Long(1_000_000_000));
+        rec.put("ts_zoned", Value::String("2020-01-01T00:00:00Z".to_string()));
+        rec.put("ts_connect", Value::Long(1000));
+        rec.put("ts_opt", Value::Union(0, Box::new(Value::Null)));
+        rec.put("t_millis", Value::TimeMillis(0));
+        rec.put("t_micros", Value::TimeMicros(0));
+        rec.put("t_nanos", Value::Long(0));
+        rec.put("t_zoned", Value::String("00:00:00Z".to_string()));
+        rec.put("t_connect", Value::Int(0));
+        rec.put("dt", Value::Date(10));
+        Value::from(rec)
+    };
+    let make_deb_msg = |before: Option<Value>, after: Option<Value>| {
+        let mut r = Record::new(&deb_schema).unwrap();
+        r.put(
+            "before",
+            match before {
+                Some(v) => Value::Union(1, Box::new(v)),
+                None => Value::Union(0, Box::new(Value::Null)),
+            },
+        );
+        r.put(
+            "after",
+            match after {
+                Some(v) => Value::Union(1, Box::new(v)),
+                None => Value::Union(0, Box::new(Value::Null)),
+            },
+        );
+        to_avro_datum(&deb_schema, r).unwrap()
+    };
+
+    let res = deb_p.parse_ordered(&make_deb_msg(Some(make_val(10)), Some(make_val(50))), None);
+    assert!(res.errors.is_empty());
+    assert_eq!(
+        res.ordering_range,
+        Some(OrderingRange {
+            min: OrderKey::from_i64(10),
+            max: OrderKey::from_i64(50),
+        })
+    );
+
+    let res = deb_p.parse_ordered(&make_deb_msg(Some(make_val(25)), None), None);
+    assert!(res.errors.is_empty());
+    assert_eq!(
+        res.ordering_range,
+        Some(OrderingRange::singleton(OrderKey::from_i64(25)))
+    );
+
+    // Schema registry schema change where `id` moves from index 0 to index 1.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let s1_str = schema_str;
+    let s2_str = r#"{
+        "type": "record",
+        "name": "AvroTemporal2",
+        "fields": [
+            {"name": "ts_millis", "type": "long", "logicalType": "timestamp-millis"},
+            {"name": "id", "type": "long"},
+            {"name": "ts_micros", "type": "long", "logicalType": "timestamp-micros"},
+            {"name": "ts_nanos", "type": "long", "connect.name": "io.debezium.time.NanoTimestamp"},
+            {"name": "ts_zoned", "type": "string", "connect.name": "io.debezium.time.ZonedTimestamp"},
+            {"name": "ts_connect", "type": "long", "connect.name": "org.apache.kafka.connect.data.Timestamp"},
+            {"name": "ts_opt", "type": ["null", {"type": "long", "logicalType": "timestamp-micros"}]},
+            {"name": "t_millis", "type": "int", "logicalType": "time-millis"},
+            {"name": "t_micros", "type": "long", "logicalType": "time-micros"},
+            {"name": "t_nanos", "type": "long", "connect.name": "io.debezium.time.NanoTime"},
+            {"name": "t_zoned", "type": "string", "connect.name": "io.debezium.time.ZonedTime"},
+            {"name": "t_connect", "type": "int", "connect.name": "org.apache.kafka.connect.data.Time"},
+            {"name": "dt", "type": "int", "logicalType": "date"}
+        ]
+    }"#;
+    let (server_uri, _server) = rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "schema": s1_str })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/schemas/ids/2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "schema": s2_str })),
+            )
+            .mount(&server)
+            .await;
+        (server.uri(), server)
+    });
+
+    let sr_cfg = AvroParserConfig {
+        update_format: AvroUpdateFormat::Raw,
+        schema: None,
+        skip_schema_id: false,
+        cdc_field: None,
+        registry_config: feldera_types::format::avro::AvroSchemaRegistryConfig {
+            registry_urls: vec![server_uri],
+            ..Default::default()
+        },
+    };
+    let mut sr_p = parser(collection.as_ref(), &format(&sr_cfg));
+    sr_p.configure_ordering(&id_col).unwrap();
+
+    let s2_schema = AvroSchema::parse_str(s2_str).unwrap();
+    let mut r2 = Record::new(&s2_schema).unwrap();
+    r2.put("ts_millis", Value::TimestampMillis(1000));
+    r2.put("id", Value::Long(222));
+    r2.put("ts_micros", Value::TimestampMicros(1_000_000));
+    r2.put("ts_nanos", Value::Long(1_000_000_000));
+    r2.put("ts_zoned", Value::String("2020-01-01T00:00:00Z".to_string()));
+    r2.put("ts_connect", Value::Long(1000));
+    r2.put("ts_opt", Value::Union(0, Box::new(Value::Null)));
+    r2.put("t_millis", Value::TimeMillis(0));
+    r2.put("t_micros", Value::TimeMicros(0));
+    r2.put("t_nanos", Value::Long(0));
+    r2.put("t_zoned", Value::String("00:00:00Z".to_string()));
+    r2.put("t_connect", Value::Int(0));
+    r2.put("dt", Value::Date(10));
+
+    let mut m1 = vec![0u8, 0, 0, 0, 1];
+    m1.extend(make_msg(111, None, 10));
+    let mut m2 = vec![0u8, 0, 0, 0, 2];
+    m2.extend(to_avro_datum(&s2_schema, r2).unwrap());
+
+    let res1 = sr_p.parse_ordered(&m1, None);
+    assert!(res1.errors.is_empty());
+    assert_eq!(
+        res1.ordering_range,
+        Some(OrderingRange::singleton(OrderKey::from_i64(111)))
+    );
+
+    let res2 = sr_p.parse_ordered(&m2, None);
+    assert!(res2.errors.is_empty());
+    assert_eq!(
+        res2.ordering_range,
+        Some(OrderingRange::singleton(OrderKey::from_i64(222)))
+    );
+}
