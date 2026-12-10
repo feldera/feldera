@@ -398,4 +398,16 @@ public class StructTests extends SqlIoTest {
         DBSPZSetExpression input = new DBSPZSetExpression(new DBSPTupleExpression(address0));
         ccs.addPair(new Change("Address", input), new Change());
     }
+
+    @Test
+    public void constructorWithNullFieldsIsNotNull() {
+        // As for ROW, a value of a user-defined type whose fields are all NULL is not NULL
+        var ccs = this.getCCS("""
+                CREATE TYPE sx AS (i INT, s VARCHAR, a INT ARRAY);
+                CREATE VIEW V AS SELECT sx(NULL, NULL, NULL) IS NULL AS n;""");
+        ccs.stepWeightOne("", """
+                 n
+                ---
+                 false""");
+    }
 }
