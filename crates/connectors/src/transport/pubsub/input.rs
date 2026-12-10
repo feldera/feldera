@@ -178,6 +178,7 @@ impl PubSubReader {
                                     .await
                                     .map_err(|e| anyhow!("error subscribing to messages: {e}"))?;
 
+                                let consumer = consumer.clone();
                                 let mut parser = parser.fork();
                                 let token = CancellationToken::new();
                                 let token_clone = token.clone();
@@ -208,6 +209,18 @@ impl PubSubReader {
                                                     ))
                                                 );
                                             }
+                                        }
+                                        if !token_clone.is_cancelled() {
+                                            // Nothing reads the subscription any
+                                            // more.
+                                            consumer.report_diagnostic(
+                                                true,
+                                                ConnectorDiagnostic::from_anyhow(
+                                                    anyhow!("the Pub/Sub message stream ended"),
+                                                    &redactor,
+                                                ),
+                                                Some("pubsub"),
+                                            );
                                         }
                                     }
                                 });
