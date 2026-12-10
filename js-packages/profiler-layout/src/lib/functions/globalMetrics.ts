@@ -252,17 +252,48 @@ export function buildGlobalMetrics(metrics: GlobalMetrics | undefined): GlobalMe
   return entries
 }
 
-/** Formats the runtime and platform versions of the pipeline for the graph panel header. A bundle
- *  has either both versions or neither, so the result is "Unknown version" if one is missing.
+/** The runtime and platform versions of the pipeline in a support bundle. */
+export interface PipelineVersions {
+  runtime: string
+  platform: string
+}
+
+/** Reads the runtime and platform versions from `global_metrics`. A bundle has either both
+ *  versions or neither, so the result is `undefined` if one is missing.
  *
  * @param metrics The `global_metrics` object from `stats.json`, or `undefined` when the bundle
  *                has no statistics.
  */
-export function formatVersions(metrics: GlobalMetrics | undefined): string {
+export function readVersions(metrics: GlobalMetrics | undefined): PipelineVersions | undefined {
   const runtime = metrics?.runtime_version
   const platform = metrics?.platform_version
   if (typeof runtime !== 'string' || typeof platform !== 'string') {
-    return 'Unknown version'
+    return undefined
   }
-  return `Runtime: ${runtime} | Platform: ${platform}`
+  return { runtime, platform }
+}
+
+/** A semantic version with an optional `v`, and any pre-release or build suffix after it. */
+const SEMVER_WITH_SUFFIX = /^(v?\d+\.\d+\.\d+)[-+]/
+/** A full or abbreviated git commit SHA. */
+const GIT_SHA = /^[0-9a-f]{7,40}$/i
+/** The length of a shortened git commit SHA. */
+const SHORT_SHA_LENGTH = 6
+
+/** Shortens a version for display. A CI build appends the commit SHA to its version, for
+ *  example `0.391.0+bc352d22e0d08f27a174a29e376ea9548fa24113`.
+ *
+ * - `0.391.0+enterprise.bc352d22...` gives `0.391.0`.
+ * - A runtime selected by commit, `bc352d22e0d0...`, gives `bc352d`.
+ * - Any other version, for example `v0.391.0`, is unchanged.
+ */
+export function shortenVersion(version: string): string {
+  const semver = SEMVER_WITH_SUFFIX.exec(version)
+  if (semver) {
+    return semver[1]!
+  }
+  if (GIT_SHA.test(version)) {
+    return version.slice(0, SHORT_SHA_LENGTH)
+  }
+  return version
 }

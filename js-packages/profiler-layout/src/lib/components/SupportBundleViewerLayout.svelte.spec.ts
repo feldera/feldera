@@ -699,19 +699,32 @@ describe('SupportBundleViewerLayout without parts of the bundle', () => {
     })
 
     describe('version', () => {
-      const versions = { runtime_version: '0.300.0', platform_version: 'v0.301.0' }
-      const versionText = 'Runtime: 0.300.0 | Platform: v0.301.0'
+      const sha = 'bc352d22e0d08f27a174a29e376ea9548fa24113'
+      const versions = { runtime_version: sha, platform_version: `0.391.0+${sha}` }
+      const shortText = 'Runtime: bc352d | Platform: 0.391.0'
       // The `|` that separates the version from the notice.
       const separator = () => page.getByText('|', { exact: true })
+      const follows = (later: Element, earlier: Element) =>
+        (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0
 
-      it('is separated from the notice', async () => {
+      it('is short and separated from the notice', async () => {
         render(SupportBundleViewerLayout, { ...baseProps(), globalMetrics: versions })
-        await expect.element(page.getByText(versionText, { exact: true })).toBeInTheDocument()
-        const version = page.getByText(versionText, { exact: true }).element()
+        await expect.element(page.getByText(shortText, { exact: true })).toBeInTheDocument()
+        const version = page.getByText(shortText, { exact: true }).element()
         const notice = page.getByText(/^This bundle has/).element()
         // The header shows the version, then the separator, then the notice.
-        expect(version.nextElementSibling).toBe(separator().element())
-        expect(separator().element().nextElementSibling).toBe(notice)
+        expect(follows(separator().element(), version)).toBe(true)
+        expect(follows(notice, separator().element())).toBe(true)
+      })
+
+      it('shows the full versions and a copy button on hover', async () => {
+        render(SupportBundleViewerLayout, { ...baseProps(), globalMetrics: versions })
+        await page.getByText(shortText, { exact: true }).hover()
+        await expect.element(page.getByText(`Runtime: ${sha}`, { exact: true })).toBeVisible()
+        await expect
+          .element(page.getByText(`Platform: 0.391.0+${sha}`, { exact: true }))
+          .toBeVisible()
+        await expect.element(page.getByRole('button', { name: 'Copy to clipboard' })).toBeVisible()
       })
 
       it('has no separator without a notice', async () => {
@@ -721,7 +734,7 @@ describe('SupportBundleViewerLayout without parts of the bundle', () => {
           profile: someProfile,
           sourceFiles: [program]
         })
-        await expect.element(page.getByText(versionText, { exact: true })).toBeInTheDocument()
+        await expect.element(page.getByText(shortText, { exact: true })).toBeInTheDocument()
         expect(noticeCount()).toBe(0)
         await expect.element(separator()).not.toBeInTheDocument()
       })

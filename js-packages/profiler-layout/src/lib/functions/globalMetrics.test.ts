@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import openapi from '../../../../../openapi.json'
-import { buildGlobalMetrics, formatVersions, type GlobalMetrics } from './globalMetrics.js'
+import {
+  buildGlobalMetrics,
+  type GlobalMetrics,
+  readVersions,
+  shortenVersion
+} from './globalMetrics.js'
 
 /** The formatted value of one field, or `undefined` when the tile skips the field. */
 function format(key: string, raw: unknown): string | undefined {
@@ -231,11 +236,12 @@ describe('buildGlobalMetrics', () => {
   })
 })
 
-describe('formatVersions', () => {
-  it('shows the runtime and platform versions', () => {
-    expect(formatVersions({ runtime_version: '0.300.0', platform_version: 'v0.301.0' })).toBe(
-      'Runtime: 0.300.0 | Platform: v0.301.0'
-    )
+describe('readVersions', () => {
+  it('reads the runtime and platform versions', () => {
+    expect(readVersions({ runtime_version: '0.300.0', platform_version: 'v0.301.0' })).toEqual({
+      runtime: '0.300.0',
+      platform: 'v0.301.0'
+    })
   })
 
   it.each([
@@ -244,7 +250,28 @@ describe('formatVersions', () => {
     ['only the runtime version', { runtime_version: '0.300.0' }],
     ['only the platform version', { platform_version: 'v0.301.0' }],
     ['a version that is not a string', { runtime_version: 300, platform_version: null }]
-  ])('shows an unknown version for a bundle with %s', (_, metrics) => {
-    expect(formatVersions(metrics)).toBe('Unknown version')
+  ])('reads no versions from a bundle with %s', (_, metrics) => {
+    expect(readVersions(metrics)).toBeUndefined()
+  })
+})
+
+describe('shortenVersion', () => {
+  const sha = 'bc352d22e0d08f27a174a29e376ea9548fa24113'
+  it.each([
+    ['a release', '0.391.0', '0.391.0'],
+    ['a release tag', 'v0.391.0', 'v0.391.0'],
+    ['a CI build', `0.391.0+${sha}`, '0.391.0'],
+    ['an enterprise release', '0.391.0+enterprise', '0.391.0'],
+    ['an enterprise CI build', `0.391.0+enterprise.${sha}`, '0.391.0'],
+    ['a pre-release', '0.391.0-rc.1', '0.391.0'],
+    ['a full commit SHA', sha, 'bc352d'],
+    ['an abbreviated commit SHA', 'bc352d2', 'bc352d'],
+    ['an upper-case commit SHA', sha.toUpperCase(), 'BC352D'],
+    ['any other version', 'nightly', 'nightly'],
+    ['a six-digit hex string, too short for a SHA', 'abcdef', 'abcdef'],
+    ['a version with fewer than three numbers', '0.391+abc', '0.391+abc'],
+    ['an empty string', '', '']
+  ])('shortens %s', (_, version, expected) => {
+    expect(shortenVersion(version)).toBe(expected)
   })
 })
