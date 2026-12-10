@@ -114,15 +114,16 @@ as errors. Shutdown does not
 guarantee delivery of records still in the non-fault-tolerant producer queue.
 
 The connector reports unhealthy when a pending message has waited at least
-10 seconds for delivery and no delivery completed in the last 10 seconds, or
-when a delivery fails. A slow broker that keeps acknowledging is not a stall,
+10 seconds for delivery and no delivery completed in the last 10 seconds. A
+delivery that fails loses the record, so the connector reports it as an
+error, and not in its health. A slow broker that keeps acknowledging is not a stall,
 however long its queue. This check also runs on a quiet connector with spare
 queue capacity and when statistics are disabled. Records purged from the
 producer queue when the pipeline stops count as delivery errors in the
 metrics but are not reported as connector errors.
 Enqueuing another message does not establish recovery. A successful delivery
-restores healthy status only if no other message is overdue and the producer
-has no fatal error. After a fatal error, fix the underlying broker or
+restores healthy status only if no other message is overdue. After a fatal
+error, fix the underlying broker or
 configuration problem and restart the pipeline. Broker connection failures
 during an outage are logged as warnings. They are not counted as connector
 errors, because the queued records are retained.
