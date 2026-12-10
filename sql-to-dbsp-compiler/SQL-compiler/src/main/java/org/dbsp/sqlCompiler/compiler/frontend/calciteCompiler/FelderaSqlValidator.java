@@ -4,6 +4,7 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
@@ -36,7 +37,7 @@ import java.util.function.UnaryOperator;
  * </ul>
  *
  * <p>Also rejects {@code SIMILAR TO}, {@code MODE(DISTINCT ...)}, {@code WITHIN DISTINCT},
- * and {@code DISTINCT} in window aggregates. */
+ * {@code DISTINCT} in window aggregates, and data types with a charset other than UTF-8. */
 public class FelderaSqlValidator extends SqlValidatorImpl {
     public static final Documentation.Link DISTINCT_WINDOW_DOCUMENTATION =
             new Documentation.Link("sql/unsupported-operations", "distinct-in-window-aggregates");
@@ -52,6 +53,12 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
             UnaryOperator<SqlParserPos> sourcePositionRemap) {
         super(operatorTable, catalogReader, typeFactory, config);
         this.sourcePositionRemap = sourcePositionRemap;
+    }
+
+    @Override
+    public void validateDataType(SqlDataTypeSpec dataType) {
+        Utf8Strings.checkType(dataType.getTypeNameSpec(), this.sourcePositionRemap);
+        super.validateDataType(dataType);
     }
 
     /** True if the expression has a ROW type */
