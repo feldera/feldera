@@ -100,10 +100,21 @@ RUN arch=`dpkg --print-architecture`; \
     && rm actionlint_1.7.12_linux_$arch.tar.gz
 
 # terraform, tflint, and trivy for pre-commit hooks
+# Terraform checksums come from terraform_<version>_SHA256SUMS, checked against
+# its signature by the HashiCorp key C874011F0AB405110D02105534365D9472D7468F;
+# update them with the version.
+ARG VERSION_TERRAFORM=1.15.8
 RUN arch=`dpkg --print-architecture`; \
-    curl -LO https://releases.hashicorp.com/terraform/1.15.8/terraform_1.15.8_linux_$arch.zip \
-    && unzip terraform_1.15.8_linux_$arch.zip terraform -d /usr/local/bin/ \
-    && rm terraform_1.15.8_linux_$arch.zip
+    case $arch in \
+      amd64) SHA256=d25ce7b6902013ad905db3d2eab0be4cd905887fe88b81a6171b8d5503c31f3d ;; \
+      arm64) SHA256=8891e9dcedc9e3b8950bc6af9d4d8af1f4cfade3062f53b9dc403a89f6ce8c9c ;; \
+      *) echo "error: no terraform checksum for $arch" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/terraform.zip https://releases.hashicorp.com/terraform/$VERSION_TERRAFORM/terraform_${VERSION_TERRAFORM}_linux_$arch.zip \
+    && echo "$SHA256  /tmp/terraform.zip" | sha256sum -c - \
+    && unzip /tmp/terraform.zip terraform -d /usr/local/bin/ \
+    && rm /tmp/terraform.zip \
+    && terraform version
 RUN arch=`dpkg --print-architecture`; \
     curl -LO https://github.com/terraform-linters/tflint/releases/download/v0.64.0/tflint_linux_$arch.zip \
     && unzip tflint_linux_$arch.zip -d /usr/local/bin/ \
