@@ -376,6 +376,125 @@ pub struct PostgresReaderConfig {
     pub tls: PostgresTlsConfig,
 }
 
+/// A PostgreSQL column that is not part of the output view.
+///
+/// The configuration accepts two forms:
+///
+/// - A string, such as `"batch_label"`, names a column whose value the
+///   `set_extra_columns` connector command supplies while the pipeline runs.
+/// - An object, such as `{"name": "updated_at", "on_update": "default"}`,
+///   names a column that PostgreSQL populates according to a fixed policy.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum PostgresExtraColumn {
+    /// A column whose value is supplied by the `set_extra_columns` command.
+    RuntimeValue(String),
+    /// A column that PostgreSQL populates according to a fixed policy.
+    Policy(PostgresExtraColumnPolicy),
+}
+
+impl PostgresExtraColumn {
+    /// The name of the PostgreSQL column.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::RuntimeValue(name) => name,
+            Self::Policy(policy) => &policy.name,
+        }
+    }
+
+    /// Whether the `set_extra_columns` command supplies the column's value.
+    pub fn is_runtime_value(&self) -> bool {
+        matches!(self, Self::RuntimeValue(_))
+    }
+
+    fn validate_name(&self) -> Result<(), &'static str> {
+        if self.name().trim().is_empty() {
+            return Err("a non-empty PostgreSQL column name");
+        }
+        if self.name().contains('\0') {
+            return Err("a PostgreSQL column name without NUL characters");
+        }
+        Ok(())
+    }
+}
+
+// Derived deserialization of an untagged enum reports only "data did not match
+// any variant", which hides the offending field. Dispatching on the JSON type
+// preserves the specific error, such as an unknown `on_update` value.
+impl<'de> Deserialize<'de> for PostgresExtraColumn {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ExtraColumnVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ExtraColumnVisitor {
+            type Value = PostgresExtraColumn;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(
+                    r#"a column name or an object such as {"name": "updated_at", "on_update": "default"}"#,
+                )
+            }
+
+            fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(PostgresExtraColumn::RuntimeValue(name.to_owned()))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                PostgresExtraColumnPolicy::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )
+                .map(PostgresExtraColumn::Policy)
+            }
+        }
+
+        let column = deserializer.deserialize_any(ExtraColumnVisitor)?;
+        column.validate_name().map_err(|expected| {
+            serde::de::Error::invalid_value(serde::de::Unexpected::Str(column.name()), &expected)
+        })?;
+        Ok(column)
+    }
+}
+
+/// How PostgreSQL populates a column that is not part of the output view.
+#[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresExtraColumnPolicy {
+    /// The name of the PostgreSQL column.
+    pub name: String,
+    /// The value of the column in a row that the connector inserts.
+    #[serde(default)]
+    pub on_insert: PostgresColumnInsert,
+    /// The value of the column in a row that the connector updates.
+    pub on_update: PostgresColumnUpdate,
+}
+
+/// The value of an extra column in a row that the connector inserts.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresColumnInsert {
+    /// Omit the column from the `INSERT`, so that PostgreSQL evaluates the
+    /// column's default.
+    #[default]
+    Default,
+}
+
+/// The value of an extra column in a row that the connector updates.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PostgresColumnUpdate {
+    /// Set the column to `DEFAULT`, so that PostgreSQL evaluates the column's
+    /// default again.
+    Default,
+}
+
 /// Postgres output connector configuration.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
 pub struct PostgresWriterConfig {
@@ -478,12 +597,18 @@ pub struct PostgresWriterConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
 
-    /// The names of the extra columns in the Postgres table that are not part of the view schema.
+    /// The columns of the PostgreSQL table that are not part of the view schema.
     ///
-    /// These connector can write user-defined values, configured using the `set_extra_columns` connector command,
-    /// to these columns.
+    /// A string names a column to which the connector writes a user-defined
+    /// value, configured using the `set_extra_columns` connector command.
+    ///
+    /// An object names a column that PostgreSQL populates. For example,
+    /// `{"name": "updated_at", "on_update": "default"}` omits `updated_at`
+    /// from every insert and sets it to `DEFAULT` on every update, so that
+    /// PostgreSQL evaluates the column's default in both cases. Objects are
+    /// supported only in `materialized` mode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extra_columns: Vec<String>,
+    pub extra_columns: Vec<PostgresExtraColumn>,
 }
 
 fn default_max_buffer_size() -> ConfigSize {
@@ -519,6 +644,18 @@ impl PostgresWriterConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        for column in &self.extra_columns {
+            column
+                .validate_name()
+                .map_err(|expected| format!("extra_columns: expected {expected}"))?;
+            if self.mode == PostgresWriteMode::Cdc && !column.is_runtime_value() {
+                let name = column.name();
+                return Err(format!(
+                    "extra_columns: column {name:?} sets `on_update`, which is not supported in CDC mode because CDC mode only appends rows"
+                ));
+            }
+        }
+
         match self.mode {
             PostgresWriteMode::Cdc => {
                 if self.cdc_op_column.trim().is_empty() {
@@ -628,6 +765,121 @@ mod tests {
             assert!(!debug.contains(key));
             assert!(debug.contains("[REDACTED]"));
         }
+    }
+
+    fn writer_config(extra_columns: serde_json::Value) -> PostgresWriterConfig {
+        serde_json::from_value(json!({
+            "uri": "postgres://localhost", "table": "t", "extra_columns": extra_columns
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn extra_columns_accept_names_and_policies() {
+        let config = writer_config(json!([
+            "batch_label",
+            {"name": "updated_at", "on_update": "default"},
+            {"name": "synced_at", "on_insert": "default", "on_update": "default"}
+        ]));
+        config.validate().unwrap();
+
+        let updated_at = PostgresExtraColumnPolicy {
+            name: "updated_at".to_string(),
+            on_insert: PostgresColumnInsert::Default,
+            on_update: PostgresColumnUpdate::Default,
+        };
+        let synced_at = PostgresExtraColumnPolicy {
+            name: "synced_at".to_string(),
+            ..updated_at.clone()
+        };
+        assert_eq!(
+            config.extra_columns,
+            vec![
+                PostgresExtraColumn::RuntimeValue("batch_label".to_string()),
+                PostgresExtraColumn::Policy(updated_at),
+                PostgresExtraColumn::Policy(synced_at),
+            ]
+        );
+        assert_eq!(config.extra_columns[1].name(), "updated_at");
+        assert!(config.extra_columns[0].is_runtime_value());
+        assert!(!config.extra_columns[1].is_runtime_value());
+    }
+
+    #[test]
+    fn extra_columns_round_trip() {
+        let config = writer_config(json!([
+            "batch_label",
+            {"name": "updated_at", "on_update": "default"}
+        ]));
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            serialized["extra_columns"],
+            json!([
+                "batch_label",
+                {"name": "updated_at", "on_insert": "default", "on_update": "default"}
+            ])
+        );
+        assert_eq!(
+            serde_json::from_value::<PostgresWriterConfig>(serialized).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn extra_columns_reject_malformed_entries_with_specific_errors() {
+        for (invalid, expected) in [
+            (
+                json!({"name": "t", "on_update": "write_time"}),
+                "unknown variant `write_time`",
+            ),
+            (
+                json!({"name": "t", "on_insert": "write_time", "on_update": "default"}),
+                "unknown variant `write_time`",
+            ),
+            (
+                json!({"name": "t", "on_update": "default", "on_delete": "default"}),
+                "unknown field `on_delete`",
+            ),
+            (json!({"name": "t"}), "missing field `on_update`"),
+            (json!({"on_update": "default"}), "missing field `name`"),
+            (json!(7), "expected a column name or an object"),
+            (json!(null), "expected a column name or an object"),
+        ] {
+            let error = serde_json::from_value::<PostgresExtraColumn>(invalid.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{invalid}: {error}");
+        }
+    }
+
+    #[test]
+    fn extra_columns_reject_invalid_names() {
+        for (name, expected) in [("", "non-empty"), ("  ", "non-empty"), ("a\0b", "NUL")] {
+            for column in [json!(name), json!({"name": name, "on_update": "default"})] {
+                let error = serde_json::from_value::<PostgresExtraColumn>(column)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(expected), "{name:?}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn extra_column_policies_are_rejected_in_cdc_mode() {
+        let mut config = writer_config(json!([
+            "batch_label",
+            {"name": "updated_at", "on_update": "default"}
+        ]));
+        config.mode = PostgresWriteMode::Cdc;
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.contains("updated_at") && error.contains("CDC mode"),
+            "{error}"
+        );
+
+        // CDC mode still accepts columns set by `set_extra_columns`.
+        config.extra_columns.pop();
+        config.validate().unwrap();
     }
 
     fn postgres_cdc_config(tls: PostgresTlsConfig) -> PostgresCdcReaderConfig {

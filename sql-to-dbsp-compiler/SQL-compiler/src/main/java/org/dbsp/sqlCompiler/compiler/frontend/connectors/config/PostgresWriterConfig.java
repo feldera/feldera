@@ -8,13 +8,44 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import javax.annotation.Nullable;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
 /** Configuration for the Postgres output connector. */
 @SuppressWarnings("unused")
 public class PostgresWriterConfig implements IValidateConfig {
     private static final String DEFAULT_CDC_OP_COLUMN = "__feldera_op";
     private static final String DEFAULT_CDC_TS_COLUMN = "__feldera_ts";
+
+    private static final String EXTRA_COLUMNS = "extra_columns";
+    // The fields of an "extra_columns" entry that is an object.
+    private static final String EXTRA_COLUMN_NAME = "name";
+    private static final String EXTRA_COLUMN_ON_INSERT = "on_insert";
+    private static final String EXTRA_COLUMN_ON_UPDATE = "on_update";
+    private static final Set<String> EXTRA_COLUMN_FIELDS =
+            Set.of(EXTRA_COLUMN_NAME, EXTRA_COLUMN_ON_INSERT, EXTRA_COLUMN_ON_UPDATE);
+    /** The only policy that "on_insert" and "on_update" accept. */
+    private static final String EXTRA_COLUMN_POLICY_DEFAULT = "default";
+
+    private static final String INVALID_CONFIGURATION = "Invalid configuration";
+    private static final String EXTRA_COLUMN_NOT_NAME_OR_OBJECT =
+            "Expected a column name or an object such as {"
+            + quote(EXTRA_COLUMN_NAME) + ": \"updated_at\", "
+            + quote(EXTRA_COLUMN_ON_UPDATE) + ": " + quote(EXTRA_COLUMN_POLICY_DEFAULT) + "}";
+    private static final String EXTRA_COLUMN_EXPECTED_FIELDS =
+            "expected " + quote(EXTRA_COLUMN_NAME) + ", " + quote(EXTRA_COLUMN_ON_INSERT)
+            + ", or " + quote(EXTRA_COLUMN_ON_UPDATE);
+    private static final String EXTRA_COLUMN_NAME_NOT_STRING =
+            quote(EXTRA_COLUMN_NAME) + " must be a string that names a PostgreSQL column";
+    private static final String EXTRA_COLUMN_NAME_BLANK =
+            "A PostgreSQL column name cannot be empty or blank";
+    private static final String EXTRA_COLUMN_NAME_HAS_NUL =
+            "A PostgreSQL column name cannot contain a NUL character";
+    private static final String EXTRA_COLUMN_ON_UPDATE_MISSING =
+            quote(EXTRA_COLUMN_ON_UPDATE) + " is required in an object";
+    private static final String EXTRA_COLUMN_ON_UPDATE_IN_CDC =
+            quote(EXTRA_COLUMN_ON_UPDATE) + " is not supported in CDC mode";
 
     @JsonProperty("uri")
     public String uri = "";
@@ -62,8 +93,8 @@ public class PostgresWriterConfig implements IValidateConfig {
     public int threads = 1;
 
     @Nullable
-    @JsonProperty("extra_columns")
-    public List<String> extraColumns = null;
+    @JsonProperty(EXTRA_COLUMNS)
+    public List<JsonNode> extraColumns = null;
 
     @Override
     public boolean validate(ConfigReporter reporter) {
@@ -73,6 +104,8 @@ public class PostgresWriterConfig implements IValidateConfig {
                 "max_buffer_size_bytes", this.maxBufferSizeBytes);
         if (!ConfigQuantity.checkMinimum(reporter, bufferSize, 1,
                 "greater than 0, for example \"1Mi\""))
+            ok = false;
+        if (!validateExtraColumns(reporter))
             ok = false;
         switch (mode) {
             case Cdc -> {
@@ -119,5 +152,81 @@ public class PostgresWriterConfig implements IValidateConfig {
             ok = false;
         }
         return ok;
+    }
+
+    /** Reports the first invalid entry of "extra_columns".
+     * @return True if every entry is valid. */
+    private boolean validateExtraColumns(ConfigReporter reporter) {
+        if (extraColumns == null)
+            return true;
+        for (JsonNode column : extraColumns) {
+            String error = extraColumnError(column);
+            if (error != null) {
+                reporter.warnPath(EXTRA_COLUMNS, INVALID_CONFIGURATION, error);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Describes why an "extra_columns" entry is invalid.
+     * @return Null if the entry is valid. */
+    @Nullable
+    private String extraColumnError(JsonNode column) {
+        if (column.isTextual())
+            return extraColumnNameError(column.textValue());
+        if (!column.isObject())
+            return EXTRA_COLUMN_NOT_NAME_OR_OBJECT;
+
+        String unknownField = firstUnknownField(column);
+        if (unknownField != null)
+            return "Unknown field " + quote(unknownField) + "; " + EXTRA_COLUMN_EXPECTED_FIELDS;
+        if (!column.path(EXTRA_COLUMN_NAME).isTextual())
+            return EXTRA_COLUMN_NAME_NOT_STRING;
+        String nameError = extraColumnNameError(column.get(EXTRA_COLUMN_NAME).textValue());
+        if (nameError != null)
+            return nameError;
+        if (!column.has(EXTRA_COLUMN_ON_UPDATE))
+            return EXTRA_COLUMN_ON_UPDATE_MISSING;
+
+        for (String policyField : List.of(EXTRA_COLUMN_ON_INSERT, EXTRA_COLUMN_ON_UPDATE)) {
+            if (column.has(policyField) && !isDefaultPolicy(column.get(policyField)))
+                return quote(policyField) + " must be " + quote(EXTRA_COLUMN_POLICY_DEFAULT);
+        }
+        if (mode == PostgresWriteMode.Cdc)
+            return EXTRA_COLUMN_ON_UPDATE_IN_CDC;
+        return null;
+    }
+
+    /** Describes why PostgreSQL cannot accept {@code name} as a column name.
+     * @return Null if the name is valid. */
+    @Nullable
+    private static String extraColumnNameError(String name) {
+        if (name.isBlank())
+            return EXTRA_COLUMN_NAME_BLANK;
+        if (name.indexOf('\0') >= 0)
+            return EXTRA_COLUMN_NAME_HAS_NUL;
+        return null;
+    }
+
+    /** Finds a field of an "extra_columns" object that the connector does not define.
+     * @return Null if the connector defines every field. */
+    @Nullable
+    private static String firstUnknownField(JsonNode column) {
+        for (Iterator<String> fields = column.fieldNames(); fields.hasNext(); ) {
+            String field = fields.next();
+            if (!EXTRA_COLUMN_FIELDS.contains(field))
+                return field;
+        }
+        return null;
+    }
+
+    private static boolean isDefaultPolicy(JsonNode policy) {
+        return EXTRA_COLUMN_POLICY_DEFAULT.equals(policy.textValue());
+    }
+
+    /** Wraps a field name or value in double quotes for an error message. */
+    private static String quote(String text) {
+        return '"' + text + '"';
     }
 }

@@ -1362,6 +1362,50 @@ public class ConnectorTests extends BaseSQLTests {
     }
 
     @Test
+    public void postgresWriterExtraColumns() {
+        String connector = """
+                "transport": {
+                  "name": "postgres_output",
+                  "config": {
+                    "uri": "postgres://localhost/db",
+                    "table": "t",
+                    "mode": "%s",
+                    "extra_columns": ["batch_label", %s]
+                  }
+                }""";
+        viewConnectorTest(connector.formatted("materialized",
+                "{\"name\": \"updated_at\", \"on_update\": \"default\"}"));
+        viewConnectorTest(connector.formatted("materialized",
+                "{\"name\": \"updated_at\", \"on_insert\": \"default\", \"on_update\": \"default\"}"));
+        viewConnectorTest(connector.formatted("cdc", "\"loaded_by\""));
+        viewConnectorTest(connector.formatted("materialized", "\"  \""),
+                "column name cannot be empty or blank");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"\", \"on_update\": \"default\"}"),
+                "column name cannot be empty or blank");
+        viewConnectorTest(connector.formatted("materialized", "\"a\\u0000b\""),
+                "column name cannot contain a NUL character");
+        viewConnectorTest(connector.formatted("cdc",
+                        "{\"name\": \"updated_at\", \"on_update\": \"default\"}"),
+                "\"on_update\" is not supported in CDC mode");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"updated_at\", \"on_update\": \"write_time\"}"),
+                "\"on_update\" must be \"default\"");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"updated_at\", \"on_insert\": \"write_time\", \"on_update\": \"default\"}"),
+                "\"on_insert\" must be \"default\"");
+        viewConnectorTest(connector.formatted("materialized", "{\"name\": \"updated_at\"}"),
+                "\"on_update\" is required in an object");
+        viewConnectorTest(connector.formatted("materialized", "{\"on_update\": \"default\"}"),
+                "\"name\" must be a string");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"updated_at\", \"on_update\": \"default\", \"on_delete\": \"default\"}"),
+                "Unknown field \"on_delete\"");
+        viewConnectorTest(connector.formatted("materialized", "7"),
+                "Expected a column name or an object");
+    }
+
+    @Test
     public void postgresWriterZeroThreads() {
         viewConnectorTest("""
                 "transport": {
