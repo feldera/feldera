@@ -698,6 +698,40 @@ describe('SupportBundleViewerLayout without parts of the bundle', () => {
       expect(document.body.textContent).not.toContain(profileError)
     })
 
+    describe('version', () => {
+      const versions = { runtime_version: '0.300.0', platform_version: 'v0.301.0' }
+      const versionText = 'Runtime: 0.300.0 | Platform: v0.301.0'
+      // The `|` that separates the version from the notice.
+      const separator = () => page.getByText('|', { exact: true })
+
+      it('is separated from the notice', async () => {
+        render(SupportBundleViewerLayout, { ...baseProps(), globalMetrics: versions })
+        await expect.element(page.getByText(versionText, { exact: true })).toBeInTheDocument()
+        const version = page.getByText(versionText, { exact: true }).element()
+        const notice = page.getByText(/^This bundle has/).element()
+        // The header shows the version, then the separator, then the notice.
+        expect(version.nextElementSibling).toBe(separator().element())
+        expect(separator().element().nextElementSibling).toBe(notice)
+      })
+
+      it('has no separator without a notice', async () => {
+        render(SupportBundleViewerLayout, {
+          ...baseProps(),
+          globalMetrics: versions,
+          profile: someProfile,
+          sourceFiles: [program]
+        })
+        await expect.element(page.getByText(versionText, { exact: true })).toBeInTheDocument()
+        expect(noticeCount()).toBe(0)
+        await expect.element(separator()).not.toBeInTheDocument()
+      })
+
+      it('is unknown when the bundle has no versions', async () => {
+        render(SupportBundleViewerLayout, { ...baseProps(), globalMetrics: someGlobalMetrics })
+        await expect.element(page.getByText('Unknown version', { exact: true })).toBeInTheDocument()
+      })
+    })
+
     it('is not shown when the bundle has a profile and code', async () => {
       render(SupportBundleViewerLayout, {
         ...baseProps(),

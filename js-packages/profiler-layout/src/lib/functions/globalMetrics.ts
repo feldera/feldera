@@ -251,3 +251,18 @@ export function buildGlobalMetrics(metrics: GlobalMetrics | undefined): GlobalMe
   }
   return entries
 }
+
+/** Formats the runtime and platform versions of the pipeline for the graph panel header. A bundle
+ *  has either both versions or neither, so the result is "Unknown version" if one is missing.
+ *
+ * @param metrics The `global_metrics` object from `stats.json`, or `undefined` when the bundle
+ *                has no statistics.
+ */
+export function formatVersions(metrics: GlobalMetrics | undefined): string {
+  const runtime = metrics?.runtime_version
+  const platform = metrics?.platform_version
+  if (typeof runtime !== 'string' || typeof platform !== 'string') {
+    return 'Unknown version'
+  }
+  return `Runtime: ${runtime} | Platform: ${platform}`
+}

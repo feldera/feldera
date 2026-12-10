@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import openapi from '../../../../../openapi.json'
-import { buildGlobalMetrics, type GlobalMetrics } from './globalMetrics.js'
+import { buildGlobalMetrics, formatVersions, type GlobalMetrics } from './globalMetrics.js'
 
 /** The formatted value of one field, or `undefined` when the tile skips the field. */
 function format(key: string, raw: unknown): string | undefined {
@@ -228,5 +228,23 @@ describe('buildGlobalMetrics', () => {
         ).not.toThrow()
       }
     }
+  })
+})
+
+describe('formatVersions', () => {
+  it('shows the runtime and platform versions', () => {
+    expect(formatVersions({ runtime_version: '0.300.0', platform_version: 'v0.301.0' })).toBe(
+      'Runtime: 0.300.0 | Platform: v0.301.0'
+    )
+  })
+
+  it.each([
+    ['no statistics', undefined],
+    ['no versions', { state: 'Running' }],
+    ['only the runtime version', { runtime_version: '0.300.0' }],
+    ['only the platform version', { platform_version: 'v0.301.0' }],
+    ['a version that is not a string', { runtime_version: 300, platform_version: null }]
+  ])('shows an unknown version for a bundle with %s', (_, metrics) => {
+    expect(formatVersions(metrics)).toBe('Unknown version')
   })
 })
