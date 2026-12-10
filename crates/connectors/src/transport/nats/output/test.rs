@@ -542,6 +542,72 @@ fn test_nats_output_max_message_size_override() -> anyhow::Result<()> {
 /// records flow through the encoder and the endpoint to the stream bound to
 /// the subject, and every message carries a `Nats-Msg-Id` header the
 /// connector derived from the payload without knowing its format.
+/// A publish that the server does not acknowledge makes the sink unhealthy
+/// while it retries, with no error, and healthy again once the server
+/// answers.
+#[test]
+fn test_nats_output_retry_reports_health() -> anyhow::Result<()> {
+    use anyhow::Error as AnyError;
+    use feldera_adapterlib::{metrics::ConnectorMetrics, transport::OutputEndpointCallbacks};
+    use feldera_types::adapter_stats::{ConnectorHealth, ConnectorHealthStatus};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Recorder {
+        health: Mutex<Vec<ConnectorHealth>>,
+        errors: Mutex<Vec<String>>,
+    }
+    impl OutputEndpointCallbacks for Recorder {
+        fn error(&self, _fatal: bool, error: AnyError, _tag: Option<&'static str>) {
+            self.errors.lock().unwrap().push(format!("{error:#}"));
+        }
+        fn update_connector_health(&self, health: ConnectorHealth) {
+            self.health.lock().unwrap().push(health);
+        }
+        fn set_custom_metrics(&self, _metrics: Arc<dyn ConnectorMetrics>) {}
+    }
+    let unhealthy =
+        |health: &ConnectorHealth| matches!(health.status, ConnectorHealthStatus::Unhealthy);
+
+    init_test_logger();
+    let rt = tokio::runtime::Runtime::new()?;
+    let (guard, addr) = input_util::start_nats_and_get_address()?;
+    rt.block_on(input_util::create_stream(&addr, "str", "sub"))?;
+    let config = config_from_value(json!({
+        "connection_config": {"server_url": addr},
+        "subject": "sub",
+        "publish_timeout": "1s",
+    }));
+    let mut endpoint = NatsOutputEndpoint::new(config, CancellationToken::new(), Arc::default())?;
+    let recorder = Arc::new(Recorder::default());
+    endpoint.connect(recorder.clone())?;
+
+    // The publish waits for an acknowledgment that a frozen server does not
+    // send.
+    guard.freeze()?;
+    let publisher = std::thread::spawn(move || {
+        endpoint.batch_start(0, OutputBatchType::Delta)?;
+        endpoint.push_buffer(br#"{"insert":{"id":1}}"#)?;
+        endpoint.batch_end()
+    });
+    feldera_adapterlib::test::wait(
+        || recorder.health.lock().unwrap().iter().any(unhealthy),
+        30_000,
+    )
+    .map_err(|()| anyhow::anyhow!("the sink did not report unhealthy while it retried"))?;
+    guard.thaw()?;
+    publisher.join().unwrap()?;
+
+    let health = recorder.health.lock().unwrap().clone();
+    assert!(
+        health.last().is_some_and(|last| !unhealthy(last)),
+        "the sink is not healthy again: {health:?}"
+    );
+    let errors = recorder.errors.lock().unwrap().clone();
+    assert!(errors.is_empty(), "a retry reported an error: {errors:?}");
+    Ok(())
+}
+
 #[engine_test(services(Nats))]
 pub fn output_pipeline_end_to_end(engine: &dyn PipelineTestEngine) {
     check_output_pipeline_end_to_end(engine).unwrap();

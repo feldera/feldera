@@ -13,7 +13,10 @@ use feldera_adapterlib::test::{
     ConnectorTestEngine, InputOptions, MockInputConsumer, TestCollection, Updates,
     default_timeout_ms, wait,
 };
-use feldera_types::program_schema::{ColumnType, Field, Relation};
+use feldera_types::{
+    adapter_stats::{ConnectorHealth, ConnectorHealthStatus},
+    program_schema::{ColumnType, Field, Relation},
+};
 use serde_json::{Value as JsonValue, json};
 use std::{
     collections::BTreeMap,
@@ -116,13 +119,15 @@ pub(crate) enum NatsMockAction {
         timeout: Duration,
         needle: &'static str,
     },
-    /// Wait until `error_count` reaches at least `count`.
-    WaitForErrorCountAtLeast {
+    /// Wait until the connector has reported unhealthy at least `count` times,
+    /// which it does each time it retries.
+    WaitForUnhealthyAtLeast {
         count: usize,
         timeout: Duration,
     },
-    /// Assert that no additional endpoint errors are reported for `duration`.
-    AssertNoErrorCountIncrease {
+    /// Assert that the connector does not report unhealthy again for
+    /// `duration`, that is, that it does not retry.
+    AssertNoUnhealthyIncrease {
         duration: Duration,
     },
 
@@ -175,8 +180,8 @@ pub(crate) enum NatsMockAction {
     /// Gate replay's stream validation while direct-server publication runs.
     HoldStreamInfo,
     ReleaseStreamInfo,
-    /// Observe retry errors without sending Queue (which interrupts replay).
-    WaitForReplayErrorCountAtLeast {
+    /// Observe replay retries without sending Queue (which interrupts replay).
+    WaitForReplayUnhealthyAtLeast {
         count: usize,
         timeout: Duration,
     },
@@ -216,9 +221,16 @@ pub(crate) enum NatsMockAction {
     DropStreamInfoReplies(usize),
     /// Assert that the endpoint has not reported a fatal error.
     AssertNoFatalError,
+    /// Assert that the connector reported no error, fatal or not, and that it
+    /// is healthy now: a retry loses no data, so it is not an error.
+    AssertRecoveredWithoutErrors,
 }
 
 /// Internal state held by the test runner.
+fn is_unhealthy(health: &ConnectorHealth) -> bool {
+    matches!(health.status, ConnectorHealthStatus::Unhealthy)
+}
+
 struct NatsMockRunner<'a> {
     engine: &'a dyn ConnectorTestEngine,
     nats_guard: Option<util::ProcessKillGuard>,
@@ -285,6 +297,18 @@ impl<'a> NatsMockRunner<'a> {
         } else {
             panic!("CreatePipeline must be called before this action");
         }
+    }
+
+    /// How many times the connector has reported unhealthy.
+    fn unhealthy_count(&self) -> usize {
+        self.mock_input_consumer.as_ref().map_or(0, |consumer| {
+            consumer
+                .state()
+                .health
+                .iter()
+                .filter(|h| is_unhealthy(h))
+                .count()
+        })
     }
 
     fn mock_input_consumer(&self) -> &MockInputConsumer {
@@ -686,32 +710,32 @@ impl<'a> NatsMockRunner<'a> {
                 );
             }
 
-            NatsMockAction::WaitForErrorCountAtLeast { count, timeout } => {
+            NatsMockAction::WaitForUnhealthyAtLeast { count, timeout } => {
                 let timeout_ms = timeout.as_millis();
                 let endpoint = self.endpoint();
                 let count = *count;
                 wait(
                     || {
                         endpoint.queue(false);
-                        self.error_count.load(Ordering::Acquire) >= count
+                        self.unhealthy_count() >= count
                     },
                     timeout_ms as u64,
                 )
                 .map_err(|()| {
                     anyhow::anyhow!(
-                        "Timed out after {timeout_ms}ms waiting for endpoint error count >= {count}; got {}",
-                        self.error_count.load(Ordering::Acquire)
+                        "Timed out after {timeout_ms}ms waiting for >= {count} unhealthy reports; got {}",
+                        self.unhealthy_count()
                     )
                 })?;
             }
 
-            NatsMockAction::AssertNoErrorCountIncrease { duration } => {
-                let start = self.error_count.load(Ordering::Acquire);
+            NatsMockAction::AssertNoUnhealthyIncrease { duration } => {
+                let start = self.unhealthy_count();
                 sleep(*duration);
-                let end = self.error_count.load(Ordering::Acquire);
+                let end = self.unhealthy_count();
                 assert_eq!(
                     start, end,
-                    "Expected no additional endpoint errors during {:?}, but count increased from {start} to {end}",
+                    "Expected no more unhealthy reports during {:?}, but the count increased from {start} to {end}",
                     duration
                 );
             }
@@ -887,12 +911,12 @@ impl<'a> NatsMockRunner<'a> {
                     .expect("StartProxy must be called first")
                     .release_stream_info();
             }
-            NatsMockAction::WaitForReplayErrorCountAtLeast { count, timeout } => {
+            NatsMockAction::WaitForReplayUnhealthyAtLeast { count, timeout } => {
                 wait(
-                    || self.error_count.load(Ordering::Acquire) >= *count,
+                    || self.unhealthy_count() >= *count,
                     timeout.as_millis() as u64,
                 )
-                .map_err(|()| anyhow::anyhow!("no replay retry error within {timeout:?}"))?;
+                .map_err(|()| anyhow::anyhow!("no replay retry within {timeout:?}"))?;
             }
 
             NatsMockAction::FreezeServer => self.nats_guard().freeze()?,
@@ -1028,6 +1052,29 @@ impl<'a> NatsMockRunner<'a> {
                     .as_ref()
                     .expect("StartProxy must be called before this action")
                     .drop_stream_info_replies(*n);
+            }
+
+            NatsMockAction::AssertRecoveredWithoutErrors => {
+                assert_eq!(
+                    self.error_count.load(Ordering::Acquire),
+                    0,
+                    "a retry reported an error: {:?}",
+                    self.mock_input_consumer().state().endpoint_error
+                );
+                let consumer = self.mock_input_consumer();
+                let healthy_again = || {
+                    let health = &consumer.state().health;
+                    health.iter().any(is_unhealthy)
+                        && health.last().is_some_and(|last| !is_unhealthy(last))
+                };
+                // The connector reports healthy after the replay finishes,
+                // which can be a moment after its records arrive.
+                if wait(healthy_again, default_timeout_ms()).is_err() {
+                    panic!(
+                        "the connector is not healthy again after a retry: {:?}",
+                        consumer.state().health
+                    );
+                }
             }
 
             NatsMockAction::AssertNoFatalError => {
@@ -1200,7 +1247,7 @@ pub fn resume_after_server_becomes_available(engine: &dyn ConnectorTestEngine) {
             WaitForRecords(1),
             AssertRecordCount(1),
             KillServer,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 1,
                 timeout: Duration::from_secs(8),
             },
@@ -1211,6 +1258,7 @@ pub fn resume_after_server_becomes_available(engine: &dyn ConnectorTestEngine) {
             Publish(5),
             WaitForRecordsNoFatal(5),
             AssertRecordCount(5),
+            AssertRecoveredWithoutErrors,
             DisconnectAllowNonFatal,
         ],
     )
@@ -1233,16 +1281,16 @@ pub fn pause_during_retry_loop(engine: &dyn ConnectorTestEngine) {
             Extend,
             WaitForRecords(1),
             KillServer,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 1,
                 timeout: Duration::from_secs(8),
             },
             Pause,
-            AssertNoErrorCountIncrease {
+            AssertNoUnhealthyIncrease {
                 duration: Duration::from_secs(6),
             },
             Extend,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 2,
                 timeout: Duration::from_secs(8),
             },
@@ -1278,7 +1326,7 @@ pub fn retry_loop_when_server_unavailable(engine: &dyn ConnectorTestEngine) {
             KillServer,
             // Stall detection and the health check take a few seconds, then
             // the first retry waits the default 5s plus up to 25% jitter.
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 2,
                 timeout: Duration::from_secs(15),
             },
@@ -1404,7 +1452,7 @@ pub fn inactivity_timeout_config_is_honored(engine: &dyn ConnectorTestEngine) {
             Extend,
             WaitForRecords(1),
             KillServer,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 1,
                 timeout: Duration::from_secs(6),
             },
@@ -1452,7 +1500,7 @@ pub fn connection_refused_enters_retry_loop(engine: &dyn ConnectorTestEngine) {
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 1,
                 timeout: Duration::from_secs(8),
             },
@@ -1502,7 +1550,7 @@ pub fn startup_connection_refused_retries_repeatedly(engine: &dyn ConnectorTestE
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 2,
                 timeout: Duration::from_secs(8),
             },
@@ -1580,7 +1628,7 @@ pub fn stream_not_found_enters_retry_loop(engine: &dyn ConnectorTestEngine) {
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 1,
                 timeout: Duration::from_secs(8),
             },
@@ -1675,7 +1723,7 @@ pub fn connection_timeout(engine: &dyn ConnectorTestEngine) {
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 1,
                 timeout: Duration::from_secs(10),
             },
@@ -1728,7 +1776,7 @@ pub fn pause_interrupts_inflight_retry_attempt(engine: &dyn ConnectorTestEngine)
             Extend,
             Sleep(Duration::from_millis(150)),
             Pause,
-            AssertNoErrorCountIncrease {
+            AssertNoUnhealthyIncrease {
                 duration: Duration::from_secs(3),
             },
             DisconnectAllowNonFatal,
@@ -1778,7 +1826,7 @@ pub fn retry_interval_config_is_honored(engine: &dyn ConnectorTestEngine) {
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 3,
                 timeout: Duration::from_secs(4),
             },
@@ -1805,11 +1853,11 @@ pub fn retry_backs_off_exponentially(engine: &dyn ConnectorTestEngine) {
             StartNats,
             CreatePipeline,
             Extend,
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 3,
                 timeout: Duration::from_secs(6),
             },
-            AssertNoErrorCountIncrease {
+            AssertNoUnhealthyIncrease {
                 duration: Duration::from_millis(1500),
             },
             Pause,
@@ -2207,7 +2255,7 @@ pub fn replay_stream_deleted_retries_and_recovers(engine: &dyn ConnectorTestEngi
                 start: 1,
                 end: 5_001,
             },
-            WaitForReplayErrorCountAtLeast {
+            WaitForReplayUnhealthyAtLeast {
                 count: 1,
                 timeout: stall_timeout(),
             },
@@ -2246,7 +2294,7 @@ pub fn replay_server_killed_retries_non_fatal(engine: &dyn ConnectorTestEngine) 
                 start: 1,
                 end: 5_001,
             },
-            WaitForReplayErrorCountAtLeast {
+            WaitForReplayUnhealthyAtLeast {
                 count: 1,
                 timeout: stall_timeout(),
             },
@@ -2256,6 +2304,7 @@ pub fn replay_server_killed_retries_non_fatal(engine: &dyn ConnectorTestEngine) 
             Publish(5_000),
             ReleaseStreamInfo,
             WaitForReplayedRecordsNoFatal(5_000),
+            AssertRecoveredWithoutErrors,
             DisconnectAllowNonFatal,
         ],
     )
@@ -2289,6 +2338,7 @@ pub fn replay_retry_sends_each_message_once(engine: &dyn ConnectorTestEngine) {
             // Let a replay that sends messages twice send all of them.
             Sleep(Duration::from_secs(1)),
             AssertRecordCount(5_000),
+            AssertRecoveredWithoutErrors,
             DisconnectAllowNonFatal,
         ],
     )
