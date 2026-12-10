@@ -64,7 +64,7 @@ def start_staged(pipeline, staged_version: int, expected: PipelineStatus):
     assert pipeline.staged_program() is None
     # A compilation at start would change this timestamp.
     assert pipeline.program_status_since() == datetime.fromisoformat(
-        staged["program_status_since"]
+        staged["program_status_since"].replace("Z", "+00:00")
     )
 
 
