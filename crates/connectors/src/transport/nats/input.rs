@@ -54,6 +54,7 @@ use feldera_adapterlib::metrics::ConnectorMetrics;
 use feldera_adapterlib::transport::{InputCommandReceiver, Resume, Watermark};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::{
+    adapter_stats::ConnectorHealth,
     config::FtModel,
     program_schema::Relation,
     secret_redaction::SecretRedactor,
@@ -441,6 +442,7 @@ impl NatsReader {
                 Some("nats-input"),
             )
         };
+        let mut retry_health = RetryHealth::new(&*consumer, &metrics, &endpoint.redactor);
         let mut state = ReaderLifecycleState::Paused;
         let mut canceller: Option<Canceller> = None;
         // Deletes detached by `cancel_and_join` (e.g. on `Pause`): the worker
@@ -549,7 +551,7 @@ impl NatsReader {
                     Ok(()) => {
                         consumer.replayed(progress.buffer_size, progress.hasher.finish());
                         next_sequence.store(last_message_sequence + 1, Ordering::Release);
-                        metrics.set_retry_state(RetryState::Healthy);
+                        retry_health.healthy();
                         break;
                     }
                     Err(ConnectorError::Retryable(error)) => {
@@ -568,14 +570,10 @@ impl NatsReader {
                             return Ok(());
                         }
                         let retry_delay = retry_policy.delay(replay_failures);
-                        metrics.set_retry_state(RetryState::Retrying);
                         metrics.retry_attempt(replay_failures);
-                        report_error(
-                            false,
-                            anyhow!(
-                                "NATS replay entered ERROR state (failure #{replay_failures}), retrying in {retry_delay:?}: {error:#}"
-                            ),
-                        );
+                        retry_health.retrying(anyhow!(
+                            "NATS replay failed (failure #{replay_failures}), retrying in {retry_delay:?}: {error:#}"
+                        ));
                         // Wait out the backoff, but notice a Disconnect
                         // during it instead of only checking once up front:
                         // the wait can now reach retry_max_interval
@@ -662,8 +660,7 @@ impl NatsReader {
                                                 state = ReaderLifecycleState::ErrorRetrying;
                                                 let retry_delay = retry_policy.delay(retry_count);
                                                 next_retry_at = Some(tokio::time::Instant::now() + retry_delay);
-                                                metrics.set_retry_state(RetryState::Retrying);
-                                                report_error(false, anyhow!("NATS input entered ERROR state, will retry in {retry_delay:?}: {error:#}"));
+                                                retry_health.retrying(anyhow!("NATS input failed, will retry in {retry_delay:?}: {error:#}"));
                                             }
                                         }
                                         ConnectorError::Fatal(error) => {
@@ -691,8 +688,7 @@ impl NatsReader {
                                         state = ReaderLifecycleState::ErrorRetrying;
                                         let retry_delay = retry_policy.delay(retry_count);
                                         next_retry_at = Some(tokio::time::Instant::now() + retry_delay);
-                                        metrics.set_retry_state(RetryState::Retrying);
-                                        report_error(false, anyhow!("NATS reader task exited unexpectedly without reporting an error, will retry in {retry_delay:?}"));
+                                        retry_health.retrying(anyhow!("NATS reader task exited unexpectedly without reporting an error, will retry in {retry_delay:?}"));
                                     }
                                 }
                             }
@@ -759,7 +755,7 @@ impl NatsReader {
                                     // flush or a passed health check) resets
                                     // it instead.
                                     next_retry_at = None;
-                                    metrics.set_retry_state(RetryState::Healthy);
+                                    retry_health.healthy();
                                 }
                                 Err(ConnectorError::Retryable(error)) => {
                                     let failed_attempt = retry_count;
@@ -774,10 +770,7 @@ impl NatsReader {
                                         );
                                     } else {
                                         let retry_delay = retry_policy.delay(retry_count);
-                                        report_error(
-                                            false,
-                                            anyhow!("NATS input retry #{failed_attempt} failed, next attempt in {retry_delay:?}: {}", error.root_cause()),
-                                        );
+                                        retry_health.retrying(anyhow!("NATS input retry #{failed_attempt} failed, next attempt in {retry_delay:?}: {}", error.root_cause()));
                                         next_retry_at = Some(tokio::time::Instant::now() + retry_delay);
                                     }
                                 }
@@ -864,7 +857,7 @@ impl NatsReader {
                     state = ReaderLifecycleState::Paused;
                     retry_count = 0;
                     next_retry_at = None;
-                    metrics.set_retry_state(RetryState::Healthy);
+                    retry_health.healthy();
                 }
                 InputReaderCommand::Extend => {
                     info!("Extend from {:?}", next_sequence.load(Ordering::Acquire));
@@ -894,7 +887,7 @@ impl NatsReader {
                             // progress are what clear the breaker's memory.
                             canceller = Some(new_canceller);
                             next_retry_at = None;
-                            metrics.set_retry_state(RetryState::Healthy);
+                            retry_health.healthy();
                         }
                         Err(ConnectorError::Retryable(error)) => {
                             retry_count += 1;
@@ -915,13 +908,9 @@ impl NatsReader {
                                 state = ReaderLifecycleState::ErrorRetrying;
                                 let retry_delay = retry_policy.delay(retry_count);
                                 next_retry_at = Some(tokio::time::Instant::now() + retry_delay);
-                                metrics.set_retry_state(RetryState::Retrying);
-                                report_error(
-                                    false,
-                                    anyhow!(
-                                        "NATS input entered ERROR state, will retry in {retry_delay:?}: {error:#}"
-                                    ),
-                                );
+                                retry_health.retrying(anyhow!(
+                                    "NATS input failed, will retry in {retry_delay:?}: {error:#}"
+                                ));
                             }
                         }
                         Err(ConnectorError::Fatal(error)) => {
@@ -940,7 +929,7 @@ impl NatsReader {
                 InputReaderCommand::Disconnect => {
                     state = ReaderLifecycleState::Stopped;
                     next_retry_at = None;
-                    metrics.set_retry_state(RetryState::Healthy);
+                    retry_health.healthy();
                 }
             }
         };
@@ -1278,6 +1267,53 @@ async fn check_inactivity_health(
     }
 
     Ok(())
+}
+
+/// Reports the retries of the input connector, through its health and the
+/// `retry_state` metric.
+///
+/// A problem that the connector retries loses no data, so it is not an error:
+/// the connector is unhealthy until it recovers.
+struct RetryHealth<'a> {
+    consumer: &'a dyn InputConsumer,
+    metrics: &'a NatsInputMetrics,
+    redactor: &'a SecretRedactor,
+    /// Whether the last health report was unhealthy.
+    unhealthy: bool,
+}
+
+impl<'a> RetryHealth<'a> {
+    fn new(
+        consumer: &'a dyn InputConsumer,
+        metrics: &'a NatsInputMetrics,
+        redactor: &'a SecretRedactor,
+    ) -> Self {
+        Self {
+            consumer,
+            metrics,
+            redactor,
+            unhealthy: false,
+        }
+    }
+
+    /// The connector retries after `problem`.
+    fn retrying(&mut self, problem: AnyError) {
+        self.metrics.set_retry_state(RetryState::Retrying);
+        self.unhealthy = true;
+        self.consumer
+            .update_connector_health(ConnectorHealth::unhealthy(
+                &self.redactor.redact(&format!("{problem:#}")),
+            ));
+    }
+
+    /// The connector reads normally again.
+    fn healthy(&mut self) {
+        self.metrics.set_retry_state(RetryState::Healthy);
+        if std::mem::take(&mut self.unhealthy) {
+            self.consumer
+                .update_connector_health(ConnectorHealth::healthy());
+        }
+    }
 }
 
 /// What a replay has sent to the circuit so far.

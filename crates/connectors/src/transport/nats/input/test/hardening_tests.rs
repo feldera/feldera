@@ -183,14 +183,14 @@ pub fn retry_max_attempts_counts_one_outage_at_a_time(engine: &dyn ConnectorTest
             WaitForRecords(1),
             // One failed inactivity health check: the probe and its fallback.
             DropStreamInfoReplies(2),
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 1,
                 timeout: Duration::from_secs(20),
             },
             // Recover, then stay healthy for several retry intervals.
             Sleep(Duration::from_secs(5)),
             DropStreamInfoReplies(2),
-            WaitForErrorCountAtLeast {
+            WaitForUnhealthyAtLeast {
                 count: 2,
                 timeout: Duration::from_secs(20),
             },

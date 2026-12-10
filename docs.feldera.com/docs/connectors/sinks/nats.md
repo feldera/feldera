@@ -71,8 +71,10 @@ published as two messages:
 A publish the server does not acknowledge within `publish_timeout`, or
 that fails with a transient error (a lost connection, a server-side timeout),
 is retried with exponential backoff until it is acknowledged or the pipeline
-stops. The retry is safe because of the message id described below: a copy
-the server did store is dropped as a duplicate.
+stops. While it retries, the connector reports itself unhealthy, and it
+reports itself healthy again once the server answers. The retry is safe
+because of the message id described below: a copy the server did store is
+dropped as a duplicate.
 
 A publish the server rejects outright (the stream was deleted, or the
 message violates a stream constraint) is not retried: the connector reports

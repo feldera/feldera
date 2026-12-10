@@ -80,7 +80,8 @@ fn new_redacts_invalid_inactivity_timeout() {
     );
 }
 
-/// Loopback port 1 refuses the connection, so runtime URL redaction needs no server.
+/// Loopback port 1 refuses the connection, so runtime URL redaction needs no
+/// server.  The connector retries, so the check is on its health description.
 #[test]
 fn runtime_connect_error_redacts_server_url() {
     use crate::transport::nats::NatsInputEndpoint;
@@ -139,22 +140,32 @@ fn runtime_connect_error_redacts_server_url() {
             )
             .unwrap();
         reader.request(InputReaderCommand::Extend);
-        wait(|| consumer.state().endpoint_error.is_some(), 30_000)
+        // The connector retries, so it reports the failure in its health.
+        let description = || {
+            consumer
+                .state()
+                .health
+                .iter()
+                .find_map(|health| health.description.clone())
+        };
+        wait(|| description().is_some(), 30_000)
             .expect("NATS did not report the connection failure");
-        consumer.get_error().unwrap()
+        description().unwrap()
     };
-    let expected = connect_error("nats://127.0.0.1:1");
-    assert!(
-        expected.contains("NATS initialization failed"),
-        "{expected}"
-    );
-    assert!(expected.contains(reference), "{expected}");
-    assert!(!expected.contains("127.0.0.1"), "{expected}");
     for url in [
+        "nats://127.0.0.1:1",
         "nats://svc:private-password@127.0.0.1:1",
         "nats://svc:private-password@127.0.0.1:1?token=private-query-token",
     ] {
-        assert_eq!(connect_error(url), expected);
+        let description = connect_error(url);
+        assert!(
+            description.contains("NATS initialization failed"),
+            "{description}"
+        );
+        assert!(description.contains(reference), "{description}");
+        for secret in ["127.0.0.1", "private-password", "private-query-token"] {
+            assert!(!description.contains(secret), "{description}");
+        }
     }
 }
 

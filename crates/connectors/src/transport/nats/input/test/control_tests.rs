@@ -17,7 +17,9 @@ use crate::{
 use anyhow::Result as AnyResult;
 use csv::ReaderBuilder as CsvReaderBuilder;
 use feldera_adapterlib::test::{Updates, wait};
-use feldera_types::{memory_pressure::MemoryPressure, program_schema::Relation};
+use feldera_types::{
+    adapter_stats::ConnectorHealthStatus, memory_pressure::MemoryPressure, program_schema::Relation,
+};
 use futures::StreamExt as _;
 use serde_json::{Value as JsonValue, json};
 use std::{
@@ -694,6 +696,8 @@ impl<'a> NatsControllerRunner<'a> {
                     .map(|s| (s + 15) * 1000)
                     .unwrap_or(30_000);
 
+                // A retry loses no data, so the connector reports it as
+                // unhealthy, not as an error.
                 let result = wait(
                     || {
                         got_error.load(Ordering::Acquire)
@@ -702,17 +706,20 @@ impl<'a> NatsControllerRunner<'a> {
                                 .input_status()
                                 .get(&0)
                                 .unwrap()
-                                .metrics
-                                .num_transport_errors
-                                .load(Ordering::Acquire)
-                                > 0
+                                .health
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|health| {
+                                    matches!(health.status, ConnectorHealthStatus::Unhealthy)
+                                })
                     },
                     timeout_ms,
                 );
 
                 if result.is_err() {
                     eprintln!(
-                        "FAIL: Expected a startup error within {timeout_ms}ms, but no error was reported."
+                        "FAIL: Expected the connector to report unhealthy within {timeout_ms}ms, but it did not."
                     );
                     std::process::abort();
                 }

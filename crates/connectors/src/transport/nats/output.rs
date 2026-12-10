@@ -31,6 +31,7 @@ use async_nats::{HeaderMap, HeaderName, HeaderValue};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, Step};
 use feldera_storage::tokio::TOKIO;
+use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::duration::ConfigDuration;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::nats as cfg;
@@ -116,6 +117,33 @@ struct NatsOutputConnection {
     max_message_size: usize,
 }
 
+/// Reports the health of the publishes: unhealthy while a publish is retried,
+/// and healthy again when the server answers.
+#[derive(Default)]
+struct PublishHealth {
+    /// `None` before `connect`.
+    callbacks: Option<Arc<dyn OutputEndpointCallbacks>>,
+    /// Whether the last health report was unhealthy.
+    unhealthy: bool,
+}
+
+impl PublishHealth {
+    fn retrying(&mut self, description: &str) {
+        self.unhealthy = true;
+        if let Some(callbacks) = &self.callbacks {
+            callbacks.update_connector_health(ConnectorHealth::unhealthy(description));
+        }
+    }
+
+    fn answered(&mut self) {
+        if std::mem::take(&mut self.unhealthy)
+            && let Some(callbacks) = &self.callbacks
+        {
+            callbacks.update_connector_health(ConnectorHealth::healthy());
+        }
+    }
+}
+
 /// Whether a failed publish attempt is worth repeating.
 enum PublishFailure {
     /// The server did not answer in time, or the answer was lost: the message
@@ -156,6 +184,7 @@ impl NatsOutputConnection {
 
     /// Publishes `payload` and waits for the server's acknowledgment,
     /// retrying transient failures until acknowledged or `shutdown` fires.
+    #[allow(clippy::too_many_arguments)]
     fn publish(
         &self,
         config: &cfg::NatsOutputConfig,
@@ -164,6 +193,7 @@ impl NatsOutputConnection {
         message_id: Option<&str>,
         shutdown: &CancellationToken,
         redactor: &SecretRedactor,
+        health: &mut PublishHealth,
     ) -> AnyResult<()> {
         let subject = &config.subject;
         let publish_timeout = config.publish_timeout().into();
@@ -205,6 +235,7 @@ impl NatsOutputConnection {
                 };
                 let failure = match tokio::time::timeout(publish_timeout, outcome).await {
                     Ok(Ok(ack)) => {
+                        health.answered();
                         if ack.duplicate {
                             debug!("NATS publish to '{}' was deduplicated by the server", display_subject);
                         } else {
@@ -213,6 +244,9 @@ impl NatsOutputConnection {
                         return Ok(());
                     }
                     Ok(Err(PublishFailure::Permanent(error))) => {
+                        // The server is reachable.  The controller reports
+                        // the rejection as an error.
+                        health.answered();
                         return Err(error.context(format!(
                             "NATS server rejected the publish to subject '{subject}'"
                         )));
@@ -222,10 +256,12 @@ impl NatsOutputConnection {
                 };
                 attempt += 1;
                 if attempt % 100 == 1 {
-                    warn!(
+                    let description = format!(
                         "Attempts to publish to NATS subject '{}' are failing (attempt {attempt}: {}); will keep retrying",
                         display_subject, ConnectorDiagnostic::from_anyhow(failure, redactor)
                     );
+                    warn!("{description}");
+                    health.retrying(&description);
                 }
                 tokio::time::sleep(delay).await;
                 delay = std::cmp::min(delay * 2, Duration::from_secs(1));
@@ -246,6 +282,7 @@ pub struct NatsOutputEndpoint {
     /// `ControllerInner::shutdown_token`, which ends a wait on an
     /// unacknowledged publish.
     shutdown: CancellationToken,
+    health: PublishHealth,
 }
 
 impl NatsOutputEndpoint {
@@ -269,6 +306,7 @@ impl NatsOutputEndpoint {
             connection: None,
             message_ids,
             shutdown,
+            health: PublishHealth::default(),
         })
     }
 
@@ -314,6 +352,7 @@ impl NatsOutputEndpoint {
             message_id,
             &self.shutdown,
             &self.redactor,
+            &mut self.health,
         )
     }
 }
@@ -347,7 +386,8 @@ fn header_block_bytes(headers: &HeaderMap, with_message_id: bool) -> usize {
 }
 
 impl OutputEndpoint for NatsOutputEndpoint {
-    fn connect(&mut self, _callbacks: Arc<dyn OutputEndpointCallbacks>) -> AnyResult<()> {
+    fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> AnyResult<()> {
+        self.health.callbacks = Some(callbacks);
         let _guard = self.span();
         let connection_config = self.config.connection_config.clone();
         let subject = self.config.subject.clone();
