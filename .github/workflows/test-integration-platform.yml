@@ -180,6 +180,63 @@ jobs:
             docker volume rm -f "$v" || true
           done
 
+  # A separate job, so it runs beside oss-platform-tests and not before it.
+  packaged-demos:
+    if: ${{ !contains(vars.CI_SKIP_JOBS, 'oss-platform-tests') }}
+    name: Packaged Demos (OSS Docker Image)
+    permissions:
+      contents: read
+      packages: read
+    runs-on: [gke-runners-amd64]
+
+    env:
+      OIDC_TEST_ISSUER: ${{ vars.OIDC_TEST_ISSUER }}
+      OIDC_TEST_CLIENT_ID: ${{ vars.OIDC_TEST_CLIENT_ID }}
+      OIDC_TEST_CLIENT_SECRET: ${{ secrets.OIDC_TEST_CLIENT_SECRET }}
+      OIDC_TEST_USERNAME: ${{ secrets.OIDC_TEST_USERNAME }}
+      OIDC_TEST_PASSWORD: ${{ secrets.OIDC_TEST_PASSWORD }}
+      FELDERA_TLS_INSECURE: true
+      FELDERA_HOST: https://pipeline-manager:8080
+
+    container:
+      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
+    services:
+      pipeline-manager:
+        image: ${{ vars.FELDERA_IMAGE_NAME }}:${{ inputs.image_tag || format('sha-{0}', github.sha) }}
+        env:
+          AUTH_PROVIDER: ${{ vars.OIDC_TEST_ISSUER && 'generic-oidc' || 'none' }}
+          FELDERA_AUTH_CLIENT_ID: ${{ vars.OIDC_TEST_CLIENT_ID }}
+          FELDERA_AUTH_ISSUER: ${{ vars.OIDC_TEST_ISSUER }}
+          RUST_LOG: info
+          RUST_BACKTRACE: 1
+          FELDERA_ENABLE_HTTPS: true
+          # "testing" makes the manager create its own TLS certificate.
+          FELDERA_UNSTABLE_FEATURES: "testing"
+          CARGO_BUILD_JOBS: ${{ vars.CI_RUNNER_CORES || 20 }}
+        options: >-
+          --health-cmd "curl --insecure --fail --request GET --url https://localhost:8080/healthz || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Check OIDC configuration and connectivity
+        if: vars.OIDC_TEST_ISSUER != '' && vars.OIDC_TEST_CLIENT_ID != ''
+        run: |
+          ISSUER_URL="${{ vars.OIDC_TEST_ISSUER }}"
+          curl -f -s "${ISSUER_URL%/}/.well-known/openid-configuration" > /dev/null
+
+      - name: Validate and run packaged demos
+        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        run: |
+          (cd crates/pipeline-manager/demos && uv run validate-preamble.py sql/*.sql)
+          uv run crates/pipeline-manager/demos/run.py --api-url https://pipeline-manager:8080
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python
+
   oss-platform-tests:
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'oss-platform-tests') }}
     name: Platform Integration Tests (OSS Docker Image)
@@ -248,14 +305,6 @@ jobs:
           ISSUER_URL="${ISSUER_URL%/}" # Strip trailing slash
           curl -f -s "${ISSUER_URL}/.well-known/openid-configuration" > /dev/null
           echo "OIDC discovery endpoint is accessible"
-
-      - name: Validate and run packaged demos
-        if: ${{ vars.CI_DRY_RUN != 'true' }}
-        run: |
-          (cd crates/pipeline-manager/demos && uv run validate-preamble.py sql/*.sql)
-          uv run crates/pipeline-manager/demos/run.py --api-url https://pipeline-manager:8080
-        env:
-          PYTHONPATH: ${{ github.workspace }}/python
 
       # feldera-ci has no OAuth secret; the Unity Catalog deletion-vector
       # test authenticates through Databricks workload identity federation
@@ -359,6 +408,21 @@ jobs:
   cancel-if-manager-https-rbac-failed:
     name: Cancel if HTTPS, RBAC and OIDC Trust Tests Failed
     needs: [manager-https-rbac]
+    if: failure()
+    runs-on: ubuntu-latest-amd64
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel workflow
+        run: |
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
+
+  cancel-if-packaged-demos-failed:
+    name: Cancel if Packaged Demos Failed
+    needs: [packaged-demos]
     if: failure()
     runs-on: ubuntu-latest-amd64
     permissions:

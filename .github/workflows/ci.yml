@@ -37,6 +37,11 @@ jobs:
     uses: ./.github/workflows/build-java.yml
     secrets: inherit
 
+  invoke-tests-rust-doc:
+    name: Rust Doc Tests
+    uses: ./.github/workflows/test-rust-doc.yml
+    secrets: inherit
+
   invoke-build-docs:
     name: Build Docs
     uses: ./.github/workflows/build-docs.yml
@@ -163,6 +168,21 @@ jobs:
   cancel-if-build-java-failed:
     name: Cancel if Java Build Failed
     needs: [invoke-build-java]
+    if: failure()
+    runs-on: ubuntu-latest-amd64
+    permissions:
+      actions: write
+    steps:
+      - name: Cancel workflow
+        run: |
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/cancel"
+
+  cancel-if-tests-rust-doc-failed:
+    name: Cancel if Rust Doc Tests Failed
+    needs: [invoke-tests-rust-doc]
     if: failure()
     runs-on: ubuntu-latest-amd64
     permissions:
@@ -334,6 +354,7 @@ jobs:
     needs:
       - invoke-build-rust
       - invoke-build-java
+      - invoke-tests-rust-doc
       - invoke-build-docs
       - invoke-tests-web-console-unit
       - invoke-tests-web-console-e2e
