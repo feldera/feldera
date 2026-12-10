@@ -113,6 +113,11 @@ update, so it skips the update and reports an error. The connector also does
 not apply `TRUNCATE`: it reports an error, and the Feldera input table keeps
 the rows.
 
+While the source table makes no progress for 10 minutes, for example because
+a long-running transaction on the source delays the initial copy, or while etl
+retries a table after an error, the connector reports itself unhealthy with
+the cause. It reports itself healthy again when the table moves.
+
 ### Inherited tables
 
 PostgreSQL table inheritance spreads one logical table over a parent and its
