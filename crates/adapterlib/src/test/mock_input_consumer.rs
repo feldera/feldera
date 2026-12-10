@@ -28,6 +28,9 @@ pub struct MockInputConsumerState {
     /// The last error received from the endpoint since the last `reset`.
     pub endpoint_error: Option<AnyError>,
 
+    /// Each health update from the endpoint since the last `reset`, in order.
+    pub health: Vec<ConnectorHealth>,
+
     /// Callback to invoke on transport error.
     ///
     /// Panics on error if `None`.
@@ -81,6 +84,7 @@ impl MockInputConsumerState {
             n_extended: 0,
             max_batch_size: usize::MAX,
             endpoint_error: None,
+            health: Vec::new(),
             error_cb: None,
             transaction_in_progress: false,
             transaction_on_all_hosts: false,
@@ -99,6 +103,7 @@ impl MockInputConsumerState {
         self.eoi = false;
         self.n_extended = 0;
         self.endpoint_error = None;
+        self.health.clear();
         self.transaction_in_progress = false;
         self.transaction_on_all_hosts = false;
         // `custom_metrics` and `input_share` are not reset: the endpoint sets
@@ -231,7 +236,9 @@ impl InputConsumer for MockInputConsumer {
         state.transaction_on_all_hosts = false;
     }
 
-    fn update_connector_health(&self, _health: ConnectorHealth) {}
+    fn update_connector_health(&self, health: ConnectorHealth) {
+        self.state().health.push(health);
+    }
 
     fn open_transaction(&self) -> Option<Option<i64>> {
         self.state().open_transaction

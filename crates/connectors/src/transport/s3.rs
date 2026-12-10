@@ -4,8 +4,9 @@ use crate::{
     InputBuffer, InputConsumer, InputReader, Parser, TransportInputEndpoint, format::StreamSplitter,
 };
 use anyhow::anyhow;
-use anyhow::{Result as AnyResult, bail};
+use anyhow::{Error as AnyError, Result as AnyResult, bail};
 use async_channel::{Receiver, SendError, Sender, bounded, unbounded};
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::{get_object::GetObjectOutput, list_objects_v2::ListObjectsV2Error};
 use chrono::{DateTime, Utc};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
@@ -15,6 +16,7 @@ use feldera_adapterlib::{
     transport::{Resume, Watermark, parse_resume_info},
 };
 use feldera_storage::tokio::TOKIO;
+use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::s3::S3InputConfig;
 use feldera_types::{config::FtModel, program_schema::Relation};
@@ -26,7 +28,10 @@ use std::time::Duration;
 use std::{
     collections::{BTreeMap, VecDeque},
     hash::Hasher,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
 };
 use tokio::sync::Mutex;
@@ -40,6 +45,51 @@ fn retry_backoff(retries: u32) -> Duration {
     // 2^8 * 100 ms is already more than `MAX`, so a larger shift changes
     // nothing, and the cap keeps the shift from overflowing.
     Duration::from_millis(100 << retries.min(16)).min(MAX)
+}
+
+/// Whether a failed object listing can succeed if it is tried again.
+///
+/// The SDK already retried throttling, server errors, and connection failures
+/// a few times, so these errors come here only during a longer outage.  A
+/// client error, such as a missing bucket, wrong credentials, or a wrong
+/// region, comes back on each try, except for the few that pass with time.
+fn listing_error_is_transient(error: &AnyError) -> bool {
+    let Some(error) = error.downcast_ref::<SdkError<ListObjectsV2Error>>() else {
+        // Nothing shows that the error is permanent.
+        return true;
+    };
+    match error {
+        SdkError::ConstructionFailure(_) => false,
+        SdkError::ServiceError(context) => {
+            let status = context.raw().status().as_u16();
+            status >= 500
+                || matches!(status, 408 | 429)
+                || matches!(
+                    context.err().code(),
+                    Some("RequestTimeout" | "ExpiredToken" | "RequestTimeTooSkewed")
+                )
+        }
+        // Timeouts, connection failures, and responses that could not be read.
+        _ => true,
+    }
+}
+
+/// A one-line description of a failed object listing, such as
+/// `HTTP 403 AccessDenied: Access Denied` for an error that the store
+/// returned, or the chain of causes for any other error.
+fn listing_error_message(error: &AnyError) -> String {
+    if let Some(SdkError::ServiceError(context)) =
+        error.downcast_ref::<SdkError<ListObjectsV2Error>>()
+    {
+        let status = context.raw().status().as_u16();
+        let service_error = context.err();
+        match (service_error.code(), service_error.message()) {
+            (Some(code), Some(message)) => return format!("HTTP {status} {code}: {message}"),
+            (Some(code), None) => return format!("HTTP {status} {code}"),
+            _ => return format!("HTTP {status}: {error:#}"),
+        }
+    }
+    format!("{error:#}")
 }
 
 /// Number of object paths in the queue.
@@ -473,54 +523,84 @@ impl S3InputReader {
 
         let partially_processed_keys_clone = partially_processed_keys.clone();
 
+        // Set when the listing fails for good.  The connector then reports a
+        // fatal error and not end of input, because it did not read every
+        // object.
+        let listing_failed = Arc::new(AtomicBool::new(false));
+        let listing_failed_clone = listing_failed.clone();
+
         // This task fetches object list and sends it to the channel created above.
         tokio::spawn(async move {
-            let mut start_after = partially_processed_keys_clone.start_after().await;
+            let initial_start_after = partially_processed_keys_clone.start_after().await;
+            let mut start_after = initial_start_after.clone();
             let mut continuation_token = None;
+            // The last key that the listing sent to the readers.
+            let mut last_listed: Option<String> = None;
+            let mut retries = 0;
             loop {
-                let (objects_to_fetch, next_token): (Vec<String>, Option<String>) =
-                    if let Some(prefix) = &config_clone.prefix {
-                        let result = client_clone
-                            .get_object_keys(
-                                &config_clone.bucket_name,
-                                prefix,
-                                start_after.take(),
-                                continuation_token.take(),
-                            )
-                            .await;
-                        match result {
-                            Ok(ret) => ret,
-                            Err(e) => {
-                                error!(
-                                    "{}",
-                                    list_redactor.redact(&format!(
-                                        "Could not fetch object keys (Error: {e:?})."
-                                    ))
-                                );
-                                match e.downcast_ref::<ListObjectsV2Error>() {
-                                    // We consider a missing bucket a fatal error
-                                    Some(ListObjectsV2Error::NoSuchBucket(_)) => consumer_clone
-                                        .report_diagnostic(
-                                            true,
-                                            ConnectorDiagnostic::from_anyhow(e, &list_redactor),
-                                            None,
-                                        ),
-                                    _ => consumer_clone.report_diagnostic(
-                                        false,
-                                        ConnectorDiagnostic::from_anyhow(
-                                            anyhow!("error retrieving object list: {e:?}"),
-                                            &list_redactor,
-                                        ),
-                                        None,
-                                    ),
-                                }
-                                break;
+                let (objects_to_fetch, next_token): (Vec<String>, Option<String>) = if let Some(
+                    prefix,
+                ) =
+                    &config_clone.prefix
+                {
+                    let result = client_clone
+                        .get_object_keys(
+                            &config_clone.bucket_name,
+                            prefix,
+                            start_after.clone(),
+                            continuation_token.clone(),
+                        )
+                        .await;
+                    match result {
+                        Ok(ret) => {
+                            if retries > 0 {
+                                retries = 0;
+                                consumer_clone.update_connector_health(ConnectorHealth::healthy());
                             }
+                            start_after = None;
+                            ret
                         }
-                    } else {
-                        // We checked that either key or prefix is set.
-                        (vec![config_clone.key.as_ref().unwrap().clone()], None)
-                    };
+                        Err(e) => {
+                            let message = list_redactor
+                                .redact(&listing_error_message(&e))
+                                .into_owned();
+                            error!("Could not fetch object keys: {message}");
+                            if listing_error_is_transient(&e) && retries < config_clone.max_retries
+                            {
+                                // Resume after the last key listed, not with the
+                                // continuation token, which the store can reject
+                                // when it is old.  Keys come in order, so no object
+                                // is lost or listed twice.
+                                continuation_token = None;
+                                start_after = last_listed.clone().or(initial_start_after.clone());
+                                consumer_clone.update_connector_health(ConnectorHealth::unhealthy(
+                                    &format!(
+                                        "error retrieving object list: {message}; retrying ({}/{})",
+                                        retries + 1,
+                                        config_clone.max_retries
+                                    ),
+                                ));
+                                tokio::time::sleep(retry_backoff(retries)).await;
+                                retries += 1;
+                                continue;
+                            }
+                            listing_failed_clone.store(true, Ordering::Release);
+                            // `message` is already redacted.
+                            consumer_clone.report_diagnostic(
+                                true,
+                                ConnectorDiagnostic::from_anyhow(
+                                    anyhow!("error retrieving object list: {message}"),
+                                    &list_redactor,
+                                ),
+                                None,
+                            );
+                            break;
+                        }
+                    }
+                } else {
+                    // We checked that either key or prefix is set.
+                    (vec![config_clone.key.as_ref().unwrap().clone()], None)
+                };
                 continuation_token = next_token;
                 for key in objects_to_fetch {
                     // Assign sequential index to the key. The key can already be in
@@ -528,6 +608,7 @@ impl S3InputReader {
                     // is returned.
                     let key_index = partially_processed_keys_clone.get_or_add_key(&key).await;
                     tx.send(key_index).await?;
+                    last_listed = Some(key);
                 }
                 if continuation_token.is_none() {
                     break;
@@ -846,9 +927,11 @@ impl S3InputReader {
         let consumer_clone = consumer.clone();
         tokio::task::spawn(async move {
             _ = join_all(join_handles).await;
-            // All reader threads terminated means that we either reached the end of input or
-            // the connector is terminating.
-            if *status_receiver.borrow() != PipelineState::Terminated {
+            // All reader threads terminated means that we either reached the end of input, the
+            // listing failed, or the connector is terminating.
+            if !listing_failed.load(Ordering::Acquire)
+                && *status_receiver.borrow() != PipelineState::Terminated
+            {
                 consumer_clone.eoi();
             }
         });
@@ -1015,11 +1098,13 @@ pub mod test {
         InputConsumer, InputReader,
         preprocess::PassthroughPreprocessorFactory,
         test::{engine_test, parser, published_schema, run_async_on},
-        transport::s3::{MockS3Client, S3InputReader},
+        transport::s3::{Metadata, MockS3Client, PartiallyProcessedKey, S3InputReader},
     };
     use anyhow::anyhow;
     use arrow::{array::AsArray, datatypes::Int64Type};
     use aws_sdk_s3::{
+        config::http::HttpResponse,
+        error::{ErrorMetadata, SdkError},
         operation::{
             get_object::{GetObjectError, GetObjectOutput},
             list_objects_v2::ListObjectsV2Error,
@@ -1032,12 +1117,12 @@ pub mod test {
         preprocess::{PreprocessorFactory, PreprocessorWatchdog},
         test::{
             ConnectorTestEngine, ErrorCallback, InputOptions, MockInputConsumer, MockInputParser,
-            TestCollection, Updates, wait_for_rows_within,
+            TestCollection, Updates, wait, wait_for_rows_within,
         },
         transport::{Resume, Watermark},
     };
     use feldera_types::{
-        adapter_stats::ConnectorHealth,
+        adapter_stats::{ConnectorHealth, ConnectorHealthStatus},
         config::{FtModel, InputEndpointConfig, TransportConfig},
         coordination::Completion,
         preprocess::PreprocessorConfig,
@@ -1047,7 +1132,10 @@ pub mod test {
     use mockall::predicate::eq;
     use std::{
         collections::BTreeMap,
-        sync::{Arc, OnceLock},
+        sync::{
+            Arc, OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        },
         time::Duration,
     };
 
@@ -1140,6 +1228,19 @@ pub mod test {
         preprocess: bool,
         redactor: Arc<SecretRedactor>,
     ) -> Setup {
+        setup_resuming(engine, config, mock, on_error, preprocess, redactor, None)
+    }
+
+    /// Like [`setup`], but the reader resumes from the checkpoint `resume`.
+    fn setup_resuming(
+        engine: &dyn ConnectorTestEngine,
+        config: &str,
+        mock: MockS3Client,
+        on_error: ErrorCallback,
+        preprocess: bool,
+        redactor: Arc<SecretRedactor>,
+        resume: Option<Metadata>,
+    ) -> Setup {
         let config: InputEndpointConfig = serde_json::from_str(config).unwrap();
         let TransportConfig::S3Input(transport) = config.connector_config.transport.clone() else {
             panic!("the configuration is not of an S3 input");
@@ -1176,7 +1277,7 @@ pub mod test {
             Box::new(consumer.clone()),
             endpoint_parser,
             Arc::new(mock),
-            None,
+            resume,
             redactor,
         ));
         Setup {
@@ -1511,6 +1612,107 @@ pub mod test {
         assert_eq!(updates.zset().unwrap(), rows(0..1000).zset().unwrap());
     }
 
+    /// An error that the SDK reports for a listing that the store answered with HTTP `status`.
+    fn service_error(status: u16, error: ListObjectsV2Error) -> anyhow::Error {
+        SdkError::<ListObjectsV2Error>::service_error(
+            error,
+            HttpResponse::new(status.try_into().unwrap(), SdkBody::empty()),
+        )
+        .into()
+    }
+
+    /// A listing error with only an error code, as S3 reports most of them.
+    fn coded(code: &str) -> ListObjectsV2Error {
+        ListObjectsV2Error::generic(ErrorMetadata::builder().code(code).build())
+    }
+
+    #[test]
+    fn listing_error_classification() {
+        // Only `cargo test` builds this case, so a module import would be unused elsewhere.
+        use crate::transport::s3::listing_error_is_transient;
+
+        let no_such_bucket =
+            || ListObjectsV2Error::NoSuchBucket(NoSuchBucketBuilder::default().build());
+        for (error, transient) in [
+            (service_error(404, no_such_bucket()), false),
+            (service_error(403, coded("AccessDenied")), false),
+            (service_error(301, coded("PermanentRedirect")), false),
+            (service_error(400, coded("InvalidArgument")), false),
+            (service_error(400, coded("RequestTimeout")), true),
+            (service_error(400, coded("ExpiredToken")), true),
+            (service_error(403, coded("RequestTimeTooSkewed")), true),
+            (service_error(408, coded("RequestTimeout")), true),
+            (service_error(429, coded("TooManyRequests")), true),
+            (service_error(500, coded("InternalError")), true),
+            (service_error(503, coded("SlowDown")), true),
+            (
+                SdkError::<ListObjectsV2Error>::construction_failure("bad endpoint").into(),
+                false,
+            ),
+            (
+                SdkError::<ListObjectsV2Error>::timeout_error("timed out").into(),
+                true,
+            ),
+            (anyhow!("not from the SDK"), true),
+        ] {
+            assert_eq!(listing_error_is_transient(&error), transient, "{error:?}");
+        }
+    }
+
+    /// Checks that a listing that fails with `error` is a fatal error at once, with no retry,
+    /// and that the error names `name`.
+    fn check_permanent_listing_error(
+        engine: &dyn ConnectorTestEngine,
+        error: fn() -> anyhow::Error,
+        name: &str,
+    ) {
+        let mut mock = MockS3Client::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        mock.expect_get_object_keys()
+            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
+            .returning({
+                let calls = calls.clone();
+                move |_, _, _, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Err(error())
+                }
+            });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let setup = setup(
+            engine,
+            &one_retry_config(),
+            mock,
+            // The receiver may be gone when the reader reports during teardown.
+            Box::new(move |fatal, error| {
+                let _ = sender.send((fatal, format!("{error}")));
+            }),
+            false,
+            Arc::default(),
+        );
+        setup.reader.extend();
+        let (fatal, message) = receiver
+            .recv_timeout(ERROR_TIMEOUT)
+            .expect("the connector reports no error for a failed listing");
+        assert!(fatal, "the listing error is not fatal: {message}");
+        assert!(message.contains(name), "{message}");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "the listing was retried");
+    }
+
+    /// A missing bucket is a fatal error at once.
+    #[engine_test]
+    pub fn list_object_read_error(engine: &dyn ConnectorTestEngine) {
+        check_permanent_listing_error(
+            engine,
+            || {
+                service_error(
+                    404,
+                    ListObjectsV2Error::NoSuchBucket(NoSuchBucketBuilder::default().build()),
+                )
+            },
+            "NoSuchBucket",
+        );
+    }
+
     /// A missing bucket is fatal and the listing error uses its endpoint reference.
     #[engine_test]
     pub fn list_failure_redacts_endpoint_bucket(engine: &dyn ConnectorTestEngine) {
@@ -1523,20 +1725,10 @@ pub mod test {
             .with(eq(bucket), eq(""), eq(&None), eq(&None))
             .return_once(|bucket, _, _, _| {
                 let error = NoSuchBucketBuilder::default().message(bucket).build();
-                Err(ListObjectsV2Error::NoSuchBucket(error).into())
+                Err(service_error(404, ListObjectsV2Error::NoSuchBucket(error)))
             });
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let setup = setup(
-            engine,
-            MULTI_KEY_CONFIG,
-            mock,
-            // The receiver may be gone when the reader reports during teardown.
-            Box::new(move |fatal, error| {
-                let _ = sender.send((fatal, format!("{error}")));
-            }),
-            false,
-            redactor,
-        );
+        let (on_error, receiver) = error_channel();
+        let setup = setup(engine, MULTI_KEY_CONFIG, mock, on_error, false, redactor);
         setup.reader.extend();
         let (fatal, message) = receiver
             .recv_timeout(ERROR_TIMEOUT)
@@ -1545,6 +1737,47 @@ pub mod test {
         assert!(message.contains("NoSuchBucket"), "{message}");
         assert!(message.contains(reference), "{message}");
         assert!(!message.contains(bucket), "{message}");
+    }
+
+    /// The health description of a listing that is retried uses the endpoint reference too.
+    #[engine_test]
+    pub fn list_retry_redacts_endpoint_bucket(engine: &dyn ConnectorTestEngine) {
+        let bucket = "test-bucket";
+        let reference = "${secret:kubernetes:s3/bucket}";
+        let redactor = Arc::new(SecretRedactor::new());
+        redactor.register(reference, bucket);
+        let mut mock = MockS3Client::default();
+        let mut sequence = mockall::Sequence::new();
+        mock.expect_get_object_keys()
+            .with(eq(bucket), eq(""), eq(&None), eq(&None))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|bucket, _, _, _| {
+                let metadata = ErrorMetadata::builder()
+                    .code("SlowDown")
+                    .message(format!("slow down on {bucket}"))
+                    .build();
+                Err(service_error(503, ListObjectsV2Error::generic(metadata)))
+            });
+        mock.expect_get_object_keys()
+            .with(eq(bucket), eq(""), eq(&None), eq(&None))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, _, _, _| Ok((vec![], None)));
+        let (on_error, receiver) = error_channel();
+        let setup = setup(engine, &one_retry_config(), mock, on_error, false, redactor);
+        setup.reader.extend();
+        wait(
+            || setup.consumer.state().eoi,
+            ERROR_TIMEOUT.as_millis() as u64,
+        )
+        .expect("the connector does not finish the listing");
+        assert_eq!(receiver.try_recv().ok(), None);
+        let health = setup.consumer.state().health.clone();
+        let description = health[0].description.as_deref().unwrap_or_default();
+        assert!(description.contains("SlowDown"), "{description}");
+        assert!(description.contains(reference), "{description}");
+        assert!(!description.contains(bucket), "{description}");
     }
 
     #[test]
@@ -1583,6 +1816,312 @@ pub mod test {
             .returning(|_, _, _, _| Ok(object("1\n2\n")));
         // The first retry waits 100 ms, far less than the time that `check` gives the rows.
         check(engine, MULTI_KEY_CONFIG, mock, 1..3);
+    }
+
+    /// A listing that the store refuses is a fatal error at once.
+    #[engine_test]
+    pub fn list_object_access_denied(engine: &dyn ConnectorTestEngine) {
+        check_permanent_listing_error(
+            engine,
+            || service_error(403, coded("AccessDenied")),
+            "AccessDenied",
+        );
+    }
+
+    /// [`MULTI_KEY_CONFIG`] that retries `max_retries` times.
+    fn retry_config(max_retries: u32) -> String {
+        let config = MULTI_KEY_CONFIG.replace(
+            r#""prefix": """#,
+            &format!(r#""prefix": "", "max_retries": {max_retries}"#),
+        );
+        assert_ne!(config, MULTI_KEY_CONFIG);
+        config
+    }
+
+    /// [`MULTI_KEY_CONFIG`] that retries once, so that the cases that retry run fast.
+    fn one_retry_config() -> String {
+        retry_config(1)
+    }
+
+    /// An error that a retry can fix.
+    fn timeout() -> anyhow::Error {
+        SdkError::<ListObjectsV2Error>::timeout_error("timed out").into()
+    }
+
+    /// An error callback that sends each error to the returned receiver, as `(fatal, message)`.
+    fn error_channel() -> (ErrorCallback, std::sync::mpsc::Receiver<(bool, String)>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        (
+            // The receiver may be gone when the reader reports during teardown.
+            Box::new(move |fatal, error| {
+                let _ = sender.send((fatal, format!("{error}")));
+            }),
+            receiver,
+        )
+    }
+
+    /// Whether `health` is unhealthy.
+    fn is_unhealthy(health: &ConnectorHealth) -> bool {
+        matches!(health.status, ConnectorHealthStatus::Unhealthy)
+    }
+
+    /// A listing that fails in the middle is retried after the last key that it listed, without
+    /// the continuation token, and every object arrives once, with no error.
+    #[engine_test]
+    pub fn list_object_retry(engine: &dyn ConnectorTestEngine) {
+        let mut mock = MockS3Client::default();
+        mock.expect_get_object_keys()
+            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
+            .return_once(|_, _, _, _| Ok((vec!["obj1".to_string()], Some("token".to_string()))));
+        mock.expect_get_object_keys()
+            .with(
+                eq("test-bucket"),
+                eq(""),
+                eq(&None),
+                eq(Some("token".to_string())),
+            )
+            .return_once(|_, _, _, _| Err(timeout()));
+        mock.expect_get_object_keys()
+            .with(
+                eq("test-bucket"),
+                eq(""),
+                eq(Some("obj1".to_string())),
+                eq(&None),
+            )
+            .return_once(|_, _, _, _| Ok((vec!["obj2".to_string()], None)));
+        mock.expect_get_object()
+            .with(eq("test-bucket"), eq("obj1"), eq(0), eq(&None))
+            .return_once(|_, _, _, _| Ok(object("1\n")));
+        mock.expect_get_object()
+            .with(eq("test-bucket"), eq("obj2"), eq(0), eq(&None))
+            .return_once(|_, _, _, _| Ok(object("2\n")));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let setup = setup(
+            engine,
+            &one_retry_config(),
+            mock,
+            Box::new(move |fatal, error| {
+                let _ = sender.send((fatal, format!("{error}")));
+            }),
+            false,
+            Arc::default(),
+        );
+        setup.reader.extend();
+        let updates = wait_for_rows_within(setup.collection.as_ref(), 2, ROWS_TIMEOUT_MS, || {
+            setup.reader.queue(false)
+        });
+        assert!(updates.weights().iter().all(|weight| *weight == 1));
+        assert_eq!(updates.zset().unwrap(), rows(1..3).zset().unwrap());
+        assert_eq!(receiver.try_recv().ok(), None);
+
+        // Unhealthy while it retries, with the readable error, then healthy again.
+        let health = setup.consumer.state().health.clone();
+        assert_eq!(health.len(), 2, "{health:?}");
+        assert!(is_unhealthy(&health[0]), "{health:?}");
+        let description = health[0].description.as_deref().unwrap_or_default();
+        assert!(
+            description.contains("request has timed out: timed out") && !description.contains('\n'),
+            "{description}"
+        );
+        assert!(!is_unhealthy(&health[1]), "{health:?}");
+    }
+
+    /// A successful page resets the retries, so each of two failures gets all of them.
+    #[engine_test]
+    pub fn list_object_retry_budget_resets(engine: &dyn ConnectorTestEngine) {
+        let mut mock = MockS3Client::default();
+        let mut sequence = mockall::Sequence::new();
+        mock.expect_get_object_keys()
+            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, _, _, _| Err(timeout()));
+        mock.expect_get_object_keys()
+            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, _, _, _| Ok((vec!["obj1".to_string()], Some("token".to_string()))));
+        mock.expect_get_object_keys()
+            .with(
+                eq("test-bucket"),
+                eq(""),
+                eq(&None),
+                eq(Some("token".to_string())),
+            )
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, _, _, _| Err(timeout()));
+        mock.expect_get_object_keys()
+            .with(
+                eq("test-bucket"),
+                eq(""),
+                eq(Some("obj1".to_string())),
+                eq(&None),
+            )
+            .times(1)
+            .in_sequence(&mut sequence)
+            .returning(|_, _, _, _| Ok((vec!["obj2".to_string()], None)));
+        mock.expect_get_object()
+            .with(eq("test-bucket"), eq("obj1"), eq(0), eq(&None))
+            .return_once(|_, _, _, _| Ok(object("1\n")));
+        mock.expect_get_object()
+            .with(eq("test-bucket"), eq("obj2"), eq(0), eq(&None))
+            .return_once(|_, _, _, _| Ok(object("2\n")));
+        let (on_error, receiver) = error_channel();
+        let setup = setup(
+            engine,
+            &one_retry_config(),
+            mock,
+            on_error,
+            false,
+            Arc::default(),
+        );
+        setup.reader.extend();
+        let updates = wait_for_rows_within(setup.collection.as_ref(), 2, ROWS_TIMEOUT_MS, || {
+            setup.reader.queue(false)
+        });
+        assert_eq!(updates.zset().unwrap(), rows(1..3).zset().unwrap());
+        assert_eq!(receiver.try_recv().ok(), None);
+    }
+
+    /// A permanent error on a retry is fatal at once, and the connector does not report end of
+    /// input.
+    #[engine_test]
+    pub fn list_object_transient_then_permanent(engine: &dyn ConnectorTestEngine) {
+        let mut mock = MockS3Client::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        mock.expect_get_object_keys()
+            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
+            .returning({
+                let calls = calls.clone();
+                move |_, _, _, _| match calls.fetch_add(1, Ordering::Relaxed) {
+                    0 => Err(timeout()),
+                    _ => Err(service_error(
+                        403,
+                        ListObjectsV2Error::generic(
+                            ErrorMetadata::builder()
+                                .code("AccessDenied")
+                                .message("Access Denied")
+                                .build(),
+                        ),
+                    )),
+                }
+            });
+        let (on_error, receiver) = error_channel();
+        let setup = setup(
+            engine,
+            &retry_config(3),
+            mock,
+            on_error,
+            false,
+            Arc::default(),
+        );
+        setup.reader.extend();
+        let (fatal, message) = receiver
+            .recv_timeout(ERROR_TIMEOUT)
+            .expect("the connector reports no error for a failed listing");
+        assert!(fatal, "the listing error is not fatal: {message}");
+        // One line, with the status and the code, and without the raw response.
+        assert_eq!(
+            message,
+            "error retrieving object list: HTTP 403 AccessDenied: Access Denied"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "the permanent error was retried"
+        );
+
+        // Give the connector time to report end of input, which it must not do.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!setup.consumer.state().eoi);
+    }
+
+    /// A connector that resumes from a checkpoint lists after the last object that it finished.
+    /// A retry before it lists any key starts there again, not from the beginning.
+    #[engine_test]
+    pub fn list_object_retry_after_resume(engine: &dyn ConnectorTestEngine) {
+        let mut mock = MockS3Client::default();
+        let mut sequence = mockall::Sequence::new();
+        for fail in [true, false] {
+            mock.expect_get_object_keys()
+                .with(
+                    eq("test-bucket"),
+                    eq(""),
+                    eq(Some("obj0".to_string())),
+                    eq(&None),
+                )
+                .times(1)
+                .in_sequence(&mut sequence)
+                .returning(move |_, _, _, _| {
+                    if fail {
+                        Err(timeout())
+                    } else {
+                        Ok((vec!["obj1".to_string()], None))
+                    }
+                });
+        }
+        mock.expect_get_object()
+            .with(eq("test-bucket"), eq("obj1"), eq(0), eq(&None))
+            .return_once(|_, _, _, _| Ok(object("1\n")));
+        let resume = Metadata {
+            partially_processed_keys: [(
+                0,
+                PartiallyProcessedKey {
+                    key: "obj0".to_string(),
+                    completed_offset: None,
+                },
+            )]
+            .into(),
+        };
+        let (on_error, receiver) = error_channel();
+        let setup = setup_resuming(
+            engine,
+            &one_retry_config(),
+            mock,
+            on_error,
+            false,
+            Arc::default(),
+            Some(resume),
+        );
+        setup.reader.extend();
+        let updates = wait_for_rows_within(setup.collection.as_ref(), 1, ROWS_TIMEOUT_MS, || {
+            setup.reader.queue(false)
+        });
+        assert_eq!(updates.zset().unwrap(), rows(1..2).zset().unwrap());
+        assert_eq!(receiver.try_recv().ok(), None);
+    }
+
+    /// A listing that still fails after its retries is a fatal error, and the connector does not
+    /// report end of input, because it did not read every object.
+    #[engine_test]
+    pub fn list_object_retries_exhausted(engine: &dyn ConnectorTestEngine) {
+        let mut mock = MockS3Client::default();
+        mock.expect_get_object_keys()
+            .with(eq("test-bucket"), eq(""), eq(&None), eq(&None))
+            .times(2)
+            .returning(|_, _, _, _| Err(anyhow!("connection reset")));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let setup = setup(
+            engine,
+            &one_retry_config(),
+            mock,
+            Box::new(move |fatal, error| {
+                let _ = sender.send((fatal, format!("{error}")));
+            }),
+            false,
+            Arc::default(),
+        );
+        setup.reader.extend();
+        let (fatal, error) = receiver
+            .recv_timeout(ERROR_TIMEOUT)
+            .expect("the connector reports no error for a failed listing");
+        assert!(fatal, "the listing error is not fatal: {error}");
+        assert!(error.contains("connection reset"), "{error}");
+
+        // Give the connector time to report end of input, as it did before the fix.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!setup.consumer.state().eoi);
     }
 
     /// An object that fails to read is skipped, and the next object still arrives.
