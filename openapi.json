@@ -16675,7 +16675,7 @@
           "max_retries": {
             "type": "integer",
             "format": "int32",
-            "description": "Retry `max_retries` times with exponential backoff.\nIf the object changes during a retry attempt, the remaining part of the object will not be processed.\nRecommended range: 3-10. Default: 5.",
+            "description": "Retry a failed object listing or object read `max_retries` times with exponential backoff.\nWhile a listing is retried, the connector reports itself as unhealthy.\nIf a listing still fails after the retries, the connector stops with a fatal error.\nA listing error that a retry cannot fix, such as a missing bucket or wrong credentials,\nstops the connector at once.\nIf the object changes during a retry attempt, the remaining part of the object will not be processed.\nRecommended range: 3-10. Default: 5.",
             "minimum": 0
           },
           "no_sign_request": {

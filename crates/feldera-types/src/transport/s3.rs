@@ -49,7 +49,11 @@ pub struct S3InputConfig {
     #[serde(default = "default_max_concurrent_fetches")]
     pub max_concurrent_fetches: u32,
 
-    /// Retry `max_retries` times with exponential backoff.
+    /// Retry a failed object listing or object read `max_retries` times with exponential backoff.
+    /// While a listing is retried, the connector reports itself as unhealthy.
+    /// If a listing still fails after the retries, the connector stops with a fatal error.
+    /// A listing error that a retry cannot fix, such as a missing bucket or wrong credentials,
+    /// stops the connector at once.
     /// If the object changes during a retry attempt, the remaining part of the object will not be processed.
     /// Recommended range: 3-10. Default: 5.
     #[serde(default = "default_max_retries")]
