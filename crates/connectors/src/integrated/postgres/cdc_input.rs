@@ -25,6 +25,7 @@ use etl::store::{
 use feldera_adapterlib::catalog::{DeCollectionStream, InputCollectionHandle};
 use feldera_adapterlib::format::ParseError;
 use feldera_adapterlib::transport::{Resume, Step, Watermark};
+use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
 use feldera_types::coordination::Completion;
 use feldera_types::format::json::JsonFlavor;
@@ -33,6 +34,7 @@ use feldera_types::transport::postgres::{
     PostgresCdcBatchConfig, PostgresCdcMemoryBackpressureConfig, PostgresCdcReaderConfig,
     PostgresTlsConfig,
 };
+use itertools::Itertools;
 use serde_json::{Value, json};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1216,6 +1218,27 @@ fn nothing_to_report(
     })
 }
 
+/// Describes the tables of the publication that etl retries after an error,
+/// or returns `None` if there are none.
+fn timed_retries(states: &BTreeMap<TableId, TableState>) -> Option<String> {
+    let mut tables = states
+        .iter()
+        .filter_map(|(table_id, state)| match state {
+            TableState::Errored {
+                reason,
+                retry_policy: TableRetryPolicy::TimedRetry { .. },
+                ..
+            } => Some(format!("table {table_id}: {reason}")),
+            _ => None,
+        })
+        .peekable();
+    tables.peek()?;
+    Some(format!(
+        "etl retries tables of the publication after an error: {}",
+        tables.join("; ")
+    ))
+}
+
 /// What a source table that has not moved in [`TABLE_STALL_REPORT`] means.
 #[derive(Debug, PartialEq)]
 enum StallVerdict {
@@ -1274,6 +1297,10 @@ impl TableErrorMonitor {
 
         let mut last_progress: Option<TableProgress> = None;
         let mut progress_seen_at = Instant::now();
+        // Why the source table waits, until it moves again.
+        let mut stall: Option<String> = None;
+        // The unhealthy description published last, if any.
+        let mut unhealthy: Option<String> = None;
 
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -1329,10 +1356,8 @@ impl TableErrorMonitor {
             {
                 last_progress = Some(progress);
                 progress_seen_at = Instant::now();
-                continue;
-            }
-
-            if progress_seen_at.elapsed() >= TABLE_STALL_REPORT {
+                stall = None;
+            } else if progress_seen_at.elapsed() >= TABLE_STALL_REPORT {
                 let state = target.and_then(|table_id| states.get(&table_id));
                 match stall_verdict(state) {
                     StallVerdict::NeverPickedUp => {
@@ -1340,21 +1365,32 @@ impl TableErrorMonitor {
                         return;
                     }
                     StallVerdict::WaitingOnSource => {
-                        warn!(
-                            "postgres_cdc {}: etl has been working on source table '{}' for {} \
-                             seconds without handing over rows; its replication state is {:?}. \
-                             etl is most likely waiting for PostgreSQL to create the copy slot, \
-                             which waits for every transaction that was running when the copy \
-                             started: check pg_stat_activity on the source for long-running \
-                             transactions",
-                            &self.endpoint_name,
-                            &self.source_table,
+                        let description = format!(
+                            "etl has been working on source table '{}' for {} seconds without \
+                             handing over rows; its replication state is {:?}. etl is most \
+                             likely waiting for PostgreSQL to create the copy slot, which waits \
+                             for every transaction that was running when the copy started: \
+                             check pg_stat_activity on the source for long-running transactions",
+                            self.source_table,
                             TABLE_STALL_REPORT.as_secs(),
                             state,
                         );
+                        warn!("postgres_cdc {}: {description}", &self.endpoint_name);
+                        stall = Some(description);
                         progress_seen_at = Instant::now();
                     }
                 }
+            }
+
+            // A wait or a retry loses no data, so the connector reports it in
+            // its health and not as an error.
+            let description = timed_retries(&states).or_else(|| stall.clone());
+            if description != unhealthy {
+                self.consumer.update_connector_health(match &description {
+                    Some(description) => ConnectorHealth::unhealthy(description),
+                    None => ConnectorHealth::healthy(),
+                });
+                unhealthy = description;
             }
         }
     }
@@ -4691,6 +4727,47 @@ pub mod tests {
             retry_policy,
             source_err: etl_error!(ErrorKind::DestinationError, "test fixture"),
         }
+    }
+
+    /// A table that etl retries on a timer makes the connector unhealthy, and
+    /// the description names it.  An error that does not clear on its own is
+    /// for the monitor to report as fatal, so it is not in the description.
+    #[test]
+    fn timed_retries_describe_only_the_tables_that_etl_retries() {
+        let timed = || {
+            errored(
+                "connection refused",
+                TableRetryPolicy::TimedRetry {
+                    next_retry: Utc::now(),
+                },
+            )
+        };
+        assert_eq!(timed_retries(&BTreeMap::new()), None);
+        assert_eq!(
+            timed_retries(&BTreeMap::from([
+                (TableId::new(1), TableState::DataSync),
+                (
+                    TableId::new(2),
+                    errored("schema change", TableRetryPolicy::ManualRetry)
+                ),
+            ])),
+            None
+        );
+        let description = timed_retries(&BTreeMap::from([
+            (TableId::new(1), timed()),
+            (
+                TableId::new(2),
+                errored("schema change", TableRetryPolicy::ManualRetry),
+            ),
+            (TableId::new(3), timed()),
+        ]))
+        .expect("etl retries two tables");
+        assert!(
+            description.contains("table 1: connection refused")
+                && description.contains("table 3: connection refused")
+                && !description.contains("schema change"),
+            "{description}"
+        );
     }
 
     #[test]
