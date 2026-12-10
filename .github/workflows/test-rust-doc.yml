@@ -1,0 +1,58 @@
+name: Rust Doc Tests
+
+on:
+  workflow_call:
+
+# Build scripts see GITHUB_TOKEN, so keep it read-only.
+permissions:
+  contents: read
+
+env:
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET }}
+  SCCACHE_GCS_RW_MODE: READ_WRITE
+  # sccache cannot cache incremental builds, and doc tests build in debug mode.
+  CARGO_INCREMENTAL: 0
+  CARGO_BUILD_JOBS: ${{ vars.CI_RUNNER_CORES || 20 }}
+
+jobs:
+  # Not in build-rust.yml, because Docker waits for every job there.
+  rust-doc-tests:
+    name: Rust Doc Tests
+    timeout-minutes: 60
+    runs-on: [gke-runners-amd64]
+    container:
+      image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Cache Cargo registry and index
+        uses: ./.github/actions/feldera-gcs-cache
+        with:
+          # CARGO_HOME is /home/ubuntu/.cargo in the image, but ~ is the runner's HOME.
+          path: |
+            /home/ubuntu/.cargo/registry/cache
+            /home/ubuntu/.cargo/registry/index
+            /home/ubuntu/.cargo/git/db
+            ~/.theseus/postgresql
+          key: test-rust-doc-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            test-rust-doc-cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      # Each doc test links a binary, so cap the threads (rust-lang/cargo#10702).
+      - name: Run Rust doc tests
+        env:
+          # postgresql_embedded calls the GitHub API, which rate-limits anonymous calls.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Don't build the webconsole for rust tests
+          WEBCONSOLE_BUILD_DIR="$(mktemp -d)"
+          export WEBCONSOLE_BUILD_DIR
+          touch "$WEBCONSOLE_BUILD_DIR/index.html"
+          cargo test --locked --doc --workspace -- --test-threads ${{ vars.CI_RUNNER_CORES || 20 }}
+
+      - name: Print sccache stats
+        if: always()
+        run: sccache --show-stats

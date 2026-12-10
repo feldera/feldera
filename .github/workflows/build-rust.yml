@@ -20,8 +20,7 @@ env:
   # Workload Identity (no secrets).
   SCCACHE_GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET }}
   SCCACHE_GCS_RW_MODE: READ_WRITE
-  # sccache cannot cache incremental rustc invocations; release already
-  # disables incremental, but doc tests run in debug mode.
+  # sccache cannot cache incremental rustc invocations.
   CARGO_INCREMENTAL: 0
   # Cap cargo parallelism at the k8s runner core budget so arm64 pods don't
   # OOM from too many parallel linkers. Override via the CI_RUNNER_CORES repo
@@ -77,23 +76,7 @@ jobs:
           restore-keys: |
             build-rust-cargo-${{ runner.os }}-${{ matrix.target }}-
 
-      # Doc tests invoke the linker per test; cap concurrency at the runner
-      # core budget so arm64 pods don't OOM. See rust-lang/cargo#10702.
-      - name: Run Rust doc tests
-        if: matrix.arch == 'x86_64'
-        env:
-          # postgresql_embedded's build script lists the releases of
-          # theseus-rs/postgresql-binaries through the GitHub API. Anonymous
-          # calls share the runners' egress address and its 60-per-hour limit,
-          # which fails the build with "403 rate limit exceeded";
-          # postgresql_archive sends this token when it is set. The token is
-          # scoped to the steps that compile, so no other step or job sees it.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # Don't build the webconsole again for rust tests
-          export WEBCONSOLE_BUILD_DIR="$(mktemp -d)"
-          touch $WEBCONSOLE_BUILD_DIR/index.html
-          cargo test --locked --doc --workspace -- --test-threads ${{ vars.CI_RUNNER_CORES || 20 }}
+      # Doc tests run in test-rust-doc.yml.
 
       # sccache's GCS backend has no configurable timeout, so a stalled
       # request (token refresh, upload, download) hangs the build with no
@@ -102,8 +85,12 @@ jobs:
       - name: Build Rust binaries
         timeout-minutes: 45
         env:
-          # The release profile runs postgresql_embedded's build script again;
-          # see the doc test step.
+          # postgresql_embedded's build script lists the releases of
+          # theseus-rs/postgresql-binaries through the GitHub API. Anonymous
+          # calls share the runners' egress address and its 60-per-hour limit,
+          # which fails the build with "403 rate limit exceeded";
+          # postgresql_archive sends this token when it is set. The token is
+          # scoped to the steps that compile, so no other step or job sees it.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           FEATURES="${{ env.CARGO_FEATURES_BASE }}"

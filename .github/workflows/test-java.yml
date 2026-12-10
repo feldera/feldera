@@ -26,11 +26,18 @@ jobs:
   java-tests:
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'java-tests') }}
     name: Execute Java Tests
+    # "rest" excludes the other shards, so it also runs any new test package.
     strategy:
       matrix:
+        runner: [[gke-runners-amd64], [gke-runners-arm64]]
+        shard: [simple, quidem-streaming-functions, rest]
         include:
-          - runner: [gke-runners-amd64]
-          - runner: [gke-runners-arm64]
+          - shard: simple
+            tests: "org/dbsp/sqlCompiler/compiler/sql/simple/*"
+          - shard: quidem-streaming-functions
+            tests: "org/dbsp/sqlCompiler/compiler/sql/quidem/*,org/dbsp/sqlCompiler/compiler/sql/streaming/*,org/dbsp/sqlCompiler/compiler/sql/functions/*"
+          - shard: rest
+            tests: "!org/dbsp/sqlCompiler/compiler/sql/simple/*,!org/dbsp/sqlCompiler/compiler/sql/quidem/*,!org/dbsp/sqlCompiler/compiler/sql/streaming/*,!org/dbsp/sqlCompiler/compiler/sql/functions/*"
     runs-on: ${{ matrix.runner }}
 
     container:
@@ -80,12 +87,12 @@ jobs:
         run: gradle --stop
 
       - name: Run mvn test
-        run: mvn test --no-transfer-progress -B -pl SQL-compiler -Dsurefire.failIfNoSpecifiedTests=false
+        run: mvn test --no-transfer-progress -B -pl SQL-compiler -Dsurefire.failIfNoSpecifiedTests=false "-Dtest=${{ matrix.tests }}"
         working-directory: ./sql-to-dbsp-compiler
         if: ${{ vars.CI_DRY_RUN != 'true' }}
 
       - name: Run one quick SLT test
-        if: ${{ vars.CI_DRY_RUN != 'true' }}
+        if: ${{ vars.CI_DRY_RUN != 'true' && matrix.shard == 'rest' }}
         run: mvn test --no-transfer-progress -B -Dsurefire.failIfNoSpecifiedTests=false -Dtest=RotateTests#quick
         working-directory: ./sql-to-dbsp-compiler
 
