@@ -700,9 +700,12 @@ impl KafkaFtInputReaderInner {
                         total += amt;
                         hasher.add(partition, &msg);
                         consumer.buffered(amt);
-                        if let Err(e) = msg.flush() {
-                            report_error(true, e, None);
-                        }
+                        // The caller reports the error as fatal.
+                        msg.flush().map_err(|e| {
+                            e.context(format!(
+                                "Kafka replay failed to flush offset {offset} of partition {partition}"
+                            ))
+                        })?;
                         if offset == max {
                             incomplete_partitions.remove(partition);
                         }
@@ -919,9 +922,11 @@ impl KafkaFtInputReaderInner {
                     InputReaderCommand::Pause => running = false,
                     InputReaderCommand::Queue { .. } => {
                         let mut buffer = stager.pop_staged_buffer(&*parser);
-                        if let Err(e) = buffer.buffers.flush() {
-                            report_error(true, e, None);
-                        }
+                        // The caller reports the error as fatal.
+                        buffer
+                            .buffers
+                            .flush()
+                            .map_err(|e| e.context("Kafka input failed to flush its records"))?;
                         let metadata = serde_json::to_value(&Metadata {
                             offsets: buffer.offsets,
                             shard,

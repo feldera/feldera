@@ -960,6 +960,55 @@ fn test_replay_of_deleted_offsets_fails() {
     check_replay_of_missing_offsets_fails(topic, 0..5);
 }
 
+/// A replay that fails to flush a record reports a fatal error and stops,
+/// without flushing the records after it.
+#[test]
+fn test_replay_flush_failure_is_fatal() {
+    init_test_logger();
+
+    let topic = "kafka_ft_replay_flush_failure";
+    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+    let producer = TestProducer::new();
+    for message in ["m1", FAIL_FLUSH, "m3"] {
+        producer.send_message(message.as_bytes(), topic, None);
+    }
+
+    let (_endpoint, receiver, reader) = create_reader(topic, None, false);
+    receiver.inner.drop_buffered.store(true, Ordering::Release);
+    let metadata = Metadata {
+        offsets: vec![0..3],
+        shard: None,
+        partitions: None,
+    };
+    reader.replay(serde_json::to_value(&metadata).unwrap(), RmpValue::Nil);
+    receiver.expect(vec![ConsumerCall::Error(true)]);
+    wait(|| reader.is_closed(), 10_000).expect("the reader never closed");
+    assert_eq!(take_flushed(&receiver), vec!["m1"]);
+    receiver.expect(vec![]);
+}
+
+/// A step that fails to flush its records reports a fatal error and stops,
+/// without reporting the step as complete.
+#[test]
+fn test_queue_flush_failure_is_fatal() {
+    init_test_logger();
+
+    let topic = "kafka_ft_queue_flush_failure";
+    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+    let producer = TestProducer::new();
+    for message in ["m1", FAIL_FLUSH] {
+        producer.send_message(message.as_bytes(), topic, None);
+    }
+
+    let (_endpoint, receiver, reader) = create_reader(topic, None, false);
+    reader.extend();
+    receiver.expect_buffering(2);
+    reader.queue(false);
+    receiver.expect(vec![ConsumerCall::Error(true)]);
+    wait(|| reader.is_closed(), 10_000).expect("the reader never closed");
+    assert!(receiver.inner.calls.lock().unwrap().is_empty());
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, PartialEq)]
 enum ConsumerCall {
@@ -982,8 +1031,15 @@ struct DummyStagedBuffers {
     handle: Arc<DummyInputReceiverInner>,
 }
 
+/// A record that the dummy buffers fail to flush.
+#[cfg_attr(not(test), allow(dead_code))]
+const FAIL_FLUSH: &str = "fail flush";
+
 impl StagedBuffers for DummyStagedBuffers {
     fn flush(&mut self) -> anyhow::Result<()> {
+        if self.data.iter().any(|data| data == FAIL_FLUSH) {
+            anyhow::bail!("flush failed");
+        }
         info!("flushing {} staged buffers", self.data.len());
         self.handle.flushed.lock().unwrap().append(&mut self.data);
         Ok(())
@@ -1042,6 +1098,9 @@ struct DummyInputBuffer {
 
 impl InputBuffer for DummyInputBuffer {
     fn flush(&mut self) -> anyhow::Result<()> {
+        if self.data.as_deref() == Some(FAIL_FLUSH) {
+            anyhow::bail!("flush failed");
+        }
         if let Some(s) = self.data.take() {
             info!("flushing {:?}", s);
             self.receiver.flushed.lock().unwrap().push(s);
