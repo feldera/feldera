@@ -655,8 +655,10 @@ impl S3InputReader {
                             let Some(partially_processed_key) =
                                 partially_processed_keys.get_key(key_index).await
                             else {
+                                // Only this object is skipped, so the error is not
+                                // fatal.
                                 consumer.report_diagnostic(
-                                    true,
+                                    false,
                                     ConnectorDiagnostic::from_anyhow(
                                         anyhow!("internal error: invalid key index {key_index}"),
                                         &redactor,
