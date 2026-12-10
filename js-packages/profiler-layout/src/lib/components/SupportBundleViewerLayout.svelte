@@ -2,9 +2,11 @@
   import { Switch } from '@skeletonlabs/skeleton-svelte'
   import type { ZipItem } from 'but-unzip'
   import {
+    ClipboardCopyButton,
     isFindShortcut,
     PersistentContent,
     PointerTooltip,
+    Popover,
     SearchBar,
     type SearchDirection,
     SegmentedControl,
@@ -37,8 +39,9 @@
   import type { TriageResults } from 'triage-types'
   import {
     buildGlobalMetrics,
-    formatVersions,
-    type GlobalMetrics
+    type GlobalMetrics,
+    readVersions,
+    shortenVersion
   } from '../functions/globalMetrics'
   import { createLookupCoordinator, type SearchProgress } from '../functions/lookup'
   import { levelMetrics, metricToSelect } from '../functions/metricLevel'
@@ -130,7 +133,7 @@
   const hasProfile = $derived(profile !== undefined)
   // Without a profile, the Metrics tab can only show the global stats from `stats.json`.
   const hasMetrics = $derived(hasProfile || buildGlobalMetrics(globalMetrics).length > 0)
-  const versionLabel = $derived(formatVersions(globalMetrics))
+  const versions = $derived(readVersions(globalMetrics))
   // `processProfileFiles` also gives a tab to an empty `program.sql`, so a bundle has code only if
   // a source file has text.
   const hasSourceCode = $derived(sourceFiles.some((f) => f.code.trim() !== ''))
@@ -510,7 +513,26 @@
     <div class="flex flex-shrink-0 flex-wrap items-center gap-2 p-4">
       {@render loadProfileControl?.()}
       <ProfileTimestampSelector {profileFiles} {selectedTimestamp} {onSelectTimestamp} />
-      <p class="text-surface-800-200">{versionLabel}</p>
+      {#if versions}
+        <p class="text-surface-800-200">
+          Runtime: {shortenVersion(versions.runtime)} | Platform: {shortenVersion(versions.platform)}
+        </p>
+        <!-- The header shortens the versions. The popover shows the full versions. -->
+        <Popover placement="bottom-start">
+          <div class="flex flex-nowrap items-start gap-4">
+            <div class="whitespace-nowrap">
+              <div>Runtime: {versions.runtime}</div>
+              <div>Platform: {versions.platform}</div>
+            </div>
+            <ClipboardCopyButton
+              class="-m-2"
+              value={`Runtime: ${versions.runtime}\nPlatform: ${versions.platform}`}
+            ></ClipboardCopyButton>
+          </div>
+        </Popover>
+      {:else}
+        <p class="text-surface-800-200">Unknown version</p>
+      {/if}
       {#if missingDataNotice}
         <p class="text-surface-800-200">|</p>
         <p class="text-surface-800-200" title={profileError}>{missingDataNotice}</p>
