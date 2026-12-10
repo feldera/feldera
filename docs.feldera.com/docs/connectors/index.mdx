@@ -430,9 +430,9 @@ other connectors continue to work, but the connector with the fatal error does
 nothing more until the pipeline restarts.  To recover, correct the cause of
 the error and then restart the pipeline.
 
-The health describes only a running connector.  A fatal error does not
-change the health, so a connector that stopped can still show healthy.
-Check `fatal_error` first.
+The health describes only a running connector.  An error, fatal or not,
+does not change the health, so a connector that stopped or lost data can
+still show healthy.  Check `fatal_error` first.
 
 A connector that is unhealthy for a long time can slow the pipeline down,
 because input or output waits for it.  The `description` of the health status
