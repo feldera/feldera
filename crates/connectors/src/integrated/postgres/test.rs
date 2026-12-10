@@ -1297,21 +1297,25 @@ fn pg_total_processed_input_records(controller: &Controller) -> u64 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How many failures the reconnect loop has reported.
+/// How many attempts of the reconnect loop have failed, from the health
+/// that the connector reports.
 ///
-/// Only `retry_connecting_with_backoff` reports under this tag, so a non-zero
-/// count means a worker lost its connection and is waiting out a database it
-/// cannot reach. That is a state the tests below can wait for, unlike the
-/// sleeps they used to spend guessing at it.
+/// Only `retry_connecting_with_backoff` reports an attempt number, so a
+/// non-zero count means a worker lost its connection and is waiting out a
+/// database it cannot reach. That is a state the tests below can wait for,
+/// unlike the sleeps they used to spend guessing at it.
 fn pg_conn_retry_failures(controller: &Controller) -> usize {
     let status = controller.status();
     let outputs = status.output_status();
     let endpoint = outputs.values().next().expect("output endpoint");
-    let errors = endpoint.transport_errors.lock().unwrap().to_api_type();
-    errors
-        .iter()
-        .filter(|e| e.tag.as_deref() == Some("pg_conn_retry"))
-        .count()
+    let health = endpoint.health.lock().unwrap().clone();
+    health
+        .and_then(|health| health.description)
+        .and_then(|text| {
+            let (_, rest) = text.split_once("could not connect again (attempt ")?;
+            rest.split_once(')')?.0.parse().ok()
+        })
+        .unwrap_or(0)
 }
 
 fn pg_row_count(url: &str, table_name: &str) -> u64 {
@@ -2632,6 +2636,15 @@ impl PoolerTest {
             .map(|e| e.message)
     }
 
+    /// The errors that the endpoint reported.
+    fn errors(&self) -> Vec<String> {
+        let status = self.controller.status();
+        let outputs = status.output_status();
+        let endpoint = outputs.values().next().expect("output endpoint");
+        let errors = endpoint.transport_errors.lock().unwrap().to_api_type();
+        errors.into_iter().map(|e| e.message).collect()
+    }
+
     /// Whether the endpoint reported an error that contains `text`, such as
     /// `E08P01` for a SQLSTATE. With a `tag`, only an error with that tag
     /// counts.
@@ -2646,15 +2659,23 @@ impl PoolerTest {
     }
 
     /// Waits for the endpoint to finish the batch, stops the pipeline, and
-    /// checks that the connector saw an error that contains `error`, that each
-    /// row is in the table, and that the endpoint is not marked as failed.
-    fn assert_batch_arrived(self, error: &str) {
+    /// checks that each row is in the table and that the connector reported
+    /// no error.  The connector reports a failure that it retries, here
+    /// `retried`, such as a SQLSTATE, only in its health, because it loses
+    /// no data.
+    fn assert_batch_arrived(self, retried: &str) {
         wait(|| self.batch_processed(), 180_000)
             .expect("timeout: connector did not finish handling the input");
 
+        let errors = {
+            let status = self.controller.status();
+            let outputs = status.output_status();
+            let endpoint = outputs.values().next().expect("output endpoint");
+            endpoint.transport_errors.lock().unwrap().to_api_type()
+        };
         assert!(
-            self.saw_error(error, None),
-            "the connector did not see the error {error:?} of the pooler"
+            errors.is_empty(),
+            "the connector retried {retried:?} and lost no data, so it must report no error: {errors:?}"
         );
         self.assert_committed_rows();
     }
@@ -2799,17 +2820,8 @@ pub fn pooler_without_a_server_does_not_lose_the_batch(engine: &dyn PipelineTest
     );
     test.pooler.set_fault(PoolerFault::None);
 
-    // The worker reports the failed start and does not wait there: it writes
-    // the batch when the batch ends. A worker that connects again at the
-    // start reports the failures of the reconnect only.
-    wait(|| test.batch_processed(), 180_000)
-        .expect("timeout: connector did not finish handling the input");
-    assert!(
-        test.saw_error("E08P01", Some("pg_batch_start")),
-        "the connector did not report the transaction that the pooler did not start"
-    );
-    assert!(test.saw_error("worker-thread-0", Some("pg_batch_start")));
-
+    // The worker does not wait at the failed start: it writes the batch when
+    // the batch ends.
     test.assert_batch_arrived("E08P01");
 }
 
@@ -3059,13 +3071,11 @@ pub fn prepare_failure_on_an_open_session_uses_the_attempts(engine: &dyn Pipelin
 
     let fatal_error = test.fatal_error();
     let batch_error = test.last_error("pg_batch_end");
-    let health = test.unhealthy_because();
+    let errors = test.errors();
     let _ = test.controller.stop();
-    let health = health.expect("the connector dropped a batch, yet it reports itself as healthy");
-    assert!(
-        health.contains("dropped a batch") && !health.contains("tries again"),
-        "the health must say that the batch was dropped: {health}"
-    );
+    // Only the dropped batch is an error.  The failed attempts before it lose
+    // no data.
+    assert_eq!(errors.len(), 1, "{errors:?}");
 
     // The first attempt runs one statement. Each of the 9 new attempts stops
     // at the first statement that the server does not prepare.
@@ -3128,12 +3138,15 @@ pub fn next_batch_writes_after_a_permanent_prepare_error(engine: &dyn PipelineTe
     test.controller.start();
 
     wait(|| test.batch_processed(), 60_000).expect("the first batch did not finish");
+    // The connector dropped the batch, so it no longer retries, and it is
+    // healthy.  The loss is an error.
+    assert_eq!(test.unhealthy_because(), None);
     let (fatal_error, prepare_error, errors) = {
         let outputs = test.controller.status().output_status();
         let endpoint = outputs.values().next().expect("output endpoint");
         (
             endpoint.fatal_error(),
-            test.last_error("pg_conn_retry")
+            test.last_error("pg_batch_end")
                 .expect("the connector must report the failed prepare"),
             endpoint.transport_errors.lock().unwrap().to_api_type(),
         )
@@ -3143,6 +3156,14 @@ pub fn next_batch_writes_after_a_permanent_prepare_error(engine: &dyn PipelineTe
     assert!(
         prepare_error.contains("E42P01") && prepare_error.contains("error preparing statements"),
         "{prepare_error}"
+    );
+    // The failed reconnect loses no data, so only the dropped batch is an
+    // error.
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.tag.as_deref() == Some("pg_batch_end")),
+        "{errors:?}"
     );
     let batch_error = errors
         .into_iter()

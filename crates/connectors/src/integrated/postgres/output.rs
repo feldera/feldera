@@ -155,16 +155,12 @@ impl EndpointHealth {
         self.slow_worker = None;
     }
 
-    /// The batch ended: with `dropped`, one or more workers dropped their part.
-    fn batch_end(&mut self, dropped: Option<&anyhow::Error>) {
+    /// The batch ended, so no worker retries.  If a worker dropped its part,
+    /// the caller reports that as an error, which is not in the health.
+    fn batch_end(&mut self) {
         self.failures.clear();
         self.slow_worker = None;
-        self.set(match dropped {
-            Some(error) => ConnectorHealth::unhealthy(&format!(
-                "dropped a batch, and writes the next one: {error:#}"
-            )),
-            None => ConnectorHealth::healthy(),
-        });
+        self.set(ConnectorHealth::healthy());
     }
 }
 
@@ -466,9 +462,21 @@ impl PostgresWorker {
         };
 
         // Retrying the statement here cannot work: recovering takes a new
-        // transaction and a fresh encode, which `write_batch` drives.  An
-        // error that cannot be retried drops the batch, but the connector
-        // writes the next one, so the error is not fatal either way.
+        // transaction and a fresh encode, which `write_batch` drives.  Until
+        // then, the connector is unhealthy.  If `write_batch` gives up, then
+        // `batch_end` reports the dropped batch as an error.
+        if e.should_retry() {
+            let error = e.inner();
+            tracing::warn!(
+                "postgres: worker-thread-{} could not run a statement, so it writes the batch again: {error:#}",
+                self.health.worker
+            );
+            self.report_unhealthy(&error);
+            return;
+        }
+
+        // The server rejected the statement, so the batch is dropped.  Report
+        // the server's diagnosis, which the failed commit does not have.
         let Some(controller) = self.controller.upgrade() else {
             tracing::warn!("controller is shutting down: aborting");
             return;
@@ -735,19 +743,12 @@ These statements were successfully prepared before reconnecting. Does the table 
                     let retry = e.error.should_retry();
                     let server_answered = e.prepare && e.error.session_stays_open();
                     let error = e.error.inner();
-                    let reported = anyhow!("{error}");
-                    if let Some(controller) = self.controller.upgrade() {
-                        // A permanent failure drops the batch, but the
-                        // connector writes the next one, so it is not fatal.
-                        controller.output_transport_error(
-                            self.endpoint_id,
-                            &self.endpoint_name,
-                            false,
-                            reported,
-                            Some("pg_conn_retry"),
-                        );
-                    }
+                    tracing::warn!(
+                        "postgres: worker-thread-{} could not connect again: {error:#}",
+                        self.health.worker
+                    );
                     if !retry {
+                        // `batch_end` reports the dropped batch as an error.
                         // Only a failed prepare is permanent here: a
                         // reconnect waits out each failure to connect.
                         return Reconnect::GaveUp(Some(error.context(format!(
@@ -757,7 +758,10 @@ These statements were successfully prepared before reconnecting. Does the table 
                             self.table
                         ))));
                     }
-                    self.report_unhealthy(&error);
+                    // The attempt number makes each failure a new report.
+                    self.report_unhealthy(&anyhow!(
+                        "could not connect again (attempt {n_retries}): {error:#}"
+                    ));
                     // The server is there and did not prepare a statement,
                     // for example because of a lock on the table. A wait here
                     // for the server to come back has no end, so the failure
@@ -800,8 +804,7 @@ These statements were successfully prepared before reconnecting. Does the table 
     }
 
     /// Reports the connector as unhealthy while it cannot write. The endpoint
-    /// reports it as healthy again when a batch commits, and replaces this
-    /// message when it drops the batch.
+    /// reports it as healthy again when a batch commits.
     fn report_unhealthy(&self, error: &anyhow::Error) {
         self.health
             .endpoint
@@ -861,21 +864,13 @@ These statements were successfully prepared before reconnecting. Does the table 
         self.transaction_state = TransactionState::Lost;
         self.lost_cause = Some(error.message());
 
-        if let Some(controller) = self.controller.upgrade()
-            && !controller.shutdown_token().is_cancelled()
-        {
-            controller.output_transport_error(
-                self.endpoint_id,
-                &self.endpoint_name,
-                false,
-                anyhow!(
-                    "worker-thread-{} failed to start Postgres transaction(s), the batch will be written again: {:#}",
-                    self.health.worker,
-                    error.inner()
-                ),
-                Some("pg_batch_start"),
-            );
-        }
+        // `write_batch` reports the connector as unhealthy and writes the
+        // batch again.
+        tracing::warn!(
+            "postgres: worker-thread-{} could not start a transaction, so it writes the batch again: {:#}",
+            self.health.worker,
+            error.inner()
+        );
     }
 
     fn batch_start_inner(&mut self) -> Result<(), BackoffError> {
@@ -1774,7 +1769,7 @@ impl OutputConsumer for PostgresOutputEndpoint {
                 tracing::debug!(
                     "postgres: flushed {num_rows} rows and {num_bytes} bytes in {elapsed:?}",
                 );
-                self.health.lock().batch_end(None);
+                self.health.lock().batch_end();
             }
             // A stop of the pipeline ends the wait of a worker that writes a
             // batch again. That is not a fault of the endpoint.
@@ -1784,7 +1779,7 @@ impl OutputConsumer for PostgresOutputEndpoint {
                 );
             }
             Err(err) => {
-                self.health.lock().batch_end(Some(&err));
+                self.health.lock().batch_end();
                 // The connector writes the next batch, so the error is not
                 // fatal.
                 controller.output_transport_error(
@@ -3003,13 +2998,8 @@ pub mod tests {
                 endpoint.consumer().batch_start(0, OutputBatchType::Delta);
                 endpoint.encode(batch.clone()).unwrap();
                 let timeout = std::time::Duration::from_secs(20);
-                let error = errors
-                    .recv_timeout(timeout)
-                    .expect("the insert did not time out");
-                assert!(
-                    error.contains("transient") && error.contains("55P03"),
-                    "{error}"
-                );
+                // The lock timeout (55P03) is retried, so it loses nothing and
+                // is not an error.  The encode failure drops rows, so it is.
                 let error = errors
                     .recv_timeout(timeout)
                     .expect("the worker did not report the encode failure");
@@ -4238,19 +4228,14 @@ mod health_tests {
         health.calls[0] = None;
         health.evaluate(start + Duration::from_secs(3));
         assert!(events.is_empty());
-        health.batch_end(Some(&anyhow!("could not commit")));
-        assert!(
-            events
-                .try_recv()
-                .unwrap()
-                .unwrap()
-                .contains("dropped a batch, and writes the next one: could not commit")
-        );
+        // The batch ends, dropped or not, so no worker retries.
+        health.batch_end();
+        assert!(events.try_recv().unwrap().is_none());
         health.evaluate(start + Duration::from_secs(4));
         assert!(events.is_empty());
         health.failure(1, &anyhow!("third failure"));
         assert!(events.try_recv().is_ok());
-        health.batch_end(None);
+        health.batch_end();
         assert!(events.try_recv().unwrap().is_none());
         health.calls[0] = Some(("insert", start));
         health.evaluate(start + Duration::from_secs(5));
