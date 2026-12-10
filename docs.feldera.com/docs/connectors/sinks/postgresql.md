@@ -184,8 +184,11 @@ While a worker retries a failure, the connector reports itself as unhealthy in
 its [status](/api/#operation/get_pipeline_output_connector_status) and gives the cause. It also reports
 itself as unhealthy when a database call takes 30 seconds without an answer
 or an error. When the call returns, the connector reports itself as healthy
-again if no worker still has a failure or a slow call. When the connector
-drops a batch, the status gives the error. A successful batch clears the error.
+again if no worker still has a failure or a slow call. A failure that the
+connector retries loses no rows, so it is not an error. When the connector
+drops a batch, it reports an error, because the rows of the batch are lost.
+At the end of each batch, dropped or not, no worker retries, so the connector
+reports itself as healthy.
 
 A pipeline that starts while the server or the pooler is unavailable fails at
 startup.
@@ -216,7 +219,7 @@ With more than one thread, a failure drops the part of the batch that the
 failed thread had. The other threads commit their parts.
 
 The connector reports each error that drops a batch in its
-[status](/api/#operation/get_pipeline_output_connector_status). The pipeline log also has the errors that
+[status](/api/#operation/get_pipeline_output_connector_status). The pipeline log also has the failures that
 the connector recovered from.
 
 A [completion token](/connectors/completion-tokens) is `complete` also when
