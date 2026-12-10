@@ -567,10 +567,23 @@ impl DynamoDBWorker {
                 WorkerCommand::Broadcast(BroadcastCommand::Shutdown) => {
                     self.drain_pending_writes();
                     if let Some(error) = self.take_write_errors() {
+                        // These chunks gave up, so their items are lost.
                         warn!(
                             endpoint = %self.endpoint_name,
                             "dynamodb: write error(s) on shutdown (data may be lost): {}", self.redactor.redact(&format!("{error:#}"))
                         );
+                        if let Some(controller) = self.controller.upgrade() {
+                            controller.output_transport_error(
+                                self.endpoint_id,
+                                &self.endpoint_name,
+                                false,
+                                anyhow::Error::new(ConnectorDiagnostic::from_anyhow(
+                                    error,
+                                    &self.redactor,
+                                )),
+                                None,
+                            );
+                        }
                     }
                     break;
                 }
