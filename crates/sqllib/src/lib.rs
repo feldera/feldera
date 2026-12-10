@@ -398,7 +398,7 @@ macro_rules! some_function1 {
     };
 }
 
-/// Internal base used by [`some_polymorphic_function1`]–[`some_polymorphic_function3`]
+/// Internal base used by [`some_polymorphic_function1`]–[`some_polymorphic_function4`]
 /// and [`some_polymorphic_null_function3`].
 ///
 /// Generates all 2^N − 1 nullable-wrapper variants of a polymorphic function whose
@@ -620,6 +620,19 @@ macro_rules! some_polymorphic_function3 {
             [], []; y;
             [], [], []; n;
             [(arg0, $type_name0, ($arg_type0)), (arg1, $type_name1, ($arg_type1)), (arg2, $type_name2, ($arg_type2))]
+        );
+    };
+}
+
+/// If there exists `f_t0_t1_t2_t3(x: T, y: S, z: V, w: W) -> U`, creates the 15 nullable variants.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! some_polymorphic_function4 {
+    ($func_name:ident, $type_name0:ident, $arg_type0:ty, $type_name1:ident, $arg_type1:ty, $type_name2:ident, $arg_type2:ty, $type_name3:ident, $arg_type3:ty, $ret_type:ty) => {
+        $crate::some_polymorphic_function_impl!(@step $func_name, $ret_type,
+            [], []; y;
+            [], [], []; n;
+            [(arg0, $type_name0, ($arg_type0)), (arg1, $type_name1, ($arg_type1)), (arg2, $type_name2, ($arg_type2)), (arg3, $type_name3, ($arg_type3))]
         );
     };
 }

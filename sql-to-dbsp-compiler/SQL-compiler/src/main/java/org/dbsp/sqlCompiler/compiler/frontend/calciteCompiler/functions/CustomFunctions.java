@@ -82,6 +82,7 @@ public class CustomFunctions {
         this.functions.add(FormatTimeFunction.INSTANCE);
         this.functions.add(GreatestNonNullsFunction.INSTANCE);
         this.functions.add(GunzipFunction.INSTANCE);
+        this.functions.add(HaversineKmFunction.INSTANCE);
         this.functions.add(InitcapSpacesFunction.INSTANCE);
         this.functions.add(JsonEachFunction.BIGINT);
         this.functions.add(JsonEachFunction.BOOLEAN);
@@ -482,6 +483,20 @@ public class CustomFunctions {
                     ReturnTypes.ARG0.andThen(SqlTypeTransforms.FORCE_NULLABLE),
                     OperandTypes.typeName(SqlTypeName.DOUBLE).or(OperandTypes.typeName(SqlTypeName.REAL)),
                     SqlFunctionCategory.NUMERIC, "float#finite_or_null",
+                    FunctionDocumentation.NO_FILE);
+        }
+    }
+
+    /** HAVERSINE_KM(lat1, lon1, lat2, lon2): great-circle distance in km; arguments in degrees */
+    static class HaversineKmFunction extends NonOptimizedFunction {
+        static final HaversineKmFunction INSTANCE = new HaversineKmFunction();
+
+        private HaversineKmFunction() {
+            super("HAVERSINE_KM",
+                    ReturnTypes.DOUBLE_NULLABLE,
+                    OperandTypes.family(SqlTypeFamily.NUMERIC, SqlTypeFamily.NUMERIC,
+                            SqlTypeFamily.NUMERIC, SqlTypeFamily.NUMERIC),
+                    SqlFunctionCategory.NUMERIC, "float#haversine_km",
                     FunctionDocumentation.NO_FILE);
         }
     }
