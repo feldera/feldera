@@ -442,16 +442,36 @@ fn proxy_passes_end_txn_errors_and_holds_the_success() {
     assert_eq!(read_topic(&cluster).len(), 1);
 }
 
-/// Asserts that the sink replaced its producer without a fatal error, that
-/// a report contains `hint`, and that the sink is healthy again.
+/// Asserts that the sink reported replacing its producer as unhealthy, not as
+/// an error, that a report contains `hint`, and that the sink is healthy
+/// again.
 fn assert_replaced(callbacks: &RecordingCallbacks, hint: &str) {
+    // No record is lost by replacing the producer, so it is not an error.
+    // Skipping a transaction that another producer committed drops records,
+    // so that is.
     let errors = callbacks.errors();
-    assert!(errors.iter().all(|(fatal, ..)| !fatal), "{errors:?}");
     assert!(
         errors
             .iter()
-            .any(|(_, tag, text)| *tag == Some("kafka_ft_producer_replaced") && text.contains(hint)),
-        "replacing the producer must be reported as a connector error that contains {hint:?}: {errors:?}"
+            .all(|(fatal, _, text)| !fatal && !text.contains("replacing the producer")),
+        "{errors:?}"
+    );
+    let health = callbacks.health_history();
+    let unhealthy: Vec<&str> = health
+        .iter()
+        .filter(|health| matches!(health.status, ConnectorHealthStatus::Unhealthy))
+        .filter_map(|health| health.description.as_deref())
+        .collect();
+    assert!(
+        unhealthy
+            .iter()
+            .any(|text| text.contains("replacing the producer")),
+        "replacing the producer must be reported as unhealthy: {health:?}"
+    );
+    assert!(
+        unhealthy.iter().any(|text| text.contains(hint))
+            || errors.iter().any(|(_, _, text)| text.contains(hint)),
+        "a report must contain {hint:?}: {health:?} {errors:?}"
     );
     assert!(matches!(
         callbacks.health_status(),
@@ -856,7 +876,7 @@ fn a_record_refused_on_first_send_is_not_reported_again_on_replay() {
 /// is below the connector's `message.max.bytes`. librdkafka fails every record
 /// of the batch with that error, so the sink cannot single out a record: it
 /// aborts and replays, and once the refusals have gone on for a while it
-/// reports a connector error once, dropping nothing. The transaction commits
+/// reports their cause in the health once, dropping nothing. The transaction commits
 /// when the broker takes the batch.
 #[test]
 fn a_broker_refusal_is_reported_once_and_drops_nothing() {
@@ -885,12 +905,20 @@ fn a_broker_refusal_is_reported_once_and_drops_nothing() {
         (REFUSALS as f64..=REFUSALS as f64 + 1.0).contains(&aborts),
         "{aborts}"
     );
+    // No record is lost, so the refusal is not an error, but the health names
+    // its cause.
     let errors = callbacks.errors();
-    let [(fatal, tag, error)] = &errors[..] else {
-        panic!("one refusal report expected, got {errors:?}");
+    assert!(errors.is_empty(), "{errors:?}");
+    let refusals: Vec<String> = callbacks
+        .health_history()
+        .into_iter()
+        .filter_map(|health| health.description)
+        // Later unhealthy reports repeat the cause after their own text.
+        .filter(|text| text.starts_with("transaction ") && text.contains("times in a row"))
+        .collect();
+    let [error] = &refusals[..] else {
+        panic!("one refusal report expected, got {refusals:?}");
     };
-    assert!(!fatal);
-    assert_eq!(*tag, Some("kafka_ft_replay"));
     assert!(
         error.contains("aborted") && error.contains(TOPIC),
         "{error}"
@@ -915,7 +943,8 @@ fn a_broker_refusal_is_reported_once_and_drops_nothing() {
 }
 
 /// A spool that cannot take a record is a fatal error: the sink holds the
-/// output thread, and the transaction is not committed.
+/// output thread, the transaction is not committed, and the health does not
+/// change.
 #[test]
 fn a_spool_write_failure_holds_the_sink_without_a_commit() {
     let cluster = cluster();
@@ -943,10 +972,12 @@ fn a_spool_write_failure_holds_the_sink_without_a_commit() {
     assert!(error.contains("cannot keep output for replay"), "{error}");
     assert!(error.contains("spool directory"), "{error}");
     assert_eq!(endpoint.next_transaction, 0, "nothing was committed");
-    assert!(matches!(
-        callbacks.health_status(),
-        Some(ConnectorHealthStatus::Unhealthy)
-    ));
+    // A fatal error does not change the health.
+    assert!(
+        callbacks.health_history().is_empty(),
+        "{:?}",
+        callbacks.health_history()
+    );
 }
 
 /// A begin that finds the producer in an abortable state aborts, begins

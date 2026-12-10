@@ -570,15 +570,9 @@ impl KafkaOutputEndpoint {
         );
         let redactor = self.context().redactor.clone();
         warn!("{}", redactor.redact(&description));
+        // No record is lost, so this is not an error.
         self.context().report_unhealthy(&description);
         let callbacks = self.context().callbacks.read().unwrap().clone();
-        if let Some(cb) = &callbacks {
-            cb.report_diagnostic(
-                false,
-                ConnectorDiagnostic::from_anyhow(anyhow!("{description}"), &redactor),
-                Some("kafka_ft_producer_replaced"),
-            );
-        }
 
         let mut backoff = MIN_BACKOFF;
         let mut producer = None;
@@ -684,7 +678,7 @@ impl KafkaOutputEndpoint {
                 cb.report_diagnostic(
                     false,
                     ConnectorDiagnostic::from_anyhow(anyhow!("{description}"), &redactor),
-                    Some("kafka_ft_producer_replaced"),
+                    Some("kafka_ft_transaction_skipped"),
                 );
             }
             return Ok(false);
@@ -853,7 +847,7 @@ impl KafkaOutputEndpoint {
     /// `transaction.timeout.ms`. librdkafka fails every record of a batch
     /// with the broker's error, so the sink cannot single out a refused
     /// record and drops nothing. It keeps replaying, and after enough
-    /// refusals in a row it reports a connector error that names the cause.
+    /// refusals in a row it reports itself unhealthy with the cause.
     fn note_abort(&mut self, transaction: u64) {
         let failures = self.context().take_delivery_failures();
         let reason = self.abort_reason.take();
@@ -863,6 +857,7 @@ impl KafkaOutputEndpoint {
         let Some(error) = refusal else {
             self.refusals.since = None;
             self.refusals.aborts = 0;
+            self.context().clear_stuck();
             return;
         };
         let now = Instant::now();
@@ -887,13 +882,8 @@ impl KafkaOutputEndpoint {
             self.spool.len()
         );
         error!("{}", self.context().redactor.redact(&description));
-        if let Some(cb) = self.context().callbacks.read().unwrap().as_ref() {
-            cb.report_diagnostic(
-                false,
-                ConnectorDiagnostic::from_anyhow(anyhow!(description), &self.context().redactor),
-                Some("kafka_ft_replay"),
-            );
-        }
+        // No record is lost, so this is not an error.
+        self.context().report_stuck(&description);
     }
 
     /// Sends the spooled records again. Returns `Ok(true)` when every record
@@ -958,6 +948,7 @@ impl KafkaOutputEndpoint {
         self.needs_abort = false;
         self.abort_reason = None;
         self.refusals = RefusalStreak::default();
+        self.context().clear_stuck();
         self.context().take_delivery_failures();
         self.metrics.spool_bytes.store(0, Ordering::Relaxed);
     }
@@ -1300,8 +1291,13 @@ impl OutputEndpoint for KafkaOutputEndpoint {
 #[derive(Default)]
 struct HealthState {
     unhealthy: bool,
-    /// A fatal error pins the status to unhealthy.
+    /// After a fatal error, the sink has stopped, and its health no longer
+    /// changes.
     fatal: Option<String>,
+    /// Why the sink cannot complete its transaction, after many refusals in a
+    /// row.  Each unhealthy report includes it, so that the cause stays
+    /// visible while the sink retries.
+    stuck: Option<String>,
 }
 
 struct DataProducerContext {
@@ -1394,13 +1390,38 @@ impl DataProducerContext {
             return;
         }
         health.unhealthy = true;
-        self.publish(ConnectorHealth::unhealthy(description));
+        match &health.stuck {
+            Some(stuck) => self.publish(ConnectorHealth::unhealthy(&format!(
+                "{description}; {stuck}"
+            ))),
+            None => self.publish(ConnectorHealth::unhealthy(description)),
+        }
+    }
+
+    /// Reports the sink unhealthy because it cannot complete its transaction
+    /// for the reason in `description`, and keeps that reason in each later
+    /// unhealthy report until `clear_stuck` or `report_healthy`.
+    fn report_stuck(&self, description: &str) {
+        let description = self.redactor.redact(description).into_owned();
+        let mut health = self.health.lock().unwrap();
+        if health.fatal.is_some() {
+            return;
+        }
+        health.unhealthy = true;
+        self.publish(ConnectorHealth::unhealthy(&description));
+        health.stuck = Some(description);
+    }
+
+    /// Forgets the reason that `report_stuck` gave.
+    fn clear_stuck(&self) {
+        self.health.lock().unwrap().stuck = None;
     }
 
     /// Reports the sink healthy again, once per transition and never after a
     /// fatal error.
     fn report_healthy(&self) {
         let mut health = self.health.lock().unwrap();
+        health.stuck = None;
         if health.fatal.is_some() || !health.unhealthy {
             return;
         }
@@ -1408,14 +1429,14 @@ impl DataProducerContext {
         self.publish(ConnectorHealth::healthy());
     }
 
-    /// Reports a fatal error once, as an error and as the health status.
+    /// Reports a fatal error once.  The health no longer changes after it,
+    /// because the connector has stopped.
     fn report_fatal(&self, description: &str) {
         let mut health = self.health.lock().unwrap();
         if health.fatal.is_some() {
             return;
         }
         health.fatal = Some(description.to_owned());
-        health.unhealthy = true;
         if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
             cb.report_diagnostic(
                 true,
@@ -1423,7 +1444,6 @@ impl DataProducerContext {
                 Some("kafka_ft_fatal"),
             );
         }
-        self.publish(ConnectorHealth::unhealthy(description));
     }
 }
 

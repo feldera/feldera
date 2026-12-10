@@ -158,9 +158,9 @@ can still commit. A refusal by the broker, for example a batch larger than the
 topic's `max.message.bytes`, fails every record of the batch, so the connector
 cannot single out a record and drops nothing: it aborts and replays as after
 any other failure. When three aborts in a row, over at least five seconds,
-fail for a reason other than a delivery timeout, the connector reports a
-connector error once per transaction that names the reason, and keeps
-retrying. Besides a refused batch, this covers a revoked topic permission, a
+fail for a reason other than a delivery timeout, the connector adds the
+reason to its unhealthy status and keeps retrying. This is not an error,
+because the connector drops nothing. Besides a refused batch, this covers a revoked topic permission, a
 deleted topic, and a transaction whose output takes longer than
 `transaction.timeout.ms` to send and commit. For large steps, such as the
 first output after a snapshot, raise that option in the producer options, up
@@ -193,7 +193,11 @@ until it succeeds:
    transaction, it skips the transaction, so that the transaction is not
    written twice.
 
-It reports a connector error for each replacement. The usual fatal error is a
+It reports unhealthy for each replacement, with the cause, and healthy again
+after the next commit. A replacement is not an error, because it loses no
+records. If the connector skips a transaction that another producer
+committed, it reports an error, because it drops the records of that
+transaction. The usual fatal error is a
 fenced producer, which has two causes that the client reports with the same
 error. The report uses the transaction's age to name the probable cause:
 
