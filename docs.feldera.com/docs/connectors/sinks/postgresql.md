@@ -33,7 +33,7 @@ in the PostgreSQL table.
 | `on_conflict_do_nothing`         | bool    | `false`        | Specifies how the connector handles conflicts when executing an `INSERT` into a table with a primary key. By default, an existing row with the same key is overwritten. Setting this flag to `true` preserves the existing row and ignores the new insert. <p> This setting does not affect `UPDATE` statements, which always replace the value associated with the key.</p><p>**This setting has no effect when `mode = "cdc"`, since all operations are performed as append-only `INSERT`s into the target table. Any conflict in CDC mode will result in an error.**</p> |
 | `threads`                        | integer | `1`            | Number of parallel worker threads used to write to PostgreSQL. Each worker opens its own connection and handles a disjoint partition of the data. Increasing this value can improve throughput for large batches. Must be at least 1.                                                                                                                                                                                                                                                                                                                                       |
 | `max_retries`                    | integer | no limit       | The number of times a worker thread writes a batch again after a failure that can go away, such as a lost connection or a read-only server. When not set, the connector writes the batch again until it succeeds. When `0`, it drops the batch at the first failure. See [connection loss and connection poolers](#connection-loss-and-connection-poolers).                                                                                                                                                                                                                 |
-| `extra_columns`                  | array of strings |        | The list of PostgreSQL columns that the Feldera view does not write. The connector writes the value last set by the `set_extra_columns` command into each of them; see [Extra columns](#extra-columns).                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `extra_columns`                  | array of strings or objects | `[]` | The PostgreSQL columns that the Feldera view does not write. A string names a column into which the connector writes the value last set by the `set_extra_columns` command. An object, such as `{"name": "updated_at", "on_update": "default"}`, names a column that PostgreSQL populates from the column's default. See [Extra columns](#extra-columns). |
 
 [*]: Required fields
 
@@ -45,9 +45,32 @@ The schema of the PostgreSQL table should match the schema of the Feldera view, 
 ### Extra columns
 
 A PostgreSQL table may have more columns than the Feldera view that writes to
-it, e.g., a batch label. The value of `extra_columns` is the list of these
-columns. The `set_extra_columns` connector command sets the values written to
-them while the pipeline runs:
+it, e.g., a batch label or a modification timestamp. The value of
+`extra_columns` is the list of these columns. Each entry takes one of two
+forms, and one connector can mix them:
+
+```json
+{
+  "extra_columns": [
+    "batch_label",
+    "loaded_by",
+    {"name": "updated_at", "on_update": "default"}
+  ]
+}
+```
+
+- A string names a column whose value you
+  [supply at runtime](#values-supplied-at-runtime).
+- An object names a column that PostgreSQL populates from the
+  [column's default](#postgresql-defaults-on-update).
+
+Each name must match the PostgreSQL column name exactly, including case, and
+can appear only once. A name cannot match a column of the view.
+
+#### Values supplied at runtime
+
+For columns listed as strings, use the `set_extra_columns` connector command
+to change their values while the pipeline runs:
 
 ```bash
 curl -X POST \
@@ -56,9 +79,9 @@ curl -X POST \
   -d '{"set_extra_columns": {"batch_label": "2026-01-17-morning", "loaded_by": "nightly-job"}}'
 ```
 
-The command can set any subset of `extra_columns`. If it names an unknown
-column, the error lists the permitted names. A `null` value writes SQL NULL.
-The response echoes the values of every extra column set so far.
+The command can set any subset of the columns listed as strings. It rejects
+other names and lists the permitted ones. A `null` value writes SQL NULL.
+The response echoes the values of all columns set by the command so far.
 
 The connector reads the extra column values once when it starts encoding a
 batch. All writer threads use those values, even if they write or retry their
@@ -67,9 +90,63 @@ batches that start encoding after the command.
 
 Values set this way are not part of the pipeline's checkpointed state, so a
 pipeline that restarts writes NULL into these columns until the command is
-issued again. Each extra column must therefore be nullable; a column default
+issued again. Each column listed as a string must therefore be nullable; a column default
 does not help, because the connector always names the column in its `INSERT`
 and so writes an explicit NULL rather than letting PostgreSQL apply the default.
+
+#### PostgreSQL defaults on update
+
+An object entry asks PostgreSQL to evaluate the column's default again
+whenever the connector updates a row. The typical use is a modification
+timestamp:
+
+```sql
+CREATE TABLE account_features (
+    id         BIGINT PRIMARY KEY,
+    failures   BIGINT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+```json
+{"extra_columns": [{"name": "updated_at", "on_update": "default"}]}
+```
+
+The view writes neither timestamp. The connector omits both columns from every
+insert, so PostgreSQL initializes both. Every update sets
+`updated_at = DEFAULT` and leaves `created_at` unchanged. This approach keeps
+`NOW()` out of the view, where it would force Feldera to recompute the view
+and rewrite every row as the clock advances.
+
+An object has the following fields:
+
+| Field       | Value       | Description                                                                                                         |
+|-------------|-------------|---------------------------------------------------------------------------------------------------------------------|
+| `name`*     | string      | The name of the PostgreSQL column.                                                                                   |
+| `on_insert` | `"default"` | The connector omits the column from the `INSERT`, so that PostgreSQL evaluates the default. This is the only value. |
+| `on_update`*| `"default"` | The connector sets the column to `DEFAULT`, so that PostgreSQL evaluates the default again.                        |
+
+Note the following behavior:
+
+- **The column must declare a default.** Without one, `SET column = DEFAULT`
+  writes `NULL`, and the update fails if the column is `NOT NULL`.
+- **The value comes from PostgreSQL.** With `DEFAULT now()`, the column holds
+  the start time of the PostgreSQL transaction that wrote the row, not the
+  time of the event that caused the change.
+- **An insert that overwrites a row counts as an update.** When the connector
+  inserts a row whose key is already in the table, it overwrites the row and
+  resets the column, even if the view columns do not change. For example, a
+  pipeline that restarts and writes its output again resets the column in
+  every row that it rewrites.
+- **An ignored insert changes nothing.** With `on_conflict_do_nothing`, an
+  insert of a row whose key is already in the table leaves the column
+  unchanged. Updates still reset it.
+- **A row that is deleted and inserted again starts over.** PostgreSQL
+  initializes every omitted column, including `created_at` in the example
+  above.
+- **CDC mode does not support objects**, because it only appends rows.
+  `extra_columns` accepts only strings when `mode = "cdc"`.
 
 ### Write modes
 
@@ -86,8 +163,9 @@ The connector writes an update in one statement: an `UPDATE` of the rows
 that are in the table, and an `INSERT ... ON CONFLICT (key) DO UPDATE` of
 the rows that are not, for example a row that is missing because an earlier
 batch failed to write. This repairs a missing row only when its key gets an
-update: other missing rows stay missing. An update of a row that is there changes only the
-columns of the view: it does not check the other columns and does not use a
+update: other missing rows stay missing. An update of an existing row changes
+only the view columns and any configured `extra_columns`.
+It does not check the other columns and does not use a
 value of a sequence. An update of a missing row is an insert: it fires
 `INSERT` triggers, and fails if the table has a `NOT NULL` column with no
 default that the view does not write. With `on_conflict_do_nothing`, the

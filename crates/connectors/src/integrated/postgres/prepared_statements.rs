@@ -2,7 +2,10 @@ use super::error::BackoffError;
 use crate::util::truncate_ellipse_middle;
 use feldera_types::{
     program_schema::Relation,
-    transport::postgres::{PostgresWriteMode, PostgresWriterConfig},
+    transport::postgres::{
+        PostgresColumnInsert, PostgresColumnUpdate, PostgresExtraColumn, PostgresWriteMode,
+        PostgresWriterConfig,
+    },
 };
 use itertools::Itertools;
 use postgres::Statement;
@@ -35,14 +38,41 @@ impl RawQueries {
             .fields
             .iter()
             .map(|f| f.name.sql_name())
-            .chain(config.extra_columns.iter().map(|k| format!(r#""{k}""#)))
             .collect();
+        // `SET` clauses for the extra columns that PostgreSQL populates.
+        let mut policy_assignments = Vec::new();
+        for column in &config.extra_columns {
+            let name = quote_identifier(column.name());
+            match column {
+                PostgresExtraColumn::RuntimeValue(_) => insert_columns.push(name),
+                PostgresExtraColumn::Policy(policy) => {
+                    match policy.on_insert {
+                        // An INSERT that omits the column gets its default.
+                        PostgresColumnInsert::Default => (),
+                    }
+                    match policy.on_update {
+                        PostgresColumnUpdate::Default => {
+                            policy_assignments.push(format!("{name} = DEFAULT"));
+                        }
+                    }
+                }
+            }
+        }
 
         // CDC rows also carry the op/ts metadata columns.
         if matches!(config.mode, PostgresWriteMode::Cdc) {
             insert_columns.push(format!(r#""{}""#, config.cdc_op_column));
             insert_columns.push(format!(r#""{}""#, config.cdc_ts_column));
         }
+        // The `SET` list shared by UPDATE and ON CONFLICT DO UPDATE: copy every
+        // supplied column from `source`, then apply the extra column policies.
+        let update_columns = |source: &str| {
+            insert_columns
+                .iter()
+                .map(|name| format!("{name} = {source}.{name}"))
+                .chain(policy_assignments.iter().cloned())
+                .join(", ")
+        };
         let insert_columns = insert_columns.join(", ");
 
         let mut raw_queries = RawQueries::default();
@@ -53,20 +83,7 @@ impl RawQueries {
         } else {
             let keys = keys.join(", ");
 
-            let columns: String = value_schema
-                .fields
-                .iter()
-                .map(|f| {
-                    let f = f.name.sql_name();
-                    format!(r#" {f} = EXCLUDED.{f} "#)
-                })
-                .chain(
-                    config
-                        .extra_columns
-                        .iter()
-                        .map(|k| format!(r#" "{k}" = EXCLUDED."{k}" "#)),
-                )
-                .join(", ");
+            let columns = update_columns("EXCLUDED");
 
             format!(" ({keys}) DO UPDATE SET {columns}")
         };
@@ -110,21 +127,7 @@ impl RawQueries {
             {
                 let table_alias = "t";
                 let new_alias = "n";
-                let columns = value_schema
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let f = f.name.sql_name();
-                        format!("{f} = {new_alias}.{f}")
-                    })
-                    .chain(
-                        config
-                            .extra_columns
-                            .iter()
-                            .map(|k| format!(r#""{k}" = {new_alias}."{k}""#)),
-                    )
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let columns = update_columns(new_alias);
 
                 let (table_fields, new_fields): (Vec<_>, Vec<_>) = keys
                     .iter()
@@ -160,6 +163,11 @@ impl RawQueries {
 
         raw_queries
     }
+}
+
+/// Quotes `name` as a PostgreSQL identifier, preserving its case.
+fn quote_identifier(name: &str) -> String {
+    format!(r#""{}""#, name.replace('"', r#""""#))
 }
 
 #[derive(Debug)]
@@ -220,6 +228,13 @@ mod tests {
     }
 
     fn writer_config(mode: PostgresWriteMode, extra_columns: &[&str]) -> PostgresWriterConfig {
+        writer_config_from_json(mode, serde_json::json!(extra_columns))
+    }
+
+    fn writer_config_from_json(
+        mode: PostgresWriteMode,
+        extra_columns: serde_json::Value,
+    ) -> PostgresWriterConfig {
         serde_json::from_value(serde_json::json!({
             "uri": "postgres://localhost",
             "table": "t",
@@ -227,6 +242,108 @@ mod tests {
             "extra_columns": extra_columns,
         }))
         .unwrap()
+    }
+
+    /// A materialized config with one runtime-value column, `audit`, and one
+    /// column, `updated_at`, that resets to its default on update.
+    fn config_with_update_default() -> PostgresWriterConfig {
+        writer_config_from_json(
+            PostgresWriteMode::Materialized,
+            serde_json::json!(["audit", {"name": "updated_at", "on_update": "default"}]),
+        )
+    }
+
+    #[test]
+    fn insert_omits_columns_with_default_on_insert() {
+        let queries = RawQueries::new(
+            &relation("k", &["id"]),
+            &relation("v", &["id", "name"]),
+            &config_with_update_default(),
+        );
+
+        for query in [&queries.insert, &queries.upsert] {
+            assert!(
+                query.contains(
+                    r#"INSERT INTO "t" (id, name, "audit") SELECT id, name, "audit" FROM"#
+                ),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn updates_reset_columns_with_default_on_update() {
+        let queries = RawQueries::new(
+            &relation("k", &["id"]),
+            &relation("v", &["id", "name"]),
+            &config_with_update_default(),
+        );
+
+        let conflict_update = r#"DO UPDATE SET id = EXCLUDED.id, name = EXCLUDED.name, "audit" = EXCLUDED."audit", "updated_at" = DEFAULT"#;
+        assert!(
+            queries.insert.ends_with(conflict_update),
+            "{}",
+            queries.insert
+        );
+        assert!(
+            queries.upsert.ends_with(conflict_update),
+            "{}",
+            queries.upsert
+        );
+        assert!(
+            queries.upsert.contains(
+                r#"UPDATE "t" AS t SET id = n.id, name = n.name, "audit" = n."audit", "updated_at" = DEFAULT FROM n"#
+            ),
+            "{}",
+            queries.upsert
+        );
+        assert!(!queries.delete.contains("DEFAULT"), "{}", queries.delete);
+    }
+
+    // An insert that `on_conflict_do_nothing` ignores leaves the row alone,
+    // but an update still resets the column.
+    #[test]
+    fn ignored_inserts_do_not_reset_columns() {
+        let mut config = config_with_update_default();
+        config.on_conflict_do_nothing = true;
+        let queries = RawQueries::new(
+            &relation("k", &["id"]),
+            &relation("v", &["id", "name"]),
+            &config,
+        );
+
+        assert!(queries.insert.ends_with("DO NOTHING"), "{}", queries.insert);
+        assert!(!queries.insert.contains("DEFAULT"), "{}", queries.insert);
+        assert!(
+            queries.upsert.starts_with(r#"UPDATE "t" AS t SET"#)
+                && queries.upsert.contains(r#""updated_at" = DEFAULT FROM"#),
+            "{}",
+            queries.upsert
+        );
+    }
+
+    #[test]
+    fn extra_column_names_are_quoted_and_escaped() {
+        assert_eq!(quote_identifier("Updated At"), r#""Updated At""#);
+        assert_eq!(quote_identifier(r#"a"b"#), r#""a""b""#);
+
+        let queries = RawQueries::new(
+            &relation("k", &["id"]),
+            &relation("v", &["id"]),
+            &writer_config_from_json(
+                PostgresWriteMode::Materialized,
+                serde_json::json!([
+                    r#"Batch"Label"#,
+                    {"name": r#"Updated"At"#, "on_update": "default"}
+                ]),
+            ),
+        );
+        assert!(
+            queries.insert.contains(r#"(id, "Batch""Label")"#)
+                && queries.insert.contains(r#""Updated""At" = DEFAULT"#),
+            "{}",
+            queries.insert
+        );
     }
 
     // INSERT lists supplied columns, never SELECT * (#6694).
@@ -243,6 +360,8 @@ mod tests {
         assert!(!queries.insert.contains("SELECT *"), "{}", queries.insert);
         assert!(queries.insert.contains(r#"(id, name, "audit")"#));
         assert!(queries.insert.contains(r#"SELECT id, name, "audit" FROM"#));
+        assert!(!queries.insert.contains("= DEFAULT"));
+        assert!(!queries.upsert.contains("= DEFAULT"));
     }
 
     // Case-sensitive columns stay quoted.
