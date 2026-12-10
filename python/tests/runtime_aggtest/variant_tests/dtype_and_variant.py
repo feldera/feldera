@@ -787,7 +787,7 @@ class varnttst_cmpx_to_variant(TstView):
                 "id": 1,
                 "arr_varnt": "null",
                 "map_varnt": "null",
-                "roww_varnt": '{"int":null,"var":null}',
+                "roww_varnt": "null",
             },
         ]
         self.sql = """CREATE MATERIALIZED VIEW cmpx_to_variant AS SELECT
@@ -808,7 +808,7 @@ class varnttst_variant_to_cmpx(TstView):
                 "map": [("1", 22), ("2", 44)],
                 "roww": {"int": 20, "var": "bye bye!"},
             },
-            {"id": 1, "arr": None, "map": None, "roww": {"int": None, "var": None}},
+            {"id": 1, "arr": None, "map": None, "roww": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW variant_to_cmpx AS SELECT
                       id,
