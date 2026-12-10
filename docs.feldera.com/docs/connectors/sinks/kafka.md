@@ -123,7 +123,7 @@ producer queue when the pipeline stops count as delivery errors in the
 metrics but are not reported as connector errors.
 Enqueuing another message does not establish recovery. A successful delivery
 restores healthy status only if no other message is overdue. After a fatal
-error, fix the underlying broker or
+error, the connector sends no more records. Fix the underlying broker or
 configuration problem and restart the pipeline. Broker connection failures
 during an outage are logged as warnings. They are not counted as connector
 errors, because the queued records are retained.

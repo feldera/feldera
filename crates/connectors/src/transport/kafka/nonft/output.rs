@@ -56,6 +56,7 @@ struct DeliveryState {
     pending: BTreeMap<usize, Instant>,
     /// When the last delivery succeeded.
     last_delivery: Option<Instant>,
+    /// Set after a fatal error.  The sink then sends nothing more.
     fatal_error: Option<String>,
     unhealthy: bool,
 }
@@ -394,6 +395,11 @@ impl KafkaOutputEndpoint {
         T2: rdkafka::message::ToBytes + ?Sized,
     {
         let context = self.kafka_producer.context();
+        if context.delivery_state.lock().unwrap().fatal_error.is_some() {
+            // The fatal error already reported that the sink writes no more
+            // output.
+            return Ok(());
+        }
         let id = context.start_delivery();
         let record = BaseRecord {
             topic: record.topic,
@@ -679,9 +685,10 @@ mod tests {
         );
     }
 
-    /// A fatal error does not change the health.
+    /// After a fatal error, the sink sends nothing more, and its health does
+    /// not change.
     #[test]
-    fn a_fatal_error_leaves_the_health_alone() {
+    fn a_fatal_error_stops_sending() {
         let cluster = MockCluster::new(1).unwrap();
         cluster.create_topic("test_topic", 1, 1).unwrap();
         let (mut endpoint, callbacks) = endpoint(&cluster, json!({}));
@@ -693,6 +700,10 @@ mod tests {
         assert!(matches!(errors[..], [(true, ..)]), "{errors:?}");
         endpoint.push_buffer(b"after the fatal error").unwrap();
         endpoint.batch_end().unwrap();
+        assert_eq!(
+            callbacks.metric("kafka_output_delivered_messages_total"),
+            0.0
+        );
         assert_eq!(callbacks.errors().len(), 1, "{:?}", callbacks.errors());
         assert!(
             callbacks.health_history().is_empty(),
