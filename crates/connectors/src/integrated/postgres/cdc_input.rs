@@ -1786,12 +1786,17 @@ impl Destination for FelderaDestination {
                     // so skip the whole update rather than emit a half-applied
                     // delete-without-insert.
                     let UpdatedTableRow::Full(new_row) = &update.updated_table_row else {
-                        warn!(
-                            "postgres_cdc {}: skipping update with a partial row image \
-                             (unchanged TOAST columns); set REPLICA IDENTITY FULL on the source \
-                             table to receive complete rows",
-                            &self.endpoint_name
+                        // The change is lost.
+                        let error = anyhow!(
+                            "skipped an update of source table '{}' with a partial row image \
+                             (unchanged TOAST columns), so the pipeline does not have this \
+                             change; set REPLICA IDENTITY FULL on the source table to receive \
+                             complete rows",
+                            self.source_table
                         );
+                        warn!("postgres_cdc {}: {error}", &self.endpoint_name);
+                        self.consumer
+                            .error(false, error, Some("postgres_cdc_partial_row"));
                         continue;
                     };
                     // Delete the old row first, if PostgreSQL supplied one.
@@ -1854,11 +1859,23 @@ impl Destination for FelderaDestination {
                         bytes += old_str.len();
                     }
                 }
-                Event::Truncate(_) => {
-                    warn!(
-                        "postgres_cdc {}: received TRUNCATE event, ignoring",
-                        &self.endpoint_name
-                    );
+                Event::Truncate(truncate) => {
+                    let ours = truncate.truncated_tables.iter().any(|schema| {
+                        let name = schema.name();
+                        self.is_target_table(&name.schema, &name.name)
+                    });
+                    if ours {
+                        // The connector does not delete the rows, so the
+                        // change is lost.
+                        let error = anyhow!(
+                            "ignored a TRUNCATE of source table '{}', so the pipeline still \
+                             has the rows that it deleted",
+                            self.source_table
+                        );
+                        warn!("postgres_cdc {}: {error}", &self.endpoint_name);
+                        self.consumer
+                            .error(false, error, Some("postgres_cdc_truncate"));
+                    }
                 }
                 // Relation events carry only schema, no row data. etl detects
                 // schema changes upstream (it refuses to forward a Relation

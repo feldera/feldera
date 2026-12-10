@@ -107,6 +107,12 @@ CREATE publication feldera_orders FOR TABLE public.orders;
 `REPLICA IDENTITY FULL` is recommended so update and delete events include the
 old row values needed to retract records from the Feldera input table.
 
+Without it, PostgreSQL can send an update without the values of large
+(TOAST) columns that did not change. The connector cannot apply such an
+update, so it skips the update and reports an error. The connector also does
+not apply `TRUNCATE`: it reports an error, and the Feldera input table keeps
+the rows.
+
 ### Inherited tables
 
 PostgreSQL table inheritance spreads one logical table over a parent and its
