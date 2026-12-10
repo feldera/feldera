@@ -489,12 +489,13 @@ impl NatsReader {
             // Since range is exclusive, last message to replay is (end - 1).
             let last_message_sequence = metadata.sequence_numbers.end - 1;
             let mut replay_failures: u32 = 0;
+            let mut progress = ReplayProgress::new(first_message_sequence);
 
             loop {
                 // Forked out here: the `async` block below would otherwise hold a reference to
                 // `parser` across its awaits, which only a `Sync` parser allows.
                 let replay_parser = parser.fork();
-                let replay_result: Result<(Xxh3Default, BufferSize), ConnectorError> = async {
+                let replay_result: Result<(), ConnectorError> = async {
                     let jetstream = Self::initialize_jetstream(&stream_ctx.connection_config, &stream_ctx.stream_name)
                         .await
                         .with_context(|| {
@@ -513,7 +514,7 @@ impl NatsReader {
                         &jetstream,
                         &nats_consumer_config,
                         &stream_ctx,
-                        first_message_sequence,
+                        progress.next_sequence,
                     )
                     .await
                     .map_err(ConnectorError::Retryable)?;
@@ -528,6 +529,7 @@ impl NatsReader {
                             consumer: consumer.clone(),
                             parser: replay_parser,
                         },
+                        &mut progress,
                     )
                     .await;
 
@@ -544,8 +546,8 @@ impl NatsReader {
                 .await;
 
                 match replay_result {
-                    Ok((hasher, buffer_size)) => {
-                        consumer.replayed(buffer_size, hasher.finish());
+                    Ok(()) => {
+                        consumer.replayed(progress.buffer_size, progress.hasher.finish());
                         next_sequence.store(last_message_sequence + 1, Ordering::Release);
                         metrics.set_retry_state(RetryState::Healthy);
                         break;
@@ -1278,13 +1280,37 @@ async fn check_inactivity_health(
     Ok(())
 }
 
+/// What a replay has sent to the circuit so far.
+///
+/// The replay keeps this across its retries, so that a retry continues after
+/// the last message that it sent, and does not send messages twice.
+struct ReplayProgress {
+    /// The sequence number of the next message to replay.
+    next_sequence: u64,
+    hasher: Xxh3Default,
+    buffer_size: BufferSize,
+}
+
+impl ReplayProgress {
+    fn new(first_sequence: u64) -> Self {
+        Self {
+            next_sequence: first_sequence,
+            hasher: Xxh3Default::new(),
+            buffer_size: BufferSize::default(),
+        }
+    }
+}
+
+/// Replays messages from `nats_consumer` through `last_message_sequence`, and
+/// adds each one to `progress`.
 async fn consume_nats_messages_until(
     jetstream: &jetstream::Context,
     nats_consumer: NatsConsumer,
     last_message_sequence: u64,
     stream_ctx: &StreamContext,
     io: MessagePipeline,
-) -> Result<(Xxh3Default, BufferSize), ConnectorError> {
+    progress: &mut ReplayProgress,
+) -> Result<(), ConnectorError> {
     let MessagePipeline {
         consumer,
         mut parser,
@@ -1294,8 +1320,6 @@ async fn consume_nats_messages_until(
         .await
         .map_err(|error| ConnectorError::Retryable(error.into()))?;
 
-    let mut hasher = Xxh3Default::new();
-    let mut buffer_size = BufferSize::default();
     loop {
         let next_result =
             tokio::time::timeout(stream_ctx.inactivity_timeout, nats_messages.next()).await;
@@ -1334,7 +1358,7 @@ async fn consume_nats_messages_until(
                 let (buffer, errors) = parser.parse(data, None);
                 consumer.parse_errors(errors);
                 if let Some(mut buffer) = buffer {
-                    buffer.hash(&mut hasher);
+                    buffer.hash(&mut progress.hasher);
                     // The caller reports the error as fatal.
                     buffer.flush().map_err(|e| {
                         ConnectorError::Fatal(e.context(format!(
@@ -1348,7 +1372,8 @@ async fn consume_nats_messages_until(
                     bytes: data.len(),
                 };
                 consumer.buffered(amt);
-                buffer_size += amt;
+                progress.buffer_size += amt;
+                progress.next_sequence = info.stream_sequence + 1;
                 debug!("Replay got message #{}", info.stream_sequence);
 
                 match info.stream_sequence.cmp(&last_message_sequence) {
@@ -1365,7 +1390,7 @@ async fn consume_nats_messages_until(
         }
     }
 
-    Ok((hasher, buffer_size))
+    Ok(())
 }
 
 /// Spawns a background task that continuously reads from an ordered consumer

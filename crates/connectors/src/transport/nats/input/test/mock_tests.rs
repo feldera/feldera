@@ -2262,6 +2262,39 @@ pub fn replay_server_killed_retries_non_fatal(engine: &dyn ConnectorTestEngine) 
     .unwrap();
 }
 
+/// A replay that fails after it sent some messages to the circuit retries
+/// after the last message that it sent.  It does not send messages twice, and
+/// the retry is not an error.
+#[engine_test(services(Nats))]
+pub fn replay_retry_sends_each_message_once(engine: &dyn ConnectorTestEngine) {
+    use NatsMockAction::*;
+    run_nats_mock_test(
+        engine,
+        nats_stall_config,
+        &[
+            StartNats,
+            CreateStream,
+            Publish(5_000),
+            // The first pull delivers a batch, and the second one fails.
+            StartProxy(ProxyFaults {
+                fail_pull: Some(2),
+                ..Default::default()
+            }),
+            CreatePipeline,
+            Replay {
+                start: 1,
+                end: 5_001,
+            },
+            WaitForReplayedRecordsNoFatal(5_000),
+            // Let a replay that sends messages twice send all of them.
+            Sleep(Duration::from_secs(1)),
+            AssertRecordCount(5_000),
+            DisconnectAllowNonFatal,
+        ],
+    )
+    .unwrap();
+}
+
 /// Replay fails with a fatal error when the stream has been purged and the
 /// requested sequence numbers no longer exist.
 #[engine_test(services(Nats))]
