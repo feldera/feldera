@@ -8,9 +8,11 @@ use crate::Runtime;
 use crate::circuit::metrics::{FILES_CREATED, FILES_DELETED, FILES_OPEN, FILES_SYNCED};
 use crate::profile::{BlockingFor, ParkReason};
 use crate::storage::{buffer_cache::FBuf, init};
+#[cfg(target_os = "linux")]
+use feldera_storage::metrics::COMMIT_ALL_LATENCY_MICROSECONDS;
 use feldera_storage::metrics::{
-    COMMIT_ALL_LATENCY_MICROSECONDS, READ_BLOCKS_BYTES, READ_LATENCY_MICROSECONDS,
-    SYNC_LATENCY_MICROSECONDS, WRITE_BLOCKS_BYTES, WRITE_LATENCY_MICROSECONDS,
+    READ_BLOCKS_BYTES, READ_LATENCY_MICROSECONDS, SYNC_LATENCY_MICROSECONDS, WRITE_BLOCKS_BYTES,
+    WRITE_LATENCY_MICROSECONDS,
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_storage::{
