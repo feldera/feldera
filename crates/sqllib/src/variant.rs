@@ -121,7 +121,9 @@ pub fn indexV__<T>(value: &Variant, index: T) -> Option<Variant>
 where
     T: Into<Variant>,
 {
-    value.index(index.into())
+    value
+        .index(index.into())
+        .filter(|v| !matches!(v, Variant::SqlNull))
 }
 
 #[doc(hidden)]
@@ -1334,6 +1336,14 @@ pub(crate) fn append_path_component(prefix: &str, key: &str) -> String {
     result
 }
 
+/// The SQL value of an array element or a map value: `None` for a SQL NULL.
+fn sql_value(value: &Variant) -> Option<Variant> {
+    match value {
+        Variant::SqlNull => None,
+        other => Some(other.clone()),
+    }
+}
+
 /// Filter a variant with a predicate over (label, value) items.  A variant
 /// holding a map contributes one item per field, labeled by its key; any
 /// other variant is a single item with a `None` label, kept whole or dropped
@@ -1341,21 +1351,21 @@ pub(crate) fn append_path_component(prefix: &str, key: &str) -> String {
 #[doc(hidden)]
 pub fn variant_filter_<F, B>(value: Variant, predicate: F) -> Option<Variant>
 where
-    F: Fn(&Option<Variant>, &Variant) -> B,
+    F: Fn(&Option<Variant>, &Option<Variant>) -> B,
     B: Into<Option<bool>>,
 {
     match value {
         Variant::Map(map) => {
             let mut result = BTreeMap::new();
             for (key, val) in map.iter() {
-                if predicate_keeps(predicate(&Some(key.clone()), val)) {
+                if predicate_keeps(predicate(&Some(key.clone()), &sql_value(val))) {
                     result.insert(key.clone(), val.clone());
                 }
             }
             Some(Variant::Map(result.into()))
         }
         other => {
-            if predicate_keeps(predicate(&None, &other)) {
+            if predicate_keeps(predicate(&None, &sql_value(&other))) {
                 Some(other)
             } else {
                 None
@@ -1367,7 +1377,7 @@ where
 #[doc(hidden)]
 pub fn variant_filterN<F, B>(value: Option<Variant>, predicate: F) -> Option<Variant>
 where
-    F: Fn(&Option<Variant>, &Variant) -> B,
+    F: Fn(&Option<Variant>, &Option<Variant>) -> B,
     B: Into<Option<bool>>,
 {
     variant_filter_(value?, predicate)
@@ -1376,7 +1386,7 @@ where
 /// Recurse into a kept container; leaves are kept as they are.
 fn deep_filter_value<F, B>(path: &str, value: &Variant, predicate: &F) -> Variant
 where
-    F: Fn(&Option<SqlString>, &Variant) -> B,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> B,
     B: Into<Option<bool>>,
 {
     match value {
@@ -1392,7 +1402,7 @@ fn deep_filter_map<F, B>(
     predicate: &F,
 ) -> Map<Variant, Variant>
 where
-    F: Fn(&Option<SqlString>, &Variant) -> B,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> B,
     B: Into<Option<bool>>,
 {
     let mut result = BTreeMap::new();
@@ -1405,7 +1415,7 @@ where
         };
         let path = append_path_component(prefix, k.str());
         let label = Some(SqlString::from_ref(&path));
-        if predicate_keeps(predicate(&label, val)) {
+        if predicate_keeps(predicate(&label, &sql_value(val))) {
             result.insert(key.clone(), deep_filter_value(&path, val, predicate));
         }
     }
@@ -1414,7 +1424,7 @@ where
 
 fn deep_filter_array<F, B>(prefix: &str, array: &Array<Variant>, predicate: &F) -> Array<Variant>
 where
-    F: Fn(&Option<SqlString>, &Variant) -> B,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> B,
     B: Into<Option<bool>>,
 {
     let mut result = Vec::new();
@@ -1422,7 +1432,7 @@ where
         // SQL array indexes start from 1
         let path = format!("{prefix}[{}]", index + 1);
         let label = Some(SqlString::from_ref(&path));
-        if predicate_keeps(predicate(&label, val)) {
+        if predicate_keeps(predicate(&label, &sql_value(val))) {
             result.push(deep_filter_value(&path, val, predicate));
         }
     }
@@ -1437,14 +1447,14 @@ where
 #[doc(hidden)]
 pub fn variant_deep_filter_<F, B>(value: Variant, predicate: F) -> Option<Variant>
 where
-    F: Fn(&Option<SqlString>, &Variant) -> B,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> B,
     B: Into<Option<bool>>,
 {
     match value {
         Variant::Map(map) => Some(Variant::Map(deep_filter_map("", &map, &predicate))),
         Variant::Array(array) => Some(Variant::Array(deep_filter_array("", &array, &predicate))),
         other => {
-            if predicate_keeps(predicate(&None, &other)) {
+            if predicate_keeps(predicate(&None, &sql_value(&other))) {
                 Some(other)
             } else {
                 None
@@ -1456,7 +1466,7 @@ where
 #[doc(hidden)]
 pub fn variant_deep_filterN<F, B>(value: Option<Variant>, predicate: F) -> Option<Variant>
 where
-    F: Fn(&Option<SqlString>, &Variant) -> B,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> B,
     B: Into<Option<bool>>,
 {
     variant_deep_filter_(value?, predicate)
@@ -1472,28 +1482,28 @@ where
 #[doc(hidden)]
 pub fn variant_map_<F, R>(value: Variant, mapper: F) -> Option<Variant>
 where
-    F: Fn(&Option<Variant>, &Variant) -> R,
+    F: Fn(&Option<Variant>, &Option<Variant>) -> R,
     R: Into<Option<Variant>>,
 {
     match value {
         Variant::Map(map) => {
             let mut result = BTreeMap::new();
             for (key, val) in map.iter() {
-                let mapped = mapper(&Some(key.clone()), val)
+                let mapped = mapper(&Some(key.clone()), &sql_value(val))
                     .into()
                     .unwrap_or(Variant::SqlNull);
                 result.insert(key.clone(), mapped);
             }
             Some(Variant::Map(result.into()))
         }
-        other => mapper(&None, &other).into(),
+        other => mapper(&None, &sql_value(&other)).into(),
     }
 }
 
 #[doc(hidden)]
 pub fn variant_mapN<F, R>(value: Option<Variant>, mapper: F) -> Option<Variant>
 where
-    F: Fn(&Option<Variant>, &Variant) -> R,
+    F: Fn(&Option<Variant>, &Option<Variant>) -> R,
     R: Into<Option<Variant>>,
 {
     variant_map_(value?, mapper)
@@ -1504,13 +1514,13 @@ where
 /// Map one node; containers recurse, leaves are transformed.
 fn deep_map_value<F, R>(path: &str, value: &Variant, mapper: &F) -> Variant
 where
-    F: Fn(&Option<SqlString>, &Variant) -> R,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> R,
     R: Into<Option<Variant>>,
 {
     match value {
         Variant::Map(inner) => Variant::Map(deep_map_map(path, inner, mapper)),
         Variant::Array(inner) => Variant::Array(deep_map_array(path, inner, mapper)),
-        leaf => mapper(&Some(SqlString::from_ref(path)), leaf)
+        leaf => mapper(&Some(SqlString::from_ref(path)), &sql_value(leaf))
             .into()
             .unwrap_or(Variant::SqlNull),
     }
@@ -1522,7 +1532,7 @@ fn deep_map_map<F, R>(
     mapper: &F,
 ) -> Map<Variant, Variant>
 where
-    F: Fn(&Option<SqlString>, &Variant) -> R,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> R,
     R: Into<Option<Variant>>,
 {
     let mut result = BTreeMap::new();
@@ -1541,7 +1551,7 @@ where
 
 fn deep_map_array<F, R>(prefix: &str, array: &Array<Variant>, mapper: &F) -> Array<Variant>
 where
-    F: Fn(&Option<SqlString>, &Variant) -> R,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> R,
     R: Into<Option<Variant>>,
 {
     let mut result = Vec::with_capacity(array.len());
@@ -1562,20 +1572,20 @@ where
 #[doc(hidden)]
 pub fn variant_deep_map_<F, R>(value: Variant, mapper: F) -> Option<Variant>
 where
-    F: Fn(&Option<SqlString>, &Variant) -> R,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> R,
     R: Into<Option<Variant>>,
 {
     match value {
         Variant::Map(map) => Some(Variant::Map(deep_map_map("", &map, &mapper))),
         Variant::Array(array) => Some(Variant::Array(deep_map_array("", &array, &mapper))),
-        leaf => mapper(&None, &leaf).into(),
+        leaf => mapper(&None, &sql_value(&leaf)).into(),
     }
 }
 
 #[doc(hidden)]
 pub fn variant_deep_mapN<F, R>(value: Option<Variant>, mapper: F) -> Option<Variant>
 where
-    F: Fn(&Option<SqlString>, &Variant) -> R,
+    F: Fn(&Option<SqlString>, &Option<Variant>) -> R,
     R: Into<Option<Variant>>,
 {
     variant_deep_map_(value?, mapper)
@@ -2134,7 +2144,9 @@ mod test {
         use super::variant_filter_;
 
         // Keep only string-valued fields
-        let filtered = variant_filter_(each_test_object(), |_k, v| matches!(v, Variant::String(_)));
+        let filtered = variant_filter_(each_test_object(), |_k, v| {
+            matches!(v, Some(Variant::String(_)))
+        });
         let Some(Variant::Map(map)) = &filtered else {
             panic!("expected a map")
         };
@@ -2149,7 +2161,7 @@ mod test {
 
         // Strip fields holding JSON nulls; "n" disappears
         let stripped = variant_filter_(each_test_object(), |_k, v| {
-            !matches!(v, Variant::VariantNull)
+            !matches!(v, Some(Variant::VariantNull))
         });
         let Some(Variant::Map(map)) = &stripped else {
             panic!("expected a map")
@@ -2159,7 +2171,9 @@ mod test {
         // A non-map variant is a single item with a None label
         let kept = variant_filter_(Variant::BigInt(5), |k, _v| k.is_none());
         assert_eq!(kept, Some(Variant::BigInt(5)));
-        let dropped = variant_filter_(Variant::BigInt(5), |_k, v| matches!(v, Variant::String(_)));
+        let dropped = variant_filter_(Variant::BigInt(5), |_k, v| {
+            matches!(v, Some(Variant::String(_)))
+        });
         assert_eq!(dropped, None);
 
         // Arrays are kept whole or dropped, not filtered element-wise
@@ -2325,7 +2339,7 @@ mod test {
         let mapped = variant_map_(Variant::BigInt(5), |k, v| {
             assert!(k.is_none());
             match v {
-                Variant::BigInt(x) => Some(Variant::BigInt(x + 1)),
+                Some(Variant::BigInt(x)) => Some(Variant::BigInt(x + 1)),
                 _ => None,
             }
         });
@@ -2366,7 +2380,7 @@ mod test {
         let mapped = variant_deep_map_(Variant::BigInt(5), |p, v| {
             assert!(p.is_none());
             match v {
-                Variant::BigInt(x) => Some(Variant::BigInt(x + 1)),
+                Some(Variant::BigInt(x)) => Some(Variant::BigInt(x + 1)),
                 _ => None,
             }
         });

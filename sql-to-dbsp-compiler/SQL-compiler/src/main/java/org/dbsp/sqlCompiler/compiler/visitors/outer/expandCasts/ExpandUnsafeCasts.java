@@ -103,7 +103,7 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
             }
             expression = new DBSPMapExpression(type, keys, values);
             if (source.type.mayBeNull)
-                // A NULL ROW is a VARIANT null, not a ROW of nulls
+                // A NULL ROW converts like a NULL MAP, not like a ROW of NULLs
                 expression = new DBSPIfExpression(node, source.is_null(), type.none(), expression);
         } else if (source.type.is(DBSPTypeArray.class)) {
             // Convert a vector by converting all elements to Variant
@@ -148,6 +148,10 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
             names = Linq.list(type.originalStruct.getFieldNames());
 
         DBSPType sourceType = source.getType();
+        // A VARIANT converts to a structure only if it holds a MAP; decode the MAP once
+        DBSPVariablePath map = null;
+        if (sourceType.is(DBSPTypeVariant.class) && struct != null)
+            map = ExpandCasts.fieldMapType().var();
         for (int i = 0; i < type.size(); i++) {
             DBSPType fieldType = type.getFieldType(i);
             DBSPExpression field;
@@ -156,19 +160,14 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
             } else if (sourceType.is(DBSPTypeTupleBase.class)) {
                 field = source.field(i);
             } else if (sourceType.is(DBSPTypeVariant.class)) {
-                if (struct == null) {
+                if (map == null) {
                     field = new DBSPBinaryExpression(
                             // Result of index is always nullable
                             node, DBSPTypeVariant.create(true),
                             DBSPOpcode.RUST_INDEX, source.applyCloneIfNeeded(),
                             new DBSPUSizeLiteral(i));
                 } else {
-                    ProgramIdentifier fieldName = names.get(i);
-                    field = new DBSPBinaryExpression(
-                            // Result of index is always nullable
-                            node, DBSPTypeVariant.create(true),
-                            DBSPOpcode.VARIANT_INDEX, source.applyCloneIfNeeded(),
-                            new DBSPStringLiteral(fieldName.toString()));
+                    field = ExpandCasts.variantField(node, map, names.get(i));
                 }
             } else {
                 throw new InternalCompilerError("Unexpected source type " + sourceType);
@@ -180,6 +179,11 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
         }
 
         DBSPExpression result = new DBSPTupleExpression(source.getNode(), type, fields);
+        if (map != null) {
+            DBSPExpression decoded = source.applyCloneIfNeeded().cast(node, map.getType(), UNSAFE);
+            decoded = this.analyze(decoded).to(DBSPExpression.class);
+            result = ExpandCasts.nullIfNotMap(node, map, decoded, result);
+        }
         if (source.getType().mayBeNull) {
             if (type.mayBeNull) {
                 result = new DBSPIfExpression(node, source.is_null(), type.none(), result);
@@ -362,6 +366,10 @@ public class ExpandUnsafeCasts extends ExpressionTranslator {
         // which will have to be recursively expanded
         if (!result.getType().sameType(type))
             result = result.cast(node, type, UNSAFE);
+        if (type.is(DBSPTypeVariant.class) && type.mayBeNull && sourceType.mayBeNull
+                && !sourceType.is(DBSPTypeVariant.class))
+            // A NULL value cast to VARIANT is NULL
+            result = new DBSPIfExpression(node, source.is_null(), type.none(), result);
 
         this.pop(expression);
         DBSPType computedType = result.getType();

@@ -1070,7 +1070,7 @@ public class VariantTests extends SqlIoTest {
                 """
                  m | sm | mm | ma | sma | wm | c  | bad  | missing | aa | badrow | um | unm  | notmap | snotmap | nn
                 -------------------------------------------------------------------------------------------------
-                 a | on | b  | d  | on  | e  | t2 |NULL| true    | f  | false  | a  | true | true   | true    | z""");
+                 a | on | b  | d  | on  | e  | t2 |NULL  | true    | f  | true   | a  | true | true   | true    | z""");
     }
 
     @Test
@@ -1107,7 +1107,7 @@ public class VariantTests extends SqlIoTest {
         ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP['k', ROW('a', 'on')], NULL, ROW(MAP['k', ROW('a', 'on')]))", """
                  j | mm | ma | wm | n | rt
                 --------------------------------
-                 {"k":{"kind":"a","status":"on"}}| {"x":{"k":{"kind":"a","status":"on"}}}| {"x":[{"kind":"a","status":"on"}]}| {"m":{"k":{"kind":"a","status":"on"}}}| null| true""");
+                 {"k":{"kind":"a","status":"on"}}| {"x":{"k":{"kind":"a","status":"on"}}}| {"x":[{"kind":"a","status":"on"}]}| {"m":{"k":{"kind":"a","status":"on"}}}|NULL| true""");
     }
 
     @Test
@@ -1116,10 +1116,10 @@ public class VariantTests extends SqlIoTest {
                 CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
                 CREATE TABLE DATA(m MAP<cd, INT>);
                 CREATE VIEW OUT AS SELECT CAST(m AS VARIANT) IS NULL AS n,
-                  CAST(CAST(m AS VARIANT) AS MAP<cd, INT>) = m AS rt FROM DATA;""");
+                  CAST(CAST(m AS VARIANT) AS MAP<cd, INT>) = m AS rt FROM DATA;""").withStringTrim();
         ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP[ROW('a', 'on'), 1])", """
-                 n | rt
-                --------
+                 n     | rt
+                --------------
                  false | true""");
     }
 
@@ -1136,12 +1136,32 @@ public class VariantTests extends SqlIoTest {
         ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP['k', NULL, 'l', ROW('a', 'on')], NULL, ARRAY[NULL, ROW('b', 'off')])", """
                  m | r | a
                 -----------
-                 {"k":null,"l":{"kind":"a","status":"on"}}| null| [null,{"kind":"b","status":"off"}]""");
+                 {"k":null,"l":{"kind":"a","status":"on"}}|NULL| [null,{"kind":"b","status":"off"}]""");
         // A ROW with NULL fields is not a NULL ROW
         ccs.stepWeightOne("INSERT INTO DATA VALUES (MAP['k', ROW(NULL, NULL)], ROW(NULL, NULL), ARRAY[ROW(NULL, NULL)])", """
                  m | r | a
                 -----------
                  {"k":{"kind":null,"status":null}}| {"kind":null,"status":null}| [{"kind":null,"status":null}]""");
+    }
+
+    @Test
+    public void testCastNotMapVariantToRow() {
+        // Only a VARIANT that holds a MAP converts to a ROW; any other VARIANT gives NULL
+        var ccs = this.getCCS("""
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE TABLE DATA(id INT, r cd, encoded VARCHAR);
+                CREATE VIEW OUT AS SELECT id,
+                  CAST(CAST(r AS VARIANT) AS cd) IS NULL AS rt,
+                  CAST(PARSE_JSON(encoded) AS cd) IS NULL AS u,
+                  SAFE_CAST(PARSE_JSON(encoded) AS cd) IS NULL AS s,
+                  CAST(VARIANTNULL() AS cd) IS NULL AS l
+                FROM DATA;""").withStringTrim();
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (0, NULL, 'null'), (1, ROW(NULL, NULL), '{}'), (2, ROW('a', 'on'), '5')", """
+                 id | rt    | u     | s     | l
+                ------------------------------------
+                 0  | true  | true  | true  | true
+                 1  | false | false | false | true
+                 2  | false | true  | true  | true""");
     }
 
     @Test
@@ -1154,6 +1174,40 @@ public class VariantTests extends SqlIoTest {
                  j
                 ---
                  {"a":null,"i":null,"s":null}""");
+    }
+
+    @Test
+    public void testSqlNullInVariant() {
+        // A SQL NULL cast to VARIANT is NULL; a NULL element of an array or a NULL value of a map
+        // inside a VARIANT reads as NULL, as in Snowflake.  A JSON null is a value.
+        var ccs = this.getCCS("""
+                CREATE TYPE cd AS (kind VARCHAR, status VARCHAR);
+                CREATE TYPE tv AS (x VARIANT);
+                CREATE TABLE DATA(i INT, r cd, r2 cd, a INT ARRAY, m MAP<VARCHAR, INT>);
+                CREATE VIEW OUT AS SELECT
+                  CAST(i AS VARIANT) IS NULL AS ci,
+                  CAST(r AS VARIANT) IS NULL AS cr,
+                  CAST(a AS VARIANT) IS NULL AS ca,
+                  CAST(m AS VARIANT) IS NULL AS cm,
+                  SAFE_CAST(i AS VARIANT) IS NULL AS sci,
+                  TO_JSON(CAST(i AS VARIANT)) AS j,
+                  CAST(ARRAY[i] AS VARIANT)[1] IS NULL AS ix,
+                  CAST(MAP['x', i] AS VARIANT)['x'] IS NULL AS mk,
+                  CAST(r2 AS VARIANT)['kind'] IS NULL AS fld,
+                  CAST(CAST(ARRAY[i] AS VARIANT) AS VARIANT ARRAY)[1] IS NULL AS va,
+                  CAST(CAST(MAP['x', i] AS VARIANT) AS MAP<VARCHAR, VARIANT>)['x'] IS NULL AS vm,
+                  (CAST(CAST(MAP['x', i] AS VARIANT) AS tv)).x IS NULL AS vt,
+                  TO_JSON(VARIANT_FILTER(CAST(MAP['x', i, 'y', 1] AS VARIANT), (k, x) -> x IS NOT NULL)) AS f,
+                  TO_JSON(VARIANT_MAP(CAST(MAP['x', i, 'y', 1] AS VARIANT), (k, x) -> x IS NULL)) AS mp,
+                  TO_JSON(VARIANT_DEEP_FILTER(CAST(ARRAY[i, 1] AS VARIANT), (p, x) -> x IS NOT NULL)) AS df,
+                  TO_JSON(VARIANT_DEEP_MAP(CAST(ARRAY[i, 1] AS VARIANT), (p, x) -> x IS NULL)) AS dm,
+                  TO_JSON(CAST(ARRAY[i] AS VARIANT)) AS ja,
+                  PARSE_JSON('[null]')[1] IS NULL AS jn
+                FROM DATA;""").withStringTrim();
+        ccs.stepWeightOne("INSERT INTO DATA VALUES (NULL, NULL, ROW(NULL, 'on'), NULL, NULL)", """
+                 ci   | cr   | ca   | cm   | sci  | j  | ix   | mk   | fld  | va   | vm   | vt   | f       | mp                   | df  | dm           | ja     | jn
+                -------------------------------------------------------------------------------------------------------------------------------------------------------------
+                 true | true | true | true | true |NULL| true | true | true | true | true | true | {"y":1} | {"x":true,"y":false} | [1] | [true,false] | [null] | false""");
     }
 
     @Test

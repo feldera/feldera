@@ -222,6 +222,11 @@ impl FlatVariant {
         }
     }
 
+    /// The SQL value of an array element or a map value: `None` for a SQL NULL.
+    pub(crate) fn sql_value(self) -> Option<FlatVariant> {
+        (self.as_bytes()[0] != TAG_SQL_NULL).then_some(self)
+    }
+
     /// Map lookup by string key; missing key or non-map yields SqlNull.
     /// Same semantics as `Variant::index_string`, but the result shares the
     /// buffer instead of cloning the subtree.
@@ -2958,19 +2963,19 @@ mod tests {
 
     // Differential tests for the native JSON_*/VARIANT_* functions.
 
-    fn filter_predicate(label: &Option<Variant>, v: &Variant) -> Option<bool> {
-        if matches!(v, Variant::Boolean(_)) {
+    fn filter_predicate(label: &Option<Variant>, v: &Option<Variant>) -> Option<bool> {
+        if matches!(v, Some(Variant::Boolean(_))) {
             return None;
         }
         // Result depends on both labels and values in v.
         Some(
             matches!(label, Some(Variant::String(s)) if hash_of(&s.str()) % 2 == 0)
-                || matches!(v, Variant::String(_) | Variant::Map(_)),
+                || matches!(v, Some(Variant::String(_) | Variant::Map(_))),
         )
     }
 
-    fn deep_predicate(label: &Option<SqlString>, v: &Variant) -> Option<bool> {
-        if matches!(v, Variant::Boolean(_)) {
+    fn deep_predicate(label: &Option<SqlString>, v: &Option<Variant>) -> Option<bool> {
+        if matches!(v, Some(Variant::Boolean(_))) {
             return None;
         }
         Some(
@@ -2982,18 +2987,22 @@ mod tests {
         )
     }
 
-    fn map_mapper(label: &Option<Variant>, v: &Variant) -> Option<Variant> {
-        if matches!(v, Variant::Boolean(_)) {
+    fn map_mapper(label: &Option<Variant>, v: &Option<Variant>) -> Option<Variant> {
+        if matches!(v, Some(Variant::Boolean(_))) {
             return None;
         }
         // Result incorporates JSON labels.
         Some(Variant::Array(
-            vec![label.clone().unwrap_or(Variant::SqlNull), v.clone()].into(),
+            vec![
+                label.clone().unwrap_or(Variant::SqlNull),
+                v.clone().unwrap_or(Variant::SqlNull),
+            ]
+            .into(),
         ))
     }
 
-    fn deep_mapper(label: &Option<SqlString>, v: &Variant) -> Option<Variant> {
-        if matches!(v, Variant::VariantNull) {
+    fn deep_mapper(label: &Option<SqlString>, v: &Option<Variant>) -> Option<Variant> {
+        if matches!(v, Some(Variant::VariantNull)) {
             return None;
         }
         let path = label.as_ref().map_or("", |p| p.str());
@@ -3009,8 +3018,8 @@ mod tests {
             let r1 = crate::variant::variant_filter_(a.clone(), filter_predicate);
             let r2 = functions::variant_filter_fv_(
                 a2,
-                |l: &Option<FlatVariant>, v: &FlatVariant| {
-                    filter_predicate(&l.as_ref().map(Variant::from), &Variant::from(v))
+                |l: &Option<FlatVariant>, v: &Option<FlatVariant>| {
+                    filter_predicate(&l.as_ref().map(Variant::from), &v.as_ref().map(Variant::from))
                 },
             );
             prop_assert_eq!(r1, r2.as_ref().map(Variant::from));
@@ -3022,8 +3031,8 @@ mod tests {
             let r1 = crate::variant::variant_map_(a.clone(), map_mapper);
             let r2 = functions::variant_map_fv_(
                 a2,
-                |l: &Option<FlatVariant>, v: &FlatVariant| {
-                    map_mapper(&l.as_ref().map(Variant::from), &Variant::from(v))
+                |l: &Option<FlatVariant>, v: &Option<FlatVariant>| {
+                    map_mapper(&l.as_ref().map(Variant::from), &v.as_ref().map(Variant::from))
                         .map(|r| FlatVariant::from(&r))
                 },
             );
@@ -3036,7 +3045,9 @@ mod tests {
             let r1 = crate::variant::variant_deep_filter_(a.clone(), deep_predicate);
             let r2 = functions::variant_deep_filter_fv_(
                 a2,
-                |l: &Option<SqlString>, v: &FlatVariant| deep_predicate(l, &Variant::from(v)),
+                |l: &Option<SqlString>, v: &Option<FlatVariant>| {
+                    deep_predicate(l, &v.as_ref().map(Variant::from))
+                },
             );
             prop_assert_eq!(r1, r2.as_ref().map(Variant::from));
         }
@@ -3047,8 +3058,8 @@ mod tests {
             let r1 = crate::variant::variant_deep_map_(a.clone(), deep_mapper);
             let r2 = functions::variant_deep_map_fv_(
                 a2,
-                |l: &Option<SqlString>, v: &FlatVariant| {
-                    deep_mapper(l, &Variant::from(v)).map(|r| FlatVariant::from(&r))
+                |l: &Option<SqlString>, v: &Option<FlatVariant>| {
+                    deep_mapper(l, &v.as_ref().map(Variant::from)).map(|r| FlatVariant::from(&r))
                 },
             );
             prop_assert_eq!(r1, r2.as_ref().map(Variant::from));

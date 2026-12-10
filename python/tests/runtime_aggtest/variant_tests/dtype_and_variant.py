@@ -49,10 +49,10 @@ class varnttst_int_to_variant(TstView):
             },
             {
                 "id": 1,
-                "tiny_int_varnt": "null",
-                "small_int_varnt": "null",
-                "int_varnt": "null",
-                "bigint_varnt": "null",
+                "tiny_int_varnt": None,
+                "small_int_varnt": None,
+                "int_varnt": None,
+                "bigint_varnt": None,
             },
         ]
         self.sql = """CREATE MATERIALIZED VIEW int_to_variant AS SELECT
@@ -174,10 +174,10 @@ class varnttst_un_int_to_variant(TstView):
             },
             {
                 "id": 1,
-                "un_tiny_int_varnt": "null",
-                "un_small_int_varnt": "null",
-                "un_int_varnt": "null",
-                "un_bigint_varnt": "null",
+                "un_tiny_int_varnt": None,
+                "un_small_int_varnt": None,
+                "un_int_varnt": None,
+                "un_bigint_varnt": None,
             },
         ]
         self.sql = """CREATE MATERIALIZED VIEW un_int_to_variant AS SELECT
@@ -291,7 +291,7 @@ class varnttst_bool_to_variant(TstView):
         self.data = [
             {"id": 0, "bool1_varnt": "true"},
             {"id": 1, "bool1_varnt": "false"},
-            {"id": 2, "bool1_varnt": "null"},
+            {"id": 2, "bool1_varnt": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW bool_to_variant AS SELECT
                       id,
@@ -330,7 +330,7 @@ class varnttst_decimal_to_variant(TstView):
         # checked manually
         self.data = [
             {"id": 0, "decimall_varnt": "1111.52"},
-            {"id": 1, "decimall_varnt": "null"},
+            {"id": 1, "decimall_varnt": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW decimal_to_variant AS SELECT
                       id,
@@ -390,7 +390,7 @@ class varnttst_float_to_variant(TstView):
         # checked manually
         self.data = [
             {"id": 0, "real1_varnt": "57681.18", "double1_varnt": "-38.2711234601246"},
-            {"id": 1, "real1_varnt": "null", "double1_varnt": "null"},
+            {"id": 1, "real1_varnt": None, "double1_varnt": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW float_to_variant AS SELECT
                       id,
@@ -480,10 +480,10 @@ class varnttst_string_to_variant(TstView):
             },
             {
                 "id": 1,
-                "char_varnt": "null",
-                "charn_varnt": "null",
-                "vchar_varnt": "null",
-                "vcharn_varnt": "null",
+                "char_varnt": None,
+                "charn_varnt": None,
+                "vchar_varnt": None,
+                "vcharn_varnt": None,
             },
         ]
         self.sql = """CREATE MATERIALIZED VIEW string_to_variant AS SELECT
@@ -574,7 +574,7 @@ class varnttst_binary_to_variant(TstView):
         # checked manually
         self.data = [
             {"id": 0, "binary_varnt": "[12,22,32]", "vbinary_varnt": "[23,56,33,21]"},
-            {"id": 1, "binary_varnt": "null", "vbinary_varnt": "null"},
+            {"id": 1, "binary_varnt": None, "vbinary_varnt": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW binary_to_variant AS SELECT
                       id,
@@ -662,10 +662,10 @@ class varnttst_time_to_variant(TstView):
             },
             {
                 "id": 1,
-                "datee_varnt": "null",
-                "tmestmp_varnt": "null",
-                "tmestmp_tz_varnt": "null",
-                "timee_varnt": "null",
+                "datee_varnt": None,
+                "tmestmp_varnt": None,
+                "tmestmp_tz_varnt": None,
+                "timee_varnt": None,
             },
         ]
         self.sql = """CREATE MATERIALIZED VIEW time_to_variant AS SELECT
@@ -725,7 +725,7 @@ class varnttst_auuid_to_variant(TstView):
         # checked manually
         self.data = [
             {"id": 0, "uuid1_varnt": '"724b11b7-5a71-4d18-b241-299f82d9b403"'},
-            {"id": 1, "uuid1_varnt": "null"},
+            {"id": 1, "uuid1_varnt": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW uuid_to_variant AS SELECT
                       id,
@@ -785,9 +785,9 @@ class varnttst_cmpx_to_variant(TstView):
             },
             {
                 "id": 1,
-                "arr_varnt": "null",
-                "map_varnt": "null",
-                "roww_varnt": "null",
+                "arr_varnt": None,
+                "map_varnt": None,
+                "roww_varnt": None,
             },
         ]
         self.sql = """CREATE MATERIALIZED VIEW cmpx_to_variant AS SELECT
@@ -808,7 +808,7 @@ class varnttst_variant_to_cmpx(TstView):
                 "map": [("1", 22), ("2", 44)],
                 "roww": {"int": 20, "var": "bye bye!"},
             },
-            {"id": 1, "arr": None, "map": None, "roww": {"int": None, "var": None}},
+            {"id": 1, "arr": None, "map": None, "roww": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW variant_to_cmpx AS SELECT
                       id,
