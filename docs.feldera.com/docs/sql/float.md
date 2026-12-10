@@ -203,6 +203,11 @@ Some results differ from the results that IEEE 754 specifies:
     <td>Floor function: nearest integer value less than or equal to argument (result is a floating point value)</td>
   </tr>
   <tr>
+    <td><a id="haversine_km"></a><code>HAVERSINE_KM(lat1, lon1, lat2, lon2)</code></td>
+    <td><code>DOUBLE</code></td>
+    <td>The great-circle distance in kilometers between the points (<code>lat1</code>, <code>lon1</code>) and (<code>lat2</code>, <code>lon2</code>). All arguments are in degrees. A value outside the range [-90, 90] for a latitude or [-180, 180] for a longitude wraps around the sphere: for example, the point (100, 0) is the same as the point (80, 180). The function uses the haversine formula on a sphere with a radius of 6371 km, the mean radius of the Earth. <code>haversine_km</code> only supports arguments of type double, so all other types are cast to double. Returns a double.</td>
+  </tr>
+  <tr>
     <td><a id="is_inf"></a><code>IS_INF(value)</code></td>
     <td><code>REAL</code>, <code>DOUBLE</code></td>
     <td>Returns true if the value is infinite.</td>

@@ -1307,6 +1307,41 @@ public class TrigonometryTests extends SqlIoTest {
         );
     }
 
+    // Validated with Python: the math module computes the expected values with the haversine formula;
+    // a second formula, the chord between the 3D unit vectors of the points, agrees within 1e-12 km.
+    @Test
+    public void testHaversineKm() {
+        this.qst("""
+                SELECT CAST(HAVERSINE_KM(0, 0, 0, 90) AS VARCHAR),
+                       CAST(HAVERSINE_KM(90, 0, -90, 0) AS VARCHAR),
+                       CAST(HAVERSINE_KM(0, -179, 0, 179) AS VARCHAR),
+                       CAST(HAVERSINE_KM(51.5, 0, 51.5, 0) AS VARCHAR);
+                 quarter            | poles              | antimeridian       | same
+                ---------------------------------------------------------------------
+                 10007.543398010284 | 20015.086796020572 | 222.38985328911653 | 0.0
+                (1 row)
+
+                SELECT HAVERSINE_KM(NULL, 0, 0, 0), CAST(HAVERSINE_KM(CAST('NaN' AS DOUBLE), 0, 0, 0) AS VARCHAR);
+                 null | nan
+                ------------
+                NULL  | NaN
+                (1 row)""");
+        var ccs = this.getCCS("""
+                CREATE TABLE t(lat1 DOUBLE, lon1 DOUBLE, lat2 DOUBLE NOT NULL, lon2 INT);
+                CREATE VIEW v AS SELECT CAST(HAVERSINE_KM(lat1, lon1, lat2, lon2) AS VARCHAR) AS d
+                FROM t;""").withStringTrim();
+        // (100, 0) and (80, 180) are one point; rounding makes the haversine term negative
+        ccs.step("""
+                INSERT INTO t VALUES (48.8566e0, 2.3522e0, 51.5074e0, 0),
+                    (-33.8688e0, 151.2093e0, 40.7128e0, -74), (NULL, 0, 0, 0), (100, 0, 80, 180);""", """
+                 d                 | weight
+                ----------------------------
+                 338.9738808579183 | 1
+                 15989.26000137763 | 1
+                 0.0               | 1
+                NULL               | 1""");
+    }
+
     @Test
     public void testArcHyperbolicFail() {
         this.qf("SELECT acosh('-Infinity'::float8)", "input (-inf) out of range [1, Infinity]");

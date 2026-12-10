@@ -1,6 +1,6 @@
 use crate::{
     SqlString, finite_or_null, some_function1, some_polymorphic_function1,
-    some_polymorphic_function2, some_polymorphic_null_function1,
+    some_polymorphic_function2, some_polymorphic_function4, some_polymorphic_null_function1,
 };
 use dbsp::algebra::{F32, F64};
 use lexical_core::format::STANDARD;
@@ -376,6 +376,28 @@ pub fn atan2_d_d(y: F64, x: F64) -> F64 {
 }
 
 some_polymorphic_function2!(atan2, d, F64, d, F64, F64);
+
+/// Mean radius of the Earth in kilometers.
+const EARTH_RADIUS_KM: f64 = 6371.0;
+
+/// Great-circle distance in kilometers between two points given in degrees.
+#[doc(hidden)]
+pub fn haversine_km_d_d_d_d(lat1: F64, lon1: F64, lat2: F64, lon2: F64) -> F64 {
+    let lat1 = lat1.into_inner();
+    let lon1 = lon1.into_inner();
+    let lat2 = lat2.into_inner();
+    let lon2 = lon2.into_inner();
+
+    let half_dlat_sin = ((lat2 - lat1).to_radians() / 2.0).sin();
+    let half_dlon_sin = ((lon2 - lon1).to_radians() / 2.0).sin();
+    let h = half_dlat_sin.powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * half_dlon_sin.powi(2);
+    // Rounding can push h outside [0, 1]; clamp keeps NaN
+    let h = h.clamp(0.0, 1.0);
+    (2.0 * EARTH_RADIUS_KM * h.sqrt().asin()).into()
+}
+
+some_polymorphic_function4!(haversine_km, d, F64, d, F64, d, F64, d, F64, F64);
 
 #[inline(always)]
 #[doc(hidden)]

@@ -1531,6 +1531,14 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                             this.ensureDouble(node, ops, i);
                         return compilePolymorphicFunction(true, call, node, type, ops, 2);
                     }
+                    case "haversine_km": {
+                        DBSPExpression expr = this.strictnessCheck(ops, type);
+                        if (expr != null)
+                            return expr;
+                        for (int i = 0; i < ops.size(); i++)
+                            this.ensureDouble(node, ops, i);
+                        return compilePolymorphicFunction(true, call, node, type, ops, 4);
+                    }
                     case "split": {
                         // Calcite should be doing this, but it doesn't.
                         for (int i = 0; i < ops.size(); i++)

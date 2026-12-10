@@ -126,6 +126,7 @@
 * `GROUPING SETS`: [grammar](grammar.md#grouping-functions)
 * `GROUPING_ID`: [grammar](grammar.md#grouping-functions)
 * `GUNZIP`: [binary](binary.md#gunzip)
+* `HAVERSINE_KM`: [float](float.md#haversine_km)
 * `HOP`: [table](table.md#hop)
 * `HOUR`: [datetime](datetime.md#date_hour), [datetime](datetime.md#time_hour), [datetime](datetime.md#timestamp_hour)
 * `IF`: [comparisons](comparisons.md#if)
