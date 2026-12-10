@@ -3005,7 +3005,7 @@ impl DeltaTableInputEndpointInner {
     ///
     /// On failure before the limit: sets connector health to unhealthy, logs a warning with
     /// `description` as the message prefix, sleeps using [`calculate_backoff_delay`], then retries.
-    /// On final failure it updates health, reports a diagnostic, and returns `Err`.
+    /// On final failure it reports a fatal error and returns `Err`.
     async fn retry<F, Fut, T, E>(
         &self,
         description: &str,
@@ -3029,9 +3029,8 @@ impl DeltaTableInputEndpointInner {
                 Err(e) => {
                     retry_count += 1;
                     if retry_count - 1 == max_retries {
+                        // The connector stops, so its health no longer changes.
                         let message = format!("{description} after {retry_count} attempts: {e}");
-                        self.consumer
-                            .update_connector_health(ConnectorHealth::unhealthy(&message));
                         self.consumer.report_diagnostic(
                             true,
                             ConnectorDiagnostic::from_anyhow(
@@ -3047,9 +3046,9 @@ impl DeltaTableInputEndpointInner {
                         "{description} after {retry_count} attempts: {e}; retrying in {:?}",
                         backoff_delay
                     );
+                    let message = self.redactor.redact(&message);
                     self.consumer
                         .update_connector_health(ConnectorHealth::unhealthy(&message));
-                    let message = self.redactor.redact(&message);
                     warn!("delta_table {}: {message}", &self.endpoint_name);
                     sleep(backoff_delay).await;
                 }
@@ -4168,12 +4167,12 @@ impl DeltaTableInputEndpointInner {
                 Err(e) => {
                     retry_count += 1;
                     if retry_count - 1 == max_retries {
+                        // The caller reports a fatal error, after which the health no
+                        // longer changes.
                         let message = format!(
                             "error retrieving {descr} after {retry_count} attempts{}: {e}",
                             version_suffix(version)
                         );
-                        self.consumer
-                            .update_connector_health(ConnectorHealth::unhealthy(&message));
                         return Err(anyhow!(message));
                     }
                     let backoff_delay = calculate_backoff_delay(retry_count - 1);
@@ -4182,9 +4181,9 @@ impl DeltaTableInputEndpointInner {
                         "error retrieving {descr} after {retry_count} attempts{}: {e}; retrying in {backoff_delay:?}",
                         version_suffix(version)
                     );
+                    let message = self.redactor.redact(&message);
                     self.consumer
                         .update_connector_health(ConnectorHealth::unhealthy(&message));
-                    let message = self.redactor.redact(&message);
                     warn!("delta_table {}: {message}", &self.endpoint_name);
                     sleep(backoff_delay).await;
                 }
