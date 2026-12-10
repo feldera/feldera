@@ -2483,6 +2483,19 @@ mod mock_dynamodb {
     }
 
     impl Harness {
+        /// Asserts that no health report describes the loss in `error`: a loss
+        /// is an error, and health is for retries that lose nothing.
+        pub(super) fn assert_loss_not_in_health(&self, error: &str) {
+            let reports = self.publisher.reports();
+            assert!(
+                reports.iter().all(|report| report
+                    .as_ref()
+                    .err()
+                    .is_none_or(|text| text != error && !text.contains("dropped"))),
+                "{reports:?}"
+            );
+        }
+
         pub(super) fn new() -> Self {
             let metrics = Arc::new(DynamoDBOutputMetrics::default());
             let publisher = RecordingPublisher::default();
@@ -2930,7 +2943,7 @@ mod retry_tests {
             );
             assert_eq!(harness.metric("dynamodb_output_failed_items_total"), 3.0);
             assert_eq!(harness.metric("dynamodb_output_retrying_chunks"), 0.0);
-            assert_eq!(harness.publisher.reports().last(), Some(&Err(error)));
+            harness.assert_loss_not_in_health(&error);
 
             let server = mock_server();
             mount_rest(&server, TRANSACT_TARGET, throttled());
@@ -2980,7 +2993,8 @@ mod retry_tests {
             );
             assert_eq!(harness.metric("dynamodb_output_retries_total"), 0.0);
             assert_eq!(harness.metric("dynamodb_output_failed_items_total"), 2.0);
-            assert_eq!(harness.publisher.reports(), vec![Err(error)]);
+            // The loss is an error, and no retry ran, so the health is unchanged.
+            assert!(harness.publisher.reports().is_empty(), "{error}");
         }
     }
 
@@ -3114,7 +3128,7 @@ mod retry_tests {
                     .is_err_and(|cause| cause.contains(code) && cause.contains(message)),
                 "{reports:?}"
             );
-            assert_eq!(reports.last(), Some(&Err(error)));
+            harness.assert_loss_not_in_health(&error);
         }
     }
 
@@ -3249,7 +3263,7 @@ mod retry_tests {
             "{error}"
         );
         assert_eq!(harness.metric("dynamodb_output_failed_items_total"), 2.0);
-        assert_eq!(harness.publisher.reports(), vec![Err(error)]);
+        assert!(harness.publisher.reports().is_empty(), "{error}");
 
         // Condition failures alone resubmit the rest at once: no retry, no health report.
         let server = mock_server();
@@ -3465,18 +3479,19 @@ mod retry_tests {
             policy(Some(0)),
         ));
         let error = doomed.unwrap_err().to_string();
-        assert_eq!(
-            harness.publisher.reports().last(),
-            Some(&Err(error.clone()))
+        // The lost records are an error, so the health stays that of the
+        // chunk that still retries.
+        harness.assert_loss_not_in_health(&error);
+        assert!(
+            harness.publisher.reports().last().unwrap().is_err(),
+            "{:?}",
+            harness.publisher.reports()
         );
         assert_eq!(harness.metric("dynamodb_output_retrying_chunks"), 1.0);
 
-        // A further retry of the slow chunk does not hide the lost records.
-        let reports = harness.publisher.reports().len();
         gate.release();
         assert_eq!(gate.entered(), 2);
-        assert_eq!(harness.publisher.reports().last(), Some(&Err(error)));
-        assert_eq!(harness.publisher.reports().len(), reports);
+        harness.assert_loss_not_in_health(&error);
 
         gate.release();
         finish(slow).unwrap();
@@ -3485,26 +3500,23 @@ mod retry_tests {
     }
 
     #[test]
-    fn a_terminal_failure_stays_unhealthy_until_a_later_success() {
+    fn a_retry_that_gives_up_ends_the_retry_health() {
         let server = mock_server();
         mount(&server, on_item(BATCH_TARGET, 1).respond_with(throttled()));
-        mount(&server, on_item(BATCH_TARGET, 2).respond_with(ok()));
         let harness = Harness::new();
 
-        finish(harness.write_batch(single_attempt_client(&server), puts(&[1]), policy(Some(1))))
-            .unwrap_err();
+        let error_text = finish(harness.write_batch(
+            single_attempt_client(&server),
+            puts(&[1]),
+            policy(Some(1)),
+        ))
+        .unwrap_err()
+        .to_string();
+        // The retry made the sink unhealthy.  Giving up ends the retry, so the
+        // sink is healthy again, also when no later chunk comes.
         let reports = harness.publisher.reports();
-        assert!(reports.last().unwrap().is_err(), "{reports:?}");
-        sleep(Duration::from_millis(50));
-        assert_eq!(
-            harness.publisher.reports(),
-            reports,
-            "idle: nothing restores health"
-        );
-
-        finish(harness.write_batch(single_attempt_client(&server), puts(&[2]), policy(Some(1))))
-            .unwrap();
-        assert_eq!(harness.publisher.reports().last(), Some(&Ok(())));
+        assert!(matches!(&reports[..], [.., Err(_), Ok(())]), "{reports:?}");
+        harness.assert_loss_not_in_health(&error_text);
     }
 
     #[test]

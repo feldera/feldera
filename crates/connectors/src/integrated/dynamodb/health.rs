@@ -10,14 +10,15 @@
 //! | A chunk schedules a retry        | +1 on its first retry | nothing                   |
 //! | A chunk retries past the threshold | +1 if not yet | unhealthy, with the cause, or with the outstanding failure |
 //! | A chunk succeeds                 | -1 if counted | healthy, if no chunk retries |
-//! | A chunk gives up                 | -1 if counted | unhealthy, with the failure |
+//! | A chunk gives up                 | -1 if counted | healthy, if no chunk retries and the last report was unhealthy |
 //! | A chunk is dropped (shutdown)    | -1 if counted | nothing                      |
 //!
-//! A count of zero alone is not health: the last chunk may have given up. A
-//! later success clears that failure; until then the failure is what the
-//! endpoint reports, since lost records matter more than a retry in
-//! progress. Publication runs under the state lock, so two chunks cannot
-//! publish stale states out of order.
+//! A chunk that gives up loses its items, which the sink reports as an error,
+//! and not in the health: health is for retries that lose nothing.  A chunk
+//! that gives up no longer retries, so if no other chunk retries, the endpoint
+//! is healthy again.  A chunk that gives up at its first attempt never made
+//! the endpoint unhealthy, so it reports nothing.  Publication runs under the
+//! state lock, so two chunks cannot publish stale states out of order.
 
 use std::sync::{Arc, Mutex, Weak};
 
@@ -58,8 +59,6 @@ impl HealthPublisher for NoHealthPublisher {
 struct State {
     /// Chunks in a retry loop right now.
     retrying_chunks: usize,
-    /// Why the last chunk gave up, until a later chunk succeeds.
-    failure: Option<String>,
     /// The last report: `None` before the first one, then `Some(None)` for
     /// healthy and `Some(Some(description))` for unhealthy.
     published: Option<Option<String>>,
@@ -130,8 +129,7 @@ impl ChunkGuard<'_> {
     pub(crate) fn overdue(&mut self, cause: &str) {
         let mut state = self.health.state.lock().unwrap();
         self.count(&mut state);
-        let description = state.failure.clone().unwrap_or_else(|| cause.to_string());
-        self.health.publish(&mut state, Some(description));
+        self.health.publish(&mut state, Some(cause.to_string()));
     }
 
     fn count(&mut self, state: &mut State) {
@@ -149,20 +147,21 @@ impl ChunkGuard<'_> {
         self.done = true;
         let mut state = self.health.state.lock().unwrap();
         self.release(&mut state);
-        state.failure = None;
         if state.retrying_chunks == 0 {
             self.health.publish(&mut state, None);
         }
     }
 
-    /// The chunk gave up, and its items are lost.
-    pub(crate) fn failed(mut self, description: &str) {
+    /// The chunk gave up, and its items are lost.  The caller reports the
+    /// loss as an error, which is not in the health.  The chunk no longer
+    /// retries, so the endpoint is healthy again if no other chunk retries.
+    pub(crate) fn failed(mut self) {
         self.done = true;
         let mut state = self.health.state.lock().unwrap();
         self.release(&mut state);
-        state.failure = Some(description.to_string());
-        self.health
-            .publish(&mut state, Some(description.to_string()));
+        if state.retrying_chunks == 0 && matches!(state.published, Some(Some(_))) {
+            self.health.publish(&mut state, None);
+        }
     }
 
     fn release(&mut self, state: &mut State) {
@@ -277,16 +276,18 @@ mod tests {
         assert_eq!(publisher.reports(), vec![Ok(())]);
     }
 
+    /// A chunk that gives up loses its items, which is an error and not a
+    /// change of health.
     #[test]
-    fn an_outstanding_failure_outranks_a_retry_cause() {
+    fn a_failure_does_not_change_the_health() {
         let (health, publisher, _) = health();
         let mut slow = health.chunk();
         slow.overdue("throttled");
-        health.chunk().failed("gave up");
+        health.chunk().failed();
         slow.overdue("still throttled");
         assert_eq!(
             publisher.reports(),
-            vec![Err("throttled".into()), Err("gave up".into())]
+            vec![Err("throttled".into()), Err("still throttled".into())]
         );
         slow.succeeded();
         assert_eq!(publisher.reports().last(), Some(&Ok(())));
@@ -300,28 +301,27 @@ mod tests {
         assert_eq!(publisher.reports(), vec![Ok(())]);
     }
 
+    /// A chunk that gives up after a retry no longer retries, so the endpoint
+    /// is healthy again.  The loss is an error, and not in the health.
     #[test]
-    fn a_failure_is_unhealthy_until_a_later_success() {
+    fn a_failure_after_a_retry_ends_the_retry_health() {
         let (health, publisher, _) = health();
         let mut chunk = health.chunk();
         chunk.overdue("throttled");
-        chunk.failed("gave up");
+        chunk.failed();
         assert_eq!(health.retrying_chunks(), 0);
-        assert_eq!(
-            publisher.reports(),
-            vec![Err("throttled".into()), Err("gave up".into())]
-        );
+        assert_eq!(publisher.reports(), vec![Err("throttled".into()), Ok(())]);
         health.chunk().succeeded();
-        assert_eq!(publisher.reports().last(), Some(&Ok(())));
+        assert_eq!(publisher.reports(), vec![Err("throttled".into()), Ok(())]);
     }
 
     #[test]
-    fn a_first_attempt_failure_is_unhealthy_without_a_count() {
+    fn a_first_attempt_failure_reports_nothing_and_counts_nothing() {
         let (health, publisher, metrics) = health();
-        health.chunk().failed("not retryable");
+        health.chunk().failed();
         assert_eq!(health.retrying_chunks(), 0);
         assert_eq!(gauge(&metrics), 0.0);
-        assert_eq!(publisher.reports(), vec![Err("not retryable".into())]);
+        assert!(publisher.reports().is_empty());
     }
 
     #[test]
@@ -337,17 +337,18 @@ mod tests {
 
     #[test]
     fn a_failure_while_another_chunk_retries_stays_unhealthy_until_it_succeeds() {
+        // The health stays that of the chunk that still retries.
         let (health, publisher, metrics) = health();
         let mut slow = health.chunk();
         slow.overdue("slow throttled");
         let mut doomed = health.chunk();
         doomed.overdue("doomed throttled");
         assert_eq!(gauge(&metrics), 2.0);
-        doomed.failed("doomed gave up");
+        doomed.failed();
         assert_eq!(gauge(&metrics), 1.0);
         assert_eq!(
             publisher.reports().last(),
-            Some(&Err("doomed gave up".into()))
+            Some(&Err("doomed throttled".into()))
         );
         slow.succeeded();
         assert_eq!(gauge(&metrics), 0.0);
@@ -376,20 +377,24 @@ mod tests {
         assert_eq!(publisher.reports().len(), 2);
     }
 
+    /// The endpoint is unhealthy until the last chunk in a retry loop stops
+    /// retrying, whether that chunk succeeds or gives up.
     #[test]
-    fn completion_order_under_the_lock_decides_the_final_state() {
+    fn the_last_chunk_to_stop_retrying_makes_the_endpoint_healthy() {
         let (health, publisher, _) = health();
         let (mut a, mut b) = (health.chunk(), health.chunk());
         a.overdue("a");
         b.overdue("b");
         a.succeeded();
-        b.failed("b gave up");
-        assert_eq!(publisher.reports().last(), Some(&Err("b gave up".into())));
+        assert_eq!(publisher.reports().last(), Some(&Err("b".into())));
+        b.failed();
+        assert_eq!(publisher.reports().last(), Some(&Ok(())));
 
         let (mut a, mut b) = (health.chunk(), health.chunk());
         a.overdue("a");
         b.overdue("b");
-        b.failed("b gave up");
+        b.failed();
+        assert_eq!(publisher.reports().last(), Some(&Err("b".into())));
         a.succeeded();
         assert_eq!(publisher.reports().last(), Some(&Ok(())));
     }

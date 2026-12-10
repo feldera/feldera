@@ -95,8 +95,8 @@ The connector reports its health in the pipeline's connector statistics:
 | -------------------------------------------- | --------------------------------------- |
 | A chunk has retried for less than 10 seconds | Unchanged: a retry under load is no outage |
 | A chunk has retried for 10 seconds or more   | Unhealthy, with the cause of the retry  |
-| A chunk gave up                              | Unhealthy, with the error, until a later chunk lands |
-| No chunk retries and the last chunk landed   | Healthy                                 |
+| A chunk gave up                              | Healthy, if no other chunk retries. The lost records are a connector error. |
+| No chunk retries and a chunk landed          | Healthy                                 |
 
 A pipeline stop ends every retry loop without a health report. The records
 of a chunk in flight at the stop are lost, since the connector is not fault

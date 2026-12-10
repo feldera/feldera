@@ -427,7 +427,7 @@ impl<'a> ChunkRetries<'a> {
     }
 
     fn failed(self, error: anyhow::Error) -> anyhow::Error {
-        self.guard.failed(&error.to_string());
+        self.guard.failed();
         error
     }
 }
