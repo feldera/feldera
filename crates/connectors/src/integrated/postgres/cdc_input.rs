@@ -47,6 +47,7 @@ use tokio::select;
 use tokio::sync::mpsc;
 use tokio::sync::watch::{Receiver, Sender, channel};
 use tokio_postgres::NoTls;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use url::Url;
 use xxhash_rust::xxh3::xxh3_64;
@@ -373,6 +374,7 @@ impl InputReader for PostgresCdcInputReader {
                 // The flush answers the writes it completed, and only those.
                 let acks = take_acks(flushed);
                 if !acks.is_empty() {
+                    // After a fatal error, this stops the connector.
                     self.inner.acknowledge_after_step(acks);
                 }
             }
@@ -647,6 +649,10 @@ struct PostgresCdcInputInner {
     stopping: Arc<AtomicBool>,
     /// Results the stop could not answer; see [`ParkedResults`].
     parked: Arc<ParkedResults>,
+    /// Cancelled after a fatal error that the reader found, which stops the
+    /// connector.  A state transition cannot undo it, unlike a termination
+    /// sent through the pipeline state.
+    failed: CancellationToken,
 }
 
 impl PostgresCdcInputInner {
@@ -688,6 +694,7 @@ impl PostgresCdcInputInner {
             strict,
             stopping: Arc::new(AtomicBool::new(false)),
             parked: Arc::new(ParkedResults::default()),
+            failed: CancellationToken::new(),
         }
     }
 
@@ -697,13 +704,16 @@ impl PostgresCdcInputInner {
     /// The stamp is the step the flush fed, and the watcher fires when the
     /// frontier passes it: the checkpoint frontier under fault tolerance, the
     /// step-completion frontier otherwise.
-    fn acknowledge_after_step(&self, acks: DeferredAcks) {
+    ///
+    /// Returns false after a fatal error, which also cancels
+    /// [`PostgresCdcInputInner::failed`] to stop the connector.
+    fn acknowledge_after_step(&self, acks: DeferredAcks) -> bool {
         let Some(tx) = self.completion_task_tx.as_ref() else {
             // Nothing tracks steps, so there is nothing to wait for.
             for ack in acks {
                 ack();
             }
-            return;
+            return true;
         };
         let Some(flush_step) = self.consumer.current_step() else {
             // A consumer that reports step progress must say which step it is
@@ -712,6 +722,11 @@ impl PostgresCdcInputInner {
             // whose checkpoint predates their rows, and a crash after the
             // answer would lose them (#7122). Fail the endpoint and drop the
             // answers instead: etl reads those rows again on the next start.
+            if self.failed.is_cancelled() {
+                // Reported already.
+                return false;
+            }
+            self.failed.cancel();
             self.consumer.error(
                 true,
                 anyhow!(
@@ -722,7 +737,7 @@ impl PostgresCdcInputInner {
                 ),
                 None,
             );
-            return;
+            return false;
         };
         if let Err(send_error) = tx.send(HeldAcks { flush_step, acks }) {
             // The completion watcher has already stopped, so nothing will pick
@@ -734,6 +749,7 @@ impl PostgresCdcInputInner {
             let HeldAcks { flush_step, acks } = send_error.0;
             answer_durable_after_stop(&self.watcher_rx, &self.parked, flush_step, acks);
         }
+        true
     }
 
     async fn worker_task(
@@ -1037,6 +1053,12 @@ impl PostgresCdcInputInner {
                 (self.await_etl_stop(&mut pipeline_wait).await, false)
             }
             _ = table_error_monitor.run() => {
+                self.shutdown_etl_pipeline(Some(&pipeline));
+                stop_completion_watcher(&mut completion_handle, &self.endpoint_name).await;
+                (self.await_etl_stop(&mut pipeline_wait).await, false)
+            }
+            // The reader reported a fatal error.
+            _ = self.failed.cancelled() => {
                 self.shutdown_etl_pipeline(Some(&pipeline));
                 stop_completion_watcher(&mut completion_handle, &self.endpoint_name).await;
                 (self.await_etl_stop(&mut pipeline_wait).await, false)
@@ -4991,7 +5013,14 @@ pub mod tests {
         let inner = PostgresCdcInputInner::new("cdc_in", cdc_config(), Box::new(consumer.clone()));
 
         let flag = Arc::new(AtomicBool::new(false));
-        inner.acknowledge_after_step(vec![terminal(&flag)]);
+        assert!(
+            !inner.acknowledge_after_step(vec![terminal(&flag)]),
+            "the connector must stop after the fatal error"
+        );
+        assert!(
+            inner.failed.is_cancelled(),
+            "nothing would stop the connector"
+        );
 
         let (fatal, message) = consumer
             .reported_error()
@@ -5014,7 +5043,7 @@ pub mod tests {
             PostgresCdcInputInner::new("cdc_in", cdc_config(), Box::new(MockInputConsumer::new()));
 
         let flag = Arc::new(AtomicBool::new(false));
-        inner.acknowledge_after_step(vec![terminal(&flag)]);
+        assert!(inner.acknowledge_after_step(vec![terminal(&flag)]));
 
         assert!(
             answered(&flag),
@@ -5130,7 +5159,7 @@ pub mod tests {
             .close();
 
         let flag = Arc::new(AtomicBool::new(false));
-        inner.acknowledge_after_step(vec![terminal(&flag)]);
+        assert!(inner.acknowledge_after_step(vec![terminal(&flag)]));
 
         assert!(
             answered(&flag),
@@ -5157,7 +5186,7 @@ pub mod tests {
             .close();
 
         let flag = Arc::new(AtomicBool::new(false));
-        inner.acknowledge_after_step(vec![terminal(&flag)]);
+        assert!(inner.acknowledge_after_step(vec![terminal(&flag)]));
 
         assert!(
             !answered(&flag),
