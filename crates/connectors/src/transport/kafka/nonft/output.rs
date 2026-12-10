@@ -56,7 +56,6 @@ struct DeliveryState {
     pending: BTreeMap<usize, Instant>,
     /// When the last delivery succeeded.
     last_delivery: Option<Instant>,
-    failure: Option<String>,
     fatal_error: Option<String>,
     unhealthy: bool,
 }
@@ -124,7 +123,6 @@ impl KafkaOutputContext {
                     .delivered_messages
                     .fetch_add(1, Ordering::Relaxed);
                 state.last_delivery = Some(Instant::now());
-                state.failure = None;
             }
             Some(error)
                 if matches!(
@@ -158,10 +156,6 @@ impl KafkaOutputContext {
                         Some("kafka_nonft_delivery"),
                     );
                 }
-                state.failure = Some(format!(
-                    "delivery to topic '{}' failed: {error}; check broker availability, message limits, and delivery timeout settings",
-                    self.topic
-                ));
             }
         }
         self.update_health(&mut state, Instant::now());
@@ -171,9 +165,17 @@ impl KafkaOutputContext {
         self.update_health(&mut self.delivery_state.lock().unwrap(), Instant::now());
     }
 
+    /// Reports the sink unhealthy while its deliveries stall, and healthy
+    /// again when they resume.  A record that fails is lost, so the sink
+    /// reports it as an error, and not in the health.
+    ///
     /// Keep the state lock through publication: otherwise a timer can publish
     /// an obsolete unhealthy status after a delivery has restored health.
     fn update_health(&self, state: &mut DeliveryState, now: Instant) {
+        if state.fatal_error.is_some() {
+            // The sink has stopped, so its health no longer changes.
+            return;
+        }
         let progressing = state
             .last_delivery
             .is_some_and(|last| now.duration_since(last) < DELIVERY_STALL_TIMEOUT);
@@ -186,11 +188,7 @@ impl KafkaOutputContext {
                 )
             })
         });
-        let description = state
-            .fatal_error
-            .as_ref()
-            .or(state.failure.as_ref())
-            .or(overdue.as_ref());
+        let description = overdue.as_ref();
         let unhealthy = description.is_some();
         if state.unhealthy != unhealthy
             && let Some(cb) = self.callbacks.read().unwrap().as_ref()
@@ -235,12 +233,10 @@ impl ClientContext for KafkaOutputContext {
         };
 
         if fatal {
-            let mut state = self.delivery_state.lock().unwrap();
-            state.fatal_error = Some(format!(
+            self.delivery_state.lock().unwrap().fatal_error = Some(format!(
                 "Kafka producer for topic '{}' failed: {error}; {reason}; fix the broker or configuration error and restart the pipeline",
                 self.topic
             ));
-            self.update_health(&mut state, Instant::now());
         }
 
         if let Some(cb) = self.callbacks.read().unwrap().as_ref() {
@@ -415,17 +411,10 @@ impl KafkaOutputEndpoint {
             &self.shutdown,
             &mut context.metrics.count_queue_full_wait(),
         );
-        if let Err(error) = &result {
+        if result.is_err() {
             let mut state = context.delivery_state.lock().unwrap();
             state.pending.remove(&id);
             context.delivery_done.notify_all();
-            if !self.shutdown.is_cancelled() {
-                state.failure = Some(format!(
-                    "could not enqueue output for topic '{}': {error}; check broker configuration and message limits",
-                    self.config.topic
-                ));
-                context.update_health(&mut state, Instant::now());
-            }
         }
         result.map(|_| ())
     }
@@ -654,11 +643,11 @@ mod tests {
         assert!(context.delivery_state.lock().unwrap().pending.is_empty());
     }
 
-    /// A record that librdkafka refuses to enqueue, here for its size, makes
-    /// the sink unhealthy and leaves no pending entry behind; the next
-    /// delivered record restores health.
+    /// A record that librdkafka refuses to enqueue, here for its size, is an
+    /// error, because the record is lost, and leaves no pending entry behind.
+    /// It does not change the health, which is for problems that lose no data.
     #[test]
-    fn a_refused_record_reports_unhealthy_and_leaks_no_pending_entry() {
+    fn a_refused_record_is_an_error_and_leaks_no_pending_entry() {
         let cluster = MockCluster::new(1).unwrap();
         cluster.create_topic("test_topic", 1, 1).unwrap();
         let (mut endpoint, callbacks) = endpoint(&cluster, json!({}));
@@ -666,14 +655,10 @@ mod tests {
             .push_buffer(&vec![b'x'; DEFAULT_MAX_MESSAGE_SIZE + 1])
             .unwrap_err();
         assert!(error.to_string().contains("test_topic"), "{error}");
-        let status = callbacks.health_history();
-        let last = status.last().expect("the refusal is reported");
-        assert!(matches!(last.status, ConnectorHealthStatus::Unhealthy));
         assert!(
-            last.description
-                .as_deref()
-                .is_some_and(|d| d.contains("could not enqueue")),
-            "{last:?}"
+            callbacks.health_history().is_empty(),
+            "{:?}",
+            callbacks.health_history()
         );
         assert!(
             endpoint
@@ -686,31 +671,34 @@ mod tests {
                 .is_empty()
         );
         endpoint.push_buffer(b"fits").unwrap();
-        wait(
-            || {
-                matches!(
-                    callbacks.health_status(),
-                    Some(ConnectorHealthStatus::Healthy)
-                )
-            },
-            30_000,
-        )
-        .expect("a delivered record restores health");
+        endpoint.batch_end().unwrap();
+        assert!(
+            callbacks.health_history().is_empty(),
+            "{:?}",
+            callbacks.health_history()
+        );
     }
 
+    /// A fatal error does not change the health.
     #[test]
-    fn a_fatal_error_cannot_be_cleared_by_delivery() {
-        let (context, callbacks) = context();
-        let id = context.start_delivery();
-        context.error(
+    fn a_fatal_error_leaves_the_health_alone() {
+        let cluster = MockCluster::new(1).unwrap();
+        cluster.create_topic("test_topic", 1, 1).unwrap();
+        let (mut endpoint, callbacks) = endpoint(&cluster, json!({}));
+        endpoint.kafka_producer.context().error(
             KafkaError::Global(RDKafkaErrorCode::Fatal),
             "test fatal error",
         );
-        context.complete_delivery(id, None);
-        assert!(matches!(
-            callbacks.health_status(),
-            Some(ConnectorHealthStatus::Unhealthy)
-        ));
+        let errors = callbacks.errors();
+        assert!(matches!(errors[..], [(true, ..)]), "{errors:?}");
+        endpoint.push_buffer(b"after the fatal error").unwrap();
+        endpoint.batch_end().unwrap();
+        assert_eq!(callbacks.errors().len(), 1, "{:?}", callbacks.errors());
+        assert!(
+            callbacks.health_history().is_empty(),
+            "{:?}",
+            callbacks.health_history()
+        );
     }
 
     /// `batch_end` returns only after Kafka acknowledges the batch, so that
@@ -782,8 +770,23 @@ mod tests {
         assert!(batch.join().unwrap().is_err());
     }
 
+    /// A record that times out before delivery is lost, so the sink reports
+    /// an error for it, and not an unhealthy status.  The sink delivers again,
+    /// and is healthy, once the broker is back.
     #[test]
-    fn enqueue_after_delivery_timeout_does_not_restore_health() {
+    fn a_delivery_timeout_is_an_error_not_unhealthy() {
+        // The outage can also stall a record long enough to make the sink
+        // unhealthy, but no health report may describe the lost records.
+        let assert_no_loss_in_health = |callbacks: &RecordingCallbacks| {
+            let health = callbacks.health_history();
+            assert!(
+                health.iter().all(|health| health
+                    .description
+                    .as_deref()
+                    .is_none_or(|text| text.contains("waited") && !text.contains("failed"))),
+                "{health:?}"
+            );
+        };
         let cluster = MockCluster::new(1).unwrap();
         cluster.create_topic("test_topic", 1, 1).unwrap();
         let (mut endpoint, callbacks) = endpoint(
@@ -798,19 +801,20 @@ mod tests {
         endpoint.push_buffer(b"will expire").unwrap();
         // This push waits until the first delivery fails and frees its queue slot.
         endpoint.push_buffer(b"also expires").unwrap();
-        assert!(matches!(
-            callbacks.health_status(),
-            Some(ConnectorHealthStatus::Unhealthy)
-        ));
         wait(
             || callbacks.metric("kafka_output_delivery_errors_total") == 2.0,
             15_000,
         )
         .expect("the explicit timeout must still apply");
-        assert!(matches!(
-            callbacks.health_status(),
-            Some(ConnectorHealthStatus::Unhealthy)
-        ));
+        let errors = callbacks.errors();
+        assert!(
+            errors.len() == 2
+                && errors
+                    .iter()
+                    .all(|(fatal, tag, _)| !fatal && *tag == Some("kafka_nonft_delivery")),
+            "{errors:?}"
+        );
+        assert_no_loss_in_health(&callbacks);
         cluster.broker_up(1).unwrap();
         // Use this producer's connection and metadata: probing with another
         // client does not ensure this producer has reconnected before its short
@@ -839,9 +843,13 @@ mod tests {
             90_000,
         )
         .expect("a record must be delivered after the broker is back");
-        assert!(matches!(
-            callbacks.health_status(),
-            Some(ConnectorHealthStatus::Healthy)
-        ));
+        assert_no_loss_in_health(&callbacks);
+        let health = callbacks.health_history();
+        assert!(
+            health
+                .last()
+                .is_none_or(|health| matches!(health.status, ConnectorHealthStatus::Healthy)),
+            "{health:?}"
+        );
     }
 }
