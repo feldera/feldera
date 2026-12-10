@@ -4156,7 +4156,7 @@ pub mod test_http_helpers {
         assert!(read_file_output(output_path).is_empty());
     }
 }
-#[cfg(any(test, feature = "testing"))]
+#[cfg(all(any(test, feature = "testing"), feature = "with-kafka"))]
 pub mod test_with_kafka {
     use std::{thread::sleep, time::Duration};
 
