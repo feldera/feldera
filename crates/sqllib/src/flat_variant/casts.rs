@@ -342,9 +342,8 @@ pub trait DecodeFV: Sized {
     fn decode(bytes: &[u8]) -> Result<Self, Box<dyn Error>>;
 
     /// Option semantics: nulls become None for concrete targets. `FlatVariant`
-    /// overrides this to always wrap, matching the enum, where
-    /// `Option<Variant>` gets its conversion from core's `From<T> for
-    /// Option<T>` and a JSON null stays a variant-null value.
+    /// overrides this: a SQL NULL becomes None, and a JSON null stays a
+    /// variant-null value.
     fn decode_option(bytes: &[u8]) -> Result<Option<Self>, Box<dyn Error>> {
         match bytes[0] {
             TAG_SQL_NULL | TAG_VARIANT_NULL => Ok(None),
@@ -487,7 +486,7 @@ impl DecodeFV for FlatVariant {
     }
 
     fn decode_option(bytes: &[u8]) -> Result<Option<Self>, Box<dyn Error>> {
-        Ok(Some(FlatVariant::from_bytes(bytes)))
+        Ok(FlatVariant::from_bytes(bytes).sql_value())
     }
 }
 

@@ -114,6 +114,15 @@ value is different from the SQL `NULL` value.  It is used to implement
 the JSON `null` value.  An important difference is that two `VARIANT`
 `null` values are equal, whereas `NULL` in SQL is not equal to anything.
 
+A SQL `NULL` cast to `VARIANT` produces a SQL `NULL`.  The elements of
+an array and the values of an object inside a `VARIANT` have the type
+`VARIANT`, and, as in any `ARRAY` or `MAP`, they can be `NULL`.  When
+an `ARRAY`, a `MAP`, or a value of a user-defined type is cast to
+`VARIANT`, its `NULL` elements, values, and fields stay `NULL`; they do
+not become `VARIANT` `null` values.  Reading such an element, e.g., by
+indexing, produces `NULL`.  The string that `TO_JSON` returns contains
+`null` for it.
+
 Converting a user-defined type to a `VARIANT` produces a `VARIANT`
 storing a value of type `MAP<VARCHAR, VARIANT>`, where each field of
 the map corresponds to a field of the user-defined structure.
@@ -200,6 +209,7 @@ SELECT TRY_PARSE_JSON('null') IS NULL;
 `TO_JSON` converts a `VARIANT` value to a `VARCHAR`:
 
 - the `VARIANT` `null` value is converted to the string `null`
+- a `NULL` element of an array, or a `NULL` value of an object, is represented as `null`
 - a `VARIANT` wrapping a Boolean value is converted to the respective Boolean string `true` or `false`
 - a `VARIANT` wrapping any numeric value (`DECIMAL`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `TINYINT UNSIGNED`,
   `SMALLINT UNSIGNED`, `INT UNSIGNED`, `BIGINT UNSIGNED`, `REAL`, `DOUBLE`) is converted
@@ -321,7 +331,8 @@ SELECT VARIANT_FILTER(
 
 The predicate is called once per top-level field of the object; both
 arguments are `VARIANT` values, and a field holding a nested object or
-array is passed whole, as a single value:
+array is passed whole, as a single value.  The value is `NULL` when the
+field is `NULL`:
 
 | `k`         | `x`                                | `TYPEOF(x) = 'VARCHAR'` |
 |-------------|------------------------------------|-------------------------|
@@ -415,13 +426,14 @@ the input:
   result is the result of the function;
 - the lambda may produce a value of any type; it is converted to a
   `VARIANT` automatically;
-- a SQL `NULL` produced by the lambda becomes a JSON `null` inside an
-  object;
+- the value is `NULL` when the field is `NULL`;
+- a `NULL` produced by the lambda becomes a `NULL` value of the object;
+  the string that `TO_JSON` returns contains `null` for it;
 - the function does not recurse into nested objects;
 - a SQL `NULL` argument produces a SQL `NULL` result.
 
 ```sql
--- double every numeric value; non-numbers become JSON nulls
+-- double every numeric value; non-numbers become NULL
 SELECT TO_JSON(VARIANT_MAP(PARSE_JSON('{"a": 1, "b": "x"}'),
                            (k, x) -> CAST(x AS BIGINT) * 2));
 -- {"a":2,"b":null}
@@ -442,10 +454,10 @@ leaves, i.e. the values that are not objects or arrays:
 - the first lambda argument is the leaf's dot-joined path, a nullable
   `VARCHAR`, with the same syntax as in `VARIANT_DEEP_FILTER`: array
   elements use 1-based bracket components, e.g. `e[1].f`;
-- JSON `null` values are leaves too, and are passed to the lambda;
+- JSON `null` values are leaves too, and are passed to the lambda; a
+  `NULL` leaf is passed as `NULL`;
 - the lambda may produce a value of any type; it is converted to a
-  `VARIANT` automatically, and a SQL `NULL` result becomes a JSON
-  `null` in place;
+  `VARIANT` automatically, and a `NULL` result becomes a `NULL` leaf;
 - a top-level scalar is a single leaf with a `NULL` path; the lambda's
   result is the result of the function;
 - fields with non-string keys are kept untouched, without
@@ -763,7 +775,7 @@ SELECT PARSE_JSON('[1,2,3]')
 SELECT PARSE_JSON('{"a": 1, "b": 2}')
 {"a"=1,"b"=2}
 
--- all the following are strings
+-- all the following produce strings, except for a NULL argument
 SELECT TO_JSON(PARSE_JSON(1))
 1
 
@@ -777,10 +789,10 @@ SELECT TO_JSON(PARSE_JSON('"a"'))
 "a"
 
 SELECT TO_JSON(PARSE_JSON('false'))
-FALSE
+false
 
 SELECT TO_JSON(PARSE_JSON('null'))
-NULL
+null
 
 SELECT TO_JSON(PARSE_JSON(NULL))
 NULL
@@ -817,8 +829,8 @@ CREATE TYPE t AS (sa s ARRAY);
 SELECT TO_JSON(CAST(t(ARRAY[s(2, 'a', ARRAY[1, NULL, 3]), s(3, 'b', ARRAY())]) AS VARIANT));
 {"sa":[{"a":[1,NULL,3],"i":2,"s":"a"},{"a":[],"i":3,"s":"b"}]}
 
--- A NULL structure converts to a VARIANT null, but a structure whose
--- fields are all NULL converts to an object
+-- A NULL structure converts to NULL, but a structure whose fields
+-- are all NULL converts to an object
 SELECT TO_JSON(CAST(s(NULL, NULL, NULL) AS VARIANT));
 {"a":null,"i":null,"s":null}
 

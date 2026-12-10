@@ -46,7 +46,9 @@ class VariantMapFunction extends CustomFunctions.NonOptimizedFunction {
                 // The label is NULL when the variant does not hold a map
                 RelDataType labelType = typeFactory.createTypeWithNullability(
                         typeFactory.createSqlType(labelTypeName), true);
-                RelDataType valueType = typeFactory.createSqlType(SqlTypeName.VARIANT);
+                // The value is NULL when the item is NULL
+                RelDataType valueType = typeFactory.createTypeWithNullability(
+                        typeFactory.createSqlType(SqlTypeName.VARIANT), true);
                 GenericLambdaTypeChecker lambdaChecker =
                         new GenericLambdaTypeChecker(signature, labelType, valueType);
                 // The lambda may return any type; the result is converted to VARIANT

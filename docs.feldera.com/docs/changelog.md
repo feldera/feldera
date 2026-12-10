@@ -10,11 +10,34 @@ Source edition can be found on github.
 
 ## Unreleased
 
-- Behavior change (SQL): a `NULL` value of a user-defined type (`ROW`)
-  converts to a `VARIANT` null when cast to `VARIANT`, also inside an
-  `ARRAY` or a `MAP`.  Before, it converted to an object whose fields are
-  all `null`.  A non-`NULL` value whose fields are `NULL` still converts
-  to that object.
+- Behavior change (SQL): SQL `NULL` values and `VARIANT` values now
+  convert consistently (see [the `VARIANT` type](/sql/json#the-variant-type)).
+  Before, some conversions produced a `VARIANT` value that was neither
+  `NULL` nor `VARIANTNULL()`: `IS NULL` was false, the value was not equal
+  to `VARIANTNULL()`, and `TYPEOF` returned `'NULL'` for it.  These
+  conversions now produce `NULL`:
+  - A `NULL` value cast to `VARIANT`.
+  - A `NULL` element of an array, or a `NULL` value of an object, read from
+    a `VARIANT`: `CAST(ARRAY[x] AS VARIANT)[1]` is `NULL` when `x` is
+    `NULL`.  This applies to indexing, to a cast of a `VARIANT` to an
+    `ARRAY`, a `MAP`, or a user-defined type, and to the value argument of
+    the lambdas of `VARIANT_FILTER`, `VARIANT_MAP`, `VARIANT_DEEP_FILTER`
+    and `VARIANT_DEEP_MAP`.
+
+  Two other conversions change:
+  - A `NULL` value of a user-defined type inside an `ARRAY` or a `MAP`
+    stays `NULL` when the `ARRAY` or `MAP` is cast to `VARIANT`.  Before,
+    it converted to an object whose fields are all `null`.  A value whose
+    fields are all `NULL` still converts to such an object.
+  - A `VARIANT` that does not store a `MAP`, such as `VARIANTNULL()` or a
+    number, is `NULL` when cast to a `ROW` type or a user-defined type.
+    Before, it converted to a value whose fields are all `NULL`.
+
+  The results of `TO_JSON` change with these values:
+  `TO_JSON(CAST(x AS VARIANT))` is now `NULL` when `x` is `NULL`; before,
+  it was the string `null`.  `TO_JSON(VARIANTNULL())` is still the string
+  `null`, and a `NULL` element of an array, or a `NULL` value of an object,
+  is still `null` in the string that `TO_JSON` returns.
 
 - Enterprise (Kubernetes): with the Helm value `pipeline.binaryCache: s3`, a
   pipeline pod keeps a copy of its binary and program info in `binary-cache/`

@@ -9,6 +9,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
+import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
 import org.dbsp.util.Utilities;
 import org.dbsp.sqlCompiler.ir.aggregate.DBSPAggregateList;
@@ -18,8 +19,9 @@ import java.util.List;
 import java.util.Objects;
 import javax.annotation.Nullable;
 
-/** Visitor which rewrites a {@link DBSPClosureExpression} in a canonical form,
- * by using standard names for parameters (p0, p1, ...).  Handy for generating deterministic code.
+/** Visitor which rewrites a {@link DBSPClosureExpression}, or a {@link DBSPZSetExpression} (the
+ * value of a constant operator), in a canonical form, by using standard names for parameters
+ * and local variables (p0, p1, ...).  Handy for generating deterministic code.
  * Unfortunately this needs different variable declarations of the same variable to
  * be different IR nodes. */
 public class CanonicalForm extends InnerRewriteVisitor {
@@ -119,6 +121,13 @@ public class CanonicalForm extends InnerRewriteVisitor {
             DBSPParameter replacement = new DBSPParameter(param.getNode(), name, param.getType());
             this.newParam.substituteNew(param, replacement);
         }
+        return super.preorder(node);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPZSetExpression node) {
+        // A Z-set literal is never inside a closure
+        node.accept(this.resolver);
         return super.preorder(node);
     }
 

@@ -17,7 +17,6 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStringLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.path.DBSPPath;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
@@ -202,6 +201,10 @@ public class ExpandSafeCasts extends ExpressionTranslator {
             names = Linq.list(type.originalStruct.getFieldNames());
 
         DBSPType sourceType = source.getType();
+        // A VARIANT converts to a structure only if it holds a MAP; decode the MAP once
+        DBSPVariablePath map = null;
+        if (sourceType.is(DBSPTypeVariant.class) && struct != null)
+            map = ExpandCasts.fieldMapType().var();
         for (int i = 0; i < type.size(); i++) {
             DBSPType fieldType = type.getFieldType(i);
             DBSPExpression field;
@@ -210,19 +213,14 @@ public class ExpandSafeCasts extends ExpressionTranslator {
             } else if (sourceType.is(DBSPTypeTupleBase.class)) {
                 field = source.field(i);
             } else if (sourceType.is(DBSPTypeVariant.class)) {
-                if (struct == null) {
+                if (map == null) {
                     field = new DBSPBinaryExpression(
                             // Result of index is always nullable
                             node, DBSPTypeVariant.create(true),
                             DBSPOpcode.RUST_INDEX, source.applyCloneIfNeeded(),
                             new DBSPUSizeLiteral(i));
                 } else {
-                    ProgramIdentifier fieldName = names.get(i);
-                    field = new DBSPBinaryExpression(
-                            // Result of index is always nullable
-                            node, DBSPTypeVariant.create(true),
-                            DBSPOpcode.VARIANT_INDEX, source.applyCloneIfNeeded(),
-                            new DBSPStringLiteral(fieldName.toString()));
+                    field = ExpandCasts.variantField(node, map, names.get(i));
                 }
             } else {
                 throw new InternalCompilerError("Unexpected source type " + sourceType);
@@ -237,6 +235,12 @@ public class ExpandSafeCasts extends ExpressionTranslator {
         DBSPPath fromResults = new DBSPPath("Tup" + type.size(), "from_results");
         DBSPExpression result = new DBSPApplyExpression(fromResults.toExpression(), resultType, fields);
         result = result.cast(node, type, UNWRAP);
+        if (map != null) {
+            // ExpandUnsafeCasts expands the decoding cast
+            DBSPExpression decoded = source.applyCloneIfNeeded()
+                    .cast(node, map.getType(), DBSPCastExpression.CastType.SqlUnsafe);
+            result = ExpandCasts.nullIfNotMap(node, map, decoded, result);
+        }
         if (source.getType().mayBeNull) {
             if (type.mayBeNull) {
                 result = new DBSPIfExpression(node, source.is_null(), type.none(), result);

@@ -24,7 +24,9 @@ pub fn indexFV__<T>(value: &FlatVariant, index: T) -> Option<FlatVariant>
 where
     T: Into<FlatVariant>,
 {
-    value.index_from_one(&index.into())
+    value
+        .index_from_one(&index.into())
+        .and_then(FlatVariant::sql_value)
 }
 
 #[doc(hidden)]
@@ -326,12 +328,12 @@ crate::some_polymorphic_function2!(variant_merge, FV, FlatVariant, FV, FlatVaria
 #[doc(hidden)]
 pub fn variant_filter_fv_<F, B>(value: FlatVariant, predicate: F) -> Option<FlatVariant>
 where
-    F: Fn(&Option<FlatVariant>, &FlatVariant) -> B,
+    F: Fn(&Option<FlatVariant>, &Option<FlatVariant>) -> B,
     B: Into<Option<bool>>,
 {
     let bytes = value.as_bytes();
     if bytes[0] != TAG_MAP {
-        return if predicate_keeps(predicate(&None, &value)) {
+        return if predicate_keeps(predicate(&None, &value.clone().sql_value())) {
             Some(value)
         } else {
             None
@@ -342,7 +344,7 @@ where
     let kept: Vec<usize> = (0..c.count)
         .filter(|&i| {
             let key = Some(value.subvalue(c.element(i)));
-            let val = value.subvalue(c.map_value(i));
+            let val = value.subvalue(c.map_value(i)).sql_value();
             predicate_keeps(predicate(&key, &val))
         })
         .collect();
@@ -364,7 +366,7 @@ where
 #[doc(hidden)]
 pub fn variant_filter_fvN<F, B>(value: Option<FlatVariant>, predicate: F) -> Option<FlatVariant>
 where
-    F: Fn(&Option<FlatVariant>, &FlatVariant) -> B,
+    F: Fn(&Option<FlatVariant>, &Option<FlatVariant>) -> B,
     B: Into<Option<bool>>,
 {
     variant_filter_fv_(value?, predicate)
@@ -373,19 +375,19 @@ where
 #[doc(hidden)]
 pub fn variant_map_fv_<F, R>(value: FlatVariant, mapper: F) -> Option<FlatVariant>
 where
-    F: Fn(&Option<FlatVariant>, &FlatVariant) -> R,
+    F: Fn(&Option<FlatVariant>, &Option<FlatVariant>) -> R,
     R: Into<Option<FlatVariant>>,
 {
     let bytes = value.as_bytes();
     if bytes[0] != TAG_MAP {
-        return mapper(&None, &value).into();
+        return mapper(&None, &value.sql_value()).into();
     }
     let c = Container::new(bytes);
     // Keys are unchanged, so the result map reuses their order.
     let mapped: Vec<FlatVariant> = (0..c.count)
         .map(|i| {
             let key = Some(value.subvalue(c.element(i)));
-            let val = value.subvalue(c.map_value(i));
+            let val = value.subvalue(c.map_value(i)).sql_value();
             mapper(&key, &val)
                 .into()
                 .unwrap_or_else(FlatVariant::sql_null)
@@ -409,7 +411,7 @@ where
 #[doc(hidden)]
 pub fn variant_map_fvN<F, R>(value: Option<FlatVariant>, mapper: F) -> Option<FlatVariant>
 where
-    F: Fn(&Option<FlatVariant>, &FlatVariant) -> R,
+    F: Fn(&Option<FlatVariant>, &Option<FlatVariant>) -> R,
     R: Into<Option<FlatVariant>>,
 {
     variant_map_fv_(value?, mapper)
@@ -422,7 +424,7 @@ fn deep_filter_encode<F, B>(
     predicate: &F,
 ) -> Range<usize>
 where
-    F: Fn(&Option<SqlString>, &FlatVariant) -> B,
+    F: Fn(&Option<SqlString>, &Option<FlatVariant>) -> B,
     B: Into<Option<bool>>,
 {
     // The kept count is unknown, so children are encoded
@@ -444,7 +446,7 @@ where
                 }
                 let child_path = append_path_component(path, key_str(key));
                 let label = Some(SqlString::from_ref(&child_path));
-                if predicate_keeps(predicate(&label, &val)) {
+                if predicate_keeps(predicate(&label, &val.clone().sql_value())) {
                     let k = w.raw(key);
                     let v = deep_filter_encode(w, &child_path, &val, predicate);
                     entries.push((k, v));
@@ -460,7 +462,7 @@ where
                 // SQL array indexes start from 1
                 let child_path = format!("{path}[{}]", i + 1);
                 let label = Some(SqlString::from_ref(&child_path));
-                if predicate_keeps(predicate(&label, &val)) {
+                if predicate_keeps(predicate(&label, &val.clone().sql_value())) {
                     children.push(deep_filter_encode(w, &child_path, &val, predicate));
                 }
             }
@@ -473,7 +475,7 @@ where
 #[doc(hidden)]
 pub fn variant_deep_filter_fv_<F, B>(value: FlatVariant, predicate: F) -> Option<FlatVariant>
 where
-    F: Fn(&Option<SqlString>, &FlatVariant) -> B,
+    F: Fn(&Option<SqlString>, &Option<FlatVariant>) -> B,
     B: Into<Option<bool>>,
 {
     match value.as_bytes()[0] {
@@ -481,7 +483,7 @@ where
             deep_filter_encode(w, "", &value, &predicate)
         })),
         _ => {
-            if predicate_keeps(predicate(&None, &value)) {
+            if predicate_keeps(predicate(&None, &value.clone().sql_value())) {
                 Some(value)
             } else {
                 None
@@ -496,7 +498,7 @@ pub fn variant_deep_filter_fvN<F, B>(
     predicate: F,
 ) -> Option<FlatVariant>
 where
-    F: Fn(&Option<SqlString>, &FlatVariant) -> B,
+    F: Fn(&Option<SqlString>, &Option<FlatVariant>) -> B,
     B: Into<Option<bool>>,
 {
     variant_deep_filter_fv_(value?, predicate)
@@ -509,7 +511,7 @@ fn deep_map_encode<F, R>(
     mapper: &F,
 ) -> Range<usize>
 where
-    F: Fn(&Option<SqlString>, &FlatVariant) -> R,
+    F: Fn(&Option<SqlString>, &Option<FlatVariant>) -> R,
     R: Into<Option<FlatVariant>>,
 {
     let bytes = value.as_bytes();
@@ -547,7 +549,7 @@ where
         }
         _ => {
             let label = Some(SqlString::from_ref(path));
-            let mapped = mapper(&label, value)
+            let mapped = mapper(&label, &value.clone().sql_value())
                 .into()
                 .unwrap_or_else(FlatVariant::sql_null);
             w.raw(mapped.as_bytes())
@@ -558,21 +560,21 @@ where
 #[doc(hidden)]
 pub fn variant_deep_map_fv_<F, R>(value: FlatVariant, mapper: F) -> Option<FlatVariant>
 where
-    F: Fn(&Option<SqlString>, &FlatVariant) -> R,
+    F: Fn(&Option<SqlString>, &Option<FlatVariant>) -> R,
     R: Into<Option<FlatVariant>>,
 {
     match value.as_bytes()[0] {
         TAG_MAP | TAG_ARRAY => Some(build_document_infallible(|w| {
             deep_map_encode(w, "", &value, &mapper)
         })),
-        _ => mapper(&None, &value).into(),
+        _ => mapper(&None, &value.sql_value()).into(),
     }
 }
 
 #[doc(hidden)]
 pub fn variant_deep_map_fvN<F, R>(value: Option<FlatVariant>, mapper: F) -> Option<FlatVariant>
 where
-    F: Fn(&Option<SqlString>, &FlatVariant) -> R,
+    F: Fn(&Option<SqlString>, &Option<FlatVariant>) -> R,
     R: Into<Option<FlatVariant>>,
 {
     variant_deep_map_fv_(value?, mapper)
