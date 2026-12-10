@@ -65,6 +65,7 @@ import org.apache.calcite.rex.RexWindowBound;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
+import org.apache.calcite.sql.SqlTypeConstructorFunction;
 import org.apache.calcite.sql.fun.SqlRowOperator;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.RelBuilder;
@@ -1025,8 +1026,13 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
             // the operands are constants, we still want to reduce those.
             // This part was removed in Calcite, but we want to prevent optimizing
             // IS_NULL(ROW(NULL)) to NULL, so we avoid classifying ROW as a constant ever.
+            // A structured-type (UDT) constructor function, e.g., sx(NULL, NULL), builds
+            // a ROW value too, and must never be folded to a literal for the same reason:
+            // Calcite's literal evaluator would otherwise treat a struct whose fields are
+            // all NULL as if the whole struct were NULL.
             if ((callConstancy == ReducibleExprLocator.Constancy.REDUCIBLE_CONSTANT)
-                    && (call.getOperator() instanceof SqlRowOperator)) {
+                    && (call.getOperator() instanceof SqlRowOperator
+                        || call.getOperator() instanceof SqlTypeConstructorFunction)) {
                 callConstancy = ReducibleExprLocator.Constancy.NON_CONSTANT;
             }
             if (notEvaluated(call.getType().getSqlTypeName()))
