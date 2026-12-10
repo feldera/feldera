@@ -10,6 +10,13 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Enterprise (Kubernetes): with the Helm value `pipeline.binaryCache: s3`, a
+  pipeline pod keeps a copy of its binary and program info in `binary-cache/`
+  of the pipeline's S3 [checkpoint sync](/pipelines/checkpoint-sync) bucket.
+  A recreated pod, for example after a node drain, then starts while the
+  compiler server is down.  The default, `none`, keeps the current behavior.
+  See the [Helm chart reference](/get-started/enterprise/helm-chart-reference).
+
 - Unstable feature `staged_program`: a new program can compile while the
   pipeline runs its active program, and the next start uses it without a
   compilation.  Use `PATCH /v0/pipelines/{name}/staged` and
