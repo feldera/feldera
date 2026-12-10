@@ -178,9 +178,9 @@ pub struct CircuitInputWatermark {
 /// `Healthy`.  Health is for problems without data loss, so a connector that
 /// loses data reports an error.
 ///
-/// Health describes only a running connector.  A fatal error does not change
-/// the health, so a connector that stopped can still show `Healthy`.  Check
-/// for a fatal error first.
+/// Health describes only a running connector.  An error, fatal or not, does
+/// not change the health, so a connector that stopped or lost data can still
+/// show `Healthy`.  Check for a fatal error first.
 #[derive(Debug, Default, Deserialize, Serialize, ToSchema, Clone)]
 pub enum ConnectorHealthStatus {
     /// The connector sends or receives data normally.
