@@ -1335,13 +1335,13 @@ async fn consume_nats_messages_until(
                 consumer.parse_errors(errors);
                 if let Some(mut buffer) = buffer {
                     buffer.hash(&mut hasher);
-                    if let Err(e) = buffer.flush() {
-                        consumer.report_diagnostic(
-                            true,
-                            ConnectorDiagnostic::from_anyhow(e, &stream_ctx.redactor),
-                            None,
-                        );
-                    }
+                    // The caller reports the error as fatal.
+                    buffer.flush().map_err(|e| {
+                        ConnectorError::Fatal(e.context(format!(
+                            "NATS replay failed to flush message {}",
+                            info.stream_sequence
+                        )))
+                    })?;
                 }
                 let amt = BufferSize {
                     records: 1,

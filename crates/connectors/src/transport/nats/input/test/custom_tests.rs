@@ -224,6 +224,7 @@ const SUBJECT: &str = "validation_test_subject";
 /// can verify behavior against a dead server.
 struct NatsTestFixture {
     _guard: Option<util::ProcessKillGuard>,
+    url: String,
     js: jetstream::Context,
     rt: tokio::runtime::Runtime,
 }
@@ -242,6 +243,7 @@ impl NatsTestFixture {
         });
         Self {
             _guard: Some(guard),
+            url,
             js,
             rt,
         }
@@ -279,6 +281,101 @@ impl NatsTestFixture {
         self._guard.take();
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// A replay whose record fails to flush reports one fatal error and stops: it
+/// parses no more messages.
+#[test]
+fn replay_flush_failure_is_fatal() {
+    use crate::transport::TransportInputEndpoint;
+    use crate::transport::nats::NatsInputEndpoint;
+    use anyhow::{Result as AnyResult, anyhow};
+    use feldera_adapterlib::ConnectorMetadata;
+    use feldera_adapterlib::catalog::StagedBuffers;
+    use feldera_adapterlib::format::{BufferSize, InputBuffer, ParseError, Parser, Splitter};
+    use feldera_adapterlib::test::{MockInputConsumer, wait};
+    use feldera_types::program_schema::Relation;
+    use feldera_types::secret_redaction::SecretRedactor;
+    use std::hash::Hasher;
+    use std::sync::Mutex;
+
+    /// Counts the messages that it parses, and gives each one a buffer that
+    /// fails to flush.
+    #[derive(Clone, Default)]
+    struct FailingFlushParser(Arc<Mutex<usize>>);
+    impl Parser for FailingFlushParser {
+        fn parse(
+            &mut self,
+            _: &[u8],
+            _: Option<ConnectorMetadata>,
+        ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+            *self.0.lock().unwrap() += 1;
+            (Some(Box::new(FailingFlushBuffer)), Vec::new())
+        }
+        fn stage(&self, _: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            unreachable!()
+        }
+        fn splitter(&self) -> Box<dyn Splitter> {
+            Box::new(crate::format::SpongeSplitter)
+        }
+        fn fork(&self) -> Box<dyn Parser> {
+            Box::new(self.clone())
+        }
+    }
+
+    struct FailingFlushBuffer;
+    impl InputBuffer for FailingFlushBuffer {
+        fn flush(&mut self) -> AnyResult<()> {
+            Err(anyhow!("flush failed"))
+        }
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: 1,
+                bytes: 1,
+            }
+        }
+        fn hash(&self, _: &mut dyn Hasher) {}
+        fn take_some(&mut self, _: usize) -> Option<Box<dyn InputBuffer>> {
+            None
+        }
+    }
+
+    let nats = NatsTestFixture::start();
+    nats.publish(3);
+    let config = serde_json::from_value(json!({
+        "connection_config": {"server_url": nats.url},
+        "stream_name": STREAM,
+        "consumer_config": {"deliver_policy": "All"},
+    }))
+    .unwrap();
+    let endpoint = NatsInputEndpoint::new(config, Arc::new(SecretRedactor::new())).unwrap();
+    let consumer = MockInputConsumer::new();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    consumer.on_error(Some(Box::new({
+        let errors = errors.clone();
+        move |fatal, error| errors.lock().unwrap().push((fatal, format!("{error:#}")))
+    })));
+    let parser = FailingFlushParser::default();
+    let reader = endpoint
+        .open(
+            Box::new(consumer.clone()),
+            Box::new(parser.clone()),
+            Relation::empty(),
+            None,
+        )
+        .unwrap();
+    reader.replay(
+        json!({"sequence_numbers": {"start": 1, "end": 4}}),
+        rmpv::Value::Nil,
+    );
+    wait(|| !errors.lock().unwrap().is_empty(), 30_000).expect("the replay reported no error");
+    // Give a replay that goes on time to parse the other messages.
+    std::thread::sleep(Duration::from_secs(1));
+    let errors = errors.lock().unwrap().clone();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].0, "the error is not fatal: {errors:?}");
+    assert!(errors[0].1.contains("flush failed"), "{errors:?}");
+    assert_eq!(*parser.0.lock().unwrap(), 1);
 }
 
 fn validate_resume(nats: &NatsTestFixture, cursor: u64) -> Result<(), ConnectorError> {
