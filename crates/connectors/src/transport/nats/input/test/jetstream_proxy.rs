@@ -30,6 +30,9 @@ pub struct ProxyFaults {
     /// Answers every pull request with a `400 Bad Request` status, so every
     /// reader fails right after its consumer was created.
     pub fail_pulls: bool,
+    /// Answers only the nth pull request with a `400 Bad Request` status, so
+    /// a reader fails after the messages of its earlier pulls.
+    pub fail_pull: Option<usize>,
     /// Answers the first pull request with a `409 Consumer Deleted` status,
     /// so the client library recreates the consumer.
     pub consumer_deleted_on_first_pull: bool,
@@ -286,13 +289,14 @@ async fn proxy_connection(
                 let mut state = state.lock().unwrap();
                 if consumer_name(subject, "MSG.NEXT").is_some() {
                     state.pulls += 1;
-                    let status = if state.faults.fail_pulls {
-                        Some("400 Bad Request")
-                    } else if state.faults.consumer_deleted_on_first_pull && state.pulls == 1 {
-                        Some("409 Consumer Deleted")
-                    } else {
-                        None
-                    };
+                    let status =
+                        if state.faults.fail_pulls || state.faults.fail_pull == Some(state.pulls) {
+                            Some("400 Bad Request")
+                        } else if state.faults.consumer_deleted_on_first_pull && state.pulls == 1 {
+                            Some("409 Consumer Deleted")
+                        } else {
+                            None
+                        };
                     match (status, reply.and_then(|reply| inbox_sids.get(reply))) {
                         (Some(status), Some(sid)) => {
                             to_client.push(status_message(reply.unwrap(), sid, status))
