@@ -10,6 +10,15 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (SQL): Feldera supports only the UTF-8 character set.
+  A type with a `CHARACTER SET` other than UTF-8, such as
+  `VARCHAR CHARACTER SET "ISO-8859-1"`, and a string literal with a
+  non-Unicode character set, such as `_LATIN1'abc'` or `N'abc'`, are now
+  rejected.  Remove the `CHARACTER SET` clause or the prefix.  `U&'...'` and
+  `E'...'` literals can now be compared with `VARCHAR` values, and a cast of
+  such a literal to `VARBINARY` gives its UTF-8 bytes
+  ([#8323](https://github.com/feldera/feldera/issues/8323)).
+
 - Behavior change (SQL): SQL `NULL` values and `VARIANT` values now
   convert consistently (see [the `VARIANT` type](/sql/json#the-variant-type)).
   Before, some conversions produced a `VARIANT` value that was neither

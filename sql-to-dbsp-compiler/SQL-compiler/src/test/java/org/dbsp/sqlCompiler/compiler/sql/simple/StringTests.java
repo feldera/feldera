@@ -200,4 +200,63 @@ public class StringTests extends SqlIoTest {
         this.statementsFailingInCompilation("CREATE VIEW V AS SELECT U&'\\D83D';",
                 "String literal contains the unpaired surrogate U+D83D");
     }
+
+    /** U&'...' and E'...' literals combine with VARCHAR values.  Validated on Postgres. */
+    @Test
+    public void testEscapedLiteralsWithColumns() {
+        var ccs = this.getCCS("""
+                CREATE FUNCTION is_e_acute(x VARCHAR) RETURNS BOOLEAN AS x = E'\\u00E9';
+                CREATE TABLE T(s VARCHAR);
+                CREATE VIEW V AS SELECT s = U&'\\00E9' AS u, is_e_acute(s) AS e,
+                    s || U&'\\D83D\\DC0D' AS c, s LIKE E'\\x65%' AS l FROM T;""")
+                .withStringTrim();
+        ccs.step("INSERT INTO T VALUES('é'), ('e')", """
+                 u     | e     | c   | l     | weight
+                ---------------------------------------
+                 true  | true  | é🐍 | false | 1
+                 false | false | e🐍 | true  | 1""");
+    }
+
+    /** Literals and types with a character set other than UTF-8 */
+    @Test
+    public void testUnsupportedCharsets() {
+        String latin1 = "Character set 'LATIN1' is not supported; only UTF-8 strings are currently supported";
+        this.statementsFailingInCompilation("CREATE VIEW V AS SELECT _LATIN1'ab';", latin1);
+        this.statementsFailingInCompilation("CREATE TABLE T(s VARCHAR CHARACTER SET LATIN1 ARRAY);", latin1);
+        this.statementsFailingInCompilation(
+                "CREATE VIEW V AS SELECT CAST(NULL AS VARCHAR CHARACTER SET LATIN1 ARRAY);", latin1);
+        // Calcite gives N'...' literals the charset ISO-8859-1
+        this.statementsFailingInCompilation("CREATE VIEW V AS SELECT N'ab';",
+                "Character set 'ISO-8859-1' is not supported; only UTF-8 strings are currently supported");
+    }
+
+    /** Literals and types with a UTF-8 character set, and _UTF16 literals, which the Calcite
+     * parser cannot tell apart from U&'...' literals */
+    @Test
+    public void testUtf8Charsets() {
+        this.getCC("""
+                CREATE TABLE T(s VARCHAR CHARACTER SET "UTF-8");
+                CREATE VIEW V AS SELECT s = _UTF8'a' AS a, s = _UTF16'a' AS b,
+                    CAST(s AS VARCHAR CHARACTER SET "UTF-8") = 'a' AS c FROM T;""");
+    }
+
+    /** Escapes in E'...' literals.  The first query is validated on Postgres.  The second query
+     * shows the differences from Postgres, which gives 'q', U+0007, an error, and 1. */
+    @Test
+    public void testCStyleEscapes() {
+        this.qst("""
+                SELECT E'a\\tb' = U&'a\\0009b', E'\\b\\f\\n\\r' = U&'\\0008\\000C\\000A\\000D',
+                       E'\\\\\\'' = U&'\\005C''', E'\\101\\x41\\u0041\\U00000041',
+                       E'\\U0001F40D' = U&'\\D83D\\DC0D';
+                 t    | c    | q    | a    | s
+                --------------------------------
+                 true | true | true | AAAA | true
+                (1 row)
+
+                SELECT E'\\q', E'\\7', E'\\xE9' = U&'\\00E9', CHAR_LENGTH(E'\\xC3\\xA9');
+                 q  | o  | x    | l
+                ---------------------
+                 \\q | \\7 | true | 2
+                (1 row)""");
+    }
 }

@@ -952,6 +952,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         node = Objects.requireNonNull(replace1.visitNode(node));
         ReplaceArrayAgg replace2 = new ReplaceArrayAgg();
         node = Objects.requireNonNull(replace2.visitNode(node));
+        node = Objects.requireNonNull(new Utf8Strings(this.sourcePositionRemap).visitNode(node));
         return node;
     }
 
@@ -1040,6 +1041,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         }
 
         if (typeName instanceof SqlBasicTypeNameSpec) {
+            Utf8Strings.checkType(typeName, this.sourcePositionRemap);
             RelDataType result = typeSpec.deriveType(this.getValidator());
             if (typeSpec.getNullable() != null && typeSpec.getNullable())
                 result = this.createNullableType(result);

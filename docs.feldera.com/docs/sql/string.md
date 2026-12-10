@@ -1,7 +1,8 @@
 # String Operations
 
-The default character set for all strings is
-[UTF-8](https://en.wikipedia.org/wiki/UTF-8).
+All strings use the [UTF-8](https://en.wikipedia.org/wiki/UTF-8)
+character set.  Feldera supports no other character set, and the
+strings in input data must also use UTF-8.
 
 SQL defines two primary character types: `character varying(n)` and
 `character(n)`, where n is a positive integer.  Both of these types
@@ -70,6 +71,38 @@ the following syntax: `U&'hello!0041' UESCAPE '!'`.  The `UESCAPE`
 notation designates the escape character to use in interpreting the
 current literal, which is the exclamation sign in the previous
 example.
+
+## Escape sequences
+
+A string literal prefixed with `E` can contain escape sequences, as in
+PostgreSQL.  Each escape sequence starts with a backslash: `E'a\tb'`
+has three characters, 'a', a tab, and 'b'.
+
+| Escape sequence     | Character                                                |
+|---------------------|----------------------------------------------------------|
+| `\b`                | backspace, U+0008                                        |
+| `\f`                | form feed, U+000C                                        |
+| `\n`                | newline, U+000A                                          |
+| `\r`                | carriage return, U+000D                                  |
+| `\t`                | tab, U+0009                                              |
+| `\\`                | backslash                                                |
+| `\'`                | single quote                                             |
+| `\o`, `\oo`, `\ooo` | octal code `o`, `oo` or `ooo`; the first digit is 0 to 3 |
+| `\xh`, `\xhh`       | hexadecimal code `h` or `hh`                             |
+| `\uxxxx`            | hexadecimal code `xxxx`                                  |
+| `\Uxxxxxxxx`        | hexadecimal code `xxxxxxxx`                              |
+
+`E'\101\x41\u0041\U00000041'` is `'AAAA'`, and `E'\U0001F40D'` is 🐍.
+A backslash followed by any other character is preserved:
+`E'\q'` has two characters, a backslash and 'q'.
+
+These literals are different in PostgreSQL:
+
+| Case                                            | Example       | Feldera                           | PostgreSQL                              |
+|-------------------------------------------------|---------------|-----------------------------------|-----------------------------------------|
+| A backslash before a character not in the table | `E'\q'`       | `\q`, the backslash is preserved  | `q`                                     |
+| An octal code that starts with 4 to 7           | `E'\7'`       | `\7`, the backslash is preserved  | U+0007                                  |
+| An octal or hexadecimal code of 128 or more     | `E'\xC3\xA9'` | two characters, U+00C3 and U+00A9 | é, the character with these UTF-8 bytes |
 
 ## Operations on string values
 
