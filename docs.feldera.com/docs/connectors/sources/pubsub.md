@@ -11,6 +11,12 @@ The Google Pub/Sub connector is used to consume a stream of changes to a SQL tab
 The Google Pub/Sub input connector does not yet support [fault
 tolerance](/pipelines/fault-tolerance).
 
+The connector acknowledges each message after it queues the message for the
+pipeline. Delivery is at least once: if an acknowledgment fails, Pub/Sub
+delivers the message again, and the pipeline can receive it twice. The
+connector logs a failed acknowledgment as a warning, and does not report it
+as an error, because no data is lost.
+
 ## Configuration options
 
 This connector supports four groups of configuration options:

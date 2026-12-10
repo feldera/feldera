@@ -22,7 +22,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, debug, info_span};
+use tracing::{Instrument, debug, info_span, warn};
 
 pub struct PubSubInputEndpoint {
     config: Arc<PubSubInputConfig>,
@@ -178,7 +178,6 @@ impl PubSubReader {
                                     .await
                                     .map_err(|e| anyhow!("error subscribing to messages: {e}"))?;
 
-                                let consumer = consumer.clone();
                                 let mut parser = parser.fork();
                                 let token = CancellationToken::new();
                                 let token_clone = token.clone();
@@ -196,18 +195,19 @@ impl PubSubReader {
                                             // since we don't have a way to get the time we _start_ reading the message.
                                             let timestamp = Utc::now();
                                             queue.push(parser.parse(data, None), timestamp);
-                                            message.ack().await.unwrap_or_else(|e| {
-                                                let error = anyhow!(
-                                                    "gRPC error acknowledging Pub/Sub message: {e}"
+                                            // Pub/Sub delivers a message that is not
+                                            // acknowledged again, so a failed ack
+                                            // loses nothing.  It can duplicate the
+                                            // message, which at-least-once delivery
+                                            // allows.
+                                            if let Err(e) = message.ack().await {
+                                                warn!(
+                                                    "{}",
+                                                    redactor.redact(&format!(
+                                                        "Pub/Sub may deliver a message again, because acknowledging it failed: {e}"
+                                                    ))
                                                 );
-                                                consumer.report_diagnostic(
-                                                    false,
-                                                    ConnectorDiagnostic::from_anyhow(
-                                                        error, &redactor,
-                                                    ),
-                                                    Some("pubsub"),
-                                                )
-                                            });
+                                            }
                                         }
                                     }
                                 });
