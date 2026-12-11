@@ -10237,6 +10237,11 @@
             "type": "string",
             "description": "Error message."
           },
+          "record": {
+            "type": "string",
+            "description": "The record that the error quotes.\n\n`message` contains the same text when the pipeline records the error.\nAfter a restore from a checkpoint, the two texts can be different,\nbecause the restore redacts and shortens each text separately. Other\nparts of `message` can also quote values from the record. The field\nis absent when the error quotes no record, when a redacted secret\ncrosses a limit of the record, and for an error that an older version\nstored.",
+            "nullable": true
+          },
           "tag": {
             "type": "string",
             "description": "Optional tag for the error.\n\nThe tag is used to group errors by their type.",

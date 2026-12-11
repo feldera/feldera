@@ -1105,6 +1105,18 @@ export type ConnectorError = {
    */
   message: string
   /**
+   * The record that the error quotes.
+   *
+   * `message` contains the same text when the pipeline records the error.
+   * After a restore from a checkpoint, the two texts can be different,
+   * because the restore redacts and shortens each text separately. Other
+   * parts of `message` can also quote values from the record. The field
+   * is absent when the error quotes no record, when a redacted secret
+   * crosses a limit of the record, and for an error that an older version
+   * stored.
+   */
+  record?: string | null
+  /**
    * Optional tag for the error.
    *
    * The tag is used to group errors by their type.

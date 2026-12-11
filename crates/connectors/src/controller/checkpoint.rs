@@ -343,6 +343,7 @@ mod tests {
             index,
             tag: tag.map(str::to_string),
             message: msg.to_string(),
+            record: None,
             fatal: false,
         }
     }
@@ -364,7 +365,10 @@ mod tests {
                     ..mk_error(1, Some("kafka"), "offset out of range")
                 },
             ],
-            parse_errors: vec![mk_error(0, None, "bad JSON: unexpected token")],
+            parse_errors: vec![ConnectorError {
+                record: Some("unexpected token".into()),
+                ..mk_error(0, None, "bad JSON: unexpected token")
+            }],
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -385,6 +389,23 @@ mod tests {
 
         assert_eq!(transport.to_api_type(), original.transport_errors);
         assert_eq!(parse.to_api_type(), original.parse_errors);
+    }
+
+    #[test]
+    fn input_checkpoint_accepts_error_without_record() {
+        let old = serde_json::json!({
+            "circuit_input_records": 1,
+            "circuit_input_bytes": 7,
+            "num_transport_errors": 0,
+            "num_parse_errors": 1,
+            "parse_errors": [{"timestamp": "2026-04-22T12:00:00Z", "index": 1, "message": "bad row"}]
+        });
+        let checkpoint: CheckpointInputEndpointMetrics = serde_json::from_value(old).unwrap();
+        let list =
+            ConnectorErrorList::from_api_type(checkpoint.parse_errors, &SecretRedactor::new());
+        let errors = list.to_api_type();
+        assert_eq!(errors[0].record, None);
+        assert_eq!(errors[0].message, "bad row");
     }
 
     #[test]

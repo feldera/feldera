@@ -80,6 +80,14 @@ Source edition can be found on github.
   `FELDERA_AUTH_ISSUER` that does not resolve looks like a provider that does
   not answer, so the server now stops after about 20 seconds, not at once.
 
+- Connectors: a parse error in the connector status now has a `record` field
+  with the input record that the error quotes.  `message` still contains the
+  same text.  The quoted record is now at most 4096 bytes long in the
+  status, in the log, and in the error response of HTTP ingress; before, most
+  formats quoted the whole record.  When a message is too long for the status,
+  the pipeline now shortens the text around the record and keeps the record
+  whole.
+
 ## v0.397.0
 
 - Incompatible change (`VARIANT`, Rust UDFs): the setting
