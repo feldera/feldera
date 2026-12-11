@@ -277,6 +277,7 @@ pub fn output_transport_config_to_endpoint(
         TransportConfig::S2Output(config) => Ok(Some(Box::new(S2OutputEndpoint::new(
             config,
             redactor.clone(),
+            shutdown,
         )?))),
         #[cfg(feature = "with-nats")]
         TransportConfig::NatsOutput(config) => Ok(Some(Box::new(NatsOutputEndpoint::new(
