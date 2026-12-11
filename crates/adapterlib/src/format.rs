@@ -24,6 +24,7 @@ use crate::postprocess::Postprocessor;
 use crate::preprocess::{Preprocessor, PreprocessorWatchdog};
 use crate::transport::{OutputBatchType, Step};
 use crate::utils::transition_counter::TransitionCounter;
+use crate::utils::truncate_with_ellipsis;
 
 /// Trait that represents a specific data format.
 ///
@@ -858,8 +859,7 @@ impl OutputConsumer for PostprocessedConsumer {
 /// intends).
 pub const MAX_DUPLICATES: i64 = 1_000_000;
 
-/// When including a long JSON record in an error message,
-/// truncate it to `MAX_RECORD_LEN_IN_ERRMSG` bytes.
+/// Maximum length in bytes of a record in a parse error message.
 pub const MAX_RECORD_LEN_IN_ERRMSG: usize = 4096;
 
 /// Error parsing input data.
@@ -967,6 +967,16 @@ impl ParseError {
         Self(inner)
     }
 
+    /// Return the text before the record, the quoted record, and the text after it.
+    pub fn message_parts(&self) -> (String, Option<String>, String) {
+        self.0.message_parts()
+    }
+
+    /// Return the record as it appears in the message.
+    pub fn record(&self) -> Option<String> {
+        self.0.record()
+    }
+
     pub fn get_error_tag(&self) -> Option<String> {
         self.0.get_error_tag()
     }
@@ -995,12 +1005,18 @@ pub struct ParseErrorInner {
     /// Invalid fragment of input data.
     ///
     /// Used for binary data formats and for text-based formats when the input
-    /// is not valid UTF-8 string.
+    /// is not valid UTF-8 string.  Holds only the start of a long fragment.
     invalid_bytes: Option<Vec<u8>>,
+
+    /// True when `invalid_bytes` holds only the start of the fragment.
+    #[serde(skip)]
+    bytes_truncated: bool,
 
     /// Invalid fragment of the input text.
     ///
     /// Only used for text-based formats and in cases when input is valid UTF-8.
+    /// A long fragment is cut to `MAX_RECORD_LEN_IN_ERRMSG` bytes and ends
+    /// with `...`.
     invalid_text: Option<String>,
 
     /// Any additional information that may help fix the problem, e.g., example
@@ -1013,35 +1029,64 @@ pub struct ParseErrorInner {
 
 impl Display for ParseErrorInner {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
-        let event = if let Some(event_number) = self.event_number {
-            format!(" (event #{})", event_number)
-        } else {
-            String::new()
-        };
-
-        let invalid_fragment = if let Some(invalid_bytes) = &self.invalid_bytes {
-            format!("\nInvalid bytes: {invalid_bytes:?}")
-        } else if let Some(invalid_text) = &self.invalid_text {
-            format!("\nInvalid fragment: '{invalid_text}'")
-        } else {
-            String::new()
-        };
-
-        let suggestion = if let Some(suggestion) = &self.suggestion {
-            format!("\n{suggestion}")
-        } else {
-            String::new()
-        };
-
+        let (before, record, after) = self.message_parts();
         write!(
             f,
-            "Parse error{event}: {}{invalid_fragment}{suggestion}",
-            self.description
+            "{before}{}{after}",
+            record.as_deref().unwrap_or_default()
         )
     }
 }
 
 impl ParseErrorInner {
+    const BYTE_ELLIPSIS: &str = ", ...";
+
+    /// Return the record as it appears in the message.
+    pub fn record(&self) -> Option<String> {
+        if let Some(bytes) = &self.invalid_bytes {
+            if bytes.is_empty() {
+                return None;
+            }
+            let mut record = format!("{bytes:?}");
+            if self.bytes_truncated {
+                record.pop();
+                record.push_str(Self::BYTE_ELLIPSIS);
+                record.push(']');
+            }
+            Some(record)
+        } else {
+            self.invalid_text.clone().filter(|text| !text.is_empty())
+        }
+    }
+
+    fn message_parts(&self) -> (String, Option<String>, String) {
+        let event = self
+            .event_number
+            .map(|n| format!(" (event #{n})"))
+            .unwrap_or_default();
+        let mut before = format!("Parse error{event}: {}", self.description);
+        let mut after = String::new();
+        let record = self.record();
+        if self.invalid_bytes.is_some() {
+            before.push_str("\nInvalid bytes: ");
+            if record.is_none() {
+                before.push_str("[]");
+            }
+        } else if self.invalid_text.is_some() {
+            before.push_str("\nInvalid fragment: '");
+            after.push('\'');
+        }
+        if let Some(suggestion) = &self.suggestion {
+            after.push('\n');
+            after.push_str(suggestion);
+        }
+        if record.is_none() {
+            before.push_str(&after);
+            after.clear();
+        }
+        (before, record, after)
+    }
+
     pub fn new(
         description: String,
         event_number: Option<u64>,
@@ -1051,12 +1096,32 @@ impl ParseErrorInner {
         suggestion: Option<Cow<'static, str>>,
         error_tag: Option<String>,
     ) -> Self {
+        let mut bytes_truncated = false;
+        let invalid_bytes = invalid_bytes.map(|bytes| {
+            // Each byte uses decimal digits and a separator. The brackets replace one separator.
+            let mut rendered_len = 0;
+            let mut prefix_len = 0;
+            for (index, byte) in bytes.iter().enumerate() {
+                let digits = byte.checked_ilog10().unwrap_or(0) as usize + 1;
+                rendered_len += digits + ", ".len();
+                if rendered_len > MAX_RECORD_LEN_IN_ERRMSG {
+                    bytes_truncated = true;
+                    return bytes[..prefix_len].to_vec();
+                }
+                if rendered_len + Self::BYTE_ELLIPSIS.len() <= MAX_RECORD_LEN_IN_ERRMSG {
+                    prefix_len = index + 1;
+                }
+            }
+            bytes.to_vec()
+        });
         Self {
             description,
             event_number,
             field,
-            invalid_text: invalid_text.map(str::to_string),
-            invalid_bytes: invalid_bytes.map(ToOwned::to_owned),
+            invalid_text: invalid_text
+                .map(|text| truncate_with_ellipsis(text, MAX_RECORD_LEN_IN_ERRMSG).into_owned()),
+            invalid_bytes,
+            bytes_truncated,
             suggestion,
             tag: error_tag,
         }
@@ -1174,7 +1239,87 @@ mod test {
     use std::hash::Hasher;
     use std::sync::{Arc, Mutex};
 
-    use super::{BufferSize, InputBuffer};
+    use super::{BufferSize, InputBuffer, MAX_RECORD_LEN_IN_ERRMSG, ParseError};
+
+    #[test]
+    fn text_record_limit() {
+        let cap = MAX_RECORD_LEN_IN_ERRMSG;
+        let prefix = "a".repeat(cap - 4);
+        let text = format!("{prefix}日日");
+        let error = ParseError::text_envelope_error(String::new(), &text, None);
+        assert_eq!(error.record().unwrap(), format!("{prefix}..."));
+        let exact = "a".repeat(cap);
+        let error = ParseError::text_envelope_error(String::new(), &exact, None);
+        assert_eq!(error.record().unwrap(), exact);
+    }
+
+    #[test]
+    fn byte_record_limit() {
+        for byte in [0, 10, 255] {
+            let bytes = vec![byte; MAX_RECORD_LEN_IN_ERRMSG];
+            let error = ParseError::bin_event_error(String::new(), 1, &bytes, None);
+            let record = error.record().unwrap();
+            assert!(record.len() <= MAX_RECORD_LEN_IN_ERRMSG);
+            assert!(record.ends_with(", ...]"));
+            let count = error.0.invalid_bytes.as_ref().unwrap().len();
+            assert_eq!(
+                record,
+                format!(
+                    "{}, ...]",
+                    format!("{:?}", &bytes[..count]).trim_end_matches(']')
+                )
+            );
+            assert!(record.len() + byte.to_string().len() + 2 > MAX_RECORD_LEN_IN_ERRMSG);
+        }
+    }
+
+    #[test]
+    fn record_matches_display() {
+        for suggestion in [None, Some("try again".into())] {
+            for (text, bytes, expected, fragment) in [
+                (Some("row"), None, Some("row"), "\nInvalid fragment: 'row'"),
+                (
+                    None,
+                    Some(&[1, 200][..]),
+                    Some("[1, 200]"),
+                    "\nInvalid bytes: [1, 200]",
+                ),
+                (Some(""), None, None, "\nInvalid fragment: ''"),
+                (None, Some(&[][..]), None, "\nInvalid bytes: []"),
+                (None, None, None, ""),
+            ] {
+                let error = ParseError::new(
+                    "bad".to_owned(),
+                    Some(2),
+                    None,
+                    text,
+                    bytes,
+                    suggestion.clone(),
+                    None,
+                );
+                let message = error.to_string();
+                let suffix = if suggestion.is_some() {
+                    "\ntry again"
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    message,
+                    format!("Parse error (event #2): bad{fragment}{suffix}")
+                );
+                assert_eq!(error.record().as_deref(), expected);
+                let (before, record, after) = error.message_parts();
+                assert_eq!(record, error.record());
+                if let Some(record) = record {
+                    assert!(message.contains(&record));
+                    assert_eq!(message, format!("{before}{record}{after}"));
+                } else {
+                    assert_eq!(before, message);
+                    assert!(after.is_empty());
+                }
+            }
+        }
+    }
 
     const BYTES_PER_RECORD: usize = 10;
 

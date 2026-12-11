@@ -114,6 +114,8 @@ class ConnectorError:
         self.tag: Optional[str] = None
         self.message: str = ""
         self.fatal: bool = False
+        # The record that the error quotes. `message` contains the same text.
+        self.record: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]):
@@ -129,6 +131,10 @@ class ConnectorError:
         if not isinstance(fatal, bool):
             raise ValueError("invalid optional field 'fatal': expected boolean")
         error.fatal = fatal
+        record = d.get("record")
+        if record is not None and not isinstance(record, str):
+            raise ValueError("invalid optional field 'record': expected string or null")
+        error.record = record
         return error
 
 
