@@ -512,6 +512,32 @@ the checkpointed offsets.  It has no effect if fault tolerance is not
 enabled, or if exactly once fault tolerance is enabled, or at any time
 other than the point of resuming from a checkpoint.
 
+## Errors and health
+
+The connector reports problems as described in
+[Errors and health](/connectors#errors-and-health).
+
+When the connector cannot reach a broker, librdkafka retries, and the
+connector loses no data, because it reads by offset.  Thus, this is not an
+error.  The connector reports unhealthy if it cannot fetch from a partition
+that it reads, because the leader of the partition is not up or the
+partition has no leader.  The description names the brokers and partitions,
+and gives the first error of the outage.  The connector reports healthy
+again when the leader of each partition that it reads is up.
+Other librdkafka errors, which are not failures to reach a broker, stay
+non-fatal errors.
+
+The connector finds the state of the brokers in the statistics of
+librdkafka, which come every `statistics.interval.ms` (default 10000).  Thus,
+it can report unhealthy or healthy up to that long after the change.  An
+error on a connection that the connector does not fetch through, for example
+to a bootstrap broker, does not make the connector unhealthy.  If you set
+`statistics.interval.ms` to 0, any connection error makes the connector
+unhealthy, and the next message that it reads makes it healthy again.
+
+A fatal librdkafka error stops the connector, and the connector reports it as
+a fatal error.
+
 ## Partition changes
 
 Kafka supports increasing, but not decreasing, the number of
