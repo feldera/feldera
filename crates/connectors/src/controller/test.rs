@@ -2066,7 +2066,14 @@ struct RecordingDriver {
 
     /// The open transaction that the driver reports.
     open: Option<OpenTransaction>,
+
+    /// The number of next steps that return while the commit goes on, as the steps of an
+    /// engine whose commit outlasts a step do.
+    unfinished_steps: Arc<AtomicUsize>,
 }
+
+/// How long a step of a [`RecordingDriver`] waits before it returns while the commit goes on.
+const UNFINISHED_STEP_WAIT: Duration = Duration::from_millis(20);
 
 impl RecordingDriver {
     /// Records `call`.
@@ -2130,7 +2137,15 @@ impl CircuitDriver for RecordingDriver {
         Ok(())
     }
 
+    /// A step that the commit outlasts waits a moment, and the count falls when it returns.
     fn step(&mut self, max_wait: Duration) -> Result<bool, ControllerError> {
+        let unfinished = self.unfinished_steps.load(Ordering::SeqCst);
+        if unfinished > 0 {
+            sleep(UNFINISHED_STEP_WAIT.min(max_wait));
+            self.unfinished_steps
+                .store(unfinished - 1, Ordering::SeqCst);
+            return Ok(false);
+        }
         self.engine.step(max_wait)
     }
 
@@ -2414,6 +2429,7 @@ fn start_commit_state_test(
                     takes_state,
                     refuses,
                     open,
+                    unfinished_steps: Arc::default(),
                 }),
                 runtime,
                 catalog,
@@ -2488,6 +2504,7 @@ fn start_open_transaction_test(
                     takes_state: true,
                     refuses: false,
                     open: Some(open),
+                    unfinished_steps: Arc::default(),
                 }),
                 runtime,
                 catalog,
@@ -3477,6 +3494,54 @@ fn idle_pipeline_config() -> PipelineConfig {
         "clock_resolution_usecs": null,
     }))
     .unwrap()
+}
+
+/// A pipeline starts when its first transaction has committed, also when the commit outlasts
+/// a step of the driver.
+#[engine_test]
+pub fn a_pipeline_starts_after_its_first_commit(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let unfinished_steps = Arc::new(AtomicUsize::new(3));
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let slow: CircuitFactory = Box::new({
+        let unfinished_steps = unfinished_steps.clone();
+        move |params| {
+            let EngineCircuit {
+                driver,
+                runtime,
+                catalog,
+            } = factory(params)?;
+            Ok(EngineCircuit {
+                driver: Box::new(RecordingDriver {
+                    engine: driver,
+                    calls: Arc::default(),
+                    takes_state: false,
+                    refuses: false,
+                    open: None,
+                    unfinished_steps,
+                }),
+                runtime,
+                catalog,
+            })
+        }
+    });
+    let controller = Controller::with_test_config(
+        slow,
+        &engine.open_storage(),
+        &idle_pipeline_config(),
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    // Read at once: a pipeline that starts too early goes on with the steps of the commit.
+    let unfinished = unfinished_steps.load(Ordering::SeqCst);
+    let committing = controller.inner.transaction_commit_in_progress();
+    controller.stop().unwrap();
+
+    assert_eq!(
+        (unfinished, committing),
+        (0, false),
+        "the pipeline started while its first transaction was committing"
+    );
 }
 
 /// An error that an engine reports between the calls of its driver reaches the error
