@@ -1440,6 +1440,10 @@ impl Runtime {
         self.inner().resources.kill_signal.raise();
     }
 
+    pub(super) fn unpark_aux_threads(&self) {
+        self.inner().unpark_aux_threads();
+    }
+
     pub(crate) fn track_merger(&self) -> MergerTaskGuard {
         *self.inner().merger_tasks.lock().unwrap() += 1;
         MergerTaskGuard(self.clone())
@@ -1449,6 +1453,43 @@ impl Runtime {
         let mut count = self.inner().merger_tasks.lock().unwrap();
         while *count != 0 {
             count = self.inner().mergers_done.wait(count).unwrap();
+        }
+    }
+
+    /// Completes pooled circuit cleanup synchronously: joins auxiliary threads,
+    /// waits for in-flight merger tasks to exit, and clears the local store.
+    pub(super) fn finish_pooled_cleanup(&self) {
+        self.inner().join_aux_threads();
+        self.wait_for_mergers();
+        self.local_store().clear();
+    }
+
+    /// Completes pooled circuit cleanup without blocking a foreground worker
+    /// thread. If no merger tasks or auxiliary threads remain, clears the local
+    /// store immediately; otherwise runs [`Self::finish_pooled_cleanup`] on a
+    /// blocking task of the shared merger runtime.
+    pub(super) fn finish_pooled_cleanup_async(&self) {
+        let has_mergers = *self.inner().merger_tasks.lock().unwrap() != 0;
+        let has_aux = !self.inner().aux_threads.lock().unwrap().is_empty();
+        if !has_mergers && !has_aux {
+            self.local_store().clear();
+            return;
+        }
+        let runtime = self.clone();
+        let handle = self
+            .inner()
+            .resources
+            .tokio_merger_runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|rt| rt.handle().clone());
+        if let Some(handle) = handle {
+            let _ = handle.spawn_blocking(move || runtime.finish_pooled_cleanup());
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("dbsp-pool-cleanup".into())
+                .spawn(move || runtime.finish_pooled_cleanup());
         }
     }
 
@@ -2553,9 +2594,7 @@ impl RuntimeHandle {
             self.runtime.inner().unpark_aux_threads();
             registration.remove();
             if !deferred {
-                self.runtime.inner().join_aux_threads();
-                self.runtime.wait_for_mergers();
-                self.runtime.local_store().clear();
+                self.runtime.finish_pooled_cleanup();
             }
             return Ok(());
         }

@@ -79,7 +79,7 @@ type Constructor = Box<dyn FnOnce() -> Option<Entry> + Send>;
 enum Message {
     Create(u64, Constructor),
     Wake(u64),
-    Remove(u64, Sender<()>),
+    Remove(u64, Option<Sender<()>>),
     Shutdown,
 }
 
@@ -305,6 +305,7 @@ impl RuntimePool {
                         elapsed: Duration::ZERO,
                         response: None,
                         stepped: false,
+                        caller_waits_cleanup: false,
                     };
                     if initialized.send(Ok((io, fingerprint))).is_ok() {
                         Some(entry)
@@ -421,11 +422,14 @@ impl Registration {
         Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.pool.0.runtime))
     }
     pub(super) fn remove(&self) {
+        if self.on_pool_thread() {
+            let _ = self.pool.0.senders[self.worker].send(Message::Remove(self.id, None));
+            return;
+        }
         let (sender, receiver) = bounded(1);
         if self.pool.0.senders[self.worker]
-            .send(Message::Remove(self.id, sender))
+            .send(Message::Remove(self.id, Some(sender)))
             .is_ok()
-            && !self.on_pool_thread()
         {
             let _ = receiver.recv();
         }
@@ -433,8 +437,7 @@ impl Registration {
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        let (ack, _) = bounded(1);
-        let _ = self.pool.0.senders[self.worker].send(Message::Remove(self.id, ack));
+        let _ = self.pool.0.senders[self.worker].send(Message::Remove(self.id, None));
     }
 }
 
@@ -460,16 +463,23 @@ struct Entry {
     elapsed: Duration,
     response: Option<Response>,
     stepped: bool,
+    caller_waits_cleanup: bool,
 }
 
 impl Drop for Entry {
     fn drop(&mut self) {
         let _guard = self.runtime.enter_foreground();
         self.runtime.stop();
+        self.runtime.unpark_aux_threads();
         // A panic during evaluation may leave clock-end invariants unsatisfied.
         let _ = catch_unwind(AssertUnwindSafe(|| drop(self.circuit.take())));
-        self.runtime.wait_for_mergers();
-        self.runtime.local_store().clear();
+        // Never block a foreground pool worker on background merger or aux
+        // thread teardown. Callers outside the pool wait synchronously in
+        // `RuntimeHandle::join`; deferred drops and error teardowns finish
+        // cleanup off the worker thread.
+        if !self.caller_waits_cleanup {
+            self.runtime.finish_pooled_cleanup_async();
+        }
     }
 }
 
@@ -594,8 +604,15 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
                     }
                 }
                 Message::Remove(id, ack) => {
+                    if ack.is_some()
+                        && let Some(entry) = entries.get_mut(&id)
+                    {
+                        entry.caller_waits_cleanup = true;
+                    }
                     entries.remove(&id);
-                    let _ = ack.send(());
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
                 }
                 Message::Shutdown => {
                     Runtime::runtime().unwrap().stop();

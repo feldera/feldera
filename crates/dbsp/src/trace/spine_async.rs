@@ -1067,6 +1067,9 @@ where
         let _parked = ParkingFor::new(ParkReason::MergeBackpressure);
         loop {
             let notify = self.no_backpressure.notified();
+            if Runtime::kill_in_progress() {
+                break;
+            }
             {
                 let state = self.state.lock().unwrap();
                 if state.count_loose_batches().should_relieve_backpressure() {
@@ -1533,6 +1536,7 @@ where
                 .runtime
                 .get_fbuf_slab_allocator(local_worker_offset, ThreadType::Background);
             let memory_pressure_notify = self.runtime.memory_pressure_notify();
+            let cancellation = self.runtime.cancellation_token();
 
             // Setup task-local variables for the tokio merger runtime.
             scope_tokio_merger_locals(
@@ -1546,11 +1550,15 @@ where
                     let notify = self.state.lock().unwrap().slots[level].notify.clone();
 
                     loop {
+                        if self.runtime.kill_requested() {
+                            self.no_backpressure.notify_waiters();
+                            break;
+                        }
                         let work = self.merge_step(&mut merger, merger_type, level);
 
                         {
                             let state = self.state.lock().unwrap();
-                            if state.request_exit {
+                            if state.request_exit || self.runtime.kill_requested() {
                                 self.no_backpressure.notify_waiters();
                                 break;
                             }
@@ -1560,10 +1568,14 @@ where
                         }
 
                         if !work {
-                            // No more merge work currently available -- wait for the next merges to be started
-                            // or for a global memory pressure notification.
+                            // No more merge work currently available -- wait for the next merges to be started,
+                            // a global memory pressure notification, or runtime cancellation.
                             self.idle.notify_all();
                             tokio::select! {
+                                _ = cancellation.cancelled() => {
+                                    self.no_backpressure.notify_waiters();
+                                    break;
+                                }
                                 _ = notify.notified() => {}
                                 _ = memory_pressure_notify.notified() => {}
                             }

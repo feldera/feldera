@@ -7533,8 +7533,18 @@ pub struct CircuitHandle {
 
 impl Drop for CircuitHandle {
     fn drop(&mut self) {
-        self.circuit
-            .log_scheduler_event(&SchedulerEvent::clock_end());
+        struct ClearOnDrop<'a>(&'a mut RootCircuit);
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                // We must explicitly deallocate all nodes in the circuit to break
+                // cyclic `Rc` references between circuits and streams, even if
+                // `clock_end` panics.
+                self.0.clear();
+            }
+        }
+        let circuit = ClearOnDrop(&mut self.circuit);
+
+        circuit.0.log_scheduler_event(&SchedulerEvent::clock_end());
 
         // Prevent nested panic when `drop` is invoked while panicking
         // and `clock_end` triggers another panic due to violated invariants
@@ -7542,14 +7552,8 @@ impl Drop for CircuitHandle {
         // dropped in the middle of a transaction violates them too: for
         // example, a streaming operator can be in the middle of an evaluation.
         if !panicking() && self.executor.is_commit_complete() {
-            self.circuit.clock_end(0)
+            circuit.0.clock_end(0)
         }
-
-        // We must explicitly deallocate all nodes in the circuit to break
-        // cyclic `Rc` references between circuits and streams.  Alternatively,
-        // we could use weak references to break cycles, but we'd have to
-        // pay the cost of upgrading weak references on each access.
-        self.circuit.clear();
     }
 }
 
