@@ -1952,7 +1952,9 @@ impl FelderaDestination {
                         // change is lost.
                         let error = anyhow!(
                             "ignored a TRUNCATE of source table '{}', so the pipeline still \
-                             has the rows that it deleted",
+                             has the rows that it deleted; the connector does not apply \
+                             TRUNCATE: use DELETE on the source table to remove rows from the \
+                             pipeline also",
                             self.source_table
                         );
                         warn!("postgres_cdc {}: {error}", &self.endpoint_name);
