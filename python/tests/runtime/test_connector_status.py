@@ -33,6 +33,9 @@ def _assert_connector_error_list(errors: Any) -> None:
         assert isinstance(error.index, int)
         assert isinstance(error.message, str)
         assert error.tag is None or isinstance(error.tag, str)
+        assert error.record is None or (
+            isinstance(error.record, str) and error.record in error.message
+        )
 
 
 def _assert_input_status_fields(status, expected_stream: str) -> None:
@@ -244,6 +247,7 @@ def test_connector_status(pipeline_name):
 
         assert input_status.parse_errors is not None
         assert len(input_status.parse_errors) == 100
+        assert all(e.record == "invalid\n" for e in input_status.parse_errors)
         assert input_status.metrics.num_parse_errors == 500
         assert input_status.metrics.num_transport_errors == 0
         assert not input_status.metrics.end_of_input

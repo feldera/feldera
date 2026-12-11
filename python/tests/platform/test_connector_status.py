@@ -215,21 +215,22 @@ def _fetch_stats_with_errors(name: str) -> dict:
     return resp.json()
 
 
-def _input_parse_error_messages(stats_json: dict, table_name: str) -> list[str]:
-    """Pluck parse-error messages for any input connector targeting `table_name`.
+def _input_parse_errors(stats_json: dict, table_name: str) -> list[tuple[str, str]]:
+    """Pluck the message and the record of each parse error for any input
+    connector targeting `table_name`.  An absent record reads as "".
 
     The bundle selector returns error arrays inline on each endpoint; counts
     without the selector would instead leave the arrays absent. Sorted for
     order-independent comparison.
     """
-    messages: list[str] = []
+    errors: list[tuple[str, str]] = []
     for entry in stats_json.get("inputs", []):
         config = entry.get("config") or {}
         if config.get("stream", "").split(".")[-1].lower() != table_name.lower():
             continue
         for err in entry.get("parse_errors") or []:
-            messages.append(err.get("message", ""))
-    return sorted(messages)
+            errors.append((err.get("message", ""), err.get("record") or ""))
+    return sorted(errors)
 
 
 @enterprise_only
@@ -275,7 +276,7 @@ def test_parse_error_messages_survive_restart(pipeline_name):
         if status is None or status.metrics.num_parse_errors < 2:
             return False
         stats_json = _fetch_stats_with_errors(pipeline.name)
-        return len(_input_parse_error_messages(stats_json, "input_t")) >= 2
+        return len(_input_parse_errors(stats_json, "input_t")) >= 2
 
     wait_for_condition(
         "two parse errors with messages recorded before restart",
@@ -285,12 +286,16 @@ def test_parse_error_messages_survive_restart(pipeline_name):
     )
 
     # Snapshot messages before restart so we can assert exact-match survival.
-    before = _input_parse_error_messages(
-        _fetch_stats_with_errors(pipeline.name), "input_t"
-    )
+    before = _input_parse_errors(_fetch_stats_with_errors(pipeline.name), "input_t")
     assert len(before) >= 2, (
         f"expected >=2 parse-error messages pre-restart, got {before}"
     )
+    # Each error carries the record that its message quotes.
+    for message, record in before:
+        assert record and record in message, (
+            f"expected the message to quote the record, got {before}"
+        )
+    assert any("not_an_int" in record for _, record in before), before
 
     # Stop with checkpoint, then start again; the restored endpoint status
     # must carry the same error messages, not just the counts.
@@ -301,9 +306,7 @@ def test_parse_error_messages_survive_restart(pipeline_name):
         status = _single_input_status(pipeline, "input_t")
         if status is None or status.metrics.num_parse_errors < 2:
             return False
-        after = _input_parse_error_messages(
-            _fetch_stats_with_errors(pipeline.name), "input_t"
-        )
+        after = _input_parse_errors(_fetch_stats_with_errors(pipeline.name), "input_t")
         return after == before
 
     wait_for_condition(

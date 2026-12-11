@@ -1,7 +1,7 @@
 use crate::{
     ControllerError, OutputConsumer,
     catalog::{CursorWithPolarity, DeCollectionStream, RecordFormat, SerCursor},
-    format::{Encoder, InputFormat, OutputFormat, ParseError, Parser},
+    format::{Encoder, InputFormat, MAX_RECORD_LEN_IN_ERRMSG, OutputFormat, ParseError, Parser},
     util::truncate_ellipse,
 };
 use anyhow::{Result as AnyResult, bail};
@@ -21,10 +21,6 @@ use crate::catalog::{InputCollectionHandle, SerBatchReader};
 use feldera_types::program_schema::Relation;
 
 use super::{InputBuffer, Splitter};
-
-/// When including a long CSV record in an error message,
-/// truncate it to `MAX_RECORD_LEN_IN_ERRMSG` bytes.
-static MAX_RECORD_LEN_IN_ERRMSG: usize = 4096;
 
 fn csv_trim(t: &feldera_types::format::csv::CsvTrim) -> csv::Trim {
     use feldera_types::format::csv::CsvTrim;

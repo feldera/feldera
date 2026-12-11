@@ -38,7 +38,7 @@ use crate::{
         checkpoint::{CheckpointInputEndpointMetrics, CheckpointOutputEndpointMetrics},
         journal::{InputChecksums, InputLog},
     },
-    util::truncate_ellipse_middle,
+    util::{truncate_ellipse_middle, truncate_ellipse_middle_to_fit},
 };
 use anyhow::Error as AnyError;
 use anyhow::anyhow;
@@ -53,6 +53,7 @@ use feldera_adapterlib::{
     metrics::ConnectorMetrics,
     preprocess::PreprocessorWatchdog,
     transport::{InputReader, Resume, Step, Watermark},
+    utils::truncate_with_ellipsis,
 };
 use feldera_observability::system::process_rss_bytes;
 use feldera_samply::Event;
@@ -2919,13 +2920,16 @@ impl InputEndpointStatus {
     fn parse_error(&self, tag: Option<&str>, error: &ParseError) {
         let last_error = self.metrics.num_parse_errors.fetch_add(1, Ordering::AcqRel);
 
-        self.parse_errors.lock().unwrap().add_error(
-            tag,
-            error,
-            last_error + 1,
-            false,
-            &self.redactor,
-        );
+        let (before, record, after) = error.message_parts();
+        let (message, record) = if let Some(record) = record {
+            stored_record_error(&before, &record, &after, &self.redactor)
+        } else {
+            (stored_error_message(&before, &self.redactor), None)
+        };
+        self.parse_errors
+            .lock()
+            .unwrap()
+            .push_error(tag, last_error + 1, false, message, record);
     }
 
     /// Increment transport error counter.  If this is the first fatal error,
@@ -3297,8 +3301,44 @@ pub(crate) fn bound_error_message(message: &str) -> String {
 /// Prepares an error message for the endpoint status: a resolved secret value
 /// becomes its reference, then the message is capped.
 pub(crate) fn stored_error_message(message: &str, redactor: &SecretRedactor) -> String {
-    let message = redactor.redact(message);
-    bound_error_message(&secret_redactor().redact(&message))
+    bound_error_message(&redact_error_message(message, redactor))
+}
+
+fn redact_error_message(message: &str, redactor: &SecretRedactor) -> String {
+    secret_redactor()
+        .redact(&redactor.redact(message))
+        .into_owned()
+}
+
+/// Builds the stored message and record of an error that quotes a record.
+/// A long message loses text around the record, not the record.
+fn stored_record_error(
+    before: &str,
+    record: &str,
+    after: &str,
+    redactor: &SecretRedactor,
+) -> (String, Option<String>) {
+    let message = redact_error_message(&format!("{before}{record}{after}"), redactor);
+    let before = redact_error_message(before, redactor);
+    let record = redact_error_message(record, redactor);
+    let after = redact_error_message(after, redactor);
+    // Keep a separate record only if redaction preserves its boundaries.
+    if message
+        .strip_prefix(&before)
+        .and_then(|rest| rest.strip_prefix(&record))
+        != Some(after.as_str())
+    {
+        return (bound_error_message(&message), None);
+    }
+
+    let record = truncate_with_ellipsis(&record, MAX_CONNECTOR_ERROR_LEN / 2);
+    let budget = MAX_CONNECTOR_ERROR_LEN - record.len();
+    let after = truncate_with_ellipsis(&after, budget / 2);
+    let before = truncate_ellipse_middle_to_fit(&before, budget - after.len());
+    (
+        format!("{before}{record}{after}"),
+        Some(record.into_owned()),
+    )
 }
 
 fn stored_health(mut health: ConnectorHealth, redactor: &SecretRedactor) -> ConnectorHealth {
@@ -3340,14 +3380,31 @@ impl ConnectorErrorList {
         fatal: bool,
         redactor: &SecretRedactor,
     ) {
-        let tag = tag.map(|tag| tag.to_string());
-        let entry: &mut VecDeque<ConnectorError> = self.errors.entry(tag.clone()).or_default();
+        self.push_error(
+            tag,
+            index,
+            fatal,
+            stored_error_message(&error.to_string(), redactor),
+            None,
+        );
+    }
 
+    fn push_error(
+        &mut self,
+        tag: Option<&str>,
+        index: u64,
+        fatal: bool,
+        message: String,
+        record: Option<String>,
+    ) {
+        let tag = tag.map(str::to_owned);
+        let entry = self.errors.entry(tag.clone()).or_default();
         entry.push_back(ConnectorError {
             timestamp: Utc::now(),
             tag,
             index,
-            message: stored_error_message(&error.to_string(), redactor),
+            message,
+            record,
             fatal,
         });
         if entry.len() > MAX_CONNECTOR_ERRORS {
@@ -3389,6 +3446,10 @@ impl ConnectorErrorList {
             let entry: &mut VecDeque<ConnectorError> =
                 list.errors.entry(error.tag.clone()).or_default();
             error.message = stored_error_message(&error.message, redactor);
+            error.record = error.record.as_deref().filter(|r| !r.is_empty()).map(|r| {
+                let record = redact_error_message(r, redactor);
+                truncate_with_ellipsis(&record, MAX_CONNECTOR_ERROR_LEN / 2).into_owned()
+            });
             entry.push_back(error);
             if entry.len() > MAX_CONNECTOR_ERRORS {
                 entry.pop_front();
@@ -4322,6 +4383,7 @@ mod test {
         endpoint.transport_error(true, None, &anyhow!("stopped"));
 
         let errors = endpoint.transport_errors.lock().unwrap().to_api_type();
+        assert!(errors.iter().all(|e| e.record.is_none()));
         assert!(!errors[0].fatal);
         assert!(errors[1].fatal);
     }
@@ -4382,6 +4444,7 @@ mod test {
                 index: 1,
                 tag: None,
                 message: "connect to stats-restore-secret-value refused".to_string(),
+                record: None,
                 fatal: false,
             }],
             &SecretRedactor::new(),
@@ -4420,6 +4483,171 @@ mod test {
         }))
         .unwrap();
         OutputEndpointStatus::new("output", &config, Default::default(), checkpoint, redactor)
+    }
+
+    #[test]
+    fn parse_error_stores_the_redacted_record() {
+        let reference = "${secret:kubernetes:parse/key}";
+        let value = "parse-record-secret";
+        let endpoint = input_status(endpoint_redactor(reference, value), None);
+        let record = format!("row {value}");
+        let error =
+            ParseError::text_envelope_error("bad row".into(), &record, Some("try again".into()));
+        endpoint.parse_error(None, &error);
+
+        let errors = endpoint.parse_errors.lock().unwrap().to_api_type();
+        let expected = format!("row {reference}");
+        assert_eq!(errors[0].record.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            errors[0].message,
+            format!("Parse error: bad row\nInvalid fragment: '{expected}'\ntry again")
+        );
+        let restored = ConnectorErrorList::from_api_type(errors.clone(), &endpoint.redactor);
+        assert_eq!(restored.to_api_type(), errors);
+    }
+
+    #[test]
+    fn parse_error_hides_a_secret_that_crosses_the_start_of_the_record() {
+        let reference = "${secret:kubernetes:parse/boundary}";
+        let value = "fragment: 'private-row";
+        let endpoint = input_status(endpoint_redactor(reference, value), None);
+        let error = ParseError::text_envelope_error("bad row".into(), "private-row", None);
+        endpoint.parse_error(None, &error);
+
+        let errors = endpoint.parse_errors.lock().unwrap().to_api_type();
+        assert!(!errors[0].message.contains(value));
+        assert!(errors[0].message.contains(reference));
+        assert_eq!(errors[0].record, None);
+    }
+
+    #[test]
+    fn restore_cuts_a_long_record_at_the_live_limit() {
+        let error = ConnectorError {
+            record: Some("r".repeat(5000)),
+            ..Default::default()
+        };
+        let errors = ConnectorErrorList::from_api_type(vec![error], &SecretRedactor::new());
+        let expected = format!("{}...", "r".repeat(MAX_CONNECTOR_ERROR_LEN / 2 - 3));
+        assert_eq!(errors.to_api_type()[0].record.as_ref(), Some(&expected));
+    }
+
+    fn long_parse_error(description: &str, record: &str, suggestion: String) -> ConnectorError {
+        let endpoint = input_status(Arc::default(), None);
+        let error =
+            ParseError::text_envelope_error(description.into(), record, Some(suggestion.into()));
+        endpoint.parse_error(None, &error);
+        endpoint
+            .parse_errors
+            .lock()
+            .unwrap()
+            .to_api_type()
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn long_parse_error_keeps_record() {
+        let record = "r".repeat(4096);
+        let error = long_parse_error(&"d".repeat(6144), &record, "s".repeat(6144));
+        assert_eq!(error.record.as_deref(), Some(record.as_str()));
+        assert!(
+            error
+                .message
+                .contains(&format!("\nInvalid fragment: '{record}'\n"))
+        );
+        assert!(error.message.starts_with("Parse error: ddd"));
+        assert!(error.message.ends_with("sss..."));
+        assert!(error.message.len() <= MAX_CONNECTOR_ERROR_LEN);
+    }
+
+    #[test]
+    fn long_parse_error_cuts_at_utf8_boundaries() {
+        let record = "🦀".repeat(1024);
+        let suggestion = format!("a{}bc", "日".repeat(2047));
+        let error = long_parse_error(&"日".repeat(2048), &record, suggestion);
+        assert_eq!(error.record.as_deref(), Some(record.as_str()));
+        assert!(
+            error
+                .message
+                .contains(&format!("\nInvalid fragment: '{record}'\n"))
+        );
+        assert!(error.message.starts_with("Parse error: 日"));
+        assert!(error.message.ends_with("日..."));
+        assert!(error.message.len() <= MAX_CONNECTOR_ERROR_LEN);
+    }
+
+    #[test]
+    fn parse_error_bounds_an_expanded_reference() {
+        let reference = "${secret:kubernetes:expanded/key}";
+        let value = "expand-this-secret";
+        let endpoint = input_status(endpoint_redactor(reference, value), None);
+        let record = format!("{value} ").repeat(200);
+        endpoint.parse_error(
+            None,
+            &ParseError::text_envelope_error("bad".into(), &record, None),
+        );
+        let errors = endpoint.parse_errors.lock().unwrap().to_api_type();
+        let record = errors[0].record.as_deref().unwrap();
+        assert_eq!(record.len(), MAX_CONNECTOR_ERROR_LEN / 2);
+        assert!(record.starts_with(reference));
+        assert!(record.ends_with("..."));
+        assert!(errors[0].message.contains(record));
+    }
+
+    #[test]
+    fn long_parse_error_without_record_keeps_middle_cut() {
+        let endpoint = input_status(Arc::default(), None);
+        let error = ParseError::new(oversized_error(), None, None, None, None, None, None);
+        endpoint.parse_error(None, &error);
+        let errors = endpoint.parse_errors.lock().unwrap().to_api_type();
+        assert_eq!(errors[0].record, None);
+        assert_eq!(errors[0].message, bound_error_message(&error.to_string()));
+    }
+
+    #[test]
+    fn restore_keeps_a_record_missing_from_the_message() {
+        let reference = "${secret:kubernetes:foreign/key}";
+        let value = "foreign-checkpoint-secret";
+        let redactor = endpoint_redactor(reference, value);
+        let errors = vec![ConnectorError {
+            message: format!("failure {value}"),
+            record: Some(format!("row {value}")),
+            ..Default::default()
+        }];
+        let errors = ConnectorErrorList::from_api_type(errors, &redactor).to_api_type();
+        assert_eq!(errors[0].message, format!("failure {reference}"));
+        assert_eq!(errors[0].record, Some(format!("row {reference}")));
+    }
+
+    #[test]
+    fn binary_parse_error_stores_record() {
+        let endpoint = input_status(Arc::default(), None);
+        let error = ParseError::bin_event_error("bad avro".into(), 3, &[255u8; 4096], None);
+        endpoint.parse_error(None, &error);
+        let errors = endpoint.parse_errors.lock().unwrap().to_api_type();
+        let record = errors[0].record.as_deref().unwrap();
+        assert!(record.starts_with("[255, 255") && record.ends_with(", ...]"));
+        assert_eq!(errors[0].message, error.to_string());
+        let restored = ConnectorErrorList::from_api_type(errors.clone(), &SecretRedactor::new());
+        assert_eq!(restored.to_api_type(), errors);
+    }
+
+    #[test]
+    fn secret_in_description_and_record_is_redacted() {
+        let (reference, value) = ("${secret:kubernetes:qa/key}", "qa-secret-value");
+        let endpoint = input_status(endpoint_redactor(reference, value), None);
+        let error = ParseError::text_event_error(
+            "failed",
+            format!("bad value {value}"),
+            1,
+            Some(&format!("{{\"x\":\"{value}\"}}")),
+            None,
+        );
+        endpoint.parse_error(None, &error);
+        let errors = endpoint.parse_errors.lock().unwrap().to_api_type();
+        let record = errors[0].record.as_deref().unwrap();
+        assert!(!errors[0].message.contains(value) && !record.contains(value));
+        assert!(errors[0].message.contains(record));
     }
 
     /// Input transport, fatal, and parse errors show the input's reference.
@@ -4624,6 +4852,7 @@ mod test {
                 index: 1,
                 tag: Some("pg_exec".to_string()),
                 message: oversized_error(),
+                record: None,
                 fatal: false,
             }],
             &SecretRedactor::new(),

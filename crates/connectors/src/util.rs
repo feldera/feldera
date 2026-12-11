@@ -10,6 +10,7 @@ use anyhow::{Result as AnyResult, bail};
 use dashmap::DashMap;
 use feldera_adapterlib::catalog::SerCursor;
 pub(crate) use feldera_adapterlib::utils::long_operation::LongOperationWarning;
+pub(crate) use feldera_adapterlib::utils::truncate_ellipse;
 use feldera_types::program_schema::SqlIdentifier;
 use itertools::Itertools;
 use size_of::HumanBytes;
@@ -258,23 +259,6 @@ fn ceil_char_boundary(s: &str, index: usize) -> usize {
     index
 }
 
-/// Truncates `s` to `len` bytes, appending `ellipse` if anything was dropped.
-///
-/// The cut lands on a char boundary, so the retained prefix never exceeds `len`
-/// bytes.
-pub(crate) fn truncate_ellipse<'a>(s: &'a str, len: usize, ellipse: &str) -> Cow<'a, str> {
-    if s.len() <= len {
-        return Cow::Borrowed(s);
-    } else if len == 0 {
-        return Cow::Borrowed("");
-    }
-
-    let mut result = String::with_capacity(len + ellipse.len());
-    result.push_str(&s[..floor_char_boundary(s, len)]);
-    result.push_str(ellipse);
-    Cow::Owned(result)
-}
-
 /// Truncates `s` to roughly `len` bytes by cutting out the middle, reporting how
 /// many bytes were dropped.
 ///
@@ -291,13 +275,24 @@ pub(crate) fn truncate_ellipse_middle(s: &str, len: usize) -> Cow<'_, str> {
     let head_end = floor_char_boundary(s, head_len);
     let tail_start = ceil_char_boundary(s, s.len() - (len - head_len));
 
-    format!(
-        "{}\n... [{} bytes elided] ...\n{}",
-        &s[..head_end],
-        tail_start - head_end,
-        &s[tail_start..]
-    )
-    .into()
+    let marker = elision_marker(tail_start - head_end);
+    format!("{}{marker}{}", &s[..head_end], &s[tail_start..]).into()
+}
+
+fn elision_marker(bytes: usize) -> String {
+    format!("\n... [{bytes} bytes elided] ...\n")
+}
+
+/// Include the elision marker in the byte budget.
+pub(crate) fn truncate_ellipse_middle_to_fit(s: &str, budget: usize) -> Cow<'_, str> {
+    if s.len() <= budget {
+        return Cow::Borrowed(s);
+    }
+    let marker_len = elision_marker(s.len()).len();
+    if marker_len > budget {
+        return truncate_ellipse(s, budget.saturating_sub(3), "...");
+    }
+    truncate_ellipse_middle(s, budget - marker_len)
 }
 
 pub(crate) fn missing_pipeline_identity_message(operation: &str) -> String {
@@ -644,31 +639,9 @@ mod test {
         time::Duration,
     };
 
-    use crate::util::{
-        RateLimitCheckResult, TokenBucketRateLimiter, truncate_ellipse, truncate_ellipse_middle,
-    };
+    use crate::util::{RateLimitCheckResult, TokenBucketRateLimiter, truncate_ellipse_middle};
 
     // -------- Truncation tests -------- //
-
-    #[test]
-    fn truncate_ellipse_leaves_short_strings_alone() {
-        assert_eq!(truncate_ellipse("abc", 3, "..."), "abc");
-        assert_eq!(truncate_ellipse("abc", 4, "..."), "abc");
-        assert_eq!(truncate_ellipse("", 0, "..."), "");
-    }
-
-    #[test]
-    fn truncate_ellipse_bounds_the_prefix_in_bytes() {
-        assert_eq!(truncate_ellipse("abcdef", 3, "..."), "abc...");
-        assert_eq!(truncate_ellipse("abcdef", 0, "..."), "");
-
-        // A multi-byte string must be measured in bytes, not chars: 10 chars of
-        // 3 bytes each may not be reported as fitting in a 10-byte budget.
-        let s = "日".repeat(10);
-        let truncated = truncate_ellipse(&s, 10, "...");
-        assert_eq!(truncated, "日日日...");
-        assert!(truncated.len() - "...".len() <= 10);
-    }
 
     #[test]
     fn truncate_ellipse_middle_keeps_both_ends() {

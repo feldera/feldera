@@ -44,6 +44,8 @@ export type ConnectorError = {
   /** Sequence number of the error among the errors of one kind: parse, encode or transport. */
   index: number
   message: string
+  /** The record that the error quotes. The message contains the same text. */
+  record?: string | null
   fatal?: boolean
   tag?: string | null
   /** RFC3339 timestamp */
