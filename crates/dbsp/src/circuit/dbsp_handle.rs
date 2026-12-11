@@ -17,7 +17,7 @@ use crate::{
     profile::Profiler,
 };
 use anyhow::Error as AnyError;
-use crossbeam::channel::{Receiver, RecvTimeoutError, Select, Sender, TryRecvError, bounded};
+use crossbeam::channel::{RecvTimeoutError, Sender, TryRecvError, bounded, unbounded};
 use feldera_buffer_cache::ThreadType;
 use feldera_ir::LirCircuit;
 use feldera_storage::metrics::WRITE_BLOCKS_BYTES;
@@ -30,11 +30,12 @@ use feldera_types::config::dev_tweaks::{
 };
 pub use feldera_types::config::{StorageCacheConfig, StorageConfig, StorageOptions};
 use feldera_types::transaction::CommitProgressSummary;
-use futures::task::AtomicWaker;
 use itertools::Itertools as _;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::TcpListener;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -45,6 +46,7 @@ use std::{
     thread::Result as ThreadResult,
     time::Instant,
 };
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -639,17 +641,9 @@ impl Runtime {
         let (init_senders, init_receivers): (Vec<_>, Vec<_>) =
             (0..nworkers).map(|_| bounded(0)).unzip();
 
-        // Channels used to send commands to workers.
-        let (command_senders, command_receivers): (Vec<_>, Vec<_>) =
-            (0..nworkers).map(|_| bounded(1)).unzip();
-
-        // Channels used to signal command completion to the client.
-        let status_waker = Arc::new(AtomicWaker::new());
-        let (status_senders, status_receivers): (Vec<_>, Vec<_>) = (0..nworkers)
-            .map(|_| {
-                let (sender, receiver) = bounded(1);
-                (StatusSender::new(sender, status_waker.clone()), receiver)
-            })
+        // Channels used to send commands and their one-use reply channels to workers.
+        let (command_senders, command_receivers): (Vec<_>, Vec<_>) = (0..nworkers)
+            .map(|_| unbounded::<CommandEnvelope>())
             .unzip();
 
         let storage = config.storage.clone();
@@ -660,7 +654,6 @@ impl Runtime {
             // Drop all but one channels.  This makes sure that if one of the worker panics
             // or exits, its channel will become disconnected.
             let init_sender = init_senders.into_iter().nth(worker_index).unwrap();
-            let status_sender = status_senders.into_iter().nth(worker_index).unwrap();
             let command_receiver = command_receivers.into_iter().nth(worker_index).unwrap();
 
             // Retain a copy of the constructor: `Command::CreateBootstrapCircuit`
@@ -694,339 +687,150 @@ impl Runtime {
 
             while !Runtime::kill_in_progress() {
                 // Wait for command.
-                match command_receiver.try_recv() {
-                    Ok(Command::Transaction) => {
-                        let status = circuit.transaction().map(|_| Response::Unit);
-                        // Send response.
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::StartTransaction) => {
-                        let status = circuit.start_transaction().map(|_| Response::Unit);
-                        // Send response.
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::CommitTransaction) => {
-                        let status = circuit.start_commit_transaction().map(|_| Response::Unit);
-                        // Send response.
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::CommitProgress) => {
-                        let status = Ok(Response::CommitProgress(circuit.commit_progress()));
-                        // Send response.
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::Step) => {
-                        let status = circuit
-                            .step()
-                            .map(|_| Response::CommitComplete(circuit.is_commit_complete()));
-                        // Send response.
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::IsBootstrapComplete) => {
-                        let complete = circuit.is_replay_complete();
-                        if status_sender
-                            .send(Ok(Response::BootstrapComplete(complete)))
-                            .is_err()
-                        {
-                            return;
-                        };
-                    }
-                    Ok(Command::CompleteBootstrap) => {
-                        let status = circuit.complete_replay().map(|_| Response::Unit);
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::EnableProfiler) => {
-                        profiler.enable_cpu_profiler(circuit.runtime_idle());
-                        // Send response.
-                        if status_sender.send(Ok(Response::Unit)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::RetrieveGraph) => {
-                        if status_sender
-                            .send(Ok(Response::Graph(profiler.dump_graph())))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Ok(Command::RetrieveProfile { runtime_elapsed }) => {
-                        if status_sender
-                            .send(Ok(Response::Profile(profiler.profile(runtime_elapsed))))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Ok(Command::PrepareCheckpoint) => {
-                        let response = circuit.checkpoint().map(Response::CheckpointPrepared);
-                        if status_sender.send(response).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::Restore(base)) => {
-                        let result = circuit
-                            .restore(&base, false)
-                            .map(Response::CheckpointRestored);
-                        if status_sender.send(result).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::GetLir) => {
-                        let lir = circuit.lir();
-                        if status_sender.send(Ok(Response::Lir(lir))).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::SetAutoRebalance(enable)) => {
-                        let result = circuit.set_auto_rebalance(enable).map(|_| Response::Unit);
-                        if status_sender.send(result).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::SetBalancerHintsByGlobalId(hints)) => {
-                        let results = hints
-                            .into_iter()
-                            .map(|(global_node_id, hint)| {
-                                circuit.set_balancer_hint_by_global_id(&global_node_id, hint)
-                            })
-                            .collect::<Vec<Result<(), DbspError>>>();
-                        if status_sender
-                            .send(Ok(Response::SetBalancerHints(results)))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Ok(Command::SetBalancerHints(hints)) => {
-                        let results = hints
-                            .into_iter()
-                            .map(|(persistent_id, hint)| {
-                                circuit.set_balancer_hint(&persistent_id, hint)
-                            })
-                            .collect::<Vec<Result<(), DbspError>>>();
-                        if status_sender
-                            .send(Ok(Response::SetBalancerHints(results)))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Ok(Command::GetCurrentBalancerPolicies) => {
-                        let policy = circuit.get_current_balancer_policies();
-                        if status_sender
-                            .send(Ok(Response::CurrentBalancerPolicies(policy)))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Ok(Command::GetCurrentBalancerPolicy(persistent_id)) => {
-                        let policy = circuit.get_current_balancer_policy(&persistent_id);
-                        if status_sender
-                            .send(Ok(Response::CurrentBalancerPolicy(policy)))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    #[cfg(any(test, feature = "testing"))]
-                    Ok(Command::InjectFatalError) => {
-                        let error = DbspError::IO(std::io::Error::other("injected fatal error"));
-                        if status_sender.send(Err(error)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::Rebalance) => {
-                        circuit.rebalance();
-                        if status_sender.send(Ok(Response::Unit)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::StartCompaction) => {
-                        circuit.start_compaction();
-                        if status_sender.send(Ok(Response::Unit)).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::IsCompactionComplete) => {
-                        let complete = circuit.is_compaction_complete();
-                        if status_sender
-                            .send(Ok(Response::IsCompactionComplete(complete)))
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Ok(Command::CreateBootstrapCircuit(checkpoint)) => {
-                        let status = if bootstrap_circuit.is_some() {
-                            Err(DbspError::Runtime(RuntimeError::BootstrapCircuit(
-                                "a bootstrap circuit already exists".to_string(),
-                            )))
-                        } else {
-                            // Re-running the constructor produces a circuit
-                            // whose nodes have the same `NodeId`s as the main
-                            // circuit's, which is what lets bootstrapped
-                            // state move between the copies.  The input and
-                            // output handles it creates are fresh objects
-                            // that the runtime's local store retains but
-                            // nothing feeds or drains; the bootstrap
-                            // circuit's inputs are driven by replay sources
-                            // instead.  No profiler is attached: profiler
-                            // hooks are circuit event handlers and do not
-                            // affect node ids.
-                            let constructor = bootstrap_constructor.clone();
-                            RootCircuit::build(move |circuit| constructor(circuit)).and_then(
-                                |(mut handle, _catalog)| {
-                                    // A fingerprint mismatch means the
-                                    // constructor is nondeterministic, which
-                                    // also desyncs the per-worker sequence
-                                    // counters; fail (fatally, by the
-                                    // command protocol) rather than letting
-                                    // the exchanges deadlock or cross-wire.
-                                    if handle.fingerprint() != circuit.fingerprint() {
-                                        return Err(DbspError::Runtime(
-                                            RuntimeError::BootstrapCircuit(
-                                                "the bootstrap circuit's fingerprint differs \
-                                                 from the main circuit's: the circuit \
-                                                 constructor is nondeterministic"
-                                                    .to_string(),
-                                            ),
-                                        ));
-                                    }
-                                    // This handle is the bootstrap copy
-                                    // (copy 2): its backfilled output
-                                    // operators cache their output for
-                                    // transfer at cutover.
-                                    let replay_info = match &checkpoint {
-                                        Some(base) => handle.restore(base, true)?,
-                                        None => None,
-                                    };
-                                    bootstrap_circuit = Some(handle);
-                                    Ok(Response::CheckpointRestored(replay_info))
-                                },
-                            )
-                        };
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::StartBootstrapTransaction) => {
-                        let status = match bootstrap_circuit.as_mut() {
-                            Some(circuit) => circuit.start_transaction().map(|_| Response::Unit),
-                            None => Err(no_bootstrap_circuit()),
-                        };
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::CommitBootstrapTransaction) => {
-                        let status = match bootstrap_circuit.as_mut() {
-                            Some(circuit) => {
-                                circuit.start_commit_transaction().map(|_| Response::Unit)
-                            }
-                            None => Err(no_bootstrap_circuit()),
-                        };
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::StepBootstrapCircuit) => {
-                        let status = match bootstrap_circuit.as_mut() {
-                            Some(circuit) => circuit
-                                .step()
-                                .map(|_| Response::CommitComplete(circuit.is_commit_complete())),
-                            None => Err(no_bootstrap_circuit()),
-                        };
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::BootstrapCommitProgress) => {
-                        let status = match bootstrap_circuit.as_ref() {
-                            Some(circuit) => {
-                                Ok(Response::CommitProgress(circuit.commit_progress()))
-                            }
-                            None => Err(no_bootstrap_circuit()),
-                        };
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::DestroyBootstrapCircuit) => {
-                        // Dropping the handle runs the circuit's teardown
-                        // (`clock_end` plus breaking `Rc` cycles).
-                        let status = match bootstrap_circuit.take() {
-                            Some(_circuit) => {
-                                // If this destroy aborts a concurrent
-                                // bootstrap, disarm the main circuit's
-                                // recorders so they stop accumulating.
-                                circuit.abort_concurrent_bootstrap();
-                                Ok(Response::Unit)
-                            }
-                            None => Err(no_bootstrap_circuit()),
-                        };
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::RestoreConcurrent(base)) => {
-                        let result = circuit
-                            .restore_concurrent(&base)
-                            .map(Response::ConcurrentRestore);
-                        if status_sender.send(result).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::SyncBootstrapCircuit) => {
-                        let status = match bootstrap_circuit.as_mut() {
-                            Some(bootstrap) => circuit.drain_recorders().and_then(|recorded| {
-                                bootstrap.start_sync_replay(recorded)?;
-                                bootstrap.start_transaction()?;
-                                bootstrap.start_commit_transaction()?;
-                                Ok(Response::Unit)
-                            }),
-                            None => Err(no_bootstrap_circuit()),
-                        };
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(Command::CutoverBootstrapCircuit) => {
-                        let status = match bootstrap_circuit.take() {
-                            Some(bootstrap) => {
-                                // Dropping `bootstrap` after the state
-                                // transfer runs the bootstrap circuit's
-                                // teardown.
-                                circuit.cutover_from(&bootstrap).map(|_| Response::Unit)
-                            }
-                            None => Err(no_bootstrap_circuit()),
-                        };
-                        if status_sender.send(status).is_err() {
-                            return;
-                        }
-                    }
+                let envelope = match command_receiver.try_recv() {
+                    Ok(envelope) => envelope,
                     // Nothing to do: do some housekeeping and relinquish the CPU if there's none
                     // left.
                     Err(TryRecvError::Empty) => {
                         parker.park();
+                        continue;
                     }
-                    Err(_) => {
-                        break;
-                    }
-                }
+                    Err(TryRecvError::Disconnected) => break,
+                };
+                let status =
+                    match run_common_command(&mut circuit, &profiler, envelope.command, false) {
+                        CommonCommandOutcome::Done { result, .. } => result,
+                        CommonCommandOutcome::YieldTransaction { .. } => {
+                            unreachable!("dedicated workers run full transactions without yielding")
+                        }
+                        CommonCommandOutcome::Unsupported(command) => match command {
+                            Command::IsBootstrapComplete => {
+                                Ok(Response::BootstrapComplete(circuit.is_replay_complete()))
+                            }
+                            Command::CompleteBootstrap => {
+                                circuit.complete_replay().map(|_| Response::Unit)
+                            }
+                            Command::PrepareCheckpoint => {
+                                circuit.checkpoint().map(Response::CheckpointPrepared)
+                            }
+                            Command::Restore(base) => circuit
+                                .restore(&base, false)
+                                .map(Response::CheckpointRestored),
+                            Command::CreateBootstrapCircuit(checkpoint) => {
+                                if bootstrap_circuit.is_some() {
+                                    Err(DbspError::Runtime(RuntimeError::BootstrapCircuit(
+                                        "a bootstrap circuit already exists".to_string(),
+                                    )))
+                                } else {
+                                    // Re-running the constructor produces a circuit
+                                    // whose nodes have the same `NodeId`s as the main
+                                    // circuit's, which is what lets bootstrapped
+                                    // state move between the copies.  The input and
+                                    // output handles it creates are fresh objects
+                                    // that the runtime's local store retains but
+                                    // nothing feeds or drains; the bootstrap
+                                    // circuit's inputs are driven by replay sources
+                                    // instead.  No profiler is attached: profiler
+                                    // hooks are circuit event handlers and do not
+                                    // affect node ids.
+                                    let constructor = bootstrap_constructor.clone();
+                                    RootCircuit::build(move |circuit| constructor(circuit))
+                                        .and_then(|(mut handle, _catalog)| {
+                                            // A fingerprint mismatch means the
+                                            // constructor is nondeterministic, which
+                                            // also desyncs the per-worker sequence
+                                            // counters; fail (fatally, by the
+                                            // command protocol) rather than letting
+                                            // the exchanges deadlock or cross-wire.
+                                            if handle.fingerprint() != circuit.fingerprint() {
+                                                return Err(DbspError::Runtime(
+                                                    RuntimeError::BootstrapCircuit(
+                                                        "the bootstrap circuit's fingerprint differs \
+                                                         from the main circuit's: the circuit \
+                                                         constructor is nondeterministic"
+                                                            .to_string(),
+                                                    ),
+                                                ));
+                                            }
+                                            // This handle is the bootstrap copy
+                                            // (copy 2): its backfilled output
+                                            // operators cache their output for
+                                            // transfer at cutover.
+                                            let replay_info = match &checkpoint {
+                                                Some(base) => handle.restore(base, true)?,
+                                                None => None,
+                                            };
+                                            bootstrap_circuit = Some(handle);
+                                            Ok(Response::CheckpointRestored(replay_info))
+                                        })
+                                }
+                            }
+                            Command::StartBootstrapTransaction => match bootstrap_circuit.as_mut() {
+                                Some(circuit) => {
+                                    circuit.start_transaction().map(|_| Response::Unit)
+                                }
+                                None => Err(no_bootstrap_circuit()),
+                            },
+                            Command::CommitBootstrapTransaction => match bootstrap_circuit.as_mut() {
+                                Some(circuit) => {
+                                    circuit.start_commit_transaction().map(|_| Response::Unit)
+                                }
+                                None => Err(no_bootstrap_circuit()),
+                            },
+                            Command::StepBootstrapCircuit => match bootstrap_circuit.as_mut() {
+                                Some(circuit) => circuit.step().map(|_| {
+                                    Response::CommitComplete(circuit.is_commit_complete())
+                                }),
+                                None => Err(no_bootstrap_circuit()),
+                            },
+                            Command::BootstrapCommitProgress => match bootstrap_circuit.as_ref() {
+                                Some(circuit) => {
+                                    Ok(Response::CommitProgress(circuit.commit_progress()))
+                                }
+                                None => Err(no_bootstrap_circuit()),
+                            },
+                            Command::DestroyBootstrapCircuit => {
+                                // Dropping the handle runs the circuit's teardown
+                                // (`clock_end` plus breaking `Rc` cycles).
+                                match bootstrap_circuit.take() {
+                                    Some(_circuit) => {
+                                        // If this destroy aborts a concurrent
+                                        // bootstrap, disarm the main circuit's
+                                        // recorders so they stop accumulating.
+                                        circuit.abort_concurrent_bootstrap();
+                                        Ok(Response::Unit)
+                                    }
+                                    None => Err(no_bootstrap_circuit()),
+                                }
+                            }
+                            Command::RestoreConcurrent(base) => circuit
+                                .restore_concurrent(&base)
+                                .map(Response::ConcurrentRestore),
+                            Command::SyncBootstrapCircuit => match bootstrap_circuit.as_mut() {
+                                Some(bootstrap) => circuit.drain_recorders().and_then(|recorded| {
+                                    bootstrap.start_sync_replay(recorded)?;
+                                    bootstrap.start_transaction()?;
+                                    bootstrap.start_commit_transaction()?;
+                                    Ok(Response::Unit)
+                                }),
+                                None => Err(no_bootstrap_circuit()),
+                            },
+                            Command::CutoverBootstrapCircuit => match bootstrap_circuit.take() {
+                                Some(bootstrap) => {
+                                    // Dropping `bootstrap` after the state
+                                    // transfer runs the bootstrap circuit's
+                                    // teardown.
+                                    circuit.cutover_from(&bootstrap).map(|_| Response::Unit)
+                                }
+                                None => Err(no_bootstrap_circuit()),
+                            },
+                            _ => unreachable!("common command handled above"),
+                        },
+                    };
+                // Discarding a reply when the caller dropped an async future
+                // leaves the worker alive until `command_receiver` disconnects
+                // or `kill_in_progress` is raised.
+                let _ = envelope.reply.send(status);
             }
         })?;
 
@@ -1073,14 +877,7 @@ impl Runtime {
             ),
             None => (None, None, false),
         };
-        let mut dbsp = DBSPHandle::new(
-            backend,
-            runtime,
-            command_senders,
-            status_receivers,
-            fingerprint,
-            status_waker,
-        )?;
+        let mut dbsp = DBSPHandle::new(backend, runtime, command_senders, fingerprint)?;
         // When `defer_restore` is set the caller drives a concurrent bootstrap
         // (`start_concurrent_bootstrap`) instead of the automatic stop-the-world
         // restore; the circuit comes up un-restored and the caller supplies the
@@ -1191,7 +988,7 @@ impl Command {
     ///
     /// Returns false only for commands that do not change circuit state, so
     /// that the circuit stays usable after an error.
-    fn error_is_fatal(&self) -> bool {
+    pub(super) fn error_is_fatal(&self) -> bool {
         match self {
             // Takes in-memory snapshots of operator state.  It writes no files
             // and does no exchange between workers.
@@ -1308,41 +1105,267 @@ pub(super) enum Response {
     CurrentBalancerPolicy(Result<PartitioningPolicy, DbspError>),
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct StatusSender {
-    sender: Option<Sender<Result<Response, DbspError>>>,
-    waker: Arc<AtomicWaker>,
+pub(super) type ReplySender = oneshot::Sender<Result<Response, DbspError>>;
+pub(super) type ReplyReceiver = oneshot::Receiver<Result<Response, DbspError>>;
+
+#[derive(Debug)]
+pub(super) struct CommandEnvelope {
+    pub(super) command: Command,
+    pub(super) reply: ReplySender,
 }
 
-impl StatusSender {
-    pub(super) fn new(
-        sender: Sender<Result<Response, DbspError>>,
-        waker: Arc<AtomicWaker>,
-    ) -> Self {
-        Self {
-            sender: Some(sender),
-            waker,
-        }
-    }
-    pub(super) fn send(
-        &self,
+pub(super) enum CommonCommandOutcome {
+    Done {
         result: Result<Response, DbspError>,
-    ) -> Result<(), crossbeam::channel::SendError<Result<Response, DbspError>>> {
-        let result = self.sender.as_ref().unwrap().send(result);
-        self.waker.wake();
-        result
+        stepped: bool,
+        record_execution: bool,
+    },
+    YieldTransaction {
+        stepped: bool,
+    },
+    Unsupported(Command),
+}
+
+pub(super) fn run_common_command(
+    circuit: &mut CircuitHandle,
+    profiler: &Profiler,
+    command: Command,
+    cooperative_transaction: bool,
+) -> CommonCommandOutcome {
+    match command {
+        Command::Transaction if cooperative_transaction => {
+            if let Err(error) = circuit.start_transaction() {
+                return CommonCommandOutcome::Done {
+                    result: Err(error),
+                    stepped: false,
+                    record_execution: true,
+                };
+            }
+            if let Err(error) = circuit.start_commit_transaction() {
+                return CommonCommandOutcome::Done {
+                    result: Err(error),
+                    stepped: false,
+                    record_execution: true,
+                };
+            }
+            let mut stepped = false;
+            if !circuit.is_commit_complete() {
+                if let Err(error) = circuit.step() {
+                    return CommonCommandOutcome::Done {
+                        result: Err(error),
+                        stepped: false,
+                        record_execution: true,
+                    };
+                }
+                stepped = true;
+            }
+            if !circuit.is_commit_complete() {
+                CommonCommandOutcome::YieldTransaction { stepped }
+            } else {
+                CommonCommandOutcome::Done {
+                    result: Ok(Response::Unit),
+                    stepped,
+                    record_execution: true,
+                }
+            }
+        }
+        Command::Transaction => CommonCommandOutcome::Done {
+            result: circuit.transaction().map(|_| Response::Unit),
+            stepped: true,
+            record_execution: true,
+        },
+        Command::StartTransaction => CommonCommandOutcome::Done {
+            result: circuit.start_transaction().map(|_| Response::Unit),
+            stepped: false,
+            record_execution: true,
+        },
+        Command::CommitTransaction => CommonCommandOutcome::Done {
+            result: circuit.start_commit_transaction().map(|_| Response::Unit),
+            stepped: false,
+            record_execution: true,
+        },
+        Command::Step => match circuit.step() {
+            Ok(()) => CommonCommandOutcome::Done {
+                result: Ok(Response::CommitComplete(circuit.is_commit_complete())),
+                stepped: true,
+                record_execution: true,
+            },
+            Err(error) => CommonCommandOutcome::Done {
+                result: Err(error),
+                stepped: false,
+                record_execution: true,
+            },
+        },
+        Command::CommitProgress => CommonCommandOutcome::Done {
+            result: Ok(Response::CommitProgress(circuit.commit_progress())),
+            stepped: false,
+            record_execution: false,
+        },
+        Command::EnableProfiler => {
+            profiler.enable_cpu_profiler(circuit.runtime_idle());
+            CommonCommandOutcome::Done {
+                result: Ok(Response::Unit),
+                stepped: false,
+                record_execution: false,
+            }
+        }
+        Command::RetrieveGraph => CommonCommandOutcome::Done {
+            result: Ok(Response::Graph(profiler.dump_graph())),
+            stepped: false,
+            record_execution: false,
+        },
+        Command::RetrieveProfile { runtime_elapsed } => CommonCommandOutcome::Done {
+            result: Ok(Response::Profile(profiler.profile(runtime_elapsed))),
+            stepped: false,
+            record_execution: false,
+        },
+        Command::GetLir => CommonCommandOutcome::Done {
+            result: Ok(Response::Lir(circuit.lir())),
+            stepped: false,
+            record_execution: false,
+        },
+        Command::SetAutoRebalance(enable) => CommonCommandOutcome::Done {
+            result: circuit.set_auto_rebalance(enable).map(|_| Response::Unit),
+            stepped: false,
+            record_execution: false,
+        },
+        Command::SetBalancerHintsByGlobalId(hints) => {
+            let results = hints
+                .into_iter()
+                .map(|(global_node_id, hint)| {
+                    circuit.set_balancer_hint_by_global_id(&global_node_id, hint)
+                })
+                .collect();
+            CommonCommandOutcome::Done {
+                result: Ok(Response::SetBalancerHints(results)),
+                stepped: false,
+                record_execution: false,
+            }
+        }
+        Command::SetBalancerHints(hints) => {
+            let results = hints
+                .into_iter()
+                .map(|(persistent_id, hint)| circuit.set_balancer_hint(&persistent_id, hint))
+                .collect();
+            CommonCommandOutcome::Done {
+                result: Ok(Response::SetBalancerHints(results)),
+                stepped: false,
+                record_execution: false,
+            }
+        }
+        Command::GetCurrentBalancerPolicies => CommonCommandOutcome::Done {
+            result: Ok(Response::CurrentBalancerPolicies(
+                circuit.get_current_balancer_policies(),
+            )),
+            stepped: false,
+            record_execution: false,
+        },
+        Command::GetCurrentBalancerPolicy(persistent_id) => CommonCommandOutcome::Done {
+            result: Ok(Response::CurrentBalancerPolicy(
+                circuit.get_current_balancer_policy(&persistent_id),
+            )),
+            stepped: false,
+            record_execution: false,
+        },
+        #[cfg(any(test, feature = "testing"))]
+        Command::InjectFatalError => CommonCommandOutcome::Done {
+            result: Err(DbspError::IO(std::io::Error::other("injected fatal error"))),
+            stepped: false,
+            record_execution: false,
+        },
+        Command::Rebalance => {
+            circuit.rebalance();
+            CommonCommandOutcome::Done {
+                result: Ok(Response::Unit),
+                stepped: false,
+                record_execution: false,
+            }
+        }
+        Command::StartCompaction => {
+            circuit.start_compaction();
+            CommonCommandOutcome::Done {
+                result: Ok(Response::Unit),
+                stepped: false,
+                record_execution: false,
+            }
+        }
+        Command::IsCompactionComplete => CommonCommandOutcome::Done {
+            result: Ok(Response::IsCompactionComplete(
+                circuit.is_compaction_complete(),
+            )),
+            stepped: false,
+            record_execution: false,
+        },
+        other => CommonCommandOutcome::Unsupported(other),
     }
 }
 
-impl Drop for StatusSender {
-    fn drop(&mut self) {
-        drop(self.sender.take());
-        self.waker.wake();
-    }
+enum ReplyOutcome {
+    Ok,
+    NonFatalError(DbspError),
+    WorkerError(DbspError),
+    Disconnected,
+    Abandoned,
+}
+
+async fn poll_replies<F>(
+    runtime: &Runtime,
+    receivers: &mut [Option<ReplyReceiver>],
+    error_is_fatal: bool,
+    mut handler: F,
+) -> ReplyOutcome
+where
+    F: FnMut(usize, Response),
+{
+    let cancellation = runtime.cancellation_token();
+    let panic = runtime.panic_token();
+    let mut cancelled = std::pin::pin!(cancellation.cancelled());
+    let mut panicked = std::pin::pin!(panic.cancelled());
+    let mut first_error: Option<DbspError> = None;
+
+    futures::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (worker, slot) in receivers.iter_mut().enumerate() {
+            let Some(rx) = slot.as_mut() else {
+                continue;
+            };
+            match Pin::new(rx).poll(cx) {
+                Poll::Ready(Ok(Ok(response))) => {
+                    *slot = None;
+                    handler(worker, response);
+                }
+                Poll::Ready(Ok(Err(error))) => {
+                    *slot = None;
+                    if error_is_fatal {
+                        return Poll::Ready(ReplyOutcome::WorkerError(error));
+                    }
+                    first_error.get_or_insert(error);
+                }
+                Poll::Ready(Err(_)) => {
+                    *slot = None;
+                    return Poll::Ready(ReplyOutcome::Disconnected);
+                }
+                Poll::Pending => {
+                    pending = true;
+                }
+            }
+        }
+        if !pending {
+            return Poll::Ready(match first_error.take() {
+                Some(error) => ReplyOutcome::NonFatalError(error),
+                None => ReplyOutcome::Ok,
+            });
+        }
+        if panicked.as_mut().poll(cx).is_ready() || cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(ReplyOutcome::Abandoned);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 // Command completion can be waited on from inside another executor, too.
-fn wait_for_command<F: std::future::Future>(future: F) -> F::Output {
+fn wait_for_command<F: Future>(future: F) -> F::Output {
     struct Wake(crossbeam::sync::Unparker);
     impl std::task::Wake for Wake {
         fn wake(self: Arc<Self>) {
@@ -1367,13 +1390,12 @@ fn wait_for_command<F: std::future::Future>(future: F) -> F::Output {
 #[derive(Debug)]
 struct PendingTransaction {
     start: Instant,
-    remaining: Vec<bool>,
+    receivers: Vec<Option<ReplyReceiver>>,
 }
 
 /// A handle to control the execution of a circuit in a multithreaded runtime.
 #[derive(Debug)]
 pub struct DBSPHandle {
-    status_waker: Arc<AtomicWaker>,
     pending_transaction: Option<PendingTransaction>,
 
     /// Time elapsed while the circuit is executing a step, multiplied by the
@@ -1386,11 +1408,8 @@ pub struct DBSPHandle {
     /// kill the runtime.
     runtime: Option<RuntimeHandle>,
 
-    /// Channels used to send commands to workers.
-    command_senders: Vec<Sender<Command>>,
-
-    /// Channels used to receive command completion status from workers.
-    status_receivers: Vec<Receiver<Result<Response, DbspError>>>,
+    /// Channels used to send commands and one-use reply channels to workers.
+    command_senders: Vec<Sender<CommandEnvelope>>,
 
     /// For creating checkpoints, if we can.
     checkpointer: Option<Arc<Mutex<Checkpointer>>>,
@@ -1507,10 +1526,8 @@ impl DBSPHandle {
     pub(super) fn new(
         backend: Option<Arc<dyn StorageBackend>>,
         runtime: RuntimeHandle,
-        command_senders: Vec<Sender<Command>>,
-        status_receivers: Vec<Receiver<Result<Response, DbspError>>>,
+        command_senders: Vec<Sender<CommandEnvelope>>,
         fingerprint: u64,
-        status_waker: Arc<AtomicWaker>,
     ) -> Result<Self, DbspError> {
         // TODO: We allow the circuit to change between suspend and resume in Persistent mode;
         // we therefore only validate the fingerprint in ephemeral mode; however it can sometimes
@@ -1529,11 +1546,9 @@ impl DBSPHandle {
             .transpose()?
             .map(|checkpointer| Arc::new(Mutex::new(checkpointer)));
         Ok(Self {
-            status_waker,
             pending_transaction: None,
             runtime: Some(runtime),
             command_senders,
-            status_receivers,
             checkpointer,
             fingerprint,
             runtime_elapsed: Duration::ZERO,
@@ -1562,13 +1577,13 @@ impl DBSPHandle {
 
     fn kill_inner(&mut self) -> ThreadResult<()> {
         self.command_senders.clear();
-        self.status_receivers.clear();
+        self.pending_transaction = None;
         self.runtime.take().unwrap().kill()
     }
 
     fn kill_async(&mut self) {
         self.command_senders.clear();
-        self.status_receivers.clear();
+        self.pending_transaction = None;
         self.runtime.take().unwrap().kill_async()
     }
 
@@ -1598,78 +1613,50 @@ impl DBSPHandle {
             .is_some_and(|runtime| runtime.panicked())
     }
 
-    fn broadcast_command<F>(&mut self, command: Command, mut handler: F) -> Result<(), DbspError>
+    fn finish_reply_outcome(
+        &mut self,
+        outcome: ReplyOutcome,
+        join_on_fatal: bool,
+    ) -> Result<(), DbspError> {
+        if self.panicked() {
+            let error = self.channel_error();
+            self.kill_async();
+            return Err(error);
+        }
+        match outcome {
+            ReplyOutcome::Ok => Ok(()),
+            ReplyOutcome::NonFatalError(error) => Err(error),
+            ReplyOutcome::WorkerError(error) => {
+                if join_on_fatal {
+                    let _ = self.kill_inner();
+                } else {
+                    self.kill_async();
+                }
+                Err(error)
+            }
+            ReplyOutcome::Disconnected => {
+                let error = self.channel_error();
+                self.kill_async();
+                Err(error)
+            }
+            ReplyOutcome::Abandoned => {
+                let panic_info = self.collect_panic_info().unwrap_or_default();
+                let error = DbspError::Runtime(if panic_info.is_empty() {
+                    RuntimeError::Terminated
+                } else {
+                    RuntimeError::WorkerPanic { panic_info }
+                });
+                self.kill_async();
+                Err(error)
+            }
+        }
+    }
+
+    fn broadcast_command<F>(&mut self, command: Command, handler: F) -> Result<(), DbspError>
     where
         F: FnMut(usize, Response),
     {
-        self.check_pool_command(&command)?;
-        self.finish_pending_transaction()?;
-        if self.runtime.is_none() {
-            return Err(DbspError::Runtime(RuntimeError::Terminated));
-        }
-
-        // Send command.
-        for (worker, sender) in self.command_senders.iter().enumerate() {
-            if sender.send(command.clone()).is_err() {
-                let error = self.channel_error();
-
-                // Worker thread panicked. Exit without waiting for all workers to exit
-                // to avoid deadlocks due to workers waiting for each other.
-                self.kill_async();
-                return Err(error);
-            }
-            self.runtime.as_ref().unwrap().unpark_worker(worker);
-        }
-
-        // Use `Select` to wait for responses from all workers simultaneously.
-        // This way if one of the workers panics, leaving other workers waiting
-        // for it in exchange operators, we won't deadlock waiting for these
-        // workers.  The panic receiver covers a worker that never replies
-        // because it is blocked on a background thread that panicked.
-        let panic_receiver = self.runtime.as_ref().unwrap().panic_receiver();
-        let mut select = Select::new();
-        for receiver in self.status_receivers.iter() {
-            select.recv(receiver);
-        }
-        let panic_index = select.recv(&panic_receiver);
-
-        fn handle_panic(this: &mut DBSPHandle) -> Result<(), DbspError> {
-            // Retrieve panic info before killing the circuit.
-            let error = this.channel_error();
-            this.kill_async();
-
-            Err(error)
-        }
-
-        // Receive responses.  After a non-fatal error, keep receiving, so that
-        // no stale reply is left for the next command.
-        let mut error = None;
-        for _ in 0..self.status_receivers.len() {
-            let ready = select.select();
-            let worker = ready.index();
-            // A panic may preempt pending replies; the command fails either way.
-            if worker == panic_index {
-                let _ = ready.recv(&panic_receiver);
-                return handle_panic(self);
-            }
-
-            match ready.recv(&self.status_receivers[worker]) {
-                Err(_) => return handle_panic(self),
-                Ok(Err(e)) if command.error_is_fatal() => {
-                    let _ = self.kill_inner();
-                    return Err(e);
-                }
-                Ok(Err(e)) => {
-                    error.get_or_insert(e);
-                }
-                Ok(Ok(resp)) => handler(worker, resp),
-            }
-        }
-        if self.panicked() {
-            return handle_panic(self);
-        }
-
-        error.map_or(Ok(()), Err)
+        wait_for_command(self.broadcast_command_inner(command, true, handler))
     }
 
     /// Like [`Self::broadcast_command`], but waits for the responses without
@@ -1677,129 +1664,93 @@ impl DBSPHandle {
     async fn broadcast_command_async<F>(
         &mut self,
         command: Command,
-        mut handler: F,
+        handler: F,
+    ) -> Result<(), DbspError>
+    where
+        F: FnMut(usize, Response),
+    {
+        self.broadcast_command_inner(command, false, handler).await
+    }
+
+    async fn broadcast_command_inner<F>(
+        &mut self,
+        command: Command,
+        join_on_fatal: bool,
+        handler: F,
     ) -> Result<(), DbspError>
     where
         F: FnMut(usize, Response),
     {
         self.check_pool_command(&command)?;
         if self.pending_transaction.is_some() {
-            self.finish_transaction_async().await?;
+            self.finish_transaction_async(join_on_fatal).await?;
         }
         if self.runtime.is_none() {
             return Err(DbspError::Runtime(RuntimeError::Terminated));
         }
 
+        let error_is_fatal = command.error_is_fatal();
+        let mut receivers = Vec::with_capacity(self.command_senders.len());
         for (worker, sender) in self.command_senders.iter().enumerate() {
-            if sender.send(command.clone()).is_err() {
+            let (reply, receiver) = oneshot::channel();
+            if sender
+                .send(CommandEnvelope {
+                    command: command.clone(),
+                    reply,
+                })
+                .is_err()
+            {
                 let error = self.channel_error();
                 self.kill_async();
                 return Err(error);
             }
             self.runtime.as_ref().unwrap().unpark_worker(worker);
+            receivers.push(Some(receiver));
         }
 
-        // A worker blocked on a panicked merger never replies and never sees
-        // a kill, so wake on a panic as well as on a kill.
-        let runtime = self.runtime.as_ref().unwrap().runtime();
-        let (cancellation, panic) = (runtime.cancellation_token(), runtime.panic_token());
-        let abandoned = futures::future::select(
-            Box::pin(cancellation.cancelled()),
-            Box::pin(panic.cancelled()),
-        );
-        let mut remaining = vec![true; self.status_receivers.len()];
-        let receive = futures::future::poll_fn(|cx| {
-            self.status_waker.register(cx.waker());
-            for (worker, remaining) in remaining.iter_mut().enumerate() {
-                if !*remaining {
-                    continue;
-                }
-                match self.status_receivers[worker].try_recv() {
-                    Ok(Ok(response)) => {
-                        *remaining = false;
-                        handler(worker, response);
-                    }
-                    Ok(Err(error)) => return Poll::Ready(Err(error)),
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => {
-                        return Poll::Ready(Err(self.channel_error()));
-                    }
-                }
-            }
-            if remaining.iter().any(|remaining| *remaining) {
-                Poll::Pending
-            } else {
-                Poll::Ready(Ok(()))
-            }
-        });
-        let result = match futures::future::select(Box::pin(receive), abandoned).await {
-            futures::future::Either::Left((result, _)) => result,
-            futures::future::Either::Right(_) => Err(self.channel_error()),
-        };
-        let result = if self.panicked() {
-            Err(self.channel_error())
-        } else {
-            result
-        };
-        if result.is_err() {
-            self.kill_async();
-        }
-        result
+        let runtime = self.runtime.as_ref().unwrap().runtime().clone();
+        let outcome = poll_replies(&runtime, &mut receivers, error_is_fatal, handler).await;
+        self.finish_reply_outcome(outcome, join_on_fatal)
     }
 
     fn unicast_command(&mut self, worker: usize, command: Command) -> Result<Response, DbspError> {
+        wait_for_command(self.unicast_command_inner(worker, command))
+    }
+
+    async fn unicast_command_inner(
+        &mut self,
+        worker: usize,
+        command: Command,
+    ) -> Result<Response, DbspError> {
         self.check_pool_command(&command)?;
-        self.finish_pending_transaction()?;
+        if self.pending_transaction.is_some() {
+            self.finish_transaction_async(true).await?;
+        }
         if self.runtime.is_none() {
             return Err(DbspError::Runtime(RuntimeError::Terminated));
         }
 
-        // Send command.
         let error_is_fatal = command.error_is_fatal();
-        if self.command_senders[worker].send(command).is_err() {
+        let (reply, receiver) = oneshot::channel();
+        if self.command_senders[worker]
+            .send(CommandEnvelope { command, reply })
+            .is_err()
+        {
             let error = self.channel_error();
-
-            // Worker thread panicked. Exit without waiting for all workers to exit
-            // to avoid deadlocks due to workers waiting for each other.
             self.kill_async();
             return Err(error);
         }
         self.runtime.as_ref().unwrap().unpark_worker(worker);
 
-        // The worker never replies if it is blocked on a background thread
-        // that panicked.
-        let panic_receiver = self.runtime.as_ref().unwrap().panic_receiver();
-        let mut select = Select::new();
-        let reply_index = select.recv(&self.status_receivers[worker]);
-        select.recv(&panic_receiver);
-        let ready = select.select();
-        if ready.index() != reply_index {
-            let _ = ready.recv(&panic_receiver);
-            return handle_panic(self);
-        }
-        let reply = match ready.recv(&self.status_receivers[worker]) {
-            Err(_) => return handle_panic(self),
-            Ok(Err(e)) if error_is_fatal => {
-                let _ = self.kill_inner();
-                return Err(e);
-            }
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(resp)) => resp,
-        };
-
-        // Receive responses.
-        fn handle_panic(this: &mut DBSPHandle) -> Result<Response, DbspError> {
-            // Retrieve panic info before killing the circuit.
-            let error = this.channel_error();
-            this.kill_async();
-
-            Err(error)
-        }
-        if self.panicked() {
-            return handle_panic(self);
-        }
-
-        Ok(reply)
+        let runtime = self.runtime.as_ref().unwrap().runtime().clone();
+        let mut receivers = [Some(receiver)];
+        let mut response = None;
+        let outcome = poll_replies(&runtime, &mut receivers, error_is_fatal, |_, resp| {
+            response = Some(resp);
+        })
+        .await;
+        self.finish_reply_outcome(outcome, true)?;
+        Ok(response.expect("unicast command completed without a response"))
     }
 
     /// Check if the bootstrap is complete and clear bootstrap info if it is.
@@ -1807,7 +1758,7 @@ impl DBSPHandle {
     /// Should be called after a step or transaction is completed.
     fn check_bootstrap_complete(&mut self) -> Result<(), DbspError> {
         if self.bootstrap_in_progress() {
-            let mut replay_complete = Vec::with_capacity(self.status_receivers.len());
+            let mut replay_complete = Vec::with_capacity(self.command_senders.len());
 
             let result =
                 self.broadcast_command(Command::IsBootstrapComplete, |_worker, response| {
@@ -1846,7 +1797,7 @@ impl DBSPHandle {
     /// recorded, so they would be silently missing from the bootstrapped
     /// views after cutover.
     pub fn transaction(&mut self) -> Result<(), DbspError> {
-        wait_for_command(self.transaction_async())
+        wait_for_command(self.transaction_inner(true))
     }
 
     /// Execute a transaction without blocking the submitting thread.
@@ -1854,86 +1805,55 @@ impl DBSPHandle {
     /// Dropping the future leaves submitted work running. The next command on
     /// this handle first resolves that transaction; killing the handle cancels it.
     pub async fn transaction_async(&mut self) -> Result<(), DbspError> {
+        self.transaction_inner(false).await
+    }
+
+    async fn transaction_inner(&mut self, join_on_fatal: bool) -> Result<(), DbspError> {
         self.check_pool_command(&Command::Transaction)?;
         if self.pending_transaction.is_some() {
-            self.finish_transaction_async().await?;
+            self.finish_transaction_async(join_on_fatal).await?;
         }
         self.check_main_circuit_available()?;
         if self.runtime.is_none() {
             return Err(DbspError::Runtime(RuntimeError::Terminated));
         }
-        self.pending_transaction = Some(PendingTransaction {
-            start: Instant::now(),
-            remaining: vec![true; self.status_receivers.len()],
-        });
+        let mut receivers = Vec::with_capacity(self.command_senders.len());
         for (worker, sender) in self.command_senders.iter().enumerate() {
-            if sender.send(Command::Transaction).is_err() {
-                self.pending_transaction = None;
+            let (reply, receiver) = oneshot::channel();
+            if sender
+                .send(CommandEnvelope {
+                    command: Command::Transaction,
+                    reply,
+                })
+                .is_err()
+            {
                 let error = self.channel_error();
                 self.kill_async();
                 return Err(error);
             }
             self.runtime.as_ref().unwrap().unpark_worker(worker);
+            receivers.push(Some(receiver));
         }
-        self.finish_transaction_async().await
-    }
-
-    fn finish_pending_transaction(&mut self) -> Result<(), DbspError> {
-        if self.pending_transaction.is_some() {
-            wait_for_command(self.finish_transaction_async())?;
-        }
-        Ok(())
-    }
-
-    async fn finish_transaction_async(&mut self) -> Result<(), DbspError> {
-        // A worker blocked on a panicked merger never replies and never sees
-        // a kill, so wake on a panic as well as on a kill.
-        let runtime = self.runtime.as_ref().unwrap().runtime();
-        let (cancellation, panic) = (runtime.cancellation_token(), runtime.panic_token());
-        let abandoned = futures::future::select(
-            Box::pin(cancellation.cancelled()),
-            Box::pin(panic.cancelled()),
-        );
-        let receive = futures::future::poll_fn(|cx| {
-            self.status_waker.register(cx.waker());
-            let pending = self.pending_transaction.as_mut().unwrap();
-            for (worker, remaining) in pending.remaining.iter_mut().enumerate() {
-                if !*remaining {
-                    continue;
-                }
-                match self.status_receivers[worker].try_recv() {
-                    Ok(Ok(Response::Unit)) => *remaining = false,
-                    Ok(Ok(_)) => unreachable!("transaction returned a non-unit response"),
-                    Ok(Err(error)) => return Poll::Ready(Err(error)),
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => {
-                        return Poll::Ready(Err(self.channel_error()));
-                    }
-                }
-            }
-            if pending.remaining.iter().any(|remaining| *remaining) {
-                Poll::Pending
-            } else {
-                Poll::Ready(Ok(()))
-            }
+        self.pending_transaction = Some(PendingTransaction {
+            start: Instant::now(),
+            receivers,
         });
-        let result = match futures::future::select(Box::pin(receive), abandoned).await {
-            futures::future::Either::Left((result, _)) => result,
-            futures::future::Either::Right(_) => {
-                let panic_info = self.collect_panic_info().unwrap_or_default();
-                Err(DbspError::Runtime(if panic_info.is_empty() {
-                    RuntimeError::Terminated
-                } else {
-                    RuntimeError::WorkerPanic { panic_info }
-                }))
-            }
-        };
-        let result = if self.panicked() {
-            Err(self.channel_error())
-        } else {
-            result
+        self.finish_transaction_async(join_on_fatal).await
+    }
+
+    async fn finish_transaction_async(&mut self, join_on_fatal: bool) -> Result<(), DbspError> {
+        let runtime = self.runtime.as_ref().unwrap().runtime().clone();
+        let outcome = {
+            let pending = self.pending_transaction.as_mut().unwrap();
+            poll_replies(&runtime, &mut pending.receivers, true, |_, resp| {
+                let Response::Unit = resp else {
+                    unreachable!("transaction returned a non-unit response");
+                };
+            })
+            .await
         };
         let pending = self.pending_transaction.take().unwrap();
+        let result = self.finish_reply_outcome(outcome, join_on_fatal);
         DBSP_STEP.fetch_add(1, Ordering::Relaxed);
         DBSP_STEP_LATENCY_MICROSECONDS
             .lock()
@@ -1947,9 +1867,6 @@ impl DBSPHandle {
                     * handle.runtime().layout().local_workers().len() as u32
                     * 2;
             }
-        }
-        if result.is_err() {
-            self.kill_async();
         }
         result?;
         self.check_bootstrap_complete()
@@ -2033,7 +1950,7 @@ impl DBSPHandle {
     /// the circuit has produced all outputs for the inputs received during the transaction.
     pub fn step(&mut self) -> Result<bool, DbspError> {
         let start = Instant::now();
-        let mut commit_complete = Vec::with_capacity(self.status_receivers.len());
+        let mut commit_complete = Vec::with_capacity(self.command_senders.len());
 
         let result = self.broadcast_command(Command::Step, |_worker, response| {
             let Response::CommitComplete(complete) = response else {
@@ -2412,7 +2329,7 @@ impl DBSPHandle {
             "step",
         )?;
         let start = Instant::now();
-        let mut commit_complete = Vec::with_capacity(self.status_receivers.len());
+        let mut commit_complete = Vec::with_capacity(self.command_senders.len());
 
         let result = self.broadcast_command(Command::StepBootstrapCircuit, |_worker, response| {
             let Response::CommitComplete(complete) = response else {
@@ -2664,8 +2581,8 @@ impl DBSPHandle {
     }
 
     pub fn retrieve_profile(&mut self) -> Result<DbspProfile, DbspError> {
-        let mut profiles = vec![Default::default(); self.status_receivers.len()];
-        let mut graphs = vec![Default::default(); self.status_receivers.len()];
+        let mut profiles = vec![Default::default(); self.command_senders.len()];
+        let mut graphs = vec![Default::default(); self.command_senders.len()];
 
         self.broadcast_command(
             Command::RetrieveProfile {
@@ -2693,8 +2610,8 @@ impl DBSPHandle {
 
     /// Like [`Self::retrieve_profile`], but does not block the calling thread.
     pub async fn retrieve_profile_async(&mut self) -> Result<DbspProfile, DbspError> {
-        let mut profiles = vec![Default::default(); self.status_receivers.len()];
-        let mut graphs = vec![Default::default(); self.status_receivers.len()];
+        let mut profiles = vec![Default::default(); self.command_senders.len()];
+        let mut graphs = vec![Default::default(); self.command_senders.len()];
 
         self.broadcast_command_async(
             Command::RetrieveProfile {
@@ -2723,7 +2640,7 @@ impl DBSPHandle {
     }
 
     pub fn lir(&mut self) -> Result<LirCircuit, DbspError> {
-        let mut lirs = vec![Default::default(); self.status_receivers.len()];
+        let mut lirs = vec![Default::default(); self.command_senders.len()];
 
         self.broadcast_command(Command::GetLir, |worker, resp| {
             if let Response::Lir(lir) = resp {

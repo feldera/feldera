@@ -722,6 +722,7 @@ impl PanicSignal {
     }
 
     /// A receiver that is ready once the signal is raised.
+    #[cfg(test)]
     fn receiver(&self) -> Receiver<()> {
         self.receiver.clone()
     }
@@ -2199,6 +2200,7 @@ impl Runtime {
 
     /// Returns a receiver that becomes ready, as disconnected, once any thread
     /// of this runtime (or its pool) has panicked.
+    #[cfg(test)]
     pub(super) fn panic_receiver(&self) -> Receiver<()> {
         self.inner().resources.panic_signal.receiver()
     }
@@ -2674,6 +2676,7 @@ impl RuntimeHandle {
     /// For a pooled circuit, this is the pool's receiver: a panic in any
     /// circuit of the pool, this one included, fails the whole pool and
     /// raises the pool's signal.
+    #[cfg(test)]
     pub(crate) fn panic_receiver(&self) -> Receiver<()> {
         self.runtime.panic_receiver()
     }

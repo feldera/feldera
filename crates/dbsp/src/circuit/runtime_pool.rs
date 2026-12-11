@@ -1,13 +1,14 @@
 //! Pinned single-worker circuits sharing foreground and merger threads.
 
 use super::CircuitConfig;
-use super::dbsp_handle::{Command, Response, StatusSender};
+use super::dbsp_handle::{
+    CommandEnvelope, CommonCommandOutcome, ReplySender, Response, run_common_command,
+};
 use super::runtime::{RuntimeHandle, WorkerPanicInfo};
 use crate::profile::{Profiler, RuntimeIdle};
 use crate::{DBSPHandle, Error, RootCircuit, Runtime, RuntimeError};
 use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
 use feldera_buffer_cache::ThreadType;
-use futures::task::AtomicWaker;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -271,10 +272,7 @@ impl RuntimePool {
         };
         let runtime = Runtime::for_pool(config, &self.0.runtime, worker)?;
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
-        let (commands, receiver) = bounded(1);
-        let (status, responses) = bounded(1);
-        let waker = Arc::new(AtomicWaker::new());
-        let status = StatusSender::new(status, waker.clone());
+        let (commands, receiver) = unbounded();
         let (initialized, result) = bounded(1);
         let context = runtime.clone();
         let build = Box::new(move |local_tokio: &Rc<tokio::runtime::Runtime>| {
@@ -305,12 +303,10 @@ impl RuntimePool {
                         circuit: Some(circuit),
                         profiler,
                         commands: receiver,
-                        status,
-                        transaction: false,
+                        in_flight_tx_reply: None,
                         queued: None,
-                        elapsed: Duration::ZERO,
-                        response: None,
                         stepped: false,
+                        record_execution: false,
                         caller_waits_cleanup: false,
                     };
                     if initialized.send(Ok((io, fingerprint))).is_ok() {
@@ -354,14 +350,7 @@ impl RuntimePool {
             }
         };
         let handle = RuntimeHandle::pooled(runtime, registration);
-        let dbsp = DBSPHandle::new(
-            None,
-            handle,
-            vec![commands],
-            vec![responses],
-            fingerprint,
-            waker,
-        )?;
+        let dbsp = DBSPHandle::new(None, handle, vec![commands], fingerprint)?;
         Ok((dbsp, io))
     }
 }
@@ -462,13 +451,11 @@ struct Entry {
     runtime: Runtime,
     circuit: Option<super::CircuitHandle>,
     profiler: Profiler,
-    commands: Receiver<Command>,
-    status: StatusSender,
-    transaction: bool,
+    commands: Receiver<CommandEnvelope>,
+    in_flight_tx_reply: Option<ReplySender>,
     queued: Option<Instant>,
-    elapsed: Duration,
-    response: Option<Response>,
     stepped: bool,
+    record_execution: bool,
     caller_waits_cleanup: bool,
 }
 
@@ -490,93 +477,81 @@ impl Drop for Entry {
     }
 }
 
+enum TurnResult {
+    /// Re-queue this circuit for another turn (either continuing a multi-step
+    /// transaction or draining another queued command).
+    Continue,
+    /// Circuit has no more pending work right now.
+    Idle,
+    /// Circuit encountered a fatal command error and must be removed.
+    Remove,
+}
+
 impl Entry {
-    fn turn(&mut self) -> Result<bool, Error> {
+    fn turn(&mut self) -> TurnResult {
         self.stepped = false;
-        let circuit = self.circuit.as_ref().unwrap();
-        if self.transaction {
-            circuit.step()?;
-            self.stepped = true;
-            if !circuit.is_commit_complete() {
-                return Ok(true);
-            }
-            self.transaction = false;
-            self.response = Some(Response::Unit);
-            return Ok(false);
-        }
-        let Ok(command) = self.commands.try_recv() else {
-            return Ok(false);
-        };
-        let response = match command {
-            Command::Transaction => {
-                circuit.start_transaction()?;
-                circuit.start_commit_transaction()?;
-                if !circuit.is_commit_complete() {
-                    self.transaction = true;
-                    return Ok(true);
+        self.record_execution = false;
+        let circuit = self.circuit.as_mut().unwrap();
+        if self.in_flight_tx_reply.is_some() {
+            self.record_execution = true;
+            match circuit.step() {
+                Ok(()) => {
+                    self.stepped = true;
+                    if !circuit.is_commit_complete() {
+                        return TurnResult::Continue;
+                    }
+                    if let Some(reply) = self.in_flight_tx_reply.take() {
+                        let _ = reply.send(Ok(Response::Unit));
+                    }
+                    return if self.commands.is_empty() {
+                        TurnResult::Idle
+                    } else {
+                        TurnResult::Continue
+                    };
                 }
-                Response::Unit
+                Err(error) => {
+                    if let Some(reply) = self.in_flight_tx_reply.take() {
+                        let _ = reply.send(Err(error));
+                    }
+                    return TurnResult::Remove;
+                }
             }
-            Command::StartTransaction => {
-                circuit.start_transaction()?;
-                Response::Unit
-            }
-            Command::CommitTransaction => {
-                circuit.start_commit_transaction()?;
-                Response::Unit
-            }
-            Command::Step => {
-                circuit.step()?;
-                self.stepped = true;
-                Response::CommitComplete(circuit.is_commit_complete())
-            }
-            Command::CommitProgress => Response::CommitProgress(circuit.commit_progress()),
-            Command::EnableProfiler => {
-                self.profiler.enable_cpu_profiler(circuit.runtime_idle());
-                Response::Unit
-            }
-            Command::RetrieveGraph => Response::Graph(self.profiler.dump_graph()),
-            Command::RetrieveProfile { .. } => {
-                Response::Profile(self.profiler.profile(self.elapsed))
-            }
-            Command::GetLir => Response::Lir(circuit.lir()),
-            Command::SetAutoRebalance(enable) => {
-                circuit.set_auto_rebalance(enable)?;
-                Response::Unit
-            }
-            Command::SetBalancerHintsByGlobalId(hints) => Response::SetBalancerHints(
-                hints
-                    .into_iter()
-                    .map(|(id, hint)| circuit.set_balancer_hint_by_global_id(&id, hint))
-                    .collect(),
-            ),
-            Command::SetBalancerHints(hints) => Response::SetBalancerHints(
-                hints
-                    .into_iter()
-                    .map(|(id, hint)| circuit.set_balancer_hint(&id, hint))
-                    .collect(),
-            ),
-            Command::GetCurrentBalancerPolicies => {
-                Response::CurrentBalancerPolicies(circuit.get_current_balancer_policies())
-            }
-            Command::GetCurrentBalancerPolicy(id) => {
-                Response::CurrentBalancerPolicy(circuit.get_current_balancer_policy(&id))
-            }
-            Command::Rebalance => {
-                circuit.rebalance();
-                Response::Unit
-            }
-            Command::StartCompaction => {
-                circuit.start_compaction();
-                Response::Unit
-            }
-            Command::IsCompactionComplete => {
-                Response::IsCompactionComplete(circuit.is_compaction_complete())
-            }
-            _ => return Err(unsupported("checkpoint restore and bootstrap")),
+        }
+        let Ok(envelope) = self.commands.try_recv() else {
+            return TurnResult::Idle;
         };
-        self.response = Some(response);
-        Ok(false)
+        let error_is_fatal = envelope.command.error_is_fatal();
+        match run_common_command(circuit, &self.profiler, envelope.command, true) {
+            CommonCommandOutcome::YieldTransaction { stepped } => {
+                self.stepped = stepped;
+                self.record_execution = true;
+                self.in_flight_tx_reply = Some(envelope.reply);
+                TurnResult::Continue
+            }
+            CommonCommandOutcome::Done {
+                result,
+                stepped,
+                record_execution,
+            } => {
+                self.stepped = stepped;
+                self.record_execution = record_execution;
+                let failed = result.is_err();
+                let _ = envelope.reply.send(result);
+                if failed && error_is_fatal {
+                    TurnResult::Remove
+                } else if self.commands.is_empty() {
+                    TurnResult::Idle
+                } else {
+                    TurnResult::Continue
+                }
+            }
+            CommonCommandOutcome::Unsupported(_) => {
+                let _ = envelope
+                    .reply
+                    .send(Err(unsupported("checkpoint restore and bootstrap")));
+                TurnResult::Remove
+            }
+        }
     }
 }
 
@@ -640,31 +615,30 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
                     .queue_nanos
                     .fetch_add(queued.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            let runtime_idle = entry.circuit.as_ref().map(|c| c.runtime_idle());
-            let _guard = entry.runtime.enter_foreground(runtime_idle);
-            let start = Instant::now();
-            let result = catch_unwind(AssertUnwindSafe(|| entry.turn()));
-            let elapsed = start.elapsed();
-            entry.elapsed += elapsed;
-            entry.runtime.record_execution(elapsed);
+            let (result, elapsed, stepped, record_execution) = {
+                let runtime_idle = entry.circuit.as_ref().map(|c| c.runtime_idle());
+                let _guard = entry.runtime.enter_foreground(runtime_idle);
+                let start = Instant::now();
+                let result = catch_unwind(AssertUnwindSafe(|| entry.turn()));
+                let elapsed = start.elapsed();
+                (result, elapsed, entry.stepped, entry.record_execution)
+            };
+            if record_execution {
+                entry.runtime.record_execution(elapsed);
+            }
             counters
                 .execution_nanos
                 .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
-            if entry.stepped {
+            if stepped {
                 counters.steps.fetch_add(1, Ordering::Relaxed);
             }
             match result {
-                Ok(Ok(true)) => {
+                Ok(TurnResult::Continue) => {
                     entry.queued = Some(Instant::now());
                     ready.push_back(id);
                 }
-                Ok(Ok(false)) => {
-                    if let Some(response) = entry.response.take() {
-                        let _ = entry.status.send(Ok(response));
-                    }
-                }
-                Ok(Err(error)) => {
-                    let _ = entry.status.send(Err(error));
+                Ok(TurnResult::Idle) => {}
+                Ok(TurnResult::Remove) => {
                     entries.remove(&id);
                 }
                 Err(_) => {
