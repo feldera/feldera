@@ -48,5 +48,7 @@ pub use crate::transport::nats::input::test::mock_tests as nats_input;
 pub use crate::transport::pubsub::test as pubsub;
 #[cfg(feature = "with-redis")]
 pub use crate::transport::redis::test as redis;
+#[cfg(feature = "with-s2")]
+pub use crate::transport::s2::test as s2;
 pub use crate::transport::s3::test as s3_input;
 pub use crate::transport::url::test as url_input;
