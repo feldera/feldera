@@ -6244,6 +6244,123 @@ pub(crate) fn checkpoint_buffered_output(
     (controller, config)
 }
 
+/// An output thread with a buffer starts with the counts of its endpoint.
+///
+/// A step of an open transaction carries no counts, so the thread reports the
+/// counts of the buffer for it. If the buffer of a new thread started at zero,
+/// such a first step would move the counts of the endpoint back, for example
+/// below the counts from a checkpoint.
+#[engine_test]
+pub fn buffered_output_thread_starts_with_endpoint_counts(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    // No clock, so the circuit takes no step that could change the counts.
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "clock_resolution_usecs": null,
+    }))
+    .unwrap();
+    let controller = engine
+        .controller(
+            &TestCircuit::identity(relation()),
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        )
+        .unwrap();
+
+    // Register an endpoint, for its counters.  The test runs its own output
+    // thread on them, with a queue that only the test fills.
+    let output_config: OutputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_output1",
+        "transport": { "name": "null_output" },
+        "format": { "name": "csv", "config": {} },
+    }))
+    .unwrap();
+    controller
+        .add_output_endpoint(
+            "test_output1",
+            &output_config,
+            Box::new(DiscardOutputEndpoint),
+            None,
+        )
+        .unwrap();
+    wait_for_earlier_commands(&controller);
+    let endpoint_id = controller
+        .inner
+        .output_endpoint_id_by_name("test_output1")
+        .unwrap();
+
+    // Counts as the endpoint has them after a start from a checkpoint.
+    let counts = super::stats::ProcessedRecords {
+        total_processed_input_records: 5,
+        total_processed_steps: 7,
+    };
+    let status = &controller.inner.status;
+    status.enqueue_batch(endpoint_id, 0);
+    status.output_batch(
+        endpoint_id,
+        Some(counts),
+        0,
+        &controller.inner.circuit_thread_unparker,
+    );
+
+    // One step of an open transaction: no data and no counts.
+    let queue = Arc::new(BatchQueue::new());
+    status.enqueue_batch(endpoint_id, 0);
+    queue.push(BatchQueueEntry {
+        step: 8,
+        transaction: 8,
+        batch_type: OutputBatchType::Delta,
+        data: None,
+        processed_records: None,
+        replayed: false,
+    });
+
+    let buffer_config: OutputBufferConfig = serde_json::from_value(json!({
+        "enable_output_buffer": true,
+        "max_output_buffer_size_records": 1_000_000,
+    }))
+    .unwrap();
+    let parker = Parker::new();
+    let unparker = parker.unparker().clone();
+    let disconnect = Arc::new(AtomicBool::new(false));
+    let thread = thread::spawn({
+        let queue = queue.clone();
+        let disconnect = disconnect.clone();
+        let inner = controller.inner.clone();
+        move || {
+            ControllerInner::output_thread_func(
+                endpoint_id,
+                "test_output1".to_string(),
+                buffer_config,
+                Box::new(NullEncoder),
+                parker,
+                queue,
+                disconnect,
+                inner,
+            )
+        }
+    });
+
+    // The thread reports an entry before it looks at `disconnect` again.
+    wait(|| queue.is_empty(), OUTPUT_TIMEOUT_MS).expect("the thread did not take the step");
+    disconnect.store(true, Ordering::Release);
+    unparker.unpark();
+    thread.join().unwrap();
+
+    let after = output_endpoint_metrics(&controller, "test_output1");
+    assert_eq!(
+        (
+            after.total_processed_input_records,
+            after.total_processed_steps
+        ),
+        (5, 7)
+    );
+    // The seed and the step are both out of the queue.
+    assert_eq!(after.queued_batches, 0);
+    controller.stop().unwrap();
+}
+
 /// The first step of an open transaction after a replay keeps the record
 /// count of the replay, which does not use the buffer.
 #[engine_test(requires(Storage, Checkpoints, FaultTolerance))]
