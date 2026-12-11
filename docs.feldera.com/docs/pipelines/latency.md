@@ -116,6 +116,9 @@ These connectors support the following metadata formats:
     }
     ```
     where `version` is the latest Delta table version processed by the pipeline.
+    It is `null` between two groups of data files of the initial snapshot
+    (see `snapshot_chunk_size`), because the pipeline has not processed the
+    complete table version yet.
     </TabItem>
 
     <TabItem value="kafka" label="Kafka">

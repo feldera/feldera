@@ -89,6 +89,14 @@ Source edition can be found on github.
   such as `ssl_ca_pem` and `ssl_client_key`, set a private CA and a client
   certificate.  See [TLS](/connectors/sinks/redis#tls).
 
+- Connectors: on one host, with `transaction_mode: none` and no
+  `timestamp_column`, the Delta Lake input connector reads the initial
+  snapshot in groups of data files (new option `snapshot_chunk_size`,
+  default `10Gi`). It records its position after each group. A pipeline that
+  restarts from a checkpoint continues after the last group that it read.
+  A runtime older than v0.393.0 does not resume from such a checkpoint
+  correctly: it skips the rest of the snapshot.
+
 - Deprecation (SQL): `NULL` map keys are deprecated.  A `MAP` constructor
   such as `MAP[k, v]`, or a `MAP(sub-query)`, still creates a map with a
   `NULL` key when the key is `NULL`, but the pipeline now logs an error

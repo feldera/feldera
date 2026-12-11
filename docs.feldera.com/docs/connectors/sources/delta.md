@@ -186,6 +186,7 @@ Additional configuration options to configure HTTP client for remote object stor
 |-----------------------------|--------|------------|---------------|
 | `batch_size`                | integer| 8192       | <p>Maximum number of rows the connector decodes into one Arrow batch.</p><p>A batch is the unit the connector decodes a Parquet file into, and its memory cost is this many rows of every column it reads. Lower values reduce the memory a read holds at the cost of throughput. The connector already sizes its reads from the table's statistics, so this setting is rarely needed; reach for it when a read holds too much memory, or when the Delta log carries no row counts and so cannot be measured.</p>|
 | `scan_parallelism`          | integer| `io_workers`| <p>Number of data files the connector decodes concurrently.</p><p>Reading more files at a time is faster and holds more decoded data in memory at once. Unlike `max_concurrent_readers`, which caps concurrent object store reads across every Delta Lake connector in the pipeline, this applies to one connector and governs the parallelism of a single read.</p><p>Defaults to the pipeline's `io_workers`, or to the workers on each host when `io_workers` is not set.</p>|
+| `snapshot_chunk_size`       | string | `10Gi`     | <p>Least total size of the data files, such as `"1Gi"`, that the connector reads between two resume points of the initial snapshot. The size is that of the files in storage, not of the rows in memory.</p><p>When `transaction_mode` is `none` and `timestamp_column` is not set, a connector that runs on one host reads the snapshot in groups of data files, and records the position after each group. A pipeline that restarts from a checkpoint continues from that position, not from the start. A group holds at least `scan_parallelism` files, so that the files of one group are read in parallel. A snapshot has at most 1,000 groups, so a group of a large table can be larger than this size. When all the files fit in one group, the connector reads the snapshot in one query.</p>|
 
 ## Data type mapping
 
@@ -324,6 +325,8 @@ ingests the initial snapshot in one transaction. Thus, views first update
 after the pipeline has ingested the full snapshot, and a pipeline that fails
 during the snapshot ingests the snapshot again from the start.
 Set `transaction_mode` to `none` to ingest the table without transactions.
+Then a pipeline that restarts from a checkpoint continues the snapshot after
+the last group of data files that it read (see `snapshot_chunk_size`).
 
 :::
 
