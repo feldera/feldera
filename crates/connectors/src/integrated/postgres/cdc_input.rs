@@ -1239,6 +1239,25 @@ fn timed_retries(states: &BTreeMap<TableId, TableState>) -> Option<String> {
     ))
 }
 
+/// The health that the monitor published last: the unhealthy description, or
+/// `None` if the connector is healthy.
+#[derive(Default)]
+struct PublishedHealth(Option<String>);
+
+impl PublishedHealth {
+    /// Publishes `description` to `consumer` if it differs from the health
+    /// published last.
+    fn publish(&mut self, consumer: &dyn InputConsumer, description: Option<String>) {
+        if description != self.0 {
+            consumer.update_connector_health(match &description {
+                Some(description) => ConnectorHealth::unhealthy(description),
+                None => ConnectorHealth::healthy(),
+            });
+            self.0 = description;
+        }
+    }
+}
+
 /// What a source table that has not moved in [`TABLE_STALL_REPORT`] means.
 #[derive(Debug, PartialEq)]
 enum StallVerdict {
@@ -1299,8 +1318,7 @@ impl TableErrorMonitor {
         let mut progress_seen_at = Instant::now();
         // Why the source table waits, until it moves again.
         let mut stall: Option<String> = None;
-        // The unhealthy description published last, if any.
-        let mut unhealthy: Option<String> = None;
+        let mut health = PublishedHealth::default();
 
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
@@ -1384,14 +1402,10 @@ impl TableErrorMonitor {
 
             // A wait or a retry loses no data, so the connector reports it in
             // its health and not as an error.
-            let description = timed_retries(&states).or_else(|| stall.clone());
-            if description != unhealthy {
-                self.consumer.update_connector_health(match &description {
-                    Some(description) => ConnectorHealth::unhealthy(description),
-                    None => ConnectorHealth::healthy(),
-                });
-                unhealthy = description;
-            }
+            health.publish(
+                &*self.consumer,
+                timed_retries(&states).or_else(|| stall.clone()),
+            );
         }
     }
 
@@ -1804,13 +1818,24 @@ impl Destination for FelderaDestination {
             return Ok(());
         }
 
+        self.queue_events(
+            &events,
+            Box::new(move || async_result.send(Ok(DestinationWriteStatus::Durable))),
+        )
+    }
+}
+
+impl FelderaDestination {
+    /// Queue the rows of `events`, one streamed write, and call `answer` once
+    /// etl may take the write as durable; see [`write_ending`].
+    fn queue_events(&self, events: &[Event], answer: Ack) -> EtlResult<()> {
         let mut stream = self.input_stream.lock().unwrap();
         let mut queued = 0usize;
         let mut bytes = 0;
         let mut errors = Vec::new();
         let timestamp = Utc::now();
 
-        for event in &events {
+        for event in events {
             match event {
                 Event::Insert(insert) => {
                     let Some(cols) =
@@ -1965,27 +1990,19 @@ impl Destination for FelderaDestination {
         );
 
         match write_ending(queued, tail_rows, self.defer_acks) {
-            WriteEnding::AnswerUnqueued => {
-                async_result.send(Ok(DestinationWriteStatus::Durable));
-            }
+            WriteEnding::AnswerUnqueued => answer(),
             WriteEnding::QueueTailAndAnswer => {
                 self.push_event_buffer((stream.take_all(), errors), timestamp, None);
-                async_result.send(Ok(DestinationWriteStatus::Durable));
+                answer();
             }
-            WriteEnding::QueueClosingAck => self.push_event_buffer(
-                (stream.take_all(), errors),
-                timestamp,
-                Some(Box::new(move || {
-                    async_result.send(Ok(DestinationWriteStatus::Durable))
-                })),
-            ),
+            WriteEnding::QueueClosingAck => {
+                self.push_event_buffer((stream.take_all(), errors), timestamp, Some(answer))
+            }
         }
 
         Ok(())
     }
-}
 
-impl FelderaDestination {
     /// Raise the checkpoint barrier for the copy this call belongs to, and
     /// report a copy that starts over.
     ///
@@ -3162,7 +3179,12 @@ pub mod tests {
     use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
     #[cfg(test)]
     use etl::data::{Date, PgNumeric, PgTime, PgTimeTz, Timestamp};
-    use etl::{schema::PgLsn, store::TableState};
+    use etl::{
+        data::PartialTableRow,
+        event::{InsertEvent, TruncateEvent, UpdateEvent},
+        schema::{ColumnSchema, PgLsn, TableName, TableSchema, Type},
+        store::TableState,
+    };
     use feldera_adapterlib::{
         format::{BufferSize, ParseError},
         test::{ConnectorTestEngine, InputOptions},
@@ -3174,6 +3196,7 @@ pub mod tests {
     };
     #[cfg(test)]
     use feldera_types::{
+        adapter_stats::ConnectorHealthStatus,
         serde_with_context::{DeserializeWithContext, SqlSerdeConfig},
         size::ConfigSize,
     };
@@ -4497,6 +4520,152 @@ pub mod tests {
         assert_eq!(size.records, 0, "nothing reached the queue");
     }
 
+    // -----------------------------------------------------------------------
+    // Changes that the connector cannot apply
+    // -----------------------------------------------------------------------
+    //
+    // The pipeline does not have such a change, so the connector reports a
+    // non-fatal error for it.  These hand events to the production destination.
+
+    /// The schema that etl sends for `table` of schema `public`, with the
+    /// columns of [`relations::basic`].
+    fn replicated_schema(table: &str) -> ReplicatedTableSchema {
+        let column = |name: &str, typ, position, nullable| {
+            ColumnSchema::new(name.to_string(), typ, -1, position, nullable)
+        };
+        ReplicatedTableSchema::all(Arc::new(TableSchema::new(
+            TableId::new(1),
+            TableName::new("public".to_string(), table.to_string()),
+            vec![
+                column("id", Type::INT8, 1, false).with_primary_key(1),
+                column("b", Type::BOOL, 2, false),
+                column("i", Type::INT8, 3, true),
+                column("s", Type::TEXT, 4, false),
+            ],
+        )))
+    }
+
+    /// A complete row of the source table.
+    fn full_row(id: i64) -> TableRow {
+        TableRow::new(vec![
+            Cell::I64(id),
+            Cell::Bool(false),
+            Cell::Null,
+            Cell::String(String::new()),
+        ])
+    }
+
+    fn insert_event(id: i64) -> Event {
+        Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(0),
+            tx_ordinal: 0,
+            replicated_table_schema: replicated_schema("t"),
+            table_row: full_row(id),
+        })
+    }
+
+    fn truncate_event(table: &str) -> Event {
+        Event::Truncate(TruncateEvent {
+            commit_lsn: PgLsn::from(0),
+            tx_ordinal: 0,
+            options: 0,
+            truncated_tables: vec![replicated_schema(table)],
+        })
+    }
+
+    /// Each error that an endpoint reported: whether it was fatal, and its
+    /// text.
+    type ReportedErrors = Arc<Mutex<Vec<(bool, String)>>>;
+
+    /// A consumer that records each error an endpoint reports.
+    fn error_recorder() -> (MockInputConsumer, ReportedErrors) {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new({
+            let errors = errors.clone();
+            move |fatal, error| errors.lock().unwrap().push((fatal, error.to_string()))
+        })));
+        (consumer, errors)
+    }
+
+    /// Hands `events` to `destination` as one streamed write, and says whether
+    /// the destination answered etl for it.
+    fn write_events(destination: &FelderaDestination, events: Vec<Event>) -> bool {
+        let flag = Arc::new(AtomicBool::new(false));
+        destination.queue_events(&events, terminal(&flag)).unwrap();
+        answered(&flag)
+    }
+
+    /// An update whose new row lacks the unchanged TOAST columns cannot become
+    /// a correct row, so the connector skips all of it and reports a non-fatal
+    /// error.  The other rows of the write still reach the queue.
+    #[engine_test]
+    pub fn an_update_with_a_partial_row_is_skipped_with_a_non_fatal_error(
+        engine: &dyn ConnectorTestEngine,
+    ) {
+        let copy = Arc::new(CopyBarrier::new());
+        let (consumer, errors) = error_recorder();
+        let destination = destination_with(engine, &copy, consumer, false);
+
+        // The new row has every column but `s`.  The old row is complete, so
+        // an update that the connector applied by halves would queue its
+        // delete.
+        let partial = Event::Update(UpdateEvent {
+            commit_lsn: PgLsn::from(0),
+            tx_ordinal: 1,
+            replicated_table_schema: replicated_schema("t"),
+            updated_table_row: UpdatedTableRow::Partial(PartialTableRow::new(
+                4,
+                TableRow::new(vec![Cell::I64(1), Cell::Bool(true), Cell::Null]),
+                vec![3],
+            )),
+            old_table_row: Some(OldTableRow::Full(full_row(1))),
+        });
+        assert!(
+            write_events(
+                &destination,
+                vec![insert_event(1), partial, insert_event(2)]
+            ),
+            "the destination defers no answer, so it answers the write at once"
+        );
+
+        let errors = errors.lock().unwrap().clone();
+        assert!(
+            matches!(&errors[..], [(false, error)]
+                if error.contains("'public.t'") && error.contains("REPLICA IDENTITY FULL")),
+            "{errors:?}"
+        );
+        let (size, _, _) = destination.queue.flush_with_aux();
+        assert_eq!(size.records, 2, "only the two inserts reach the circuit");
+    }
+
+    /// The connector does not delete the rows of a truncated source table, so
+    /// it reports a non-fatal error.  A TRUNCATE of another table of the
+    /// publication loses nothing.
+    #[engine_test]
+    pub fn a_truncate_of_the_source_table_is_a_non_fatal_error(engine: &dyn ConnectorTestEngine) {
+        let copy = Arc::new(CopyBarrier::new());
+        let (consumer, errors) = error_recorder();
+        let destination = destination_with(engine, &copy, consumer, false);
+
+        assert!(write_events(&destination, vec![truncate_event("other")]));
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "{:?}",
+            errors.lock().unwrap()
+        );
+
+        assert!(write_events(&destination, vec![truncate_event("t")]));
+        let errors = errors.lock().unwrap().clone();
+        assert!(
+            matches!(&errors[..], [(false, error)]
+                if error.contains("TRUNCATE") && error.contains("'public.t'")),
+            "{errors:?}"
+        );
+        let (size, _, _) = destination.queue.flush_with_aux();
+        assert_eq!(size.records, 0, "a TRUNCATE queues nothing");
+    }
+
     /// An acknowledgment that answers into a oneshot, so a test can tell an
     /// answered write from a parked one.
     #[cfg(test)]
@@ -4768,6 +4937,43 @@ pub mod tests {
                 && !description.contains("schema change"),
             "{description}"
         );
+    }
+
+    /// A retry or a stall makes the connector unhealthy, and the end of it
+    /// makes the connector healthy again.  The monitor polls twice a second,
+    /// so it publishes the health only when it changes.
+    #[test]
+    fn the_monitor_publishes_the_health_only_when_it_changes() {
+        let consumer = MockInputConsumer::new();
+        let mut health = PublishedHealth::default();
+        for description in [
+            None,
+            Some("etl waits on the source"),
+            Some("etl waits on the source"),
+            Some("etl retries table 1"),
+            None,
+            None,
+        ] {
+            health.publish(&consumer, description.map(str::to_string));
+        }
+        let published: Vec<_> = consumer
+            .state()
+            .health
+            .iter()
+            .map(|health| health.description.clone())
+            .collect();
+        assert_eq!(
+            published,
+            [
+                Some("etl waits on the source".to_string()),
+                Some("etl retries table 1".to_string()),
+                None,
+            ]
+        );
+        assert!(matches!(
+            consumer.state().health.last().unwrap().status,
+            ConnectorHealthStatus::Healthy
+        ));
     }
 
     #[test]
