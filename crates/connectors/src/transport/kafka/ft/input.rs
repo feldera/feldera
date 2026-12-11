@@ -5,6 +5,9 @@ use crate::transport::kafka::ft::count_partitions_in_topic;
 use crate::transport::kafka::{
     OauthbearerAuth, generate_oauthbearer_token, resolve_oauthbearer_auth,
 };
+use crate::transport::kafka::{
+    START_CALL_TIMEOUT, StartDeadline, StartError, StartErrors, StartRetry, retry_while_starting,
+};
 use crate::util::MemoryUseReporter;
 use crate::{InputBuffer, Parser};
 use crate::{
@@ -206,6 +209,9 @@ struct KafkaFtInputContext {
     memory_use_reporter: Mutex<MemoryUseReporter>,
 
     topic: String,
+
+    /// Errors reported while the connector starts.
+    start_errors: StartErrors,
 }
 
 impl KafkaFtInputContext {
@@ -219,9 +225,10 @@ impl KafkaFtInputContext {
         Ok(Self {
             endpoint: Mutex::new(Weak::new()),
             deferred_logging: DeferredLogging::new(),
-            redactor,
+            redactor: redactor.clone(),
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
+            start_errors: StartErrors::new(&kafka_config.kafka_options, redactor),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
         })
     }
@@ -231,11 +238,12 @@ impl ClientContext for KafkaFtInputContext {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: RDKafkaLogLevel, fac: &str, log_message: &str) {
+        self.start_errors.record_log(fac, log_message);
         self.deferred_logging.log(level, fac, log_message);
     }
 
     fn error(&self, error: KafkaError, reason: &str) {
-        // eprintln!("Kafka error: {error}");
+        self.start_errors.record(&error, reason);
         if let Some(endpoint) = self.endpoint.lock().unwrap().upgrade() {
             endpoint.push_error(error, reason);
         }
@@ -349,10 +357,45 @@ impl KafkaFtInputReaderInner {
         }
     }
 
+    /// Returns what [`retry_while_starting`] needs to retry a call of our
+    /// consumer until `deadline`.
+    fn start_retry(&self, deadline: StartDeadline) -> StartRetry<'_> {
+        StartRetry::for_consumer(
+            deadline,
+            &self.kafka_consumer.context().start_errors,
+            &self.kafka_consumer,
+        )
+    }
+
+    /// Fetches the low and high watermarks of `partition` while the
+    /// connector starts, retrying transient errors until `deadline`.
+    fn fetch_watermarks_while_starting(
+        &self,
+        config: &KafkaInputConfig,
+        partition: i32,
+        deadline: StartDeadline,
+    ) -> Result<(i64, i64), StartError> {
+        retry_while_starting(
+            &format!(
+                "fetching watermarks for partition {partition} of Kafka topic '{}'",
+                config.topic
+            ),
+            &self.start_retry(deadline),
+            |remaining| {
+                self.kafka_consumer.fetch_watermarks(
+                    &config.topic,
+                    partition,
+                    remaining.min(START_CALL_TIMEOUT),
+                )
+            },
+        )
+    }
+
     fn check_offsets(
         &self,
         config: &KafkaInputConfig,
         offsets: &[i64],
+        deadline: StartDeadline,
     ) -> Result<Vec<Offset>, OffsetError> {
         let partitions = config
             .partitions
@@ -361,8 +404,7 @@ impl KafkaFtInputReaderInner {
 
         for (offset, partition) in offsets.iter().copied().zip(partitions) {
             let (low, high) = self
-                .kafka_consumer
-                .fetch_watermarks(&config.topic, partition, METADATA_TIMEOUT)
+                .fetch_watermarks_while_starting(config, partition, deadline)
                 .map_err(|e| {
                     OffsetError::FetchError(anyhow!(
                         "error fetching metadata for partition '{partition}': {e}"
@@ -396,6 +438,7 @@ impl KafkaFtInputReaderInner {
         &self,
         config: &KafkaInputConfig,
         n_partitions: usize,
+        deadline: StartDeadline,
     ) -> AnyResult<Vec<Offset>> {
         let partitions = config
             .partitions
@@ -407,8 +450,7 @@ impl KafkaFtInputReaderInner {
             .copied()
             .map(|partition| {
                 let (_low, high) = self
-                    .kafka_consumer
-                    .fetch_watermarks(&config.topic, partition, METADATA_TIMEOUT)
+                    .fetch_watermarks_while_starting(config, partition, deadline)
                     .map_err(|e| {
                         anyhow!("error fetching watermarks for partition '{partition}': {e}")
                     })?;
@@ -428,6 +470,7 @@ impl KafkaFtInputReaderInner {
         command_receiver: UnboundedReceiver<InputReaderCommand>,
         resume_info: Option<Metadata>,
         latest_offsets: Option<Vec<Offset>>,
+        start_deadline: StartDeadline,
     ) -> AnyResult<()> {
         let topic = &config.topic;
 
@@ -451,7 +494,7 @@ impl KafkaFtInputReaderInner {
                     .map(|range| range.end)
                     .collect::<Vec<_>>();
                 if config.resume_earliest_if_data_expires {
-                    match self.check_offsets(&config, &offsets) {
+                    match self.check_offsets(&config, &offsets, start_deadline) {
                         Ok(offsets) => offsets,
                         Err(OffsetError::FetchError(error)) => return Err(error),
                         Err(OffsetError::MissingOffset(_error)) => {
@@ -479,7 +522,7 @@ impl KafkaFtInputReaderInner {
                         );
                     }
 
-                    self.check_offsets(&config, offsets)
+                    self.check_offsets(&config, offsets, start_deadline)
                         .map_err(|e| e.into_any_error())?
                 }
                 KafkaStartFromConfig::Timestamp(timestamp) => {
@@ -504,9 +547,23 @@ impl KafkaFtInputReaderInner {
                     let offsets = if partitions.is_empty() {
                         TopicPartitionList::new()
                     } else {
-                        self.kafka_consumer
-                            .offsets_for_times(timestamps, METADATA_TIMEOUT)
-                            .map_err(|error| self.refine_error(error).1)?
+                        retry_while_starting(
+                            &format!("looking up start offsets in Kafka topic '{topic}'"),
+                            &self.start_retry(start_deadline),
+                            |remaining| {
+                                self.kafka_consumer.offsets_for_times(
+                                    timestamps.clone(),
+                                    remaining.min(START_CALL_TIMEOUT),
+                                )
+                            },
+                        )
+                        .map_err(|error| {
+                            if error.cause.is_none() && error.gave_up.is_none() {
+                                self.refine_error(error.error).1
+                            } else {
+                                error.into()
+                            }
+                        })?
                     };
 
                     // Extract the offsets from the returned value.
@@ -1174,6 +1231,10 @@ impl KafkaFtInputReader {
         };
         let _guard = span(&config.topic);
 
+        // Broker calls retry transient errors until this deadline, so that a
+        // short broker outage while the pipeline starts does not stop it.
+        let start_deadline = StartDeadline::initialization(config.initialization_timeout().into());
+
         // Create Kafka consumer configuration.
         debug!("Starting Kafka input endpoint for topic '{}'", config.topic);
 
@@ -1191,7 +1252,7 @@ impl KafkaFtInputReader {
         // Create Kafka consumer and count the number of partitions in the topic.
         //
         // This has the desirable side effect of ensuring that we can reach the
-        // broker and failing with an error if we cannot.
+        // broker and failing with an error if we cannot by `start_deadline`.
         let context = KafkaFtInputContext::new(&config, redactor.clone())?;
         let kafka_consumer = BaseConsumer::from_config_and_context(&client_config, context)
             .map_err(client_creation_error)?;
@@ -1199,7 +1260,15 @@ impl KafkaFtInputReader {
         // IMPORTANT: Poll before trying to fetch metadata. Necessary so that OAUTHBREAKER token
         // is set.
         kafka_consumer.poll(std::time::Duration::from_nanos(0));
-        let partition_count = count_partitions_in_topic(&kafka_consumer, &config.topic)?;
+        let partition_count = count_partitions_in_topic(
+            &kafka_consumer,
+            &config.topic,
+            &StartRetry::for_consumer(
+                start_deadline,
+                &kafka_consumer.context().start_errors,
+                &kafka_consumer,
+            ),
+        )?;
         let mut config = sort_partitions(config);
         if let Some(shard) = shard {
             let total = config
@@ -1239,7 +1308,7 @@ impl KafkaFtInputReader {
         // checkpoint (`resume_info`) supersedes `start_from`, so skip it then.
         let latest_offsets =
             if resume_info.is_none() && matches!(config.start_from, KafkaStartFromConfig::Latest) {
-                Some(inner.fetch_latest_offsets(&config, n_partitions)?)
+                Some(inner.fetch_latest_offsets(&config, n_partitions, start_deadline)?)
             } else {
                 None
             };
@@ -1261,6 +1330,7 @@ impl KafkaFtInputReader {
                         command_receiver,
                         resume_info,
                         latest_offsets,
+                        start_deadline,
                     ) {
                         consumer.report_diagnostic(
                             true,

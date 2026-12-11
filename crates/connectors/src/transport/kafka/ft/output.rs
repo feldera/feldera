@@ -14,7 +14,7 @@ use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::kafka::KafkaOutputConfig;
 use rdkafka::client::OAuthToken;
 use rdkafka::config::RDKafkaLogLevel;
-use rdkafka::consumer::ConsumerContext;
+use rdkafka::consumer::{Consumer, ConsumerContext};
 use rdkafka::message::{Header, Headers, OwnedHeaders};
 use rdkafka::{
     ClientConfig, ClientContext, Message,
@@ -39,7 +39,10 @@ use tracing::{debug, error, info, info_span, warn};
 
 use super::spool::{ReplaySpool, SpooledRecord};
 use super::{CommonConfig, Ctp, count_partitions_in_topic};
-use crate::transport::kafka::{client_creation_error, producer_creation_error};
+use crate::transport::kafka::{
+    START_CALL_TIMEOUT, StartDeadline, StartErrors, StartRetry, client_creation_error,
+    producer_creation_error, retry_while_starting,
+};
 
 const DEFAULT_MAX_MESSAGE_SIZE: usize = 1_000_000;
 
@@ -442,10 +445,11 @@ impl KafkaOutputEndpoint {
 
         // Initialize our producer.
         //
-        // This makes first contact with the broker and gives up after a
-        // timeout.  After this, Kafka will retry indefinitely, but limiting the
-        // time for initialization is useful to make sure that the configuration
-        // is correct.
+        // This makes first contact with the broker.  It retries transient
+        // errors, so that a short broker outage does not stop the pipeline,
+        // but gives up after `initialization_timeout`.  After this, Kafka will
+        // retry indefinitely, but limiting the time for initialization is
+        // useful to make sure that the configuration is correct.
         //
         // Since we initialize transactions, this has the effect of achieving
         // mutual exclusion with other instances of ourselves and any other
@@ -453,17 +457,34 @@ impl KafkaOutputEndpoint {
         let metrics = Arc::new(KafkaFtOutputMetrics::default());
         let kafka_producer =
             Self::create_producer(&config, &common, metrics.clone(), redactor.clone())?;
-        kafka_producer
-            .context()
-            .deferred_logging
-            .with_deferred_logging(|| {
-                kafka_producer.init_transactions(Duration::from(config.initialization_timeout()))
-            })?;
+        let start_deadline = StartDeadline::initialization(config.initialization_timeout().into());
+        retry_while_starting(
+            &format!(
+                "initializing transactions for Kafka topic '{}'",
+                config.topic
+            ),
+            &StartRetry::new(start_deadline, &kafka_producer.context().start_errors),
+            |remaining| {
+                // librdkafka resumes an `init_transactions` call that timed
+                // out when it is called again, so a short timeout loses
+                // nothing and lets the retry see an authentication error.
+                kafka_producer
+                    .context()
+                    .deferred_logging
+                    .with_deferred_logging(|| {
+                        kafka_producer.init_transactions(remaining.min(START_CALL_TIMEOUT))
+                    })
+            },
+        )?;
 
         // Read the number of partitions and the next step number.  We do this
         // after initializing transactions to avoid a race.
-        let (n_partitions, next_transaction) =
-            Self::read_next_transaction(&common.seekable_consumer_config, &config, redactor)?;
+        let (n_partitions, next_transaction) = Self::read_next_transaction(
+            &common.seekable_consumer_config,
+            &config,
+            redactor,
+            start_deadline,
+        )?;
 
         Ok(Self {
             kafka_producer,
@@ -656,6 +677,8 @@ impl KafkaOutputEndpoint {
                 &self.common.seekable_consumer_config,
                 &self.config,
                 redactor.clone(),
+                // Limit the call, because this loop retries and checks for shutdown.
+                StartDeadline::new(START_CALL_TIMEOUT, "the limit for one read"),
             ) {
                 Ok((_, next_transaction)) => break next_transaction,
                 Err(error) => {
@@ -969,18 +992,30 @@ impl KafkaOutputEndpoint {
         seekable_consumer_config: &ClientConfig,
         kafka_config: &KafkaOutputConfig,
         redactor: Arc<SecretRedactor>,
+        start_deadline: StartDeadline,
     ) -> AnyResult<(usize, u64)> {
         let topic = &kafka_config.topic;
         let context = DataConsumerContext::new(|error| warn!("{error}"), kafka_config, redactor)?;
         let consumer = BaseConsumer::from_config_and_context(seekable_consumer_config, context)
             .map_err(client_creation_error)?;
-        let n_partitions = count_partitions_in_topic(&consumer, topic)?;
+        let n_partitions = count_partitions_in_topic(
+            &consumer,
+            topic,
+            &StartRetry::for_consumer(start_deadline, &consumer.context().start_errors, &consumer),
+        )?;
+        // Polling `consumer` here would drop the records that `Ctp` reads, so
+        // the errors that the watermark fetches report come later, through
+        // `DataConsumerContext::error`.
+        let start = StartRetry::new(start_deadline, &consumer.context().start_errors);
         let mut next_transaction = 0;
         for partition in 0..n_partitions {
             let ctp = Ctp::new(&consumer, topic, partition as i32);
-            let watermarks = ctp
-                .fetch_watermarks(None)
-                .map_err(|e| anyhow!("error retrieving watermarks for topic '{topic}': {e}",))?;
+            let watermarks = retry_while_starting(
+                &format!("fetching watermarks for {ctp}"),
+                &start,
+                |remaining| ctp.fetch_watermarks(remaining.min(START_CALL_TIMEOUT)),
+            )
+            .map_err(|e| anyhow!("error retrieving watermarks for topic '{topic}': {e}",))?;
             if !watermarks.is_empty() {
                 if let Some(msg) = ctp.read_last_message(&watermarks)? {
                     let key = OutputPosition::from_message(&msg).with_context(|| {
@@ -1326,6 +1361,9 @@ struct DataProducerContext {
     /// Delivery failures of the open transaction since the last abort, for
     /// [`KafkaOutputEndpoint::note_abort`].
     delivery_failures: Mutex<DeliveryFailures>,
+
+    /// Errors reported while the connector starts.
+    start_errors: StartErrors,
 }
 
 /// Failed deliveries, sorted into an outage and a refusal.
@@ -1351,13 +1389,14 @@ impl DataProducerContext {
         Ok(Self {
             callbacks: RwLock::new(None),
             deferred_logging: DeferredLogging::new(),
-            redactor,
+            redactor: redactor.clone(),
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
             metrics,
             health: Mutex::new(HealthState::default()),
             delivery_failures: Mutex::new(DeliveryFailures::default()),
+            start_errors: StartErrors::new(&kafka_config.kafka_options, redactor),
         })
     }
 
@@ -1431,10 +1470,12 @@ impl ClientContext for DataProducerContext {
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn log(&self, level: rdkafka::config::RDKafkaLogLevel, fac: &str, log_message: &str) {
+        self.start_errors.record_log(fac, log_message);
         self.deferred_logging.log(level, fac, log_message);
     }
 
     fn error(&self, error: KafkaError, reason: &str) {
+        self.start_errors.record(&error, reason);
         let _guard = span(&self.topic);
         if matches!(
             error.rdkafka_error_code(),
@@ -1545,6 +1586,8 @@ where
     oauthbearer_config: OauthbearerAuth,
     memory_use_reporter: Mutex<MemoryUseReporter>,
     topic: String,
+    /// Errors reported while the connector starts.
+    start_errors: StartErrors,
 }
 
 impl<F> DataConsumerContext<F>
@@ -1565,10 +1608,11 @@ where
         Ok(Self {
             error_cb,
             deferred_logging: DeferredLogging::new(),
-            redactor,
+            redactor: redactor.clone(),
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
+            start_errors: StartErrors::new(&kafka_config.kafka_options, redactor),
         })
     }
 }
@@ -1580,6 +1624,7 @@ where
     const ENABLE_REFRESH_OAUTH_TOKEN: bool = true;
 
     fn error(&self, error: KafkaError, reason: &str) {
+        self.start_errors.record(&error, reason);
         let fatal = error
             .rdkafka_error_code()
             .is_some_and(|code| code == RDKafkaErrorCode::Fatal);
@@ -1592,6 +1637,7 @@ where
     }
 
     fn log(&self, level: RDKafkaLogLevel, fac: &str, log_message: &str) {
+        self.start_errors.record_log(fac, log_message);
         self.deferred_logging.log(level, fac, log_message);
     }
 

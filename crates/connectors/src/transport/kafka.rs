@@ -3,6 +3,7 @@ use aws_msk_iam_sasl_signer::generate_auth_token;
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::display_url::REDACTED;
+use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::kafka::{KafkaHeader, KafkaLogLevel, KafkaOauthProvider};
 use google_cloud_auth::project::{
     Config as GcpAuthConfig, Project as GcpProject, create_token_source_from_project,
@@ -17,7 +18,8 @@ use rdkafka::producer::{BaseRecord, ProducerContext, ThreadedProducer};
 use rdkafka::{
     client::{Client as KafkaClient, ClientContext},
     config::RDKafkaLogLevel,
-    error::KafkaError,
+    consumer::{BaseConsumer, ConsumerContext},
+    error::{KafkaError, KafkaResult},
     types::RDKafkaErrorCode,
 };
 use sha2::Digest;
@@ -26,9 +28,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
-#[cfg(any(test, feature = "testing"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
@@ -391,6 +391,331 @@ where
 
 fn is_retriable_send_error(error: RDKafkaErrorCode) -> bool {
     error == RDKafkaErrorCode::QueueFull
+}
+
+/// The longest time that one broker call of a starting connector waits.  A
+/// call with a longer timeout keeps a short fault from being seen until the
+/// call ends.
+pub(crate) const START_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The shortest time that one broker call of a starting connector waits, even
+/// after the deadline.  All the calls of a start share one deadline, so a call
+/// that follows a slow one can start after the deadline; it still needs time
+/// to reach a broker that is healthy again.
+const MIN_START_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The first and the longest waits between two attempts of a broker call
+/// that [`retry_while_starting`] makes.
+const START_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_START_BACKOFF: Duration = Duration::from_secs(2);
+
+/// When the broker calls of a starting connector give up.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StartDeadline {
+    /// When to give up.
+    pub at: Instant,
+    /// The time from the start to `at`.
+    timeout: Duration,
+    /// The name of the limit in an error message.
+    limit: &'static str,
+}
+
+impl StartDeadline {
+    /// Gives up after `timeout`, which is the connector's
+    /// `initialization_timeout`.
+    pub fn initialization(timeout: Duration) -> Self {
+        Self::new(timeout, "the connector's `initialization_timeout`")
+    }
+
+    /// Gives up after `timeout`.  `limit` names the limit in an error message.
+    pub fn new(timeout: Duration, limit: &'static str) -> Self {
+        Self {
+            at: Instant::now() + timeout,
+            timeout,
+            limit,
+        }
+    }
+}
+
+/// How many times [`StartRetry::for_consumer`] polls its consumer to serve
+/// the queued events.
+const START_POLLS: usize = 1000;
+
+/// Records what librdkafka reports about a client's broker connections while a
+/// connector starts.
+///
+/// A broker call that fails because of a misconfiguration, for example a TLS
+/// or SASL setting, returns only a generic `BrokerTransportFailure` after its
+/// timeout.  The cause, for example "SSL handshake failed", comes only through
+/// the log callback, as a `FAIL` line, and, for a producer, the error
+/// callback.  A consumer gets error events only as error codes from `poll`,
+/// without the text.  [`retry_while_starting`] adds the cause to the final
+/// error.
+pub(crate) struct StartErrors {
+    /// Whether an authentication error stops the retries at once.  Not for
+    /// SASL/OAUTHBEARER, where it can mean that the identity provider was
+    /// not reachable for a short time.
+    fail_on_authentication: bool,
+    events: Mutex<StartEvents>,
+    /// Removes secrets from the log lines of [`retry_while_starting`].
+    redactor: Arc<SecretRedactor>,
+}
+
+#[derive(Default)]
+struct StartEvents {
+    /// The latest broker connection failure that the log callback reported.
+    failure: Option<String>,
+    /// The latest reason that an error event reported.
+    reason: Option<String>,
+    /// The latest authentication error that an error event reported.
+    authentication: Option<String>,
+}
+
+impl StartEvents {
+    /// The most specific cause.  An error event from a consumer says only
+    /// its error code.
+    fn cause(&mut self) -> Option<String> {
+        self.failure.take().or(self.reason.take())
+    }
+}
+
+impl StartErrors {
+    /// Returns a recorder for a client with librdkafka options `options`.
+    pub fn new(options: &BTreeMap<String, String>, redactor: Arc<SecretRedactor>) -> Self {
+        Self {
+            fail_on_authentication: !is_oauthbearer(options),
+            events: Mutex::new(StartEvents::default()),
+            redactor,
+        }
+    }
+
+    /// Logs `message`, without secrets, as a warning.
+    fn warn(&self, message: &str) {
+        warn!("{}", self.redactor.redact(message));
+    }
+
+    /// Records a line that the log callback reported.
+    pub fn record_log(&self, fac: &str, message: &str) {
+        if fac == "FAIL" {
+            self.events.lock().unwrap().failure = Some(message.to_string());
+        }
+    }
+
+    /// Records `error`, which an error event reported with `reason`.
+    pub fn record(&self, error: &KafkaError, reason: &str) {
+        use RDKafkaErrorCode::*;
+        let code = error.rdkafka_error_code();
+        // "1/1 brokers are down" follows each connection failure and says
+        // less than the failure itself.
+        if code == Some(AllBrokersDown) {
+            return;
+        }
+        let mut events = self.events.lock().unwrap();
+        if matches!(code, Some(Authentication | SaslAuthenticationFailed)) {
+            events.authentication = Some(reason.to_string());
+        }
+        events.reason = Some(reason.to_string());
+    }
+
+    fn take(&self) -> StartEvents {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+/// What [`retry_while_starting`] needs, besides the call, from the client
+/// that makes the call.
+pub(crate) struct StartRetry<'a> {
+    /// When to give up.
+    pub deadline: StartDeadline,
+
+    /// The client's error callback events.
+    pub errors: &'a StartErrors,
+
+    /// Delivers the client's queued events to its callbacks.  A
+    /// `BaseConsumer` delivers them only when it is polled.  A
+    /// `ThreadedProducer` polls on a thread of its own, so it needs nothing.
+    pub poll: Box<dyn Fn() + 'a>,
+}
+
+impl<'a> StartRetry<'a> {
+    /// For a client that polls on a thread of its own, such as a
+    /// `ThreadedProducer`.
+    pub fn new(deadline: StartDeadline, errors: &'a StartErrors) -> Self {
+        Self {
+            deadline,
+            errors,
+            poll: Box::new(|| ()),
+        }
+    }
+
+    /// For `consumer`, which delivers events only when it is polled.
+    pub fn for_consumer<C: ConsumerContext>(
+        deadline: StartDeadline,
+        errors: &'a StartErrors,
+        consumer: &'a BaseConsumer<C>,
+    ) -> Self {
+        Self {
+            deadline,
+            errors,
+            poll: Box::new(move || {
+                // The consumer has no partitions assigned yet, so this
+                // returns only error events.  `poll` also returns `None`
+                // after it serves a log or statistics event, so it cannot
+                // tell that the queue is empty: poll a bounded number of
+                // times instead.  The queue holds a few events per attempt.
+                for _ in 0..START_POLLS {
+                    if let Some(Err(error)) = consumer.poll(Duration::ZERO) {
+                        errors.record(&error, &error.to_string());
+                    }
+                }
+            }),
+        }
+    }
+}
+
+/// A broker call of a starting connector that failed, with the cause that
+/// the client reported through its error callback, if any.
+#[derive(Debug)]
+pub(crate) struct StartError {
+    pub error: KafkaError,
+    pub cause: Option<String>,
+    /// If the call failed with a transient error at its deadline: the number
+    /// of attempts, and the deadline.
+    pub gave_up: Option<Box<(usize, StartDeadline)>>,
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)?;
+        if let Some(cause) = &self.cause {
+            write!(f, "; the Kafka client reported: {cause}")?;
+        }
+        if let Some((attempts, deadline)) = self.gave_up.as_deref() {
+            let s = if *attempts == 1 { "" } else { "s" };
+            write!(
+                f,
+                "; gave up after {attempts} attempt{s}, when {} of {:?} passed. \
+                 Make sure that the Kafka broker is running, that `bootstrap.servers` \
+                 gives its address, that the network lets Feldera connect to it, \
+                 and that the TLS and SASL settings are correct",
+                deadline.limit, deadline.timeout
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for StartError {}
+
+/// Returns true if `error` can come from a broker that is not reachable for a
+/// short time, so that a later attempt of the same call can succeed.
+pub(crate) fn is_transient_broker_error(error: &KafkaError) -> bool {
+    use RDKafkaErrorCode::*;
+    match error {
+        KafkaError::Transaction(error) => error.is_retriable() && !error.is_fatal(),
+        _ => matches!(
+            error.rdkafka_error_code(),
+            Some(
+                BrokerTransportFailure
+                    | AllBrokersDown
+                    | OperationTimedOut
+                    | RequestTimedOut
+                    | NetworkException
+                    | BrokerNotAvailable
+                    | LeaderNotAvailable
+                    | NotLeaderForPartition
+                    | CoordinatorLoadInProgress
+                    | CoordinatorNotAvailable
+                    | NotCoordinator
+            )
+        ),
+    }
+}
+
+/// Calls `call` until it succeeds, fails with an error that is not
+/// [transient](is_transient_broker_error), or `start.deadline` passes.
+/// `call` gets its timeout: the time until the deadline, but at least
+/// [`MIN_START_CALL_TIMEOUT`].  `what` names the call in log messages.
+///
+/// A connector uses this for the broker calls it makes while it starts, so
+/// that a broker that is not reachable for a short time does not stop the
+/// pipeline (issue #8150).  A configuration error, for example an unknown
+/// topic, still fails at once, and so does an authentication error that the
+/// client's error callback reports.
+pub(crate) fn retry_while_starting<T>(
+    what: &str,
+    start: &StartRetry,
+    mut call: impl FnMut(Duration) -> KafkaResult<T>,
+) -> Result<T, StartError> {
+    // An event from before the call is only a fallback cause.  For example, a
+    // connection can fail between the creation of the client and its first
+    // call, and librdkafka can suppress the same failure for 30 s, so the
+    // call can get no new event.  An earlier authentication error does not
+    // stop the retries, because it can come from an earlier call that then
+    // succeeded.
+    (start.poll)();
+    let mut cause = start.errors.take().cause();
+
+    let mut backoff = START_BACKOFF;
+    for attempt in 1.. {
+        let timeout = start
+            .deadline
+            .at
+            .saturating_duration_since(Instant::now())
+            .max(MIN_START_CALL_TIMEOUT);
+        let error = match call(timeout) {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient_broker_error(&error) => error,
+            Err(error) => {
+                return Err(StartError {
+                    error,
+                    cause: None,
+                    gave_up: None,
+                });
+            }
+        };
+        (start.poll)();
+        let mut events = start.errors.take();
+        let authentication = events.authentication.take();
+        if let Some(new_cause) = events.cause() {
+            cause = Some(new_cause);
+        }
+        if start.errors.fail_on_authentication
+            && let Some(reason) = authentication
+        {
+            let error = StartError {
+                error,
+                cause: cause.or(Some(reason)),
+                gave_up: None,
+            };
+            start.errors.warn(&format!(
+                "{what} failed: {error}; authentication errors are not retried"
+            ));
+            return Err(error);
+        }
+        let remaining = start.deadline.at.saturating_duration_since(Instant::now());
+        if remaining <= backoff {
+            let error = StartError {
+                error,
+                cause,
+                gave_up: Some(Box::new((attempt, start.deadline))),
+            };
+            start.errors.warn(&format!("{what} failed: {error}"));
+            return Err(error);
+        }
+        let error = StartError {
+            error,
+            cause,
+            gave_up: None,
+        };
+        start.errors.warn(&format!(
+            "{what} failed: {error}; retrying in {backoff:?} (attempt {attempt}, {remaining:.0?} left); check broker availability"
+        ));
+        cause = error.cause;
+        sleep(backoff);
+        backoff = (backoff * 2).min(MAX_START_BACKOFF);
+    }
+    unreachable!()
 }
 
 fn is_oauthbearer(config: &BTreeMap<String, String>) -> bool {
@@ -1152,5 +1477,274 @@ mod client_creation_error_tests {
         );
         assert!(text.contains("security.protocol"), "option missing: {text}");
         assert!(!text.contains("hunter2"), "value in error: {text}");
+    }
+}
+
+#[cfg(test)]
+mod start_retry_tests {
+    use super::{
+        MIN_START_CALL_TIMEOUT, StartDeadline, StartErrors, StartRetry, is_transient_broker_error,
+        retry_while_starting,
+    };
+    use rdkafka::{error::KafkaError, types::RDKafkaErrorCode};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn metadata_error(code: RDKafkaErrorCode) -> KafkaError {
+        KafkaError::MetadataFetch(code)
+    }
+
+    fn errors(options: &[(&str, &str)]) -> StartErrors {
+        StartErrors::new(
+            &options
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>(),
+            Arc::default(),
+        )
+    }
+
+    fn deadline(timeout: Duration) -> StartDeadline {
+        StartDeadline::new(timeout, "the test limit")
+    }
+
+    /// A call that fails while the broker is not reachable succeeds once the
+    /// broker is back (issue #8150).
+    #[test]
+    fn retries_transient_errors() {
+        let errors = errors(&[]);
+        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
+        let mut codes = vec![
+            RDKafkaErrorCode::OperationTimedOut,
+            RDKafkaErrorCode::BrokerTransportFailure,
+        ];
+        let mut calls = 0;
+        let result = retry_while_starting("test call", &start, |_| {
+            calls += 1;
+            match codes.pop() {
+                Some(code) => Err(metadata_error(code)),
+                None => Ok(calls),
+            }
+        });
+        assert_eq!(result.unwrap(), 3);
+    }
+
+    /// A configuration error fails at once.
+    #[test]
+    fn does_not_retry_other_errors() {
+        let errors = errors(&[]);
+        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
+        let mut calls = 0;
+        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+            calls += 1;
+            Err(metadata_error(RDKafkaErrorCode::UnknownTopicOrPartition))
+        });
+        assert_eq!(
+            result.unwrap_err().error.rdkafka_error_code(),
+            Some(RDKafkaErrorCode::UnknownTopicOrPartition)
+        );
+        assert_eq!(calls, 1);
+    }
+
+    /// Authentication, authorization and topic errors are not transient.
+    #[test]
+    fn classifies_errors() {
+        for code in [
+            RDKafkaErrorCode::Authentication,
+            RDKafkaErrorCode::SaslAuthenticationFailed,
+            RDKafkaErrorCode::TopicAuthorizationFailed,
+            RDKafkaErrorCode::UnknownTopicOrPartition,
+        ] {
+            assert!(
+                !is_transient_broker_error(&metadata_error(code)),
+                "{code:?}"
+            );
+        }
+        for code in [
+            RDKafkaErrorCode::BrokerTransportFailure,
+            RDKafkaErrorCode::OperationTimedOut,
+            RDKafkaErrorCode::LeaderNotAvailable,
+        ] {
+            assert!(is_transient_broker_error(&metadata_error(code)), "{code:?}");
+        }
+    }
+
+    /// A broker that stays unreachable fails the call at the deadline, with
+    /// the cause that the error callback reported and what to check.
+    #[test]
+    fn gives_up_at_deadline() {
+        let errors = errors(&[]);
+        let begin = Instant::now();
+        let start = StartRetry::new(deadline(Duration::from_secs(3)), &errors);
+        let mut calls = 0;
+        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+            calls += 1;
+            errors.record(
+                &KafkaError::Global(RDKafkaErrorCode::BrokerTransportFailure),
+                "SSL handshake failed",
+            );
+            errors.record(
+                &KafkaError::Global(RDKafkaErrorCode::AllBrokersDown),
+                "1/1 brokers are down",
+            );
+            Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
+        });
+        let error = result.unwrap_err();
+        assert_eq!(error.cause.as_deref(), Some("SSL handshake failed"));
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!(
+                "the Kafka client reported: SSL handshake failed; gave up after {calls} attempts, when the test limit of 3s passed."
+            )),
+            "{message}"
+        );
+        assert!(message.contains("`bootstrap.servers`"), "{message}");
+        assert!(calls >= 2, "only {calls} attempts");
+        assert!(begin.elapsed() < Duration::from_secs(30));
+    }
+
+    /// A configuration error does not get the hint for an unreachable broker.
+    #[test]
+    fn only_transient_errors_give_up() {
+        let errors = errors(&[]);
+        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
+        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+            Err(metadata_error(RDKafkaErrorCode::UnknownTopicOrPartition))
+        });
+        let error = result.unwrap_err();
+        assert!(error.gave_up.is_none());
+        assert!(!error.to_string().contains("gave up"), "{error}");
+    }
+
+    /// A call that starts after the deadline, because an earlier call of the
+    /// same start was slow, still gets time to reach a healthy broker.
+    #[test]
+    fn past_deadline_makes_one_attempt() {
+        let errors = errors(&[]);
+        let start = StartRetry::new(deadline(Duration::ZERO), &errors);
+        let mut timeouts = Vec::new();
+        let result: Result<(), _> = retry_while_starting("test call", &start, |timeout| {
+            timeouts.push(timeout);
+            Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
+        });
+        assert!(result.is_err());
+        assert_eq!(timeouts, [MIN_START_CALL_TIMEOUT]);
+    }
+
+    /// An authentication error that the error callback reports stops the
+    /// retries at once.
+    #[test]
+    fn authentication_error_is_not_retried() {
+        let errors = errors(&[("sasl.mechanism", "SCRAM-SHA-256")]);
+        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
+        let mut calls = 0;
+        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+            calls += 1;
+            errors.record(
+                &KafkaError::Global(RDKafkaErrorCode::Authentication),
+                "SASL authentication error",
+            );
+            Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
+        });
+        assert_eq!(
+            result.unwrap_err().cause.as_deref(),
+            Some("SASL authentication error")
+        );
+        assert_eq!(calls, 1);
+    }
+
+    /// With SASL/OAUTHBEARER, an authentication error can mean that the
+    /// identity provider was not reachable for a short time, so it is
+    /// retried.
+    #[test]
+    fn oauthbearer_authentication_error_is_retried() {
+        let errors = errors(&[("sasl.mechanism", "OAUTHBEARER")]);
+        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
+        let mut calls = 0;
+        let result = retry_while_starting("test call", &start, |_| {
+            calls += 1;
+            if calls == 1 {
+                errors.record(
+                    &KafkaError::Global(RDKafkaErrorCode::Authentication),
+                    "Failed to acquire SASL OAUTHBEARER token",
+                );
+                Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    /// A consumer's error event has only an error code, so the cause comes
+    /// from the `FAIL` line of the log callback when there is one.
+    #[test]
+    fn prefers_log_failure() {
+        let errors = errors(&[]);
+        let start = StartRetry::new(deadline(Duration::ZERO), &errors);
+        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+            errors.record(
+                &KafkaError::MessageConsumption(RDKafkaErrorCode::BrokerTransportFailure),
+                "Message consumption error: BrokerTransportFailure",
+            );
+            errors.record_log("FAIL", "SSL handshake failed");
+            errors.record_log("CONNECT", "Connecting to broker");
+            Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
+        });
+        assert_eq!(
+            result.unwrap_err().cause.as_deref(),
+            Some("SSL handshake failed")
+        );
+    }
+
+    /// An event from before the call is the cause if the call gets no newer
+    /// one, because librdkafka can suppress a repeated connection failure.
+    #[test]
+    fn earlier_event_is_fallback_cause() {
+        let errors = errors(&[]);
+        errors.record_log("FAIL", "old failure");
+        let start = StartRetry::new(deadline(Duration::ZERO), &errors);
+        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+            Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
+        });
+        assert_eq!(result.unwrap_err().cause.as_deref(), Some("old failure"));
+    }
+
+    /// A newer event replaces an event from before the call as the cause.
+    #[test]
+    fn newer_event_replaces_earlier_cause() {
+        let errors = errors(&[]);
+        errors.record_log("FAIL", "old failure");
+        let start = StartRetry::new(deadline(Duration::ZERO), &errors);
+        let result: Result<(), _> = retry_while_starting("test call", &start, |_| {
+            errors.record_log("FAIL", "new failure");
+            Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
+        });
+        assert_eq!(result.unwrap_err().cause.as_deref(), Some("new failure"));
+    }
+
+    /// An authentication error from before the call does not stop the retries,
+    /// because it can come from an earlier call that then succeeded.
+    #[test]
+    fn earlier_authentication_error_is_retried() {
+        let errors = errors(&[("sasl.mechanism", "SCRAM-SHA-256")]);
+        errors.record(
+            &KafkaError::Global(RDKafkaErrorCode::Authentication),
+            "old error",
+        );
+        let start = StartRetry::new(deadline(Duration::from_secs(60)), &errors);
+        let mut calls = 0;
+        let result = retry_while_starting("test call", &start, |_| {
+            calls += 1;
+            if calls == 1 {
+                Err(metadata_error(RDKafkaErrorCode::BrokerTransportFailure))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
     }
 }
