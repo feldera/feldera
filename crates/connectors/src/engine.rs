@@ -32,6 +32,7 @@ use feldera_types::config::{DevTweaks, PipelineConfig, PipelineIdentity, SyncCon
 use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::transaction::CommitProgressSummary;
 use tokio_util::sync::CancellationToken;
+use tracing::error;
 use uuid::Uuid;
 
 use crate::ControllerError;
@@ -91,6 +92,57 @@ pub struct CircuitParams {
     /// instead of binding the address itself.  Tests that run several hosts in one process use
     /// it, so that no other test can take the address between choosing and binding it.
     pub exchange_listener: Option<Arc<std::net::TcpListener>>,
+
+    /// Takes an error that stops the circuit while no call of the driver runs.
+    pub failure_reporter: FailureReporter,
+}
+
+/// Reports an error that stops the circuit while no call of the driver runs.
+///
+/// A driver returns its errors from the calls that the controller makes.  An engine that
+/// also works between those calls, for example one that writes the input of an open
+/// transaction to storage, has no call to return such an error from, and reports it here.
+/// The controller passes the error to the error callback of the pipeline, as it does with
+/// an error that a call of the driver returns.
+#[derive(Clone)]
+pub struct FailureReporter(Arc<dyn Fn(ControllerError) + Send + Sync>);
+
+impl FailureReporter {
+    /// Creates a reporter that passes each error to `report`.
+    ///
+    /// # Arguments
+    ///
+    /// * `report` - Takes each error.  The engine calls it on any of its threads, so it
+    ///   must not wait for the circuit.
+    ///
+    /// # Returns
+    ///
+    /// The reporter.
+    pub fn new(report: impl Fn(ControllerError) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(report))
+    }
+
+    /// Reports `error`.
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - The error that stopped the circuit.
+    pub fn report(&self, error: ControllerError) {
+        (self.0)(error)
+    }
+}
+
+/// The reporter of a circuit that no controller runs: it logs each error.
+impl Default for FailureReporter {
+    fn default() -> Self {
+        Self::new(|error| error!("{error}"))
+    }
+}
+
+impl Debug for FailureReporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FailureReporter")
+    }
 }
 
 /// What the circuit factory returns.

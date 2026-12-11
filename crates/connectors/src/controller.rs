@@ -31,9 +31,9 @@ use crate::controller::sync::{
 };
 use crate::engine::{
     CheckpointCommitter, CircuitDriver, CircuitFactory, CircuitParams, EngineCircuit,
-    EngineRuntime, Initiators, JournalMode, JsonProfileChunks, NextOutput, OpenStorageFn,
-    OpenTransaction, OutputBatch, OutputConnector, OutputSource, PipelineStorage, StepJournal,
-    TransactionCommitMetadata,
+    EngineRuntime, FailureReporter, Initiators, JournalMode, JsonProfileChunks, NextOutput,
+    OpenStorageFn, OpenTransaction, OutputBatch, OutputConnector, OutputSource, PipelineStorage,
+    StepJournal, TransactionCommitMetadata,
 };
 use crate::panic::N_PANICS;
 use crate::server::metrics::{HistogramDiv, LabelStack, MetricsFormatter, MetricsWriter, Value};
@@ -3548,6 +3548,14 @@ impl CircuitThread {
             None
         };
         let output_assignment = circuit_params.output_assignment.clone();
+        // An error that the engine reports between the calls of its driver goes where an
+        // error of such a call goes.
+        let error_cb: Arc<dyn Fn(Arc<ControllerError>, Option<String>) + Send + Sync> =
+            Arc::from(error_cb);
+        circuit_params.failure_reporter = FailureReporter::new({
+            let error_cb = error_cb.clone();
+            move |error| error_cb(Arc::new(error), None)
+        });
         let EngineCircuit {
             driver: mut circuit,
             runtime,
@@ -3806,7 +3814,7 @@ impl CircuitThread {
             layout,
             catalog,
             lir,
-            error_cb,
+            Box::new(move |error, tag| error_cb(error, tag)),
             processed_records,
             transaction_number,
             initial_start_time,
@@ -7590,6 +7598,9 @@ impl ControllerInit {
             exchange_uuid: Uuid::nil(),
             exchange_listener: None,
             spread_view_integrals: true,
+            // The circuit thread sets the reporter of the pipeline before it builds the
+            // circuit.
+            failure_reporter: FailureReporter::default(),
         })
     }
 

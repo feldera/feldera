@@ -20,8 +20,9 @@ use crate::{
     },
     engine::{
         CheckpointCommitter, CircuitDriver, CircuitFactory, EngineCircuit, EngineMetrics,
-        EngineRuntime, Initiators, JsonProfileChunks, NextOutput, OpenInput, OpenTransaction,
-        OutputBatch, OutputConnector, OutputSource, PipelineStorage, TransactionCommitMetadata,
+        EngineRuntime, FailureReporter, Initiators, JsonProfileChunks, NextOutput, OpenInput,
+        OpenTransaction, OutputBatch, OutputConnector, OutputSource, PipelineStorage,
+        TransactionCommitMetadata,
     },
     format::{LineSplitter, SpongeSplitter},
     preprocess::{DecryptionPreprocessorFactory, PassthroughPreprocessorFactory},
@@ -3465,6 +3466,53 @@ pub fn a_refused_commit_state_fails_the_pipeline(engine: &dyn PipelineTestEngine
         "a transaction committed although the driver refused its state: {recorded:?}"
     );
     let _ = controller.stop();
+}
+
+/// The configuration of a pipeline with no endpoints and no clock, which steps only at its
+/// start.
+fn idle_pipeline_config() -> PipelineConfig {
+    serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "clock_resolution_usecs": null,
+    }))
+    .unwrap()
+}
+
+/// An error that an engine reports between the calls of its driver reaches the error
+/// callback of the pipeline, with the tag of no endpoint.
+#[engine_test]
+pub fn an_error_that_the_engine_reports_reaches_the_error_callback(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let error_cb: ControllerErrorCallback = Box::new({
+        let errors = errors.clone();
+        move |error, tag| errors.lock().unwrap().push((error.to_string(), tag))
+    });
+    let reporter: Arc<Mutex<Option<FailureReporter>>> = Arc::default();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let reporting: CircuitFactory = Box::new({
+        let reporter = reporter.clone();
+        move |params| {
+            *reporter.lock().unwrap() = Some(params.failure_reporter.clone());
+            factory(params)
+        }
+    });
+    let controller = Controller::with_test_config(
+        reporting,
+        &engine.open_storage(),
+        &idle_pipeline_config(),
+        error_cb,
+    )
+    .unwrap();
+
+    let reporter = reporter.lock().unwrap().take().unwrap();
+    let error = || ControllerError::not_supported("the engine failed between two steps");
+    reporter.report(error());
+    assert_eq!(*errors.lock().unwrap(), [(error().to_string(), None)]);
+    controller.stop().unwrap();
 }
 
 /// A stop in the middle of a step ends the step without a commit: the stop

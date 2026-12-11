@@ -135,6 +135,8 @@ pub fn static_circuit_factory(circuit: StaticCircuitFactory) -> CircuitFactory {
             exchange_tls,
             exchange_uuid,
             exchange_listener,
+            // The static engine returns each of its errors from a call of the driver.
+            failure_reporter: _,
         } = params;
         let storage = storage.as_deref().map(|storage| {
             storage
