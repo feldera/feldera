@@ -4,6 +4,7 @@ import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinIndexOperator;
@@ -14,6 +15,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IPrimitive;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDistinctKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPJoinKernelOperator;
@@ -29,7 +31,10 @@ import java.util.HashMap;
 import java.util.Map;
 
 /** Replaces each operator with a group of {@link IPrimitive} operators.
- * In a recursive circuit the primitives run on the clock of the nested circuit. */
+ * In a recursive circuit the primitives run on the clock of the nested circuit.
+ *
+ * <p>The diagrams show the group of each operator.  {@code before} and {@code after} are the
+ * integral before and after the step, and a dotted line joins the two halves of an integral. */
 public class LowerToPrimitives extends CircuitCloneVisitor {
     /** Maps a region tag to the number of regions created with that tag */
     final Map<String, Integer> regionCount = new HashMap<>();
@@ -74,7 +79,22 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
     }
 
     /** The chain aggregate keeps the integral of its output on a back-edge:
-     * the kernel reads the changes of the input and the output before the step. */
+     * the kernel reads the changes of the input and the output before the step.
+     * <pre>{@code
+     *                                                 input
+     *                                                   |
+     *                                                   v
+     *                                            [ Accumulator ]
+     *                                                   | 1: changes
+     *                                                   v
+     * .....> [ IntegralOutput ] --before--> [ ChainAggregateKernel ] --> output
+     * :                                                 |
+     * :                                                 v
+     * :                                          [ Accumulator ]
+     * :                                                 | 0: spine
+     * :                                                 v
+     * :........................................ [ IntegralInput ]
+     * }</pre> */
     @Override
     public void postorder(DBSPChainAggregateOperator operator) {
         OutputPort input = this.mapped(operator.input());
@@ -122,12 +142,60 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         return after;
     }
 
+    /** The incremental distinct: an accumulator and the two halves of the integral of the
+     * input, and a kernel that reads the changes of the input and the input before the step.
+     * <pre>{@code
+     *                  input
+     *                    |
+     *                    v
+     *             [ Accumulator ]
+     *     0: spine  |         | 1: changes
+     *               v         |
+     *       [ IntegralInput ] |
+     *               :         |
+     *               v         |
+     *      [ IntegralOutput ] |
+     *       before  |         |
+     *               v         v
+     *           [ DistinctKernel ] --> output
+     * }</pre> */
+    @Override
+    public void postorder(DBSPDistinctOperator operator) {
+        OutputPort input = this.mapped(operator.input());
+        // The distinct is IIncremental, so its input is a stream of changes
+        Utilities.enforce(input.kind() == StreamKind.DELTA,
+                () -> "Distinct " + operator + " reads " + input.kind());
+        CalciteRelNode node = operator.getRelNode();
+        RegionAnnotation region = this.newRegion(operator);
+        var changes = this.inheritAnnotations(operator, region, new DBSPAccumulatorOperator(node, input),
+                extend(streamId(input), ".accumulator"));
+        this.addOperator(changes);
+        // dbsp names the integral of the input after the input stream
+        var integral = this.addIntegral(
+                operator, region, changes.getOutput(0), extend(streamId(input), ".shard_accintegral"));
+        // The output of the distinct keeps the id of the distinct
+        var kernel = this.inheritAnnotations(operator, region,
+                new DBSPDistinctKernelOperator(node, changes.getOutput(1), integral.output.outputPort()),
+                streamId(operator.outputPort()));
+        this.map(operator.outputPort(), kernel.outputPort(), true);
+    }
+
     /** The incremental join of two streams of changes: the changes of L join R are
      * dL join R + L' join dR, where R holds the changes of the step and L' does not.  Each side
      * has an accumulator, whose output 1 is a snapshot of the changes of the step, and the two
      * halves of the integral of that accumulator.  Kernel {@code dl-r} joins the changes of the
      * left side with the right side after the step; kernel {@code l-dr} joins the left side
      * before the step with the changes of the right side.
+     * <pre>{@code
+     * left --> [ Accumulator ] --1: changes---> [ JoinKernel dl-r ] <----after----- [ IntegralInput ]
+     *                 |                                  |                                  ^
+     *                 | 0: spine                         v                                  | 0: spine
+     *                 v                               [ Sum ] --> output                    |
+     *         [ IntegralInput ]                          ^                                  |
+     *                 :                                  |                                  |
+     *                 v                                  |                                  |
+     *        [ IntegralOutput ] ----before----> [ JoinKernel l-dr ] <--1: changes--- [ Accumulator ] <-- right
+     * }</pre>
      *
      * @param function The function of the kernels: the key, the left value, and the right value
      *                 to the output. */

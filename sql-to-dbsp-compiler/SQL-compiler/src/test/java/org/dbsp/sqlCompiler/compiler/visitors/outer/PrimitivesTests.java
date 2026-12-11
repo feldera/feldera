@@ -10,6 +10,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
@@ -22,6 +23,7 @@ import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayOutputOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDistinctKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPJoinKernelOperator;
@@ -302,6 +304,60 @@ public class PrimitivesTests extends SqlIoTest {
                 () -> new ValidateStreamKinds(compiler).apply(joinKernelCircuit(false, true)));
     }
 
+    /** A distinct kernel over the changes of table T and the integral of T before the step.
+     * If 'swapped', the integral is input 0 and the changes are input 1. */
+    static DBSPCircuit distinctKernelCircuit(boolean swapped) {
+        DBSPCircuit circuit = new DBSPCircuit(new ProgramMetadata(), true);
+        var source = source(StreamKind.DELTA);
+        circuit.addOperator(source);
+        var accumulator = new DBSPAccumulatorOperator(CalciteEmptyRel.INSTANCE, source.outputPort());
+        circuit.addOperator(accumulator);
+        var before = new DBSPIntegralOutputOperator(CalciteEmptyRel.INSTANCE, ZSET);
+        circuit.addOperator(before);
+        circuit.addOperator(new DBSPIntegralInputOperator(CalciteEmptyRel.INSTANCE, accumulator.getOutput(0), before));
+        OutputPort changes = accumulator.getOutput(1);
+        circuit.addOperator(new DBSPDistinctKernelOperator(CalciteEmptyRel.INSTANCE,
+                swapped ? before.outputPort() : changes, swapped ? changes : before.outputPort()));
+        return circuit;
+    }
+
+    @Test
+    public void distinctKernelReadsChangesThenIntegral() {
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        new ValidateStreamKinds(compiler).apply(distinctKernelCircuit(false));
+        Assert.assertThrows(InternalCompilerError.class,
+                () -> new ValidateStreamKinds(compiler).apply(distinctKernelCircuit(true)));
+    }
+
+    /** A distinct and a join of table T, indexed by its column, with itself: the lowering gives
+     * each of the three inputs an accumulator and an integral of the same stream, and CSE keeps
+     * one accumulator and one integral. */
+    @Test
+    public void distinctAndJoinShareIntegral() {
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPCircuit circuit = new DBSPCircuit(new ProgramMetadata(), true);
+        var indexed = indexedChanges(circuit);
+        DBSPTypeIndexedZSet type = indexed.getOutputIndexedZSetType();
+        circuit.addOperator(new DBSPDistinctOperator(CalciteEmptyRel.INSTANCE, indexed.outputPort()));
+        var key = new DBSPVariablePath(type.keyType.ref());
+        var left = new DBSPVariablePath(type.elementType.ref());
+        var right = new DBSPVariablePath(type.elementType.ref());
+        DBSPClosureExpression function = new DBSPTupleExpression(left.deref().field(0)).closure(key, left, right);
+        circuit.addOperator(new DBSPJoinOperator(CalciteEmptyRel.INSTANCE, ZSET, function,
+                indexed.outputPort(), indexed.outputPort(), false));
+        DBSPCircuit lowered = new LowerToPrimitives(compiler).apply(circuit);
+        Assert.assertEquals(3, all(lowered, DBSPAccumulatorOperator.class).size());
+        DBSPCircuit shared = new CSE(compiler).apply(lowered);
+        new ValidateStreamKinds(compiler).apply(shared);
+        DBSPAccumulatorOperator accumulator = single(shared, DBSPAccumulatorOperator.class);
+        DBSPIntegralInputOperator integral = single(shared, DBSPIntegralInputOperator.class);
+        Assert.assertSame(integral.output, single(shared, DBSPIntegralOutputOperator.class));
+        DBSPDistinctKernelOperator distinct = single(shared, DBSPDistinctKernelOperator.class);
+        Assert.assertEquals(accumulator.getOutput(1), distinct.left());
+        Assert.assertEquals(integral.output.outputPort(), distinct.right());
+        Assert.assertEquals(2, all(shared, DBSPJoinKernelOperator.class).size());
+    }
+
     /** An accumulator and the two halves of an integral without consumers are dead. */
     @Test
     public void deadCodeRemovesUnusedPrimitives() {
@@ -556,6 +612,26 @@ public class PrimitivesTests extends SqlIoTest {
                         || input.node() == integral || input.node() == integral.output);
     }
 
+    /** A DISTINCT becomes an accumulator and the two halves of the integral of its input, and a
+     * kernel that reads the changes of the input and the input before the step. */
+    @Test
+    public void distinctBecomesKernel() {
+        DBSPCircuit circuit = this.gen2Circuit("""
+                CREATE TABLE t(x INT);
+                CREATE VIEW v AS SELECT DISTINCT x FROM t;""");
+        Assert.assertTrue(all(circuit, DBSPDistinctOperator.class).isEmpty());
+        DBSPDistinctKernelOperator kernel = single(circuit, DBSPDistinctKernelOperator.class);
+        DBSPAccumulatorOperator accumulator = single(circuit, DBSPAccumulatorOperator.class);
+        DBSPIntegralInputOperator integral = single(circuit, DBSPIntegralInputOperator.class);
+        Assert.assertEquals(accumulator.getOutput(1), kernel.left());
+        Assert.assertEquals(integral.output.outputPort(), kernel.right());
+        Assert.assertEquals(accumulator.getOutput(0), integral.input());
+        // As in dbsp, the integral is named after the input of the distinct
+        String input = hash(accumulator.inputs.get(0).node());
+        Assert.assertEquals(input + ".shard_accintegral", hash(integral));
+        Assert.assertEquals(input + ".shard_accintegral", hash(integral.output));
+    }
+
     /** NOW() is a chain aggregate; a join reads its output. */
     static final String ISSUE_8088 = """
                 CREATE TABLE t(k INT, d DATE);
@@ -657,12 +733,14 @@ public class PrimitivesTests extends SqlIoTest {
     }
 
     /** The lowering keeps every persistent id of the circuit: as in dbsp, the sum of a join and
-     * the kernel of a chain aggregate have the id of the operator that they replace. */
+     * the kernels of a chain aggregate and of a distinct have the id of the operator that they
+     * replace. */
     @Test
     public void loweringKeepsPersistentIds() {
         DBSPCompiler compiler = this.gen2Compiler(JOINS + """
                 CREATE TABLE t(k INT, v INT) WITH ('append_only' = 'true');
-                CREATE VIEW mn AS SELECT k, MIN(v) FROM t GROUP BY k;""");
+                CREATE VIEW mn AS SELECT k, MIN(v) FROM t GROUP BY k;
+                CREATE VIEW d AS SELECT DISTINCT v FROM t;""");
         DBSPCircuit circuit = finalCircuit(compiler);
         Set<String> beforeLowering = persistentIds(circuit);
         Set<String> afterLowering = persistentIds(new Gen2Lowering(compiler).apply(circuit));
@@ -732,9 +810,10 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertTrue(both.containsAll(acOnly));
     }
 
-    /** The join of a recursive view becomes primitives inside the nested circuit. */
+    /** The join and the distinct of a recursive view become primitives inside the nested
+     * circuit: each of the three inputs has an accumulator and the two halves of an integral. */
     @Test
-    public void lowerJoinInRecursiveCircuit() {
+    public void lowerInRecursiveCircuit() {
         DBSPCircuit circuit = this.gen2Circuit("""
                 CREATE TABLE edges(src INT, dst INT);
                 DECLARE RECURSIVE VIEW reach(src INT, dst INT);
@@ -744,10 +823,12 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertEquals(1, nested.size());
         List<DBSPOperator> inside = Linq.list(nested.get(0).getAllOperators());
         Assert.assertTrue(Linq.where(inside, o -> o.is(DBSPJoinBaseOperator.class)).isEmpty());
+        Assert.assertTrue(Linq.where(inside, o -> o.is(DBSPDistinctOperator.class)).isEmpty());
         Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPJoinKernelOperator.class)).size());
-        Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPAccumulatorOperator.class)).size());
-        Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPIntegralInputOperator.class)).size());
-        Assert.assertEquals(2, Linq.where(inside, o -> o.is(DBSPIntegralOutputOperator.class)).size());
+        Assert.assertEquals(1, Linq.where(inside, o -> o.is(DBSPDistinctKernelOperator.class)).size());
+        Assert.assertEquals(3, Linq.where(inside, o -> o.is(DBSPAccumulatorOperator.class)).size());
+        Assert.assertEquals(3, Linq.where(inside, o -> o.is(DBSPIntegralInputOperator.class)).size());
+        Assert.assertEquals(3, Linq.where(inside, o -> o.is(DBSPIntegralOutputOperator.class)).size());
     }
 
     /** Dead-code elimination keeps the input half of the output integral of a chain aggregate,
