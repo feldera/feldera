@@ -2,7 +2,7 @@
 
 The tests in ``test_checkpoint_sync_e2e.py`` drive real pipelines through
 pushes, garbage collection, restores and failures. This module gives them
-three oracles, so that a test states a scenario and the harness checks it:
+four oracles, so that a test states a scenario and the harness checks it:
 
 * :class:`Ledger` models the input of the test program. After every round of
   input and after every restore, the views of the pipeline must equal the
@@ -12,6 +12,8 @@ three oracles, so that a test states a scenario and the harness checks it:
   may be left that no checkpoint refers to.
 * :class:`SyncPipeline` runs the steps of a scenario, keeps the list of the
   checkpoints it pushed, and audits the bucket after every push.
+* :func:`download_limit_problems` holds the resources that a pipeline gave
+  rclone for a download to the memory limit of the pipeline's hosts.
 
 The bucket layout that the audit knows is the layout the ``sync-checkpoint``
 crate writes::
@@ -74,7 +76,7 @@ import requests
 
 from feldera import Pipeline, PipelineBuilder
 from feldera.enums import FaultToleranceModel, PipelineStatus
-from feldera.runtime_config import RuntimeConfig, Storage
+from feldera.runtime_config import Resources, RuntimeConfig, Storage
 from feldera.testutils import (
     FELDERA_TEST_NUM_HOSTS,
     FELDERA_TEST_NUM_WORKERS,
@@ -157,6 +159,17 @@ FLAGS_NO_TRANSFER = ["--max-transfer", "1B"]
 
 # What a pipeline logs after every pull that it completes.
 _PULLED = "checkpoint pulled successfully"
+# What a host logs before a download that `optimize_download_resources` sizes:
+# the numbers of rclone transfers and checkers, and the limit of rclone's
+# buffer memory in MiB.
+_DOWNLOAD_LIMITS = re.compile(
+    r"downloading checkpoint with transfers=(\d+), checkers=(\d+),"
+    r" max_buffer_memory=(\d+)M\b"
+)
+# What a host of a multihost pipeline starts every line of its log with: the
+# name of the pipeline and the ordinal of the host. A pipeline with one host
+# starts its lines with the name alone.
+_LOG_HOST = re.compile(r"\[\S+ host=(\d+)\]")
 # A line number past the end of any log.
 _PAST_THE_END = 2**63 - 1
 # The log lines that say most about a failed test: warnings, errors, panics,
@@ -795,6 +808,140 @@ def covering_checkpoint(checkpoints: list, processed: int):
     return max((c for c in covering if c.steps == steps), key=lambda c: str(c.uuid))
 
 
+MB = 1000 * 1000
+MIB = 1024 * 1024
+
+# How a download that `optimize_download_resources` sizes counts its
+# transfers: one for each `BUFFER_PER_TRANSFER_MIB` of its buffer limit, and
+# no fewer than `MIN_DOWNLOAD_TRANSFERS` or more than `MAX_DOWNLOAD_TRANSFERS`.
+BUFFER_PER_TRANSFER_MIB = 32
+MIN_DOWNLOAD_TRANSFERS = 4
+MAX_DOWNLOAD_TRANSFERS = 64
+
+
+@dataclass(frozen=True)
+class DownloadLimits:
+    """The resources that a host gave rclone for a checkpoint download, as
+    the host logged them."""
+
+    # The ordinal of the host; 0 in a pipeline with one host.
+    host: int
+    # The values of `--transfers` and of `--checkers`.
+    transfers: int
+    checkers: int
+    # The value of `--max-buffer-memory`, in MiB.
+    buffer_mib: int
+
+
+@dataclass(frozen=True)
+class HostLimits:
+    """The limits that the platform enforces on a host of a pipeline."""
+
+    # The CPU limit, in cores; None if the host has no CPU limit.
+    cpu_cores: Optional[float]
+    # The memory limit, in MB, rounded down; None if the host has no memory
+    # limit.
+    memory_mb: Optional[int]
+
+
+def download_limit_problems(download: DownloadLimits, host: HostLimits) -> list[str]:
+    """Checks the limits of a download that `optimize_download_resources`
+    sized against the limits of the host that ran it.
+
+    The buffers of such a download may take half of the memory that the
+    host has left, so their limit is at most half of the memory limit of
+    the host. Above half, the download was sized from more memory than the
+    host may use, and can make the kernel kill the pipeline.
+
+    The check sets no lower bound on the buffer limit. The limit is as small
+    as the memory that was free at the time, in the host and on the machine
+    that runs the host, and the platform reports neither: a lower bound
+    would fail a correct download on a machine that is short of memory.
+
+    The download runs one transfer for each `BUFFER_PER_TRANSFER_MIB` of its
+    buffer limit, within fixed bounds, and as many checkers. Memory is what
+    a transfer uses up; a transfer waits for the network and the disk, so
+    the CPU limit of the host does not change the number.
+
+    :param download: the limits that the host gave rclone.
+    :param host: the limits of the host; without a memory limit, the check
+        holds the buffer limit to nothing.
+    :return: one message for each rule that the download breaks.
+    """
+    problems = []
+    if download.checkers != download.transfers:
+        problems.append(
+            f"{download.checkers} checkers differ from {download.transfers} transfers"
+        )
+    expected = min(
+        max(download.buffer_mib // BUFFER_PER_TRANSFER_MIB, MIN_DOWNLOAD_TRANSFERS),
+        MAX_DOWNLOAD_TRANSFERS,
+    )
+    if download.transfers != expected:
+        problems.append(
+            f"{download.transfers} transfers, expected {expected} with a buffer"
+            f" limit of {download.buffer_mib} MiB"
+        )
+    if host.memory_mb is not None:
+        buffer_bytes = download.buffer_mib * MIB
+        # The memory limit is rounded down to a megabyte.
+        if buffer_bytes > (host.memory_mb + 1) * MB // 2:
+            problems.append(
+                f"a buffer limit of {download.buffer_mib} MiB is more than half of"
+                f" the memory limit of {host.memory_mb} MB"
+            )
+    return problems
+
+
+def logged_downloads(lines: Iterable[str]) -> list[DownloadLimits]:
+    """Finds the checkpoint downloads in the log of a pipeline.
+
+    A host logs the limits of a download that `optimize_download_resources`
+    sizes before it starts the download. The log of a multihost pipeline
+    mixes the lines of its hosts; each line starts with the ordinal of the
+    host that wrote it.
+
+    :param lines: lines of the log, oldest first.
+    :return: the limits of each download, oldest first, with the host that
+        logged them. The host is 0 for a line that names no host, which is
+        how a pipeline with one host logs.
+    """
+    downloads = []
+    for line in lines:
+        limits = _DOWNLOAD_LIMITS.search(line)
+        if limits is None:
+            continue
+        # The host is named at the start of the line, before the message.
+        host = _LOG_HOST.search(line, 0, limits.start())
+        transfers, checkers, buffer_mib = map(int, limits.groups())
+        downloads.append(
+            DownloadLimits(
+                host=int(host.group(1)) if host else 0,
+                transfers=transfers,
+                checkers=checkers,
+                buffer_mib=buffer_mib,
+            )
+        )
+    return downloads
+
+
+def hosts_without_download(
+    downloads: Iterable[DownloadLimits], hosts: int
+) -> list[int]:
+    """Finds the hosts of a pipeline that logged no download.
+
+    The number of downloads does not answer this: a host logs one download
+    for each pull, and a host that retries a pull logs several.
+
+    :param downloads: the downloads that the pipeline logged.
+    :param hosts: the number of hosts of the pipeline.
+    :return: the ordinals of the hosts that logged none of the downloads, in
+        ascending order.
+    """
+    logged = {download.host for download in downloads}
+    return sorted(set(range(hosts)) - logged)
+
+
 def _redact(text: str) -> str:
     """Hides the secret key of the object store in text that the harness
     logs or prints.
@@ -859,6 +1006,11 @@ class SyncOptions:
     gc_pass_new_files: Optional[int] = None
     gc_files_per_delete: Optional[int] = None
     gc_time_budget: Optional[str] = None
+    # The limits of each host of the pipeline (`resources.cpu_cores_max` and
+    # `resources.memory_max`, such as "2G"); None sets no limit. A platform
+    # that starts pipelines as local processes enforces neither.
+    cpu_cores_max: Optional[int] = None
+    memory_max: Optional[str] = None
 
 
 class SyncPipeline:
@@ -965,12 +1117,18 @@ class SyncPipeline:
             env["LLVM_PROFILE_FILE"] = (
                 f"{coverage_dir}/{self.coverage_label}/p-%p%c.profraw"
             )
+        resources = None
+        if o.cpu_cores_max is not None or o.memory_max is not None:
+            resources = Resources(
+                cpu_cores_max=o.cpu_cores_max, memory_max=o.memory_max
+            )
         return RuntimeConfig(
             workers=FELDERA_TEST_NUM_WORKERS,
             hosts=FELDERA_TEST_NUM_HOSTS,
             fault_tolerance_model=FaultToleranceModel.AtLeastOnce,
             storage=Storage(config=storage),
             checkpoint_interval=o.checkpoint_interval,
+            resources=resources,
             env=env,
         )
 
@@ -1122,6 +1280,72 @@ class SyncPipeline:
                 f"{self.role}: no checkpoint pull in {timeout_s}s; the log ends"
                 f" with:\n  {tail}"
             ) from None
+
+    def downloads(self, timeout_s: float = STATE_TIMEOUT_S) -> list[DownloadLimits]:
+        """Returns the limits of the checkpoint downloads that the pipeline
+        logged in this scenario, oldest first.
+
+        Each host logs the limits before a download that
+        `optimize_download_resources` sizes. The platform gets the log of a
+        host some time after the host wrote it, so this waits until the log
+        holds a download of every host (see `hosts_without_download`).
+
+        :param timeout_s: how long to wait for the downloads.
+        :return: the limits of at least one download of each host, each with
+            the host that logged them.
+        """
+        hosts = max(FELDERA_TEST_NUM_HOSTS, 1)
+        found: list[DownloadLimits] = []
+
+        def every_host_logged() -> bool:
+            nonlocal found
+            lines, _ = self._log_after(self._log_start)
+            found = logged_downloads(lines)
+            return not hosts_without_download(found, hosts)
+
+        try:
+            wait_for_condition(
+                "every host logs the limits of its download",
+                every_host_logged,
+                timeout_s,
+                1.0,
+            )
+        except TimeoutError:
+            raise AssertionError(
+                f"{self.role}: after {timeout_s}s the log holds no download of"
+                f" hosts {hosts_without_download(found, hosts)} of {hosts}; it"
+                f" holds {found}"
+            ) from None
+        self._log(f"downloads: {found}")
+        return found
+
+    def host_limits(self) -> Optional[HostLimits]:
+        """Returns the CPU and memory limits that the platform enforces on
+        the hosts of the pipeline, which must be running.
+
+        :return: the limits, which are the same for every host; None if the
+            platform does not report what it enforces, as is the case when
+            it starts pipelines as local processes.
+        """
+        status = self.pipeline.deployment().get("status")
+        if status is None:
+            return None
+        limits = set()
+        for host in status["hosts"]:
+            compute = host["compute"]
+            # What the node reports for the host and, until it reports, what
+            # the platform asked the node for.
+            resources = compute.get("current") or compute.get("desired")
+            assert resources is not None, (
+                f"{self.role}: the platform reports no resources of host"
+                f" {host['ordinal']}: {compute}"
+            )
+            limits.add(
+                HostLimits(resources["cpu_cores_max"], resources["memory_mb_max"])
+            )
+        assert len(limits) == 1, f"{self.role}: the hosts differ in limits: {limits}"
+        self._log(f"host limits: {limits}")
+        return limits.pop()
 
     def expect_start_error(self, pattern: str, standby: bool = False, **options) -> str:
         """Starts the pipeline and requires the start to fail.

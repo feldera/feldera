@@ -17454,7 +17454,7 @@
           },
           "optimize_download_resources": {
             "type": "boolean",
-            "description": "When true, checkpoint downloads use the maximum resources available on\nthe host: `transfers` and `checkers` are scaled to the number of CPUs,\nand the download buffer is allowed to grow up to most of the available\nmemory. This maximizes download throughput at the cost of higher CPU and\nmemory usage during a pull.\n\nWhen false, downloads use the values configured via `transfers`,\n`checkers`, and the rclone defaults instead.\n\nDefault: true",
+            "description": "When true, a checkpoint download is sized to the memory that is free\nfor the pipeline, to download faster at the cost of more memory\nduring a pull. The free memory is what is left of the memory limit of\nthe pipeline's container or, without such a limit, the available\nmemory of the host. The download buffers may take up to half of it,\nand the download runs one transfer and one checker for each 32 MiB of\nthat half, at least 4 and at most 64 of each. The configured\n`transfers` and `checkers` do not apply.\n\nWhen false, downloads use the values configured via `transfers`,\n`checkers`, and the rclone defaults instead.\n\nDefault: true",
             "default": true
           },
           "provider": {

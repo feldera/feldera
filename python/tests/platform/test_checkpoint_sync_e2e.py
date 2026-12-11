@@ -36,9 +36,14 @@ from .checkpoint_sync_harness import (
     NO_AUTOMATIC_CHECKPOINTS,
     OWNER_FILE,
     Checkpoint,
+    DownloadLimits,
+    HostLimits,
     Scenario,
     covering_checkpoint,
+    download_limit_problems,
     golden_bucket,
+    hosts_without_download,
+    logged_downloads,
     surely_older_at,
 )
 
@@ -576,6 +581,177 @@ def test_restore_without_a_checkpoint(scenario, golden, start_from, strict):
     # A pipeline that started from nothing works: it takes input.
     reader.load()
     reader.round()
+
+
+# ---------------------------------------------------------------------------
+# Resources of a download
+# ---------------------------------------------------------------------------
+
+# The limits of each host in `test_download_fits_the_limits_of_the_host`. A
+# node that runs pipelines has many times this memory, so a download that is
+# sized from the node breaks the memory limit. The CPU limit is far below the
+# number of transfers that this memory allows: a download that counts its
+# transfers in CPUs runs too few.
+HOST_CPU_CORES = 2
+HOST_MEMORY = "2G"
+
+
+def test_download_limit_problems():
+    """The check of a download's limits accepts what a host with limits
+    gets, and names each way in which a download can break the limits."""
+
+    def problems(transfers, checkers, buffer_mib, cpu_cores=2.0, memory_mb=2000):
+        return download_limit_problems(
+            DownloadLimits(0, transfers, checkers, buffer_mib),
+            HostLimits(cpu_cores, memory_mb),
+        )
+
+    # A limit of 2 GB is 1,907 MiB. The buffers get half of the memory that
+    # is free, and at most half of the limit: 953 MiB. Each 32 MiB of the
+    # buffers run one transfer.
+    assert problems(28, 28, 900) == []
+    assert problems(29, 29, 953) == []
+    # A host or a node with little memory free gets a small limit, down to
+    # the smallest value that the sync uses.
+    assert problems(14, 14, 476) == []
+    assert problems(4, 4, 64) == []
+
+    # A download sized from a node with 64 GB of memory. Its transfers are
+    # those of that much memory, or of the 96 CPUs of the node.
+    (memory,) = problems(64, 64, 57_600)
+    assert "more than half" in memory
+    assert len(problems(96, 96, 57_600)) == 2
+
+    # Just above half of the limit.
+    assert "more than half" in problems(29, 29, 955)[0]
+
+    # Transfers that do not follow the buffer limit: the number that a
+    # download ran before it counted its transfers in memory, one for each
+    # CPU, a number rounded up, one below the smallest, and one above the
+    # largest.
+    assert "20 transfers, expected 28" in problems(20, 20, 900)[0]
+    assert "2 transfers, expected 28" in problems(2, 2, 900)[0]
+    assert "29 transfers, expected 28" in problems(29, 29, 900)[0]
+    assert "3 transfers, expected 4" in problems(3, 3, 100, memory_mb=250)[0]
+    assert problems(4, 4, 100, memory_mb=250) == []
+    assert "118 transfers, expected 64" in problems(118, 118, 3800, memory_mb=8000)[0]
+    assert problems(64, 64, 3800, memory_mb=8000) == []
+
+    assert "checkers differ" in problems(28, 8, 900)[0]
+
+    # The CPU limit of the host does not change the number of transfers.
+    assert problems(28, 28, 900, cpu_cores=0.5) == []
+    assert problems(28, 28, 900, cpu_cores=64.0) == []
+    assert problems(28, 28, 900, cpu_cores=None) == []
+
+    # Without a memory limit, there is nothing to hold the buffer limit to,
+    # but the transfers still follow it.
+    assert problems(64, 64, 57_600, memory_mb=None) == []
+    assert "expected 64" in problems(96, 96, 57_600, memory_mb=None)[0]
+
+
+def test_logged_downloads():
+    """The downloads of a log come with the host that logged each, and a
+    host that logged none is missed however many the others logged."""
+
+    def line(label, transfers, buffer_mib):
+        # A pipeline colors the fields of a line and, on a terminal, the
+        # label.
+        return (
+            f"{label} \x1b[2m2026-12-12T01:35:20.631568Z\x1b[0m \x1b[32m INFO\x1b[0m"
+            " \x1b[1mpull_checkpoint\x1b[0m\x1b[1m{\x1b[0m standby=false\x1b[1m}\x1b[0m"
+            "\x1b[2m:\x1b[0m \x1b[2msync_checkpoint::rclone\x1b[0m\x1b[2m:\x1b[0m "
+            f" downloading checkpoint with transfers={transfers},"
+            f" checkers={transfers}, max_buffer_memory={buffer_mib}M"
+        )
+
+    def download(host, transfers, buffer_mib):
+        return DownloadLimits(host, transfers, transfers, buffer_mib)
+
+    # A pipeline with one host names no host.
+    solo = logged_downloads(
+        [
+            "[sync_gw8_0] 2026-12-12T01:35:20.1Z  INFO dbsp_connectors::server: "
+            " Pipeline initialization complete",
+            line("[sync_gw8_0]", 30, 962),
+            line("\x1b[36m[sync_gw8_0]\x1b[0m", 30, 961),
+        ]
+    )
+    assert solo == [download(0, 30, 962), download(0, 30, 961)]
+    assert hosts_without_download(solo, 1) == []
+
+    # The hosts of a multihost pipeline share a log, with the manager and
+    # with the other lines of the hosts.
+    multihost = logged_downloads(
+        [
+            line("[sync_gw9_0 host=1]", 29, 956),
+            "[manager] 2026-12-12T01:33:23.5Z  INFO pipeline_manager::runner: "
+            " Runtime transition: initializing -> running",
+            "[sync_gw9_0 host=0] 2026-12-12T01:33:21.2Z  INFO"
+            " dbsp_connectors::server:  coordination checkpoint pull: done",
+            line("\x1b[36m[sync_gw9_0 host=0]\x1b[0m", 30, 963),
+            line("[sync_gw9_0 host=12]", 4, 64),
+        ]
+    )
+    assert multihost == [
+        download(1, 29, 956),
+        download(0, 30, 963),
+        download(12, 4, 64),
+    ]
+    assert hosts_without_download(multihost, 2) == []
+    assert hosts_without_download(multihost, 3) == [2]
+
+    # A host that retries a pull logs two downloads; the host that has yet
+    # to log one is still missing.
+    retried = logged_downloads(
+        [line("[sync_gw9_0 host=1]", 29, 956), line("[sync_gw9_0 host=1]", 29, 950)]
+    )
+    assert [d.host for d in retried] == [1, 1]
+    assert hosts_without_download(retried, 2) == [0]
+    assert hosts_without_download(retried, 3) == [0, 2]
+
+    assert logged_downloads([]) == []
+    assert hosts_without_download([], 2) == [0, 1]
+
+
+@enterprise_only
+def test_download_fits_the_limits_of_the_host(scenario, golden):
+    """A restore sizes its download from the memory limit of the pipeline's
+    hosts, not from the machines that the hosts run on.
+
+    `optimize_download_resources`, which is on by default, gives a download
+    the memory that is free, and as many transfers as that memory has room
+    for. On Kubernetes a host is a pod with limits of its own, on a node with
+    many times its memory. A download that takes the memory of the node for
+    its own lets the buffers of rclone grow past the limit of the pod, and
+    the kernel can then kill the pipeline in the middle of the restore.
+
+    Only the platform knows the limits that it enforces
+    (`SyncPipeline.host_limits`). A platform that starts pipelines as local
+    processes enforces none; there the test checks the restore and is then
+    skipped.
+    """
+    reader = scenario.pipeline("reader", bucket=golden.bucket)
+    reader.start(
+        start_from="latest",
+        strict=True,
+        cpu_cores_max=HOST_CPU_CORES,
+        memory_max=HOST_MEMORY,
+    )
+    reader.restored(golden.latest)
+    downloads = reader.downloads()
+
+    limits = reader.host_limits()
+    if limits is None:
+        pytest.skip("the platform does not report the limits of a pipeline's hosts")
+    # The platform may raise a limit to a minimum of its own, but it sets both.
+    assert limits.cpu_cores is not None and limits.memory_mb is not None, limits
+    problems = [
+        f"host {download.host}: {problem}"
+        for download in downloads
+        for problem in download_limit_problems(download, limits)
+    ]
+    assert not problems, f"with {limits}: " + "; ".join(problems)
 
 
 # ---------------------------------------------------------------------------
