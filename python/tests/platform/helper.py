@@ -49,6 +49,9 @@ VOLUME_ATTRIBUTES_CLASS = os.environ.get("FELDERA_TEST_VOLUME_ATTRIBUTES_CLASS")
 # Pipeline create (POST /pipelines) and replace or update (PUT/PATCH /pipelines/<name>).
 _PIPELINE_WRITE_PATH = re.compile(rf"^{API_PREFIX}/pipelines(/[^/?]+)?/?(\?.*)?$")
 
+# How long `http_request` retries a 503 `PipelineInteractionConnectFailed`.
+CONNECT_FAILED_RETRY_S = 30.0
+
 logger = logging.getLogger(__name__)
 
 
@@ -98,7 +101,12 @@ def _with_pinned_runtime_version(method: str, path: str, body: Any) -> Any:
 
 def http_request(method: str, path: str, **kwargs) -> requests.Response:
     """
-    Low-level request wrapper (no retries). Raises only on network errors.
+    Low-level request wrapper. Raises only on network errors.
+
+    The only retry is on a 503 `PipelineInteractionConnectFailed`, for up to
+    `CONNECT_FAILED_RETRY_S`. The manager never reached the pipeline, so the
+    request was not applied and resending it is safe, even for ingress. Any
+    other response, including other 503s, is returned as is.
 
     Args:
         method: HTTP method (GET, POST, etc.)
@@ -129,10 +137,30 @@ def http_request(method: str, path: str, **kwargs) -> requests.Response:
     # Provide a default timeout to avoid hanging tests.
     timeout = kwargs.pop("timeout", 30)
     kwargs["verify"] = FELDERA_REQUESTS_VERIFY
-    resp = requests.request(
-        method.upper(), url, headers=headers, timeout=timeout, **kwargs
+    deadline = time.monotonic() + CONNECT_FAILED_RETRY_S
+    while True:
+        resp = requests.request(
+            method.upper(), url, headers=headers, timeout=timeout, **kwargs
+        )
+        if not _is_connect_failed(resp) or time.monotonic() >= deadline:
+            return resp
+        logger.warning("%s %s: %s; retrying", method.upper(), path, resp.text)
+        resp.close()
+        time.sleep(0.5)
+
+
+def _is_connect_failed(resp: requests.Response) -> bool:
+    """True if the manager could not connect to the pipeline."""
+    if resp.status_code != HTTPStatus.SERVICE_UNAVAILABLE:
+        return False
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    return (
+        isinstance(body, dict)
+        and body.get("error_code") == "PipelineInteractionConnectFailed"
     )
-    return resp
 
 
 def get(path: str, **kw) -> requests.Response:
@@ -271,23 +299,19 @@ def wait_for_pipeline_reachable(pipeline_name: str, timeout_s: float = 30.0) -> 
     `start_pipeline()`/`resume_pipeline()`/`start_pipeline_as_paused()` (`wait=True`)
     only wait for the control plane's deployment_status to report "running";
     the pod itself can still be briefly unreachable through its k8s service
-    afterward. Call this before the *first* raw (no-retry) helper call that
-    talks to the pod directly -- ingress, egress, stats, metrics, logs,
-    checkpoint, clear, circuit profiles, etc. -- to absorb that startup race
-    instead of flaking on it.
+    afterward. Call this before the *first* raw helper call that talks to the
+    pod directly -- ingress, egress, stats, metrics, logs, checkpoint, clear,
+    circuit profiles, etc. -- to absorb that startup race instead of flaking
+    on it. Raw helpers retry only `PipelineInteractionConnectFailed`; this
+    also waits out `PipelineInteractionUnreachable`.
 
-    Most tests don't need this call at all:
+    Calls made through the `feldera.Pipeline`/`FelderaClient` SDK (e.g.
+    `pipeline.input_json`, `pipeline.query`) don't need this call: they
+    already retry transient 503s themselves.
 
-    - Calls made through the `feldera.Pipeline`/`FelderaClient` SDK (e.g.
-      `pipeline.input_json`, `pipeline.query`) already retry transient 503s
-      themselves, so the race resolves on its own.
-    - Once any pod-facing call -- raw or SDK -- has already succeeded for a
-      given pipeline incarnation, the pod is proven reachable and later raw
-      calls in the same test don't need to wait again.
-
-    It's only the *first* raw pod-facing call after a start/resume, with
-    nothing preceding it to have already warmed the connection, that's
-    exposed to this race.
+    A successful call does not prove that later calls will reach the pod: a
+    connection attempt to a healthy pod can still time out. Raw helpers retry
+    that case themselves, so no further wait is needed.
 
     :raises RuntimeError: If an error other than transient unreachability is
         returned.
