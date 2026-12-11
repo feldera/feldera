@@ -67,8 +67,41 @@ fn endpoint(
     endpoint_with_redactor(cluster, Arc::default())
 }
 
+/// Like [`endpoint`], with `redactor`.
 fn endpoint_with_redactor(
     cluster: &MockCluster<'_, DefaultProducerContext>,
+    redactor: Arc<SecretRedactor>,
+) -> (
+    KafkaOutputEndpoint,
+    Arc<RecordingCallbacks>,
+    CancellationToken,
+) {
+    endpoint_with(
+        cluster,
+        json!({
+            "transaction.timeout.ms": "1000",
+            "statistics.interval.ms": "100",
+        }),
+        redactor,
+    )
+}
+
+/// A connected sink on `cluster` with `producer_options` and no secrets to
+/// redact.
+fn endpoint_with_options(
+    cluster: &MockCluster<'_, DefaultProducerContext>,
+    producer_options: serde_json::Value,
+) -> (
+    KafkaOutputEndpoint,
+    Arc<RecordingCallbacks>,
+    CancellationToken,
+) {
+    endpoint_with(cluster, producer_options, Arc::default())
+}
+
+fn endpoint_with(
+    cluster: &MockCluster<'_, DefaultProducerContext>,
+    producer_options: serde_json::Value,
     redactor: Arc<SecretRedactor>,
 ) -> (
     KafkaOutputEndpoint,
@@ -79,10 +112,7 @@ fn endpoint_with_redactor(
         "topic": TOPIC,
         "bootstrap.servers": cluster.bootstrap_servers(),
         "fault_tolerance": {
-            "producer_options": {
-                "transaction.timeout.ms": "1000",
-                "statistics.interval.ms": "100",
-            }
+            "producer_options": producer_options,
         }
     }))
     .unwrap();
@@ -404,6 +434,93 @@ fn a_late_commit_response_is_retried_without_replay() {
         "{:?}",
         statuses(&callbacks)
     );
+    assert_eq!(read_topic(&cluster).len(), 1);
+}
+
+/// A record still in the producer queue makes the flush at the start of a
+/// commit time out. The sink repeats the commit, which flushes the record
+/// and commits it (issue #8146).
+#[test]
+fn a_flush_timeout_in_a_commit_is_retried() {
+    let cluster = cluster();
+    // The default transaction timeout of 60 s keeps the delivery in the
+    // queue past the flush timeout. With the 1 s of `endpoint`, the delivery
+    // fails first and the commit aborts instead.
+    let (mut endpoint, callbacks, _shutdown) =
+        endpoint_with_options(&cluster, json!({"statistics.interval.ms": "100"}));
+
+    endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
+    // Far longer than the flush timeout, so that a slow runner cannot let
+    // the delivery complete first. The test sets it back to zero below.
+    cluster
+        .broker_round_trip_time(1, Duration::from_secs(60))
+        .unwrap();
+    endpoint.push_buffer(b"slow delivery").unwrap();
+    let worker = BatchWorker::new(endpoint);
+    wait(
+        || {
+            callbacks.health_history().iter().any(|health| {
+                matches!(health.status, ConnectorHealthStatus::Unhealthy)
+                    && health
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| d.contains("Flush error"))
+            })
+        },
+        30_000,
+    )
+    .expect("the flush timeout must make the sink unhealthy");
+    // A fatal report comes before its health update, so it would be here.
+    assert!(
+        callbacks.errors().iter().all(|(fatal, ..)| !fatal),
+        "a flush timeout must not be fatal: {:?}",
+        callbacks.errors()
+    );
+    cluster.broker_round_trip_time(1, Duration::ZERO).unwrap();
+    let (result, _endpoint) = worker.finish();
+    result.expect("the repeated commit must succeed");
+    assert!(callbacks.metric("kafka_output_commit_retries_total") >= 1.0);
+    assert_eq!(
+        callbacks.metric("kafka_output_transaction_aborts_total"),
+        0.0
+    );
+    assert_eq!(read_topic(&cluster).len(), 1);
+}
+
+/// A flush timeout is retried. When the stuck delivery then fails, the
+/// commit aborts and replays instead of stopping the sink.
+#[test]
+fn a_flush_timeout_then_a_failed_delivery_is_replayed() {
+    let cluster = cluster();
+    // The delivery fails at the 15 s transaction timeout, after the 10 s
+    // flush timeout and before the 60 s round trip.
+    let (mut endpoint, callbacks, _shutdown) = endpoint_with_options(
+        &cluster,
+        json!({"statistics.interval.ms": "100", "transaction.timeout.ms": "15000"}),
+    );
+    endpoint.batch_start(0, OutputBatchType::Delta).unwrap();
+    cluster
+        .broker_round_trip_time(1, Duration::from_secs(60))
+        .unwrap();
+    endpoint.push_buffer(b"slow delivery").unwrap();
+    let worker = BatchWorker::new(endpoint);
+    wait(
+        || {
+            callbacks.metric("kafka_output_transaction_aborts_total") >= 1.0
+                || callbacks.errors().iter().any(|(fatal, ..)| *fatal)
+        },
+        60_000,
+    )
+    .expect("the failed delivery must abort the transaction");
+    assert!(
+        callbacks.errors().iter().all(|(fatal, ..)| !fatal),
+        "a flush timeout must not be fatal: {:?}",
+        callbacks.errors()
+    );
+    assert!(callbacks.metric("kafka_output_commit_retries_total") >= 1.0);
+    cluster.broker_round_trip_time(1, Duration::ZERO).unwrap();
+    let (result, _endpoint) = worker.finish();
+    result.expect("the replayed commit must succeed");
     assert_eq!(read_topic(&cluster).len(), 1);
 }
 
