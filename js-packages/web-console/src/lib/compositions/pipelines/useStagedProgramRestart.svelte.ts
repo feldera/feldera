@@ -30,6 +30,10 @@ let restartPipeline: (pipeline: RestartedPipeline, version: number) => Promise<v
 
 const startingStatuses: PipelineStatus[] = ['Preparing', 'Provisioning', 'Initializing']
 
+// How long the restart waits for the pipeline to stop. A stop with a checkpoint writes the
+// state to storage, which can take minutes for a large state.
+export const STOP_TIMEOUT_MS = 10 * 60 * 1000
+
 /** The state the pipeline starts in, to keep the state it had before the restart. */
 const initialStateAfterRestart = (status: PipelineStatus) =>
   match(status)
@@ -73,6 +77,7 @@ export const useStagedProgramRestartWatcher = () => {
 
   // The waiter of `postPipelineAction` gives up on a list poll that was sent before the stop
   // and still shows the pipeline running, so wait for the `Stopped` status here instead.
+  // The timeout ends a restart whose stop hangs, so the banner does not show "Restarting" forever.
   const waitForStopped = (pipelineId: string) =>
     reactiveWaiter
       .createWaiter({
@@ -82,9 +87,16 @@ export const useStagedProgramRestartWatcher = () => {
             return { value: false }
           }
           return pipeline.status === 'Stopped' ? { value: true } : null
-        }
+        },
+        timeout: STOP_TIMEOUT_MS
       })
       .waitFor()
+      .catch((e: Error) => {
+        if (e.message !== 'Wait operation timed out') {
+          throw e
+        }
+        throw new Error(`The pipeline did not stop in ${STOP_TIMEOUT_MS / 60_000} minutes`)
+      })
 
   restartPipeline = async (pipeline, version) => {
     const { id, name } = pipeline

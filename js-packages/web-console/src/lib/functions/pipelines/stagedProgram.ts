@@ -23,6 +23,28 @@ export const stagedDiffSubject = (files: { name: string; original?: string }[]) 
     ? ('SQL' as const)
     : ('code' as const)
 
+/**
+ * The description at the top of the review of the staged changes.
+ * The open-source edition stops a running pipeline with `kill`, without a checkpoint, so the
+ * review warns that the restart loses the state. A stopped pipeline has no state to lose.
+ */
+export const stagedReviewDescription = ({
+  action,
+  isStopped,
+  isEnterprise
+}: {
+  action: 'restart' | 'schedule'
+  isStopped: boolean
+  isEnterprise: boolean
+}) => {
+  const when = action === 'schedule' ? ' when they compile' : ''
+  const stateLoss =
+    isStopped || isEnterprise
+      ? ''
+      : ' The restart stops the pipeline without a checkpoint, so the pipeline loses its state.'
+  return `The pipeline ${isStopped ? 'starts' : 'restarts'} with your changes${when}.${stateLoss} Review how they change the pipeline.`
+}
+
 export type StagedProgramBannerState = {
   isRestarting: boolean
   title: string

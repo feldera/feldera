@@ -48,10 +48,12 @@
   import { stagedOrActiveProgram } from '#lib/compositions/useWritablePipeline.svelte.ts'
   import { useStagedProgramRestart } from '#lib/compositions/pipelines/useStagedProgramRestart.svelte.ts'
   import { useContextDrawer } from '#lib/compositions/layout/useContextDrawer.svelte.ts'
+  import { useIsEnterprise } from '#lib/compositions/useEdition.svelte.ts'
   import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
   import {
     stagedDiffSubject,
     stagedProgramBannerState,
+    stagedReviewDescription,
     type StagedProgramApply
   } from '#lib/functions/pipelines/stagedProgram.ts'
   import type { PipelineDiff } from '#lib/types/pipelineManager.ts'
@@ -118,6 +120,7 @@
   // from editCodeDisabled so the permission does not leak into config gating.
   const codeEdit = usePermission('write:pipeline_code')
   const canExecute = usePermission('exec:pipeline')
+  const isEnterprise = useIsEnterprise()
   let codeReadOnly = $derived(editProgramDisabled || !codeEdit.allowed)
 
   const { updatePipelines } = useUpdatePipelineList()
@@ -387,6 +390,7 @@ example = "1.0"`,
     apply: StagedProgramApply
     version: number
     versionChange: { from: string; to: string } | undefined
+    description: string
     changes: Promise<PipelineDiff>
   }>()
   const noChanges = { added: [], removed: [], modified: [] }
@@ -413,6 +417,11 @@ example = "1.0"`,
         pipeline.current.platformVersion === staged.platformVersion
           ? undefined
           : { from: pipeline.current.platformVersion, to: staged.platformVersion },
+      description: stagedReviewDescription({
+        action: apply.action,
+        isStopped: pipeline.current.status === 'Stopped',
+        isEnterprise: isEnterprise.value
+      }),
       changes: api.getStagedProgramDiff(pipelineName).catch(reviewWithError)
     }
     contextDrawer.content = reviewStagedChanges
@@ -652,9 +661,7 @@ example = "1.0"`,
     {:then changes}
       <ReviewPipelineChanges
         {changes}
-        description={review.apply.action === 'schedule'
-          ? 'The pipeline restarts with your changes when they compile. Review how they change the pipeline.'
-          : 'The pipeline restarts with your changes. Review how they change the pipeline.'}
+        description={review.description}
         versionChange={review.versionChange}
         approveLabel={review.apply.action === 'schedule' ? 'Schedule restart' : review.apply.label}
         approvingLabel={review.apply.action === 'schedule' ? 'Scheduling...' : 'Restarting...'}
