@@ -78,7 +78,9 @@ use deltalake::{DeltaTable, DeltaTableBuilder, DeltaTableError, Path, datafusion
 use feldera_adapterlib::diagnostic::{ConnectorDiagnostic, redact_controller_error};
 use feldera_adapterlib::format::{ParseError, StagedInputBuffer};
 use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
-use feldera_adapterlib::transport::{InputQueueEntry, Resume, Watermark, parse_resume_info};
+use feldera_adapterlib::transport::{
+    InputQueueEntry, Resume, Watermark, parse_resume_info, require_resume_features,
+};
 use feldera_adapterlib::utils::arrow_layout::order_columns;
 use feldera_adapterlib::utils::arrow_timestamps::{check_timestamp_columns, timestamps_to_micros};
 use feldera_adapterlib::utils::backoff::calculate_backoff_delay;
@@ -97,6 +99,7 @@ use feldera_types::config::{FtModel, PipelineConfig};
 use feldera_types::coordination::{InputFloor, InputShard};
 use feldera_types::program_schema::{Field, Relation};
 use feldera_types::secret_redaction::SecretRedactor;
+use feldera_types::size::ConfigSize;
 use feldera_types::transport::delta_table::{
     DeltaTableIngestMode, DeltaTableReaderConfig, DeltaTableTransactionMode,
 };
@@ -108,6 +111,7 @@ use std::cmp::min;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
 use std::future::Future;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -809,6 +813,10 @@ impl InputEndpoint for DeltaTableInputEndpoint {
     fn fault_tolerance(&self) -> Option<FtModel> {
         Some(FtModel::AtLeastOnce)
     }
+
+    fn resume_features(&self) -> &'static [&'static str] {
+        &[SNAPSHOT_CHUNKS_FEATURE]
+    }
 }
 
 impl IntegratedInputEndpoint for DeltaTableInputEndpoint {
@@ -934,6 +942,15 @@ impl DeltaTableInputReader {
                 } => {
                     info!(
                         "delta_table {endpoint_name}: resuming to ingest the initial snapshot from table version {version} at timestamp {snapshot_timestamp}"
+                    );
+                }
+                DeltaResumeInfo {
+                    version: Some(version),
+                    snapshot_last_file: Some(last_file),
+                    ..
+                } => {
+                    info!(
+                        "delta_table {endpoint_name}: resuming to ingest the initial snapshot from table version {version} after data file '{last_file}'"
                     );
                 }
                 DeltaResumeInfo {
@@ -1292,6 +1309,12 @@ struct DeltaResumeInfo {
     /// others not at all, so the host fails instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_files: Option<SnapshotFiles>,
+
+    /// The last data file that the initial snapshot read, in path order. On
+    /// resume, the connector reads only the files after it. Set only on one
+    /// host and without `timestamp_column`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_last_file: Option<String>,
 }
 
 impl DeltaResumeInfo {
@@ -1305,6 +1328,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: true,
             snapshot_files: None,
+            snapshot_last_file: None,
         }
     }
 
@@ -1318,6 +1342,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: false,
             snapshot_files: None,
+            snapshot_last_file: None,
         }
     }
 
@@ -1337,6 +1362,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: false,
             snapshot_files: None,
+            snapshot_last_file: None,
         }
     }
 
@@ -1353,6 +1379,7 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: false,
             snapshot_files: None,
+            snapshot_last_file: None,
         }
     }
 
@@ -1367,15 +1394,69 @@ impl DeltaResumeInfo {
             snapshot_started: false,
             snapshot_skips_files: true,
             snapshot_files: None,
+            snapshot_last_file: None,
+        }
+    }
+
+    /// Checkpoint taken after the snapshot read the files up to `last_file`.
+    fn snapshot_chunk(version: i64, last_file: String) -> Self {
+        Self {
+            version: Some(version),
+            snapshot_timestamp: None,
+            eoi: false,
+            snapshot_pending: false,
+            snapshot_started: false,
+            snapshot_skips_files: true,
+            snapshot_files: None,
+            snapshot_last_file: Some(last_file),
         }
     }
 
     fn to_resume(&self) -> Resume {
-        Resume::Seek {
-            seek: serde_json::to_value(self).unwrap(),
+        let mut seek = serde_json::to_value(self).unwrap();
+        // A runtime older than v0.393.0 does not check `required_features`.
+        // It takes `version` as a finished snapshot and skips the unread files.
+        if self.snapshot_last_file.is_some() {
+            require_resume_features(&mut seek, &[SNAPSHOT_CHUNKS_FEATURE]);
         }
+        Resume::Seek { seek }
     }
 }
+
+/// Default for `snapshot_chunk_size`.
+const DEFAULT_SNAPSHOT_CHUNK_SIZE: ConfigSize = ConfigSize::from_gib(10);
+
+/// The DataFusion table that holds one group of the snapshot's files.
+const SNAPSHOT_CHUNK_TABLE: &str = "snapshot_chunk";
+
+/// Most groups in one snapshot. Each group plans its query against all the
+/// files of the table, so the total cost grows with groups times files.
+const MAX_SNAPSHOT_GROUPS: usize = 1000;
+
+/// Splits files of `sizes` bytes into at most [`MAX_SNAPSHOT_GROUPS`] groups
+/// of at least `min_bytes` and `min_files`. Only the last group can be smaller.
+fn chunk_ranges(sizes: &[u64], min_bytes: u64, min_files: usize) -> Vec<Range<usize>> {
+    let min_files = min_files.max(sizes.len().div_ceil(MAX_SNAPSHOT_GROUPS));
+    let mut ranges = Vec::new();
+    let mut begin = 0;
+    let mut bytes = 0u64;
+    for (index, size) in sizes.iter().enumerate() {
+        bytes = bytes.saturating_add(*size);
+        if bytes >= min_bytes && index + 1 - begin >= min_files {
+            ranges.push(begin..index + 1);
+            begin = index + 1;
+            bytes = 0;
+        }
+    }
+    if begin < sizes.len() {
+        ranges.push(begin..sizes.len());
+    }
+    ranges
+}
+
+/// Resume feature of a checkpoint between two groups of snapshot files (see
+/// [`DeltaResumeInfo::snapshot_last_file`]).
+const SNAPSHOT_CHUNKS_FEATURE: &str = "delta_snapshot_chunks";
 
 /// Current phase of a delta table input connector.
 #[derive(Copy, Clone, NoUninit)]
@@ -1880,7 +1961,13 @@ impl DeltaTableInputEndpointInner {
                 .filter_map(|(timestamp, metadata)| match metadata {
                     QueueEntry::ResumeInfo(resume_info) => Some(Watermark::new(
                         timestamp,
-                        resume_info.map(|m| serde_json::to_value(m).unwrap()),
+                        resume_info.map(|mut m| {
+                            // Between groups, the snapshot's version is not processed yet.
+                            if m.snapshot_last_file.is_some() {
+                                m.version = None;
+                            }
+                            serde_json::to_value(m).unwrap()
+                        }),
                     )),
                     QueueEntry::Rollback => None,
                 })
@@ -2058,7 +2145,9 @@ impl DeltaTableInputEndpointInner {
     /// - the checkpoint was taken in the initial state,
     /// - the checkpoint was taken mid-snapshot (`snapshot_timestamp` is set), or
     /// - the checkpoint was taken before the snapshot started
-    ///   (`snapshot_pending` is set).
+    ///   (`snapshot_pending` is set), or
+    /// - the checkpoint was taken between two file groups of the snapshot
+    ///   (`snapshot_last_file` is set).
     fn snapshot_incomplete(resume_status: &Option<DeltaResumeInfo>) -> bool {
         matches!(
             resume_status,
@@ -2069,6 +2158,10 @@ impl DeltaTableInputEndpointInner {
                 })
                 | Some(DeltaResumeInfo {
                     snapshot_pending: true,
+                    ..
+                })
+                | Some(DeltaResumeInfo {
+                    snapshot_last_file: Some(_),
                     ..
                 })
         )
@@ -2380,12 +2473,13 @@ impl DeltaTableInputEndpointInner {
             .map_err(|e| anyhow!("error projecting CDC columns: {e}"))
     }
 
-    /// Load the entire table snapshot as a single `select * where <filter>` query.
+    /// Load the entire table snapshot with `select * where <filter>`, in one
+    /// query or in groups of data files (see [`Self::snapshot_groups`]).
     /// Returns the total number of records processed.
     ///
-    /// Fails with an error if the function fails to read the snapshot after
-    /// [`DeltaTableReaderConfig::max_retries`] retries.  Each retry reads the
-    /// whole snapshot again.
+    /// Fails if the snapshot, or a group, still fails to read after
+    /// [`DeltaTableReaderConfig::max_retries`] retries. Each retry runs the
+    /// query again.
     async fn read_unordered_snapshot(
         &self,
         table: &DeltaTable,
@@ -2393,32 +2487,51 @@ impl DeltaTableInputEndpointInner {
         receiver: &mut Receiver<PipelineState>,
     ) -> AnyResult<usize> {
         let column_names = self.used_column_list();
-
-        let mut snapshot_query = format!("select {column_names} from snapshot");
-        if let Some(filter) = self.effective_snapshot_filter() {
-            snapshot_query = format!("{snapshot_query} where {filter}");
-        }
-        // Execute the snapshot query; push snapshot data to the circuit.
-        info!(
-            "delta_table {}: reading initial snapshot: {snapshot_query}",
-            &self.endpoint_name,
-        );
+        let filter = self.effective_snapshot_filter();
+        let query = |from: &str| match &filter {
+            Some(filter) => format!("select {column_names} from {from} where {filter}"),
+            None => format!("select {column_names} from {from}"),
+        };
 
         // Use the time when we started reading the snapshot as the ingestion timestamp for the snapshot.
         let timestamp = Utc::now();
 
-        let record_count = self
-            .execute_snapshot_query(
-                &snapshot_query,
-                "initial snapshot",
+        let groups = self
+            .snapshot_groups(table, &query(SNAPSHOT_CHUNK_TABLE))
+            .await?;
+        let record_count = if let Some((adds, ranges)) = groups {
+            self.read_snapshot_chunks(
+                table,
+                &adds,
+                ranges,
+                &query(SNAPSHOT_CHUNK_TABLE),
+                timestamp,
                 input_stream,
                 receiver,
-                self.config.max_retries(),
             )
-            .await?;
-        self.metrics
-            .snapshot_records_total
-            .fetch_add(record_count as u64, Ordering::Relaxed);
+            .await?
+        } else {
+            self.check_share_resume()?;
+            let snapshot_query = query("snapshot");
+            // Execute the snapshot query; push snapshot data to the circuit.
+            info!(
+                "delta_table {}: reading initial snapshot: {snapshot_query}",
+                &self.endpoint_name,
+            );
+            let record_count = self
+                .execute_snapshot_query(
+                    &snapshot_query,
+                    "initial snapshot",
+                    input_stream,
+                    receiver,
+                    self.config.max_retries(),
+                )
+                .await?;
+            self.metrics
+                .snapshot_records_total
+                .fetch_add(record_count as u64, Ordering::Relaxed);
+            record_count
+        };
         self.metrics
             .set_last_ingested_version(table.version().unwrap() as i64);
 
@@ -2444,6 +2557,226 @@ impl DeltaTableInputEndpointInner {
             record_count,
             table.version().unwrap() as i64
         );
+        Ok(record_count)
+    }
+
+    /// Fails if several hosts resume from a checkpoint between two groups.
+    /// Only one host has the cursor, so the hosts would divide all the files
+    /// again and read some of them twice.
+    fn check_share_resume(&self) -> AnyResult<()> {
+        if let Some(last_file) = self.resume_last_file() {
+            bail!(
+                "cannot resume the initial snapshot on several hosts: one host took the checkpoint after it read the data files up to '{last_file}', and the hosts would divide all of the files again. Run the pipeline on one host until the snapshot completes."
+            );
+        }
+        Ok(())
+    }
+
+    /// The cursor of the checkpoint that we resume from, if any (see
+    /// [`DeltaResumeInfo::snapshot_last_file`]).
+    fn resume_last_file(&self) -> Option<String> {
+        self.last_resume_status
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|status| status.snapshot_last_file.clone())
+    }
+
+    /// Returns the unread snapshot files and their groups, or `None` to read
+    /// the snapshot in one query.
+    ///
+    /// Groups help only when a checkpoint can fall between them: one host, no
+    /// transaction, and more than one group. A resume between groups uses
+    /// groups, even when one group is left.
+    async fn snapshot_groups(
+        &self,
+        table: &DeltaTable,
+        query: &str,
+    ) -> AnyResult<Option<(Vec<AddAction>, Vec<Range<usize>>)>> {
+        if self.distributed.is_some()
+            || self.config.transaction_mode != DeltaTableTransactionMode::None
+        {
+            return Ok(None);
+        }
+        let resuming = self.resume_last_file().is_some();
+        let adds = self.unread_snapshot_files(table).await?;
+        let chunk_bytes = self
+            .config
+            .snapshot_chunk_size
+            .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_SIZE)
+            .as_bytes();
+        let sizes = adds
+            .iter()
+            .map(|add| add.size.max(0) as u64)
+            .collect::<Vec<_>>();
+        let min_files = self.datafusion.copied_config().target_partitions();
+        let ranges = chunk_ranges(&sizes, chunk_bytes, min_files);
+        if !resuming && ranges.len() <= 1 {
+            return Ok(None);
+        }
+
+        // Groups select files by path. Plan all the files once, so that a bad
+        // path fails here and not halfway through the snapshot. A resume skips
+        // this: the first run planned the same files, and a group read retries.
+        if !resuming
+            && !adds.is_empty()
+            && let Err(e) = self.plan_snapshot_files(table, &adds, query).await
+        {
+            info!(
+                "delta_table {}: reading the initial snapshot in one query, because it cannot select its data files by path: {}",
+                &self.endpoint_name,
+                self.redactor.redact(&e.to_string()),
+            );
+            return Ok(None);
+        }
+        Ok(Some((adds, ranges)))
+    }
+
+    /// Registers `adds` as [`SNAPSHOT_CHUNK_TABLE`] and plans `query` on it,
+    /// without reading data.
+    async fn plan_snapshot_files(
+        &self,
+        table: &DeltaTable,
+        adds: &[AddAction],
+        query: &str,
+    ) -> AnyResult<()> {
+        self.register_snapshot_chunk(table, adds).await?;
+        let plan = self.datafusion.sql(query).await;
+        let plan = match plan {
+            Ok(df) => df.create_physical_plan().await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        self.datafusion.deregister_table(SNAPSHOT_CHUNK_TABLE)?;
+        Ok(plan?)
+    }
+
+    /// Registers the data files `adds` of `table` as [`SNAPSHOT_CHUNK_TABLE`].
+    async fn register_snapshot_chunk(
+        &self,
+        table: &DeltaTable,
+        adds: &[AddAction],
+    ) -> AnyResult<()> {
+        let provider = table
+            .table_provider()
+            .with_adds(adds.iter().cloned())
+            .await
+            .map_err(|e| anyhow!("failed to obtain Delta table provider for snapshot: {e}"))?;
+        self.datafusion.deregister_table(SNAPSHOT_CHUNK_TABLE)?;
+        self.datafusion
+            .register_table(SNAPSHOT_CHUNK_TABLE, provider)?;
+        Ok(())
+    }
+
+    /// Lists the snapshot files that are not read yet, in path order.
+    ///
+    /// File skipping is the same as in a read in one query. It drops only
+    /// files that cannot match the filter. So a resume that skips different
+    /// files still reads each matching row once.
+    async fn unread_snapshot_files(&self, table: &DeltaTable) -> AnyResult<Vec<AddAction>> {
+        let snapshot = table
+            .snapshot()
+            .map_err(|e| anyhow!("error accessing Delta table snapshot: {e}"))?;
+        #[allow(deprecated)]
+        let mut adds = table
+            .get_active_add_actions_by_predicate(self.snapshot_skipping_predicate(snapshot))
+            .map_ok(|file| file.add_action())
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|e| anyhow!("error listing the files of the Delta table snapshot: {e}"))?;
+        adds.sort_by(|a, b| a.path.cmp(&b.path));
+        if let Some(last_file) = self.resume_last_file() {
+            let read = adds.partition_point(|add| add.path <= last_file);
+            // Delta changed its path format before. A cursor that is not a
+            // table file cannot tell which files were read. File skipping can
+            // drop the cursor's file, so look for it without the filter.
+            let listed = read > 0 && adds[read - 1].path == last_file;
+            if !listed && !Self::has_active_file(table, &last_file).await? {
+                bail!(
+                    "cannot resume the initial snapshot: the checkpoint names the file '{last_file}', but the table at version {} does not contain this file",
+                    table.version().unwrap_or_default()
+                );
+            }
+            adds.drain(..read);
+        }
+        Ok(adds)
+    }
+
+    /// Whether `path` is an active file of `table`'s snapshot.
+    async fn has_active_file(table: &DeltaTable, path: &str) -> AnyResult<bool> {
+        #[allow(deprecated)]
+        let mut files = table.get_active_add_actions_by_predicate(None);
+        while let Some(file) = files
+            .try_next()
+            .await
+            .map_err(|e| anyhow!("error listing the files of the Delta table snapshot: {e}"))?
+        {
+            if file.path() == path {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Reads the snapshot one group at a time. Queues a resume point after
+    /// each group except the last.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_snapshot_chunks(
+        &self,
+        table: &DeltaTable,
+        adds: &[AddAction],
+        ranges: Vec<Range<usize>>,
+        query: &str,
+        timestamp: DateTime<Utc>,
+        input_stream: &mut dyn ArrowStream,
+        receiver: &mut Receiver<PipelineState>,
+    ) -> AnyResult<usize> {
+        // We verified that the table version is not None in the open_table method.
+        let version = table.version().unwrap() as i64;
+        info!(
+            "delta_table {}: reading initial snapshot in {} groups of data files: {query}",
+            &self.endpoint_name,
+            ranges.len(),
+        );
+
+        let mut record_count = 0;
+        for range in ranges {
+            let files = &adds[range.clone()];
+            self.register_snapshot_chunk(table, files).await?;
+            let count = self
+                .execute_snapshot_query(
+                    query,
+                    &format!(
+                        "initial snapshot (files {} to {} of {})",
+                        range.start + 1,
+                        range.end,
+                        adds.len()
+                    ),
+                    input_stream,
+                    receiver,
+                    self.config.max_retries(),
+                )
+                .await?;
+            self.metrics
+                .snapshot_records_total
+                .fetch_add(count as u64, Ordering::Relaxed);
+            record_count += count;
+
+            // After the last group, the end of the snapshot is the resume point.
+            if range.end < adds.len() {
+                let last_file = files.last().unwrap().path.clone();
+                // The snapshot's ingestion time, so that `ingested_at` does not go back.
+                self.queue.push_entry(
+                    InputQueueEntry::new_with_aux(
+                        timestamp,
+                        QueueEntry::ResumeInfo(Some(DeltaResumeInfo::snapshot_chunk(
+                            version, last_file,
+                        ))),
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
+        self.datafusion.deregister_table(SNAPSHOT_CHUNK_TABLE)?;
         Ok(record_count)
     }
 
@@ -2924,6 +3257,7 @@ impl DeltaTableInputEndpointInner {
         if let Some(DeltaResumeInfo {
             version: Some(version),
             snapshot_pending: false,
+            snapshot_last_file: None,
             ..
         }) = &last_resume_status
         {
@@ -7577,6 +7911,137 @@ pub mod distributed_snapshot_tests {
         InputShard::new(host, 3, InputDistribution { home: 1 }).unwrap()
     }
 
+    /// A distributed connector refuses a checkpoint taken between two groups
+    /// of snapshot files, and accepts one taken before the snapshot.
+    #[test]
+    fn share_refuses_chunk_resume() {
+        let resumed = |resume_info| {
+            resumed_endpoint(
+                json!({"uri": "/tmp/t", "mode": "snapshot", "transaction_mode": "none"}),
+                Some(shard(0)),
+                None,
+                MockInputConsumer::new(),
+                Some(resume_info),
+            )
+            .check_share_resume()
+        };
+        let error =
+            resumed(DeltaResumeInfo::snapshot_chunk(3, "part-1.parquet".into())).unwrap_err();
+        assert!(error.to_string().contains("on several hosts"), "{error}");
+        resumed(DeltaResumeInfo::snapshot_pending(3)).unwrap();
+    }
+
+    /// Groups apply only on one host, with no transaction, and with more than
+    /// one group. A resume between groups uses groups, even when one group is
+    /// left. A resume from a file that is not in the table fails.
+    #[test]
+    fn snapshot_groups_only_without_transaction() {
+        run_async(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            // More files than DataFusion's default `target_partitions`, which
+            // is the least number of files in a group.
+            let files = 2 * std::thread::available_parallelism().unwrap().get() as i64;
+            let (table, uri) = write_table(dir.path(), files, files).await;
+            let groups = async |transaction_mode: &str, chunk_size: &str, resume_info| {
+                let endpoint = resumed_endpoint(
+                    json!({
+                        "uri": uri,
+                        "mode": "snapshot",
+                        "transaction_mode": transaction_mode,
+                        "snapshot_chunk_size": chunk_size,
+                    }),
+                    None,
+                    None,
+                    MockInputConsumer::new(),
+                    resume_info,
+                );
+                endpoint
+                    .snapshot_groups(&table, "select id from snapshot_chunk")
+                    .await
+                    .unwrap()
+                    .map(|(adds, ranges)| (adds.len(), ranges.len()))
+            };
+
+            assert_eq!(groups("none", "1", None).await.map(|g| g.1), Some(2));
+            for transaction_mode in ["snapshot", "always", "catchup"] {
+                assert_eq!(groups(transaction_mode, "1", None).await, None);
+            }
+            assert_eq!(groups("none", "1Gi", None).await, None);
+
+            let paths = resumed_endpoint(
+                json!({"uri": uri, "mode": "snapshot"}),
+                None,
+                None,
+                MockInputConsumer::new(),
+                None,
+            )
+            .unread_snapshot_files(&table)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|add| add.path)
+            .collect::<Vec<_>>();
+            let resume = DeltaResumeInfo::snapshot_chunk(
+                table.version().unwrap() as i64,
+                paths[paths.len() - 2].clone(),
+            );
+            assert_eq!(groups("none", "1Gi", Some(resume)).await, Some((1, 1)));
+
+            // A resume with no files left reads nothing.
+            let resume = DeltaResumeInfo::snapshot_chunk(
+                table.version().unwrap() as i64,
+                paths[paths.len() - 1].clone(),
+            );
+            assert_eq!(groups("none", "1Gi", Some(resume)).await, Some((0, 0)));
+
+            // A cursor that names no file of the table fails the read.
+            let error = resumed_endpoint(
+                json!({"uri": uri, "mode": "snapshot", "transaction_mode": "none"}),
+                None,
+                None,
+                MockInputConsumer::new(),
+                Some(DeltaResumeInfo::snapshot_chunk(
+                    table.version().unwrap() as i64,
+                    format!("{}~", paths[1]),
+                )),
+            )
+            .unread_snapshot_files(&table)
+            .await
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("does not contain this file"),
+                "{error}"
+            );
+
+            // A cursor whose file the snapshot filter skips still resumes.
+            let skipped = paths
+                .iter()
+                .position(|path| path.starts_with("part=p1/"))
+                .unwrap();
+            let unread = resumed_endpoint(
+                json!({"uri": uri, "mode": "snapshot", "transaction_mode": "none",
+                       "snapshot_filter": "part = 'p2'"}),
+                None,
+                None,
+                MockInputConsumer::new(),
+                Some(DeltaResumeInfo::snapshot_chunk(
+                    table.version().unwrap() as i64,
+                    paths[skipped].clone(),
+                )),
+            )
+            .unread_snapshot_files(&table)
+            .await
+            .unwrap();
+            assert!(!unread.is_empty());
+            assert!(
+                unread
+                    .iter()
+                    .all(|add| add.path.as_str() > paths[skipped].as_str()
+                        && add.path.starts_with("part=p2/"))
+            );
+        })
+    }
+
     /// Only the home host follows the log.
     #[test]
     fn home_host_follows() {
@@ -9233,5 +9698,25 @@ mod positional_path_tests {
             batch(vec![("id", ids())]),
             Polarity::Fixed(true)
         ));
+    }
+}
+
+#[cfg(test)]
+mod chunk_ranges_test {
+    use super::chunk_ranges;
+
+    #[test]
+    fn chunk_ranges_split() {
+        // A group ends when it has both the bytes and the files it needs.
+        assert_eq!(
+            chunk_ranges(&[5, 5, 5, 5, 5], 10, 1),
+            vec![0..2, 2..4, 4..5]
+        );
+        assert_eq!(chunk_ranges(&[50, 1, 1, 1], 10, 2), vec![0..2, 2..4]);
+        // One group when the files are smaller than one group.
+        assert_eq!(chunk_ranges(&[1, 1, 1], 1 << 30, 1), vec![0..3]);
+        assert!(chunk_ranges(&[], 10, 1).is_empty());
+        // Many small files make larger groups, not more groups.
+        assert_eq!(chunk_ranges(&[0; 10_000], 0, 1).len(), 1000);
     }
 }

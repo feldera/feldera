@@ -1549,6 +1549,22 @@ export type DeltaTableReaderConfig = {
    */
   skip_unused_columns?: boolean
   /**
+   * Least total size of the data files, such as `"1Gi"`, that the
+   * connector reads between two resume points of the initial snapshot.
+   * The size is that of the files in storage, not of the rows in memory.
+   *
+   * When `transaction_mode` is `none` and `timestamp_column` is not set, a
+   * connector that runs on one host reads the snapshot in groups of data
+   * files, and records the position after each group. A pipeline that
+   * restarts from a checkpoint continues from that position, not from the
+   * start. A group holds at least
+   * `scan_parallelism` files, so that the files of one group are read in
+   * parallel. A snapshot has at most 1,000 groups, so a group of a large
+   * table can be larger than this size. When all the files fit in one
+   * group, the connector reads the snapshot in one query. Default: `"10Gi"`.
+   */
+  snapshot_chunk_size?: string | null
+  /**
    * Optional snapshot filter.
    *
    * This option is only valid in a mode that takes an initial snapshot: `snapshot`
@@ -1654,6 +1670,8 @@ export type DeltaTableReaderConfig = {
     | number
     | null
     | boolean
+    | string
+    | null
     | string
     | null
     | string

@@ -743,6 +743,23 @@ pub struct DeltaTableReaderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_parallelism: Option<u64>,
 
+    /// Least total size of the data files, such as `"1Gi"`, that the
+    /// connector reads between two resume points of the initial snapshot.
+    /// The size is that of the files in storage, not of the rows in memory.
+    ///
+    /// When `transaction_mode` is `none` and `timestamp_column` is not set, a
+    /// connector that runs on one host reads the snapshot in groups of data
+    /// files, and records the position after each group. A pipeline that
+    /// restarts from a checkpoint continues from that position, not from the
+    /// start. A group holds at least
+    /// `scan_parallelism` files, so that the files of one group are read in
+    /// parallel. A snapshot has at most 1,000 groups, so a group of a large
+    /// table can be larger than this size. When all the files fit in one
+    /// group, the connector reads the snapshot in one query. Default: `"10Gi"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub snapshot_chunk_size: Option<ConfigSize>,
+
     /// Enable verbose logging.
     ///
     /// When enabled, the connector will log detailed information at INFO level.

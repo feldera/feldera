@@ -10280,3 +10280,672 @@ pub fn unity_people_2m(engine: &dyn PipelineTestEngine) {
 
     forget(json_file);
 }
+
+/// Connector settings that read an unordered snapshot one data file per group.
+fn one_file_per_chunk() -> [(&'static str, Value); 3] {
+    [
+        ("snapshot_chunk_size", json!("1")),
+        ("scan_parallelism", json!(1)),
+        ("transaction_mode", json!("none")),
+    ]
+}
+
+/// Calls `f` on each checkpoint object under `storage_dir` that has the key
+/// `snapshot_last_file`, and saves the changes. Returns the number of objects.
+fn visit_checkpointed_snapshot_chunks(
+    storage_dir: &Path,
+    f: &mut dyn FnMut(&mut Map<String, Value>),
+) -> usize {
+    fn visit(value: &mut Value, f: &mut dyn FnMut(&mut Map<String, Value>)) -> usize {
+        match value {
+            Value::Object(map) if map.contains_key("snapshot_last_file") => {
+                f(map);
+                1
+            }
+            Value::Object(map) => map.values_mut().map(|value| visit(value, f)).sum(),
+            Value::Array(values) => values.iter_mut().map(|value| visit(value, f)).sum(),
+            _ => 0,
+        }
+    }
+
+    let mut found = 0;
+    let mut dirs = vec![storage_dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() && path.file_name() != Some(OsStr::new(DATAFUSION_TEMP_DIR)) {
+                dirs.push(path);
+            } else if path.file_name() == Some(OsStr::new("state.json")) {
+                let mut state: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                found += visit(&mut state, f);
+                std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+            }
+        }
+    }
+    found
+}
+
+/// Writes `files` commits of `rows_per_file` rows each to a new table at
+/// `table_uri`, one data file per commit, and returns the rows.
+async fn write_table_of_files(table_uri: &str, files: i64, rows_per_file: i64) -> Vec<Value> {
+    let arrow_schema = ArrowSchema::new(relation_to_arrow_fields(
+        &relation().fields,
+        delta_schema_options(),
+    ));
+    let mut table = create_table_from_arrow(table_uri, &arrow_schema, &[]).await;
+    let mut data = Vec::new();
+    for file in 0..files {
+        let rows: Vec<Value> = (file * rows_per_file..(file + 1) * rows_per_file)
+            .map(delta_test_record)
+            .collect();
+        table = write_data_to_table(table, &relation(), &rows).await;
+        data.extend(rows);
+    }
+    data
+}
+
+/// The names of the data files in `table_dir`, in path order.
+fn sorted_data_files(table_dir: &Path) -> Vec<String> {
+    let mut files: Vec<String> = std::fs::read_dir(table_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".parquet"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Moves the data file `name` out of `table_dir`, so that a snapshot read
+/// stops there. Returns a closure that puts the file back.
+fn hide_file(table_dir: &Path, name: &str) -> impl FnOnce() {
+    let hidden_path = table_dir.join(name);
+    let moved_dir = TempDir::new().unwrap();
+    let moved_path = moved_dir.path().join("hidden.parquet");
+    std::fs::rename(&hidden_path, &moved_path).unwrap();
+    move || {
+        std::fs::rename(&moved_path, &hidden_path).unwrap();
+        drop(moved_dir);
+    }
+}
+
+/// Hides the file at index `hidden`, in path order, and reads the snapshot
+/// with `config`. Suspends the pipeline while the reader waits for that
+/// file, then puts the file back. Returns the sorted file names and
+/// `hidden`, the first file that the checkpoint did not read.
+async fn suspend_mid_snapshot(
+    engine: &dyn PipelineTestEngine,
+    table_dir: &Path,
+    storage_dir: &Path,
+    config: &Value,
+    errors: &Arc<Mutex<Vec<String>>>,
+    hidden: usize,
+) -> (Vec<String>, usize) {
+    let files = sorted_data_files(table_dir);
+    let restore = hide_file(table_dir, &files[hidden]);
+    let pipeline = delta_input_controller(
+        engine,
+        &table_dir.display().to_string(),
+        config.clone(),
+        &relation(),
+        storage_dir,
+        errors,
+    )
+    .await
+    .unwrap();
+    pipeline.start();
+    wait(
+        || {
+            completed_frontier_metadata(&pipeline)
+                .is_some_and(|metadata| metadata["snapshot_last_file"] == json!(files[hidden - 1]))
+        },
+        20_000,
+    )
+    .expect("timeout waiting for the groups before the hidden file");
+    assert!(
+        completed_frontier_metadata(&pipeline).unwrap()["version"].is_null(),
+        "a snapshot between groups must not report its version as processed"
+    );
+    assert_eq!(
+        delta_last_ingested_version(&pipeline),
+        None,
+        "a snapshot between groups has ingested no version"
+    );
+    suspend_pipeline(pipeline).await;
+    restore();
+    (files, hidden)
+}
+
+/// The frontier keeps the snapshot's ingestion time between groups, so that
+/// `ingested_at` does not go back when the snapshot completes.
+#[engine_test]
+pub fn snapshot_chunks_ingested_at_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let storage_dir = TempDir::new().unwrap();
+        write_table_of_files(&table_uri, 6, 5).await;
+        let files = sorted_data_files(table_dir.path());
+        let restore = hide_file(table_dir.path(), &files[3]);
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            chunked_snapshot_config(),
+            &relation(),
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        let frontier = |pipeline: &Controller| {
+            pipeline
+                .status()
+                .input_status()
+                .values()
+                .next()
+                .and_then(|s| s.watermarks.completed_watermark())
+        };
+        pipeline.start();
+        wait(
+            || {
+                completed_frontier_metadata(&pipeline)
+                    .is_some_and(|metadata| metadata["snapshot_last_file"] == json!(files[2]))
+            },
+            20_000,
+        )
+        .expect("timeout waiting for the groups before the hidden file");
+        let between_groups = frontier(&pipeline).unwrap().ingested_at;
+        restore();
+        wait(|| pipeline_completed_version(&pipeline).is_some(), 60_000)
+            .expect("timeout waiting for the snapshot to complete");
+        assert_eq!(
+            frontier(&pipeline).unwrap().ingested_at,
+            between_groups,
+            "the groups and the end of the snapshot have the same ingestion time"
+        );
+        pipeline.stop().unwrap();
+    })
+}
+
+/// A snapshot config that reads one data file per group, with no transaction.
+fn chunked_snapshot_config() -> Value {
+    let mut config = json!({ "mode": "snapshot", "transaction_mode": "none" });
+    for (key, value) in one_file_per_chunk() {
+        config[key] = value;
+    }
+    config
+}
+
+/// An unordered snapshot suspended twice between groups of data files
+/// resumes from each checkpoint, and reads each row once.
+#[engine_test(requires(Storage, Checkpoints, SuspendResume))]
+pub fn unordered_snapshot_chunk_resume_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        const FILES: i64 = 10;
+        const ROWS_PER_FILE: i64 = 5;
+
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let storage_dir = TempDir::new().unwrap();
+        let data = write_table_of_files(&table_uri, FILES, ROWS_PER_FILE).await;
+        let config = chunked_snapshot_config();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let (files, hidden) = suspend_mid_snapshot(
+            engine,
+            table_dir.path(),
+            storage_dir.path(),
+            &config,
+            &errors,
+            FILES as usize / 3,
+        )
+        .await;
+        let found = visit_checkpointed_snapshot_chunks(storage_dir.path(), &mut |resume_info| {
+            assert_eq!(
+                resume_info["required_features"],
+                json!(["delta_snapshot_chunks"]),
+                "an older version must refuse a checkpoint taken between groups"
+            );
+            assert_eq!(
+                resume_info["snapshot_last_file"],
+                json!(files[hidden - 1]),
+                "the checkpoint must follow the last file that the reader read"
+            );
+        });
+        assert!(found > 0, "the checkpoint must be taken mid-snapshot");
+
+        // The resumed run records positions after its own groups.
+        let (_, hidden) = suspend_mid_snapshot(
+            engine,
+            table_dir.path(),
+            storage_dir.path(),
+            &config,
+            &errors,
+            2 * FILES as usize / 3,
+        )
+        .await;
+
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            config,
+            &relation(),
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+        let output = SqlIdentifier::from("test_output1");
+        wait_or_connector_error(&pipeline, &output, &relation(), &data, &errors).await;
+        let resumed =
+            delta_connector_counter(&pipeline, "input_connector_delta_snapshot_records_total");
+        let unread = (FILES - hidden as i64) as u64 * ROWS_PER_FILE as u64;
+        assert_eq!(
+            resumed, unread,
+            "the last run must read only the files after the second checkpoint"
+        );
+        pipeline.stop().unwrap();
+    })
+}
+
+/// After OPTIMIZE and a new write, a resumed snapshot reads the rest of the
+/// files of its first version.
+#[engine_test(requires(Storage, Checkpoints, SuspendResume))]
+pub fn snapshot_chunk_resume_after_optimize_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        const FILES: i64 = 10;
+        const ROWS_PER_FILE: i64 = 5;
+
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let storage_dir = TempDir::new().unwrap();
+        let data = write_table_of_files(&table_uri, FILES, ROWS_PER_FILE).await;
+        let config = chunked_snapshot_config();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (_, hidden) = suspend_mid_snapshot(
+            engine,
+            table_dir.path(),
+            storage_dir.path(),
+            &config,
+            &errors,
+            FILES as usize / 2,
+        )
+        .await;
+
+        // Compact every file into one, then write more rows.
+        let table = deltalake::open_table(url::Url::from_directory_path(&table_uri).unwrap())
+            .await
+            .unwrap();
+        let version = table.version().unwrap();
+        let (table, metrics) = table.optimize().await.unwrap();
+        assert_eq!(
+            (metrics.num_files_removed, metrics.num_files_added),
+            (FILES as u64, 1),
+            "OPTIMIZE must replace every file of the snapshot"
+        );
+        let later: Vec<Value> = (FILES * ROWS_PER_FILE..(FILES + 1) * ROWS_PER_FILE)
+            .map(delta_test_record)
+            .collect();
+        let table = write_data_to_table(table, &relation(), &later).await;
+        assert_eq!(table.version().unwrap(), version + 2);
+
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            config,
+            &relation(),
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+        let output = SqlIdentifier::from("test_output1");
+        wait_or_connector_error(&pipeline, &output, &relation(), &data, &errors).await;
+        let resumed =
+            delta_connector_counter(&pipeline, "input_connector_delta_snapshot_records_total");
+        assert_eq!(
+            resumed,
+            (FILES - hidden as i64) as u64 * ROWS_PER_FILE as u64,
+            "the resumed run must read the rest of the files of its version"
+        );
+        pipeline.stop().unwrap();
+    })
+}
+
+/// If VACUUM deletes files that the snapshot version needs, the resumed
+/// connector reports that it is unhealthy. The rows read before the
+/// checkpoint stay, once each.
+#[engine_test(requires(Storage, Checkpoints, SuspendResume))]
+pub fn snapshot_chunk_resume_after_vacuum_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        const FILES: i64 = 10;
+        const ROWS_PER_FILE: i64 = 5;
+
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let storage_dir = TempDir::new().unwrap();
+        write_table_of_files(&table_uri, FILES, ROWS_PER_FILE).await;
+        let config = chunked_snapshot_config();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (files, hidden) = suspend_mid_snapshot(
+            engine,
+            table_dir.path(),
+            storage_dir.path(),
+            &config,
+            &errors,
+            FILES as usize / 2,
+        )
+        .await;
+
+        // Remove every file of the snapshot from the log, then delete it.
+        let table = deltalake::open_table(url::Url::from_directory_path(&table_uri).unwrap())
+            .await
+            .unwrap();
+        let (table, _) = table.optimize().await.unwrap();
+        let (_, metrics) = table
+            .vacuum()
+            .with_retention_period(chrono::Duration::zero())
+            .with_enforce_retention_duration(false)
+            .await
+            .unwrap();
+        assert_eq!(
+            metrics.files_deleted.len(),
+            FILES as usize,
+            "VACUUM must delete every file of the snapshot"
+        );
+        assert!(!table_dir.path().join(&files[hidden]).exists());
+
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            config,
+            &relation(),
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+        wait_input_endpoint_unhealthy(&pipeline, 20_000);
+        let output = SqlIdentifier::from("test_output1");
+        let read = materialized_rows(&pipeline, &output, &relation()).await;
+        let (_, weights) = read.to_batch().unwrap();
+        assert!(
+            weights.iter().all(|weight| *weight == 1),
+            "each row must be ingested once: {read:?}"
+        );
+        assert_eq!(row_count(&read), hidden as i64 * ROWS_PER_FILE);
+        // The reader retries the missing files. It must not skip them.
+        let completed = wait(
+            || {
+                delta_connector_phase(&pipeline) == 2
+                    || pipeline
+                        .input_endpoint_status(DELTA_TEST_INPUT_ENDPOINT)
+                        .is_ok_and(|status| status.metrics.end_of_input)
+            },
+            3_000,
+        );
+        assert!(
+            completed.is_err(),
+            "the connector must not report the snapshot complete"
+        );
+        pipeline.stop().unwrap();
+    })
+}
+
+/// A table whose log names its files by absolute URLs, such as a shallow
+/// clone, reads its snapshot in one query.
+#[engine_test]
+pub fn snapshot_chunks_absolute_path_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(2, async {
+        let source_dir = TempDir::new().unwrap();
+        let data = write_table_of_files(&source_dir.path().display().to_string(), 3, 5).await;
+
+        // Copy the log, naming each data file by its absolute URL.
+        let clone_dir = TempDir::new().unwrap();
+        let log_dir = clone_dir.path().join("_delta_log");
+        std::fs::create_dir(&log_dir).unwrap();
+        let mut absolute = 0;
+        for entry in std::fs::read_dir(source_dir.path().join("_delta_log")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension() != Some(OsStr::new("json")) {
+                continue;
+            }
+            let mut lines = Vec::new();
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                let mut action: Value = serde_json::from_str(line).unwrap();
+                if let Some(add) = action.get_mut("add") {
+                    let file = source_dir.path().join(add["path"].as_str().unwrap());
+                    add["path"] = json!(url::Url::from_file_path(file).unwrap().to_string());
+                    absolute += 1;
+                }
+                lines.push(serde_json::to_string(&action).unwrap());
+            }
+            std::fs::write(log_dir.join(path.file_name().unwrap()), lines.join("\n")).unwrap();
+        }
+        assert_eq!(absolute, 3);
+
+        let clone_uri = clone_dir.path().display().to_string();
+        let read =
+            off_runtime(move || read_snapshot_in_chunks(engine, &clone_uri, &relation(), &[]));
+        assert_eq!(read, rows_zset(&relation(), &data));
+    })
+}
+
+/// Reads the snapshot of the table at `table_uri` one data file per group,
+/// with `config`, and checks that each row arrives once.
+fn read_snapshot_in_chunks(
+    engine: &dyn PipelineTestEngine,
+    table_uri: &str,
+    relation: &Relation,
+    config: &[(&str, Value)],
+) -> ZSet {
+    let mut connector_config: HashMap<String, Value> = one_file_per_chunk()
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+    connector_config.extend(
+        config
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.clone())),
+    );
+    let json_file =
+        delta_table_snapshot_to_json_values(engine, table_uri, relation, &connector_config);
+    let zset = file_zset(relation, &json_file);
+    let (_, weights) = zset.to_batch().unwrap();
+    assert!(
+        weights.iter().all(|weight| *weight == 1),
+        "each row must be ingested once: {zset:?}"
+    );
+    zset
+}
+
+/// A snapshot read in groups of files masks the rows that a deletion vector
+/// deletes, and resolves columns by field id, as the whole-table read does.
+#[engine_test]
+pub fn snapshot_chunks_id_mapped_deletion_vector_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(2, async {
+        let table_dir = TempDir::new().unwrap();
+        let listed = [
+            uniform_row(1, "alpha", "Coffee Shop", "settled"),
+            uniform_row(2, "beta", "Gas Station", "pending"),
+        ];
+        let masked = [
+            uniform_row(3, "gamma", "Book Store", "settled"),
+            uniform_row(4, "delta", "Bakery", "reversed"),
+        ];
+        write_id_mapped_table_with_deletion_vector(
+            table_dir.path(),
+            &uniform_relation(),
+            &[&listed, &masked],
+            &[1],
+        );
+        let table_uri = table_dir.path().display().to_string();
+
+        let read = off_runtime(move || {
+            read_snapshot_in_chunks(engine, &table_uri, &uniform_relation(), &[])
+        });
+
+        let expected = [listed.to_vec(), masked[..1].to_vec()].concat();
+        assert_eq!(read, rows_zset(&uniform_relation(), &expected));
+    })
+}
+
+/// A snapshot read in groups of files reads the partition columns from the log.
+#[engine_test]
+pub fn snapshot_chunks_partitioned_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(2, async {
+        let table_dir = TempDir::new().unwrap();
+        let first = [uniform_row(1, "alpha", "Coffee Shop", "settled")];
+        let second = [uniform_row(2, "beta", "Gas Station", "pending")];
+        write_id_mapped_table_partitioned(
+            table_dir.path(),
+            &uniform_relation(),
+            ("label", &["alpha", "beta"]),
+            &[&first, &second],
+        );
+        let table_uri = table_dir.path().display().to_string();
+
+        let read = off_runtime(move || {
+            read_snapshot_in_chunks(engine, &table_uri, &uniform_relation(), &[])
+        });
+
+        let expected = [first.to_vec(), second.to_vec()].concat();
+        assert_eq!(read, rows_zset(&uniform_relation(), &expected));
+    })
+}
+
+/// A snapshot read in groups of files applies `snapshot_filter`, including in
+/// the groups whose files the filter cannot match.
+#[engine_test]
+pub fn snapshot_chunks_filter_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(2, async {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let data = write_table_of_files(&table_uri, 10, 5).await;
+
+        let read = off_runtime(move || {
+            read_snapshot_in_chunks(
+                engine,
+                &table_uri,
+                &relation(),
+                &[("snapshot_filter", json!("bigint >= 12 and bigint < 31"))],
+            )
+        });
+
+        let expected: Vec<Value> = data
+            .into_iter()
+            .filter(|row| (12..31).contains(&row["bigint"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(read, rows_zset(&relation(), &expected));
+    })
+}
+
+/// A snapshot read in groups of files finds files whose paths hold a
+/// partition value that the path must percent-encode.
+#[engine_test]
+pub fn snapshot_chunks_encoded_path_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(2, async {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let relation = basic_relation();
+        let arrow_schema = ArrowSchema::new(relation_to_arrow_fields(
+            &relation.fields,
+            delta_schema_options(),
+        ));
+        let mut table = create_table_from_arrow(&table_uri, &arrow_schema, &["s"]).await;
+        let data: Vec<Value> = ["plain", "a b/%=x?#"]
+            .iter()
+            .enumerate()
+            .map(|(id, s)| json!({ "id": id, "b": true, "i": null, "s": s }))
+            .collect();
+        for row in &data {
+            table = write_data_to_table(table, &relation, std::slice::from_ref(row)).await;
+        }
+
+        let read = off_runtime(move || {
+            read_snapshot_in_chunks(engine, &table_uri, &basic_relation(), &[])
+        });
+        assert_eq!(read, rows_zset(&basic_relation(), &data));
+    })
+}
+
+/// In `snapshot_and_follow` mode, a snapshot resumed between groups reads the
+/// rest of its version once, then follows the commits after that version.
+#[engine_test(requires(Storage, Checkpoints, SuspendResume))]
+pub fn snapshot_chunk_resume_then_follow_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        const FILES: i64 = 10;
+        const ROWS_PER_FILE: i64 = 5;
+
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let storage_dir = TempDir::new().unwrap();
+        let mut data = write_table_of_files(&table_uri, FILES, ROWS_PER_FILE).await;
+        let mut config = chunked_snapshot_config();
+        config["mode"] = json!("snapshot_and_follow");
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (_, hidden) = suspend_mid_snapshot(
+            engine,
+            table_dir.path(),
+            storage_dir.path(),
+            &config,
+            &errors,
+            FILES as usize / 2,
+        )
+        .await;
+
+        // A commit after the snapshot version, while the pipeline is suspended.
+        let table = deltalake::open_table(url::Url::from_directory_path(&table_uri).unwrap())
+            .await
+            .unwrap();
+        let later: Vec<Value> = (FILES * ROWS_PER_FILE..(FILES + 1) * ROWS_PER_FILE)
+            .map(delta_test_record)
+            .collect();
+        let table = write_data_to_table(table, &relation(), &later).await;
+        data.extend(later);
+
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            config,
+            &relation(),
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+        let output = SqlIdentifier::from("test_output1");
+        wait_or_connector_error(&pipeline, &output, &relation(), &data, &errors).await;
+        let (_, weights) = materialized_rows(&pipeline, &output, &relation())
+            .await
+            .to_batch()
+            .unwrap();
+        assert!(weights.iter().all(|weight| *weight == 1));
+        assert_eq!(
+            delta_connector_counter(&pipeline, "input_connector_delta_snapshot_records_total"),
+            (FILES - hidden as i64) as u64 * ROWS_PER_FILE as u64,
+        );
+
+        // A commit while the pipeline runs.
+        let more: Vec<Value> = ((FILES + 1) * ROWS_PER_FILE..(FILES + 2) * ROWS_PER_FILE)
+            .map(delta_test_record)
+            .collect();
+        write_data_to_table(table, &relation(), &more).await;
+        data.extend(more);
+        wait_or_connector_error(&pipeline, &output, &relation(), &data, &errors).await;
+        pipeline.stop().unwrap();
+    })
+}
