@@ -1348,7 +1348,8 @@ const LATE_BROKER_DELAY: Duration = Duration::from_secs(12);
 /// the address that the broker advertises.
 #[cfg(test)]
 fn late_broker_proxy(delay: Duration) -> String {
-    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::net::{Shutdown, TcpStream};
+    use tokio::net::TcpSocket;
 
     let broker = default_redpanda_server();
     let broker = broker.split(',').next().unwrap().to_string();
@@ -1358,15 +1359,25 @@ fn late_broker_proxy(delay: Duration) -> String {
         format!("{broker}:9092")
     };
 
-    // Take a free port and close it again, so that connections are refused.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    // Bind a free port and do not listen on it yet, so that connections are
+    // refused.  The socket keeps the port during the delay, so that no other
+    // test can take it.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
     std::thread::spawn(move || {
         sleep(delay);
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let listener = {
+            // `listen` needs a Tokio runtime.  `into_std` takes the listener
+            // out of the runtime again.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .unwrap();
+            let _guard = runtime.enter();
+            socket.listen(128).unwrap().into_std().unwrap()
+        };
+        listener.set_nonblocking(false).unwrap();
         for client in listener.incoming() {
             let Ok(client) = client else { continue };
             let Ok(server) = TcpStream::connect(&broker) else {
