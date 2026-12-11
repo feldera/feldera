@@ -20,7 +20,8 @@ use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
-use tracing::warn;
+use std::time::Instant;
+use tracing::{info, warn};
 
 mod executor;
 mod format;
@@ -188,14 +189,24 @@ pub async fn adhoc_websocket(
 
                     match maybe_args {
                         Ok(args) => {
+                            let start = Instant::now();
+                            info!("ad-hoc query started: {:?}", args.sql);
                             let df = execute_sql(&controller, &args.sql).await;
                             match df {
                                 Ok(df) => {
                                     // If the query is successful, we handle it based on the format.
-                                    if adhoc_query_handler(df, ws_session.clone(), args)
-                                        .await
-                                        .is_err()
-                                    {
+                                    let result =
+                                        adhoc_query_handler(df, ws_session.clone(), args).await;
+                                    let outcome = if result.is_ok() {
+                                        "completed"
+                                    } else {
+                                        "stopped, the client closed the connection"
+                                    };
+                                    info!(
+                                        "ad-hoc query {outcome} after {:.3}s",
+                                        start.elapsed().as_secs_f64()
+                                    );
+                                    if result.is_err() {
                                         // Connection was closed, we exit the loop.
                                         return;
                                     } else {
