@@ -182,6 +182,7 @@ impl PubSubReader {
 
                                 let token = CancellationToken::new();
                                 let handle = tokio::spawn(read_messages(
+                                    subscription.fully_qualified_name().to_string(),
                                     stream,
                                     token.clone(),
                                     queue.clone(),
@@ -227,9 +228,11 @@ impl Message for ReceivedMessage {
     }
 }
 
-/// Queues and acknowledges the messages of `stream` until `token` is
-/// cancelled.  Reports a fatal error if `stream` ends before that.
+/// Queues and acknowledges the messages of `stream`, which reads
+/// `subscription`, until `token` is cancelled.  Reports a fatal error if
+/// `stream` ends before that.
 async fn read_messages<M: Message>(
+    subscription: String,
     mut stream: impl Stream<Item = M> + Unpin,
     token: CancellationToken,
     queue: Arc<InputQueue>,
@@ -263,7 +266,11 @@ async fn read_messages<M: Message>(
         consumer.report_diagnostic(
             true,
             ConnectorDiagnostic::from_anyhow(
-                anyhow!("the Pub/Sub message stream ended"),
+                anyhow!(
+                    "the message stream of Pub/Sub subscription '{subscription}' ended, so the \
+                     connector receives no more messages; make sure that the subscription \
+                     exists and that the credentials can read it, then restart the pipeline"
+                ),
                 &redactor,
             ),
             Some("pubsub"),
@@ -447,6 +454,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(read_messages(
+                "projects/p/subscriptions/s".to_string(),
                 stream::iter(messages).chain(tail),
                 token,
                 Arc::new(InputQueue::new(consumer.clone())),
@@ -487,9 +495,11 @@ mod tests {
     fn the_end_of_the_stream_is_a_fatal_error() {
         let outcome = read(&[(b"last", Ok(()))], true);
         assert_eq!(outcome.parsed, b"last");
-        assert_eq!(
-            outcome.errors,
-            [(true, "the Pub/Sub message stream ended".to_string())]
+        assert!(
+            matches!(&outcome.errors[..], [(true, error)]
+                if error.contains("'projects/p/subscriptions/s' ended")),
+            "{:?}",
+            outcome.errors
         );
     }
 }
