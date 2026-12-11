@@ -861,11 +861,14 @@ pub struct SyncConfig {
     /// Default: 100M
     pub multi_thread_cutoff: Option<String>,
 
-    /// When true, checkpoint downloads use the maximum resources available on
-    /// the host: `transfers` and `checkers` are scaled to the number of CPUs,
-    /// and the download buffer is allowed to grow up to most of the available
-    /// memory. This maximizes download throughput at the cost of higher CPU and
-    /// memory usage during a pull.
+    /// When true, a checkpoint download is sized to the memory that is free
+    /// for the pipeline, to download faster at the cost of more memory
+    /// during a pull. The free memory is what is left of the memory limit of
+    /// the pipeline's container or, without such a limit, the available
+    /// memory of the host. The download buffers may take up to half of it,
+    /// and the download runs one transfer and one checker for each 32 MiB of
+    /// that half, at least 4 and at most 64 of each. The configured
+    /// `transfers` and `checkers` do not apply.
     ///
     /// When false, downloads use the values configured via `transfers`,
     /// `checkers`, and the rclone defaults instead.
