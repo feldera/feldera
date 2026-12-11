@@ -10,6 +10,16 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (output connectors): when a pipeline with the
+  `exactly_once` fault tolerance model starts again and replays its journal,
+  output connectors now send the replayed output without the
+  [output buffer](/connectors#configuring-the-output-buffer), one batch for
+  each transaction. Before, the buffer could cancel a replayed delete with an
+  insert that the sink already had, and a sink that is not fault tolerant,
+  such as `postgres_output`, kept the deleted row
+  ([#8318](https://github.com/feldera/feldera/issues/8318)). The buffer is in
+  use again for the output that follows the replay.
+
 - Incompatible change (SQL): Feldera supports only the UTF-8 character set.
   A type with a `CHARACTER SET` other than UTF-8, such as
   `VARCHAR CHARACTER SET "ISO-8859-1"`, and a string literal with a

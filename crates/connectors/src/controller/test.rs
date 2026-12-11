@@ -6244,14 +6244,16 @@ pub(crate) fn checkpoint_buffered_output(
     (controller, config)
 }
 
-/// The first replay step keeps the record count from the checkpoint.
+/// The first step of an open transaction after a replay keeps the record
+/// count of the replay, which does not use the buffer.
 #[engine_test(requires(Storage, Checkpoints, FaultTolerance))]
-pub fn buffered_output_keeps_checkpoint_counts_during_replay(engine: &dyn PipelineTestEngine) {
+pub fn buffered_output_keeps_replayed_counts_during_transaction(engine: &dyn PipelineTestEngine) {
     let dir = TempDir::new().unwrap();
     let (controller, config) = checkpoint_buffered_output(engine, dir.path(), 2);
+    let input = dir.path().join("input.csv");
 
     // Leave one record in the journal. Its commit is too small to flush the buffer.
-    append_input(&dir.path().join("input.csv"), 2..3);
+    append_input(&input, 2..3);
     wait(
         || output_endpoint_metrics(&controller, "test_output1").buffered_records == 1,
         OUTPUT_TIMEOUT_MS,
@@ -6260,22 +6262,124 @@ pub fn buffered_output_keeps_checkpoint_counts_during_replay(engine: &dyn Pipeli
     controller.stop().unwrap();
 
     let controller = start_output_pause_controller(engine, &config);
-    // Replay opens the transaction on its first step. Its commit enters the buffer
-    // after the endpoint reports that empty step.
-    let metrics = || output_endpoint_metrics(&controller, "test_output1");
+    wait(
+        || output_endpoint_metrics(&controller, "test_output1").total_processed_input_records == 3,
+        OUTPUT_TIMEOUT_MS,
+    )
+    .expect("the endpoint did not send the replayed record");
+    controller.start_transaction().unwrap();
+    check_buffered_transaction_counts(&controller, &input, 3);
+    controller.stop().unwrap();
+}
+
+/// Commits record `records` in the open transaction and checks that
+/// `test_output1` buffers it and keeps its count of `records` records.
+fn check_buffered_transaction_counts(controller: &Controller, input: &Path, records: usize) {
+    append_input(input, records..records + 1);
+    wait_for_processed_records(controller, records + 1);
+    controller
+        .start_commit_transaction(TransactionToCommit::Open)
+        .unwrap();
+
+    // The commit enters the buffer after the endpoint reports the empty
+    // transaction step. It is too small to flush the buffer.
+    let metrics = || output_endpoint_metrics(controller, "test_output1");
     wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS)
-        .expect("the endpoint did not buffer the replayed record");
+        .expect("the endpoint did not buffer the record of the transaction");
     let after = metrics();
-    assert_eq!(after.transmitted_records, 2);
-    // The controller starts its committed step count at zero on restart.
     assert_eq!(
         (
-            after.total_processed_input_records,
-            after.total_processed_steps
+            after.transmitted_records,
+            after.total_processed_input_records
         ),
-        (2, 0)
+        (records as u64, records as u64)
     );
+}
+
+/// The output of a replayed transaction does not use the output buffer
+/// (issue #8318).
+///
+/// The sink has the insert of the first transaction when the pipeline stops.
+/// If the replay put both transactions in the buffer, the delete would cancel
+/// the insert there, and the sink would keep the row.
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn replayed_output_bypasses_output_buffer(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.json");
+    let output = dir.path().join("output1.csv");
+    File::create_new(&input).unwrap();
+    let storage = dir.path().join("storage");
+    create_dir(&storage).unwrap();
+    let mut config = output_pause_config(
+        &input,
+        &output,
+        &dir.path().join("output2.csv"),
+        &storage,
+        false,
+    );
+    config.outputs.remove("test_output2");
+    config
+        .inputs
+        .get_mut("test_input1")
+        .unwrap()
+        .connector_config
+        .format = Some(
+        serde_json::from_value(json!({
+            "name": "json",
+            "config": { "update_format": "insert_delete" },
+        }))
+        .unwrap(),
+    );
+    // The limits are too large to flush the buffer.
+    config
+        .outputs
+        .get_mut("test_output1")
+        .unwrap()
+        .connector_config
+        .output_buffer_config = serde_json::from_value(json!({
+        "enable_output_buffer": true,
+        "max_output_buffer_time_millis": 3_600_000,
+        "max_output_buffer_size_records": 1_000_000,
+    }))
+    .unwrap();
+    let update = |op: &str| {
+        let row = json!({ "id": 0, "b": false, "i": null, "s": "" });
+        let mut file = File::options().append(true).open(&input).unwrap();
+        writeln!(file, "{}", json!({ op: row })).unwrap();
+    };
+
+    let controller = start_output_pause_controller(engine, &config);
+    let metrics = || output_endpoint_metrics(&controller, "test_output1");
+    update("insert");
+    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS)
+        .expect("the endpoint did not buffer the insert");
+    // A pause flushes the buffer, so the sink gets the insert.  Wait for the
+    // buffer count to go back to zero, so that the next wait sees the delete.
+    controller.pause_output_endpoint("test_output1").unwrap();
+    wait(
+        || {
+            let metrics = metrics();
+            metrics.transmitted_records == 1 && metrics.buffered_records == 0
+        },
+        OUTPUT_TIMEOUT_MS,
+    )
+    .expect("the endpoint did not flush the insert");
+    controller.start_output_endpoint("test_output1").unwrap();
+    update("delete");
+    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS)
+        .expect("the endpoint did not buffer the delete");
     controller.stop().unwrap();
+
+    // The replay sends the insert again, then the delete.
+    let controller = start_output_pause_controller(engine, &config);
+    let metrics = || output_endpoint_metrics(&controller, "test_output1");
+    wait(|| metrics().transmitted_records == 2, OUTPUT_TIMEOUT_MS)
+        .expect("the endpoint did not send the replayed transactions");
+    assert_eq!(metrics().buffered_records, 0);
+    controller.stop().unwrap();
+    let updates = read::csv_updates(&relation(), &std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(updates.weights().last(), Some(&-1));
 }
 
 /// A buffered endpoint keeps the counts from its deferred snapshot during an open transaction.
@@ -6830,6 +6934,7 @@ impl SlowFreeOutput {
                     total_processed_input_records: 0,
                     total_processed_steps: step,
                 }),
+                replayed: false,
             });
         }
 
