@@ -111,6 +111,8 @@ public final class DBSPAccumulatorOperator extends DBSPOperator implements IMult
         List<OutputPort> inputs = Linq.list(Linq.map(
                 Utilities.getProperty(node, "inputs").elements(), e -> OutputPort.fromJson(e, decoder)));
         Utilities.enforce(inputs.size() == 1);
+        // Later nodes can refer to the type that this operator wrote
+        fromJsonInner(node, "outputType", decoder, DBSPType.class);
         return new DBSPAccumulatorOperator(CalciteEmptyRel.INSTANCE, inputs.get(0))
                 .addAnnotations(Annotations.fromJson(Utilities.getProperty(node, "annotations")),
                         DBSPAccumulatorOperator.class);
