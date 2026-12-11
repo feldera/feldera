@@ -538,10 +538,6 @@ fn test_nats_output_max_message_size_override() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The full pipeline with the default json output format and message ids:
-/// records flow through the encoder and the endpoint to the stream bound to
-/// the subject, and every message carries a `Nats-Msg-Id` header the
-/// connector derived from the payload without knowing its format.
 /// A publish that the server does not acknowledge makes the sink unhealthy
 /// while it retries, with no error, and healthy again once the server
 /// answers.
@@ -608,6 +604,10 @@ fn test_nats_output_retry_reports_health() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The full pipeline with the default json output format and message ids:
+/// records flow through the encoder and the endpoint to the stream bound to
+/// the subject, and every message carries a `Nats-Msg-Id` header the
+/// connector derived from the payload without knowing its format.
 #[engine_test(services(Nats))]
 pub fn output_pipeline_end_to_end(engine: &dyn PipelineTestEngine) {
     check_output_pipeline_end_to_end(engine).unwrap();
