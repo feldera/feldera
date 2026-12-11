@@ -19,6 +19,8 @@ Source edition can be found on github.
   such a literal to `VARBINARY` gives its UTF-8 bytes
   ([#8323](https://github.com/feldera/feldera/issues/8323)).
 
+## v0.396.0
+
 - Behavior change (SQL): SQL `NULL` values and `VARIANT` values now
   convert consistently (see [the `VARIANT` type](/sql/json#the-variant-type)).
   Before, some conversions produced a `VARIANT` value that was neither
