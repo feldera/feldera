@@ -81,6 +81,7 @@ static ROUTE_MIN_ROLE: &[(&str, &str, Role)] = &[
     ("POST", "/v0/pipelines/{pipeline_name}/samply_profile", Role::Read), // start_samply_profile
     ("DELETE", "/v0/pipelines/{pipeline_name}/staged", Role::Write), // delete_staged_program
     ("PATCH", "/v0/pipelines/{pipeline_name}/staged", Role::Write), // patch_staged_program
+    ("GET", "/v0/pipelines/{pipeline_name}/staged/diff", Role::Read), // get_staged_program_diff
     ("POST", "/v0/pipelines/{pipeline_name}/start", Role::Write), // post_pipeline_start
     ("POST", "/v0/pipelines/{pipeline_name}/start_compaction", Role::Write), // post_pipeline_start_compaction
     ("POST", "/v0/pipelines/{pipeline_name}/start_transaction", Role::Write), // start_transaction

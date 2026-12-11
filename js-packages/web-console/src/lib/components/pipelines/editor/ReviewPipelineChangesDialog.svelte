@@ -1,6 +1,7 @@
 <script lang="ts">
   import { InlineDropdown } from 'common-ui'
   import { errorTextClass } from 'common-ui/statusTone'
+  import { shortenVersion } from 'profiler-layout'
   import { slide } from 'svelte/transition'
   import IconLoader from '#assets/icons/generic/loader-alt.svg?component'
   import RBAC from '#lib/components/auth/RBAC.svelte'
@@ -12,13 +13,24 @@
     changes,
     onCancel,
     onApprove,
-    titleEnd
+    titleEnd,
+    description = 'This pipeline has been modified while it was suspended. Please review the following updates before resuming.',
+    approveLabel = 'Approve and Continue',
+    approvingLabel = 'Approving...',
+    versionChange
   }: {
     changes: PipelineDiff
     onCancel: () => void
     onApprove: () => Promise<void>
     titleEnd?: Snippet
+    description?: string
+    approveLabel?: string
+    approvingLabel?: string
+    /** The Feldera versions that compiled the running and the new program, when they differ */
+    versionChange?: { from: string; to: string }
   } = $props()
+
+  let showFullVersions = $state(false)
 
   const numRelationsToRemove = $derived(
     changes.tables.removed.length + changes.views.removed.length
@@ -52,7 +64,7 @@
   <div class="place-self-center text-2xl font-semibold">Review Pipeline Changes</div>
   {@render titleEnd?.()}
 </div>
-<div class="flex flex-col gap-2 md:gap-8">
+<div class="flex flex-col gap-2 md:gap-4">
   {#if changes.error}
     <div class="mb-4 rounded-container border border-warning-500 p-4 text-warning-950-50">
       <div class="flex items-center gap-2">
@@ -63,15 +75,37 @@
     </div>
   {/if}
 
+  <div class="flex flex-col gap-1">
+    <div>{description}</div>
+  </div>
+
   <div>
-    This pipeline has been modified while it was suspended. Please review the following updates
-    before resuming.
+    {#if versionChange}
+      <div>
+        Version change: from {shortenVersion(versionChange.from)} to {shortenVersion(
+          versionChange.to
+        )}
+        <button
+          onclick={() => (showFullVersions = !showFullVersions)}
+          class="text-surface-600-400 underline hover:text-surface-950-50"
+          data-testid="btn-review-version-change"
+        >
+          {showFullVersions ? 'Show less' : 'Show more'}
+        </button>
+      </div>
+      {#if showFullVersions}
+        <div class="break-all text-surface-950-50" transition:slide>
+          <div>From: {versionChange.from}</div>
+          <div>To: {versionChange.to}</div>
+        </div>
+      {/if}
+    {/if}
   </div>
 
   {#snippet list(title: string, items: string[], iconClass: string, itemClass?: string)}
     <div class="flex flex-col gap-2">
       <div class="flex flex-nowrap items-center gap-2">
-        <span class="h-[14px] w-4 {iconClass}"></span>
+        <span class="text-[16px] {iconClass}"></span>
         {title}:
       </div>
       {#each items as item}
@@ -332,7 +366,7 @@
       {#await approvingPromise}
         <button class="pointer-events-none btn preset-filled-primary-500 pr-8">
           <IconLoader class="mr-4 h-5 flex-none animate-spin fill-surface-50"></IconLoader>
-          Approving...
+          {approvingLabel}
         </button>
       {:then _}
         <button
@@ -341,7 +375,7 @@
             approvingPromise = onApprove().then(() => onCancel())
           }}
         >
-          Approve and Continue
+          {approveLabel}
         </button>
       {/await}
     </RBAC>

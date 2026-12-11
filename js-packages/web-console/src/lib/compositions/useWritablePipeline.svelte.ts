@@ -3,13 +3,48 @@ import {
   type PipelineManagerApi,
   usePipelineManager
 } from '#lib/compositions/usePipelineManager.svelte.ts'
-import type { ExtendedPipeline, Pipeline, PipelineThumb } from '#lib/services/pipelineManager.ts'
+import type {
+  ExtendedPipeline,
+  Pipeline,
+  PipelineThumb,
+  StagedProgram,
+  StagedProgramPatch
+} from '#lib/services/pipelineManager.ts'
 
 // Module-level because `writablePipeline` is re-created whenever the pipeline changes.
 const pendingPatches = new Set<Promise<unknown>>()
 
 /** Wait for every pipeline patch in flight. Rejects if one of them fails. */
 export const settlePendingPatches = () => Promise.all(pendingPatches)
+
+/** The staged program, or a copy of the active program to stage when nothing is staged. */
+export const stagedOrActiveProgram = (pipeline: ExtendedPipeline): StagedProgram =>
+  pipeline.stagedProgram ?? {
+    programCode: pipeline.programCode,
+    programUdfRs: pipeline.programUdfRs,
+    programUdfToml: pipeline.programUdfToml,
+    programConfig: pipeline.programConfig,
+    compilerOutput: { sql: undefined, rust: undefined, systemError: undefined }
+  }
+
+/** Tracks a request until it settles, then applies its response if the pipeline is still open. */
+const trackPatch = async (
+  pipeline: { current: ExtendedPipeline | undefined },
+  request: Promise<ExtendedPipeline>,
+  applyResponse: (pipeline: ExtendedPipeline) => void
+) => {
+  const id = pipeline.current?.id
+  pendingPatches.add(request)
+  const forget = () => pendingPatches.delete(request)
+  request.then(forget, forget)
+  const res = await request
+  // Do not apply the response if the user opened another pipeline meanwhile
+  if (pipeline.current?.id !== id) {
+    return undefined
+  }
+  applyResponse(res)
+  return res
+}
 
 export const writablePipeline = ({
   api,
@@ -38,20 +73,37 @@ export const writablePipeline = ({
       if (optimistic) {
         update(newPipeline)
       }
-      const { id, name } = pipeline.current
-      const request = api.patchPipeline(name, newPipeline)
-      pendingPatches.add(request)
-      const forget = () => pendingPatches.delete(request)
-      request.then(forget, forget)
-      const res = await request
-      // Do not apply the response if the user opened another pipeline meanwhile
-      if (pipeline.current?.id !== id) {
-        return undefined
+      return trackPatch(pipeline, api.patchPipeline(pipeline.current.name, newPipeline), (res) => {
+        if (!optimistic) {
+          set(res)
+        }
+      })
+    },
+    /**
+     * Stage program changes, which compile while the pipeline runs the active program.
+     * With `optimistic`, the editor shows the change at once and ignores the response.
+     * Resolves to `undefined` if another pipeline is open when the response arrives.
+     */
+    async patchStaged(program: StagedProgramPatch, optimistic?: boolean) {
+      if (!pipeline.current) {
+        return
       }
-      if (!optimistic) {
-        set(res)
+      if (optimistic) {
+        update({ stagedProgram: { ...stagedOrActiveProgram(pipeline.current), ...program } })
       }
-      return res
+      const request = api.patchStagedProgram(pipeline.current.name, program)
+      return trackPatch(pipeline, request, (res) => {
+        if (!optimistic) {
+          set(res)
+        }
+      })
+    },
+    /** Discard the staged program. The editor then shows the active program again. */
+    async discardStaged() {
+      if (!pipeline.current) {
+        return
+      }
+      return trackPatch(pipeline, api.deleteStagedProgram(pipeline.current.name), set)
     }
   }
 }
@@ -60,6 +112,8 @@ export type WritablePipeline<T extends boolean = false> = T extends true
   ? {
       current: NonNullable<ReturnType<typeof writablePipeline>['current']>
       patch: ReturnType<typeof writablePipeline>['patch']
+      patchStaged: ReturnType<typeof writablePipeline>['patchStaged']
+      discardStaged: ReturnType<typeof writablePipeline>['discardStaged']
     }
   : ReturnType<typeof writablePipeline>
 

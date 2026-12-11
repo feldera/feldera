@@ -22,6 +22,12 @@
     },
     async patch() {
       return pipelineProp.current
+    },
+    async patchStaged() {
+      return pipelineProp.current
+    },
+    async discardStaged() {
+      return pipelineProp.current
     }
   }
 </script>

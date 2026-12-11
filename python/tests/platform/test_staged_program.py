@@ -65,11 +65,24 @@ def start_staged(pipeline, staged_version: int, expected: PipelineStatus):
     assert active.program_status_since == staged["program_status_since"]
 
 
+def assert_staged_diff_error(pipeline_name: str, error_code: str) -> dict:
+    """GET the diff of the staged program and check that it fails with `error_code`."""
+    response = get(f"{API_PREFIX}/pipelines/{pipeline_name}/staged/diff")
+    assert response.status_code == 404, response.text
+    error = response.json()
+    assert error["error_code"] == error_code, error
+    return error
+
+
 @gen_pipeline_name
 def test_staged_program_compiles_while_running(pipeline_name):
     """A staged program compiles while the pipeline runs, and the next start uses it."""
     pipeline = start_running_pipeline(pipeline_name)
     staged_version = stage_and_compile(pipeline)
+
+    diff = get(f"{API_PREFIX}/pipelines/{pipeline_name}/staged/diff")
+    assert diff.status_code == 200, diff.text
+    assert diff.json()["program_diff"]["added_views"] == ["v2"]
 
     pipeline.stop(force=True)
     start_staged(pipeline, staged_version, PipelineStatus.RUNNING)
@@ -101,6 +114,7 @@ def test_staged_program_bootstraps_from_checkpoint(pipeline_name):
 def test_staged_program_discard_and_errors(pipeline_name):
     """The SDK discards a staged program, reports a failed compilation, and refuses its start."""
     pipeline = start_running_pipeline(pipeline_name)
+    assert_staged_diff_error(pipeline_name, "StagedProgramNotFound")
 
     # Staging the active program stages nothing.
     active_code = pipeline.program_code()
@@ -117,6 +131,9 @@ def test_staged_program_discard_and_errors(pipeline_name):
 
     with pytest.raises(RuntimeError, match="SqlError"):
         pipeline.stage(sql="CREATE VIEW broken AS SELECT * FROM missing;")
+    # A staged program that does not compile has no dataflow to compare.
+    error = assert_staged_diff_error(pipeline_name, "StagedProgramNotCompiled")
+    assert "compilation status is sql_error" in error["message"]
 
     pipeline.stop(force=True)
     with pytest.raises(FelderaAPIError) as err:

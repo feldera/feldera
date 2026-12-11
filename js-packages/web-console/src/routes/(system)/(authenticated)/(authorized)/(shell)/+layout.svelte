@@ -19,6 +19,7 @@
   import { useContextDrawer } from '#lib/compositions/layout/useContextDrawer.svelte.ts'
   import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
   import { useRefreshPipelineList } from '#lib/compositions/pipelines/usePipelineList.svelte.ts'
+  import { useStagedProgramRestartWatcher } from '#lib/compositions/pipelines/useStagedProgramRestart.svelte.ts'
   import { useIsEnterprise } from '#lib/compositions/useEdition.svelte.ts'
   import { usePipelineAction } from '#lib/compositions/usePipelineAction.svelte.ts'
   import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
@@ -46,6 +47,7 @@
   useRefreshPipelineList()
   useRefreshClusterHealth()
   usePipelineAction()
+  useStagedProgramRestartWatcher()
 
   const rightDrawer = useAdaptiveDrawer('right')
   const contextDrawer = useContextDrawer()
