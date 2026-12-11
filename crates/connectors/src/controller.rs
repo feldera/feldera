@@ -3230,6 +3230,10 @@ struct CircuitThread {
 
     commit_updates: Option<CommitUpdates>,
 
+    /// Whether a call of the circuit's driver has failed.  The start of the pipeline then
+    /// does not wait for the first transaction to commit, because the commit may never end.
+    driver_failed: bool,
+
     /// Throttles concurrent-bootstrap progress logging/metric updates, reusing
     /// the same cadence as regular transaction-commit progress.
     concurrent_bootstrap_updates: Option<CommitUpdates>,
@@ -3952,6 +3956,7 @@ impl CircuitThread {
             input_metadata: input_metadata.unwrap_or_default(),
             input_positions,
             commit_updates: None,
+            driver_failed: false,
             concurrent_bootstrap_updates: None,
             bootstrapping,
             pending_step_metadata: None,
@@ -3968,7 +3973,8 @@ impl CircuitThread {
     /// # Arguments
     ///
     /// * `init_status_sender` - A channel sender to report the result of the initialization.
-    ///   The circuit is considered fully initialized after executing the first step.
+    ///   The circuit is considered fully initialized when the transaction of the first
+    ///   step has committed.
     fn run(
         &mut self,
         init_status_sender: &SyncSender<Result<Arc<ControllerInner>, ControllerError>>,
@@ -4005,14 +4011,14 @@ impl CircuitThread {
                 .set_concurrent_bootstrap_phase(ConcurrentBootstrapPhase::ConcurrentBootstrapping);
         }
 
-        // Run a single step, which is probably empty, before reporting that
+        // Run the first transaction, which is probably empty, before reporting that
         // initialization is complete.  This is needed to make ad-hoc snapshots
         // up-to-date before making them available to the user.
         //
         // Skip this during bootstrap to avoid a slow first step. We don't guarantee
         // that view snapshots are up-to-date until bootstrap is complete.
         if !self.bootstrapping
-            && let Err(error) = self.step()
+            && let Err(error) = self.run_first_transaction()
         {
             let _ = init_status_sender.send(Err(error));
             return Ok(());
@@ -4364,6 +4370,38 @@ impl CircuitThread {
     fn clear_restoring(&mut self) {
         self.controller.restoring.store(false, Ordering::Release);
         self.backpressure_thread.start();
+    }
+
+    /// Steps the circuit until the transaction of the first step has committed.
+    ///
+    /// The step that ends a transaction updates the ad-hoc snapshots, and a commit can
+    /// outlast a step: a driver may return from a step before the commit ends.  A
+    /// transaction that the first step leaves open, because the API or an input endpoint
+    /// started it, commits later, so the function does not wait for it.  Neither does it
+    /// wait for a commit after a call of the driver has failed, because that commit may
+    /// never end.
+    ///
+    /// # Returns
+    ///
+    /// An error if a step fails.
+    fn run_first_transaction(&mut self) -> Result<(), ControllerError> {
+        loop {
+            let stepped = self.step()?;
+            let committing = self.controller.transaction_commit_in_progress();
+            if !stepped || !committing || self.driver_failed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reports an error of a call of the circuit's driver.
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - The error that the call returned.
+    fn driver_error(&mut self, error: ControllerError) {
+        self.driver_failed = true;
+        self.controller.error(Arc::new(error), None);
     }
 
     fn finish_replaying(&mut self) {
@@ -4733,7 +4771,7 @@ impl CircuitThread {
         // its error rather than panicking, so the pipeline fails with the
         // worker's explanation instead of a bare controller panic.
         if let Err(error) = self.advance_transaction(total_consumed) {
-            self.controller.error(Arc::new(error), None);
+            self.driver_error(error);
             return;
         }
 
@@ -4747,7 +4785,7 @@ impl CircuitThread {
                 .with_tooltip(|| format!("step {}", self.step))
                 .in_scope(|| self.circuit.step(STEP_MAX_WAIT))
                 .unwrap_or_else(|e| {
-                    self.controller.error(Arc::new(e), None);
+                    self.driver_error(e);
                     false
                 });
 
@@ -4836,7 +4874,7 @@ impl CircuitThread {
             match committed {
                 Ok(true) => self.transaction_committed(),
                 Ok(false) => (),
-                Err(e) => self.controller.error(Arc::new(e), None),
+                Err(e) => self.driver_error(e),
             }
             debug!("circuit thread: 'circuit.transaction' returned");
         }
