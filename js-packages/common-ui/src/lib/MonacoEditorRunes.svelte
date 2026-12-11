@@ -69,8 +69,23 @@
     editor.setModel(model)
   })
 
+  let lineCount = $state(1)
   $effect(() => {
-    editor?.updateOptions(options ?? {})
+    if (!model) {
+      return
+    }
+    lineCount = model.getLineCount()
+    const subscription = model.onDidChangeContent(() => (lineCount = model.getLineCount()))
+    return () => subscription.dispose()
+  })
+  // `options.lineNumbersMinChars` is the minimum. The gutter is one digit wider than the
+  // last line number, so the numbers never touch the left edge.
+  const lineNumbersMinChars = $derived(
+    Math.max(options?.lineNumbersMinChars ?? 5, String(lineCount).length + 1)
+  )
+
+  $effect(() => {
+    editor?.updateOptions({ ...options, lineNumbersMinChars })
   })
 
   $effect(() => {
@@ -143,6 +158,7 @@
       // `monaco.editor.remeasureFonts()` after a webfont swap.
       disableMonospaceOptimizations: true,
       ...options,
+      lineNumbersMinChars,
       model: null
     })
 
