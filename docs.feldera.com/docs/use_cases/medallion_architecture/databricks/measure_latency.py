@@ -56,7 +56,10 @@ def report(client: FelderaClient) -> None:
             continue
 
         f = conn["completed_frontier"]
+        # `version` is null until the connector processes a table version.
         version = f.get("metadata", {}).get("version")
+        if version is None:
+            version = "-"
         ingested = parse_ts(f["ingested_at"])
         processed = parse_ts(f["processed_at"])
         completed = parse_ts(f["completed_at"])
