@@ -13,6 +13,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewDeclarationOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRanges;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
@@ -262,6 +263,8 @@ public class ToJsonVisitor extends CircuitVisitor {
                 this.processNested(op.to(DBSPNestedOperator.class));
             } else if (op.is(DBSPAccumulatorOperator.class)) {
                 this.processMultiOutput(op, DBSPAccumulatorOperator.OPERATION);
+            } else if (op.is(DBSPLinearAggregateKernelOperator.class)) {
+                this.processMultiOutput(op, DBSPLinearAggregateKernelOperator.OPERATION);
             } else {
                 DBSPOperatorWithError withError = op.to(DBSPOperatorWithError.class);
                 this.processMultiOutput(withError, withError.operation);
@@ -292,6 +295,8 @@ public class ToJsonVisitor extends CircuitVisitor {
                 this.processMultiOutput(withError, withError.operation);
             } else if (op.is(DBSPAccumulatorOperator.class)) {
                 this.processMultiOutput(op, DBSPAccumulatorOperator.OPERATION);
+            } else if (op.is(DBSPLinearAggregateKernelOperator.class)) {
+                this.processMultiOutput(op, DBSPLinearAggregateKernelOperator.OPERATION);
             } else if (op.is(DBSPInputMapWithWaterlineOperator.class)) {
                 this.processInputMapWithWaterline(op.to(DBSPInputMapWithWaterlineOperator.class));
             }
