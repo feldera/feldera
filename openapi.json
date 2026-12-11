@@ -5916,6 +5916,74 @@
         ]
       }
     },
+    "/v0/pipelines/{pipeline_name}/staged/diff": {
+      "get": {
+        "tags": [
+          "Pipeline Lifecycle"
+        ],
+        "summary": "Compute Staged Program Diff",
+        "description": "Required role: `read` or higher.\n\nCompute the diff between the active program and the staged program, without modifying or\nrestarting the pipeline. A start with the staged program from a checkpoint computes the same\ndiff.\n\nThe diff uses the stored output of the SQL compiler. It is available as soon as the SQL of the\nstaged program compiles, and it does not run the compiler.",
+        "operationId": "get_staged_program_diff",
+        "parameters": [
+          {
+            "name": "pipeline_name",
+            "in": "path",
+            "description": "Unique pipeline name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Diff successfully computed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineDiff"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The change cannot be bootstrapped",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Pipeline with that name does not exist, it has no staged program, or the SQL of the active or the staged program is not compiled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "JSON web token (JWT) or API key": []
+          }
+        ]
+      }
+    },
     "/v0/pipelines/{pipeline_name}/start": {
       "post": {
         "tags": [

@@ -19,7 +19,8 @@ export type { ZipItem } from 'but-unzip'
 export {
   buildGlobalMetrics,
   type GlobalMetricEntry,
-  type GlobalMetrics
+  type GlobalMetrics,
+  shortenVersion
 } from './functions/globalMetrics'
 export { createLoadGuard } from './functions/loadGuard'
 export { createLookupCoordinator, type LookupCoordinator } from './functions/lookup'

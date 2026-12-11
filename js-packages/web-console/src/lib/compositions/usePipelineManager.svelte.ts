@@ -7,6 +7,7 @@ import {
   collectSamplyProfile,
   deleteApiKey,
   deletePipeline,
+  deleteStagedProgram,
   dismissDeploymentError,
   type FetchOptions,
   getApiKeys,
@@ -27,12 +28,15 @@ import {
   getPipelines,
   getPipelineThumb,
   getSamplyProfile,
+  getStagedProgramDiff,
   patchPipeline,
+  patchStagedProgram,
   pipelineLogsStream,
   pipelineTimeSeriesStream,
   postApiKey,
   postPipeline,
   postPipelineAction,
+  postPipelineStartStaged,
   postUpdateRuntime,
   putPipeline,
   relationEgressStream,
@@ -192,6 +196,19 @@ export const usePipelineManager = (options?: FetchOptions) => {
       patchPipeline: reportError(
         patchPipeline,
         (pipelineName) => `Failed to update ${pipelineName} pipeline`
+      ),
+      patchStagedProgram: reportError(
+        patchStagedProgram,
+        (pipelineName) => `Failed to stage the changes to ${pipelineName} pipeline`
+      ),
+      deleteStagedProgram: reportError(
+        deleteStagedProgram,
+        (pipelineName) => `Failed to discard the changes to ${pipelineName} pipeline`
+      ),
+      getStagedProgramDiff: getStagedProgramDiff,
+      postPipelineStartStaged: reportError(
+        postPipelineStartStaged,
+        (pipelineName) => `Failed to start ${pipelineName} pipeline with the changes`
       ),
       getPipelines: trackHealth(getPipelines),
       getPipelineThumb: reportError(

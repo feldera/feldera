@@ -197,6 +197,7 @@ It contains the following fields:
         endpoints::pipeline_management::patch_pipeline,
         endpoints::pipeline_management::patch_staged_program,
         endpoints::pipeline_management::delete_staged_program,
+        endpoints::pipeline_management::get_staged_program_diff,
         endpoints::pipeline_management::post_update_runtime,
         endpoints::pipeline_management::post_pipeline_diff,
         endpoints::pipeline_management::post_validate_program,
@@ -1049,6 +1050,7 @@ fn api_scope(base_path: &str) -> Scope {
         .service(endpoints::pipeline_management::patch_pipeline)
         .service(endpoints::pipeline_management::patch_staged_program)
         .service(endpoints::pipeline_management::delete_staged_program)
+        .service(endpoints::pipeline_management::get_staged_program_diff)
         .service(endpoints::pipeline_management::post_pipeline_testing)
         .service(endpoints::pipeline_management::post_update_runtime)
         .service(endpoints::pipeline_management::post_pipeline_diff)

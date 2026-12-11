@@ -475,7 +475,9 @@
 
 {#snippet statusBarCenter()}
   {#if pipelineThumb}
-    {@const programStatus = programStatusOf(pipelineThumb.status)}
+    <!-- A staged program compiles while the pipeline runs, so the icons show its status. -->
+    {@const programStatus =
+      pipelineThumb.stagedProgramStatus?.status ?? programStatusOf(pipelineThumb.status)}
     <div class="contents text-md text-surface-700-300">
       <ProgramStatus {programStatus}></ProgramStatus>
       <div class="flex items-center gap-2 pl-1">
