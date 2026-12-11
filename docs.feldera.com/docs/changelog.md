@@ -102,6 +102,34 @@ Source edition can be found on github.
   older checkpoints without this flag, the status reports `fatal: false`.
   `fatal_error` shows the first fatal error of the current run only, as before.
 
+- Behavior change (connectors): connectors now report errors and health with
+  the same meaning.  A fatal error means that the connector stopped.  A
+  non-fatal error means that the connector lost some data and continues.  A
+  connector that retries, and loses no data, reports itself unhealthy, and
+  healthy again when it stops retrying.  If you monitor the errors or the
+  health of connectors, these reports change
+  ([#8166](https://github.com/feldera/feldera/issues/8166)):
+  - A retry is now reported in the health, and no longer as an error, in the
+    NATS input and output, the Kafka fault-tolerant output, and the
+    PostgreSQL output connectors.  A failed acknowledgment in the Pub/Sub
+    input connector is now only a warning in the log.
+  - Lost data is now reported only as an error, and no longer keeps the
+    connector unhealthy, in the Kafka output without fault tolerance, and in
+    the DynamoDB, Delta Lake, Iceberg, and PostgreSQL output connectors.  A
+    batch that the PostgreSQL output connector drops is now a non-fatal
+    error, because the connector continues.
+  - The S3 input connector retries a failed object listing `max_retries`
+    times, and then reports a fatal error.  Before, the input ended as if
+    it had read all the objects.
+  - The Pub/Sub input connector reports a fatal error when its message
+    stream ends.  Before, it stopped reading with no report.
+  - The PostgreSQL CDC input connector reports a non-fatal error for an
+    update that it skips because of unchanged TOAST columns, and for a
+    `TRUNCATE` of the source table.  It also reports its health.
+  - The Kafka fault-tolerant input, NATS input, and S2 input connectors stop
+    when a record fails to flush, which is a fatal error.  Before, they
+    continued to read.
+
 - Incompatible change: `GET /v0/pipelines/{name}/samply_profile?latest=true`
   returns 204 No Content without a `Retry-After` header when no Samply
   profile was collected. Before, it returned 400 with `NoSamplyProfile`.
