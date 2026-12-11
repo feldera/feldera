@@ -2,33 +2,132 @@ use crate::tls::{
     parse_certs, parse_private_key, resolve_ca_pem, resolve_chain_pem, resolve_client_cert_pem,
     resolve_client_key_pem,
 };
-use anyhow::{Result as AnyResult, anyhow};
+use anyhow::{Result as AnyResult, anyhow, bail};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, OutputEndpoint, OutputEndpointCallbacks};
+use feldera_adapterlib::utils::backoff::calculate_backoff_delay;
+use feldera_storage::tokio::TOKIO;
+use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::{redis::RedisOutputConfig, tls::TlsConfig};
-use redis::{ClientTlsConfig, ConnectionInfo, Pipeline, TlsCertificates};
+use redis::aio::MultiplexedConnection;
+use redis::{
+    AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionInfo, ErrorKind, Pipeline,
+    RedisError, RetryMethod, TlsCertificates,
+};
+use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
-use tracing::{info_span, span::EnteredSpan};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+use tracing::{info, info_span, span::EnteredSpan, warn};
+
+/// A connection that was idle for longer than this is replaced before it is
+/// used again. A firewall, NAT gateway, or load balancer can drop an idle
+/// connection without notice, usually after 4 to 10 minutes, and a write on
+/// such a connection gets no reply.
+const IDLE_RECONNECT: Duration = Duration::from_secs(60);
+
+/// While the endpoint is unhealthy, an empty batch checks the connection at
+/// most this often, so that the endpoint can report healthy again.
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// After a probe finds that Redis answers on a new connection, the reply on
+/// the old connection gets this long to arrive before the endpoint treats the
+/// old connection as lost.
+const LATE_REPLY_GRACE: Duration = Duration::from_millis(100);
 
 /// Handles output to Redis.
 ///
-/// This connector sets the output pair.
+/// The endpoint writes each batch as one transaction on one long-lived
+/// connection, and opens a new connection only after an error or after the
+/// connection was idle. A pool would not help: the controller calls the
+/// endpoint from one thread, one batch at a time.
+///
+/// The endpoint runs the asynchronous redis client on [`TOKIO`], so that every
+/// wait also watches for the shutdown of the pipeline and ends when it comes.
 pub struct RedisOutputEndpoint {
+    /// Redacts secrets in the errors that the endpoint reports.
     redactor: Arc<SecretRedactor>,
-    config: ConnectionInfo,
-    /// The certificates from the TLS options, or `None` to use the system
-    /// root certificates and no client certificate.
-    certificates: Option<TlsCertificates>,
-    pool: Option<r2d2::Pool<redis::Client>>,
-    pipeline: Option<redis::Pipeline>,
+    client: Client,
+    max_retries: Option<u32>,
+    timeout: Duration,
+    /// [`IDLE_RECONNECT`], or shorter in tests.
+    idle_reconnect: Duration,
+    /// `ControllerInner::shutdown_token`, which ends the waits when the
+    /// pipeline stops.
+    shutdown: CancellationToken,
+    /// The connection and the time of its last reply. `None` before `connect`
+    /// and after an error.
+    connection: Option<(MultiplexedConnection, Instant)>,
+    pipeline: Option<Pipeline>,
+    callbacks: Option<Arc<dyn OutputEndpointCallbacks>>,
+    /// Whether the last health report was unhealthy.
+    unhealthy: bool,
+    /// When an empty batch last checked the connection.
+    last_health_check: Option<Instant>,
+}
+
+/// What [`RedisOutputEndpoint::with_retries`] does.
+enum Operation<'a> {
+    /// Opens the first connection.
+    Connect,
+    /// Writes `pipeline`, a transaction of `count` updates.
+    Write {
+        pipeline: &'a Pipeline,
+        count: usize,
+    },
+}
+
+impl Operation<'_> {
+    /// The operation, for messages.
+    fn describe(&self) -> String {
+        match self {
+            Self::Connect => "connect to Redis".to_string(),
+            Self::Write { count, .. } => format!("write a transaction of {count} updates"),
+        }
+    }
+
+    /// What happens to the updates when the operation fails.
+    /// `maybe_applied` is true if Redis may have received the whole
+    /// transaction.
+    fn consequence(&self, maybe_applied: bool) -> String {
+        match (self, maybe_applied) {
+            (Self::Connect, _) => String::new(),
+            (Self::Write { count, .. }, false) => format!("; the {count} updates are lost"),
+            (Self::Write { count, .. }, true) => format!(
+                "; Redis may have applied the {count} updates or a part of them, and the rest are lost"
+            ),
+        }
+    }
+}
+
+/// Why an attempt failed.
+enum AttemptError {
+    /// `error` ended the attempt. `maybe_applied` is true if Redis may have
+    /// received the whole transaction and applied it.
+    Failed {
+        error: RedisError,
+        maybe_applied: bool,
+    },
+    /// The pipeline stopped during the attempt.
+    Shutdown { maybe_applied: bool },
+}
+
+impl AttemptError {
+    fn not_applied(error: RedisError) -> Self {
+        Self::Failed {
+            error,
+            maybe_applied: false,
+        }
+    }
 }
 
 impl RedisOutputEndpoint {
     pub fn new(
         config: RedisOutputConfig,
         endpoint_name: &str,
+        shutdown: CancellationToken,
         redactor: Arc<SecretRedactor>,
     ) -> AnyResult<Self> {
         let diagnostic = |e| ConnectorDiagnostic::from_anyhow(e, &redactor);
@@ -36,80 +135,356 @@ impl RedisOutputEndpoint {
             .validate()
             .map_err(|e| anyhow!("invalid Redis output configuration: {e}"))
             .map_err(diagnostic)?;
-        let connection_info = ConnectionInfo::from_str(&config.connection_string)
+        let info = ConnectionInfo::from_str(&config.connection_string)
             .map_err(|e| anyhow!("error parsing Redis connection string: {e}"))
             .map_err(diagnostic)?;
+        // The certificates are read and checked once, when the endpoint is
+        // made, and the client keeps them for each connection.
         let certificates = tls_certificates(&config.tls, endpoint_name).map_err(diagnostic)?;
+        let client = match certificates {
+            Some(certificates) => Client::build_with_tls(info, certificates),
+            None => Client::open(info),
+        }
+        .map_err(|e| anyhow!("error creating the Redis client: {e}"))
+        .map_err(diagnostic)?;
+        let timeout = config.timeout();
+        if timeout.is_zero() {
+            return Err(ConnectorDiagnostic::fixed(
+                "redis_output: `timeout` must be greater than 0",
+            )
+            .into());
+        }
         Ok(Self {
             redactor,
-            config: connection_info,
-            certificates,
-            pool: None,
+            client,
+            max_retries: config.max_retries,
+            timeout,
+            idle_reconnect: IDLE_RECONNECT,
+            shutdown,
+            connection: None,
             pipeline: None,
+            callbacks: None,
+            unhealthy: false,
+            last_health_check: None,
         })
     }
 
-    /// Returns a client for the configured server, with the configured TLS
-    /// certificates.
-    fn client(&self) -> AnyResult<redis::Client> {
-        match &self.certificates {
-            Some(certificates) => {
-                redis::Client::build_with_tls(self.config.clone(), certificates.clone())
-            }
-            None => redis::Client::open(self.config.clone()),
-        }
-        .map_err(|e| anyhow!("error connecting to the Redis server: {e}"))
+    /// Replaces a connection that was idle for longer than `idle_reconnect`.
+    #[cfg(test)]
+    pub(super) fn set_idle_reconnect(&mut self, idle_reconnect: Duration) {
+        self.idle_reconnect = idle_reconnect;
     }
 
-    fn open_connection_pool(&mut self) -> AnyResult<()> {
-        let _guard = self.span();
-        let client = self.client()?;
-        let pool = r2d2::Pool::builder()
-            .build(client)
-            .map_err(|e| anyhow!("error opening a connection pool to the Redis server: {e}"))?;
-
-        self.pool = Some(pool);
-
-        Ok(())
-    }
-
-    fn execute_pipeline(&mut self) -> AnyResult<()> {
-        let mut conn = self
-            .pool
-            .clone()
-            .ok_or_else(|| anyhow!(
-                "redis: trying to get connection from pool before the pool is initialized: unreachable"
-            ))?
-            .get().map_err(|e| anyhow!("redis: error trying to get a connection from redis connection pool: {e}"))?;
-
-        let pipeline = std::mem::take(&mut self.pipeline);
-
-        let pipeline = pipeline
-            .ok_or_else(|| anyhow!("redis: batch_end called before batch_start: unreachable"))?;
-
-        let count = pipeline.cmd_iter().count();
-
-        pipeline
-            .exec(&mut conn)
-            .map_err(|e| anyhow!("redis: error committing Redis transaction; {count} uncommitted updates will be lost: {e}"))?;
-
-        Ok(())
+    /// The client of the endpoint, for tests that connect as it does.
+    #[cfg(test)]
+    fn client(&self) -> &Client {
+        &self.client
     }
 
     pub fn span(&self) -> EnteredSpan {
         info_span!(
             "redis_output",
             ft = false,
-            config = self.config.addr.to_string()
+            config = self.client.get_connection_info().addr.to_string()
         )
         .entered()
+    }
+
+    /// Opens a connection within `timeout`. The connection itself has no
+    /// response timeout: Redis replies to a transaction only after it runs it,
+    /// which can take longer.
+    async fn open(&self) -> Result<MultiplexedConnection, RedisError> {
+        let config = AsyncConnectionConfig::new().set_connection_timeout(self.timeout);
+        self.client
+            .get_multiplexed_async_connection_with_config(&config)
+            .await
+    }
+
+    /// Returns the held connection, or a new connection if there is none or
+    /// if the held one was idle for longer than `idle_reconnect`.
+    async fn take_connection(&mut self) -> Result<MultiplexedConnection, AttemptError> {
+        if let Some((connection, last_reply)) = self.connection.take()
+            && last_reply.elapsed() < self.idle_reconnect
+        {
+            return Ok(connection);
+        }
+        let shutdown = self.shutdown.clone();
+        tokio::select! {
+            connection = self.open() => connection.map_err(AttemptError::not_applied),
+            _ = shutdown.cancelled() => Err(AttemptError::Shutdown { maybe_applied: false }),
+        }
+    }
+
+    /// Returns whether Redis answers a `PING` on `connection` within `timeout`.
+    async fn ping(&self, connection: &mut MultiplexedConnection) -> bool {
+        let ping = redis::cmd("PING");
+        let reply = ping.query_async::<String>(connection);
+        matches!(tokio::time::timeout(self.timeout, reply).await, Ok(Ok(_)))
+    }
+
+    /// Checks whether Redis answers a `PING` on a new connection within
+    /// `timeout`. Redis runs one command at a time, so while it runs a long
+    /// transaction, it does not answer. Returns the new connection if Redis
+    /// answers, and `None` if Redis is busy or cannot be reached.
+    async fn probe(&self) -> Option<MultiplexedConnection> {
+        let probe = async {
+            let mut connection = self.open().await.ok()?;
+            self.ping(&mut connection).await.then_some(connection)
+        };
+        tokio::time::timeout(self.timeout, probe)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Makes one attempt to write `pipeline`, a transaction of `count`
+    /// updates.
+    ///
+    /// Redis replies to `EXEC` only after it runs the whole transaction, which
+    /// can take longer than `timeout`, so the wait for the reply has no time
+    /// limit. Each time there is no reply for `timeout`, a probe tells a busy
+    /// Redis, for which the wait continues, from a Redis that answers on a new
+    /// connection, which means that the connection of the attempt is lost.
+    async fn write(&mut self, pipeline: &Pipeline, count: usize) -> Result<(), AttemptError> {
+        let mut connection = self.take_connection().await?;
+        let shutdown = self.shutdown.clone();
+        let start = Instant::now();
+        let result = {
+            let exec = pipeline.exec_async(&mut connection);
+            tokio::pin!(exec);
+            loop {
+                tokio::select! {
+                    result = &mut exec => break result,
+                    _ = shutdown.cancelled() => {
+                        return Err(AttemptError::Shutdown { maybe_applied: true });
+                    }
+                    _ = tokio::time::sleep(self.timeout) => {}
+                }
+                let probe = tokio::select! {
+                    probe = self.probe() => probe,
+                    _ = shutdown.cancelled() => {
+                        return Err(AttemptError::Shutdown { maybe_applied: true });
+                    }
+                };
+                match probe {
+                    Some(new_connection) => {
+                        // The reply can have arrived while the probe ran.
+                        if let Ok(result) =
+                            tokio::time::timeout(LATE_REPLY_GRACE, &mut exec).await
+                        {
+                            break result;
+                        }
+                        // The retry uses the new connection.
+                        self.connection = Some((new_connection, Instant::now()));
+                        return Err(AttemptError::Failed {
+                            error: RedisError::from(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                format!(
+                                    "no reply for {:?}, but Redis answers on a new connection, so the connection is lost",
+                                    start.elapsed()
+                                ),
+                            )),
+                            maybe_applied: true,
+                        });
+                    }
+                    None => self.report_health(Some(&format!(
+                        "waiting {:?} for Redis to reply to a transaction of {count} updates; Redis is busy or cannot be reached",
+                        start.elapsed()
+                    ))),
+                }
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.connection = Some((connection, Instant::now()));
+                Ok(())
+            }
+            // A server error, such as `EXECABORT` after Redis rejected an
+            // update, means that Redis applied nothing. After an error of the
+            // connection, Redis may have applied the transaction.
+            Err(error) => {
+                let maybe_applied = error.code().is_none();
+                Err(AttemptError::Failed {
+                    error,
+                    maybe_applied,
+                })
+            }
+        }
+    }
+
+    /// Makes one attempt of `operation`.
+    async fn attempt(&mut self, operation: &Operation<'_>) -> Result<(), AttemptError> {
+        match operation {
+            Operation::Connect => {
+                let connection = self.take_connection().await?;
+                self.connection = Some((connection, Instant::now()));
+                Ok(())
+            }
+            Operation::Write { pipeline, count } => self.write(pipeline, *count).await,
+        }
+    }
+
+    /// Runs `operation` until it succeeds. Retries an error that a retry can
+    /// fix, at most `max_retries` times, and waits longer before each retry.
+    async fn with_retries(&mut self, operation: Operation<'_>) -> AnyResult<()> {
+        let what = operation.describe();
+        let shutdown = self.shutdown.clone();
+        let mut retries = 0;
+        // Whether an attempt may have sent the whole transaction, so that
+        // Redis may have applied it.
+        let mut maybe_applied = false;
+        loop {
+            let error = match self.attempt(&operation).await {
+                Ok(()) => {
+                    self.report_health(None);
+                    return Ok(());
+                }
+                Err(AttemptError::Shutdown {
+                    maybe_applied: applied,
+                }) => {
+                    bail!(
+                        "redis: stopped trying to {what} because the pipeline is shutting down{}",
+                        operation.consequence(maybe_applied || applied)
+                    );
+                }
+                Err(AttemptError::Failed {
+                    error,
+                    maybe_applied: applied,
+                }) => {
+                    maybe_applied |= applied;
+                    error
+                }
+            };
+
+            if !is_retryable(&error) {
+                let message = format!(
+                    "redis: failed to {what} with an error that a retry cannot fix{}: {error}",
+                    operation.consequence(maybe_applied)
+                );
+                self.report_health(Some(&message));
+                bail!(message);
+            }
+            if self
+                .max_retries
+                .is_some_and(|max_retries| retries >= max_retries)
+            {
+                let message = format!(
+                    "redis: failed to {what} after {retries} retries{}. Make sure that the Redis server is available, or increase `max_retries`. Last error: {error}",
+                    operation.consequence(maybe_applied)
+                );
+                self.report_health(Some(&message));
+                bail!(message);
+            }
+
+            retries += 1;
+            let delay = retry_delay(retries);
+            let of_limit = self
+                .max_retries
+                .map_or_else(String::new, |max| format!(" of {max}"));
+            let message =
+                format!("redis: failed to {what}: {error}; retry {retries}{of_limit} in {delay:?}");
+            if retries == 1 {
+                info!("{message}");
+            } else {
+                warn!("{message}");
+                self.report_health(Some(&message));
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.cancelled() => {
+                    bail!(
+                        "redis: stopped trying to {what} because the pipeline is shutting down{}",
+                        operation.consequence(maybe_applied)
+                    );
+                }
+            }
+        }
+    }
+
+    /// While the endpoint is unhealthy, checks at most every
+    /// [`HEALTH_CHECK_INTERVAL`] whether Redis answers a `PING`, and reports
+    /// healthy if it does.
+    async fn check_health(&mut self) {
+        if !self.unhealthy
+            || self
+                .last_health_check
+                .is_some_and(|last| last.elapsed() < HEALTH_CHECK_INTERVAL)
+        {
+            return;
+        }
+        self.last_health_check = Some(Instant::now());
+        let Ok(mut connection) = self.take_connection().await else {
+            return;
+        };
+        let shutdown = self.shutdown.clone();
+        let answered = tokio::select! {
+            answered = self.ping(&mut connection) => answered,
+            _ = shutdown.cancelled() => false,
+        };
+        if answered {
+            self.connection = Some((connection, Instant::now()));
+            self.report_health(None);
+        }
+    }
+
+    /// Reports `failure` as unhealthy, or `None` as healthy. Does not report
+    /// healthy again if it is already the last report.
+    fn report_health(&mut self, failure: Option<&str>) {
+        if failure.is_none() && !self.unhealthy {
+            return;
+        }
+        if let Some(callbacks) = &self.callbacks {
+            callbacks.update_connector_health(match failure {
+                Some(description) => ConnectorHealth::unhealthy(description),
+                None => ConnectorHealth::healthy(),
+            });
+        }
+        self.unhealthy = failure.is_some();
+    }
+}
+
+/// The wait before retry number `retry`, from 1. The first retry usually only
+/// replaces a connection that the server closed, so it does not wait.
+pub(super) fn retry_delay(retry: u32) -> Duration {
+    match retry {
+        0 | 1 => Duration::ZERO,
+        // `calculate_backoff_delay` reaches its 32s ceiling at 6. A larger
+        // value can overflow its shift: 62 and 63 give no wait at all.
+        n => calculate_backoff_delay((n - 2).min(6)),
+    }
+}
+
+/// Returns whether to try again on a new connection can succeed.
+fn is_retryable(error: &RedisError) -> bool {
+    match error.kind() {
+        // After a failover, the connection can reach a replica. A new
+        // connection resolves the address again and reaches the new primary.
+        ErrorKind::ReadOnly => return true,
+        // A wrong password stays wrong.
+        ErrorKind::AuthenticationFailed => return false,
+        _ => {}
+    }
+    // Redis rejects writes while it is out of memory, until evictions or
+    // expired keys free memory.
+    if error.code() == Some("OOM") {
+        return true;
+    }
+    match error.retry_method() {
+        RetryMethod::Reconnect | RetryMethod::RetryImmediately | RetryMethod::WaitAndRetry => true,
+        // The redirects come from Redis Cluster, which this connector does not
+        // support. A retry gets the same redirect.
+        _ => false,
     }
 }
 
 impl OutputEndpoint for RedisOutputEndpoint {
-    fn connect(&mut self, _: Arc<dyn OutputEndpointCallbacks>) -> anyhow::Result<()> {
-        self.open_connection_pool()
-            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+    fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> anyhow::Result<()> {
+        let _guard = self.span();
+        self.callbacks = Some(callbacks);
+        // Redis can start at the same time as the pipeline, so the first
+        // connection is retried too.
+        let result = TOKIO.block_on(self.with_retries(Operation::Connect));
+        result.map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     fn max_buffer_size_bytes(&self) -> usize {
@@ -159,10 +534,26 @@ impl OutputEndpoint for RedisOutputEndpoint {
         Ok(())
     }
 
-    // Executes the transaction.
+    // Executes the transaction, and retries it after an error that a retry
+    // can fix.
     fn batch_end(&mut self) -> AnyResult<()> {
-        self.execute_pipeline()
-            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+        let _guard = self.span();
+
+        let pipeline = self.pipeline.take().ok_or_else(|| {
+            ConnectorDiagnostic::fixed("redis: batch_end called before batch_start: unreachable")
+        })?;
+
+        let count = pipeline.cmd_iter().count();
+        if count == 0 {
+            TOKIO.block_on(self.check_health());
+            return Ok(());
+        }
+
+        let result = TOKIO.block_on(self.with_retries(Operation::Write {
+            pipeline: &pipeline,
+            count,
+        }));
+        result.map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     fn is_fault_tolerant(&self) -> bool {
@@ -227,6 +618,7 @@ mod tests {
         RedisOutputEndpoint::new(
             serde_json::from_value(config).unwrap(),
             "redis-test",
+            CancellationToken::new(),
             Arc::new(SecretRedactor::new()),
         )
     }
@@ -241,7 +633,7 @@ mod tests {
     /// Connects with `config`, as the connector does, and runs `PING`.
     fn ping(config: Value) -> AnyResult<String> {
         let mut conn = endpoint(config)?
-            .client()?
+            .client()
             .get_connection_with_timeout(Duration::from_secs(10))?;
         Ok(redis::cmd("PING").query(&mut conn)?)
     }
@@ -338,6 +730,52 @@ mod tests {
         // client certificate.
         let err = ping(config).unwrap_err();
         assert!(err.to_string().contains("UnknownCA"), "{err:#}");
+    }
+
+    /// Callbacks that ignore every report.
+    struct NoCallbacks;
+
+    impl OutputEndpointCallbacks for NoCallbacks {
+        fn error(&self, _fatal: bool, _error: anyhow::Error, _tag: Option<&'static str>) {}
+
+        fn update_connector_health(&self, _health: ConnectorHealth) {}
+
+        fn set_custom_metrics(
+            &self,
+            _metrics: Arc<dyn feldera_adapterlib::metrics::ConnectorMetrics>,
+        ) {
+        }
+    }
+
+    /// The endpoint connects over TLS with its asynchronous connection, with a
+    /// client certificate.
+    #[test]
+    fn endpoint_connects_over_tls() {
+        let pki = TestPki::generate();
+        let server = server(&pki, true);
+        let mut endpoint = endpoint(json!({
+            "connection_string": server.url(),
+            "ssl_ca_pem": pki.ca_pem,
+            "ssl_client_pem": pki.client_cert_pem,
+            "ssl_client_key": pki.client_key_pem,
+        }))
+        .unwrap();
+        endpoint.connect(Arc::new(NoCallbacks)).unwrap();
+    }
+
+    /// Without the private CA, the asynchronous connection does not trust the
+    /// server.
+    #[test]
+    fn endpoint_rejects_an_untrusted_server() {
+        let pki = TestPki::generate();
+        let server = server(&pki, false);
+        let mut endpoint =
+            endpoint(json!({"connection_string": server.url(), "max_retries": 0})).unwrap();
+        let err = endpoint.connect(Arc::new(NoCallbacks)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid peer certificate"),
+            "{err:#}"
+        );
     }
 
     /// The connector rejects `#insecure` when the endpoint is made, before it

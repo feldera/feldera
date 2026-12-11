@@ -26,6 +26,14 @@ You must ensure that the selected columns form a **unique key**. Using a non-uni
 * `key_separator` - Separator used to join multiple components into a single key.
   `:` by default.
 * TLS parameters. See [TLS](#tls).
+* `max_retries` - Maximum number of retries of a batch, or of the first
+  connection, after the first attempt. `10` by default. `0` permits no retry.
+  `null` retries until the attempt succeeds or the pipeline stops. See
+  [Connection and retries](#connection-and-retries).
+* `timeout` - Time limit for each network operation, as a duration string
+  such as `"10s"`. `"10s"` by default. The connector waits at most this long
+  to connect to Redis. It waits for the reply to a batch for as long as Redis
+  is busy: see [Connection and retries](#connection-and-retries).
 
 ### Format parameters
 
@@ -151,3 +159,50 @@ form this key by defining the `key_separator` field in the connector definition.
 
 The key will be as follows: `c0:c1`
 
+## Connection and retries
+
+The connector writes each batch of updates as one Redis transaction
+(`MULTI`/`EXEC`) on one long-lived connection. It opens a new connection only
+after an error, or when the connection was idle for more than 60 seconds,
+because a firewall, NAT gateway, or load balancer can drop an idle
+connection without notice.
+
+Redis replies to a batch only after it runs the full transaction, which can
+take longer than `timeout` for a large batch. When no reply arrives for
+`timeout`, the connector sends a `PING` on a new connection:
+
+| `PING` result | What it means | What the connector does |
+|---|---|---|
+| No answer | Redis is busy, or cannot be reached | Shows as unhealthy and continues to wait |
+| Answer | Redis is idle, so the first connection is lost | Retries the batch on the new connection |
+
+When a write fails because of a network error, a lost connection, or a
+temporary server state such as `LOADING`, `READONLY` (after a failover), or
+`OOM`, the connector opens a new connection and writes the batch again. The
+connector also retries the first connection when the pipeline starts.
+
+| Retry  | Wait before the retry                    |
+|--------|------------------------------------------|
+| 1      | None                                     |
+| 2      | 0.5s                                     |
+| 3      | 1s                                       |
+| 4 to 7 | Twice the previous wait                  |
+| 8+     | 32s                                      |
+
+Each wait also has up to 25% random jitter, but no wait is longer than 32s.
+
+A retry is safe: a batch only sets and deletes keys, so to write it again
+gives the same result. This is also true when Redis applied the first attempt
+but the reply did not arrive.
+
+While the connector waits or retries, the pipeline's output for it waits in a
+queue. When the queue is full, the pipeline pauses until the connector
+continues. A pipeline stop ends every wait at once.
+
+While retries fail, the connector shows as unhealthy in the pipeline
+statistics, with the last error. It shows as healthy again when Redis answers
+again.
+
+When the retries are used up, or the error is one that a retry cannot fix,
+such as a wrong password, the connector reports an error and the batch is
+lost. The connector is not fault tolerant.

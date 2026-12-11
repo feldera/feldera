@@ -53,7 +53,7 @@ with-dynamodb = [
     "dep:aws-smithy-types",
     "feldera-adapterlib/with-dynamodb",
 ]
-with-redis = ["redis", "r2d2"]
+with-redis = ["redis"]
 with-nats = []
 # The connector suites, for an engine's crate to run against its fixture.
 # Registers the `arrow_ipc` input format, which test engines (for example Gen-2) use to
@@ -252,8 +252,8 @@ tokio-postgres = { workspace = true, features = [
     "with-chrono-0_4",
 ] }
 num-bigint = { workspace = true }
-redis = { workspace = true, features = ["r2d2", "tls-rustls"], optional = true }
-r2d2 = { workspace = true, optional = true }
+# `tokio-rustls-comp` gives the asynchronous connections of the Redis output TLS.
+redis = { workspace = true, features = ["aio", "tokio-comp", "tls-rustls", "tokio-rustls-comp"], optional = true }
 async-channel = { workspace = true }
 threadpool = { workspace = true }
 postgres = { workspace = true }

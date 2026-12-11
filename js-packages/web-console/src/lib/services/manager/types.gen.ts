@@ -5818,6 +5818,52 @@ export type RedisOutputConfig = {
    * ":" by default.
    */
   key_separator?: string
+  /**
+   * Maximum number of retries of a batch, or of the first connection,
+   * after the first attempt.
+   *
+   * The connector writes each batch as one Redis transaction (`MULTI`/`EXEC`)
+   * on one long-lived connection. When an attempt fails because of a network
+   * error, a lost connection, or a temporary server state such as `LOADING`,
+   * `READONLY` (after a failover), or `OOM`, the connector opens a new
+   * connection and tries again. The first retry starts immediately. Each
+   * subsequent retry waits longer than the previous one: 0.5s, then 1s, 2s,
+   * and so on, up to 32s. The connector also retries the first connection
+   * when the pipeline starts.
+   *
+   * A retry is safe: a batch only sets and deletes keys, so to write it again
+   * gives the same result. This is also true when Redis applied the first
+   * attempt but the reply did not arrive.
+   *
+   * While the connector retries, the pipeline's output for it waits in a
+   * queue. When the queue is full, the pipeline pauses until the connector
+   * continues.
+   *
+   * `0` permits no retry. `null` retries until the attempt succeeds or the
+   * pipeline stops. When the retries are used up, the connector reports an
+   * error and the batch is lost. An error that a retry cannot fix, such as a
+   * wrong password or a command that Redis rejects, loses the batch
+   * immediately.
+   *
+   * The connector reports itself unhealthy when a retry also fails, and
+   * healthy again when Redis answers again. Defaults to `10`.
+   */
+  max_retries?: number | null
+  /**
+   * Time limit for each network operation, for example `10s`.
+   *
+   * The connector waits at most this long to connect to Redis and to send
+   * a batch. Redis replies to a batch only after it runs the full
+   * transaction, which can take longer: the connector waits for the reply
+   * for as long as Redis is busy. When no reply arrives for this long, the
+   * connector sends a `PING` on a new connection. If Redis answers it, the
+   * first connection is lost, and the connector retries the batch (see
+   * `max_retries`).
+   *
+   * A pipeline stop can wait up to this long for a connect or a send that
+   * is in progress. Defaults to `10s`.
+   */
+  timeout?: string | null
 }
 
 export type Rel = {
