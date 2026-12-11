@@ -1005,6 +1005,18 @@ pub struct KafkaOutputFtConfig {
     /// These options override `kafka_options` for producers, and may be empty.
     #[serde(deserialize_with = "deserialize_kafka_options")]
     pub producer_options: BTreeMap<String, String>,
+
+    /// Replay output even when the connector cannot find which transactions
+    /// it already wrote.
+    ///
+    /// On startup, the connector reads the last message of each partition to
+    /// find the last committed transaction. If retention, or a deletion of
+    /// records, emptied the topic, that information is gone. If the pipeline
+    /// then replays transactions from its journal, the connector cannot tell
+    /// whether it wrote them before, so by default it stops with a fatal
+    /// error. Set this to `true` to write the replayed transactions anyway,
+    /// which can write some of them a second time.
+    pub ignore_unknown_last_transaction: bool,
 }
 
 impl KafkaOutputConfig {
@@ -1328,10 +1340,15 @@ impl std::fmt::Debug for KafkaOutputFtConfig {
         let Self {
             consumer_options,
             producer_options,
+            ignore_unknown_last_transaction,
         } = self;
         f.debug_struct("KafkaOutputFtConfig")
             .field("consumer_options", &hidden_options(consumer_options))
             .field("producer_options", &hidden_options(producer_options))
+            .field(
+                "ignore_unknown_last_transaction",
+                ignore_unknown_last_transaction,
+            )
             .finish()
     }
 }

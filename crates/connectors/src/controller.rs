@@ -5781,6 +5781,11 @@ impl FtState {
             None => None,
         };
         controller.set_replay_transaction_id(replay_step.as_ref().map(|r| r.transaction_id));
+        let last_replay_step = match replay_steps.last() {
+            Some(&last) => journal.read(last)?,
+            None => None,
+        };
+        controller.set_last_replay_transaction_id(last_replay_step.map(|r| r.transaction_id));
         Ok(Self {
             enabled: true,
             input_endpoints: Self::initial_input_endpoints(&controller),
@@ -8352,6 +8357,12 @@ pub struct TransactionInfo {
     /// differs from this — reproducing the recorded transaction boundaries.
     replay_open_transaction_id: Option<TransactionId>,
 
+    /// Journaled transaction id of the last step that fault-tolerance replay
+    /// feeds, or `None` if the pipeline replays nothing. Set once at startup,
+    /// before any output, and kept after replay ends. Fault-tolerant sinks
+    /// read it through [OutputEndpointCallbacks::last_replay_transaction].
+    last_replay_transaction_id: Option<TransactionId>,
+
     /// In a multihost pipeline, the input connectors that the coordinator
     /// counts in the open transaction, from its latest step request (see
     /// [StepRequest::transaction_members]).  `None` if the coordinator does
@@ -8389,6 +8400,7 @@ impl TransactionInfo {
             transaction_state: TransactionState::None,
             replay_transaction_id: None,
             replay_open_transaction_id: None,
+            last_replay_transaction_id: None,
             coordinator_members: None,
             coordinator_transaction_id: None,
             commit_target: None,
@@ -9178,6 +9190,24 @@ impl ControllerInner {
     /// transaction-aligned replay in [Self::advance_transaction_state].
     fn set_replay_transaction_id(&self, tid: Option<TransactionId>) {
         self.transaction_info.lock().unwrap().replay_transaction_id = tid;
+    }
+
+    /// Sets the journaled transaction id of the last step that replay feeds
+    /// (`None` if there is no replay). See
+    /// [TransactionInfo::last_replay_transaction_id].
+    fn set_last_replay_transaction_id(&self, tid: Option<TransactionId>) {
+        self.transaction_info
+            .lock()
+            .unwrap()
+            .last_replay_transaction_id = tid;
+    }
+
+    /// Journaled transaction id of the last step that replay feeds.
+    fn last_replay_transaction_id(&self) -> Option<TransactionId> {
+        self.transaction_info
+            .lock()
+            .unwrap()
+            .last_replay_transaction_id
     }
 
     /// Journaled transaction id of the transaction currently open during replay.
@@ -11753,6 +11783,13 @@ impl OutputEndpointCallbacks for OutputCallbacks {
                 .status
                 .set_output_custom_metrics(self.endpoint_id, metrics);
         }
+    }
+
+    fn last_replay_transaction(&self) -> Option<u64> {
+        self.controller
+            .upgrade()
+            .and_then(|controller| controller.last_replay_transaction_id())
+            .map(|tid| tid as u64)
     }
 }
 

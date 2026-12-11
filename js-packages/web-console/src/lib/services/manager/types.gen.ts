@@ -3841,6 +3841,19 @@ export type KafkaOutputFtConfig = {
     [key: string]: string
   }
   /**
+   * Replay output even when the connector cannot find which transactions
+   * it already wrote.
+   *
+   * On startup, the connector reads the last message of each partition to
+   * find the last committed transaction. If retention, or a deletion of
+   * records, emptied the topic, that information is gone. If the pipeline
+   * then replays transactions from its journal, the connector cannot tell
+   * whether it wrote them before, so by default it stops with a fatal
+   * error. Set this to `true` to write the replayed transactions anyway,
+   * which can write some of them a second time.
+   */
+  ignore_unknown_last_transaction?: boolean
+  /**
    * Options passed to `rdkafka` for producers only, as documented at
    * [`librdkafka`
    * options](https://github.com/edenhill/librdkafka/blob/master/CONFIGURATION.md).

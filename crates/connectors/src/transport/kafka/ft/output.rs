@@ -322,6 +322,14 @@ pub struct KafkaOutputEndpoint {
     n_partitions: usize,
     max_message_size: usize,
     next_transaction: u64,
+    /// Set when the topic gives no last transaction because records were
+    /// deleted from it, for example by retention, so `next_transaction` is 0
+    /// only because nothing is left. A replay could then write transactions
+    /// that the topic already had (issue #8216). Checked in the first
+    /// `batch_start` by [`Self::check_unknown_tail`].
+    tail_unknown: bool,
+    /// [`feldera_types::transport::kafka::KafkaOutputFtConfig::ignore_unknown_last_transaction`].
+    ignore_unknown_last_transaction: bool,
     state: State,
     /// `ControllerInner::shutdown_token`, which ends a wait on a full
     /// producer queue and the commit loop.  See [kafka_send].
@@ -462,7 +470,7 @@ impl KafkaOutputEndpoint {
 
         // Read the number of partitions and the next step number.  We do this
         // after initializing transactions to avoid a race.
-        let (n_partitions, next_transaction) =
+        let (n_partitions, next_transaction, tail_unknown) =
             Self::read_next_transaction(&common.seekable_consumer_config, &config, redactor)?;
 
         Ok(Self {
@@ -484,6 +492,8 @@ impl KafkaOutputEndpoint {
             next_partition: 0,
             max_message_size,
             next_transaction,
+            tail_unknown,
+            ignore_unknown_last_transaction: ft.ignore_unknown_last_transaction,
             state: State::New,
             shutdown,
             spool: ReplaySpool::new(SPOOL_MEMORY_LIMIT, spill_dir),
@@ -657,7 +667,10 @@ impl KafkaOutputEndpoint {
                 &self.config,
                 redactor.clone(),
             ) {
-                Ok((_, next_transaction)) => break next_transaction,
+                // An unknown tail reads as 0, and the `max` below then keeps
+                // what this run already knows. Retention would have to delete
+                // a commit from this outage to make that wrong.
+                Ok((_, next_transaction, _)) => break next_transaction,
                 Err(error) => {
                     warn!(
                         "{}",
@@ -963,53 +976,85 @@ impl KafkaOutputEndpoint {
     }
 
     /// Reads the tail of `topic` using `seekable_consumer_config`. Returns the
-    /// number of partitions in `topic` and the transaction number for the next
-    /// transaction to be written.
+    /// number of partitions in `topic`, the transaction number for the next
+    /// transaction to be written, and whether that number is unknown because
+    /// records were deleted (see [`Self::tail_unknown`]).
     fn read_next_transaction(
         seekable_consumer_config: &ClientConfig,
         kafka_config: &KafkaOutputConfig,
         redactor: Arc<SecretRedactor>,
-    ) -> AnyResult<(usize, u64)> {
+    ) -> AnyResult<(usize, u64, bool)> {
         let topic = &kafka_config.topic;
         let context = DataConsumerContext::new(|error| warn!("{error}"), kafka_config, redactor)?;
         let consumer = BaseConsumer::from_config_and_context(seekable_consumer_config, context)
             .map_err(client_creation_error)?;
         let n_partitions = count_partitions_in_topic(&consumer, topic)?;
         let mut next_transaction = 0;
+        let mut found_message = false;
+        let mut deleted_partitions = 0;
         for partition in 0..n_partitions {
             let ctp = Ctp::new(&consumer, topic, partition as i32);
             let watermarks = ctp
                 .fetch_watermarks(None)
                 .map_err(|e| anyhow!("error retrieving watermarks for topic '{topic}': {e}",))?;
-            if !watermarks.is_empty() {
-                if let Some(msg) = ctp.read_last_message(&watermarks)? {
-                    let key = OutputPosition::from_message(&msg).with_context(|| {
-                        format!(
-                            "message at offset {} in {ctp} should have transaction and substep as its key or in its '{POSITION_HEADER}' header",
-                            msg.offset()
-                        )
-                    })?;
-                    next_transaction = max(next_transaction, key.transaction + 1);
-                }
-            } else if watermarks != (0..0) {
-                // The partition is empty, but it has nonzero watermarks:
-                //
-                // - If it once had some content, which is now all deleted or expired, we can't
-                //   continue because we need to know about at least the most recent step.
-                //
-                // - Maybe it has always been empty of real content, but a producer once started
-                //   a transaction and either aborted it or didn't write anything, and then the
-                //   segment was compacted.  We could have a heuristic for that by checking for
-                //   a relatively small `high` value, e.g. <1000.
-                //
-                // For now, just warn.
-                warn!(
-                    "{ctp} is empty but has nonzero high watermark {}",
-                    watermarks.end
+            if let Some(msg) = ctp.read_last_message(&watermarks)? {
+                let key = OutputPosition::from_message(&msg).with_context(|| {
+                    format!(
+                        "message at offset {} in {ctp} should have transaction and substep as its key or in its '{POSITION_HEADER}' header",
+                        msg.offset()
+                    )
+                })?;
+                next_transaction = max(next_transaction, key.transaction + 1);
+                found_message = true;
+            } else if watermarks.start > 0 {
+                // No committed message is left, and records were deleted
+                // (the log start offset moved), for example by retention.
+                // Without deletion, a partition with no committed message
+                // holds only aborted transactions, so nothing was written.
+                debug!(
+                    "{ctp} has no committed message and starts at offset {}",
+                    watermarks.start
                 );
-            };
+                deleted_partitions += 1;
+            }
         }
-        Ok((n_partitions, next_transaction))
+        // Retention deletes the newest records last, so one partition that
+        // still has a message is enough to find the last transaction.
+        let tail_unknown = !found_message && deleted_partitions > 0;
+        if tail_unknown {
+            info!(
+                "no partition of topic '{topic}' has a committed message, and records were deleted from {deleted_partitions} of its {n_partitions} partitions, so the last transaction written to it is unknown"
+            );
+        }
+        Ok((n_partitions, next_transaction, tail_unknown))
+    }
+
+    /// Checks, before the first transaction of this run, that the transactions
+    /// to write do not include a replayed transaction that this connector
+    /// possibly wrote already. See [`Self::tail_unknown`].
+    fn check_unknown_tail(&self, transaction: u64) -> AnyResult<()> {
+        let last_replay = self
+            .context()
+            .callbacks
+            .read()
+            .unwrap()
+            .as_ref()
+            .and_then(|callbacks| callbacks.last_replay_transaction());
+        let Some(last_replay) = last_replay.filter(|&last| transaction <= last) else {
+            // No replay, so every transaction is new.
+            return Ok(());
+        };
+        if self.ignore_unknown_last_transaction {
+            warn!(
+                "writing replayed transactions {transaction}..={last_replay} to topic '{}', whose last written transaction is unknown, because 'ignore_unknown_last_transaction' is set; some of them can now be in the topic twice",
+                self.topic
+            );
+            return Ok(());
+        }
+        self.fail_fatally(format!(
+            "the pipeline replays transactions {transaction}..={last_replay}, but the connector cannot find which of them it already wrote to Kafka topic '{}', because records were deleted from the topic (for example by retention) and no committed message is left; to write the replayed transactions anyway, which can write some of them twice, set 'fault_tolerance.ignore_unknown_last_transaction' to true and restart the pipeline",
+            self.topic
+        ))
     }
 
     fn send_key(
@@ -1251,6 +1296,10 @@ impl OutputEndpoint for KafkaOutputEndpoint {
                 unreachable!("batch_end() should be called before the next batch_start()")
             }
         };
+
+        if first_transaction && self.tail_unknown {
+            self.check_unknown_tail(transaction)?;
+        }
 
         if transaction >= self.next_transaction {
             if transaction > self.next_transaction {
