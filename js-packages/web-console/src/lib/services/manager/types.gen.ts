@@ -4314,6 +4314,10 @@ export type OutputBufferConfig = {
    * output, such as `kafka_output` with the `exactly_once` fault tolerance
    * model, because the buffer can join the output of transactions in a
    * different way after a restart.
+   *
+   * When a pipeline with the `exactly_once` fault tolerance model starts
+   * again and replays its journal, all connectors send the replayed output
+   * without the buffer, one batch for each transaction.
    */
   enable_output_buffer?: boolean
   /**
