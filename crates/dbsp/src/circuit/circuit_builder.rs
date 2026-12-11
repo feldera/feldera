@@ -3127,6 +3127,41 @@ impl RootCircuit {
         Self::build_with_scheduler::<F, T, DynamicScheduler>(constructor)
     }
 
+    /// Create a local single-threaded Tokio runtime shared by all pooled
+    /// circuits pinned to one foreground worker thread.
+    ///
+    /// Its park and unpark hooks read the active thread-local `RuntimeIdle`
+    /// installed by `ForegroundGuard` so each circuit's wait time is charged
+    /// to that circuit alone.
+    pub(super) fn new_shared_local_tokio_runtime() -> Result<Rc<TokioRuntime>, DbspError> {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.on_thread_park(crate::profile::park_current_runtime_idle);
+        builder.on_thread_unpark(crate::profile::unpark_current_runtime_idle);
+        builder.build().map(Rc::new).map_err(|e| {
+            DbspError::Scheduler(SchedulerError::TokioError {
+                error: e.to_string(),
+            })
+        })
+    }
+
+    /// Create a circuit that executes on an already-constructed shared local
+    /// Tokio runtime (used by pooled foreground workers) with its own
+    /// [`RuntimeIdle`] accumulator.
+    pub(super) fn build_with_tokio_runtime<F, T>(
+        tokio_runtime: Rc<TokioRuntime>,
+        runtime_idle: RuntimeIdle,
+        constructor: F,
+    ) -> Result<(CircuitHandle, T), DbspError>
+    where
+        F: FnOnce(&mut RootCircuit) -> Result<T, AnyError>,
+    {
+        Self::build_with_scheduler_and_runtime::<F, T, DynamicScheduler>(
+            tokio_runtime,
+            runtime_idle,
+            constructor,
+        )
+    }
+
     /// Create a circuit and prepare it for execution.
     ///
     /// Similar to [`build`](`Self::build`), but with a user-specified
@@ -3154,12 +3189,24 @@ impl RootCircuit {
             let mut builder = tokio::runtime::Builder::new_current_thread();
             builder.on_thread_park(move || park.park());
             builder.on_thread_unpark(move || unpark.unpark());
-            builder.build().map_err(|e| {
+            builder.build().map(Rc::new).map_err(|e| {
                 DbspError::Scheduler(SchedulerError::TokioError {
                     error: e.to_string(),
                 })
             })?
         };
+        Self::build_with_scheduler_and_runtime::<F, T, S>(tokio_runtime, runtime_idle, constructor)
+    }
+
+    fn build_with_scheduler_and_runtime<F, T, S>(
+        tokio_runtime: Rc<TokioRuntime>,
+        runtime_idle: RuntimeIdle,
+        constructor: F,
+    ) -> Result<(CircuitHandle, T), DbspError>
+    where
+        F: FnOnce(&mut RootCircuit) -> Result<T, AnyError>,
+        S: Scheduler + 'static,
+    {
 
         let mut circuit = RootCircuit::new();
         // On failure, explicitly deallocate whatever the constructor built:
@@ -7507,7 +7554,7 @@ where
 pub struct CircuitHandle {
     pub(super) circuit: RootCircuit,
     pub(super) executor: Box<dyn Executor<RootCircuit>>,
-    tokio_runtime: TokioRuntime,
+    tokio_runtime: Rc<TokioRuntime>,
 
     /// Time `tokio_runtime` spent parked, fed by its park hooks and read by the
     /// CPU profiler at step boundaries.

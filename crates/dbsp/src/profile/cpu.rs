@@ -135,6 +135,31 @@ thread_local! {
     static RUNTIME_IDLE: RefCell<Option<RuntimeIdle>> = const { RefCell::new(None) };
 }
 
+/// Installs `idle` as the accumulator charged by [`BlockingFor`] guards and
+/// shared local Tokio runtime park hooks on this thread, returning the
+/// previous accumulator.
+pub(crate) fn replace_runtime_idle(idle: Option<RuntimeIdle>) -> Option<RuntimeIdle> {
+    RUNTIME_IDLE.replace(idle)
+}
+
+/// Records a park start on the thread's active [`RuntimeIdle`], if any.
+pub(crate) fn park_current_runtime_idle() {
+    let _ = RUNTIME_IDLE.try_with(|idle| {
+        if let Some(idle) = idle.borrow().as_ref() {
+            idle.park();
+        }
+    });
+}
+
+/// Records a park end on the thread's active [`RuntimeIdle`], if any.
+pub(crate) fn unpark_current_runtime_idle() {
+    let _ = RUNTIME_IDLE.try_with(|idle| {
+        if let Some(idle) = idle.borrow().as_ref() {
+            idle.unpark();
+        }
+    });
+}
+
 /// The accumulator installed on this thread, if it is a worker's.
 #[cfg(test)]
 pub(crate) fn current_runtime_idle() -> Option<RuntimeIdle> {

@@ -33,6 +33,9 @@ mod host;
 pub use cpu::{BlockingFor, CPUProfiler, ParkReason, ParkingFor, RuntimeIdle};
 #[cfg(test)]
 pub(crate) use cpu::{current_park_reason, current_runtime_idle};
+pub(crate) use cpu::{
+    park_current_runtime_idle, replace_runtime_idle, unpark_current_runtime_idle,
+};
 pub use host::HostProfile;
 
 /// Rudimentary circuit profiler.

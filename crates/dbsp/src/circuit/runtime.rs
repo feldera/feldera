@@ -232,13 +232,14 @@ fn with_runtime<T>(f: impl FnOnce(Option<&Runtime>) -> T) -> T {
 ///
 /// Returned by [Runtime::enter_foreground].  Unlike [RuntimeGuard], it makes
 /// the thread the runtime's foreground worker 0, with that worker's buffer
-/// cache and slab allocator.
+/// cache, slab allocator, and active `RuntimeIdle`.
 pub(super) struct ForegroundGuard {
     runtime: Option<Runtime>,
     worker: usize,
     thread_type: Option<ThreadType>,
     cache: Option<Arc<BufferCache>>,
     slabs: Option<Arc<FBufSlabs>>,
+    runtime_idle: Option<crate::profile::RuntimeIdle>,
 }
 
 impl Drop for ForegroundGuard {
@@ -248,6 +249,7 @@ impl Drop for ForegroundGuard {
         CURRENT_THREAD_TYPE.set(self.thread_type);
         BUFFER_CACHE.set(self.cache.take());
         set_thread_slab_pool(self.slabs.take());
+        crate::profile::replace_runtime_idle(self.runtime_idle.take());
     }
 }
 
@@ -1493,7 +1495,10 @@ impl Runtime {
         }
     }
 
-    pub(super) fn enter_foreground(&self) -> ForegroundGuard {
+    pub(super) fn enter_foreground(
+        &self,
+        runtime_idle: Option<crate::profile::RuntimeIdle>,
+    ) -> ForegroundGuard {
         let runtime = RUNTIME.replace(Some(self.clone()));
         let worker = WORKER_INDEX.replace(0);
         let thread_type = CURRENT_THREAD_TYPE.replace(Some(ThreadType::Foreground));
@@ -1501,12 +1506,14 @@ impl Runtime {
         let slabs = set_thread_slab_pool(Some(
             self.get_fbuf_slab_allocator(0, ThreadType::Foreground),
         ));
+        let runtime_idle = crate::profile::replace_runtime_idle(runtime_idle);
         ForegroundGuard {
             runtime,
             worker,
             thread_type,
             cache,
             slabs,
+            runtime_idle,
         }
     }
 

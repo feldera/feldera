@@ -3,13 +3,14 @@
 use super::CircuitConfig;
 use super::dbsp_handle::{Command, Response, StatusSender};
 use super::runtime::{RuntimeHandle, WorkerPanicInfo};
-use crate::profile::Profiler;
+use crate::profile::{Profiler, RuntimeIdle};
 use crate::{DBSPHandle, Error, RootCircuit, Runtime, RuntimeError};
 use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
 use feldera_buffer_cache::ThreadType;
 use futures::task::AtomicWaker;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -75,7 +76,7 @@ struct Counters {
     execution_nanos: AtomicU64,
 }
 
-type Constructor = Box<dyn FnOnce() -> Option<Entry> + Send>;
+type Constructor = Box<dyn FnOnce(&Rc<tokio::runtime::Runtime>) -> Option<Entry> + Send>;
 enum Message {
     Create(u64, Constructor),
     Wake(u64),
@@ -276,20 +277,25 @@ impl RuntimePool {
         let status = StatusSender::new(status, waker.clone());
         let (initialized, result) = bounded(1);
         let context = runtime.clone();
-        let build = Box::new(move || {
-            let _guard = context.enter_foreground();
-            let built = RootCircuit::build(|circuit| {
-                let profiler = Profiler::new(circuit);
-                // Convert a constructor unwind to an error so RootCircuit clears its Rc cycles.
-                // The panic hook has already marked the pool failed.
-                catch_unwind(AssertUnwindSafe(|| constructor(circuit)))
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "circuit constructor panicked; pool terminated"
-                        ))
-                    })
-                    .map(|io| (io, profiler))
-            });
+        let build = Box::new(move |local_tokio: &Rc<tokio::runtime::Runtime>| {
+            let runtime_idle = RuntimeIdle::new();
+            let _guard = context.enter_foreground(Some(runtime_idle.clone()));
+            let built = RootCircuit::build_with_tokio_runtime(
+                local_tokio.clone(),
+                runtime_idle,
+                |circuit| {
+                    let profiler = Profiler::new(circuit);
+                    // Convert a constructor unwind to an error so RootCircuit clears its Rc cycles.
+                    // The panic hook has already marked the pool failed.
+                    catch_unwind(AssertUnwindSafe(|| constructor(circuit)))
+                        .unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!(
+                                "circuit constructor panicked; pool terminated"
+                            ))
+                        })
+                        .map(|io| (io, profiler))
+                },
+            );
             match built {
                 Ok((circuit, (io, profiler))) => {
                     let fingerprint = circuit.fingerprint();
@@ -468,7 +474,8 @@ struct Entry {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        let _guard = self.runtime.enter_foreground();
+        let runtime_idle = self.circuit.as_ref().map(|c| c.runtime_idle());
+        let _guard = self.runtime.enter_foreground(runtime_idle);
         self.runtime.stop();
         self.runtime.unpark_aux_threads();
         // A panic during evaluation may leave clock-end invariants unsatisfied.
@@ -574,6 +581,8 @@ impl Entry {
 }
 
 fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
+    let local_tokio = RootCircuit::new_shared_local_tokio_runtime()
+        .expect("failed to create local Tokio runtime for pool worker");
     let mut entries: HashMap<u64, Entry> = HashMap::new();
     let mut ready = VecDeque::new();
     while !Runtime::kill_in_progress() {
@@ -589,7 +598,8 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
             };
             match message {
                 Message::Create(id, build) => {
-                    if let Ok(Some(entry)) = catch_unwind(AssertUnwindSafe(build)) {
+                    if let Ok(Some(entry)) = catch_unwind(AssertUnwindSafe(|| build(&local_tokio)))
+                    {
                         entries.insert(id, entry);
                     }
                 }
@@ -630,7 +640,8 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
                     .queue_nanos
                     .fetch_add(queued.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            let _guard = entry.runtime.enter_foreground();
+            let runtime_idle = entry.circuit.as_ref().map(|c| c.runtime_idle());
+            let _guard = entry.runtime.enter_foreground(runtime_idle);
             let start = Instant::now();
             let result = catch_unwind(AssertUnwindSafe(|| entry.turn()));
             let elapsed = start.elapsed();
