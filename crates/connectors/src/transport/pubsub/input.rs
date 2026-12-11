@@ -8,7 +8,7 @@ use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::{
     config::FtModel, config_diagnostics::deserialization_error, program_schema::Relation,
-    secret_redaction::SecretRedactor, transport::pubsub::PubSubInputConfig,
+    secret::Secret, secret_redaction::SecretRedactor, transport::pubsub::PubSubInputConfig,
 };
 use futures::StreamExt;
 use google_cloud_gax::conn::Environment;
@@ -241,8 +241,25 @@ impl InputReader for PubSubReader {
     }
 }
 
-/// Create `ClientConfig` from connector config.  Performs authentication when
-/// `config.credentials` is specified.
+/// How the connector authenticates with Pub/Sub.
+#[derive(Debug, PartialEq, Eq)]
+enum Auth<'a> {
+    Emulator(&'a str),
+    Credentials(&'a Secret),
+    ApplicationDefault,
+}
+
+impl<'a> Auth<'a> {
+    fn new(config: &'a PubSubInputConfig) -> Self {
+        match (&config.emulator, &config.credentials) {
+            (Some(emulator), _) => Self::Emulator(emulator),
+            (None, Some(credentials)) => Self::Credentials(credentials),
+            (None, None) => Self::ApplicationDefault,
+        }
+    }
+}
+
+/// Create `ClientConfig` from connector config.
 async fn pubsub_config(config: &PubSubInputConfig) -> Result<ClientConfig, AnyError> {
     let mut client_config = ClientConfig::default();
 
@@ -266,28 +283,58 @@ async fn pubsub_config(config: &PubSubInputConfig) -> Result<ClientConfig, AnyEr
         client_config.connection_option.timeout = Some(timeout.into());
     }
 
-    // Use credentials file if specified.
-    // Otherwise, use application default credentials, unless emulator is configured.
-    if let Some(credentials) = &config.credentials {
-        let credentials_file = serde_json::from_str::<CredentialsFile>(credentials.expose_secret())
+    // `with_credentials` and `with_auth` each replace the client's token
+    // source, so call at most one of them.
+    let result = match Auth::new(config) {
+        Auth::Emulator(emulator) => {
+            client_config.environment = Environment::Emulator(emulator.to_string());
+            Ok(client_config)
+        }
+        Auth::Credentials(credentials) => {
+            let credentials_file = serde_json::from_str::<CredentialsFile>(
+                credentials.expose_secret(),
+            )
             .map_err(|e| anyhow!("error parsing credentials: {}", deserialization_error(&e)))?;
 
-        debug!("Pub/Sub input endpoint: authenticating using provided credentials");
-        client_config = client_config
-            .with_credentials(credentials_file)
-            .await
-            .map_err(|e| anyhow!("authentication error: {e}"))?;
-    }
-    if let Some(emulator) = &config.emulator {
-        client_config.environment = Environment::Emulator(emulator.clone());
-    } else {
-        debug!("Pub/Sub input endpoint: authenticating using Application Default Credentials");
+            debug!("Pub/Sub input endpoint: authenticating using provided credentials");
+            client_config.with_credentials(credentials_file).await
+        }
+        Auth::ApplicationDefault => {
+            debug!("Pub/Sub input endpoint: authenticating using Application Default Credentials");
+            client_config.with_auth().await
+        }
+    };
+    result.map_err(|e| anyhow!("authentication error: {e}"))
+}
 
-        client_config = client_config
-            .with_auth()
-            .await
-            .map_err(|e| anyhow!("authentication error: {e}"))?;
-    }
+#[cfg(test)]
+mod tests {
+    use super::{Auth, PubSubInputConfig};
+    use feldera_types::secret::Secret;
+    use serde_json::json;
 
-    Ok(client_config)
+    #[test]
+    fn auth_precedence() {
+        const EMULATOR: &str = "localhost:8681";
+        const CREDENTIALS: &str = r#"{"type": "service_account"}"#;
+        let secret = Secret::new(CREDENTIALS);
+        for (emulator, credentials, expected) in [
+            (None, None, Auth::ApplicationDefault),
+            (None, Some(CREDENTIALS), Auth::Credentials(&secret)),
+            (Some(EMULATOR), None, Auth::Emulator(EMULATOR)),
+            (Some(EMULATOR), Some(CREDENTIALS), Auth::Emulator(EMULATOR)),
+        ] {
+            let config: PubSubInputConfig = serde_json::from_value(json!({
+                "subscription": "test_subscription",
+                "emulator": emulator,
+                "credentials": credentials,
+            }))
+            .unwrap();
+            assert_eq!(
+                Auth::new(&config),
+                expected,
+                "emulator {emulator:?}, credentials {credentials:?}"
+            );
+        }
+    }
 }

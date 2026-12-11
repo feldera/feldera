@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Connectors: the Pub/Sub input connector authenticates with `credentials`
+  when they are set.  Before, it always used Application Default Credentials
+  (ADC) instead, so it failed to start where ADC were not configured, and
+  elsewhere authenticated as the ADC principal.  With `emulator` set, it now
+  ignores `credentials`.
+
 - Incompatible change (SQL): Feldera supports only the UTF-8 character set.
   A type with a `CHARACTER SET` other than UTF-8, such as
   `VARCHAR CHARACTER SET "ISO-8859-1"`, and a string literal with a
