@@ -386,6 +386,13 @@ output buffer:
    transactions in a different way after a restart, and the sink then gets
    duplicate records and loses deletes.
 
+   When a pipeline with the `exactly_once` fault tolerance model starts again
+   and replays its journal, all output connectors send the replayed output
+   without the buffer, one batch for each transaction. A sink can already
+   have a part of that output, and the buffer could cancel a delete with an
+   insert that the sink already has. The buffer is in use again for the
+   output that follows the replay.
+
 * `max_output_buffer_time` - Maximum time data is kept in the output
    buffer, for example `"500ms"` or `"10s"`. Replaces the deprecated
    `max_output_buffer_time_millis` (integer milliseconds).
