@@ -10,6 +10,14 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Connectors: upgraded the S2 input and output connectors to `s2-sdk` 0.56.
+  `s2_input` now anchors relative start positions (`Tail`, `TailOffset`) on
+  stream heartbeats, skips S2 command records (`fence`, `trim`) while advancing
+  checkpoints, and reports connector health during retries.  `s2_output` now
+  pipelines batched appends over a streaming session, flushes durably at the
+  end of each step, cancels waits on pipeline shutdown, and reports connector
+  health during retries.
+
 - Incompatible change (SQL): Feldera supports only the UTF-8 character set.
   A type with a `CHARACTER SET` other than UTF-8, such as
   `VARCHAR CHARACTER SET "ISO-8859-1"`, and a string literal with a

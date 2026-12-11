@@ -416,6 +416,8 @@ impl StaticTestEngine {
         }
         #[cfg(feature = "with-pubsub")]
         engine.serve::<records::Basic>(crate::test::suites::pubsub::relation(), BTreeMap::new());
+        #[cfg(feature = "with-s2")]
+        engine.serve::<records::Basic>(crate::test::suites::s2::relation(), BTreeMap::new());
         #[cfg(feature = "with-iceberg")]
         {
             use crate::test::suites::{iceberg, iceberg_s3tables};
