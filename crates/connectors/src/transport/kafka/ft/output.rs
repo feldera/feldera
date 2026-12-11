@@ -40,8 +40,8 @@ use tracing::{debug, error, info, info_span, warn};
 use super::spool::{ReplaySpool, SpooledRecord};
 use super::{CommonConfig, Ctp, count_partitions_in_topic};
 use crate::transport::kafka::{
-    START_CALL_TIMEOUT, StartErrors, StartRetry, client_creation_error, producer_creation_error,
-    retry_while_starting,
+    START_CALL_TIMEOUT, StartDeadline, StartErrors, StartRetry, client_creation_error,
+    producer_creation_error, retry_while_starting,
 };
 
 const DEFAULT_MAX_MESSAGE_SIZE: usize = 1_000_000;
@@ -457,7 +457,7 @@ impl KafkaOutputEndpoint {
         let metrics = Arc::new(KafkaFtOutputMetrics::default());
         let kafka_producer =
             Self::create_producer(&config, &common, metrics.clone(), redactor.clone())?;
-        let start_deadline = Instant::now() + Duration::from(config.initialization_timeout());
+        let start_deadline = StartDeadline::initialization(config.initialization_timeout().into());
         retry_while_starting(
             &format!(
                 "initializing transactions for Kafka topic '{}'",
@@ -678,7 +678,7 @@ impl KafkaOutputEndpoint {
                 &self.config,
                 redactor.clone(),
                 // Limit the call, because this loop retries and checks for shutdown.
-                Instant::now() + START_CALL_TIMEOUT,
+                StartDeadline::new(START_CALL_TIMEOUT, "the limit for one read"),
             ) {
                 Ok((_, next_transaction)) => break next_transaction,
                 Err(error) => {
@@ -992,7 +992,7 @@ impl KafkaOutputEndpoint {
         seekable_consumer_config: &ClientConfig,
         kafka_config: &KafkaOutputConfig,
         redactor: Arc<SecretRedactor>,
-        start_deadline: Instant,
+        start_deadline: StartDeadline,
     ) -> AnyResult<(usize, u64)> {
         let topic = &kafka_config.topic;
         let context = DataConsumerContext::new(|error| warn!("{error}"), kafka_config, redactor)?;
@@ -1389,14 +1389,14 @@ impl DataProducerContext {
         Ok(Self {
             callbacks: RwLock::new(None),
             deferred_logging: DeferredLogging::new(),
-            redactor,
+            redactor: redactor.clone(),
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
             metrics,
             health: Mutex::new(HealthState::default()),
             delivery_failures: Mutex::new(DeliveryFailures::default()),
-            start_errors: StartErrors::new(&kafka_config.kafka_options),
+            start_errors: StartErrors::new(&kafka_config.kafka_options, redactor),
         })
     }
 
@@ -1608,11 +1608,11 @@ where
         Ok(Self {
             error_cb,
             deferred_logging: DeferredLogging::new(),
-            redactor,
+            redactor: redactor.clone(),
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
-            start_errors: StartErrors::new(&kafka_config.kafka_options),
+            start_errors: StartErrors::new(&kafka_config.kafka_options, redactor),
         })
     }
 }

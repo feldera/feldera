@@ -1467,6 +1467,10 @@ enum ConnectorKind {
     Output,
 }
 
+/// The default `initialization_timeout` of [`start_error`].
+#[cfg(test)]
+const START_ERROR_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Starts a connector of `kind` for `topic` with the extra librdkafka
 /// `options` and returns the error that the start fails with and the time
 /// it took.
@@ -1474,7 +1478,10 @@ enum ConnectorKind {
 fn start_error(kind: ConnectorKind, topic: &str, options: JsonValue) -> (AnyError, Duration) {
     init_test_logger();
     let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
-    let mut inner = json!({"topic": topic, "initialization_timeout": "30s"});
+    let mut inner = json!({
+        "topic": topic,
+        "initialization_timeout": format!("{}s", START_ERROR_TIMEOUT.as_secs())
+    });
     for (key, value) in options.as_object().unwrap() {
         inner[key] = value.clone();
     }
@@ -1538,6 +1545,10 @@ fn misconfigured_tls_error() {
         );
         let error = format!("{error:#}");
         assert!(error.contains("SSL handshake failed"), "{kind:?}: {error}");
+        assert!(
+            error.contains("when the connector's `initialization_timeout` of 3s passed"),
+            "{kind:?}: {error}"
+        );
     }
 }
 
@@ -1563,10 +1574,8 @@ fn misconfigured_sasl_fails_fast() {
         );
         let error = format!("{error:#}");
         assert!(error.contains("SASL"), "{kind:?}: {error}");
-        assert!(
-            elapsed < Duration::from_secs(20),
-            "{kind:?}: took {elapsed:?}"
-        );
+        // Without the fail-fast, the start fails only at the timeout.
+        assert!(elapsed < START_ERROR_TIMEOUT, "{kind:?}: took {elapsed:?}");
     }
 }
 

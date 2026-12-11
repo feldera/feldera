@@ -6,7 +6,7 @@ use crate::transport::kafka::{
     OauthbearerAuth, generate_oauthbearer_token, resolve_oauthbearer_auth,
 };
 use crate::transport::kafka::{
-    START_CALL_TIMEOUT, StartError, StartErrors, StartRetry, retry_while_starting,
+    START_CALL_TIMEOUT, StartDeadline, StartError, StartErrors, StartRetry, retry_while_starting,
 };
 use crate::util::MemoryUseReporter;
 use crate::{InputBuffer, Parser};
@@ -225,10 +225,10 @@ impl KafkaFtInputContext {
         Ok(Self {
             endpoint: Mutex::new(Weak::new()),
             deferred_logging: DeferredLogging::new(),
-            redactor,
+            redactor: redactor.clone(),
             oauthbearer_config,
             topic: kafka_config.topic.clone(),
-            start_errors: StartErrors::new(&kafka_config.kafka_options),
+            start_errors: StartErrors::new(&kafka_config.kafka_options, redactor),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
         })
     }
@@ -359,7 +359,7 @@ impl KafkaFtInputReaderInner {
 
     /// Returns what [`retry_while_starting`] needs to retry a call of our
     /// consumer until `deadline`.
-    fn start_retry(&self, deadline: Instant) -> StartRetry<'_> {
+    fn start_retry(&self, deadline: StartDeadline) -> StartRetry<'_> {
         StartRetry::for_consumer(
             deadline,
             &self.kafka_consumer.context().start_errors,
@@ -373,7 +373,7 @@ impl KafkaFtInputReaderInner {
         &self,
         config: &KafkaInputConfig,
         partition: i32,
-        deadline: Instant,
+        deadline: StartDeadline,
     ) -> Result<(i64, i64), StartError> {
         retry_while_starting(
             &format!(
@@ -395,7 +395,7 @@ impl KafkaFtInputReaderInner {
         &self,
         config: &KafkaInputConfig,
         offsets: &[i64],
-        deadline: Instant,
+        deadline: StartDeadline,
     ) -> Result<Vec<Offset>, OffsetError> {
         let partitions = config
             .partitions
@@ -438,7 +438,7 @@ impl KafkaFtInputReaderInner {
         &self,
         config: &KafkaInputConfig,
         n_partitions: usize,
-        deadline: Instant,
+        deadline: StartDeadline,
     ) -> AnyResult<Vec<Offset>> {
         let partitions = config
             .partitions
@@ -470,7 +470,7 @@ impl KafkaFtInputReaderInner {
         command_receiver: UnboundedReceiver<InputReaderCommand>,
         resume_info: Option<Metadata>,
         latest_offsets: Option<Vec<Offset>>,
-        start_deadline: Instant,
+        start_deadline: StartDeadline,
     ) -> AnyResult<()> {
         let topic = &config.topic;
 
@@ -557,9 +557,12 @@ impl KafkaFtInputReaderInner {
                                 )
                             },
                         )
-                        .map_err(|error| match error.cause {
-                            None => self.refine_error(error.error).1,
-                            Some(_) => error.into(),
+                        .map_err(|error| {
+                            if error.cause.is_none() && error.gave_up.is_none() {
+                                self.refine_error(error.error).1
+                            } else {
+                                error.into()
+                            }
                         })?
                     };
 
@@ -1230,7 +1233,7 @@ impl KafkaFtInputReader {
 
         // Broker calls retry transient errors until this deadline, so that a
         // short broker outage while the pipeline starts does not stop it.
-        let start_deadline = Instant::now() + Duration::from(config.initialization_timeout());
+        let start_deadline = StartDeadline::initialization(config.initialization_timeout().into());
 
         // Create Kafka consumer configuration.
         debug!("Starting Kafka input endpoint for topic '{}'", config.topic);

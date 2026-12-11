@@ -4,7 +4,8 @@ use crate::transport::kafka::{
     generate_oauthbearer_token, kafka_send, rdkafka_loglevel_from, resolve_oauthbearer_auth,
 };
 use crate::transport::kafka::{
-    START_CALL_TIMEOUT, StartErrors, StartRetry, producer_creation_error, retry_while_starting,
+    START_CALL_TIMEOUT, StartDeadline, StartErrors, StartRetry, producer_creation_error,
+    retry_while_starting,
 };
 use crate::util::MemoryUseReporter;
 use crate::{OutputEndpoint, OutputEndpointCallbacks};
@@ -105,10 +106,10 @@ impl KafkaOutputContext {
             delivery_state: Mutex::new(DeliveryState::default()),
             delivery_done: Condvar::new(),
             deferred_logging: DeferredLogging::new(),
-            redactor,
+            redactor: redactor.clone(),
             topic: kafka_config.topic.clone(),
             memory_use_reporter: Mutex::new(MemoryUseReporter::new("buffers", 1024 * 1024)),
-            start_errors: StartErrors::new(&kafka_config.kafka_options),
+            start_errors: StartErrors::new(&kafka_config.kafka_options, redactor),
         })
     }
 
@@ -450,7 +451,7 @@ impl OutputEndpoint for KafkaOutputEndpoint {
         // We don't actually care about the metadata.
         let _guard = span(&self.config.topic);
         let context = self.kafka_producer.context();
-        let deadline = Instant::now() + Duration::from(self.config.initialization_timeout());
+        let deadline = StartDeadline::initialization(self.config.initialization_timeout().into());
         retry_while_starting(
             &format!("reading metadata for Kafka topic '{}'", self.config.topic),
             &StartRetry::new(deadline, &context.start_errors),
