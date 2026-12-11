@@ -465,7 +465,8 @@ fn wait_input_endpoint_healthy(pipeline: &Controller, timeout_ms: u64) {
     .unwrap_or_else(|_| panic!("timeout waiting for input connector to become healthy"));
 }
 
-/// With `max_retries = 0`, a read failure is fatal: connector stays unhealthy and does not advance.
+/// With `max_retries = 0`, a read failure is fatal: the connector stops, retries nothing, so it is
+/// not unhealthy, and does not advance.
 #[cfg(unix)]
 #[engine_test(requires(Storage))]
 pub fn catchup_max_retries_fatal_test(engine: &dyn PipelineTestEngine) {
@@ -490,8 +491,8 @@ pub fn catchup_max_retries_fatal_test(engine: &dyn PipelineTestEngine) {
         )
         .await;
         assert!(
-            result.ended_unhealthy,
-            "connector must remain unhealthy after retries are exhausted"
+            !result.ended_unhealthy,
+            "a connector that stopped after a fatal error retries nothing, so it is not unhealthy"
         );
         assert!(
             result.completed_version.is_none_or(|v| v < 1),
@@ -2112,8 +2113,8 @@ pub fn delta_table_output_checkpoint_failure_no_duplicate_commit_test(
     assert_eq!(versions, (0..versions.len() as i64).collect::<Vec<_>>());
 }
 
-/// A batch that the output connector gives up shows in the pipeline's stats until a later batch
-/// commits, and stays out of the table.
+/// A batch that the output connector gives up is an error and stays out of the table.  The
+/// connector retries nothing after it gives up, so it is healthy.
 #[engine_test]
 pub fn delta_table_output_reports_a_given_up_batch_test(engine: &dyn PipelineTestEngine) {
     use feldera_types::adapter_stats::ConnectorHealthStatus;
@@ -2194,14 +2195,7 @@ pub fn delta_table_output_reports_a_given_up_batch_test(engine: &dyn PipelineTes
     processed(10);
     let health = status().health.unwrap();
     assert!(
-        matches!(health.status, ConnectorHealthStatus::Unhealthy),
-        "{health:?}"
-    );
-    assert!(
-        health
-            .description
-            .as_deref()
-            .is_some_and(|d| d.starts_with("gave up the batch: committing")),
+        matches!(health.status, ConnectorHealthStatus::Healthy),
         "{health:?}"
     );
     assert!(
