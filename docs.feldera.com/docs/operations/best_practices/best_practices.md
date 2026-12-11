@@ -9,8 +9,7 @@ pipeline.
 | 2 | [Provision 2-4x your input data size for storage](#provision-2-4x-your-input-data-size-for-storage) | Resource config | [Pipeline Settings] |
 | 3 | [Declare intermediate views `LOCAL`](#declare-intermediate-views-local) | SQL | [Creating Views] |
 | 4 | [Use transactions with Delta and Iceberg](#use-transactions-with-delta-and-iceberg) | Connector config | [Transactions] |
-| 5 | [Use the flat `VARIANT` representation](#use-the-flat-variant-representation) | SQL | [VARIANT Type] |
-| 6 | [Set a clock resolution when `NOW()` is used](#set-a-clock-resolution-when-now-is-used-outside-of-a-filter) | Runtime config | [NOW()] |
+| 5 | [Set a clock resolution when `NOW()` is used](#set-a-clock-resolution-when-now-is-used-outside-of-a-filter) | Runtime config | [NOW()] |
 
 ## Configure fault tolerance
 
@@ -150,17 +149,6 @@ Three caveats to consider: at most one transaction runs at a time, checkpoints
 are deferred until the transaction commits, and the transaction cannot be rolled back.  See
 [Transactions], [Delta Transactions], and [Iceberg Transactions].
 
-## Use the flat `VARIANT` representation
-
-Any program that uses [`VARIANT`][VARIANT Type] values, including any program
-that processes JSON, should opt in to the flat representation:
-
-```sql
-SET feldera_flat_variant = 'on';
-```
-
-The flat representation stores variants more compactly.
-
 ## Set a clock resolution when `NOW()` is used outside of a filter
 
 `clock_resolution` controls how often the pipeline advances its clock and
@@ -197,5 +185,4 @@ and ignores this setting.
 [Transactions]: /pipelines/transactions
 [Delta Transactions]: /connectors/sources/delta#transactions
 [Iceberg Transactions]: /connectors/sources/iceberg#transactions
-[VARIANT Type]: /sql/json#the-variant-type
 [NOW()]: /sql/datetime#now

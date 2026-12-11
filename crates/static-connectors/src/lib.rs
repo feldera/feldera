@@ -20,10 +20,7 @@ pub mod seroutput;
 pub mod server;
 pub(crate) mod storage;
 
-// The fixture also serves records with `VARIANT` columns of the deprecated enum `Variant`,
-// the type that programs with `SET FELDERA_FLAT_VARIANT = 'OFF'` compile to.
 #[cfg(any(test, feature = "testing"))]
-#[allow(deprecated)]
 pub mod test;
 
 pub use catalog::Catalog;

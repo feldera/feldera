@@ -308,10 +308,7 @@ Arc<BTreeMap>`, and `feldera_sqllib::Array` is defined as `type Array
 type around the `ArcStr` type from the `arcstr` crate.
 
 `feldera_sqllib::SqlVariant` is the Rust representation of
-`VARIANT` values.  However, a SQL program compiled with the
-setting [`FELDERA_FLAT_VARIANT`](/sql/grammar/#experimental-options) to `OFF`
-will generate code using `Variant`.  `Variant` will
-be soon removed, and we suggest migrating away from it.
+`VARIANT` values.
 
 A `ROW` type with N fields is represented by a Rust `Tup`N datatype.  A
 user-defined structure type is also represented by a tuple `Tup`N

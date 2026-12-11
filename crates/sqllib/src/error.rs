@@ -31,18 +31,6 @@ pub(crate) fn r2o<T>(result: SqlResult<T>) -> SqlResult<Option<T>> {
 }
 
 #[doc(hidden)]
-// Convert a Result<R, E> into a SqlResult<T>
-pub(crate) fn convert_error<T, E>(x: Result<T, E>) -> SqlResult<T>
-where
-    E: std::fmt::Display,
-{
-    match x {
-        Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(e.to_string())),
-    }
-}
-
-#[doc(hidden)]
 // If the data is Ok(None), convert it to Err, otherwise leave it unchanged
 pub fn unwrap_sql_result<T>(data: SqlResult<Option<T>>) -> SqlResult<T> {
     match data {

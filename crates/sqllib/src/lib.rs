@@ -54,14 +54,11 @@ pub use timestamp::*;
 #[doc(hidden)]
 pub mod uuid;
 pub use uuid::*;
-#[doc(hidden)]
-pub mod variant;
-pub use variant::*;
 pub mod flat_variant;
 
 /// VARIANT in the Parquet variant binary encoding.
 mod variant_binary;
-/// Conversions between `VariantValue` and the `VARIANT` representations of this crate.
+/// Conversions between `VariantValue` and `FlatVariant`.
 mod variant_value;
 pub use flat_variant::casts::*;
 pub use flat_variant::functions::*;
@@ -696,24 +693,6 @@ macro_rules! some_function4 {
     };
 }
 
-/// Like [`some_function1`] but for a base function that already returns `Option<R>`.
-/// If there exists `f_(x: T) -> Option<S>`, creates:
-/// - `fN(x: Option<T>) -> Option<S>`
-#[doc(hidden)]
-#[macro_export]
-macro_rules! some_nullable_function1 {
-    ($func_name:ident, $arg_type:ty, $ret_type:ty) => {
-        $crate::some_function_impl!(@step $func_name, $ret_type, [], [], []; n; n;
-            [(arg0, ($arg_type))]
-        );
-    };
-    ($func_name:ident [$($tgen:tt)*], $arg_type:ty, $ret_type:ty) => {
-        $crate::some_function_impl!(@step $func_name, $ret_type, [$($tgen)*], [], []; n; n;
-            [(arg0, ($arg_type))]
-        );
-    };
-}
-
 /// Like [`some_function2`] but for a base function that already returns `Option<R>`.
 /// If there exists `f__(x: T, y: S) -> Option<U>`, creates:
 /// - `f_N`, `fN_`, `fNN`
@@ -745,23 +724,6 @@ macro_rules! some_nullable_function3 {
     ($func_name:ident [$($tgen:tt)*], $arg_type0:ty, $arg_type1:ty, $arg_type2:ty, $ret_type:ty) => {
         $crate::some_function_impl!(@step $func_name, $ret_type, [$($tgen)*], [], []; n; n;
             [(arg0, ($arg_type0)), (arg1, ($arg_type1)), (arg2, ($arg_type2))]
-        );
-    };
-}
-
-/// Like [`some_function4`] but for a base function that already returns `Option<R>`.
-/// If there exists `f____(x: T, y: S, z: V, w: W) -> Option<U>`, creates the 15 nullable variants.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! some_nullable_function4 {
-    ($func_name:ident, $arg_type0:ty, $arg_type1:ty, $arg_type2:ty, $arg_type3:ty, $ret_type:ty) => {
-        $crate::some_function_impl!(@step $func_name, $ret_type, [], [], []; n; n;
-            [(arg0, ($arg_type0)), (arg1, ($arg_type1)), (arg2, ($arg_type2)), (arg3, ($arg_type3))]
-        );
-    };
-    ($func_name:ident [$($tgen:tt)*], $arg_type0:ty, $arg_type1:ty, $arg_type2:ty, $arg_type3:ty, $ret_type:ty) => {
-        $crate::some_function_impl!(@step $func_name, $ret_type, [$($tgen)*], [], []; n; n;
-            [(arg0, ($arg_type0)), (arg1, ($arg_type1)), (arg2, ($arg_type2)), (arg3, ($arg_type3))]
         );
     };
 }

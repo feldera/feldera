@@ -53,7 +53,7 @@ public enum DBSPTypeCode {
     USER(null, "", ""),
     ARRAY("ARRAY", "", "Array"),
     MAP("MAP", "", "Map"),
-    VARIANT("VARIANT", "V", "Variant"),
+    VARIANT("VARIANT", "FV", "SqlVariant"),
     ZSET("MULTISET", "", ""),
     // Abstract type, used in some dataflow analysis.
     ABSTRACT(null, "", "");

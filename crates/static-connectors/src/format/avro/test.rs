@@ -20,7 +20,7 @@ use dbsp::{DBData, IndexedZSetReader, OrdIndexedZSet, ZWeight, utils::Tup2};
 use dbsp_connectors::format::avro::output::AvroEncoder;
 use dbsp_connectors::{Encoder, InputBuffer, Parser};
 use feldera_adapterlib::transport::OutputBatchType;
-use feldera_sqllib::{FlatVariant, SqlVariant, Variant};
+use feldera_sqllib::{FlatVariant, SqlVariant};
 use feldera_types::config::FormatConfig;
 use feldera_types::format::avro::{AvroParserConfig, AvroUpdateFormat};
 use feldera_types::size::ConfigSize;
@@ -58,7 +58,6 @@ use std::sync::Arc;
 )]
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 struct TestVariant {
-    v1: Variant,
     v2: FlatVariant,
 }
 
@@ -69,7 +68,6 @@ impl TestVariant {
             "name": "TestVariant",
             "connect.name": "test_namespace.TestVariant",
             "fields": [
-                { "name": "v1", "type": "string" },
                 { "name": "v2", "type": "string" }
             ]
         }"#
@@ -78,10 +76,7 @@ impl TestVariant {
     pub fn relation_schema() -> Relation {
         Relation {
             name: SqlIdentifier::new("TestVariant", false),
-            fields: vec![
-                Field::new("v1".into(), ColumnType::variant(false)),
-                Field::new("v2".into(), ColumnType::variant(false)),
-            ],
+            fields: vec![Field::new("v2".into(), ColumnType::variant(false))],
             materialized: false,
             properties: BTreeMap::new(),
             primary_key: None,
@@ -91,24 +86,20 @@ impl TestVariant {
     pub fn sample() -> Self {
         let json = r#"{"a": 1, "b": ["x", null], "c": 2.5, "ok": true}"#;
         TestVariant {
-            v1: serde_json::from_str::<Variant>(json).unwrap(),
             v2: serde_json::from_str::<FlatVariant>(json).unwrap(),
         }
     }
 }
 
-serialize_table_record!(TestVariant[2]{
-    r#v1["v1"]: Variant,
+serialize_table_record!(TestVariant[1]{
     r#v2["v2"]: FlatVariant
 });
 
-deserialize_table_record!(TestVariant["TestVariant", SqlVariant, 2] {
-    (r#v1, "v1", false, Variant, |_| None),
+deserialize_table_record!(TestVariant["TestVariant", SqlVariant, 1] {
     (r#v2, "v2", false, FlatVariant, |_| None)
 });
 
-/// VARIANT columns (both runtime representations) parse from an Avro
-/// string field carrying JSON.
+/// A VARIANT column parses from an Avro string field carrying JSON.
 #[test]
 fn test_parse_variant() {
     let schema = AvroSchema::parse_str(TestVariant::avro_schema()).unwrap();

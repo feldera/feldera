@@ -1,7 +1,3 @@
-// Covers the enum `Variant` alongside the other SQL types until the
-// enum is removed.
-#![allow(deprecated)]
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -17,8 +13,8 @@ use dbsp::storage::file::{
     writer::{Parameters, Writer1},
 };
 use feldera_sqllib::{
-    Array, ByteArray, Date, GeoPoint, LongInterval, Map, ShortInterval, SqlDecimal, SqlString,
-    Time, Timestamp, Uuid, Variant, to_array, to_map,
+    Array, ByteArray, Date, FlatVariant, GeoPoint, LongInterval, Map, ShortInterval, SqlDecimal,
+    SqlString, Time, Timestamp, Uuid, to_array, to_map,
 };
 use proptest::prelude::*;
 
@@ -49,7 +45,7 @@ type Tup1Ty = Tup1<SqlString>;
 type Tup2Ty = Tup2<i8, Option<i16>>;
 type Tup3Ty = Tup3<SqlString, ByteArray, GeoPoint>;
 type Tup4Ty = Tup4<ShortInterval, LongInterval, Timestamp, Date>;
-type Tup5Ty = Tup5<Time, Uuid, Variant, Dec12_2, Option<SqlString>>;
+type Tup5Ty = Tup5<Time, Uuid, FlatVariant, Dec12_2, Option<SqlString>>;
 type Tup6Ty = Tup6<
     Option<ByteArray>,
     Option<GeoPoint>,
@@ -61,7 +57,7 @@ type Tup6Ty = Tup6<
 type Tup7Ty = Tup7<
     Option<Time>,
     Option<Uuid>,
-    Option<Variant>,
+    Option<FlatVariant>,
     Option<Dec12_2>,
     Dec10_0,
     Option<Dec10_0>,
@@ -105,7 +101,7 @@ type Tup12Ty = Tup12<
     Date,
     Time,
     Uuid,
-    Variant,
+    FlatVariant,
 >;
 type Tup13Ty = Tup13<
     Dec12_2,
@@ -118,7 +114,7 @@ type Tup13Ty = Tup13<
     Option<Date>,
     Option<Time>,
     Option<Uuid>,
-    Option<Variant>,
+    Option<FlatVariant>,
     Option<Dec12_2>,
     Vec<u8>,
 >;
@@ -180,7 +176,7 @@ type Tup17Ty = Tup17<
     Date,
     Time,
     Uuid,
-    Variant,
+    FlatVariant,
     Dec12_2,
     Dec10_0,
     Dec18_4,
@@ -616,40 +612,40 @@ fn map_sql_string() -> BoxedStrategy<Map<SqlString, SqlString>> {
     .boxed()
 }
 
-fn variant_leaf() -> BoxedStrategy<Variant> {
+fn variant_leaf() -> BoxedStrategy<FlatVariant> {
     prop_oneof![
-        Just(Variant::SqlNull),
-        Just(Variant::VariantNull),
-        bool_val().prop_map(Variant::Boolean),
-        i8_val().prop_map(Variant::TinyInt),
-        i16_val().prop_map(Variant::SmallInt),
-        i32_val().prop_map(Variant::Int),
-        i64_val().prop_map(Variant::BigInt),
-        u8_val().prop_map(Variant::UTinyInt),
-        u16_val().prop_map(Variant::USmallInt),
-        u32_val().prop_map(Variant::UInt),
-        u64_val().prop_map(Variant::UBigInt),
-        f32_wrap().prop_map(Variant::Real),
-        f64_wrap().prop_map(Variant::Double),
-        sql_string().prop_map(Variant::String),
-        date().prop_map(Variant::Date),
-        time().prop_map(Variant::Time),
-        timestamp().prop_map(Variant::Timestamp),
-        short_interval().prop_map(Variant::ShortInterval),
-        long_interval().prop_map(Variant::LongInterval),
-        byte_array().prop_map(Variant::Binary),
-        geo_point().prop_map(Variant::Geometry),
-        uuid().prop_map(Variant::Uuid),
-        dec12_2().prop_map(Variant::from),
+        Just(FlatVariant::sql_null()),
+        Just(FlatVariant::variant_null()),
+        bool_val().prop_map(FlatVariant::from),
+        i8_val().prop_map(FlatVariant::from),
+        i16_val().prop_map(FlatVariant::from),
+        i32_val().prop_map(FlatVariant::from),
+        i64_val().prop_map(FlatVariant::from),
+        u8_val().prop_map(FlatVariant::from),
+        u16_val().prop_map(FlatVariant::from),
+        u32_val().prop_map(FlatVariant::from),
+        u64_val().prop_map(FlatVariant::from),
+        f32_wrap().prop_map(FlatVariant::from),
+        f64_wrap().prop_map(FlatVariant::from),
+        sql_string().prop_map(FlatVariant::from),
+        date().prop_map(FlatVariant::from),
+        time().prop_map(FlatVariant::from),
+        timestamp().prop_map(FlatVariant::from),
+        short_interval().prop_map(FlatVariant::from),
+        long_interval().prop_map(FlatVariant::from),
+        byte_array().prop_map(FlatVariant::from),
+        geo_point().prop_map(FlatVariant::from),
+        uuid().prop_map(FlatVariant::from),
+        dec12_2().prop_map(FlatVariant::from),
     ]
     .boxed()
 }
 
-fn variant() -> BoxedStrategy<Variant> {
+fn variant() -> BoxedStrategy<FlatVariant> {
     let array = prop::collection::vec(variant_leaf(), 0..=MAX_COLLECTION_LEN)
-        .prop_map(|v| Variant::Array(to_array(v)));
+        .prop_map(|v| FlatVariant::from(to_array(v)));
     let map = prop::collection::btree_map(variant_leaf(), variant_leaf(), 0..=MAX_COLLECTION_LEN)
-        .prop_map(|m| Variant::Map(to_map(m)));
+        .prop_map(|m| FlatVariant::from(to_map(m)));
     prop_oneof![variant_leaf(), array, map].boxed()
 }
 
@@ -1037,16 +1033,16 @@ fn max_map_sql_string() -> Map<SqlString, SqlString> {
     to_map(map)
 }
 
-fn min_variant() -> Variant {
-    Variant::SqlNull
+fn min_variant() -> FlatVariant {
+    FlatVariant::sql_null()
 }
 
-fn max_variant() -> Variant {
-    Variant::Double(F64::new(f64::MAX))
+fn max_variant() -> FlatVariant {
+    FlatVariant::from(F64::new(f64::MAX))
 }
 
-fn nan_variant() -> Variant {
-    Variant::Double(F64::new(f64::NAN))
+fn nan_variant() -> FlatVariant {
+    FlatVariant::from(F64::new(f64::NAN))
 }
 
 fn min_f32() -> F32 {

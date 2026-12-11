@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use feldera_sqllib::{ByteArray, SqlString, SqlVariant, Variant};
+use feldera_sqllib::{ByteArray, SqlString, SqlVariant};
 use feldera_types::config::InputEndpointConfig;
 use feldera_types::program_schema::Relation;
 use serde_json::{Value as JsonValue, json};
@@ -34,22 +34,20 @@ fn send_metadata_messages(topic: &str, first: &[u8], second: &[u8]) {
 }
 
 /// The `kafka_headers` of the messages that [`send_metadata_messages`] sends: a header value
-/// is binary, and a header without a value is the VARIANT null. A program that sets
-/// `FELDERA_FLAT_VARIANT=OFF`, which keeps the legacy enum `Variant` representation of
-/// connector metadata, reads these values.
-fn expected_kafka_headers() -> Vec<Variant> {
+/// is binary, and a header without a value is the VARIANT null.
+fn expected_kafka_headers() -> Vec<SqlVariant> {
     vec![
-        Variant::Map(Arc::new(BTreeMap::from([
+        SqlVariant::from(Arc::new(BTreeMap::from([
             (
-                Variant::String(SqlString::from("header1")),
-                Variant::Binary(ByteArray::new(b"foobar")),
+                SqlVariant::from(SqlString::from("header1")),
+                SqlVariant::from(ByteArray::new(b"foobar")),
             ),
             (
-                Variant::String(SqlString::from("header2")),
-                Variant::VariantNull,
+                SqlVariant::from(SqlString::from("header2")),
+                SqlVariant::variant_null(),
             ),
         ]))),
-        Variant::Map(Arc::new(BTreeMap::new())),
+        SqlVariant::from(Arc::new(BTreeMap::<SqlVariant, SqlVariant>::new())),
     ]
 }
 
@@ -105,7 +103,7 @@ fn test_kafka_metadata_json() {
     wait_for_rows(pipeline.collection.as_ref(), 2, || {
         pipeline.reader.queue(false)
     });
-    let headers: Vec<Variant> = zset
+    let headers: Vec<SqlVariant> = zset
         .state()
         .flushed
         .iter()
@@ -144,9 +142,5 @@ fn test_kafka_metadata_raw() {
         .iter()
         .map(|update| update.unwrap_insert().kafka_headers.clone())
         .collect();
-    let expected: Vec<SqlVariant> = expected_kafka_headers()
-        .iter()
-        .map(SqlVariant::from)
-        .collect();
-    assert_eq!(headers, expected);
+    assert_eq!(headers, expected_kafka_headers());
 }

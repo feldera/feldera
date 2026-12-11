@@ -17,24 +17,15 @@
 //! [`VariantFormat::JsonString`]: feldera_types::serde_with_context::serde_config::VariantFormat::JsonString
 //! [`VariantFormat::ParquetVariant`]: feldera_types::serde_with_context::serde_config::VariantFormat::ParquetVariant
 
-// This module encodes and decodes both VARIANT representations
-#![allow(deprecated)]
-
 use crate::{
-    Date, SqlString, Time, Timestamp, TimestampTz, Uuid,
-    binary::ByteArray,
+    Date, Timestamp, TimestampTz,
     flat_variant::FlatVariant,
     timestamp::{DATE_RANGE, TIMESTAMP_RANGE},
-    variant::Variant,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use dbsp::algebra::{F32, F64};
-use parquet_variant::{
-    ObjectBuilder, Variant as ParquetVariant, VariantBuilder, VariantBuilderExt,
-};
+use parquet_variant::Variant as ParquetVariant;
 use serde::de::{Deserializer, Error as _, MapAccess, Visitor};
 use serde::ser::{Error as _, SerializeStruct, Serializer};
-use std::borrow::Cow;
 use std::fmt;
 
 /// Field names of the Parquet variant's two binary buffers.
@@ -159,33 +150,14 @@ fn parse_variant<'a>(
     ParquetVariant::try_new(metadata, value).map_err(|e| e.to_string())
 }
 
-/// A `VARIANT` representation that can be built from either encoding.
-pub(crate) trait FromVariantEncoding: Sized {
-    /// Parse JSON text, the encoding `VariantFormat::JsonString` names.
-    fn from_json(text: &str) -> Result<Self, String>;
-
-    /// Decode the Parquet variant binary encoding.
-    fn from_binary(metadata: &[u8], value: &[u8]) -> Result<Self, String>;
+/// Parse JSON text, the encoding `VariantFormat::JsonString` names.
+fn from_json(text: &str) -> Result<FlatVariant, String> {
+    serde_json::from_str(text).map_err(|e| e.to_string())
 }
 
-impl FromVariantEncoding for Variant {
-    fn from_json(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|e| e.to_string())
-    }
-
-    fn from_binary(metadata: &[u8], value: &[u8]) -> Result<Self, String> {
-        to_variant(parse_variant(metadata, value)?, 1)
-    }
-}
-
-impl FromVariantEncoding for FlatVariant {
-    fn from_json(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|e| e.to_string())
-    }
-
-    fn from_binary(metadata: &[u8], value: &[u8]) -> Result<Self, String> {
-        crate::flat_variant::flat_variant_from_parquet(parse_variant(metadata, value)?)
-    }
+/// Decode the Parquet variant binary encoding.
+pub(crate) fn from_binary(metadata: &[u8], value: &[u8]) -> Result<FlatVariant, String> {
+    crate::flat_variant::flat_variant_from_parquet(parse_variant(metadata, value)?)
 }
 
 /// Deserialize a `VARIANT` written either as JSON text or as a Parquet binary
@@ -195,19 +167,18 @@ impl FromVariantEncoding for FlatVariant {
 /// number or a boolean rather than as text; those go back through the JSON
 /// parser so that a value reads the same whichever way the format hands it
 /// over.
-pub(crate) fn deserialize_variant<'de, T, D>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_variant<'de, D>(deserializer: D) -> Result<FlatVariant, D::Error>
 where
-    T: FromVariantEncoding,
     D: Deserializer<'de>,
 {
-    deserializer.deserialize_any(VariantVisitor::<T>(std::marker::PhantomData))
+    deserializer.deserialize_any(VariantVisitor)
 }
 
-struct VariantVisitor<T>(std::marker::PhantomData<T>);
+struct VariantVisitor;
 
-impl<T: FromVariantEncoding> VariantVisitor<T> {
-    fn from_json<E: serde::de::Error>(text: &str) -> Result<T, E> {
-        T::from_json(text).map_err(|e| {
+impl VariantVisitor {
+    fn parse_json<E: serde::de::Error>(text: &str) -> Result<FlatVariant, E> {
+        from_json(text).map_err(|e| {
             E::custom(format!(
                 "error deserializing VARIANT type from a JSON string: {e}"
             ))
@@ -215,8 +186,8 @@ impl<T: FromVariantEncoding> VariantVisitor<T> {
     }
 }
 
-impl<'de, T: FromVariantEncoding> Visitor<'de> for VariantVisitor<T> {
-    type Value = T;
+impl<'de> Visitor<'de> for VariantVisitor {
+    type Value = FlatVariant;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         write!(
@@ -225,38 +196,38 @@ impl<'de, T: FromVariantEncoding> Visitor<'de> for VariantVisitor<T> {
         )
     }
 
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<T, E> {
-        Self::from_json(value)
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<FlatVariant, E> {
+        Self::parse_json(value)
     }
 
-    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<T, E> {
-        Self::from_json(if value { "true" } else { "false" })
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<FlatVariant, E> {
+        Self::parse_json(if value { "true" } else { "false" })
     }
 
-    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<T, E> {
-        Self::from_json(&value.to_string())
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<FlatVariant, E> {
+        Self::parse_json(&value.to_string())
     }
 
-    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<T, E> {
-        Self::from_json(&value.to_string())
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<FlatVariant, E> {
+        Self::parse_json(&value.to_string())
     }
 
-    fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<T, E> {
-        Self::from_json(&value.to_string())
+    fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<FlatVariant, E> {
+        Self::parse_json(&value.to_string())
     }
 
-    fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<T, E> {
-        Self::from_json(&value.to_string())
+    fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<FlatVariant, E> {
+        Self::parse_json(&value.to_string())
     }
 
-    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<T, E> {
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<FlatVariant, E> {
         // `Display` renders 1.0 as "1", which JSON then reads as an integer,
         // and renders 1e300 in full; `Debug` keeps both the point and the
         // exponent, so the value reads back as the number it was.
-        Self::from_json(&format!("{value:?}"))
+        Self::parse_json(&format!("{value:?}"))
     }
 
-    fn visit_map<A>(self, mut map: A) -> Result<T, A::Error>
+    fn visit_map<A>(self, mut map: A) -> Result<FlatVariant, A::Error>
     where
         A: MapAccess<'de>,
     {
@@ -271,7 +242,7 @@ impl<'de, T: FromVariantEncoding> Visitor<'de> for VariantVisitor<T> {
                 // over a number as this one-entry map.
                 JSON_NUMBER_TOKEN if metadata.is_none() && value.is_none() => {
                     let number: String = map.next_value()?;
-                    return Self::from_json(&number);
+                    return Self::parse_json(&number);
                 }
                 SHREDDED_FIELD => {
                     return Err(A::Error::custom(
@@ -301,7 +272,7 @@ impl<'de, T: FromVariantEncoding> Visitor<'de> for VariantVisitor<T> {
             ))
         })?;
 
-        T::from_binary(&metadata.0, &value.0)
+        from_binary(&metadata.0, &value.0)
             .map_err(|e| A::Error::custom(format!("error deserializing Parquet variant: {e}")))
     }
 }
@@ -349,131 +320,6 @@ impl<'de> serde::Deserialize<'de> for Bytes {
 
         deserializer.deserialize_bytes(BytesVisitor)
     }
-}
-
-/// Serialize a `VARIANT` as a Parquet variant: a struct of the two binary
-/// buffers, which is how Delta Lake and Iceberg store the type.
-///
-/// The reverse of [`deserialize_variant`]'s map branch. Deserialization can
-/// choose its decoder from the data it is handed; serialization cannot, so the
-/// encoding is a [`VariantFormat`] the caller picks.
-///
-/// [`VariantFormat`]: feldera_types::serde_with_context::serde_config::VariantFormat
-pub(crate) fn serialize_variant<S>(value: &Variant, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    let (metadata, value) = to_variant_binary(value).map_err(|e| {
-        S::Error::custom(format!(
-            "error serializing VARIANT to a Parquet variant: {e}"
-        ))
-    })?;
-    serialize_variant_buffers(metadata, value, serializer)
-}
-
-/// Encode a `VARIANT` into the Parquet variant binary encoding, returning the
-/// metadata and value buffers.
-pub(crate) fn to_variant_binary(value: &Variant) -> Result<(Vec<u8>, Vec<u8>), String> {
-    // Two VARIANT map keys can render to one object field name, and the
-    // builder is otherwise last-write-wins, which drops an entry silently.
-    let mut builder = VariantBuilder::new().with_validate_unique_fields(true);
-    append_variant(&mut builder, value, 1)?;
-    Ok(builder.finish())
-}
-
-/// Append `value` to any builder that takes an unnamed value: the top-level
-/// builder or a list.
-fn append_variant<B: VariantBuilderExt>(
-    builder: &mut B,
-    value: &Variant,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > MAX_VARIANT_DEPTH {
-        return Err(variant_too_deep());
-    }
-    match value {
-        Variant::Map(entries) => {
-            let mut object = builder
-                .try_new_object()
-                .map_err(|e| format!("cannot start a variant object: {e}"))?;
-            for (key, value) in entries.iter() {
-                insert_variant(&mut object, key, value, depth + 1)?;
-            }
-            object.finish();
-        }
-        Variant::Array(elements) => {
-            let mut list = builder
-                .try_new_list()
-                .map_err(|e| format!("cannot start a variant list: {e}"))?;
-            for element in elements.iter() {
-                append_variant(&mut list, element, depth + 1)?;
-            }
-            list.finish();
-        }
-        scalar => builder.append_value(to_parquet_scalar(scalar)?),
-    }
-    Ok(())
-}
-
-/// Insert one field into a variant object. Objects need the key alongside the
-/// value, so they cannot share [`append_variant`]'s builder trait.
-fn insert_variant<S: parquet_variant::BuilderSpecificState>(
-    object: &mut ObjectBuilder<'_, S>,
-    key: &Variant,
-    value: &Variant,
-    depth: usize,
-) -> Result<(), String> {
-    if depth > MAX_VARIANT_DEPTH {
-        return Err(variant_too_deep());
-    }
-    let key = variant_object_key(key)?;
-    let key = key.as_ref();
-
-    match value {
-        Variant::Map(entries) => {
-            let mut nested = object
-                .try_new_object(key)
-                .map_err(|e| format!("cannot start a variant object: {e}"))?;
-            for (key, value) in entries.iter() {
-                insert_variant(&mut nested, key, value, depth + 1)?;
-            }
-            nested.finish();
-        }
-        Variant::Array(elements) => {
-            let mut list = object
-                .try_new_list(key)
-                .map_err(|e| format!("cannot start a variant list: {e}"))?;
-            for element in elements.iter() {
-                append_variant(&mut list, element, depth + 1)?;
-            }
-            list.finish();
-        }
-        scalar => object
-            .try_insert(key, to_parquet_scalar(scalar)?)
-            .map_err(|e| duplicate_variant_key(key, e))?,
-    }
-    Ok(())
-}
-
-/// Render a map key as a Parquet variant object field name.
-///
-/// Variant objects are keyed by string. JSON is too, and the JSON encoding
-/// renders an integer key as its digits, so this does the same rather than
-/// rejecting a value the other encoding accepts. Keys that JSON also refuses
-/// are refused here.
-pub(crate) fn variant_object_key(key: &Variant) -> Result<Cow<'_, str>, String> {
-    Ok(match key {
-        Variant::String(key) => Cow::Borrowed(key.str()),
-        Variant::TinyInt(v) => Cow::Owned(v.to_string()),
-        Variant::SmallInt(v) => Cow::Owned(v.to_string()),
-        Variant::Int(v) => Cow::Owned(v.to_string()),
-        Variant::BigInt(v) => Cow::Owned(v.to_string()),
-        Variant::UTinyInt(v) => Cow::Owned(v.to_string()),
-        Variant::USmallInt(v) => Cow::Owned(v.to_string()),
-        Variant::UInt(v) => Cow::Owned(v.to_string()),
-        Variant::UBigInt(v) => Cow::Owned(v.to_string()),
-        key => return Err(unencodable_variant_key(key.get_type_string())),
-    })
 }
 
 /// The Parquet variant decimal that holds `significand` at `scale`, in the
@@ -543,12 +389,15 @@ pub(crate) fn serialize_variant_buffers<S: Serializer>(
     variant.end()
 }
 
-/// Serialize a [`FlatVariant`] as a Parquet variant, walking its buffer
-/// directly rather than through the enum [`Variant`].
-pub(crate) fn serialize_flat_variant<S>(
-    value: &FlatVariant,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
+/// Serialize a `VARIANT` as a Parquet variant: a struct of the two binary
+/// buffers, which is how Delta Lake and Iceberg store the type.
+///
+/// The reverse of [`deserialize_variant`]'s map branch. Deserialization can
+/// choose its decoder from the data it is handed; serialization cannot, so the
+/// encoding is a [`VariantFormat`] the caller picks.
+///
+/// [`VariantFormat`]: feldera_types::serde_with_context::serde_config::VariantFormat
+pub(crate) fn serialize_variant<S>(value: &FlatVariant, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -558,54 +407,6 @@ where
         ))
     })?;
     serialize_variant_buffers(metadata, value, serializer)
-}
-
-/// Map a scalar `VARIANT` onto the Parquet variant type that holds it.
-///
-/// Three SQL types have no Parquet variant counterpart and are rejected rather
-/// than silently reshaped: the two interval types and `GEOMETRY`. `SqlNull` and
-/// `VariantNull` both encode as the variant null, since the encoding draws no
-/// such distinction.
-fn to_parquet_scalar(value: &Variant) -> Result<ParquetVariant<'_, '_>, String> {
-    Ok(match value {
-        Variant::SqlNull | Variant::VariantNull => ParquetVariant::Null,
-        Variant::Boolean(v) => {
-            if *v {
-                ParquetVariant::BooleanTrue
-            } else {
-                ParquetVariant::BooleanFalse
-            }
-        }
-        Variant::TinyInt(v) => ParquetVariant::Int8(*v),
-        Variant::SmallInt(v) => ParquetVariant::Int16(*v),
-        Variant::Int(v) => ParquetVariant::Int32(*v),
-        Variant::BigInt(v) => ParquetVariant::Int64(*v),
-        // The encoding has no unsigned types, so each widens to the smallest
-        // signed type that holds it; `u64` needs a decimal to stay exact.
-        Variant::UTinyInt(v) => ParquetVariant::Int16(*v as i16),
-        Variant::USmallInt(v) => ParquetVariant::Int32(*v as i32),
-        Variant::UInt(v) => ParquetVariant::Int64(*v as i64),
-        Variant::UBigInt(v) => parquet_u64(*v)?,
-        Variant::Real(v) => ParquetVariant::Float(v.into_inner()),
-        Variant::Double(v) => ParquetVariant::Double(v.into_inner()),
-        Variant::SqlDecimal((significand, scale)) => parquet_decimal(*significand, *scale)?,
-        Variant::String(v) => ParquetVariant::String(v.str()),
-        Variant::Binary(v) => ParquetVariant::Binary(v.as_slice()),
-        Variant::Uuid(v) => ParquetVariant::Uuid(uuid::Uuid::from_bytes(*v.to_bytes())),
-        Variant::Date(v) => ParquetVariant::Date(v.to_date()),
-        Variant::Time(v) => ParquetVariant::Time(v.to_time()),
-        Variant::Timestamp(v) => ParquetVariant::TimestampNtzMicros(v.to_dateTime().naive_utc()),
-        Variant::TimestampTz(v) => ParquetVariant::TimestampMicros(v.to_dateTime()),
-        Variant::ShortInterval(_) | Variant::LongInterval(_) | Variant::Geometry(_) => {
-            return Err(unencodable_variant(value.get_type_string()));
-        }
-        // Containers are handled by the caller, which needs a builder.
-        Variant::Map(_) | Variant::Array(_) => {
-            return Err(
-                "internal error: a variant container reached the scalar encoder".to_string(),
-            );
-        }
-    })
 }
 
 /// The [Date] for a Parquet variant date, or an error if it is outside
@@ -628,62 +429,12 @@ pub(crate) fn legal_timestamp_tz(timestamp: DateTime<Utc>) -> Result<TimestampTz
         .ok_or_else(|| format!("timestamp with time zone '{timestamp}' is {TIMESTAMP_RANGE}"))
 }
 
-/// Map a decoded Parquet variant onto [`Variant`].
-///
-/// The two type systems line up almost exactly. The one lossy step is a
-/// nanosecond timestamp, which [`Timestamp`] holds to microseconds.
-fn to_variant(value: ParquetVariant<'_, '_>, depth: usize) -> Result<Variant, String> {
-    if depth > MAX_VARIANT_DEPTH {
-        return Err(variant_too_deep());
-    }
-    Ok(match value {
-        ParquetVariant::Null => Variant::VariantNull,
-        ParquetVariant::BooleanTrue => Variant::Boolean(true),
-        ParquetVariant::BooleanFalse => Variant::Boolean(false),
-        ParquetVariant::Int8(v) => Variant::TinyInt(v),
-        ParquetVariant::Int16(v) => Variant::SmallInt(v),
-        ParquetVariant::Int32(v) => Variant::Int(v),
-        ParquetVariant::Int64(v) => Variant::BigInt(v),
-        ParquetVariant::Float(v) => Variant::Real(F32::new(v)),
-        ParquetVariant::Double(v) => Variant::Double(F64::new(v)),
-        ParquetVariant::Decimal4(v) => Variant::SqlDecimal((v.integer() as i128, v.scale())),
-        ParquetVariant::Decimal8(v) => Variant::SqlDecimal((v.integer() as i128, v.scale())),
-        ParquetVariant::Decimal16(v) => Variant::SqlDecimal((v.integer(), v.scale())),
-        ParquetVariant::Date(v) => Variant::Date(legal_date(v)?),
-        ParquetVariant::Time(v) => Variant::Time(Time::from_time(v)),
-        ParquetVariant::TimestampNtzMicros(v) => Variant::Timestamp(legal_timestamp(v)?),
-        ParquetVariant::TimestampNtzNanos(v) => Variant::Timestamp(legal_timestamp(v)?),
-        ParquetVariant::TimestampMicros(v) => Variant::TimestampTz(legal_timestamp_tz(v)?),
-        ParquetVariant::TimestampNanos(v) => Variant::TimestampTz(legal_timestamp_tz(v)?),
-        ParquetVariant::Binary(v) => Variant::Binary(ByteArray::new(v)),
-        ParquetVariant::String(v) => Variant::String(SqlString::from_ref(v)),
-        ParquetVariant::ShortString(v) => Variant::String(SqlString::from_ref(v.as_str())),
-        ParquetVariant::Uuid(v) => Variant::Uuid(Uuid::from_bytes(*v.as_bytes())),
-        ParquetVariant::List(list) => {
-            let mut elements = Vec::with_capacity(list.len());
-            for element in list.iter_try() {
-                elements.push(to_variant(element.map_err(|e| e.to_string())?, depth + 1)?);
-            }
-            Variant::Array(elements.into())
-        }
-        ParquetVariant::Object(object) => {
-            let mut fields = std::collections::BTreeMap::new();
-            for field in object.iter_try() {
-                let (key, value) = field.map_err(|e| e.to_string())?;
-                fields.insert(
-                    Variant::String(SqlString::from_ref(key)),
-                    to_variant(value, depth + 1)?,
-                );
-            }
-            Variant::Map(fields.into())
-        }
-    })
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::variant::Variant;
+    use crate::flat_variant::casts::decimal_payload;
+    use crate::flat_variant::{TAG_DECIMAL, build_document_infallible, flat_variant_to_parquet};
+    use crate::{Array, ByteArray, F32, F64, Map, SqlString, Time, Uuid};
     use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
     use feldera_types::serde_with_context::{DeserializeWithContext, SqlSerdeConfig};
     use parquet_variant::{VariantBuilder, VariantDecimal4, VariantDecimal8, VariantDecimal16};
@@ -696,53 +447,69 @@ mod test {
         builder.finish()
     }
 
-    fn decode(metadata: &[u8], value: &[u8]) -> Variant {
-        Variant::from_binary(metadata, value).unwrap()
+    fn decode(metadata: &[u8], value: &[u8]) -> FlatVariant {
+        from_binary(metadata, value).unwrap()
     }
 
-    fn scalar(value: ParquetVariant<'static, 'static>) -> Variant {
+    fn scalar(value: ParquetVariant<'static, 'static>) -> FlatVariant {
         let (metadata, encoded) = encode(|b| b.append_value(value));
         decode(&metadata, &encoded)
     }
 
-    fn key(name: &str) -> Variant {
-        Variant::String(SqlString::from_ref(name))
+    fn string(s: &str) -> FlatVariant {
+        FlatVariant::from(SqlString::from_ref(s))
+    }
+
+    /// A DECIMAL value with the given significand and scale, stored as is.
+    fn decimal(significand: i128, scale: u8) -> FlatVariant {
+        build_document_infallible(|w| w.scalar(TAG_DECIMAL, &decimal_payload(significand, scale)))
+    }
+
+    fn array(elements: Vec<FlatVariant>) -> FlatVariant {
+        FlatVariant::from(Array::from(elements))
+    }
+
+    fn map<const N: usize>(entries: [(FlatVariant, FlatVariant); N]) -> FlatVariant {
+        FlatVariant::from(Map::from(BTreeMap::from(entries)))
     }
 
     #[test]
     fn scalars_keep_their_types() {
-        assert_eq!(scalar(ParquetVariant::Null), Variant::VariantNull);
-        assert_eq!(scalar(ParquetVariant::BooleanTrue), Variant::Boolean(true));
+        assert_eq!(scalar(ParquetVariant::Null), FlatVariant::variant_null());
+        assert_eq!(scalar(ParquetVariant::BooleanTrue), FlatVariant::from(true));
         assert_eq!(
             scalar(ParquetVariant::BooleanFalse),
-            Variant::Boolean(false)
+            FlatVariant::from(false)
         );
-        assert_eq!(scalar(ParquetVariant::Int8(-5)), Variant::TinyInt(-5));
-        assert_eq!(scalar(ParquetVariant::Int16(-300)), Variant::SmallInt(-300));
-        assert_eq!(scalar(ParquetVariant::Int32(70_000)), Variant::Int(70_000));
+        assert_eq!(scalar(ParquetVariant::Int8(-5)), FlatVariant::from(-5i8));
+        assert_eq!(
+            scalar(ParquetVariant::Int16(-300)),
+            FlatVariant::from(-300i16)
+        );
+        assert_eq!(
+            scalar(ParquetVariant::Int32(70_000)),
+            FlatVariant::from(70_000i32)
+        );
         assert_eq!(
             scalar(ParquetVariant::Int64(9_000_000_000)),
-            Variant::BigInt(9_000_000_000)
+            FlatVariant::from(9_000_000_000i64)
         );
         assert_eq!(
             scalar(ParquetVariant::Float(1.5f32)),
-            Variant::Real(F32::new(1.5))
+            FlatVariant::from(F32::new(1.5))
         );
         assert_eq!(
             scalar(ParquetVariant::Double(1.25f64)),
-            Variant::Double(F64::new(1.25))
+            FlatVariant::from(F64::new(1.25))
         );
-        assert_eq!(
-            scalar(ParquetVariant::String("hello")),
-            Variant::String(SqlString::from_ref("hello"))
-        );
+        assert_eq!(scalar(ParquetVariant::String("hello")), string("hello"));
         assert_eq!(
             scalar(ParquetVariant::Binary(&[1, 2, 3])),
-            Variant::Binary(ByteArray::new(&[1, 2, 3]))
+            FlatVariant::from(ByteArray::new(&[1, 2, 3]))
         );
         assert_eq!(
             scalar(ParquetVariant::Uuid(uuid::Uuid::from_bytes([7u8; 16]))),
-            Variant::Uuid(Uuid::from_bytes([7u8; 16]))
+            FlatVariant::from(Uuid::from_bytes([7u8; 16]))
         );
     }
 
@@ -752,24 +519,24 @@ mod test {
             scalar(ParquetVariant::Decimal4(
                 VariantDecimal4::try_new(12_345i32, 2u8).unwrap()
             )),
-            Variant::SqlDecimal((12_345, 2))
+            decimal(12_345, 2)
         );
         assert_eq!(
             scalar(ParquetVariant::Decimal8(
                 VariantDecimal8::try_new(-12_345_678_901i64, 4u8).unwrap()
             )),
-            Variant::SqlDecimal((-12_345_678_901, 4))
+            decimal(-12_345_678_901, 4)
         );
         assert_eq!(
             scalar(ParquetVariant::Decimal16(
                 VariantDecimal16::try_new(123_456_789_012_345_678i128, 9u8).unwrap()
             )),
-            Variant::SqlDecimal((123_456_789_012_345_678, 9))
+            decimal(123_456_789_012_345_678, 9)
         );
     }
 
     /// A decimal encodes in the narrowest width that holds both its digits and its scale,
-    /// through either encoder, and fails only past 38 of either.
+    /// and fails only past 38 of either.
     #[test]
     fn decimals_encode_in_the_narrowest_width_that_holds_them() {
         let cases = [
@@ -809,17 +576,12 @@ mod test {
             ((1, 39), None),
         ];
         for ((significand, scale), expected) in cases {
-            let value = Variant::SqlDecimal((significand, scale));
-            let encoded = to_variant_binary(&value).ok();
+            let value = decimal(significand, scale);
+            let encoded = flat_variant_to_parquet(&value).ok();
             let decoded = encoded
                 .as_ref()
                 .map(|(metadata, value)| ParquetVariant::try_new(metadata, value).unwrap());
             assert_eq!(decoded, expected, "{value:?}");
-            assert_eq!(
-                crate::flat_variant::flat_variant_to_parquet(&FlatVariant::from(&value)).ok(),
-                encoded,
-                "the encoders disagree on {value:?}"
-            );
         }
     }
 
@@ -828,25 +590,25 @@ mod test {
         let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
         assert_eq!(
             scalar(ParquetVariant::Date(date)),
-            Variant::Date(Date::from_date(date))
+            FlatVariant::from(Date::from_date(date))
         );
 
         let time = NaiveTime::from_hms_micro_opt(13, 45, 6, 123_456).unwrap();
         assert_eq!(
             scalar(ParquetVariant::Time(time)),
-            Variant::Time(Time::from_time(time))
+            FlatVariant::from(Time::from_time(time))
         );
 
         let naive: NaiveDateTime = date.and_hms_micro_opt(13, 45, 6, 123_456).unwrap();
         assert_eq!(
             scalar(ParquetVariant::TimestampNtzMicros(naive)),
-            Variant::Timestamp(Timestamp::from_microseconds(
+            FlatVariant::from(Timestamp::from_microseconds(
                 naive.and_utc().timestamp_micros()
             ))
         );
         assert_eq!(
             scalar(ParquetVariant::TimestampMicros(naive.and_utc())),
-            Variant::TimestampTz(TimestampTz::from_microseconds(
+            FlatVariant::from(TimestampTz::from_microseconds(
                 naive.and_utc().timestamp_micros()
             ))
         );
@@ -862,19 +624,19 @@ mod test {
             .unwrap();
         assert_eq!(
             scalar(ParquetVariant::TimestampNtzNanos(naive)),
-            Variant::Timestamp(Timestamp::from_microseconds(
+            FlatVariant::from(Timestamp::from_microseconds(
                 naive.and_utc().timestamp_micros()
             ))
         );
         assert_eq!(
             scalar(ParquetVariant::TimestampNanos(naive.and_utc())),
-            Variant::TimestampTz(TimestampTz::from_microseconds(
+            FlatVariant::from(TimestampTz::from_microseconds(
                 naive.and_utc().timestamp_micros()
             ))
         );
     }
 
-    /// Both decoders reject dates and timestamps outside the legal range.
+    /// The decoder rejects dates and timestamps outside the legal range.
     #[test]
     fn out_of_range_dates_and_timestamps_are_rejected() {
         let year_10000 = NaiveDate::from_ymd_opt(10000, 1, 1).unwrap();
@@ -900,19 +662,12 @@ mod test {
         ];
         for (value, message) in cases {
             let (metadata, encoded) = encode(|b| b.append_value(value));
-            assert_eq!(
-                Variant::from_binary(&metadata, &encoded).unwrap_err(),
-                message
-            );
-            assert_eq!(
-                FlatVariant::from_binary(&metadata, &encoded).unwrap_err(),
-                message
-            );
+            assert_eq!(from_binary(&metadata, &encoded).unwrap_err(), message);
         }
         let last = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
         assert_eq!(
             scalar(ParquetVariant::Date(last)),
-            Variant::Date(Date::from_date(last))
+            FlatVariant::from(Date::from_date(last))
         );
     }
 
@@ -937,25 +692,17 @@ mod test {
 
         assert_eq!(
             decode(&metadata, &value),
-            Variant::Map(
-                BTreeMap::from([
-                    (key("i"), Variant::BigInt(42)),
-                    (key("s"), Variant::String(SqlString::from_ref("hello"))),
-                    (
-                        key("l"),
-                        Variant::Array(
-                            vec![
-                                Variant::BigInt(1),
-                                Variant::Map(
-                                    BTreeMap::from([(key("deep"), Variant::Boolean(true))]).into()
-                                ),
-                            ]
-                            .into()
-                        )
-                    ),
-                ])
-                .into()
-            )
+            map([
+                (string("i"), FlatVariant::from(42i64)),
+                (string("s"), string("hello")),
+                (
+                    string("l"),
+                    array(vec![
+                        FlatVariant::from(1i64),
+                        map([(string("deep"), FlatVariant::from(true))]),
+                    ])
+                ),
+            ])
         );
     }
 
@@ -964,24 +711,21 @@ mod test {
         let (metadata, value) = encode(|b| {
             b.new_object().finish();
         });
-        assert_eq!(
-            decode(&metadata, &value),
-            Variant::Map(BTreeMap::new().into())
-        );
+        assert_eq!(decode(&metadata, &value), map([]));
 
         let (metadata, value) = encode(|b| {
             b.new_list().finish();
         });
-        assert_eq!(decode(&metadata, &value), Variant::Array(Vec::new().into()));
+        assert_eq!(decode(&metadata, &value), array(Vec::new()));
     }
 
     #[test]
     fn malformed_buffers_are_rejected() {
         let (metadata, value) = encode(|b| b.append_value(42i64));
 
-        assert!(Variant::from_binary(&[], &value).is_err());
-        assert!(Variant::from_binary(&metadata, &[]).is_err());
-        assert!(Variant::from_binary(&metadata, &[0xff, 0xff, 0xff]).is_err());
+        assert!(from_binary(&[], &value).is_err());
+        assert!(from_binary(&metadata, &[]).is_err());
+        assert!(from_binary(&metadata, &[0xff, 0xff, 0xff]).is_err());
         // An object's field ids do not resolve against an empty dictionary.
         let (_, object) = encode(|b| {
             let mut object = b.new_object();
@@ -989,53 +733,47 @@ mod test {
             object.finish();
         });
         let (empty_metadata, _) = encode(|b| b.append_value(1i64));
-        assert!(Variant::from_binary(&empty_metadata, &object).is_err());
+        assert!(from_binary(&empty_metadata, &object).is_err());
     }
 
     /// Every value the mapping covers, for tests that need a broad sample.
-    fn sample_variants() -> Vec<Variant> {
+    fn sample_variants() -> Vec<FlatVariant> {
         let date = NaiveDate::from_ymd_opt(2026, 9, 1).unwrap();
         let naive = date.and_hms_micro_opt(13, 45, 6, 123_456).unwrap();
 
         vec![
-            Variant::VariantNull,
-            Variant::Boolean(true),
-            Variant::Boolean(false),
-            Variant::TinyInt(-5),
-            Variant::SmallInt(-300),
-            Variant::Int(70_000),
-            Variant::BigInt(9_000_000_000),
-            Variant::Real(F32::new(1.5)),
-            Variant::Double(F64::new(1.25)),
-            Variant::SqlDecimal((12_345, 2)),
-            Variant::SqlDecimal((-12_345_678_901, 4)),
-            Variant::SqlDecimal((170_141_183_460_469_231_731_687_303_715_884_105_i128, 9)),
-            Variant::String(SqlString::from_ref("hello")),
-            Variant::Binary(ByteArray::new(&[1, 2, 3])),
-            Variant::Uuid(Uuid::from_bytes([7u8; 16])),
-            Variant::Date(Date::from_date(date)),
-            Variant::Time(Time::from_time(
+            FlatVariant::variant_null(),
+            FlatVariant::from(true),
+            FlatVariant::from(false),
+            FlatVariant::from(-5i8),
+            FlatVariant::from(-300i16),
+            FlatVariant::from(70_000i32),
+            FlatVariant::from(9_000_000_000i64),
+            FlatVariant::from(F32::new(1.5)),
+            FlatVariant::from(F64::new(1.25)),
+            decimal(12_345, 2),
+            decimal(-12_345_678_901, 4),
+            decimal(170_141_183_460_469_231_731_687_303_715_884_105_i128, 9),
+            string("hello"),
+            FlatVariant::from(ByteArray::new(&[1, 2, 3])),
+            FlatVariant::from(Uuid::from_bytes([7u8; 16])),
+            FlatVariant::from(Date::from_date(date)),
+            FlatVariant::from(Time::from_time(
                 NaiveTime::from_hms_micro_opt(13, 45, 6, 123_456).unwrap(),
             )),
-            Variant::Timestamp(Timestamp::from_microseconds(
+            FlatVariant::from(Timestamp::from_microseconds(
                 naive.and_utc().timestamp_micros(),
             )),
-            Variant::TimestampTz(TimestampTz::from_microseconds(
+            FlatVariant::from(TimestampTz::from_microseconds(
                 naive.and_utc().timestamp_micros(),
             )),
-            Variant::Array(vec![Variant::BigInt(1), Variant::VariantNull].into()),
-            Variant::Map(
-                BTreeMap::from([
-                    (key("a"), Variant::BigInt(1)),
-                    (
-                        key("b"),
-                        Variant::Map(BTreeMap::from([(key("c"), Variant::Boolean(true))]).into()),
-                    ),
-                ])
-                .into(),
-            ),
-            Variant::Map(BTreeMap::new().into()),
-            Variant::Array(Vec::new().into()),
+            array(vec![FlatVariant::from(1i64), FlatVariant::variant_null()]),
+            map([
+                (string("a"), FlatVariant::from(1i64)),
+                (string("b"), map([(string("c"), FlatVariant::from(true))])),
+            ]),
+            map([]),
+            array(Vec::new()),
         ]
     }
 
@@ -1044,9 +782,9 @@ mod test {
     #[test]
     fn values_round_trip_through_the_binary_encoding() {
         for value in sample_variants() {
-            let (metadata, encoded) = to_variant_binary(&value).unwrap();
+            let (metadata, encoded) = flat_variant_to_parquet(&value).unwrap();
             assert_eq!(
-                Variant::from_binary(&metadata, &encoded).unwrap(),
+                from_binary(&metadata, &encoded).unwrap(),
                 value,
                 "round trip changed {value:?}"
             );
@@ -1057,35 +795,41 @@ mod test {
     /// values land on the documented substitutes rather than round-tripping.
     #[test]
     fn values_without_a_counterpart_are_widened() {
-        let widened = |value: Variant| {
-            let (metadata, encoded) = to_variant_binary(&value).unwrap();
-            Variant::from_binary(&metadata, &encoded).unwrap()
+        let widened = |value: FlatVariant| {
+            let (metadata, encoded) = flat_variant_to_parquet(&value).unwrap();
+            from_binary(&metadata, &encoded).unwrap()
         };
 
-        assert_eq!(widened(Variant::UTinyInt(200)), Variant::SmallInt(200));
-        assert_eq!(widened(Variant::USmallInt(60_000)), Variant::Int(60_000));
+        assert_eq!(widened(FlatVariant::from(200u8)), FlatVariant::from(200i16));
         assert_eq!(
-            widened(Variant::UInt(4_000_000_000)),
-            Variant::BigInt(4_000_000_000)
+            widened(FlatVariant::from(60_000u16)),
+            FlatVariant::from(60_000i32)
         );
-        assert_eq!(widened(Variant::UBigInt(7)), Variant::BigInt(7));
         assert_eq!(
-            widened(Variant::UBigInt(u64::MAX)),
-            Variant::SqlDecimal((u64::MAX as i128, 0))
+            widened(FlatVariant::from(4_000_000_000u32)),
+            FlatVariant::from(4_000_000_000i64)
+        );
+        assert_eq!(widened(FlatVariant::from(7u64)), FlatVariant::from(7i64));
+        assert_eq!(
+            widened(FlatVariant::from(u64::MAX)),
+            decimal(u64::MAX as i128, 0)
         );
         // SQL NULL and the variant null share one encoding.
-        assert_eq!(widened(Variant::SqlNull), Variant::VariantNull);
+        assert_eq!(
+            widened(FlatVariant::sql_null()),
+            FlatVariant::variant_null()
+        );
     }
 
     /// Types the encoding cannot express are rejected, not reshaped.
     #[test]
     fn values_with_no_encoding_are_rejected() {
         for value in [
-            Variant::ShortInterval(crate::ShortInterval::from_microseconds(1)),
-            Variant::LongInterval(crate::LongInterval::from_months(1)),
-            Variant::Geometry(crate::GeoPoint::new(1.0, 2.0)),
+            FlatVariant::from(crate::ShortInterval::from_microseconds(1)),
+            FlatVariant::from(crate::LongInterval::from_months(1)),
+            FlatVariant::from(crate::GeoPoint::new(1.0, 2.0)),
         ] {
-            let error = to_variant_binary(&value).unwrap_err();
+            let error = flat_variant_to_parquet(&value).unwrap_err();
             assert!(
                 error.contains("cannot be encoded as a Parquet variant"),
                 "unexpected error for {value:?}: {error}"
@@ -1093,10 +837,9 @@ mod test {
         }
 
         // A key JSON also refuses.
-        let error = to_variant_binary(&Variant::Map(
-            BTreeMap::from([(Variant::Boolean(true), Variant::BigInt(2))]).into(),
-        ))
-        .unwrap_err();
+        let error =
+            flat_variant_to_parquet(&map([(FlatVariant::from(true), FlatVariant::from(2i64))]))
+                .unwrap_err();
         assert!(error.contains("field names are strings"), "{error}");
     }
 
@@ -1105,83 +848,18 @@ mod test {
     /// start rejecting values it used to write.
     #[test]
     fn integer_map_keys_render_like_json() {
-        let value = Variant::Map(
-            BTreeMap::from([
-                (
-                    Variant::BigInt(1),
-                    Variant::String(SqlString::from_ref("a")),
-                ),
-                (Variant::Int(-2), Variant::String(SqlString::from_ref("b"))),
-            ])
-            .into(),
-        );
+        let value = map([
+            (FlatVariant::from(1i64), string("a")),
+            (FlatVariant::from(-2i32), string("b")),
+        ]);
 
-        let (metadata, encoded) = to_variant_binary(&value).unwrap();
+        let (metadata, encoded) = flat_variant_to_parquet(&value).unwrap();
         assert_eq!(
-            Variant::from_binary(&metadata, &encoded).unwrap(),
-            Variant::Map(
-                BTreeMap::from([
-                    (key("1"), Variant::String(SqlString::from_ref("a"))),
-                    (key("-2"), Variant::String(SqlString::from_ref("b"))),
-                ])
-                .into()
-            )
+            from_binary(&metadata, &encoded).unwrap(),
+            map([(string("1"), string("a")), (string("-2"), string("b"))])
         );
         // Which is what the JSON encoding does with the same value.
         assert_eq!(value.to_json_string().unwrap(), r#"{"-2":"b","1":"a"}"#);
-    }
-
-    /// The two encoders are independent walks, one over the enum and one over
-    /// the flat buffer, so each has to be checked against the other rather
-    /// than only against its own decoder.
-    #[test]
-    fn flat_variant_encodes_like_variant() {
-        for value in sample_variants() {
-            let flat = FlatVariant::from(&value);
-            assert_eq!(
-                to_variant_binary(&value).unwrap(),
-                crate::flat_variant::flat_variant_to_parquet(&flat).unwrap(),
-                "the encoders disagree on {value:?}"
-            );
-        }
-    }
-
-    /// The flat encoder refuses the same values the enum encoder does.
-    #[test]
-    fn flat_variant_rejects_what_variant_rejects() {
-        for value in [
-            Variant::ShortInterval(crate::ShortInterval::from_microseconds(1)),
-            Variant::LongInterval(crate::LongInterval::from_months(1)),
-            Variant::Geometry(crate::GeoPoint::new(1.0, 2.0)),
-            Variant::Map(BTreeMap::from([(Variant::Boolean(true), Variant::BigInt(2))]).into()),
-        ] {
-            let flat = FlatVariant::from(&value);
-            assert_eq!(
-                to_variant_binary(&value).unwrap_err(),
-                crate::flat_variant::flat_variant_to_parquet(&flat).unwrap_err(),
-                "the encoders disagree on {value:?}"
-            );
-        }
-    }
-
-    /// Integer map keys render the same way through either encoder.
-    #[test]
-    fn flat_variant_renders_integer_keys_alike() {
-        let value = Variant::Map(
-            BTreeMap::from([
-                (
-                    Variant::BigInt(1),
-                    Variant::String(SqlString::from_ref("a")),
-                ),
-                (Variant::Int(-2), Variant::String(SqlString::from_ref("b"))),
-            ])
-            .into(),
-        );
-
-        assert_eq!(
-            to_variant_binary(&value).unwrap(),
-            crate::flat_variant::flat_variant_to_parquet(&FlatVariant::from(&value)).unwrap()
-        );
     }
 
     /// Wrap `child` in a one-element variant array.
@@ -1215,8 +893,7 @@ mod test {
     #[test]
     fn nesting_within_the_limit_decodes() {
         let (metadata, value) = nested_arrays(MAX_VARIANT_DEPTH - 1);
-        assert!(Variant::from_binary(&metadata, &value).is_ok());
-        assert!(FlatVariant::from_binary(&metadata, &value).is_ok());
+        assert!(from_binary(&metadata, &value).is_ok());
     }
 
     /// Nesting past the limit is an error, not a crash.
@@ -1233,28 +910,21 @@ mod test {
                 "{depth} levels is {} bytes",
                 value.len()
             );
-            for error in [
-                Variant::from_binary(&metadata, &value).unwrap_err(),
-                FlatVariant::from_binary(&metadata, &value).unwrap_err(),
-            ] {
-                assert!(error.contains("nested more than"), "{error}");
-            }
+            let error = from_binary(&metadata, &value).unwrap_err();
+            assert!(error.contains("nested more than"), "{error}");
         }
     }
 
-    /// The encoders are bounded too, so a value built in memory cannot take
+    /// The encoder is bounded too, so a value built in memory cannot take
     /// the process down on the way out.
     #[test]
     fn encoding_past_the_limit_is_rejected() {
-        let mut value = Variant::VariantNull;
+        let mut value = FlatVariant::variant_null();
         for _ in 0..MAX_VARIANT_DEPTH + 1 {
-            value = Variant::Array(vec![value].into());
+            value = array(vec![value]);
         }
 
-        let error = to_variant_binary(&value).unwrap_err();
-        assert!(error.contains("nested more than"), "{error}");
-        let error =
-            crate::flat_variant::flat_variant_to_parquet(&FlatVariant::from(&value)).unwrap_err();
+        let error = flat_variant_to_parquet(&value).unwrap_err();
         assert!(error.contains("nested more than"), "{error}");
     }
 
@@ -1263,50 +933,34 @@ mod test {
     /// last-write-wins, which drops one entry with no error.
     #[test]
     fn colliding_map_keys_are_rejected() {
-        let value = Variant::Map(
-            BTreeMap::from([
-                (
-                    Variant::BigInt(1),
-                    Variant::String(SqlString::from_ref("int")),
-                ),
-                (key("1"), Variant::String(SqlString::from_ref("string"))),
-            ])
-            .into(),
-        );
+        let value = map([
+            (FlatVariant::from(1i64), string("int")),
+            (string("1"), string("string")),
+        ]);
 
-        for error in [
-            to_variant_binary(&value).unwrap_err(),
-            crate::flat_variant::flat_variant_to_parquet(&FlatVariant::from(&value)).unwrap_err(),
-        ] {
-            assert!(error.contains("two keys name the same"), "{error}");
-        }
+        let error = flat_variant_to_parquet(&value).unwrap_err();
+        assert!(error.contains("two keys name the same"), "{error}");
     }
 
     /// Distinct keys still encode.
     #[test]
     fn distinct_map_keys_encode() {
-        let value = Variant::Map(
-            BTreeMap::from([
-                (
-                    Variant::BigInt(1),
-                    Variant::String(SqlString::from_ref("int")),
-                ),
-                (key("2"), Variant::String(SqlString::from_ref("string"))),
-            ])
-            .into(),
-        );
-        assert!(to_variant_binary(&value).is_ok());
+        let value = map([
+            (FlatVariant::from(1i64), string("int")),
+            (string("2"), string("string")),
+        ]);
+        assert!(flat_variant_to_parquet(&value).is_ok());
     }
 
     /// Feed the visitor one map, the way an Arrow struct column reaches it.
-    fn deserialize_struct(fields: &[(&str, &[u8])]) -> Result<Variant, String> {
+    fn deserialize_struct(fields: &[(&str, &[u8])]) -> Result<FlatVariant, String> {
         use serde::de::value::{Error, MapDeserializer};
 
         let entries = fields
             .iter()
             .map(|(name, bytes)| (*name, serde_bytes_value(bytes)));
         let deserializer = MapDeserializer::<_, Error>::new(entries);
-        deserialize_variant::<Variant, _>(deserializer).map_err(|e| e.to_string())
+        deserialize_variant(deserializer).map_err(|e| e.to_string())
     }
 
     /// A byte string that survives `MapDeserializer`.
@@ -1341,7 +995,7 @@ mod test {
         // A well-formed pair still decodes through the same path.
         assert_eq!(
             deserialize_struct(&[("metadata", &metadata), ("value", &value)]).unwrap(),
-            Variant::BigInt(42)
+            FlatVariant::from(42i64)
         );
 
         // And a missing buffer is named.
@@ -1349,31 +1003,35 @@ mod test {
         assert!(error.contains("missing its 'value' field"), "{error}");
     }
 
+    /// Parse `json` the way a connector reads a `VARIANT` column.
+    fn parse_column(json: &str) -> Result<FlatVariant, String> {
+        let mut de = serde_json::Deserializer::from_str(json);
+        <FlatVariant as DeserializeWithContext<SqlSerdeConfig, FlatVariant>>::deserialize_with_context(
+            &mut de,
+            &SqlSerdeConfig::default(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
     /// A JSON deserializer reaches the same visitor, and a `VARIANT` column
     /// written as a JSON string must still parse exactly as before.
     #[test]
     fn json_strings_still_parse() {
-        fn parse(json: &str) -> Result<Variant, String> {
-            let mut de = serde_json::Deserializer::from_str(json);
-            <Variant as DeserializeWithContext<SqlSerdeConfig, Variant>>::deserialize_with_context(
-                &mut de,
-                &SqlSerdeConfig::default(),
-            )
-            .map_err(|e| e.to_string())
-        }
-
         assert_eq!(
-            parse(r#""{\"a\": 1}""#).unwrap(),
-            Variant::Map(BTreeMap::from([(key("a"), Variant::UBigInt(1))]).into())
+            parse_column(r#""{\"a\": 1}""#).unwrap(),
+            map([(string("a"), FlatVariant::from(1u64))])
         );
-        assert_eq!(parse(r#""true""#).unwrap(), Variant::Boolean(true));
-        assert_eq!(parse(r#""null""#).unwrap(), Variant::VariantNull);
+        assert_eq!(parse_column(r#""true""#).unwrap(), FlatVariant::from(true));
+        assert_eq!(
+            parse_column(r#""null""#).unwrap(),
+            FlatVariant::variant_null()
+        );
 
         // A JSON value that is not a string is still rejected; only the
         // wording of the error changed.
-        let error = parse(r#"{"a": 1}"#).unwrap_err();
+        let error = parse_column(r#"{"a": 1}"#).unwrap_err();
         assert!(error.contains("unexpected field 'a'"), "{error}");
-        assert!(parse("[1]").is_err());
+        assert!(parse_column("[1]").is_err());
     }
 
     /// serde_json with `arbitrary_precision` reports a number outside `u64` as
@@ -1381,55 +1039,12 @@ mod test {
     /// Parquet variant.
     #[test]
     fn arbitrary_precision_numbers_are_not_parquet_variants() {
-        fn parse(json: &str) -> Variant {
-            let mut de = serde_json::Deserializer::from_str(json);
-            <Variant as DeserializeWithContext<SqlSerdeConfig, Variant>>::deserialize_with_context(
-                &mut de,
-                &SqlSerdeConfig::default(),
-            )
-            .unwrap()
-        }
-
-        let expected = Variant::SqlDecimal((20_000_000_000_000_000_000i128, 0));
+        let expected = decimal(20_000_000_000_000_000_000i128, 0);
         // Inside a JSON string, which is what `JsonString` names.
-        assert_eq!(parse(r#""20000000000000000000""#), expected);
+        assert_eq!(parse_column(r#""20000000000000000000""#).unwrap(), expected);
         // As a bare JSON number, which the visitor accepts for the same reason
         // it accepts a bare `123`.
-        assert_eq!(parse("20000000000000000000"), expected);
-    }
-
-    /// The two representations must agree: `FlatVariant`'s direct encoder is
-    /// only worth having if it lands on the same value as the enum path.
-    #[test]
-    fn flat_variant_matches_variant() {
-        let (metadata, value) = encode(|b| {
-            let mut object = b.new_object();
-            object.insert("i", 42i64);
-            object.insert("s", "hello");
-            object.insert("b", true);
-            object.insert("n", ParquetVariant::Null);
-            object.insert("d", 2.5f64);
-            object.insert(
-                "dec",
-                ParquetVariant::Decimal4(VariantDecimal4::try_new(12_345i32, 2u8).unwrap()),
-            );
-            object.insert(
-                "date",
-                ParquetVariant::Date(NaiveDate::from_ymd_opt(2026, 9, 1).unwrap()),
-            );
-            object.insert("bin", ParquetVariant::Binary(&[9, 8, 7]));
-            {
-                let mut list = object.new_list("l");
-                list.append_value(1i64);
-                list.append_value("two");
-                list.finish();
-            }
-            object.finish();
-        });
-
-        let variant = Variant::from_binary(&metadata, &value).unwrap();
-        let flat = FlatVariant::from_binary(&metadata, &value).unwrap();
-        assert_eq!(FlatVariant::from(&variant), flat);
+        assert_eq!(parse_column("20000000000000000000").unwrap(), expected);
     }
 }
 
@@ -1441,7 +1056,7 @@ mod test {
 /// than as bytes, numbers at the edge of every width.
 ///
 /// The property is the user-visible one: what goes into a `VARIANT` comes back
-/// out. It is checked on the JSON rendering rather than on `Variant` equality,
+/// out. It is checked on the JSON rendering rather than on `FlatVariant` equality,
 /// because the encoding has no unsigned types, so a JSON `1` legitimately
 /// returns as `BigInt` rather than the `UBigInt` it parsed as.
 #[cfg(test)]
@@ -1450,31 +1065,24 @@ mod json_round_trip {
     use proptest::prelude::*;
     use serde_json::Value;
 
-    /// `json` -> `Variant` -> binary -> `Variant` -> `json`, and the same
-    /// through `FlatVariant`. Returns the two renderings for comparison.
-    fn round_trip(json: &str) -> Result<(String, String, String), String> {
-        let variant = Variant::from_json(json)?;
+    /// `json` -> `FlatVariant` -> binary -> `FlatVariant` -> `json`. Returns the
+    /// two renderings for comparison.
+    fn round_trip(json: &str) -> Result<(String, String), String> {
+        let variant = from_json(json)?;
         let before = variant.to_json_string().map_err(|e| e.to_string())?;
 
-        let (metadata, value) = to_variant_binary(&variant)?;
-        let after = Variant::from_binary(&metadata, &value)?
+        let (metadata, value) = crate::flat_variant::flat_variant_to_parquet(&variant)?;
+        let after = from_binary(&metadata, &value)?
             .to_json_string()
             .map_err(|e| e.to_string())?;
 
-        let flat = FlatVariant::from_json(json)?;
-        let (metadata, value) = crate::flat_variant::flat_variant_to_parquet(&flat)?;
-        let flat_after = FlatVariant::from_binary(&metadata, &value)?
-            .to_json_string()
-            .map_err(|e| e.to_string())?;
-
-        Ok((before, after, flat_after))
+        Ok((before, after))
     }
 
     fn assert_round_trips(json: &str) {
         match round_trip(json) {
-            Ok((before, after, flat_after)) => {
-                assert_eq!(before, after, "Variant changed:\n{json}");
-                assert_eq!(before, flat_after, "FlatVariant changed:\n{json}");
+            Ok((before, after)) => {
+                assert_eq!(before, after, "FlatVariant changed:\n{json}");
             }
             Err(e) => panic!("round trip failed: {e}\n{json}"),
         }
@@ -1583,17 +1191,10 @@ mod json_round_trip {
                 }
 
                 match round_trip(&line) {
-                    Ok((before, after, flat_after)) => {
+                    Ok((before, after)) => {
                         assert_eq!(
                             before,
                             after,
-                            "Variant changed at {}:{}",
-                            file.display(),
-                            line_number + 1
-                        );
-                        assert_eq!(
-                            before,
-                            flat_after,
                             "FlatVariant changed at {}:{}",
                             file.display(),
                             line_number + 1
