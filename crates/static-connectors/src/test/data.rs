@@ -7,7 +7,8 @@ use dbsp::utils::Tup2;
 use feldera_macros::{IsNone, OrdRepr};
 use feldera_sqllib::{
     ByteArray, Date, F32, F64, SqlDecimal, SqlString, SqlVariant, Time, Timestamp, TimestampTz,
-    Uuid, Variant, cast_to_bN_FVN, indexFVN_,
+    Uuid, cast_to_TimestampN_FVN, cast_to_bN_FVN, cast_to_i32N_FVN, cast_to_i64N_FVN,
+    cast_to_sN_FVN, indexFVN_,
 };
 use feldera_types::program_schema::{ColumnType, Field, Relation, SqlIdentifier};
 use feldera_types::{
@@ -266,9 +267,7 @@ pub fn generate_test_batches_with_weights(
 
 /// Used to test passing of record metadata from Kafka connector to deserializer.
 ///
-/// The columns default to the connector's attributes the way a program that sets
-/// `FELDERA_FLAT_VARIANT=OFF` reads them: such a program keeps the legacy enum `Variant`
-/// representation of connector metadata, so each default converts the metadata first.
+/// The columns default to the connector's attributes the way a compiled program reads them.
 #[derive(
     Debug,
     Default,
@@ -290,7 +289,7 @@ pub fn generate_test_batches_with_weights(
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 pub struct TestStructMetadata {
     pub i: i32,
-    pub kafka_headers: Variant,
+    pub kafka_headers: SqlVariant,
     pub kafka_topic: SqlString,
     pub kafka_timestamp: Timestamp,
     pub kafka_partition: i32,
@@ -299,16 +298,16 @@ pub struct TestStructMetadata {
 
 deserialize_table_record!(TestStructMetadata["TestStructMetadata", SqlVariant, 6] {
     (i, "i", false, i32, |_| None),
-    (kafka_headers, "kafka_headers", false, Variant, |__feldera_metadata: &Option<SqlVariant>| __feldera_metadata.as_ref().map(Variant::from).map(|metadata| metadata.index_string("kafka_headers"))),
-    (kafka_topic, "kafka_topic", false, SqlString, |__feldera_metadata: &Option<SqlVariant>| __feldera_metadata.as_ref().map(Variant::from).and_then(|metadata| SqlString::try_from(metadata.index_string("kafka_topic")).ok())),
-    (kafka_timestamp, "kafka_timestamp", false, Timestamp, |__feldera_metadata: &Option<SqlVariant>| __feldera_metadata.as_ref().map(Variant::from).and_then(|metadata| Timestamp::try_from(metadata.index_string("kafka_timestamp")).ok())),
-    (kafka_partition, "kafka_partition", false, i32, |__feldera_metadata: &Option<SqlVariant>| __feldera_metadata.as_ref().map(Variant::from).and_then(|metadata| i32::try_from(metadata.index_string("kafka_partition")).ok())),
-    (kafka_offset, "kafka_offset", false, i64, |__feldera_metadata: &Option<SqlVariant>| __feldera_metadata.as_ref().map(Variant::from).and_then(|metadata| i64::try_from(metadata.index_string("kafka_offset")).ok()))
+    (kafka_headers, "kafka_headers", false, SqlVariant, |__feldera_metadata: &Option<SqlVariant>| indexFVN_(__feldera_metadata, SqlString::from_ref("kafka_headers"))),
+    (kafka_topic, "kafka_topic", false, SqlString, |__feldera_metadata: &Option<SqlVariant>| cast_to_sN_FVN(indexFVN_(__feldera_metadata, SqlString::from_ref("kafka_topic")), -1, false).ok().flatten()),
+    (kafka_timestamp, "kafka_timestamp", false, Timestamp, |__feldera_metadata: &Option<SqlVariant>| cast_to_TimestampN_FVN(indexFVN_(__feldera_metadata, SqlString::from_ref("kafka_timestamp"))).ok().flatten()),
+    (kafka_partition, "kafka_partition", false, i32, |__feldera_metadata: &Option<SqlVariant>| cast_to_i32N_FVN(indexFVN_(__feldera_metadata, SqlString::from_ref("kafka_partition"))).ok().flatten()),
+    (kafka_offset, "kafka_offset", false, i64, |__feldera_metadata: &Option<SqlVariant>| cast_to_i64N_FVN(indexFVN_(__feldera_metadata, SqlString::from_ref("kafka_offset"))).ok().flatten())
 });
 
 serialize_table_record!(TestStructMetadata[6]{
     i["i"]: i32,
-    kafka_headers["kafka_headers"]: Variant,
+    kafka_headers["kafka_headers"]: SqlVariant,
     kafka_topic["kafka_topic"]: SqlString,
     kafka_timestamp["kafka_timestamp"]: Timestamp,
     kafka_partition["kafka_partition"]: i32,
@@ -329,7 +328,7 @@ impl TestStructMetadata {
 
     pub fn new(
         i: i32,
-        kafka_headers: Variant,
+        kafka_headers: SqlVariant,
         kafka_topic: SqlString,
         kafka_timestamp: Timestamp,
         kafka_partition: i32,
@@ -1576,7 +1575,7 @@ pub struct DeltaTestStruct {
     pub struct_array: Vec<TestStruct>,
     pub string_string_map: BTreeMap<String, String>,
     pub string_struct_map: BTreeMap<String, TestStruct>,
-    pub variant: Variant,
+    pub variant: SqlVariant,
     pub uuid: Uuid,
 }
 
@@ -1661,14 +1660,13 @@ impl Arbitrary for DeltaTestStruct {
                         struct_array,
                         string_string_map,
                         string_struct_map,
-                        variant: Variant::Map(
+                        variant: SqlVariant::from(feldera_sqllib::Map::from(
                             std::iter::once((
-                                (Variant::String(SqlString::from_ref("foo"))),
-                                Variant::String(SqlString::from(variant.to_string())),
+                                SqlVariant::from(SqlString::from_ref("foo")),
+                                SqlVariant::from(SqlString::from(variant.to_string())),
                             ))
-                            .collect::<BTreeMap<Variant, Variant>>()
-                            .into(),
-                        ),
+                            .collect::<BTreeMap<SqlVariant, SqlVariant>>(),
+                        )),
                         uuid: Uuid::from_bytes(uuid),
                     }
                 },
@@ -1877,7 +1875,7 @@ serialize_table_record!(DeltaTestStruct[21]{
     struct_array["struct_array"]: Vec<TestStruct>,
     string_string_map["string_string_map"]: BTreeMap<String, String>,
     string_struct_map["string_struct_map"]: BTreeMap<String, TestStruct>,
-    variant["variant"]: Variant,
+    variant["variant"]: SqlVariant,
     uuid["uuid"]: Uuid
 });
 
@@ -1901,7 +1899,7 @@ deserialize_table_record!(DeltaTestStruct["DeltaTestStruct", SqlVariant, 21] {
     (struct_array, "struct_array", false, Vec<TestStruct>, |_| None),
     (string_string_map, "string_string_map", false, BTreeMap<String, String>, |_| None),
     (string_struct_map, "string_struct_map", false, BTreeMap<String, TestStruct>, |_| None),
-    (variant, "variant", false, Variant, |_| None),
+    (variant, "variant", false, SqlVariant, |_| None),
     (uuid, "uuid", false, Uuid, |_| None)
 });
 

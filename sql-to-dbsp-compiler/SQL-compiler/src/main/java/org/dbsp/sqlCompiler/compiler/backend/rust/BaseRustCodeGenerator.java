@@ -2,7 +2,6 @@ package org.dbsp.sqlCompiler.compiler.backend.rust;
 
 import org.dbsp.sqlCompiler.ir.IDBSPNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
-import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVariant;
 import org.dbsp.util.IIndentStream;
 
 import javax.annotation.Nullable;
@@ -88,21 +87,6 @@ public abstract class BaseRustCodeGenerator implements ICodeGenerator {
             #![allow(unconditional_panic)]
             #![allow(non_upper_case_globals)]
             """;
-
-    private static final String ALLOW_DEPRECATED_PREAMBLE = """
-            #![allow(deprecated)]
-            """;
-
-    /** The preamble that silences deprecation warnings in a crate that contains
-     * no user-written code.
-     *
-     * <p>A program that sets {@code FELDERA_FLAT_VARIANT=OFF} keeps the legacy
-     * enum {@code Variant} representation, which the generated code names
-     * throughout, and a pipeline build would report each use.  Other programs
-     * never name the enum, so the preamble would only hide real deprecations. */
-    public static String allowDeprecatedPreamble() {
-        return DBSPTypeVariant.legacyRepresentation() ? ALLOW_DEPRECATED_PREAMBLE : "";
-    }
 
     public static final String ALLOC_PREAMBLE = """
             #[cfg(not(target_env = "msvc"))]

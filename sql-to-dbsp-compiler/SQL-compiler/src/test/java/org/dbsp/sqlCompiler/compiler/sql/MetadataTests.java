@@ -54,7 +54,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -2829,85 +2828,6 @@ public class MetadataTests extends BaseSQLTests {
                 "LATENESS on views inside recursive components is not supported: view 'b'");
     }
 
-    /** The Rust type of a VARIANT column, from the generated code. */
-    private String variantColumnType(String setStatement) throws IOException, SQLException {
-        File file = createInputScript(setStatement + """
-                CREATE TABLE T(V VARIANT);
-                CREATE VIEW P AS SELECT V FROM T;""");
-        CompilerMain.execute("-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
-        // Every generated file names SqlVariant in deserialize_table_record!,
-        // which passes connector metadata, so read the type of the column.
-        String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
-        Matcher m = Pattern.compile("\"v\", (?:true|false), Option<(\\w+)>").matcher(rust);
-        Assert.assertTrue("no field for column v", m.find());
-        return m.group(1);
-    }
-
-
-
-    /** Maps each persistent id in the generated Rust to the operator declaration
-     * that follows it. */
-    private Map<String, String> persistentIds(String setStatement)
-            throws IOException, SQLException {
-        File file = createInputScript(setStatement + """
-                CREATE TABLE T(V VARIANT, K INT);
-                CREATE TABLE U(W VARIANT, K INT);
-                CREATE MATERIALIZED VIEW J AS
-                    SELECT T.V AS A, U.W AS B FROM T JOIN U ON T.K = U.K;
-                CREATE MATERIALIZED VIEW G AS
-                    SELECT V, COUNT(*) AS N FROM T GROUP BY V;
-                CREATE MATERIALIZED VIEW D AS SELECT DISTINCT V FROM T;""");
-        CompilerMain.execute("-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
-        String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
-        Map<String, String> result = new HashMap<>();
-        Matcher m = Pattern.compile(
-                "let hash = Some\\((?:concat!\\()?\"([0-9a-f]+)\"[^;]*;\\s*\\n(.*)")
-                .matcher(rust);
-        while (m.find())
-            result.put(m.group(1), m.group(2));
-        return result;
-    }
-
-    /** Every operator that holds VARIANT-typed state gets a different persistent
-     * id under the two representations.  Persistent ids are hashes of the
-     * generated Rust, and the representation appears in the type of any operator
-     * that stores VARIANT values, so a pipeline resumed after the switch does not
-     * find, and therefore cannot misread, state written in the other format. */
-    @Test
-    public void variantStateIsNotSharedAcrossRepresentations()
-            throws IOException, SQLException {
-        Map<String, String> flat = this.persistentIds("");
-        Map<String, String> legacy = this.persistentIds("SET FELDERA_FLAT_VARIANT = 'off';\n");
-        // Without VARIANT-typed operators the loop below would prove nothing.
-        long variantOperators = flat.values().stream()
-                .filter(declaration -> declaration.contains("SqlVariant")).count();
-        Assert.assertTrue("no VARIANT operators in the program", variantOperators > 0);
-
-        Set<String> shared = new HashSet<>(flat.keySet());
-        shared.retainAll(legacy.keySet());
-        for (String id : shared)
-            Assert.assertFalse(
-                    "operator holding VARIANT state kept its persistent id: " + flat.get(id),
-                    flat.get(id).contains("SqlVariant"));
-
-        // Some ids must move, or the check above proves nothing.
-        Assert.assertNotEquals(flat.keySet(), legacy.keySet());
-    }
-
-    @Test
-    public void flatVariantIsTheDefault() throws IOException, SQLException {
-        Assert.assertEquals("SqlVariant", this.variantColumnType(""));
-    }
-
-    /** FELDERA_FLAT_VARIANT = 'off' still selects the enum representation. */
-    @Test
-    public void flatVariantCanBeTurnedOff() throws IOException, SQLException {
-        Assert.assertEquals("Variant",
-                this.variantColumnType("SET FELDERA_FLAT_VARIANT = 'off';\n"));
-        // The setting must not leak into the next compilation.
-        Assert.assertEquals("SqlVariant", this.variantColumnType(""));
-    }
-
     /** A VARIANT column defaulted from connector metadata takes the
      * SqlVariant that connectors deliver, with no conversion. */
     @Test
@@ -2925,36 +2845,25 @@ public class MetadataTests extends BaseSQLTests {
             throw new RuntimeException(messages.toString());
         String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
         Assert.assertTrue(rust.contains("connector_metadata: &Option<SqlVariant>| Some(indexFVN_("));
-        Assert.assertFalse(rust.contains("Variant::from"));
         BaseSQLTests.compileAndTestRust(false);
     }
 
-    /** A DEFAULT expression applies the VARIANT functions of the program's
-     * representation to connector metadata: a program that sets
-     * {@code FELDERA_FLAT_VARIANT=OFF} keeps the legacy enum {@code Variant}
-     * representation of connector metadata, and converts the metadata only
-     * where it reads it. */
+    /** A DEFAULT expression applies the VARIANT functions to connector metadata. */
     @Test
     public void variantFunctionsOfConnectorMetadata()
             throws IOException, InterruptedException, SQLException {
-        for (String setStatement : List.of("", "SET FELDERA_FLAT_VARIANT = 'off';\n")) {
-            File file = createInputScript(setStatement + """
-                    CREATE TABLE T(
-                        TY VARCHAR DEFAULT TYPEOF(CONNECTOR_METADATA()['topic']),
-                        J VARCHAR DEFAULT TO_JSON(CONNECTOR_METADATA()),
-                        VN VARIANT DEFAULT VARIANTNULL(),
-                        S VARCHAR DEFAULT CAST(CONNECTOR_METADATA()['topic'] AS VARCHAR)
-                    );
-                    CREATE VIEW P AS SELECT * FROM T;""");
-            CompilerMessages messages = CompilerMain.execute(
-                    "-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
-            if (messages.errorCount() > 0)
-                throw new RuntimeException(messages.toString());
-            String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
-            long conversions = Pattern.compile("\\.as_ref\\(\\)\\.map\\(Variant::from\\)")
-                    .matcher(rust).results().count();
-            Assert.assertEquals(setStatement.isEmpty() ? 0 : 3, conversions);
-            BaseSQLTests.compileAndTestRust(false);
-        }
+        File file = createInputScript("""
+                CREATE TABLE T(
+                    TY VARCHAR DEFAULT TYPEOF(CONNECTOR_METADATA()['topic']),
+                    J VARCHAR DEFAULT TO_JSON(CONNECTOR_METADATA()),
+                    VN VARIANT DEFAULT VARIANTNULL(),
+                    S VARCHAR DEFAULT CAST(CONNECTOR_METADATA()['topic'] AS VARCHAR)
+                );
+                CREATE VIEW P AS SELECT * FROM T;""");
+        CompilerMessages messages = CompilerMain.execute(
+                "-o", BaseSQLTests.TEST_FILE_PATH, file.getPath());
+        if (messages.errorCount() > 0)
+            throw new RuntimeException(messages.toString());
+        BaseSQLTests.compileAndTestRust(false);
     }
 }

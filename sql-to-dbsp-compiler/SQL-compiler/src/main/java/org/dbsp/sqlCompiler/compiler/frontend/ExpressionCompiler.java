@@ -1704,9 +1704,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         return accumulator.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
                     }
                     case "variantnull":
-                        return compileFunction(
-                                DBSPTypeVariant.legacyRepresentation() ? "variantnull" : "variantnull_fv",
-                                node, type, ops, 0);
+                        return compileFunction("variantnull_fv", node, type, ops, 0);
                     case "now":
                     case "connector_metadata":
                         return compileFunction(call, node, type, ops, 0);
@@ -1717,9 +1715,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         return compileStrictFunction(call, node, type, ops, 1);
                     }
                     case "typeof":
-                        return compileFunction(
-                                DBSPTypeVariant.legacyRepresentation() ? "typeof" : "typeof_fv",
-                                node, type, ops, 1);
+                        return compileFunction("typeof_fv", node, type, ops, 1);
                     case "to_int":
                         return compileFunction(call, node, type, ops, 1);
                     case "parse_json":
@@ -1727,10 +1723,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         DBSPExpression expr = this.strictnessCheck(ops, type);
                         if (expr != null)
                             return expr;
-                        // The argument is a string, so the polymorphic suffix
-                        // cannot distinguish the variant representation.
-                        String baseName = DBSPTypeVariant.legacyRepresentation() ? opName : opName + "_fv";
-                        return compilePolymorphicFunction(false, baseName, node, type, ops, 1);
+                        return compilePolymorphicFunction(false, opName + "_fv", node, type, ops, 1);
                     }
                     case "to_json":
                     case "json_each_bigint":
@@ -1922,11 +1915,9 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     case "variant_filter":
                     case "variant_deep_filter": {
                         validateArgCount(node, operationName, ops.size(), 2);
-                        // The base name switches with the variant representation,
-                        // like typeof.  The result is nullable regardless of the
+                        // The result is nullable regardless of the
                         // argument: a dropped non-map variant produces NULL
-                        String method = (DBSPTypeVariant.legacyRepresentation() ? opName : opName + "_fv") +
-                                ops.get(0).getType().nullableUnderlineSuffix();
+                        String method = opName + "_fv" + ops.get(0).getType().nullableUnderlineSuffix();
                         return new DBSPApplyExpression(node, method, type, ops.get(0), ops.get(1));
                     }
                     case "variant_map":
@@ -1941,8 +1932,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                             converted = mapper.body
                                     .cast(node, variant, DBSPCastExpression.CastType.SqlUnsafe)
                                     .closure(mapper.parameters);
-                        String method = (DBSPTypeVariant.legacyRepresentation() ? opName : opName + "_fv") +
-                                ops.get(0).getType().nullableUnderlineSuffix();
+                        String method = opName + "_fv" + ops.get(0).getType().nullableUnderlineSuffix();
                         return new DBSPApplyExpression(node, method, type, ops.get(0), converted);
                     }
                     case "convert_timezone": {

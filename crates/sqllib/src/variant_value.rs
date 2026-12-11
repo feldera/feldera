@@ -1,5 +1,5 @@
-//! Conversions between [`VariantValue`], the engine-neutral `VARIANT` value, and the two
-//! `VARIANT` representations of this crate, [`Variant`] and [`FlatVariant`].
+//! Conversions between [`VariantValue`], the engine-neutral `VARIANT` value, and
+//! [`FlatVariant`], the `VARIANT` representation of this crate.
 //!
 //! - A `VariantValue` always converts, and four values change form on the way:
 //!   - a nanosecond timestamp rounds toward the past to a whole microsecond, the unit
@@ -11,15 +11,12 @@
 //!     seconds: the last nanosecond for a `TIME`, the last microsecond for a timestamp;
 //!   - a timestamp outside the range 0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999
 //!     becomes the nearest end of that range.
-//! - A [`Variant`] or [`FlatVariant`] converts unless it holds a type the encoding lacks (an
+//! - A [`FlatVariant`] converts unless it holds a type the encoding lacks (an
 //!   interval or a geometry) or a map which does not have string or integer keys. An unsigned
 //!   integer widens to the smallest signed type that holds it, or to a decimal of scale 0 when
 //!   no signed type holds it, as for a `u64` above `i64::MAX`. A decimal takes the narrowest
 //!   width that holds it, an integer map key becomes the string of its digits, and both SQL
 //!   null and the variant null become [`VariantValue::Null`].
-
-// The conversions to and from the deprecated enum `Variant` serve the code that still uses it.
-#![allow(deprecated)]
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -37,92 +34,8 @@ use crate::flat_variant::{
     build_document_infallible, flat_variant_object_key, payload_array,
 };
 use crate::timestamp::without_leap_second;
-use crate::variant::Variant;
-use crate::variant_binary::{
-    MAX_VARIANT_DEPTH, unencodable_variant, variant_object_key, variant_too_deep,
-};
-use crate::{
-    ByteArray, Date, F32, F64, SqlRuntimeError, SqlString, Time, Timestamp, TimestampTz, Uuid,
-};
-
-impl From<&VariantValue> for Variant {
-    /// ```
-    /// use feldera_sqllib::{SqlString, Variant, VariantValue};
-    ///
-    /// let topic = VariantValue::String("events".into());
-    /// assert_eq!(Variant::from(&topic), Variant::String(SqlString::from_ref("events")));
-    /// ```
-    fn from(value: &VariantValue) -> Self {
-        match value {
-            VariantValue::Null => Variant::VariantNull,
-            VariantValue::Boolean(v) => Variant::Boolean(*v),
-            VariantValue::Int8(v) => Variant::TinyInt(*v),
-            VariantValue::Int16(v) => Variant::SmallInt(*v),
-            VariantValue::Int32(v) => Variant::Int(*v),
-            VariantValue::Int64(v) => Variant::BigInt(*v),
-            VariantValue::Float(v) => Variant::Real(F32::new(*v)),
-            VariantValue::Double(v) => Variant::Double(F64::new(*v)),
-            VariantValue::Decimal4(v) => {
-                Variant::SqlDecimal(canonical_decimal(v.integer().into(), v.scale()))
-            }
-            VariantValue::Decimal8(v) => {
-                Variant::SqlDecimal(canonical_decimal(v.integer().into(), v.scale()))
-            }
-            VariantValue::Decimal16(v) => {
-                Variant::SqlDecimal(canonical_decimal(v.integer(), v.scale()))
-            }
-            VariantValue::String(v) => Variant::String(SqlString::from_ref(v)),
-            VariantValue::Binary(v) => Variant::Binary(ByteArray::new(v)),
-            VariantValue::Date(v) => Variant::Date(Date::from_date(*v)),
-            VariantValue::Time(v) => Variant::Time(Time::from_time(*v)),
-            VariantValue::TimestampMicros(v) | VariantValue::TimestampNanos(v) => {
-                Variant::TimestampTz(TimestampTz::clamped_from_microseconds(
-                    without_leap_second(*v).timestamp_micros(),
-                ))
-            }
-            VariantValue::TimestampNtzMicros(v) | VariantValue::TimestampNtzNanos(v) => {
-                Variant::Timestamp(Timestamp::clamped_from_microseconds(
-                    without_leap_second(*v).and_utc().timestamp_micros(),
-                ))
-            }
-            VariantValue::Uuid(v) => Variant::Uuid(Uuid::from_bytes(*v.as_bytes())),
-            VariantValue::List(elements) => Variant::Array(
-                elements
-                    .iter()
-                    .map(Variant::from)
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-            VariantValue::Object(fields) => Variant::Map(
-                fields
-                    .iter()
-                    .map(|(name, value)| (Variant::String(SqlString::from_ref(name)), value.into()))
-                    .collect::<BTreeMap<_, _>>()
-                    .into(),
-            ),
-        }
-    }
-}
-
-impl From<VariantValue> for Variant {
-    fn from(value: VariantValue) -> Self {
-        Variant::from(&value)
-    }
-}
-
-impl TryFrom<&Variant> for VariantValue {
-    type Error = Box<SqlRuntimeError>;
-
-    /// ```
-    /// use feldera_sqllib::{Variant, VariantValue};
-    ///
-    /// // The encoding has no unsigned types, so a `u8` widens to the next signed width.
-    /// assert_eq!(VariantValue::try_from(&Variant::UTinyInt(200)).unwrap(), VariantValue::Int16(200));
-    /// ```
-    fn try_from(value: &Variant) -> Result<Self, Self::Error> {
-        variant_value(value, 1).map_err(SqlRuntimeError::from_string)
-    }
-}
+use crate::variant_binary::{MAX_VARIANT_DEPTH, unencodable_variant, variant_too_deep};
+use crate::{Date, SqlRuntimeError, Time, Timestamp, TimestampTz};
 
 impl From<&VariantValue> for FlatVariant {
     /// ```
@@ -317,54 +230,6 @@ fn flat_variant_value(bytes: &[u8], depth: usize) -> Result<VariantValue, String
     })
 }
 
-/// `value` as a [`VariantValue`]. `depth` counts the containers above
-/// `value`, so a value nested too deeply fails the way the Parquet encoder fails it.
-fn variant_value(value: &Variant, depth: usize) -> Result<VariantValue, String> {
-    if depth > MAX_VARIANT_DEPTH {
-        return Err(variant_too_deep());
-    }
-    Ok(match value {
-        Variant::SqlNull | Variant::VariantNull => VariantValue::Null,
-        Variant::Boolean(v) => VariantValue::Boolean(*v),
-        Variant::TinyInt(v) => VariantValue::Int8(*v),
-        Variant::SmallInt(v) => VariantValue::Int16(*v),
-        Variant::Int(v) => VariantValue::Int32(*v),
-        Variant::BigInt(v) => VariantValue::Int64(*v),
-        Variant::UTinyInt(v) => VariantValue::Int16((*v).into()),
-        Variant::USmallInt(v) => VariantValue::Int32((*v).into()),
-        Variant::UInt(v) => VariantValue::Int64((*v).into()),
-        Variant::UBigInt(v) => u64_value(*v),
-        Variant::Real(v) => VariantValue::Float(v.into_inner()),
-        Variant::Double(v) => VariantValue::Double(v.into_inner()),
-        Variant::SqlDecimal((integer, scale)) => decimal_value(*integer, *scale)?,
-        Variant::String(v) => VariantValue::String(v.str().to_string()),
-        Variant::Binary(v) => VariantValue::Binary(v.as_slice().to_vec()),
-        Variant::Uuid(v) => VariantValue::Uuid(uuid::Uuid::from_bytes(*v.to_bytes())),
-        Variant::Date(v) => VariantValue::Date(v.to_date()),
-        Variant::Time(v) => VariantValue::Time(v.to_time()),
-        Variant::Timestamp(v) => VariantValue::TimestampNtzMicros(v.to_dateTime().naive_utc()),
-        Variant::TimestampTz(v) => VariantValue::TimestampMicros(v.to_dateTime()),
-        Variant::ShortInterval(_) | Variant::LongInterval(_) | Variant::Geometry(_) => {
-            return Err(unencodable_variant(value.get_type_string()));
-        }
-        Variant::Array(elements) => VariantValue::List(
-            elements
-                .iter()
-                .map(|element| variant_value(element, depth + 1))
-                .collect::<Result<_, _>>()?,
-        ),
-        Variant::Map(entries) => {
-            let mut fields = BTreeMap::new();
-            for (key, value) in entries.iter() {
-                let name = variant_object_key(key)?.into_owned();
-                let value = variant_value(value, depth + 1)?;
-                insert_field(&mut fields, name, value)?;
-            }
-            VariantValue::Object(fields)
-        }
-    })
-}
-
 /// A `u64` as the smallest signed type that holds it: an `Int64` when it fits, and a
 /// decimal of scale 0 when it does not.
 fn u64_value(value: u64) -> VariantValue {
@@ -437,8 +302,7 @@ mod tests {
         FlatVariant, TAG_DECIMAL, TAG_INT, TAG_STRING, build_document_infallible,
         flat_variant_to_parquet,
     };
-    use crate::variant::Variant;
-    use crate::variant_binary::{FromVariantEncoding, MAX_VARIANT_DEPTH, to_variant_binary};
+    use crate::variant_binary::{MAX_VARIANT_DEPTH, from_binary};
     use crate::{
         ByteArray, Date, F32, F64, GeoPoint, LongInterval, ShortInterval, SqlString, Time,
         Timestamp, TimestampTz, Uuid,
@@ -523,53 +387,52 @@ mod tests {
         }
     }
 
-    fn key(name: &str) -> Variant {
-        Variant::String(SqlString::from_ref(name))
+    fn key(name: &str) -> FlatVariant {
+        FlatVariant::from(SqlString::from_ref(name))
     }
 
-    /// `value` written in the Parquet variant encoding and read back, or the encoder's
-    /// error.
-    fn through_the_encoding(value: &Variant) -> Result<Variant, String> {
-        let (metadata, encoded) = to_variant_binary(value)?;
-        Variant::from_binary(&metadata, &encoded)
+    /// A DECIMAL value with the given significand and scale, stored as is.
+    fn decimal(integer: i128, scale: u8) -> FlatVariant {
+        build_document_infallible(|w| w.scalar(TAG_DECIMAL, &decimal_payload(integer, scale)))
     }
 
-    /// `value` converted to a `VariantValue` and back.
-    fn through_variant_value(value: &Variant) -> Result<Variant, String> {
-        VariantValue::try_from(value)
-            .map(|value| Variant::from(&value))
-            .map_err(|error| error.to_string())
+    fn array(elements: Vec<FlatVariant>) -> FlatVariant {
+        FlatVariant::from(crate::Array::from(elements))
     }
 
-    /// Every `VariantValue` arm, each paired with the `Variant` it converts to.
-    fn every_arm() -> Vec<(VariantValue, Variant)> {
+    fn map(entries: BTreeMap<FlatVariant, FlatVariant>) -> FlatVariant {
+        FlatVariant::from(crate::Map::from(entries))
+    }
+
+    /// Every `VariantValue` arm, each paired with the `FlatVariant` it converts to.
+    fn every_arm() -> Vec<(VariantValue, FlatVariant)> {
         let micros = 1_700_000_000_000_001;
         let date = NaiveDate::from_ymd_opt(2020, 1, 2).unwrap();
         let time = NaiveTime::from_hms_micro_opt(10, 20, 30, 400_500).unwrap();
         // Not a palindrome, so a swapped byte order shows.
         let uuid: [u8; 16] = std::array::from_fn(|i| i as u8);
         vec![
-            (VariantValue::Null, Variant::VariantNull),
-            (VariantValue::Boolean(true), Variant::Boolean(true)),
-            (VariantValue::Int8(-8), Variant::TinyInt(-8)),
-            (VariantValue::Int16(-16), Variant::SmallInt(-16)),
-            (VariantValue::Int32(-32), Variant::Int(-32)),
-            (VariantValue::Int64(-64), Variant::BigInt(-64)),
-            (VariantValue::Float(1.5), Variant::Real(F32::new(1.5))),
-            (VariantValue::Double(2.5), Variant::Double(F64::new(2.5))),
+            (VariantValue::Null, FlatVariant::variant_null()),
+            (VariantValue::Boolean(true), FlatVariant::from(true)),
+            (VariantValue::Int8(-8), FlatVariant::from(-8i8)),
+            (VariantValue::Int16(-16), FlatVariant::from(-16i16)),
+            (VariantValue::Int32(-32), FlatVariant::from(-32i32)),
+            (VariantValue::Int64(-64), FlatVariant::from(-64i64)),
+            (VariantValue::Float(1.5), FlatVariant::from(F32::new(1.5))),
+            (VariantValue::Double(2.5), FlatVariant::from(F64::new(2.5))),
             (
                 VariantValue::Decimal4(VariantDecimal4::try_new(1_234_567, 4).unwrap()),
-                Variant::SqlDecimal((1_234_567, 4)),
+                decimal(1_234_567, 4),
             ),
             (
                 VariantValue::Decimal8(VariantDecimal8::try_new(123_456_789_012, 6).unwrap()),
-                Variant::SqlDecimal((123_456_789_012, 6)),
+                decimal(123_456_789_012, 6),
             ),
             (
                 VariantValue::Decimal16(
                     VariantDecimal16::try_new(12_345_678_901_234_567_891, 8).unwrap(),
                 ),
-                Variant::SqlDecimal((12_345_678_901_234_567_891, 8)),
+                decimal(12_345_678_901_234_567_891, 8),
             ),
             (VariantValue::String("short".into()), key("short")),
             (
@@ -578,31 +441,31 @@ mod tests {
             ),
             (
                 VariantValue::Binary(vec![0, 1, 255]),
-                Variant::Binary(ByteArray::new(&[0, 1, 255])),
+                FlatVariant::from(ByteArray::new(&[0, 1, 255])),
             ),
             (
                 VariantValue::Date(date),
-                Variant::Date(Date::from_date(date)),
+                FlatVariant::from(Date::from_date(date)),
             ),
             (
                 VariantValue::Time(time),
-                Variant::Time(Time::from_time(time)),
+                FlatVariant::from(Time::from_time(time)),
             ),
             (
                 VariantValue::TimestampMicros(Utc.timestamp_micros(micros).unwrap()),
-                Variant::TimestampTz(TimestampTz::from_microseconds(micros)),
+                FlatVariant::from(TimestampTz::from_microseconds(micros)),
             ),
             (
                 VariantValue::TimestampNtzMicros(Utc.timestamp_micros(micros).unwrap().naive_utc()),
-                Variant::Timestamp(Timestamp::from_microseconds(micros)),
+                FlatVariant::from(Timestamp::from_microseconds(micros)),
             ),
             (
                 VariantValue::Uuid(uuid::Uuid::from_bytes(uuid)),
-                Variant::Uuid(Uuid::from_bytes(uuid)),
+                FlatVariant::from(Uuid::from_bytes(uuid)),
             ),
             (
                 VariantValue::List(vec![VariantValue::Int64(1), VariantValue::Null]),
-                Variant::Array(vec![Variant::BigInt(1), Variant::VariantNull].into()),
+                array(vec![FlatVariant::from(1i64), FlatVariant::variant_null()]),
             ),
             (
                 VariantValue::Object(BTreeMap::from([
@@ -612,25 +475,16 @@ mod tests {
                         VariantValue::List(vec![VariantValue::Binary(vec![7])]),
                     ),
                 ])),
-                Variant::Map(
-                    BTreeMap::from([
-                        (key("a"), Variant::Int(1)),
-                        (
-                            key("b"),
-                            Variant::Array(vec![Variant::Binary(ByteArray::new(&[7]))].into()),
-                        ),
-                    ])
-                    .into(),
-                ),
+                map(BTreeMap::from([
+                    (key("a"), FlatVariant::from(1i32)),
+                    (
+                        key("b"),
+                        array(vec![FlatVariant::from(ByteArray::new(&[7]))]),
+                    ),
+                ])),
             ),
-            (
-                VariantValue::List(Vec::new()),
-                Variant::Array(Vec::<Variant>::new().into()),
-            ),
-            (
-                VariantValue::Object(BTreeMap::new()),
-                Variant::Map(BTreeMap::<Variant, Variant>::new().into()),
-            ),
+            (VariantValue::List(Vec::new()), array(Vec::new())),
+            (VariantValue::Object(BTreeMap::new()), map(BTreeMap::new())),
             // Field names in byte order: the empty name, then upper case before lower case,
             // then a name past ASCII, in an object in an object, as Kafka headers sit in the
             // connector metadata.
@@ -646,45 +500,22 @@ mod tests {
                         )])),
                     ),
                 ])),
-                Variant::Map(
-                    BTreeMap::from([
-                        (key(""), Variant::VariantNull),
-                        (key("B"), Variant::BigInt(2)),
-                        (
-                            key("a"),
-                            Variant::Map(
-                                BTreeMap::from([(key("é"), Variant::Binary(ByteArray::new(&[1])))])
-                                    .into(),
-                            ),
-                        ),
-                    ])
-                    .into(),
-                ),
+                map(BTreeMap::from([
+                    (key(""), FlatVariant::variant_null()),
+                    (key("B"), FlatVariant::from(2i64)),
+                    (
+                        key("a"),
+                        map(BTreeMap::from([(
+                            key("é"),
+                            FlatVariant::from(ByteArray::new(&[1])),
+                        )])),
+                    ),
+                ])),
             ),
         ]
     }
 
-    /// Each arm converts to its `Variant`, which converts back to the same value, and the
-    /// two directions agree with the Parquet encoding.
-    #[test]
-    fn every_arm_converts_both_ways() {
-        for (value, variant) in every_arm() {
-            assert_eq!(Variant::from(&value), variant, "{value:?}");
-            assert_eq!(Variant::from(value.clone()), variant, "{value:?}");
-            assert_eq!(
-                VariantValue::try_from(&variant).unwrap(),
-                value,
-                "{value:?}"
-            );
-            assert_eq!(
-                through_the_encoding(&variant).unwrap(),
-                variant,
-                "{value:?} through the encoding"
-            );
-        }
-    }
-
-    /// A nanosecond timestamp keeps its microseconds: the `Variant` timestamps and the flat
+    /// A nanosecond timestamp keeps its microseconds: the flat
     /// encoding hold no finer unit, so the value reads back as the microsecond arm.
     #[test]
     fn nanosecond_timestamps_truncate_to_microseconds() {
@@ -696,34 +527,30 @@ mod tests {
         let cases = [
             (
                 VariantValue::TimestampNanos(nanos),
-                Variant::TimestampTz(TimestampTz::from_microseconds(1_700_000_000_000_001)),
+                FlatVariant::from(TimestampTz::from_microseconds(1_700_000_000_000_001)),
                 VariantValue::TimestampMicros(micros),
             ),
             (
                 VariantValue::TimestampNtzNanos(nanos.naive_utc()),
-                Variant::Timestamp(Timestamp::from_microseconds(1_700_000_000_000_001)),
+                FlatVariant::from(Timestamp::from_microseconds(1_700_000_000_000_001)),
                 VariantValue::TimestampNtzMicros(micros.naive_utc()),
             ),
             (
                 VariantValue::TimestampNanos(before_epoch),
-                Variant::TimestampTz(TimestampTz::from_microseconds(-2)),
+                FlatVariant::from(TimestampTz::from_microseconds(-2)),
                 VariantValue::TimestampMicros(before_epoch_micros),
             ),
             (
                 VariantValue::TimestampNtzNanos(before_epoch.naive_utc()),
-                Variant::Timestamp(Timestamp::from_microseconds(-2)),
+                FlatVariant::from(Timestamp::from_microseconds(-2)),
                 VariantValue::TimestampNtzMicros(before_epoch_micros.naive_utc()),
             ),
         ];
-        for (value, variant, truncated) in cases {
-            assert_eq!(Variant::from(&value), variant, "{value:?}");
+        for (value, expected, truncated) in cases {
             let flat = FlatVariant::from(&value);
+            assert_eq!(flat, expected, "{value:?}");
             let (metadata, encoded) = parquet_encoding(&value);
-            assert_eq!(
-                flat,
-                FlatVariant::from_binary(&metadata, &encoded).unwrap(),
-                "{value:?}"
-            );
+            assert_eq!(flat, from_binary(&metadata, &encoded).unwrap(), "{value:?}");
             assert_eq!(
                 VariantValue::try_from(&flat).unwrap(),
                 truncated,
@@ -760,133 +587,9 @@ mod tests {
             ((1, 39), None),
         ];
         for ((integer, scale), value) in cases {
-            let variant = Variant::SqlDecimal((integer, scale));
-            let flat = build_document_infallible(|w| {
-                w.scalar(TAG_DECIMAL, &decimal_payload(integer, scale))
-            });
-            assert_eq!(VariantValue::try_from(&variant).ok(), value, "{variant:?}");
-            assert_eq!(VariantValue::try_from(&flat).ok(), value, "{variant:?}");
+            let flat = decimal(integer, scale);
+            assert_eq!(VariantValue::try_from(&flat).ok(), value, "{flat:?}");
         }
-    }
-
-    /// The `Variant` types the encoding lacks convert the way the encoding writes them.
-    #[test]
-    fn variant_only_types_convert_like_the_encoding() {
-        let cases = [
-            (Variant::SqlNull, VariantValue::Null),
-            (Variant::UTinyInt(200), VariantValue::Int16(200)),
-            (Variant::USmallInt(60_000), VariantValue::Int32(60_000)),
-            (
-                Variant::UInt(4_000_000_000),
-                VariantValue::Int64(4_000_000_000),
-            ),
-            (Variant::UBigInt(5), VariantValue::Int64(5)),
-            (
-                Variant::UBigInt(i64::MAX as u64),
-                VariantValue::Int64(i64::MAX),
-            ),
-            (
-                Variant::UBigInt(i64::MAX as u64 + 1),
-                VariantValue::Decimal16(
-                    VariantDecimal16::try_new(i64::MAX as i128 + 1, 0).unwrap(),
-                ),
-            ),
-            (
-                Variant::UBigInt(u64::MAX),
-                VariantValue::Decimal16(VariantDecimal16::try_new(u64::MAX as i128, 0).unwrap()),
-            ),
-            (
-                Variant::SqlDecimal((12_345, 2)),
-                VariantValue::Decimal4(VariantDecimal4::try_new(12_345, 2).unwrap()),
-            ),
-            (
-                Variant::Map(BTreeMap::from([(Variant::Int(7), Variant::Boolean(false))]).into()),
-                VariantValue::Object(BTreeMap::from([(
-                    "7".to_string(),
-                    VariantValue::Boolean(false),
-                )])),
-            ),
-        ];
-        for (variant, value) in cases {
-            assert_eq!(
-                VariantValue::try_from(&variant).unwrap(),
-                value,
-                "{variant:?}"
-            );
-            assert_eq!(
-                through_variant_value(&variant),
-                through_the_encoding(&variant),
-                "{variant:?}"
-            );
-        }
-    }
-
-    /// A `Variant` the encoding cannot write has no `VariantValue` either.
-    #[test]
-    fn unencodable_variants_fail() {
-        let in_a_map = |value: Variant| Variant::Map(BTreeMap::from([(key("x"), value)]).into());
-        let cases = [
-            (
-                Variant::ShortInterval(ShortInterval::from_microseconds(1)),
-                "cannot be encoded as a Parquet variant",
-            ),
-            (
-                Variant::LongInterval(LongInterval::from_months(1)),
-                "cannot be encoded as a Parquet variant",
-            ),
-            (
-                in_a_map(Variant::Geometry(GeoPoint::new(1.0, 2.0))),
-                "cannot be encoded as a Parquet variant",
-            ),
-            (
-                Variant::Map(BTreeMap::from([(Variant::Boolean(true), Variant::Int(1))]).into()),
-                "a variant object's field names are strings",
-            ),
-        ];
-        for (variant, message) in cases {
-            let error = VariantValue::try_from(&variant).unwrap_err().to_string();
-            assert!(error.contains(message), "{variant:?}: {error}");
-            assert!(through_the_encoding(&variant).is_err(), "{variant:?}");
-        }
-    }
-
-    /// An integer key and the string of its digits name one object field, so a map that
-    /// holds both has no `VariantValue`.
-    #[test]
-    fn keys_that_name_one_field_fail() {
-        let variant = Variant::Map(
-            BTreeMap::from([
-                (Variant::Int(1), Variant::Int(10)),
-                (key("1"), Variant::Int(11)),
-            ])
-            .into(),
-        );
-        let error = VariantValue::try_from(&variant).unwrap_err().to_string();
-        assert!(
-            error.contains("two keys name the object field '1'"),
-            "{error}"
-        );
-        assert!(through_the_encoding(&variant).is_err());
-    }
-
-    /// A container nested deeper than the encoding allows fails like the encoding, and one
-    /// level less converts.
-    #[test]
-    fn too_deep_a_variant_fails() {
-        let nested = |levels: usize| {
-            let mut variant = Variant::BigInt(1);
-            for _ in 0..levels {
-                variant = Variant::Array(vec![variant].into());
-            }
-            variant
-        };
-        let deepest = nested(MAX_VARIANT_DEPTH - 1);
-        assert!(VariantValue::try_from(&deepest).is_ok());
-        assert!(through_the_encoding(&deepest).is_ok());
-        let variant = nested(MAX_VARIANT_DEPTH);
-        let error = VariantValue::try_from(&variant).unwrap_err().to_string();
-        assert!(error.contains("nested more than"), "{error}");
-        assert!(through_the_encoding(&variant).is_err());
     }
 
     /// `value` written with the Parquet variant builder, a path that shares nothing with the
@@ -941,25 +644,21 @@ mod tests {
     }
 
     /// Each arm writes the flat encoding the Parquet path decodes to, reads back as itself,
-    /// and agrees with the enum's path while the enum exists.
+    /// and is the document the table expects.
     #[test]
     fn every_arm_converts_to_a_flat_variant_and_back() {
-        for (value, variant) in every_arm() {
+        for (value, expected) in every_arm() {
             let flat = FlatVariant::from(&value);
             assert_eq!(FlatVariant::from(value.clone()), flat, "{value:?}");
             let (metadata, encoded) = parquet_encoding(&value);
-            assert_eq!(
-                flat,
-                FlatVariant::from_binary(&metadata, &encoded).unwrap(),
-                "{value:?}"
-            );
+            assert_eq!(flat, from_binary(&metadata, &encoded).unwrap(), "{value:?}");
             assert_eq!(VariantValue::try_from(&flat).unwrap(), value, "{value:?}");
             assert_eq!(
                 flat_through_the_encoding(&flat).unwrap(),
                 value,
                 "{value:?}"
             );
-            assert_eq!(flat, FlatVariant::from(&variant), "{value:?}");
+            assert_eq!(flat, expected, "{value:?}");
         }
     }
 
@@ -981,11 +680,7 @@ mod tests {
             let object = VariantValue::Object(fields.clone());
             let flat = FlatVariant::from_object(&fields);
             assert_eq!(VariantValue::try_from(&flat).unwrap(), object, "{fields:?}");
-            assert_eq!(
-                flat,
-                FlatVariant::from(&Variant::from(&object)),
-                "{fields:?}"
-            );
+            assert_eq!(flat, FlatVariant::from(&object), "{fields:?}");
         }
     }
 
@@ -1153,19 +848,12 @@ mod tests {
             ),
         ];
         for (value, json, canonical) in cases {
-            let variant = Variant::from(&value);
-            assert_eq!(
-                variant,
-                serde_json::from_str::<Variant>(json).unwrap(),
-                "{value:?}"
-            );
             let flat = FlatVariant::from(&value);
             assert_eq!(
                 flat,
                 serde_json::from_str::<FlatVariant>(json).unwrap(),
                 "{value:?}"
             );
-            assert_eq!(VariantValue::try_from(&variant).unwrap(), canonical);
             assert_eq!(VariantValue::try_from(&flat).unwrap(), canonical);
         }
     }
@@ -1176,13 +864,8 @@ mod tests {
     fn a_leap_second_becomes_the_last_nanosecond_before_it() {
         let leap = NaiveTime::from_hms_milli_opt(23, 59, 59, 1_500).unwrap();
         let last = NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap();
-        let variant = Variant::from(&VariantValue::Time(leap));
-        assert_eq!(variant, Variant::Time(Time::from_time(last)));
-        assert_eq!(
-            VariantValue::try_from(&variant).unwrap(),
-            VariantValue::Time(last)
-        );
         let flat = FlatVariant::from(&VariantValue::Time(leap));
+        assert_eq!(flat, FlatVariant::from(Time::from_time(last)));
         assert_eq!(
             VariantValue::try_from(&flat).unwrap(),
             VariantValue::Time(last)
@@ -1206,8 +889,6 @@ mod tests {
                 VariantValue::TimestampMicros(last.and_utc()),
             ),
         ] {
-            let variant = Variant::from(&value);
-            assert_eq!(VariantValue::try_from(&variant).unwrap(), expected);
             let flat = FlatVariant::from(&value);
             assert_eq!(VariantValue::try_from(&flat).unwrap(), expected);
         }
@@ -1245,12 +926,6 @@ mod tests {
                     VariantValue::TimestampNtzMicros(clamped.naive_utc()),
                 ),
             ] {
-                let variant = Variant::from(&value);
-                assert_eq!(
-                    VariantValue::try_from(&variant).unwrap(),
-                    expected,
-                    "{value:?}"
-                );
                 let flat = FlatVariant::from(&value);
                 assert_eq!(
                     VariantValue::try_from(&flat).unwrap(),
@@ -1261,17 +936,14 @@ mod tests {
         }
     }
 
-    /// A TIME finer than a microsecond converts the same way to both representations.
+    /// A TIME finer than a microsecond keeps its nanoseconds.
     #[test]
-    fn both_representations_agree_on_a_time_finer_than_a_microsecond() {
-        let value =
-            VariantValue::Time(NaiveTime::from_hms_nano_opt(10, 20, 30, 400_500_123).unwrap());
+    fn a_time_finer_than_a_microsecond_keeps_its_nanoseconds() {
+        let time = NaiveTime::from_hms_nano_opt(10, 20, 30, 400_500_123).unwrap();
+        let value = VariantValue::Time(time);
         let flat = FlatVariant::from(&value);
-        assert_eq!(Variant::from(&flat), Variant::from(&value));
-        assert_eq!(
-            VariantValue::try_from(&flat).unwrap(),
-            VariantValue::try_from(&Variant::from(&value)).unwrap()
-        );
+        assert_eq!(flat, FlatVariant::from(Time::from_time(time)));
+        assert_eq!(VariantValue::try_from(&flat).unwrap(), value);
     }
 
     /// A nanosecond timestamp too far from the epoch for a 64-bit count of nanoseconds keeps
@@ -1283,8 +955,8 @@ mod tests {
         let far = Utc.timestamp_micros(micros).unwrap() + chrono::TimeDelta::nanoseconds(1);
         let value = VariantValue::TimestampNanos(far);
         assert_eq!(
-            Variant::from(&value),
-            Variant::TimestampTz(TimestampTz::from_microseconds(micros))
+            FlatVariant::from(&value),
+            FlatVariant::from(TimestampTz::from_microseconds(micros))
         );
         assert_eq!(
             VariantValue::try_from(&FlatVariant::from(&value)).unwrap(),

@@ -1,8 +1,8 @@
 //! FlatVariant: a flat-buffer implementation of the SQL VARIANT type.
 //!
 //! One contiguous byte buffer holds an entire VARIANT document; sub-values
-//! are ranges into the shared buffer. Compared to [`crate::variant::Variant`]
-//! (a recursive enum over `Arc<BTreeMap>`/`Arc<Vec>`), building a value from
+//! are ranges into the shared buffer. Compared to a recursive enum over
+//! `Arc<BTreeMap>`/`Arc<Vec>`, building a value from
 //! JSON is a linear buffer write, rkyv serialization is one bulk write,
 //! deserialization is one allocation plus a memcpy, drop is a single
 //! dealloc, and, because the encoding is canonical (map keys are stored
@@ -13,9 +13,8 @@
 //! # Encoding
 //!
 //! Every encoded value is `[tag: u8][body]` and is self-contained: a
-//! sub-slice covering one value is itself a valid encoded value. Tags equal
-//! the `Variant` enum discriminants, so the type-rank part of Ord is a byte
-//! compare and the two types sort identically.
+//! sub-slice covering one value is itself a valid encoded value. The tag
+//! order is the type rank, so the type-rank part of Ord is a byte compare.
 //!
 //! Scalar bodies are fixed-width little-endian; String/Binary bodies are raw
 //! bytes (length implied by the value extent). Containers:
@@ -29,7 +28,7 @@
 //! `end_i` is the cumulative END of element i relative to the start of its
 //! payload area: element i occupies `[end_{i-1}, end_i)` with `end_{-1} = 0`,
 //! giving O(1) element access and O(log n) map lookup. Map keys are complete
-//! encoded values (any Variant kind can be a key) stored sorted ascending,
+//! encoded values (a value of any type can be a key) stored sorted ascending,
 //! which makes the encoding canonical: byte equality implies value equality.
 //! The reverse holds except through float payloads (negative zero and NaN
 //! compare equal across different bit patterns), so `Eq` uses a memcmp fast
@@ -41,7 +40,6 @@ pub mod casts;
 pub mod functions;
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -58,23 +56,20 @@ use feldera_types::serde_with_context::{
 };
 use rkyv::ser::{ScratchSpace, Serializer as RkyvSerializer};
 use rkyv::vec::{ArchivedVec, VecResolver};
-use serde::de::{DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use size_of::SizeOf;
 use std::borrow::Cow;
 
-#[allow(deprecated)]
-use crate::variant::{NumberTokenValue, TokenValue, Variant};
 use crate::variant_binary::{legal_date, legal_timestamp, legal_timestamp_tz};
 use crate::{
     ByteArray, Date, LongInterval, ShortInterval, SqlString, Time, Timestamp, TimestampTz, Uuid,
 };
 
 // The numeric tag order defines the type rank used by Ord and the sorted
-// map-key order, and it matches the Variant enum's discriminant order so
-// the two representations sort identically. Reordering or renumbering tags
-// changes the persisted encoding.
+// map-key order. Reordering or renumbering tags changes the persisted
+// encoding.
 pub(crate) const TAG_SQL_NULL: u8 = 0;
 pub(crate) const TAG_VARIANT_NULL: u8 = 1;
 pub(crate) const TAG_BOOLEAN: u8 = 2;
@@ -179,7 +174,7 @@ impl FlatVariant {
         Arc::ptr_eq(&self.buf, &other.buf) && self.start == other.start && self.len == other.len
     }
 
-    /// The SQL NULL value (`Variant::SqlNull` equivalent).
+    /// The SQL NULL value.
     ///
     /// # Examples
     ///
@@ -199,7 +194,7 @@ impl FlatVariant {
         }
     }
 
-    /// The JSON null value (`Variant::VariantNull` equivalent).
+    /// The JSON null value.
     ///
     /// # Examples
     ///
@@ -228,8 +223,7 @@ impl FlatVariant {
     }
 
     /// Map lookup by string key; missing key or non-map yields SqlNull.
-    /// Same semantics as `Variant::index_string`, but the result shares the
-    /// buffer instead of cloning the subtree.
+    /// The result shares the buffer instead of cloning the subtree.
     ///
     /// # Examples
     ///
@@ -322,8 +316,7 @@ impl FlatVariant {
         })
     }
 
-    /// The canonical JSON text of this value; same output as
-    /// `Variant::to_json_string`.
+    /// The canonical JSON text of this value.
     ///
     /// # Examples
     ///
@@ -862,9 +855,8 @@ pub(crate) fn sort_map_entries(out: &[u8], entries: &mut Vec<(Range<usize>, Rang
 /// Encode a decoded Parquet variant into the writer; returns the value's
 /// range.
 ///
-/// The tag mapping mirrors [`encode_variant`], so the two paths into
-/// `FlatVariant` agree value for value. A nanosecond timestamp is the one
-/// lossy step: `TAG_TIMESTAMP` holds microseconds.
+/// A nanosecond timestamp is the one lossy step: `TAG_TIMESTAMP` holds
+/// microseconds.
 fn encode_parquet_variant(
     w: &mut Writer,
     v: parquet_variant::Variant<'_, '_>,
@@ -1029,8 +1021,12 @@ fn insert_flat_variant<S: parquet_variant::BuilderSpecificState>(
     Ok(())
 }
 
-/// Render an encoded map key as a Parquet variant object field name; see
-/// `variant_binary::variant_object_key`.
+/// Render an encoded map key as a Parquet variant object field name.
+///
+/// Variant objects are keyed by string. JSON is too, and the JSON encoding
+/// renders an integer key as its digits, so this does the same rather than
+/// rejecting a value the other encoding accepts. Keys that JSON also refuses
+/// are refused here.
 pub(crate) fn flat_variant_object_key(key: &[u8]) -> Result<Cow<'_, str>, String> {
     let p = &key[1..];
     Ok(match key[0] {
@@ -1121,67 +1117,9 @@ pub(crate) fn flat_variant_from_parquet(
     build_document(|w| encode_parquet_variant(w, v, 1))
 }
 
-// Conversion from/to the enum Variant
-
-/// Encode one `Variant` into the writer; returns the value's range.
-#[allow(deprecated)]
-fn encode_variant(w: &mut Writer, v: &Variant) -> Range<usize> {
-    match v {
-        Variant::SqlNull => w.scalar(TAG_SQL_NULL, &[]),
-        Variant::VariantNull => w.scalar(TAG_VARIANT_NULL, &[]),
-        Variant::Boolean(b) => w.scalar(TAG_BOOLEAN, &[*b as u8]),
-        Variant::TinyInt(x) => w.scalar(TAG_TINYINT, &x.to_le_bytes()),
-        Variant::SmallInt(x) => w.scalar(TAG_SMALLINT, &x.to_le_bytes()),
-        Variant::Int(x) => w.scalar(TAG_INT, &x.to_le_bytes()),
-        Variant::BigInt(x) => w.scalar(TAG_BIGINT, &x.to_le_bytes()),
-        Variant::UTinyInt(x) => w.scalar(TAG_UTINYINT, &x.to_le_bytes()),
-        Variant::USmallInt(x) => w.scalar(TAG_USMALLINT, &x.to_le_bytes()),
-        Variant::UInt(x) => w.scalar(TAG_UINT, &x.to_le_bytes()),
-        Variant::UBigInt(x) => w.scalar(TAG_UBIGINT, &x.to_le_bytes()),
-        Variant::Real(x) => w.scalar(TAG_REAL, &x.into_inner().to_le_bytes()),
-        Variant::Double(x) => w.scalar(TAG_DOUBLE, &x.into_inner().to_le_bytes()),
-        Variant::SqlDecimal((sig, scale)) => {
-            w.scalar(TAG_DECIMAL, &casts::decimal_payload(*sig, *scale))
-        }
-        Variant::String(s) => w.scalar(TAG_STRING, s.str().as_bytes()),
-        Variant::Date(d) => w.scalar(TAG_DATE, &d.days().to_le_bytes()),
-        Variant::Time(t) => w.scalar(TAG_TIME, &t.nanoseconds().to_le_bytes()),
-        Variant::Timestamp(t) => w.scalar(TAG_TIMESTAMP, &t.microseconds().to_le_bytes()),
-        Variant::TimestampTz(t) => w.scalar(TAG_TIMESTAMP_TZ, &t.microseconds().to_le_bytes()),
-        Variant::ShortInterval(i) => w.scalar(TAG_SHORT_INTERVAL, &i.microseconds().to_le_bytes()),
-        Variant::LongInterval(i) => w.scalar(TAG_LONG_INTERVAL, &i.months().to_le_bytes()),
-        Variant::Binary(b) => w.scalar(TAG_BINARY, b.as_slice()),
-        Variant::Geometry(g) => {
-            let mut payload = [0u8; 16];
-            payload[..8].copy_from_slice(&g.left().into_inner().to_le_bytes());
-            payload[8..].copy_from_slice(&g.right().into_inner().to_le_bytes());
-            w.scalar(TAG_GEO_POINT, &payload)
-        }
-        Variant::Uuid(u) => w.scalar(TAG_UUID, &u.to_bytes()[..]),
-        Variant::Array(items) => w.array_in_place(items.len(), |w, i| {
-            encode_variant(w, &items[i]);
-        }),
-        Variant::Map(map) => {
-            // BTreeMap iterates in Variant Ord order, which equals
-            // cmp_values order on the encodings: sorted and deduplicated.
-            let (start, mut key_ends, mut val_ends) = w.begin_map_in_place(map.len());
-            for k in map.keys() {
-                encode_variant(w, k);
-                key_ends.record_end(w);
-            }
-            w.begin_map_values(&mut val_ends);
-            for val in map.values() {
-                encode_variant(w, val);
-                val_ends.record_end(w);
-            }
-            start..w.out.len()
-        }
-    }
-}
-
 /// Run `enc` against a per-thread scratch writer and copy the returned
-/// range into a right-sized document. Document construction (serde, enum
-/// conversion, casts) funnels through here to reuse the scratch buffer.
+/// range into a right-sized document. Document construction (serde,
+/// casts) funnels through here to reuse the scratch buffer.
 /// A reentrant call takes a fresh buffer and only misses the reuse.
 pub(crate) fn build_document<E>(
     enc: impl FnOnce(&mut Writer) -> Result<Range<usize>, E>,
@@ -1218,130 +1156,7 @@ pub(crate) fn build_document_infallible(
     }
 }
 
-/// Encodes the deprecated enum, for code that still builds it. Goes away with
-/// the enum.
-#[allow(deprecated)]
-impl From<&Variant> for FlatVariant {
-    fn from(v: &Variant) -> Self {
-        build_document_infallible(|w| encode_variant(w, v))
-    }
-}
-
-/// Decode one complete encoded value back into a `Variant`.
-#[allow(deprecated)]
-fn decode_variant(bytes: &[u8]) -> Variant {
-    let payload = &bytes[1..];
-    match bytes[0] {
-        TAG_SQL_NULL => Variant::SqlNull,
-        TAG_VARIANT_NULL => Variant::VariantNull,
-        TAG_BOOLEAN => Variant::Boolean(payload[0] != 0),
-        TAG_TINYINT => Variant::TinyInt(payload[0] as i8),
-        TAG_SMALLINT => Variant::SmallInt(i16::from_le_bytes(payload_array(payload))),
-        TAG_INT => Variant::Int(i32::from_le_bytes(payload_array(payload))),
-        TAG_BIGINT => Variant::BigInt(i64::from_le_bytes(payload_array(payload))),
-        TAG_UTINYINT => Variant::UTinyInt(payload[0]),
-        TAG_USMALLINT => Variant::USmallInt(u16::from_le_bytes(payload_array(payload))),
-        TAG_UINT => Variant::UInt(u32::from_le_bytes(payload_array(payload))),
-        TAG_UBIGINT => Variant::UBigInt(u64::from_le_bytes(payload_array(payload))),
-        TAG_REAL => Variant::Real(f32::from_le_bytes(payload_array(payload)).into()),
-        TAG_DOUBLE => Variant::Double(f64::from_le_bytes(payload_array(payload)).into()),
-        TAG_DECIMAL => Variant::SqlDecimal((
-            i128::from_le_bytes(payload_array(&payload[..16])),
-            payload[16],
-        )),
-        TAG_STRING => Variant::String(SqlString::from_ref(
-            std::str::from_utf8(payload).expect("encoded string must be UTF-8"),
-        )),
-        TAG_DATE => Variant::Date(Date::from_days(i32::from_le_bytes(payload_array(payload)))),
-        TAG_TIME => Variant::Time(Time::from_nanoseconds(u64::from_le_bytes(payload_array(
-            payload,
-        )))),
-        TAG_TIMESTAMP => Variant::Timestamp(Timestamp::from_microseconds(i64::from_le_bytes(
-            payload_array(payload),
-        ))),
-        TAG_TIMESTAMP_TZ => Variant::TimestampTz(TimestampTz::from_microseconds(
-            i64::from_le_bytes(payload_array(payload)),
-        )),
-        TAG_SHORT_INTERVAL => Variant::ShortInterval(ShortInterval::from_microseconds(
-            i64::from_le_bytes(payload_array(payload)),
-        )),
-        TAG_LONG_INTERVAL => Variant::LongInterval(LongInterval::from_months(i32::from_le_bytes(
-            payload_array(payload),
-        ))),
-        TAG_BINARY => Variant::Binary(ByteArray::new(payload)),
-        TAG_GEO_POINT => Variant::Geometry(crate::GeoPoint::new(
-            f64::from_le_bytes(payload_array(&payload[..8])),
-            f64::from_le_bytes(payload_array(&payload[8..])),
-        )),
-        TAG_UUID => Variant::Uuid(Uuid::from_bytes(payload_array(payload))),
-        TAG_ARRAY => {
-            let c = Container::new(bytes);
-            let items: Vec<Variant> = (0..c.count)
-                .map(|i| decode_variant(&bytes[c.element(i)]))
-                .collect();
-            Variant::Array(items.into())
-        }
-        TAG_MAP => {
-            let c = Container::new(bytes);
-            let map: BTreeMap<Variant, Variant> = (0..c.count)
-                .map(|i| {
-                    (
-                        decode_variant(&bytes[c.element(i)]),
-                        decode_variant(&bytes[c.map_value(i)]),
-                    )
-                })
-                .collect();
-            Variant::Map(map.into())
-        }
-        tag => unreachable!("invalid tag {tag}"),
-    }
-}
-
-#[allow(deprecated)]
-impl From<&FlatVariant> for Variant {
-    fn from(v: &FlatVariant) -> Self {
-        decode_variant(v.as_bytes())
-    }
-}
-
-#[cfg(test)]
-#[allow(deprecated)]
-impl From<FlatVariant> for Variant {
-    fn from(v: FlatVariant) -> Self {
-        Variant::from(&v)
-    }
-}
-
-// Encodes the deprecated enum by value, like `From<&Variant>`.
-#[allow(deprecated)]
-impl From<Variant> for FlatVariant {
-    fn from(v: Variant) -> Self {
-        FlatVariant::from(&v)
-    }
-}
-
-// TryFrom<Variant> for FlatVariant comes from core's blanket over the
-// From<Variant> conversion above.
-
-// A VARIANT container element is always `Some`: a JSON null inside a map
-// or array stays a variant-null VALUE (MapTests#mapValuesVariant depends
-// on this); it does not become a Rust `None`. Test-only, like the other
-// bridges.
-#[cfg(test)]
-#[allow(deprecated)]
-impl TryFrom<Variant> for Option<FlatVariant> {
-    type Error = Box<dyn std::error::Error>;
-
-    fn try_from(value: Variant) -> Result<Self, Self::Error> {
-        Ok(Some(FlatVariant::from(&value)))
-    }
-}
-
 /// Constructors used by generated code for VARIANT literals and casts.
-///
-/// An explicit list instead of a blanket over `Variant: From<T>`: the
-/// blanket would collide with the reflexive `From<FlatVariant>` once
-/// `Variant: From<FlatVariant>` exists.
 macro_rules! fv_from {
     ($($t:ty),* $(,)?) => {$(
         impl From<$t> for FlatVariant {
@@ -1678,6 +1493,114 @@ impl Visitor<'_> for KeyClassifier {
     }
 }
 
+/// Reads the value of a map entry whose key is [`DECIMAL_KEY_TOKEN`].
+///
+/// serde_json with `arbitrary_precision` hands over a JSON number as a map with
+/// this one entry, and delivers the number's text with `visit_string`. serde_json
+/// delivers the strings of JSON text with `visit_str` or `visit_borrowed_str`.
+/// Every other value belongs to a JSON object that uses the token as an ordinary
+/// key, and the wrapped visitor builds it.
+struct NumberTokenValue<V>(V);
+
+/// The value that [`NumberTokenValue`] reads.
+enum TokenValue<T> {
+    /// The text of a JSON number.
+    Number(String),
+    /// The value of an object entry, built by the wrapped visitor.
+    Entry(T),
+}
+
+impl<'de, V: Visitor<'de>> DeserializeSeed<'de> for NumberTokenValue<V> {
+    type Value = TokenValue<V::Value>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+macro_rules! forward_to_entry {
+    ($($method:ident: $type:ty),* $(,)?) => {
+        $(
+            fn $method<E: de::Error>(self, value: $type) -> Result<Self::Value, E> {
+                self.0.$method(value).map(TokenValue::Entry)
+            }
+        )*
+    };
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for NumberTokenValue<V> {
+    type Value = TokenValue<V::Value>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(formatter)
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(TokenValue::Number(value))
+    }
+
+    forward_to_entry! {
+        visit_bool: bool,
+        visit_i8: i8,
+        visit_i16: i16,
+        visit_i32: i32,
+        visit_i64: i64,
+        visit_i128: i128,
+        visit_u8: u8,
+        visit_u16: u16,
+        visit_u32: u32,
+        visit_u64: u64,
+        visit_u128: u128,
+        visit_f32: f32,
+        visit_f64: f64,
+        visit_char: char,
+        visit_str: &str,
+        visit_borrowed_str: &'de str,
+        visit_bytes: &[u8],
+        visit_borrowed_bytes: &'de [u8],
+        visit_byte_buf: Vec<u8>,
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.0.visit_none().map(TokenValue::Entry)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.0.visit_unit().map(TokenValue::Entry)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.0.visit_some(deserializer).map(TokenValue::Entry)
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.0
+            .visit_newtype_struct(deserializer)
+            .map(TokenValue::Entry)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        self.0.visit_seq(seq).map(TokenValue::Entry)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.0.visit_map(map).map(TokenValue::Entry)
+    }
+
+    fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        self.0.visit_enum(data).map(TokenValue::Entry)
+    }
+}
+
 impl<'de> Deserialize<'de> for FlatVariant {
     fn deserialize<D>(deserializer: D) -> Result<FlatVariant, D::Error>
     where
@@ -1833,7 +1756,7 @@ impl SerializeWithContext<SqlSerdeConfig> for FlatVariant {
                 })?)
             }
             VariantFormat::ParquetVariant => {
-                crate::variant_binary::serialize_flat_variant(self, serializer)
+                crate::variant_binary::serialize_variant(self, serializer)
             }
             VariantFormat::Json => Enc {
                 bytes: self.as_bytes(),
@@ -1867,11 +1790,10 @@ impl crate::__HashRepr for ArchivedFlatVariant {
 
 #[cfg(test)]
 mod tests {
-    #![allow(deprecated)]
-
     use super::*;
     use crate::Map;
     use proptest::prelude::*;
+    use std::collections::BTreeMap;
 
     /// Every tag renders under its own name, and containers render their
     /// elements rather than their raw bytes.
@@ -1945,56 +1867,67 @@ mod tests {
         );
     }
 
-    fn scalar() -> impl Strategy<Value = Variant> {
+    /// A DECIMAL value with the given significand and scale, stored as is.
+    fn decimal(significand: i128, scale: u8) -> FlatVariant {
+        build_document_infallible(|w| {
+            w.scalar(TAG_DECIMAL, &casts::decimal_payload(significand, scale))
+        })
+    }
+
+    fn scalar() -> impl Strategy<Value = FlatVariant> {
         prop_oneof![
-            Just(Variant::SqlNull),
-            Just(Variant::VariantNull),
-            any::<bool>().prop_map(Variant::Boolean),
-            any::<i8>().prop_map(Variant::TinyInt),
-            any::<i16>().prop_map(Variant::SmallInt),
-            any::<i32>().prop_map(Variant::Int),
-            any::<i64>().prop_map(Variant::BigInt),
-            any::<u8>().prop_map(Variant::UTinyInt),
-            any::<u16>().prop_map(Variant::USmallInt),
-            any::<u32>().prop_map(Variant::UInt),
-            any::<u64>().prop_map(Variant::UBigInt),
-            any::<f32>().prop_map(|f| Variant::Real(f.into())),
-            any::<f64>().prop_map(|f| Variant::Double(f.into())),
+            Just(FlatVariant::sql_null()),
+            Just(FlatVariant::variant_null()),
+            any::<bool>().prop_map(FlatVariant::from),
+            any::<i8>().prop_map(FlatVariant::from),
+            any::<i16>().prop_map(FlatVariant::from),
+            any::<i32>().prop_map(FlatVariant::from),
+            any::<i64>().prop_map(FlatVariant::from),
+            any::<u8>().prop_map(FlatVariant::from),
+            any::<u16>().prop_map(FlatVariant::from),
+            any::<u32>().prop_map(FlatVariant::from),
+            any::<u64>().prop_map(FlatVariant::from),
+            any::<f32>().prop_map(|f| FlatVariant::from(F32::from(f))),
+            any::<f64>().prop_map(|f| FlatVariant::from(F64::from(f))),
             // DynamicDecimal panics on unrepresentable (significand, scale)
-            // pairs in both grids; stay within its domain.
+            // pairs; stay within its domain.
             (
                 -1_000_000_000_000_000_000_000_000_000i128
                     ..1_000_000_000_000_000_000_000_000_000i128,
                 0u8..30
             )
-                .prop_map(Variant::SqlDecimal),
-            ".{0,24}".prop_map(|s| Variant::String(SqlString::from(s))),
+                .prop_map(|(significand, scale)| decimal(significand, scale)),
+            ".{0,24}".prop_map(|s| FlatVariant::from(SqlString::from(s))),
             // Ranges renderable by chrono; string casts format these.
-            (-100_000i32..100_000).prop_map(|d| Variant::Date(Date::from_days(d))),
-            (0u64..86_400_000_000_000).prop_map(|n| Variant::Time(Time::from_nanoseconds(n))),
+            (-100_000i32..100_000).prop_map(|d| FlatVariant::from(Date::from_days(d))),
+            (0u64..86_400_000_000_000).prop_map(|n| FlatVariant::from(Time::from_nanoseconds(n))),
             (-4_000_000_000_000_000i64..4_000_000_000_000_000)
-                .prop_map(|us| Variant::Timestamp(Timestamp::from_microseconds(us))),
+                .prop_map(|us| FlatVariant::from(Timestamp::from_microseconds(us))),
             (-4_000_000_000_000_000i64..4_000_000_000_000_000)
-                .prop_map(|us| Variant::TimestampTz(TimestampTz::from_microseconds(us))),
+                .prop_map(|us| FlatVariant::from(TimestampTz::from_microseconds(us))),
             (-1_000_000_000_000_000i64..1_000_000_000_000_000)
-                .prop_map(|us| Variant::ShortInterval(ShortInterval::from_microseconds(us))),
+                .prop_map(|us| FlatVariant::from(ShortInterval::from_microseconds(us))),
             (-1_000_000i32..1_000_000)
-                .prop_map(|m| Variant::LongInterval(LongInterval::from_months(m))),
+                .prop_map(|m| FlatVariant::from(LongInterval::from_months(m))),
             proptest::collection::vec(any::<u8>(), 0..40)
-                .prop_map(|b| Variant::Binary(ByteArray::new(&b))),
-            any::<[u8; 16]>().prop_map(|b| Variant::Uuid(Uuid::from_bytes(b))),
+                .prop_map(|b| FlatVariant::from(ByteArray::new(&b))),
+            any::<[u8; 16]>().prop_map(|b| FlatVariant::from(Uuid::from_bytes(b))),
             (any::<f64>(), any::<f64>())
-                .prop_map(|(a, b)| Variant::Geometry(crate::GeoPoint::new(a, b))),
+                .prop_map(|(a, b)| FlatVariant::from(crate::GeoPoint::new(a, b))),
         ]
     }
 
-    fn variant() -> impl Strategy<Value = Variant> {
+    fn variant() -> impl Strategy<Value = FlatVariant> {
         scalar().prop_recursive(3, 64, 8, |inner| {
             prop_oneof![
-                proptest::collection::vec(inner.clone(), 0..8)
-                    .prop_map(|v| Variant::Array(v.into())),
+                proptest::collection::vec(inner.clone(), 0..8).prop_map(|items| {
+                    let array: crate::Array<FlatVariant> = items.into();
+                    FlatVariant::from(array)
+                }),
                 proptest::collection::vec((inner.clone(), inner), 0..8).prop_map(|pairs| {
-                    Variant::Map(pairs.into_iter().collect::<BTreeMap<_, _>>().into())
+                    let map: Map<FlatVariant, FlatVariant> =
+                        pairs.into_iter().collect::<BTreeMap<_, _>>().into();
+                    FlatVariant::from(map)
                 }),
             ]
         })
@@ -2010,48 +1943,25 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(500))]
 
         #[test]
-        fn ord_matches(a in variant(), b in variant()) {
-            let (a2, b2) = (FlatVariant::from(&a), FlatVariant::from(&b));
-            prop_assert_eq!(a.cmp(&b), a2.cmp(&b2));
-            prop_assert_eq!(a == b, a2 == b2);
-        }
-
-        #[test]
         fn hash_consistent(a in variant(), b in variant()) {
-            let (a2, b2) = (FlatVariant::from(&a), FlatVariant::from(&b));
-            if a2 == b2 {
-                prop_assert_eq!(hash_of(&a2), hash_of(&b2));
+            if a == b {
+                prop_assert_eq!(hash_of(&a), hash_of(&b));
             }
-        }
-
-        #[test]
-        fn roundtrip(a in variant()) {
-            let a2 = FlatVariant::from(&a);
-            prop_assert_eq!(&Variant::from(&a2), &a);
         }
 
         #[test]
         fn rkyv_roundtrip(a in variant()) {
             use rkyv::Deserialize as _;
             use rkyv::ser::Serializer as _;
-            let a2 = FlatVariant::from(&a);
             let mut serializer =
                 rkyv::ser::serializers::AllocSerializer::<1024>::default();
-            serializer.serialize_value(&a2).unwrap();
+            serializer.serialize_value(&a).unwrap();
             let bytes = serializer.into_serializer().into_inner();
             // SAFETY: bytes come from serializing FlatVariant just above.
             let archived = unsafe { rkyv::archived_root::<FlatVariant>(&bytes) };
             let mut deserializer = rkyv::de::deserializers::SharedDeserializeMap::new();
             let back: FlatVariant = archived.deserialize(&mut deserializer).unwrap();
-            prop_assert_eq!(back, a2);
-        }
-
-        #[test]
-        fn index_matches(a in variant(), key in ".{0,12}") {
-            let a2 = FlatVariant::from(&a);
-            let old = a.index_string(&key);
-            let new = a2.index_string(&key);
-            prop_assert_eq!(&Variant::from(&new), &old);
+            prop_assert_eq!(back, a);
         }
     }
 
@@ -2070,799 +1980,50 @@ mod tests {
         assert_eq!(archived.as_bytes(), document.as_bytes());
     }
 
-    /// The MAP cast must treat a JSON null member exactly like the enum
-    /// path, where `Option<Variant>::try_from` always wraps in `Some`
+    /// The MAP cast keeps a JSON null member as a variant-null value
     /// (MapTests#mapValuesVariant regression).
     #[test]
     fn map_cast_null_member() {
-        let json = r#"{"a":"1","d":null}"#;
-        let v1: Variant = serde_json::from_str(json).unwrap();
-        let v2: FlatVariant = serde_json::from_str(json).unwrap();
-        let m1 = crate::casts::cast_to_mapN_VN::<SqlString, Option<Variant>>(Some(v1))
-            .unwrap()
-            .unwrap();
-        let m2 = crate::flat_variant::casts::cast_to_mapN_FVN::<SqlString, Option<FlatVariant>>(
-            Some(v2),
-        )
-        .unwrap()
-        .unwrap();
-        for key in ["a", "d"] {
-            let e1 = m1.get(&SqlString::from_ref(key)).expect("key present");
-            let e2 = m2.get(&SqlString::from_ref(key)).expect("key present");
-            assert_eq!(
-                e1.as_ref().map(FlatVariant::from),
-                e2.clone(),
-                "MAP element for {key} diverges from the enum path"
-            );
-        }
-    }
-
-    /// Compares one nullable-result from-variant cast pair on one value:
-    /// same Ok/Err status and equal values (error text may differ).
-    fn check_from<T: PartialEq + std::fmt::Debug>(
-        a: &Variant,
-        a2: &FlatVariant,
-        enum_cast: impl Fn(Variant) -> crate::error::SqlResult<Option<T>>,
-        flat_cast: impl Fn(FlatVariant) -> crate::error::SqlResult<Option<T>>,
-        what: &str,
-    ) {
-        assert_eq!(
-            enum_cast(a.clone()).map_err(|_| ()),
-            flat_cast(a2.clone()).map_err(|_| ()),
-            "{what} cast diverges for {a:?}"
-        );
-    }
-
-    /// Every from-variant cast in the native grid must agree with the enum
-    /// grid, over the full range of encoded values.
-    #[test]
-    fn casts_match_enum_grid() {
-        use crate::casts as c1;
-        use crate::flat_variant::casts as c2;
-        use crate::flat_variant::functions as f2;
-        use proptest::strategy::ValueTree;
-
-        /// Interval unit names share one implementation per underlying type;
-        /// still call every generated name once.
-        macro_rules! check_interval_units {
-            ($a:expr, $a2:expr, $($name:ident),* $(,)?) => {::paste::paste! {$(
-                check_from($a, $a2,
-                    c1::[<cast_to_ $name N_V>], c2::[<cast_to_ $name N_FV>],
-                    stringify!($name));
-            )*}};
-        }
-
-        let mut runner = proptest::test_runner::TestRunner::deterministic();
-        let strategy = variant();
-        for _ in 0..500 {
-            let a = strategy.new_tree(&mut runner).expect("strategy").current();
-            let a2 = FlatVariant::from(&a);
-
-            check_from(&a, &a2, c1::cast_to_bN_V, c2::cast_to_bN_FV, "bool");
-            check_from(&a, &a2, c1::cast_to_i8N_V, c2::cast_to_i8N_FV, "i8");
-            check_from(&a, &a2, c1::cast_to_i16N_V, c2::cast_to_i16N_FV, "i16");
-            check_from(&a, &a2, c1::cast_to_i32N_V, c2::cast_to_i32N_FV, "i32");
-            check_from(&a, &a2, c1::cast_to_i64N_V, c2::cast_to_i64N_FV, "i64");
-            check_from(&a, &a2, c1::cast_to_u8N_V, c2::cast_to_u8N_FV, "u8");
-            check_from(&a, &a2, c1::cast_to_u16N_V, c2::cast_to_u16N_FV, "u16");
-            check_from(&a, &a2, c1::cast_to_u32N_V, c2::cast_to_u32N_FV, "u32");
-            check_from(&a, &a2, c1::cast_to_u64N_V, c2::cast_to_u64N_FV, "u64");
-            check_from(&a, &a2, c1::cast_to_fN_V, c2::cast_to_fN_FV, "real");
-            check_from(&a, &a2, c1::cast_to_dN_V, c2::cast_to_dN_FV, "double");
-            check_from(
-                &a,
-                &a2,
-                |v| c1::cast_to_sN_V(v, -1, false),
-                |v| c2::cast_to_sN_FV(v, -1, false),
-                "varchar",
-            );
-            check_from(
-                &a,
-                &a2,
-                |v| c1::cast_to_sN_V(v, 3, true),
-                |v| c2::cast_to_sN_FV(v, 3, true),
-                "char(3)",
-            );
-            check_from(
-                &a,
-                &a2,
-                |v| c1::cast_to_bytesN_V(v, -1, false),
-                |v| c2::cast_to_bytesN_FV(v, -1, false),
-                "binary",
-            );
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_SqlDecimalN_V::<10, 2>,
-                c2::cast_to_SqlDecimalN_FV::<10, 2>,
-                "decimal(10,2)",
-            );
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_SqlDecimalN_V::<38, 10>,
-                c2::cast_to_SqlDecimalN_FV::<38, 10>,
-                "decimal(38,10)",
-            );
-            check_from(&a, &a2, c1::cast_to_DateN_V, c2::cast_to_DateN_FV, "date");
-            check_from(&a, &a2, c1::cast_to_TimeN_V, c2::cast_to_TimeN_FV, "time");
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_TimestampN_V,
-                c2::cast_to_TimestampN_FV,
-                "timestamp",
-            );
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_TimestampTzN_V,
-                c2::cast_to_TimestampTzN_FV,
-                "timestamptz",
-            );
-            check_from(&a, &a2, c1::cast_to_UuidN_V, c2::cast_to_UuidN_FV, "uuid");
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_geopointN_V,
-                c2::cast_to_geopointN_FV,
-                "geopoint",
-            );
-            check_interval_units!(
-                &a,
-                &a2,
-                ShortInterval_DAYS,
-                ShortInterval_HOURS,
-                ShortInterval_DAYS_TO_HOURS,
-                ShortInterval_MINUTES,
-                ShortInterval_DAYS_TO_MINUTES,
-                ShortInterval_HOURS_TO_MINUTES,
-                ShortInterval_SECONDS,
-                ShortInterval_DAYS_TO_SECONDS,
-                ShortInterval_HOURS_TO_SECONDS,
-                ShortInterval_MINUTES_TO_SECONDS,
-                LongInterval_YEARS_TO_MONTHS,
-                LongInterval_MONTHS,
-                LongInterval_YEARS,
-            );
-
-            // Containers over every decodable element type.
-            macro_rules! check_vec_elem {
-                ($($t:ty),* $(,)?) => {$(
-                    check_from(&a, &a2,
-                        c1::cast_to_vecN_V::<$t>, c2::cast_to_vecN_FV::<$t>,
-                        concat!("array<", stringify!($t), ">"));
-                )*};
-            }
-            check_vec_elem!(
-                bool,
-                i8,
-                i16,
-                i32,
-                u8,
-                u16,
-                u32,
-                u64,
-                F32,
-                F64,
-                Date,
-                Time,
-                Timestamp,
-                TimestampTz,
-                ShortInterval,
-                LongInterval,
-                Uuid,
-                ByteArray,
-                crate::GeoPoint,
-                crate::SqlDecimal<10, 2>,
-            );
-
-            // Containers with concrete element types, nullable and not.
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_vecN_V::<i64>,
-                c2::cast_to_vecN_FV::<i64>,
-                "bigint array",
-            );
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_vecN_V::<Option<i64>>,
-                c2::cast_to_vecN_FV::<Option<i64>>,
-                "nullable bigint array",
-            );
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_mapN_V::<SqlString, i64>,
-                c2::cast_to_mapN_FV::<SqlString, i64>,
-                "map<varchar,bigint>",
-            );
-            check_from(
-                &a,
-                &a2,
-                c1::cast_to_mapN_V::<SqlString, Option<i64>>,
-                c2::cast_to_mapN_FV::<SqlString, Option<i64>>,
-                "map<varchar,bigint null>",
-            );
-
-            // Containers with VARIANT elements; compare via the bridge.
-            assert_eq!(
-                c1::cast_to_vecN_V::<Variant>(a.clone())
-                    .map(|o| o.map(|arr| arr.iter().map(FlatVariant::from).collect::<Vec<_>>()))
-                    .map_err(|_| ()),
-                c2::cast_to_vecN_FV::<FlatVariant>(a2.clone())
-                    .map(|o| o.map(|arr| arr.to_vec()))
-                    .map_err(|_| ()),
-                "variant array cast diverges for {a:?}"
-            );
-
-            // Non-null container forms error on mismatched input.
-            assert_eq!(
-                c1::cast_to_vec_V::<i64>(a.clone()).map_err(|_| ()),
-                c2::cast_to_vec_FV::<i64>(a2.clone()).map_err(|_| ()),
-                "non-null array cast diverges for {a:?}"
-            );
-            assert_eq!(
-                c1::cast_to_map_V::<SqlString, i64>(a.clone()).map_err(|_| ()),
-                c2::cast_to_map_FV::<SqlString, i64>(a2.clone()).map_err(|_| ()),
-                "non-null map cast diverges for {a:?}"
-            );
-
-            // VARIANT-to-VARIANT, TYPEOF, TO_JSON, and typed indexing.
-            assert_eq!(
-                FlatVariant::from(&c1::cast_to_V_VN(Some(a.clone())).unwrap()),
-                c2::cast_to_FV_FVN(Some(a2.clone())).unwrap(),
-                "variant unwrap diverges for {a:?}"
-            );
-            assert_eq!(
-                crate::variant::typeof_(a.clone()),
-                f2::typeof_fv_(a2.clone()),
-                "typeof diverges for {a:?}"
-            );
-            assert_eq!(
-                crate::string::to_json_V(a.clone()),
-                f2::to_json_FV(a2.clone()),
-                "to_json diverges for {a:?}"
-            );
-            for idx in [-1i32, 0, 1, 2] {
-                assert_eq!(
-                    crate::variant::indexV__(&a, idx).map(|v| FlatVariant::from(&v)),
-                    f2::indexFV__(&a2, idx),
-                    "index {idx} diverges for {a:?}"
-                );
-            }
-            assert_eq!(
-                crate::variant::indexV__(&a, SqlString::from_ref("a"))
-                    .map(|v| FlatVariant::from(&v)),
-                f2::indexFV__(&a2, SqlString::from_ref("a")),
-                "string index diverges for {a:?}"
-            );
-        }
-
-        // Null propagation through the N-input forms.
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_VN(None).unwrap()),
-            c2::cast_to_FV_FVN(None).unwrap(),
-        );
-        assert_eq!(c2::cast_to_i64N_FVN(None).unwrap(), None);
-        assert_eq!(
-            c2::cast_to_sN_FVN(None, -1, false).unwrap(),
-            c1::cast_to_sN_VN(None, -1, false).unwrap()
-        );
-    }
-
-    /// Every to-variant cast in the native grid produces the same document
-    /// the enum grid produces, for all four nullability shapes.
-    #[test]
-    fn to_variant_casts_match_enum_grid() {
-        use crate::casts as c1;
-        use crate::flat_variant::casts as c2;
-        use crate::flat_variant::functions as f2;
-
-        macro_rules! check_to_variant {
-            ($name:ident, $v:expr) => {{
-                ::paste::paste! {
-                    let v = $v;
-                    assert_eq!(
-                        FlatVariant::from(&c1::[<cast_to_V_ $name>](v.clone()).unwrap()),
-                        c2::[<cast_to_FV_ $name>](v.clone()).unwrap(),
-                        concat!(stringify!($name), ": V form diverges")
-                    );
-                    assert_eq!(
-                        FlatVariant::from(&c1::[<cast_to_VN_ $name>](v.clone()).unwrap().unwrap()),
-                        c2::[<cast_to_FVN_ $name>](v.clone()).unwrap().unwrap(),
-                        concat!(stringify!($name), ": VN form diverges")
-                    );
-                    assert_eq!(
-                        FlatVariant::from(&c1::[<cast_to_V_ $name N>](Some(v.clone())).unwrap()),
-                        c2::[<cast_to_FV_ $name N>](Some(v.clone())).unwrap(),
-                        concat!(stringify!($name), ": V/Some form diverges")
-                    );
-                    assert_eq!(
-                        FlatVariant::from(&c1::[<cast_to_V_ $name N>](None).unwrap()),
-                        c2::[<cast_to_FV_ $name N>](None).unwrap(),
-                        concat!(stringify!($name), ": V/None form diverges")
-                    );
-                    assert_eq!(
-                        FlatVariant::from(&c1::[<cast_to_VN_ $name N>](Some(v.clone())).unwrap().unwrap()),
-                        c2::[<cast_to_FVN_ $name N>](Some(v)).unwrap().unwrap(),
-                        concat!(stringify!($name), ": VN/Some form diverges")
-                    );
-                }
-            }};
-        }
-
-        check_to_variant!(b, true);
-        check_to_variant!(i8, -5i8);
-        check_to_variant!(i16, -300i16);
-        check_to_variant!(i32, 123_456i32);
-        check_to_variant!(i64, -9_000_000_000i64);
-        check_to_variant!(u8, 200u8);
-        check_to_variant!(u16, 60_000u16);
-        check_to_variant!(u32, 4_000_000_000u32);
-        check_to_variant!(u64, 18_000_000_000_000_000_000u64);
-        check_to_variant!(f, F32::new(1.5));
-        check_to_variant!(d, F64::new(-2.25));
-        check_to_variant!(s, SqlString::from_ref("hello"));
-        check_to_variant!(bytes, ByteArray::new(&[1u8, 2, 3]));
-        check_to_variant!(Date, Date::from_days(19_000));
-        check_to_variant!(Time, Time::from_nanoseconds(43_200_000_000_000));
-        check_to_variant!(
-            Timestamp,
-            Timestamp::from_microseconds(1_700_000_000_000_000)
-        );
-        check_to_variant!(
-            TimestampTz,
-            TimestampTz::from_microseconds(1_700_000_000_000_000)
-        );
-        check_to_variant!(Uuid, Uuid::from_bytes([9; 16]));
-        check_to_variant!(geopoint, crate::GeoPoint::new(1.0, -2.0));
-        let short = ShortInterval::from_microseconds(90_061_000_000);
-        check_to_variant!(ShortInterval_DAYS, short);
-        check_to_variant!(ShortInterval_HOURS, short);
-        check_to_variant!(ShortInterval_DAYS_TO_HOURS, short);
-        check_to_variant!(ShortInterval_MINUTES, short);
-        check_to_variant!(ShortInterval_DAYS_TO_MINUTES, short);
-        check_to_variant!(ShortInterval_HOURS_TO_MINUTES, short);
-        check_to_variant!(ShortInterval_SECONDS, short);
-        check_to_variant!(ShortInterval_DAYS_TO_SECONDS, short);
-        check_to_variant!(ShortInterval_HOURS_TO_SECONDS, short);
-        check_to_variant!(ShortInterval_MINUTES_TO_SECONDS, short);
-        let long = LongInterval::from_months(25);
-        check_to_variant!(LongInterval_YEARS_TO_MONTHS, long);
-        check_to_variant!(LongInterval_MONTHS, long);
-        check_to_variant!(LongInterval_YEARS, long);
-
-        let dec = crate::SqlDecimal::<10, 2>::try_from(DynamicDecimal::new(12_345, 2)).unwrap();
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_SqlDecimal::<10, 2>(dec).unwrap()),
-            c2::cast_to_FV_SqlDecimal::<10, 2>(dec).unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_SqlDecimalN::<10, 2>(Some(dec)).unwrap()),
-            c2::cast_to_FV_SqlDecimalN::<10, 2>(Some(dec)).unwrap(),
-        );
-
-        let arr: crate::Array<i32> = vec![1, 2, 3].into();
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_vec(arr.clone()).unwrap()),
-            c2::cast_to_FV_vec(arr.clone()).unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_VN_vec(arr.clone()).unwrap().unwrap()),
-            c2::cast_to_FVN_vec(arr.clone()).unwrap().unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_vecN(Some(arr.clone())).unwrap()),
-            c2::cast_to_FV_vecN(Some(arr.clone())).unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_vecN::<i32>(None).unwrap()),
-            c2::cast_to_FV_vecN::<i32>(None).unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_VN_vecN(Some(arr.clone())).unwrap().unwrap()),
-            c2::cast_to_FVN_vecN(Some(arr)).unwrap().unwrap(),
-        );
-        let opt_arr: crate::Array<Option<i32>> = vec![Some(1), None].into();
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_vec(opt_arr.clone()).unwrap()),
-            c2::cast_to_FV_vec(opt_arr).unwrap(),
-        );
-        // VARIANT elements encode through EncodeFV for FlatVariant itself.
-        let var_arr: crate::Array<Variant> = vec![Variant::BigInt(1), Variant::VariantNull].into();
-        let var_arr2: crate::Array<FlatVariant> = var_arr
-            .iter()
-            .map(FlatVariant::from)
-            .collect::<Vec<_>>()
-            .into();
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_vec(var_arr).unwrap()),
-            c2::cast_to_FV_vec(var_arr2).unwrap(),
-        );
-
-        let map: crate::Map<SqlString, i32> =
-            BTreeMap::from([(SqlString::from_ref("a"), 1), (SqlString::from_ref("b"), 2)]).into();
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_map(map.clone()).unwrap()),
-            c2::cast_to_FV_map(map.clone()).unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_VN_map(map.clone()).unwrap().unwrap()),
-            c2::cast_to_FVN_map(map.clone()).unwrap().unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_mapN(Some(map.clone())).unwrap()),
-            c2::cast_to_FV_mapN(Some(map.clone())).unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_V_mapN::<SqlString, i32>(None).unwrap()),
-            c2::cast_to_FV_mapN::<SqlString, i32>(None).unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_VN_mapN(Some(map.clone())).unwrap().unwrap()),
-            c2::cast_to_FVN_mapN(Some(map)).unwrap().unwrap(),
-        );
-
-        assert_eq!(
-            FlatVariant::from(&crate::variant::variantnull()),
-            f2::variantnull_fv(),
-        );
-    }
-
-    /// The Option-input (`*_FVN`) wrappers, the non-null string/binary and
-    /// container forms, the index/typeof/json helper grid, the literal
-    /// `From` constructors, and the metadata boundary helpers all agree
-    /// with their enum counterparts.
-    #[test]
-    fn remaining_grid_matches_enum() {
-        use crate::casts as c1;
-        use crate::flat_variant::casts as c2;
-        use crate::flat_variant::functions as f2;
-
-        macro_rules! check_optional_from {
-            ($a:expr, $a2:expr, $($name:ident),* $(,)?) => {::paste::paste! {$(
-                assert_eq!(c2::[<cast_to_ $name N_FVN>](None).unwrap(), None);
-                assert_eq!(
-                    c1::[<cast_to_ $name N_VN>](Some($a.clone())).map_err(|_| ()),
-                    c2::[<cast_to_ $name N_FVN>](Some($a2.clone())).map_err(|_| ()),
-                    concat!(stringify!($name), " optional cast diverges for {:?}"), $a
-                );
-            )*}};
-        }
-
-        for a in [
-            Variant::BigInt(7),
-            Variant::String(SqlString::from_ref("2020-01-01")),
-            Variant::VariantNull,
-            Variant::Boolean(true),
-        ] {
-            let a2 = FlatVariant::from(&a);
-            check_optional_from!(
-                &a,
-                &a2,
-                b,
-                i8,
-                i16,
-                i32,
-                i64,
-                u8,
-                u16,
-                u32,
-                u64,
-                f,
-                d,
-                Date,
-                Time,
-                Timestamp,
-                TimestampTz,
-                Uuid,
-                geopoint,
-                ShortInterval_DAYS,
-                ShortInterval_HOURS,
-                ShortInterval_DAYS_TO_HOURS,
-                ShortInterval_MINUTES,
-                ShortInterval_DAYS_TO_MINUTES,
-                ShortInterval_HOURS_TO_MINUTES,
-                ShortInterval_SECONDS,
-                ShortInterval_DAYS_TO_SECONDS,
-                ShortInterval_HOURS_TO_SECONDS,
-                ShortInterval_MINUTES_TO_SECONDS,
-                LongInterval_YEARS_TO_MONTHS,
-                LongInterval_MONTHS,
-                LongInterval_YEARS,
-            );
-            assert_eq!(
-                c1::cast_to_SqlDecimalN_VN::<10, 2>(Some(a.clone())).map_err(|_| ()),
-                c2::cast_to_SqlDecimalN_FVN::<10, 2>(Some(a2.clone())).map_err(|_| ()),
-            );
-            assert_eq!(
-                c1::cast_to_sN_VN(Some(a.clone()), -1, false).map_err(|_| ()),
-                c2::cast_to_sN_FVN(Some(a2.clone()), -1, false).map_err(|_| ()),
-            );
-            assert_eq!(
-                c1::cast_to_bytesN_VN(Some(a.clone()), -1, false).map_err(|_| ()),
-                c2::cast_to_bytesN_FVN(Some(a2.clone()), -1, false).map_err(|_| ()),
-            );
-            assert_eq!(
-                c1::cast_to_vecN_VN::<i64>(Some(a.clone())).map_err(|_| ()),
-                c2::cast_to_vecN_FVN::<i64>(Some(a2.clone())).map_err(|_| ()),
-            );
-            assert_eq!(
-                c1::cast_to_mapN_VN::<SqlString, i64>(Some(a.clone())).map_err(|_| ()),
-                c2::cast_to_mapN_FVN::<SqlString, i64>(Some(a2.clone())).map_err(|_| ()),
-            );
-        }
-        assert_eq!(c2::cast_to_SqlDecimalN_FVN::<10, 2>(None).unwrap(), None);
-        assert_eq!(c2::cast_to_vecN_FVN::<i64>(None).unwrap(), None);
-        assert_eq!(c2::cast_to_mapN_FVN::<SqlString, i64>(None).unwrap(), None);
-        assert_eq!(c2::cast_to_bytesN_FVN(None, -1, false).unwrap(), None);
-
-        // Non-null result forms on inputs they accept.
-        let s = Variant::String(SqlString::from_ref("abc"));
-        let s2 = FlatVariant::from(&s);
-        assert_eq!(
-            c1::cast_to_s_V(s.clone(), -1, false).unwrap(),
-            c2::cast_to_s_FV(s2.clone(), -1, false).unwrap(),
-        );
-        assert_eq!(
-            c1::cast_to_s_VN(Some(s.clone()), -1, false).unwrap(),
-            c2::cast_to_s_FVN(Some(s2.clone()), -1, false).unwrap(),
-        );
-        let bin = Variant::Binary(ByteArray::new(&[1, 2]));
-        let bin2 = FlatVariant::from(&bin);
-        assert_eq!(
-            c1::cast_to_bytes_V(bin.clone(), -1, false).unwrap(),
-            c2::cast_to_bytes_FV(bin2.clone(), -1, false).unwrap(),
-        );
-        assert_eq!(
-            c1::cast_to_bytes_VN(Some(bin.clone()), -1, false).unwrap(),
-            c2::cast_to_bytes_FVN(Some(bin2.clone()), -1, false).unwrap(),
-        );
-        let arr = Variant::Array(vec![Variant::BigInt(1), Variant::BigInt(2)].into());
-        let arr2 = FlatVariant::from(&arr);
-        assert_eq!(
-            c1::cast_to_vec_VN::<i64>(Some(arr.clone())).unwrap(),
-            c2::cast_to_vec_FVN::<i64>(Some(arr2.clone())).unwrap(),
-        );
-        assert_eq!(c2::cast_to_vec_FVN::<i64>(None).unwrap(), None);
-        let map = Variant::Map(
-            BTreeMap::from([(
-                Variant::String(SqlString::from_ref("k")),
-                Variant::BigInt(3),
-            )])
-            .into(),
-        );
-        let map2 = FlatVariant::from(&map);
-        assert_eq!(
-            c1::cast_to_map_VN::<SqlString, i64>(Some(map.clone())).unwrap(),
-            c2::cast_to_map_FVN::<SqlString, i64>(Some(map2.clone())).unwrap(),
-        );
-        assert_eq!(c2::cast_to_map_FVN::<SqlString, i64>(None).unwrap(), None);
-
-        // To-variant decimal VN forms.
-        let dec = crate::SqlDecimal::<10, 2>::try_from(DynamicDecimal::new(777, 1)).unwrap();
-        assert_eq!(
-            FlatVariant::from(&c1::cast_to_VN_SqlDecimal::<10, 2>(dec).unwrap().unwrap()),
-            c2::cast_to_FVN_SqlDecimal::<10, 2>(dec).unwrap().unwrap(),
-        );
-        assert_eq!(
-            FlatVariant::from(
-                &c1::cast_to_VN_SqlDecimalN::<10, 2>(Some(dec))
-                    .unwrap()
-                    .unwrap()
-            ),
-            c2::cast_to_FVN_SqlDecimalN::<10, 2>(Some(dec))
+        let v: FlatVariant = serde_json::from_str(r#"{"a":"1","d":null}"#).unwrap();
+        let m =
+            crate::flat_variant::casts::cast_to_mapN_FVN::<SqlString, Option<FlatVariant>>(Some(v))
                 .unwrap()
-                .unwrap(),
-        );
-
-        // Index forms over an array and a map, all nullability shapes.
-        let expected = crate::variant::indexV_N(&arr, Some(1i32)).map(|v| FlatVariant::from(&v));
-        assert_eq!(expected, f2::indexFV_N(&arr2, Some(1i32)));
-        assert_eq!(f2::indexFV_N::<i32>(&arr2, None), None);
+                .unwrap();
         assert_eq!(
-            crate::variant::indexVN_(&Some(map.clone()), SqlString::from_ref("k"))
-                .map(|v| FlatVariant::from(&v)),
-            f2::indexFVN_(&Some(map2.clone()), SqlString::from_ref("k")),
-        );
-        assert_eq!(f2::indexFVN_(&None, SqlString::from_ref("k")), None);
-        assert_eq!(
-            crate::variant::indexVNN(&Some(map.clone()), Some(SqlString::from_ref("k")))
-                .map(|v| FlatVariant::from(&v)),
-            f2::indexFVNN(&Some(map2.clone()), Some(SqlString::from_ref("k"))),
-        );
-        assert_eq!(f2::indexFVNN::<i32>(&None, None), None);
-
-        // TYPEOF, PARSE_JSON, TO_JSON helper forms.
-        assert_eq!(
-            crate::variant::typeofN(Some(map.clone())),
-            f2::typeof_fvN(Some(map2.clone()))
-        );
-        assert_eq!(crate::variant::typeofN(None), f2::typeof_fvN(None));
-        assert_eq!(
-            crate::string::parse_json_sN(Some(SqlString::from_ref("[1]")))
-                .map(|v| FlatVariant::from(&v)),
-            f2::parse_json_fv_sN(Some(SqlString::from_ref("[1]"))),
-        );
-        assert_eq!(f2::parse_json_fv_sN(None), None);
-        assert_eq!(f2::parse_json_fv_nullN(None), None);
-        assert_eq!(
-            crate::string::to_json_VN(Some(map.clone())),
-            f2::to_json_FVN(Some(map2.clone()))
-        );
-        assert_eq!(f2::to_json_FVN(None), None);
-
-        // Literal From constructors match encoding through the enum.
-        macro_rules! check_literal_from {
-            ($($v:expr),* $(,)?) => {$(
-                let value = $v;
-                assert_eq!(
-                    FlatVariant::from(value.clone()),
-                    FlatVariant::from(&Variant::from(value.clone())),
-                    "literal From diverges for {:?}", Variant::from(value.clone())
-                );
-                assert_eq!(
-                    FlatVariant::from(Some(value.clone())),
-                    FlatVariant::from(&Variant::from(Some(value))),
-                );
-            )*};
-        }
-        check_literal_from!(
-            true,
-            -5i8,
-            -300i16,
-            123_456i32,
-            -9_000_000_000i64,
-            200u8,
-            60_000u16,
-            4_000_000_000u32,
-            18_000_000_000_000_000_000u64,
-            F32::new(1.5),
-            F64::new(-2.25),
-            SqlString::from_ref("lit"),
-            Date::from_days(19_000),
-            Time::from_nanoseconds(1_000_000_000),
-            Timestamp::from_microseconds(1_700_000_000_000_000),
-            TimestampTz::from_microseconds(1_700_000_000_000_000),
-            ShortInterval::from_microseconds(90_061_000_000),
-            LongInterval::from_months(25),
-            crate::GeoPoint::new(1.0, -2.0),
-            ByteArray::new(&[4u8, 5]),
-            Uuid::from_bytes([3; 16]),
-            dec,
-        );
-        let native_arr: crate::Array<i32> = vec![1, 2].into();
-        assert_eq!(
-            FlatVariant::from(native_arr.clone()),
-            FlatVariant::from(&<Variant as From<crate::Array<i32>>>::from(
-                native_arr.clone()
-            )),
+            m.get(&SqlString::from_ref("a")),
+            Some(&Some(FlatVariant::from(SqlString::from_ref("1"))))
         );
         assert_eq!(
-            FlatVariant::from(Some(native_arr.clone())),
-            FlatVariant::from(&<Variant as From<Option<crate::Array<i32>>>>::from(Some(
-                native_arr
-            ))),
-        );
-        let native_map: crate::Map<SqlString, i32> =
-            BTreeMap::from([(SqlString::from_ref("m"), 9)]).into();
-        assert_eq!(
-            FlatVariant::from(native_map.clone()),
-            FlatVariant::from(&<Variant as From<crate::Map<SqlString, i32>>>::from(
-                native_map.clone()
-            )),
-        );
-        assert_eq!(
-            FlatVariant::from(Some(native_map.clone())),
-            FlatVariant::from(
-                &<Variant as From<Option<crate::Map<SqlString, i32>>>>::from(Some(native_map))
-            ),
-        );
-
-        // SqlDecimal as a container element.
-        let dec_arr = Variant::Array(vec![Variant::SqlDecimal((123, 2))].into());
-        let dec_arr2 = FlatVariant::from(&dec_arr);
-        assert_eq!(
-            c1::cast_to_vecN_V::<crate::SqlDecimal<10, 2>>(dec_arr).map_err(|_| ()),
-            c2::cast_to_vecN_FV::<crate::SqlDecimal<10, 2>>(dec_arr2).map_err(|_| ()),
+            m.get(&SqlString::from_ref("d")),
+            Some(&Some(FlatVariant::variant_null()))
         );
     }
 
-    /// Float payloads with distinct bit patterns compare and hash like the
-    /// enum: negative zero equals zero, NaN equals NaN.
+    /// Negative zero equals zero, and NaNs with different payloads are equal.
     #[test]
-    fn float_edge_semantics_match_enum() {
+    fn float_edge_semantics() {
         let cases = [
             (
-                Variant::Double(F64::new(0.0)),
-                Variant::Double(F64::new(-0.0)),
+                FlatVariant::from(F64::new(0.0)),
+                FlatVariant::from(F64::new(-0.0)),
             ),
             (
-                Variant::Double(F64::new(f64::NAN)),
-                Variant::Double(F64::new(f64::from_bits(0x7ff8_0000_0000_0001))),
+                FlatVariant::from(F64::new(f64::NAN)),
+                FlatVariant::from(F64::new(f64::from_bits(0x7ff8_0000_0000_0001))),
             ),
-            (Variant::Real(F32::new(0.0)), Variant::Real(F32::new(-0.0))),
             (
-                Variant::Real(F32::new(f32::NAN)),
-                Variant::Real(F32::new(f32::from_bits(0x7fc0_0001))),
+                FlatVariant::from(F32::new(0.0)),
+                FlatVariant::from(F32::new(-0.0)),
+            ),
+            (
+                FlatVariant::from(F32::new(f32::NAN)),
+                FlatVariant::from(F32::new(f32::from_bits(0x7fc0_0001))),
             ),
         ];
         for (a, b) in cases {
-            let (a2, b2) = (FlatVariant::from(&a), FlatVariant::from(&b));
-            assert_eq!(a == b, a2 == b2, "eq diverges for {a:?} vs {b:?}");
-            assert_eq!(a.cmp(&b), a2.cmp(&b2), "ord diverges for {a:?} vs {b:?}");
-            if a2 == b2 {
-                assert_eq!(hash_of(&a2), hash_of(&b2), "hash diverges for {a:?}");
-            }
-        }
-    }
-
-    /// Deserializing through serde_json::Value (which emits plain
-    /// f64/u64/i64 numbers instead of serde_json's private decimal
-    /// representation) matches the enum, covering the visitor paths that
-    /// non-JSON deserializers take.
-    #[test]
-    fn value_deserializer_matches_enum() {
-        let cases = [
-            serde_json::json!(1.5),
-            serde_json::json!(-7),
-            serde_json::json!(18446744073709551615u64),
-            serde_json::json!(null),
-            serde_json::json!({"a": [1.25, "s", null], "b": true}),
-        ];
-        for case in cases {
-            let v1: Variant = serde_json::from_value(case.clone()).unwrap();
-            let v2: FlatVariant = serde_json::from_value(case.clone()).unwrap();
-            assert_eq!(
-                FlatVariant::from(&v1),
-                v2,
-                "value parse diverges for {case}"
-            );
-        }
-    }
-
-    /// PARSE_JSON and TRY_PARSE_JSON agree with the enum on valid input;
-    /// TRY_PARSE_JSON returns SQL NULL on invalid input in both grids.
-    #[test]
-    fn parse_json_matches_enum() {
-        use crate::flat_variant::functions as f2;
-
-        let valid = [
-            r#"null"#,
-            r#"true"#,
-            r#"-5"#,
-            r#"18446744073709551616"#,
-            r#"0.1"#,
-            r#""hello""#,
-            r#"[1, "two", null, {"a": false}]"#,
-            r#"{"b": 1, "a": [2.5]}"#,
-            r#"{"$serde_json::private::Number": "1"}"#,
-            r#"{"$serde_json::private::Number": "1", "x": 2}"#,
-            r#"{"$serde_json::private::Number": {"a": 184467440737095516150}}"#,
-        ];
-        for case in valid {
-            let v1 = crate::string::parse_json_s(SqlString::from_ref(case));
-            let v2 = f2::parse_json_fv_s(SqlString::from_ref(case));
-            assert_eq!(
-                FlatVariant::from(&v1),
-                v2,
-                "parse_json diverges for {case:?}"
-            );
-            let t1 = crate::string::try_parse_json_s(SqlString::from_ref(case));
-            let t2 = f2::try_parse_json_fv_s(SqlString::from_ref(case));
-            assert_eq!(t1.as_ref().map(FlatVariant::from), t2);
-            assert_eq!(t2, Some(v2), "try_parse_json diverges for {case:?}");
-        }
-        let invalid = ["", "{", "nul", "[1,", "\"unterminated", "not json at all"];
-        for case in invalid {
-            assert_eq!(
-                crate::string::try_parse_json_s(SqlString::from_ref(case)),
-                None
-            );
-            assert_eq!(f2::try_parse_json_fv_s(SqlString::from_ref(case)), None);
+            assert_eq!(a, b);
+            assert_eq!(a.cmp(&b), Ordering::Equal);
+            assert_eq!(hash_of(&a), hash_of(&b), "hash differs for {a:?}");
         }
     }
 
@@ -2874,298 +2035,18 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "PARSE_JSON: invalid JSON 'nul'")]
-    fn parse_json_enum_fails_on_invalid_input() {
-        crate::string::parse_json_s(SqlString::from_ref("nul"));
-    }
-
-    /// Both types render identical JSON under every serde config whose
-    /// variant format is `Json`, including flavors with non-default scalar
-    /// sub-formats (Postgres: decimals as strings, binary as PgHex).
-    #[test]
-    fn serialize_context_matches_enum() {
-        use feldera_types::format::json::JsonFlavor;
-        use feldera_types::serde_with_context::SerializationContext;
-
-        let value = Variant::Map(
-            [
-                (
-                    Variant::String(SqlString::from_ref("dec")),
-                    Variant::SqlDecimal((12345, 2)),
-                ),
-                (
-                    Variant::String(SqlString::from_ref("bin")),
-                    Variant::Binary(ByteArray::new(&[1, 2, 0xab])),
-                ),
-                (
-                    Variant::String(SqlString::from_ref("ts")),
-                    Variant::Timestamp(Timestamp::from_microseconds(1_700_000_000_000_000)),
-                ),
-                (
-                    Variant::String(SqlString::from_ref("id")),
-                    Variant::Uuid(Uuid::from_bytes([7; 16])),
-                ),
-                (
-                    Variant::String(SqlString::from_ref("arr")),
-                    Variant::Array(
-                        vec![Variant::SqlDecimal((5, 1)), Variant::Real(1.5_f32.into())].into(),
-                    ),
-                ),
-            ]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-            .into(),
-        );
-        let value2 = FlatVariant::from(&value);
-        for flavor in [JsonFlavor::Default, JsonFlavor::Postgres] {
-            let config = SqlSerdeConfig::from(flavor.clone());
-            let enum_json = serde_json::to_string(&SerializationContext::new(&config, &value))
-                .expect("enum serializes");
-            let flat_json = serde_json::to_string(&SerializationContext::new(&config, &value2))
-                .expect("flat serializes");
-            assert_eq!(enum_json, flat_json, "output diverges under {flavor:?}");
-        }
-    }
-
-    /// Real JSON parses identically through both types and emits identical
-    /// output text; both store map keys sorted, so unsorted and duplicate
-    /// input keys normalize the same way.
-    #[test]
-    fn json_differential() {
-        let cases = [
-            r#"null"#,
-            r#"true"#,
-            r#"0"#,
-            r#"-5"#,
-            r#"5"#,
-            r#"18446744073709551616"#,
-            r#"5.0"#,
-            r#"0.1"#,
-            r#"123E-5"#,
-            r#""hello""#,
-            r#"[]"#,
-            r#"[1, "two", null, [3.5], {"a": false}]"#,
-            r#"{}"#,
-            r#"{"b": 1, "a": 2, "b": 3}"#,
-            r#"{"nested": {"x": [1, 2, {"deep": "value"}]}}"#,
-        ];
-        for case in cases {
-            let v1: Variant = serde_json::from_str(case).unwrap();
-            let v2: FlatVariant = serde_json::from_str(case).unwrap();
-            assert_eq!(FlatVariant::from(&v1), v2, "parse mismatch for {case}");
-            assert_eq!(
-                v1.to_json_string().unwrap(),
-                v2.to_json_string().unwrap(),
-                "output mismatch for {case}"
-            );
-        }
-    }
-
-    // Differential tests for the native JSON_*/VARIANT_* functions.
-
-    fn filter_predicate(label: &Option<Variant>, v: &Option<Variant>) -> Option<bool> {
-        if matches!(v, Some(Variant::Boolean(_))) {
-            return None;
-        }
-        // Result depends on both labels and values in v.
-        Some(
-            matches!(label, Some(Variant::String(s)) if hash_of(&s.str()) % 2 == 0)
-                || matches!(v, Some(Variant::String(_) | Variant::Map(_))),
-        )
-    }
-
-    fn deep_predicate(label: &Option<SqlString>, v: &Option<Variant>) -> Option<bool> {
-        if matches!(v, Some(Variant::Boolean(_))) {
-            return None;
-        }
-        Some(
-            !label
-                .as_ref()
-                // Hashes the JSON path
-                .map_or(0, |p| hash_of(&p.str()))
-                .is_multiple_of(4),
-        )
-    }
-
-    fn map_mapper(label: &Option<Variant>, v: &Option<Variant>) -> Option<Variant> {
-        if matches!(v, Some(Variant::Boolean(_))) {
-            return None;
-        }
-        // Result incorporates JSON labels.
-        Some(Variant::Array(
-            vec![
-                label.clone().unwrap_or(Variant::SqlNull),
-                v.clone().unwrap_or(Variant::SqlNull),
-            ]
-            .into(),
-        ))
-    }
-
-    fn deep_mapper(label: &Option<SqlString>, v: &Option<Variant>) -> Option<Variant> {
-        if matches!(v, Some(Variant::VariantNull)) {
-            return None;
-        }
-        let path = label.as_ref().map_or("", |p| p.str());
-        Some(Variant::String(SqlString::from(format!("{path}={v:?}"))))
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(500))]
-
-        #[test]
-        fn variant_filter_matches_enum(a in variant()) {
-            let a2 = FlatVariant::from(&a);
-            let r1 = crate::variant::variant_filter_(a.clone(), filter_predicate);
-            let r2 = functions::variant_filter_fv_(
-                a2,
-                |l: &Option<FlatVariant>, v: &Option<FlatVariant>| {
-                    filter_predicate(&l.as_ref().map(Variant::from), &v.as_ref().map(Variant::from))
-                },
-            );
-            prop_assert_eq!(r1, r2.as_ref().map(Variant::from));
-        }
-
-        #[test]
-        fn variant_map_matches_enum(a in variant()) {
-            let a2 = FlatVariant::from(&a);
-            let r1 = crate::variant::variant_map_(a.clone(), map_mapper);
-            let r2 = functions::variant_map_fv_(
-                a2,
-                |l: &Option<FlatVariant>, v: &Option<FlatVariant>| {
-                    map_mapper(&l.as_ref().map(Variant::from), &v.as_ref().map(Variant::from))
-                        .map(|r| FlatVariant::from(&r))
-                },
-            );
-            prop_assert_eq!(r1, r2.as_ref().map(Variant::from));
-        }
-
-        #[test]
-        fn variant_deep_filter_matches_enum(a in variant()) {
-            let a2 = FlatVariant::from(&a);
-            let r1 = crate::variant::variant_deep_filter_(a.clone(), deep_predicate);
-            let r2 = functions::variant_deep_filter_fv_(
-                a2,
-                |l: &Option<SqlString>, v: &Option<FlatVariant>| {
-                    deep_predicate(l, &v.as_ref().map(Variant::from))
-                },
-            );
-            prop_assert_eq!(r1, r2.as_ref().map(Variant::from));
-        }
-
-        #[test]
-        fn variant_deep_map_matches_enum(a in variant()) {
-            let a2 = FlatVariant::from(&a);
-            let r1 = crate::variant::variant_deep_map_(a.clone(), deep_mapper);
-            let r2 = functions::variant_deep_map_fv_(
-                a2,
-                |l: &Option<SqlString>, v: &Option<FlatVariant>| {
-                    deep_mapper(l, &v.as_ref().map(Variant::from)).map(|r| FlatVariant::from(&r))
-                },
-            );
-            prop_assert_eq!(r1, r2.as_ref().map(Variant::from));
-        }
-
-        #[test]
-        fn json_each_matches_enum(a in variant()) {
-            use crate::variant as v;
-            let a2 = FlatVariant::from(&a);
-            prop_assert_eq!(v::json_each_bigint_V(a.clone()), functions::json_each_bigint_FV(a2.clone()));
-            prop_assert_eq!(v::json_each_string_V(a.clone()), functions::json_each_string_FV(a2.clone()));
-            prop_assert_eq!(v::json_each_boolean_V(a.clone()), functions::json_each_boolean_FV(a2.clone()));
-            prop_assert_eq!(v::json_each_date_V(a.clone()), functions::json_each_date_FV(a2.clone()));
-            prop_assert_eq!(v::json_each_time_V(a.clone()), functions::json_each_time_FV(a2.clone()));
-            prop_assert_eq!(v::json_each_timestamp_V(a), functions::json_each_timestamp_FV(a2));
-        }
-
-        #[test]
-        fn json_keys_match_enum(a in variant()) {
-            let a2 = FlatVariant::from(&a);
-            prop_assert_eq!(
-                crate::variant::json_object_keys_V(a.clone()),
-                functions::json_object_keys_FV(a2.clone())
-            );
-            prop_assert_eq!(crate::variant::json_keys_V(a), functions::json_keys_FV(a2));
-        }
-
-        #[test]
-        fn variant_merge_matches_enum(a in variant(), b in variant()) {
-            let (a2, b2) = (FlatVariant::from(&a), FlatVariant::from(&b));
-            prop_assert_eq!(
-                FlatVariant::from(&crate::variant::variant_merge_V_V(a, b)),
-                functions::variant_merge_FV_FV(a2, b2)
-            );
-        }
-    }
-
-    #[test]
-    fn json_each_edge_cases_match_enum() {
-        use crate::variant as v;
-        let json = r#"{"i": 5, "f": 2.5, "g": 2.0, "d": 1.23, "e": 100.00,
-                       "s": "2024-01-01", "t": "17:30:40", "ts": "2024-12-19 16:39:57",
-                       "b": true, "n": null, "big": 5000000000, "neg": -3, "x": "text"}"#;
-        let a: Variant = serde_json::from_str(json).unwrap();
-        let a2: FlatVariant = serde_json::from_str(json).unwrap();
-        assert_eq!(
-            v::json_each_bigint_V(a.clone()),
-            functions::json_each_bigint_FV(a2.clone())
-        );
-        assert_eq!(
-            v::json_each_string_V(a.clone()),
-            functions::json_each_string_FV(a2.clone())
-        );
-        assert_eq!(
-            v::json_each_boolean_V(a.clone()),
-            functions::json_each_boolean_FV(a2.clone())
-        );
-        assert_eq!(
-            v::json_each_date_V(a.clone()),
-            functions::json_each_date_FV(a2.clone())
-        );
-        assert_eq!(
-            v::json_each_time_V(a.clone()),
-            functions::json_each_time_FV(a2.clone())
-        );
-        assert_eq!(
-            v::json_each_timestamp_V(a.clone()),
-            functions::json_each_timestamp_FV(a2.clone())
-        );
-        assert_eq!(v::json_keys_V(a), functions::json_keys_FV(a2));
-
-        // Float and decimal values never come from JSON text; build them
-        // directly to cover the fractional-number filter arms.
-        let map: BTreeMap<Variant, Variant> = [
-            ("r1", Variant::Real(2.5f32.into())),
-            ("r2", Variant::Real(2.0f32.into())),
-            ("d1", Variant::Double(0.5f64.into())),
-            ("d2", Variant::Double((-3.0f64).into())),
-            ("dec", Variant::SqlDecimal((12345, 2))),
-            ("dec0", Variant::SqlDecimal((12300, 2))),
-        ]
-        .into_iter()
-        .map(|(k, val)| (Variant::String(SqlString::from_ref(k)), val))
-        .collect();
-        let b = Variant::Map(map.into());
-        let b2 = FlatVariant::from(&b);
-        assert_eq!(v::json_each_bigint_V(b), functions::json_each_bigint_FV(b2));
-    }
-
-    #[test]
     fn decimal_to_number_keeps_fraction() {
         use crate::flat_variant::casts::{DecodeFV, cast_to_dN_FV, cast_to_fN_FV};
         use crate::{
-            F32, F64, SqlDecimal, cast_to_d_SqlDecimal, cast_to_dN_V, cast_to_f_SqlDecimal,
-            cast_to_fN_V, cast_to_i8_SqlDecimal, cast_to_u8_SqlDecimal,
+            F32, F64, SqlDecimal, cast_to_d_SqlDecimal, cast_to_f_SqlDecimal,
+            cast_to_i8_SqlDecimal, cast_to_u8_SqlDecimal,
         };
 
         // Conversions to integers round toward zero
         for (significand, scale, real, integer) in [(15, 1, 1.5, 1), (-275, 2, -2.75, -2)] {
-            let v = Variant::SqlDecimal((significand, scale));
-            let fv = FlatVariant::from(&v);
-            assert_eq!(F64::try_from(v.clone()).unwrap(), F64::from(real));
+            let fv = decimal(significand, scale);
             assert_eq!(F64::decode(fv.as_bytes()).unwrap(), F64::from(real));
-            assert_eq!(F32::try_from(v.clone()).unwrap(), F32::from(real as f32));
             assert_eq!(F32::decode(fv.as_bytes()).unwrap(), F32::from(real as f32));
-            assert_eq!(i32::try_from(v.clone()).unwrap(), integer);
             assert_eq!(i32::decode(fv.as_bytes()).unwrap(), integer);
         }
 
@@ -3182,32 +2063,20 @@ mod tests {
             (79450944636602, 17, typed::<17>(79450944636602)),
             (1, 38, typed::<38>(1)),
         ] {
-            let v = Variant::SqlDecimal((significand, scale));
-            let fv = FlatVariant::from(&v);
-            assert_eq!(cast_to_fN_V(v.clone()).unwrap(), Some(real));
-            assert_eq!(F32::try_from(v.clone()).unwrap(), real);
+            let fv = decimal(significand, scale);
             assert_eq!(cast_to_fN_FV(fv.clone()).unwrap(), Some(real));
             assert_eq!(F32::decode(fv.as_bytes()).unwrap(), real);
-            assert_eq!(cast_to_dN_V(v.clone()).unwrap(), Some(double));
-            assert_eq!(F64::try_from(v).unwrap(), double);
             assert_eq!(cast_to_dN_FV(fv.clone()).unwrap(), Some(double));
             assert_eq!(F64::decode(fv.as_bytes()).unwrap(), double);
         }
 
-        let too_large = Variant::SqlDecimal((3005, 1));
         let too_large_decimal = SqlDecimal::<38, 1>::new(3005, 1).unwrap();
         assert!(cast_to_i8_SqlDecimal(too_large_decimal).is_err());
-        assert!(i8::try_from(too_large.clone()).is_err());
-        assert!(i8::decode(FlatVariant::from(&too_large).as_bytes()).is_err());
+        assert!(i8::decode(decimal(3005, 1).as_bytes()).is_err());
 
-        let negative = Variant::SqlDecimal((-5, 1));
         let negative_decimal = SqlDecimal::<38, 1>::new(-5, 1).unwrap();
         assert_eq!(cast_to_u8_SqlDecimal(negative_decimal).unwrap(), 0);
-        assert_eq!(u8::try_from(negative.clone()).unwrap(), 0);
-        assert_eq!(
-            u8::decode(FlatVariant::from(&negative).as_bytes()).unwrap(),
-            0
-        );
+        assert_eq!(u8::decode(decimal(-5, 1).as_bytes()).unwrap(), 0);
     }
 
     #[test]
@@ -3218,8 +2087,8 @@ mod tests {
         // -0.0 and a NaN with the sign bit set are stored as 0.0 and NAN
         let negative_nan = f64::from_bits(f64::NAN.to_bits() | (1 << 63));
         let negative_nan32 = f32::from_bits(f32::NAN.to_bits() | (1 << 31));
-        let double = |x: f64| FlatVariant::from(&Variant::Double(F64::new(x)));
-        let real = |x: f32| FlatVariant::from(&Variant::Real(F32::new(x)));
+        let double = |x: f64| FlatVariant::from(F64::new(x));
+        let real = |x: f32| FlatVariant::from(F32::new(x));
         let deserialize = |x: f64| {
             let deserializer = IntoDeserializer::<serde::de::value::Error>::into_deserializer(x);
             FlatVariant::deserialize(deserializer).unwrap()

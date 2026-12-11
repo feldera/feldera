@@ -880,28 +880,6 @@ to restart from a checkpoint, or it may need to
 [bootstrap](/pipelines/modifying#bootstrapping).
 :::
 
-If `FELDERA_FLAT_VARIANT` is set to `OFF`, the pipeline reverts to the
-previous runtime representation for values of type
-[`VARIANT`](/sql/json/#the-variant-type).
-The previous representation will be
-removed in a future release.  A user-defined
-function that takes or returns a `VARIANT` must be written against the
-representation the option selects; see
-[`feldera_sqllib::SqlVariant`](/sql/udf).
-
-The storage formats of the two representations are not compatible.
-A pipeline that starts with the other representation does not find its
-checkpointed state; it reports the tables and views this affects and waits
-for approval before rebuilding them.
-
-To continue running a pipeline created with the legacy format
-from an old checkpoint, add the setting `SET FELDERA_FLAT_VARIANT = OFF;`
-to the SQL program before restarting.  This will enable the program to correctly
-read the old checkpoint representation.  Add it before the pipeline runs with
-the new representation: once the pipeline checkpoints, the old checkpoint is
-superseded, and setting the option no longer recovers that state.
-
-
 `FELDERA_LAZY_UPSERT` if set to `ON`, the pipeline uses an optimized
 implementation for tables with a primary key.  This implementation
 does not support partial updates (JSON

@@ -4,16 +4,14 @@ pub mod deserializer;
 
 pub use deserializer::{byte_record_deserializer, string_record_deserializer};
 
-// The tests read `VARIANT` columns of the deprecated enum `Variant`.
 #[cfg(test)]
-#[allow(deprecated)]
 mod tests {
     use super::{byte_record_deserializer, string_record_deserializer};
     use feldera_types::deserialize_table_record;
     use feldera_types::serde_with_context::{DeserializeWithContext, SqlSerdeConfig};
 
-    use feldera_sqllib::{SqlDecimal, SqlString, SqlVariant, Variant};
-    use std::collections::BTreeMap;
+    use feldera_sqllib::{SqlDecimal, SqlString, SqlVariant};
+    use std::{collections::BTreeMap, sync::Arc};
 
     #[derive(Debug, Eq, PartialEq)]
     #[allow(non_snake_case)]
@@ -62,29 +60,34 @@ true,bar,buzz"#;
         );
     }
 
+    /// The DECIMAL `significand * 10^-S`.
+    fn decimal<const S: usize>(significand: i128) -> SqlVariant {
+        SqlVariant::from(SqlDecimal::<38, S>::new(significand, S as i32).unwrap())
+    }
+
     #[derive(Debug, Eq, PartialEq)]
     struct VariantRow {
-        object: Variant,
-        positive: Variant,
-        negative: Variant,
-        float: Variant,
-        integral_float: Variant,
-        huge: Variant,
-        huge_negative: Variant,
-        boolean: Variant,
-        null: Variant,
+        object: SqlVariant,
+        positive: SqlVariant,
+        negative: SqlVariant,
+        float: SqlVariant,
+        integral_float: SqlVariant,
+        huge: SqlVariant,
+        huge_negative: SqlVariant,
+        boolean: SqlVariant,
+        null: SqlVariant,
     }
 
     deserialize_table_record!(VariantRow["VariantRow", SqlVariant, 9] {
-    (object, "object", true, Variant, |_| None),
-    (positive, "positive", true, Variant, |_| None),
-    (negative, "negative", true, Variant, |_| None),
-    (float, "float", true, Variant, |_| None),
-    (integral_float, "integral_float", true, Variant, |_| None),
-    (huge, "huge", true, Variant, |_| None),
-    (huge_negative, "huge_negative", true, Variant, |_| None),
-    (boolean, "boolean", true, Variant, |_| None),
-    (null, "null", true, Variant, |_| None)
+    (object, "object", true, SqlVariant, |_| None),
+    (positive, "positive", true, SqlVariant, |_| None),
+    (negative, "negative", true, SqlVariant, |_| None),
+    (float, "float", true, SqlVariant, |_| None),
+    (integral_float, "integral_float", true, SqlVariant, |_| None),
+    (huge, "huge", true, SqlVariant, |_| None),
+    (huge_negative, "huge_negative", true, SqlVariant, |_| None),
+    (boolean, "boolean", true, SqlVariant, |_| None),
+    (null, "null", true, SqlVariant, |_| None)
     });
 
     /// The `csv` crate infers a field's type rather than always reporting text,
@@ -107,28 +110,25 @@ true,bar,buzz"#;
             )
             .unwrap(),
             VariantRow {
-                object: Variant::Map(
-                    BTreeMap::from([(
-                        Variant::String(SqlString::from_ref("a")),
-                        Variant::UBigInt(1)
-                    )])
-                    .into()
-                ),
-                positive: Variant::UBigInt(123),
-                negative: Variant::BigInt(-4),
+                object: SqlVariant::from(Arc::new(BTreeMap::from([(
+                    SqlVariant::from(SqlString::from_ref("a")),
+                    SqlVariant::from(1u64),
+                )]))),
+                positive: SqlVariant::from(123u64),
+                negative: SqlVariant::from(-4i64),
                 // `serde_json` with `arbitrary_precision` reports a fractional
                 // number through its private token, so a CSV float has always
                 // arrived as a decimal. That holds for a float whose value is
                 // integral too, which is only true while the visitor renders
                 // it with `Debug`.
-                float: Variant::SqlDecimal((15, 1)),
-                integral_float: Variant::SqlDecimal((1, 0)),
+                float: decimal::<1>(15),
+                integral_float: decimal::<0>(1),
                 // Outside `u64`/`i64`, which the csv crate reports as a 128-bit
                 // integer rather than as text.
-                huge: Variant::SqlDecimal((20_000_000_000_000_000_000, 0)),
-                huge_negative: Variant::SqlDecimal((-20_000_000_000_000_000_000, 0)),
-                boolean: Variant::Boolean(true),
-                null: Variant::VariantNull,
+                huge: decimal::<0>(20_000_000_000_000_000_000),
+                huge_negative: decimal::<0>(-20_000_000_000_000_000_000),
+                boolean: SqlVariant::from(true),
+                null: SqlVariant::variant_null(),
             }
         );
     }
@@ -136,12 +136,12 @@ true,bar,buzz"#;
     #[derive(Debug, Eq, PartialEq)]
     struct PreciseRow {
         decimal: SqlDecimal<38, 10>,
-        variant: Variant,
+        variant: SqlVariant,
     }
 
     deserialize_table_record!(PreciseRow["PreciseRow", SqlVariant, 2] {
     (decimal, "decimal", true, SqlDecimal<38, 10>, |_| None),
-    (variant, "variant", true, Variant, |_| None)
+    (variant, "variant", true, SqlVariant, |_| None)
     });
 
     /// A fractional number with more significant digits than an `f64` holds
@@ -152,7 +152,7 @@ true,bar,buzz"#;
         let record = csv::StringRecord::from(vec![text, text]);
         let expected = PreciseRow {
             decimal: text.parse().unwrap(),
-            variant: Variant::SqlDecimal((12_345_678_901_234_567_895, 1)),
+            variant: decimal::<1>(12_345_678_901_234_567_895),
         };
         let config = SqlSerdeConfig::default();
 

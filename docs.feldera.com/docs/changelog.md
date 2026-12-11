@@ -10,6 +10,19 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (`VARIANT`, Rust UDFs): the setting
+  `FELDERA_FLAT_VARIANT` and the enum `feldera_sqllib::Variant` are removed.
+  `VARIANT` values always use `feldera_sqllib::SqlVariant`, which is the
+  default since v0.368.0.  A program that still sets `FELDERA_FLAT_VARIANT`
+  compiles with an "Unknown setting" warning.
+
+  A program that sets `FELDERA_FLAT_VARIANT` to `OFF` changes in two ways.
+  A user-defined function written against `Variant` does not compile; write
+  it against [`SqlVariant`](/sql/udf).  Tables and views that keep `VARIANT`
+  values do not find their checkpointed state: the pipeline reports these
+  tables and views, and waits for approval before it rebuilds them.
+  Programs that do not set the option to `OFF` are not affected.
+
 - Incompatible change (SQL): Feldera supports only the UTF-8 character set.
   A type with a `CHARACTER SET` other than UTF-8, such as
   `VARCHAR CHARACTER SET "ISO-8859-1"`, and a string literal with a

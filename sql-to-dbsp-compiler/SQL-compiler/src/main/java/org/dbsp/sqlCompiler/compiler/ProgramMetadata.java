@@ -16,7 +16,6 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPIntLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPNullLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStringLiteral;
-import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVariant;
 import org.dbsp.util.IJson;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utf8String;
@@ -47,7 +46,6 @@ public class ProgramMetadata implements IJson {
         this.outputViews = new LinkedHashMap<>();
         this.variables = new LinkedHashMap<>();
         this.positions = new LinkedHashMap<>();
-        DBSPTypeVariant.useLegacyRepresentation(false);
     }
 
     private static String canonicalVariableName(String variable) {
@@ -60,7 +58,6 @@ public class ProgramMetadata implements IJson {
             ProgramMetadata.DISABLE_OPTIMIZATIONS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.ENFORCE_POSITIVE_INPUTS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.LAZY_UPSERT.toLowerCase(Locale.ENGLISH),
-            ProgramMetadata.USE_FLAT_VARIANT.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.WINDOW_SHARING_THRESHOLD.toLowerCase(Locale.ENGLISH)
     );
 
@@ -101,11 +98,6 @@ public class ProgramMetadata implements IJson {
         }
         this.variables.put(variable, value);
         this.positions.put(variable, range);
-        // The representation must be fixed before any expression of the program
-        // is compiled to Rust names; SET statements precede other statements,
-        // so updating it here is early enough.
-        if (variable.equals(USE_FLAT_VARIANT.toLowerCase(Locale.ENGLISH)))
-            DBSPTypeVariant.useLegacyRepresentation(!this.useFlatVariant());
     }
 
     public boolean hasValue(String variable) {
@@ -195,10 +187,6 @@ public class ProgramMetadata implements IJson {
      * the lazy input map, which rejects partial updates, instead of the eager input map, which
      * applies each record as it arrives and accepts partial updates.  Off by default. */
     public static final String LAZY_UPSERT = "FELDERA_LAZY_UPSERT";
-    /** VARIANT columns use the flat-buffer {@code FlatVariant} runtime type,
-     * which is the default; setting this to {@code false} selects the enum
-     * {@code Variant} instead. */
-    public static final String USE_FLAT_VARIANT = "FELDERA_FLAT_VARIANT";
     /** How many temporal filters need to share an input to for sharing an integral. */
     public static final String WINDOW_SHARING_THRESHOLD = "FELDERA_WINDOW_SHARING_THRESHOLD";
 
@@ -232,13 +220,6 @@ public class ProgramMetadata implements IJson {
             return List.of();
         List<String> names = Linq.map(Arrays.asList(value.toJavaString().split(",")), String::trim);
         return Linq.where(names, name -> !name.isEmpty());
-    }
-
-    /** Returns {@code true} if VARIANT values use the flat-buffer
-     * {@code FlatVariant} runtime type, which is the default.  Programs opt
-     * out of it with {@code SET feldera_flat_variant = 'off'}. */
-    public boolean useFlatVariant() {
-        return !this.isExplicitlyOff(USE_FLAT_VARIANT);
     }
 
     /** Returns {@code true} if weight validation should be inserted after

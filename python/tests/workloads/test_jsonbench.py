@@ -12,15 +12,8 @@ byte stream in front of the parser. With --input-mode file the test instead
 downloads and decompresses the files into a local cache and reads them with
 the file connector.
 
-The primary purpose is comparing the two VARIANT runtime representations:
-
-    uv run python tests/workloads/test_jsonbench.py --variant 1   # enum Variant
-    uv run python tests/workloads/test_jsonbench.py --variant 2   # FlatVariant
-
-The flag pins the representation with SET feldera_flat_variant in either
-direction; without it a pipeline uses FlatVariant. The test
-reports ingest wall time and rows/s and cross-checks the query outputs
-(the table row count must equal the sum of per-event counts in q1).
+The test reports ingest wall time and rows/s and cross-checks the query
+outputs (the table row count must equal the sum of per-event counts in q1).
 """
 
 import argparse
@@ -157,7 +150,6 @@ class JSONBenchConfig:
         self,
         mode: str = "transaction",
         input_mode: str = "s3",
-        variant: Optional[int] = None,
         num_files: int = 1,
         cache_dir: str = DEFAULT_CACHE_DIR,
         resources: Optional[Resources] = None,
@@ -166,13 +158,10 @@ class JSONBenchConfig:
             raise ValueError(f"Unknown mode: {mode}")
         if input_mode not in ("s3", "file"):
             raise ValueError(f"Unknown input mode: {input_mode}")
-        if variant not in (None, 1, 2):
-            raise ValueError("variant must be 1, 2, or None (manager default)")
         if not 1 <= num_files <= 1000:
             raise ValueError("num_files must be between 1 and 1000")
         self.mode = mode
         self.input_mode = input_mode
-        self.variant = variant
         self.num_files = num_files
         self.cache_dir = cache_dir
         self.resources = resources
@@ -207,13 +196,6 @@ def download_file(index: int, cache_dir: str) -> str:
     os.replace(tmp_path, path)
     log(f"Downloaded {path} in {time.monotonic() - start_time:.1f}s")
     return path
-
-
-def settings_sql(variant: Optional[int]) -> str:
-    if variant is None:
-        return ""
-    value = "ON" if variant == 2 else "OFF"
-    return f"SET feldera_flat_variant = {value};\n"
 
 
 def s3_connector(index: int) -> str:
@@ -264,7 +246,6 @@ def bluesky_tables(config: JSONBenchConfig) -> dict:
             for index in range(1, config.num_files + 1)
         )
     return {
-        "settings": settings_sql(config.variant),
         "bluesky_raw": f"""
 CREATE TABLE bluesky_raw (
     line VARCHAR NOT NULL
@@ -375,8 +356,8 @@ def build_jsonbench_pipeline(
     input mode's preprocessor needs to read the compressed files.
 
     :param pipeline_name: Name of the pipeline to create or replace.
-    :param config: Benchmark configuration: input mode, file count, VARIANT
-        representation and resources.
+    :param config: Benchmark configuration: input mode, file count and
+        resources.
     :param views: The benchmark views.
     :return: The pipeline, created but not yet started.
     """
@@ -391,8 +372,7 @@ def build_jsonbench_pipeline(
     )
 
 
-# Exact q4/q5 outputs for the 1M dataset (file_0001), identical under both
-# VARIANT representations.
+# Exact q4/q5 outputs for the 1M dataset (file_0001).
 EXPECTED_1M = {
     "q4": [
         {
@@ -511,9 +491,8 @@ def validate_views(pipeline, views: List[ViewSpec], num_files: int):
 def jsonbench_test(config: JSONBenchConfig):
     views = jsonbench_views()
 
-    variant_label = {None: "default", 1: "variant1", 2: "flat_variant"}[config.variant]
     pipeline = build_jsonbench_pipeline(
-        unique_pipeline_name(f"jsonbench-{variant_label}"), config, views
+        unique_pipeline_name("jsonbench"), config, views
     )
 
     try:
@@ -544,12 +523,12 @@ def jsonbench_test(config: JSONBenchConfig):
         check_for_endpoint_errors(pipeline)
 
         # In transaction mode the circuit processes most of the data at
-        # commit, so the variant-dependent work shows up there; total is the
-        # number to compare.
+        # commit, so most of the work shows up there; total is the number to
+        # compare.
         total_elapsed = ingest_elapsed + commit_elapsed
         processed = number_of_processed_records(pipeline)
         log(
-            f"JSONBench [{variant_label}, {config.input_mode}]: {processed} records, "
+            f"JSONBench [{config.input_mode}]: {processed} records, "
             f"ingest {ingest_elapsed:.1f}s + commit {commit_elapsed:.1f}s = "
             f"{total_elapsed:.1f}s ({processed / total_elapsed:,.0f} records/s)"
         )
@@ -582,14 +561,6 @@ def run_cli():
         "cache and reads them with the file connector.",
     )
     parser.add_argument(
-        "--variant",
-        type=int,
-        choices=[1, 2],
-        default=None,
-        help="VARIANT runtime representation: 1 pins the enum Variant, 2 pins the "
-        "FlatVariant. Default: whatever the pipeline manager defaults to.",
-    )
-    parser.add_argument(
         "--files",
         type=int,
         default=1,
@@ -611,7 +582,6 @@ def run_cli():
     config = JSONBenchConfig(
         mode=args.mode,
         input_mode=args.input_mode,
-        variant=args.variant,
         num_files=args.files,
         cache_dir=args.cache_dir,
         resources=resources,

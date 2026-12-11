@@ -60,7 +60,7 @@ public class DBSPVariantNullLiteral extends DBSPLiteral {
 
     @Override
     public IIndentStream toString(IIndentStream builder) {
-        return builder.append("Variant::VariantNull");
+        return builder.append("VARIANTNULL()");
     }
 
     /** The value representing the VARIANT null  */

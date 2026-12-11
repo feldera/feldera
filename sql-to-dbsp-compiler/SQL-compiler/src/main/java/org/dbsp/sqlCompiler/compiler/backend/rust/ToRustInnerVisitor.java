@@ -888,11 +888,10 @@ public class ToRustInnerVisitor extends InnerVisitor {
         this.push(expression);
         if (expression.getType().mayBeNull)
             this.builder.append("Some(");
-        boolean enumVariant = DBSPTypeVariant.legacyRepresentation();
         if (expression.isSqlNull) {
-            this.builder.append(enumVariant ? "Variant::SqlNull" : "SqlVariant::sql_null()");
+            this.builder.append("SqlVariant::sql_null()");
         } else {
-            this.builder.append(enumVariant ? "Variant::from(" : "SqlVariant::from(");
+            this.builder.append("SqlVariant::from(");
             expression.value.accept(this);
             this.builder.append(")");
         }
@@ -907,8 +906,7 @@ public class ToRustInnerVisitor extends InnerVisitor {
         if (literal.mayBeNull())
             this.builder.append("Some(");
         this.push(literal);
-        this.builder.append(DBSPTypeVariant.legacyRepresentation()
-                ? "Variant::VariantNull" : "SqlVariant::variant_null()");
+        this.builder.append("SqlVariant::variant_null()");
         if (literal.mayBeNull())
             this.builder.append(")");
         this.pop(literal);
@@ -1164,9 +1162,6 @@ public class ToRustInnerVisitor extends InnerVisitor {
                 new DBSPVariablePath(CustomFunctions.ConnectorMetadataFunction.NAME.toLowerCase(Locale.ENGLISH),
                         DBSPTypeVariant.INSTANCE_NULLABLE.ref());
 
-        /** True once a call to connector_metadata() was replaced. */
-        boolean readsMetadata = false;
-
         public static String variableName() {
             return var.variable;
         }
@@ -1194,7 +1189,6 @@ public class ToRustInnerVisitor extends InnerVisitor {
         public void postorder(DBSPApplyExpression expression) {
             String function = expression.getFunctionName();
             if (function != null && function.equalsIgnoreCase(CustomFunctions.ConnectorMetadataFunction.NAME)) {
-                this.readsMetadata = true;
                 this.map(expression, var.deref().applyClone());
                 return;
             }
@@ -1260,20 +1254,9 @@ public class ToRustInnerVisitor extends InnerVisitor {
                 this.builder.append("|")
                         .append(variable)
                         .append(": &Option<SqlVariant>| ");
-                // A program that sets FELDERA_FLAT_VARIANT=OFF keeps the legacy enum
-                // Variant representation of connector metadata.
-                boolean toEnum = rw.readsMetadata && DBSPTypeVariant.legacyRepresentation();
-                if (toEnum)
-                    this.builder.append("{ let ")
-                            .append(variable)
-                            .append(" = &")
-                            .append(variable)
-                            .append(".as_ref().map(Variant::from); ");
                 this.builder.append("Some(");
                 defaultValue.accept(this);
                 this.builder.append(".into())");
-                if (toEnum)
-                    this.builder.append(" }");
             }
 
             if (isOption && user.typeArgs[0].mayBeNull) {
@@ -1849,7 +1832,7 @@ public class ToRustInnerVisitor extends InnerVisitor {
             }
             case VARIANT_INDEX: {
                 DBSPType indexType = expression.right.getType();
-                this.builder.append(DBSPTypeVariant.legacyRepresentation() ? "indexV" : "indexFV")
+                this.builder.append("indexFV")
                         .append(expression.left.getType().nullableUnderlineSuffix())
                         .append(indexType.nullableUnderlineSuffix())
                         .append("(");

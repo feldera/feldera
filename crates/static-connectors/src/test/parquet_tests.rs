@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use feldera_adapterlib::test::wait_for_rows_within;
-use feldera_sqllib::{SqlVariant, Variant};
+use feldera_sqllib::{SqlDecimal, SqlVariant};
 use feldera_types::program_schema::{ColumnType, Field, Relation};
 use feldera_types::{deserialize_table_record, serialize_table_record};
 use parquet::arrow::ArrowWriter;
@@ -23,20 +23,20 @@ use crate::test::{MockDeZSet, TypedCollection, input_pipeline_into};
 #[derive(Debug, Eq, PartialEq, Hash, Clone, Default)]
 struct VariantRecord {
     id: i64,
-    v: Option<Variant>,
-    json_v: Option<Variant>,
+    v: Option<SqlVariant>,
+    json_v: Option<SqlVariant>,
 }
 
 deserialize_table_record!(VariantRecord["VariantRecord", SqlVariant, 3] {
     (id, "id", false, i64, |_| None),
-    (v, "v", false, Option<Variant>, |_| Some(None)),
-    (json_v, "json_v", false, Option<Variant>, |_| Some(None))
+    (v, "v", false, Option<SqlVariant>, |_| Some(None)),
+    (json_v, "json_v", false, Option<SqlVariant>, |_| Some(None))
 });
 
 serialize_table_record!(VariantRecord[3]{
     id["id"]: i64,
-    v["v"]: Option<Variant>,
-    json_v["json_v"]: Option<Variant>
+    v["v"]: Option<SqlVariant>,
+    json_v["json_v"]: Option<SqlVariant>
 });
 
 impl VariantRecord {
@@ -164,41 +164,39 @@ fn parquet_input_variant_test() {
         assert!(errors.is_empty(), "parse errors: {errors:?}");
     });
 
-    let key = |k: &str| Variant::String(SqlString::from_ref(k));
+    let key = |k: &str| SqlVariant::from(SqlString::from_ref(k));
     let expected = [
         VariantRecord {
             id: 1,
             // Every value keeps the type the writer encoded.
-            v: Some(Variant::Map(
-                BTreeMap::from([
-                    (key("bin"), Variant::Binary(ByteArray::new(&[1, 2, 3]))),
-                    (key("bool"), Variant::Boolean(true)),
-                    (
-                        key("date"),
-                        Variant::Date(Date::from_date(
-                            NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
-                        )),
-                    ),
-                    (key("dec"), Variant::SqlDecimal((12_345, 2))),
-                    (key("int"), Variant::BigInt(42)),
-                    (
-                        key("list"),
-                        Variant::Array(
-                            vec![
-                                Variant::BigInt(1),
-                                Variant::String(SqlString::from_ref("two")),
-                            ]
-                            .into(),
-                        ),
-                    ),
-                    (key("nul"), Variant::VariantNull),
-                    (key("str"), Variant::String(SqlString::from_ref("hello"))),
-                ])
-                .into(),
-            )),
-            json_v: Some(Variant::Map(
-                BTreeMap::from([(key("legacy"), Variant::Boolean(true))]).into(),
-            )),
+            v: Some(SqlVariant::from(Arc::new(BTreeMap::from([
+                (key("bin"), SqlVariant::from(ByteArray::new(&[1, 2, 3]))),
+                (key("bool"), SqlVariant::from(true)),
+                (
+                    key("date"),
+                    SqlVariant::from(Date::from_date(
+                        NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
+                    )),
+                ),
+                (
+                    key("dec"),
+                    SqlVariant::from(SqlDecimal::<38, 2>::new(12_345, 2).unwrap()),
+                ),
+                (key("int"), SqlVariant::from(42i64)),
+                (
+                    key("list"),
+                    SqlVariant::from(Arc::new(vec![
+                        SqlVariant::from(1i64),
+                        SqlVariant::from(SqlString::from_ref("two")),
+                    ])),
+                ),
+                (key("nul"), SqlVariant::variant_null()),
+                (key("str"), SqlVariant::from(SqlString::from_ref("hello"))),
+            ])))),
+            json_v: Some(SqlVariant::from(Arc::new(BTreeMap::from([(
+                key("legacy"),
+                SqlVariant::from(true),
+            )])))),
         },
         VariantRecord {
             id: 2,

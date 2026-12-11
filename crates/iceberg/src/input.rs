@@ -4522,16 +4522,12 @@ mod deletion_vector_tests {
 
 #[cfg(test)]
 mod variant_tests {
-    // Connector metadata is still the deprecated enum, so the record fixtures
-    // below name it.
-    #![allow(deprecated)]
-
     use crate::iceberg_input_serde_config;
     use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{
         DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     };
-    use feldera_sqllib::{SqlString, Variant};
+    use feldera_sqllib::{SqlString, SqlVariant};
     use feldera_types::deserialize_table_record;
     use feldera_types::serde_with_context::{DeserializeWithContext, SqlSerdeConfig};
     use parquet_variant::VariantBuilderExt;
@@ -4542,12 +4538,12 @@ mod variant_tests {
     #[derive(Debug, PartialEq)]
     struct VariantRecord {
         id: i64,
-        v: Variant,
+        v: SqlVariant,
     }
 
-    deserialize_table_record!(VariantRecord["VariantRecord", Variant, 2] {
+    deserialize_table_record!(VariantRecord["VariantRecord", SqlVariant, 2] {
         (id, "id", false, i64, |_| None),
-        (v, "v", false, Variant, |_| None)
+        (v, "v", false, SqlVariant, |_| None)
     });
 
     /// An Iceberg V3 `variant` column reaches the connector as the Parquet
@@ -4598,13 +4594,10 @@ mod variant_tests {
             records,
             vec![VariantRecord {
                 id: 1,
-                v: Variant::Map(
-                    BTreeMap::from([(
-                        Variant::String(SqlString::from_ref("k")),
-                        Variant::BigInt(7)
-                    )])
-                    .into()
-                ),
+                v: SqlVariant::from(Arc::new(BTreeMap::from([(
+                    SqlVariant::from(SqlString::from_ref("k")),
+                    SqlVariant::from(7i64)
+                )]))),
             }]
         );
     }
@@ -4742,7 +4735,7 @@ mod variant_tests {
         dec: feldera_sqllib::SqlDecimal<10, 2>,
     }
 
-    deserialize_table_record!(TypedRecord["TypedRecord", Variant, 4] {
+    deserialize_table_record!(TypedRecord["TypedRecord", SqlVariant, 4] {
         (id, "id", false, i64, |_| None),
         (uuid, "uuid", false, feldera_sqllib::Uuid, |_| None),
         (ts, "ts", false, Option<feldera_sqllib::Timestamp>, |_| Some(None)),
@@ -5070,9 +5063,6 @@ mod variant_tests {
 
 #[cfg(test)]
 mod distributed_tests {
-    // Connector metadata is deprecated used by `ArrowStream`
-    #![allow(deprecated)]
-
     use super::{validate_distributed, IcebergInputEndpointInner, QueueEntry};
     use anyhow::{Error as AnyError, Result as AnyResult};
     use chrono::Utc;

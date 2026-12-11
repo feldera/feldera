@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use feldera_macros::{IsNone, OrdRepr};
 use feldera_sqllib::{
     ByteArray, Date, F32, F64, FlatVariant, SqlDecimal, SqlString, SqlVariant, Time, Timestamp,
-    TimestampTz, Uuid, Variant, cast_to_TimestampN_FVN, cast_to_bN_FVN, cast_to_i32N_FVN,
-    cast_to_i64N_FVN, cast_to_sN_FVN, cast_to_u32N_FVN, indexFVN_,
+    TimestampTz, Uuid, cast_to_TimestampN_FVN, cast_to_bN_FVN, cast_to_i32N_FVN, cast_to_i64N_FVN,
+    cast_to_sN_FVN, cast_to_u32N_FVN, indexFVN_,
 };
 use feldera_types::{deserialize_table_record, serialize_table_record};
 use size_of::SizeOf;
@@ -117,7 +117,7 @@ record! {
         struct_array: Vec<Basic> = "struct_array", |_| None,
         string_string_map: BTreeMap<String, String> = "string_string_map", |_| None,
         string_struct_map: BTreeMap<String, Basic> = "string_struct_map", |_| None,
-        variant: Variant = "variant", |_| None,
+        variant: SqlVariant = "variant", |_| None,
         uuid: Uuid = "uuid", |_| None,
     }
 }
@@ -144,7 +144,7 @@ record! {
         struct_array: Option<Vec<Basic>> = "struct_array", |_| Some(None),
         string_string_map: Option<BTreeMap<String, String>> = "string_string_map", |_| Some(None),
         string_struct_map: Option<BTreeMap<String, Basic>> = "string_struct_map", |_| Some(None),
-        variant: Option<Variant> = "variant", |_| Some(None),
+        variant: Option<SqlVariant> = "variant", |_| Some(None),
         uuid: Option<Uuid> = "uuid", |_| Some(None),
     }
 }
@@ -250,9 +250,9 @@ record! {
 record! {
     /// A row of
     /// [`avro_parser::variant_relation`](crate::test::suites::avro_parser::variant_relation),
-    /// with the VARIANTs in both of the engine's representations.
+    /// with two VARIANT columns.
     AvroVariant["avro_variant"] {
-        v1: Variant = "v1", |_| None,
+        v1: SqlVariant = "v1", |_| None,
         v2: FlatVariant = "v2", |_| None,
     }
 }
@@ -335,8 +335,8 @@ record! {
     /// A row of [`parquet::variant_relation`](crate::test::suites::parquet::variant_relation).
     ParquetVariant["parquet_variant"] {
         id: i64 = "id", |_| None,
-        v: Option<Variant> = "v", |_| Some(None),
-        json_v: Option<Variant> = "json_v", |_| Some(None),
+        v: Option<SqlVariant> = "v", |_| Some(None),
+        json_v: Option<SqlVariant> = "json_v", |_| Some(None),
     }
 }
 
@@ -422,7 +422,7 @@ record! {
         time_: Time = "time_", |_| None,
         date_: Date = "date_", |_| None,
         timestamp_: Timestamp = "timestamp_", |_| None,
-        variant_: Variant = "variant_", |_| None,
+        variant_: SqlVariant = "variant_", |_| None,
         uuid_: Uuid = "uuid_", |_| None,
         varbinary_: ByteArray = "varbinary_", |_| None,
         struct_: Basic = "struct_", |_| None,
@@ -558,20 +558,20 @@ deserialize_table_record!(UnquotedSqlTestStruct["UnquotedSqlTestStruct", SqlVari
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 pub struct VariantTestStruct {
     pub id: i64,
-    pub v: Option<Variant>,
-    pub json_v: Option<Variant>,
+    pub v: Option<SqlVariant>,
+    pub json_v: Option<SqlVariant>,
 }
 
 serialize_table_record!(VariantTestStruct[3]{
     id["id"]: i64,
-    v["v"]: Option<Variant>,
-    json_v["json_v"]: Option<Variant>
+    v["v"]: Option<SqlVariant>,
+    json_v["json_v"]: Option<SqlVariant>
 });
 
 deserialize_table_record!(VariantTestStruct["VariantTestStruct", SqlVariant, 3] {
     (id, "id", false, i64, |_| None),
-    (v, "v", false, Option<Variant>, |_| Some(None)),
-    (json_v, "json_v", false, Option<Variant>, |_| Some(None))
+    (v, "v", false, Option<SqlVariant>, |_| Some(None)),
+    (json_v, "json_v", false, Option<SqlVariant>, |_| Some(None))
 });
 
 // ---- Uniform-over-Iceberg tables (columnMapping.mode = 'id') --------------
@@ -728,7 +728,7 @@ pub struct CdcAllTypesStruct {
     pub col_timestamp: Option<String>,
     pub col_timestamptz: Option<String>,
     pub col_uuid: Option<String>,
-    pub col_jsonb: Option<feldera_sqllib::Variant>,
+    pub col_jsonb: Option<feldera_sqllib::SqlVariant>,
     pub col_bytea: Option<ByteArray>,
     pub col_numeric: Option<String>,
     pub col_smallint: Option<i16>,
@@ -750,7 +750,7 @@ feldera_types::deserialize_table_record!(CdcAllTypesStruct["CdcAllTypesStruct", 
     (col_timestamp, "col_timestamp", true, Option<String>, |_| Some(None)),
     (col_timestamptz, "col_timestamptz", true, Option<String>, |_| Some(None)),
     (col_uuid, "col_uuid", true, Option<String>, |_| Some(None)),
-    (col_jsonb, "col_jsonb", true, Option<feldera_sqllib::Variant>, |_| Some(None)),
+    (col_jsonb, "col_jsonb", true, Option<feldera_sqllib::SqlVariant>, |_| Some(None)),
     (col_bytea, "col_bytea", true, Option<ByteArray>, |_| Some(None)),
     (col_numeric, "col_numeric", true, Option<String>, |_| Some(None)),
     (col_smallint, "col_smallint", true, Option<i16>, |_| Some(None)),
@@ -772,7 +772,7 @@ feldera_types::serialize_table_record!(CdcAllTypesStruct[19]{
     col_timestamp["col_timestamp"]: Option<String>,
     col_timestamptz["col_timestamptz"]: Option<String>,
     col_uuid["col_uuid"]: Option<String>,
-    col_jsonb["col_jsonb"]: Option<feldera_sqllib::Variant>,
+    col_jsonb["col_jsonb"]: Option<feldera_sqllib::SqlVariant>,
     col_bytea["col_bytea"]: Option<ByteArray>,
     col_numeric["col_numeric"]: Option<String>,
     col_smallint["col_smallint"]: Option<i16>,
@@ -805,7 +805,7 @@ record! {
         time_: Time = "time_", |_| None,
         date_: Date = "date_", |_| None,
         timestamp_: Timestamp = "timestamp_", |_| None,
-        variant_: Variant = "variant_", |_| None,
+        variant_: SqlVariant = "variant_", |_| None,
         uuid_: Uuid = "uuid_", |_| None,
         varbinary_: ByteArray = "varbinary_", |_| None,
         struct_: Basic = "struct_", |_| None,

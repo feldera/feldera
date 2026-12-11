@@ -8,7 +8,7 @@ use dbsp_connectors::format::parquet::relation_to_arrow_fields;
 use dbsp_connectors::integrated::delta_table::{
     delta_input_serde_config, delta_output_serde_config,
 };
-use feldera_sqllib::Variant;
+use feldera_sqllib::SqlVariant;
 use feldera_types::serde_with_context::DeserializeWithContext;
 use feldera_types::serde_with_context::serialize::SerializeWithContextWrapper;
 use proptest::prelude::{Arbitrary, Strategy};
@@ -40,30 +40,30 @@ fn delta_test_record(bigint: i64) -> DeltaTestStruct {
 #[test]
 fn delta_output_typed_variant_serialization_test() {
     use chrono::NaiveDate;
-    use feldera_sqllib::{ByteArray, Date, SqlString, Timestamp};
+    use feldera_sqllib::{ByteArray, Date, SqlDecimal, SqlString, Timestamp};
     use feldera_types::transport::delta_table::DeltaVariantEncoding;
 
     init_logging();
 
-    let key = |k: &str| Variant::String(SqlString::from_ref(k));
-    let variant = Variant::Map(
-        BTreeMap::from([
-            (
-                key("date"),
-                Variant::Date(Date::from_date(
-                    NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
-                )),
-            ),
-            (key("dec"), Variant::SqlDecimal((12_345, 2))),
-            (key("bin"), Variant::Binary(ByteArray::new(&[1, 2, 3]))),
-            (key("int"), Variant::BigInt(42)),
-            (
-                key("ts"),
-                Variant::Timestamp(Timestamp::from_microseconds(1_756_684_800_000_000)),
-            ),
-        ])
-        .into(),
-    );
+    let key = |k: &str| SqlVariant::from(SqlString::from_ref(k));
+    let variant = SqlVariant::from(std::sync::Arc::new(BTreeMap::from([
+        (
+            key("date"),
+            SqlVariant::from(Date::from_date(
+                NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
+            )),
+        ),
+        (
+            key("dec"),
+            SqlVariant::from(SqlDecimal::<38, 2>::new(12_345, 2).unwrap()),
+        ),
+        (key("bin"), SqlVariant::from(ByteArray::new(&[1, 2, 3]))),
+        (key("int"), SqlVariant::from(42i64)),
+        (
+            key("ts"),
+            SqlVariant::from(Timestamp::from_microseconds(1_756_684_800_000_000)),
+        ),
+    ])));
 
     let mut record = delta_test_record(0);
     record.variant = variant.clone();

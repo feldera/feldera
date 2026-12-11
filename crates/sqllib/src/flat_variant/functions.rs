@@ -11,10 +11,8 @@ use crate::flat_variant::{
     Container, FlatVariant, TAG_ARRAY, TAG_BOOLEAN, TAG_DATE, TAG_MAP, TAG_STRING, TAG_TIME,
     TAG_TIMESTAMP, Writer, build_document_infallible, cmp_values,
 };
-// The path-label helpers are shared with the enum implementation; they
-// move here when Variant is deprecated.
-use crate::variant::{append_path_component, predicate_keeps};
-use crate::{Array, Date, Map, SqlString, Time, Timestamp};
+use crate::{Array, Date, Map, SqlString, SqlVariant, Time, Timestamp};
+use feldera_types::serde_with_context::{DeserializeWithContext, SqlSerdeConfig};
 
 // Indexing (VARIANT_INDEX opcode), native on the flat encoding
 
@@ -130,9 +128,60 @@ pub fn variantnull_fv() -> FlatVariant {
     FlatVariant::variant_null()
 }
 
-// No from_json_string2: the compiler emits `from_json_string` (variant.rs)
-// in both variant modes; its AUX type parameter is generic on every
-// implementing type, so FlatVariant programs use it unchanged.
+/// Parses `json` as a `T`, or returns `None` if it is not one.
+///
+/// The compiler declares the deserializer of every record with `SqlVariant` connector
+/// metadata.
+pub fn from_json_string<T>(json: &str) -> Option<T>
+where
+    T: for<'de> DeserializeWithContext<'de, SqlSerdeConfig, SqlVariant>,
+{
+    T::deserialize_with_context(
+        &mut serde_json::Deserializer::from_str(json),
+        &SqlSerdeConfig::default(),
+    )
+    .ok()
+}
+
+/// An item is kept only when the predicate is 'true', like a SQL WHERE clause.
+fn predicate_keeps<B: Into<Option<bool>>>(result: B) -> bool {
+    result.into() == Some(true)
+}
+
+/// True if the key can appear in a path without quotes.
+fn is_identifier_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Append a member-access component to a path.  A key that is not an
+/// identifier is double-quoted, with backslashes escaping embedded quotes
+/// and backslashes, so that paths are unambiguous: the key `a.b` produces
+/// the path component `"a.b"`, distinct from the nested path `a.b`.
+fn append_path_component(prefix: &str, key: &str) -> String {
+    let mut result = String::with_capacity(prefix.len() + key.len() + 4);
+    result.push_str(prefix);
+    if !prefix.is_empty() {
+        result.push('.');
+    }
+    if is_identifier_key(key) {
+        result.push_str(key);
+    } else {
+        result.push('"');
+        for c in key.chars() {
+            if c == '"' || c == '\\' {
+                result.push('\\');
+            }
+            result.push(c);
+        }
+        result.push('"');
+    }
+    result
+}
 
 /// The str of an encoded string key.
 fn key_str(key: &[u8]) -> &str {
@@ -578,4 +627,44 @@ where
     R: Into<Option<FlatVariant>>,
 {
     variant_deep_map_fv_(value?, mapper)
+}
+
+#[cfg(test)]
+mod test {
+    use super::from_json_string;
+    use crate::SqlString;
+
+    /// A record declared as the compiler declares one, with `SqlVariant` connector metadata,
+    /// parses from JSON text.
+    #[test]
+    fn from_json_string_parses_a_compiled_record() {
+        use crate::SqlVariant;
+        use feldera_types::deserialize_table_record;
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Address {
+            city: Option<SqlString>,
+            number: Option<i32>,
+        }
+        deserialize_table_record!(Address["Address", SqlVariant, 2] {
+            (city, "city", false, Option<SqlString>, |_| Some(None)),
+            (number, "number", false, Option<i32>, |_| Some(None))
+        });
+
+        assert_eq!(
+            from_json_string::<Address>(r#"{"city": "Paris", "number": 7}"#),
+            Some(Address {
+                city: Some(SqlString::from_ref("Paris")),
+                number: Some(7),
+            })
+        );
+        assert_eq!(
+            from_json_string::<Address>(r#"{"city": "Paris"}"#),
+            Some(Address {
+                city: Some(SqlString::from_ref("Paris")),
+                number: None,
+            })
+        );
+        assert_eq!(from_json_string::<Address>(r#"{"city": "Paris""#), None);
+    }
 }

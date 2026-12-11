@@ -11,12 +11,8 @@
 //! The suite has two halves.  The first walks hand-picked values, chosen to
 //! test various corner cases (where bugs are the most likely): the extremes of each
 //! integer, the special floats, strings that share a prefix, decimals equal in
-//! value but not in representation, empty and nested containers, and every arm
-//! of the variant enum.  The second says the same thing over random values.
-
-// Covers the enum `Variant` alongside the other SQL types until the
-// enum is removed.
-#![allow(deprecated)]
+//! value but not in representation, empty and nested containers, and every
+//! type a VARIANT holds.  The second says the same thing over random values.
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
@@ -30,7 +26,7 @@ use dbsp::utils::tuple::TupleFormat;
 use dbsp::utils::{Tup1, Tup2, Tup3, Tup4, Tup5, Tup8, Tup9, Tup10};
 use feldera_sqllib::{
     Array, ByteArray, Date, FlatVariant, GeoPoint, LongInterval, Map, ShortInterval, SqlDecimal,
-    SqlString, Time, Timestamp, TimestampTz, Uuid, Variant, to_array, to_map,
+    SqlString, Time, Timestamp, TimestampTz, Uuid, to_array, to_map,
 };
 use proptest::prelude::*;
 
@@ -659,89 +655,51 @@ fn maps_and_nesting() {
     check_all("BTreeMap nested", &btree_map_nested_values());
 }
 
-/// One value of every `Variant` arm, in declaration order, plus a second of
-/// several arms so that ordering within an arm is exercised too.
-fn variants() -> Vec<Variant> {
-    vec![
-        Variant::SqlNull,
-        Variant::VariantNull,
-        Variant::Boolean(false),
-        Variant::Boolean(true),
-        Variant::TinyInt(i8::MIN),
-        Variant::TinyInt(i8::MAX),
-        Variant::SmallInt(i16::MIN),
-        Variant::Int(i32::MIN),
-        Variant::Int(i32::MAX),
-        Variant::BigInt(i64::MIN),
-        Variant::UTinyInt(0),
-        Variant::USmallInt(u16::MAX),
-        Variant::UInt(0),
-        Variant::UBigInt(u64::MAX),
-        Variant::Real(F32::from(f32::NEG_INFINITY)),
-        Variant::Real(F32::from(f32::NAN)),
-        Variant::Double(F64::from(0.0)),
-        Variant::Double(F64::from(f64::NAN)),
-        Variant::SqlDecimal((i128::MIN, 0)),
-        Variant::SqlDecimal((0, 2)),
-        Variant::String(SqlString::from("")),
-        Variant::String(SqlString::from("a")),
-        Variant::Date(Date::from_days(i32::MIN)),
-        Variant::Time(Time::from_nanoseconds(0)),
-        Variant::Timestamp(Timestamp::from_microseconds(i64::MIN)),
-        Variant::ShortInterval(ShortInterval::from_microseconds(-1)),
-        Variant::LongInterval(LongInterval::from_months(-1)),
-        Variant::Binary(ByteArray::new(&[])),
-        Variant::Binary(ByteArray::new(&[0])),
-        Variant::Geometry(GeoPoint::new(0.0, 0.0)),
-        Variant::Uuid(Uuid::from_bytes([0; 16])),
-        Variant::TimestampTz(TimestampTz::from_microseconds(0)),
-    ]
-}
-
-#[test]
-fn variant_arms() {
-    // The arms order by their position in the enum first and by their payload
-    // second.  Both sides derive that order, so the two derives have to agree
-    // on the variant sequence as well as on every payload type.
-    check_all("Variant", &variants());
-}
-
-#[test]
-fn variant_containers() {
-    // The recursive arms: an array of variants and a map keyed by variants.
-    // These are the arms `rkyv` boxes out of line, so their comparison goes
-    // through a pointer that the archived form resolves differently.
-    let leaves = [
-        Variant::SqlNull,
-        Variant::Int(0),
-        Variant::String(SqlString::from("a")),
-    ];
+/// One value of every type a VARIANT holds, in tag order, plus a second of
+/// several types so that ordering within a type is exercised too; then
+/// containers, and documents parsed from JSON.
+fn flat_variants() -> Vec<FlatVariant> {
     let mut values = vec![
-        Variant::Array(to_array(Vec::new())),
-        Variant::Map(to_map(BTreeMap::new())),
+        FlatVariant::sql_null(),
+        FlatVariant::variant_null(),
+        FlatVariant::from(false),
+        FlatVariant::from(true),
+        FlatVariant::from(i8::MIN),
+        FlatVariant::from(i8::MAX),
+        FlatVariant::from(i16::MIN),
+        FlatVariant::from(i32::MIN),
+        FlatVariant::from(i32::MAX),
+        FlatVariant::from(i64::MIN),
+        FlatVariant::from(0u8),
+        FlatVariant::from(u16::MAX),
+        FlatVariant::from(0u32),
+        FlatVariant::from(u64::MAX),
+        FlatVariant::from(F32::from(f32::NEG_INFINITY)),
+        FlatVariant::from(F32::from(f32::NAN)),
+        FlatVariant::from(F64::from(0.0)),
+        FlatVariant::from(F64::from(f64::NAN)),
+        FlatVariant::from(SqlDecimal::<38, 0>::MIN),
+        FlatVariant::from(SqlDecimal::<38, 2>::new(0, 2).unwrap()),
+        FlatVariant::from(SqlString::from("")),
+        FlatVariant::from(SqlString::from("a")),
+        FlatVariant::from(Date::from_days(i32::MIN)),
+        FlatVariant::from(Time::from_nanoseconds(0)),
+        FlatVariant::from(Timestamp::from_microseconds(i64::MIN)),
+        FlatVariant::from(ShortInterval::from_microseconds(-1)),
+        FlatVariant::from(LongInterval::from_months(-1)),
+        FlatVariant::from(ByteArray::new(&[])),
+        FlatVariant::from(ByteArray::new(&[0])),
+        FlatVariant::from(GeoPoint::new(0.0, 0.0)),
+        FlatVariant::from(Uuid::from_bytes([0; 16])),
+        FlatVariant::from(TimestampTz::from_microseconds(0)),
     ];
-    for leaf in &leaves {
-        values.push(Variant::Array(to_array(vec![leaf.clone()])));
-        values.push(Variant::Array(to_array(vec![leaf.clone(), leaf.clone()])));
-        values.push(Variant::Map(to_map(BTreeMap::from([(
-            leaf.clone(),
-            Variant::Int(1),
+    // Maps keyed by values that are not strings, which JSON cannot write.
+    for key in [FlatVariant::sql_null(), FlatVariant::from(0i32)] {
+        values.push(FlatVariant::from(to_map(BTreeMap::from([(
+            key,
+            FlatVariant::from(1i32),
         )]))));
     }
-    // An array of arrays and a map of maps, so the recursion goes two deep.
-    values.push(Variant::Array(to_array(vec![Variant::Array(to_array(
-        vec![Variant::Int(0)],
-    ))])));
-    values.push(Variant::Map(to_map(BTreeMap::from([(
-        Variant::Int(0),
-        Variant::Map(to_map(BTreeMap::from([(Variant::Int(1), Variant::Int(2))]))),
-    )]))));
-    check_all("Variant container arms", &values);
-}
-
-/// FlatVariant tests.
-fn flat_variants() -> Vec<FlatVariant> {
-    let mut values: Vec<FlatVariant> = variants().into_iter().map(FlatVariant::from).collect();
     for document in [
         "null",
         "false",
@@ -855,31 +813,31 @@ fn tuples() {
         ],
     );
     check_all(
-        "Tup5<Variant, SqlDecimal, F64, Option<SqlString>, Vec<i32>>",
+        "Tup5<FlatVariant, SqlDecimal, F64, Option<SqlString>, Vec<i32>>",
         &[
             Tup5::new(
-                Variant::SqlNull,
+                FlatVariant::sql_null(),
                 SqlDecimal::<12, 2>::new(0, 2).unwrap(),
                 F64::from(f64::NAN),
                 None,
                 Vec::new(),
             ),
             Tup5::new(
-                Variant::SqlNull,
+                FlatVariant::sql_null(),
                 SqlDecimal::<12, 2>::new(0, 2).unwrap(),
                 F64::from(f64::NAN),
                 None,
                 vec![0i32],
             ),
             Tup5::new(
-                Variant::SqlNull,
+                FlatVariant::sql_null(),
                 SqlDecimal::<12, 2>::new(0, 2).unwrap(),
                 F64::from(f64::NAN),
                 Some(SqlString::from("")),
                 Vec::new(),
             ),
             Tup5::new(
-                Variant::Int(0),
+                FlatVariant::from(0i32),
                 SqlDecimal::<12, 2>::MIN,
                 F64::from(f64::NEG_INFINITY),
                 None,
@@ -1620,21 +1578,20 @@ fn decimal_any<const P: usize, const S: usize>() -> BoxedStrategy<SqlDecimal<P, 
 /// value rather than at its first byte.
 fn flat_variant_any() -> BoxedStrategy<FlatVariant> {
     let leaf = prop_oneof![
-        Just(Variant::SqlNull),
-        Just(Variant::VariantNull),
-        any::<bool>().prop_map(Variant::Boolean),
-        i64_any().prop_map(Variant::BigInt),
-        f64_any().prop_map(Variant::Double),
-        sql_string_any().prop_map(Variant::String),
+        Just(FlatVariant::sql_null()),
+        Just(FlatVariant::variant_null()),
+        any::<bool>().prop_map(FlatVariant::from),
+        i64_any().prop_map(FlatVariant::from),
+        f64_any().prop_map(FlatVariant::from),
+        sql_string_any().prop_map(FlatVariant::from),
     ];
     leaf.prop_recursive(3, 24, 3, |inner| {
         prop_oneof![
-            prop::collection::vec(inner.clone(), 0..3).prop_map(|v| Variant::Array(to_array(v))),
-            prop::collection::btree_map(sql_string_any().prop_map(Variant::String), inner, 0..3)
-                .prop_map(|m| Variant::Map(to_map(m))),
+            prop::collection::vec(inner.clone(), 0..3).prop_map(|v| FlatVariant::from(to_array(v))),
+            prop::collection::btree_map(sql_string_any().prop_map(FlatVariant::from), inner, 0..3)
+                .prop_map(|m| FlatVariant::from(to_map(m))),
         ]
     })
-    .prop_map(FlatVariant::from)
     .boxed()
 }
 
@@ -1936,15 +1893,14 @@ fn hashing_temporal_and_spatial() {
     check_hash_all("Uuid", &uuid_values());
 }
 
-/// Two of the things the ordering half covers this one cannot: the legacy
-/// variant and tuples of more than eight fields.  Neither reproduces the
-/// decoded hash yet, so both decline, and a caller reads the decline and
-/// decodes the value instead.
+/// One of the things the ordering half covers this one cannot: tuples of more
+/// than eight fields.  They do not reproduce the decoded hash yet, so they
+/// decline, and a caller reads the decline and decodes the value instead.
 ///
-/// Declining is an answer, not a missing implementation.  Both archived forms
-/// implement the trait, so a caller bounded on `Archived<K>: HashRepr`
-/// compiles for them and takes the fallback; without that it would fail to
-/// build for any key of nine or more columns, and for every VARIANT.
+/// Declining is an answer, not a missing implementation.  The archived form
+/// implements the trait, so a caller bounded on `Archived<K>: HashRepr`
+/// compiles for it and takes the fallback; without that it would fail to
+/// build for any key of nine or more columns.
 #[test]
 fn the_types_that_decline_say_so_rather_than_answer() {
     let wide = Tup9::new(0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64);
@@ -1953,17 +1909,12 @@ fn the_types_that_decline_say_so_rather_than_answer() {
     let archived = unsafe { root::<Tup9<i64, i64, i64, i64, i64, i64, i64, i64, i64>>(&bytes) };
     assert_eq!(dbsp::dynamic::archived_hash(archived), None);
 
-    let variant = Variant::String(SqlString::from("a"));
-    let bytes = archive(&variant);
-    // SAFETY: `bytes` came from `archive` on the line above.
-    let archived = unsafe { root::<Variant>(&bytes) };
-    assert_eq!(dbsp::dynamic::archived_hash(archived), None);
-
     // And declining spreads, so a container of one declines too.
-    let held = vec![Variant::String(SqlString::from("a"))];
+    let held = vec![wide];
     let bytes = archive(&held);
     // SAFETY: `bytes` came from `archive` on the line above.
-    let archived = unsafe { root::<Vec<Variant>>(&bytes) };
+    let archived =
+        unsafe { root::<Vec<Tup9<i64, i64, i64, i64, i64, i64, i64, i64, i64>>>(&bytes) };
     assert_eq!(dbsp::dynamic::archived_hash(archived), None);
 }
 
