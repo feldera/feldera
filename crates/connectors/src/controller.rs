@@ -4299,6 +4299,11 @@ impl CircuitThread {
 
         let transaction_state = self.controller.get_transaction_state();
 
+        // Read this before the block below clears `replay_finalize`: the step
+        // that commits the last replayed transaction still carries replayed
+        // output.
+        let replayed_output = self.replaying() || self.replay_finalize;
+
         if transaction_state == TransactionState::None {
             let bootstrapping = self.circuit.bootstrap_in_progress();
 
@@ -4367,7 +4372,7 @@ impl CircuitThread {
             ft.sync_step()?;
         }
         // Push output batches to output pipelines.
-        self.push_output(processed_records, &paused_outputs);
+        self.push_output(processed_records, &paused_outputs, replayed_output);
         let replay_consumed = self.replay_consumed;
         if let Some(ft) = self.ft.as_mut() {
             let was_replaying = ft.is_replaying();
@@ -5410,10 +5415,12 @@ impl CircuitThread {
     /// * `processed_records` is the records processed by the pipeline *before*
     ///   this step. If `processed_records` is `None`, we're in the middle of a
     ///   transaction and the records are not fully processed yet.
+    /// * `replayed` is true if this step ran a transaction from the journal.
     fn push_output(
         &mut self,
         processed_records: Option<ProcessedRecords>,
         paused_outputs: &HashSet<EndpointId>,
+        replayed: bool,
     ) {
         let silent_bootstrap =
             self.silent_bootstrap && self.controller.status.bootstrap_in_progress();
@@ -5565,6 +5572,7 @@ impl CircuitThread {
                     batch_type: OutputBatchType::Delta,
                     data: Some(batch),
                     processed_records,
+                    replayed,
                 });
 
                 // Wake up the output thread.  We're not trying to be smart here and
@@ -7642,6 +7650,11 @@ struct BatchQueueEntry {
     /// This is `None` if we're in the middle of a transaction and the records
     /// are not fully processed yet.
     processed_records: Option<ProcessedRecords>,
+
+    /// True if the batch is the output of a transaction replayed from the
+    /// journal.  The output thread sends such a batch without the output
+    /// buffer.
+    replayed: bool,
 }
 
 /// A lock-free queue used to send output batches from the circuit thread
@@ -10268,6 +10281,7 @@ impl ControllerInner {
                 batch_type: OutputBatchType::Snapshot,
                 data: None,
                 processed_records,
+                replayed: false,
             });
         } else {
             let merged = snapshot_readers.whole;
@@ -10278,6 +10292,7 @@ impl ControllerInner {
                 batch_type: OutputBatchType::Snapshot,
                 data: Some(merged),
                 processed_records,
+                replayed: false,
             });
         }
 
@@ -10312,6 +10327,7 @@ impl ControllerInner {
             batch_type: OutputBatchType::Delta,
             data: None,
             processed_records,
+            replayed: false,
         });
         endpoint.unparker.unpark();
     }
@@ -10435,6 +10451,7 @@ impl ControllerInner {
                 batch_type,
                 data,
                 processed_records,
+                replayed,
             }) = queue.pop()
             {
                 // Dequeue the next output batch. If output buffering is enabled, push it to the
@@ -10446,7 +10463,19 @@ impl ControllerInner {
                 // trace!("Pushing {num_records} records to output endpoint {endpoint_name}");
 
                 // Buffer the new output if buffering is enabled.
-                if output_buffer_config.enable_output_buffer && batch_type == OutputBatchType::Delta
+                //
+                // Replayed output does not use the buffer (issue #8318).  The
+                // sink can already have a part of it, so it must get each
+                // replayed transaction again as it is: the buffer would cancel
+                // a delete with an insert that the sink already has.  Replayed
+                // batches come before all other deltas that have data, so the
+                // buffer is empty while they pass.  If it was not, a replayed
+                // batch would pass the buffered output and change the order at
+                // the sink.
+                debug_assert!(!replayed || output_buffer.is_empty());
+                if output_buffer_config.enable_output_buffer
+                    && batch_type == OutputBatchType::Delta
+                    && !replayed
                 {
                     output_buffer.insert(data, step, transaction, processed_records);
                     controller.status.buffer_batch(
