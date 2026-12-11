@@ -1105,6 +1105,13 @@ export type ConnectorError = {
    */
   message: string
   /**
+   * The record that the error quotes.
+   *
+   * `message` contains the same text. The field is absent when the error
+   * quotes no record, and for an error that an older version stored.
+   */
+  record?: string | null
+  /**
    * Optional tag for the error.
    *
    * The tag is used to group errors by their type.

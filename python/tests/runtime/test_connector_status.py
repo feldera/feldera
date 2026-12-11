@@ -33,6 +33,9 @@ def _assert_connector_error_list(errors: Any) -> None:
         assert isinstance(error.index, int)
         assert isinstance(error.message, str)
         assert error.tag is None or isinstance(error.tag, str)
+        assert error.record is None or (
+            isinstance(error.record, str) and error.record in error.message
+        )
 
 
 def _assert_input_status_fields(status, expected_stream: str) -> None:

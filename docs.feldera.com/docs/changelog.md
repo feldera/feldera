@@ -102,6 +102,14 @@ Source edition can be found on github.
   older checkpoints without this flag, the status reports `fatal: false`.
   `fatal_error` shows the first fatal error of the current run only, as before.
 
+- Connectors: a parse error in the connector status now has a `record` field
+  with the input record that the error quotes.  `message` still contains the
+  same text.  The quoted record is now at most 4096 characters long in the
+  status, in the log, and in the error response of HTTP ingress; before, most
+  formats quoted the whole record.  When a message is too long for the status,
+  the pipeline now shortens the text around the record and keeps the record
+  whole.
+
 - Incompatible change: `GET /v0/pipelines/{name}/samply_profile?latest=true`
   returns 204 No Content without a `Retry-After` header when no Samply
   profile was collected. Before, it returned 400 with `NoSamplyProfile`.

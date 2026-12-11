@@ -10237,6 +10237,11 @@
             "type": "string",
             "description": "Error message."
           },
+          "record": {
+            "type": "string",
+            "description": "The record that the error quotes.\n\n`message` contains the same text. The field is absent when the error\nquotes no record, and for an error that an older version stored.",
+            "nullable": true
+          },
           "tag": {
             "type": "string",
             "description": "Optional tag for the error.\n\nThe tag is used to group errors by their type.",

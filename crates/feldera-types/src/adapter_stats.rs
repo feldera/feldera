@@ -237,6 +237,13 @@ pub struct ConnectorError {
     /// Error message.
     pub message: String,
 
+    /// The record that the error quotes.
+    ///
+    /// `message` contains the same text. The field is absent when the error
+    /// quotes no record, and for an error that an older version stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+
     /// The connector reported this error as fatal.
     ///
     /// An error that a checkpoint of an older version stored has no flag, and
@@ -1026,11 +1033,33 @@ mod tests {
             index: 1,
             tag: None,
             message: "boom".to_string(),
+            record: None,
             fatal: false,
         };
 
         let json = serde_json::to_string(&error).unwrap();
         assert!(json.contains(r#""timestamp":"2026-03-08T05:26:42.442438Z""#));
+    }
+
+    #[test]
+    fn connector_error_record_json() {
+        let json = r#"{"timestamp":"2026-03-08T05:26:42Z","index":1,"message":"invalid row"}"#;
+        let mut error: ConnectorError = serde_json::from_str(json).unwrap();
+        assert_eq!(error.record, None);
+        assert!(
+            serde_json::to_value(&error)
+                .unwrap()
+                .get("record")
+                .is_none()
+        );
+
+        error.record = Some("row".to_owned());
+        let json = serde_json::to_value(&error).unwrap();
+        assert_eq!(json["record"], "row");
+        assert_eq!(
+            serde_json::from_value::<ConnectorError>(json).unwrap(),
+            error
+        );
     }
 
     #[test]
@@ -1086,6 +1115,7 @@ mod tests {
                 index: 0,
                 tag: None,
                 message: message.into(),
+                record: None,
                 fatal: false,
             }
         }
