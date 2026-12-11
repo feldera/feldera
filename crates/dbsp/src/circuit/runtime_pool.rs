@@ -178,15 +178,11 @@ impl RuntimePool {
             .with_pin_cpus(config.pin_cpus.clone());
         circuit_config.dev_tweaks.merger_threads = Some(config.merger_threads as u16);
         let worker_counters = counters.clone();
-        let handle = Runtime::run_with_cache(
-            circuit_config,
-            move |_| {
-                let worker = Runtime::worker_index();
-                let receiver = receivers.into_iter().nth(worker).unwrap();
-                worker_loop(receiver, &worker_counters);
-            },
-            Some(config.cache_mib),
-        )?;
+        let handle = Runtime::run_pool(circuit_config, config.cache_mib, move |_| {
+            let worker = Runtime::worker_index();
+            let receiver = receivers.into_iter().nth(worker).unwrap();
+            worker_loop(receiver, &worker_counters);
+        })?;
         let runtime = handle.runtime().clone();
         Ok(Self(Arc::new(PoolInner {
             config,
@@ -225,28 +221,16 @@ impl RuntimePool {
         }
     }
 
-    pub(super) fn panic_info(&self) -> Vec<(usize, ThreadType, WorkerPanicInfo)> {
-        (0..self.0.config.threads)
-            .flat_map(|worker| {
-                [ThreadType::Foreground, ThreadType::Background]
-                    .into_iter()
-                    .filter_map(move |kind| {
-                        self.0
-                            .runtime
-                            .worker_panic_info(worker, kind)
-                            .map(|info| (worker, kind, info))
-                    })
-            })
-            .collect()
-    }
-    pub(super) fn panicked(&self) -> bool {
-        !self.panic_info().is_empty()
+    /// Update the process memory limit used by the pool's shared RSS monitor.
+    pub fn set_memory_limit(&self, max_rss: Option<u64>, container_limit: Option<u64>) {
+        self.0.runtime.set_memory_limit(max_rss, container_limit);
     }
 
-    /// Returns a receiver that becomes ready, as disconnected, once a panic in
-    /// any of the pool's circuits has failed the pool.
-    pub(super) fn panic_receiver(&self) -> Receiver<()> {
-        self.0.runtime.panic_receiver()
+    pub(super) fn panic_info(&self) -> Vec<(usize, ThreadType, WorkerPanicInfo)> {
+        self.0.runtime.collect_panic_info()
+    }
+    pub(super) fn panicked(&self) -> bool {
+        self.0.runtime.panicked()
     }
 
     pub(super) fn init<F, T>(
@@ -284,7 +268,7 @@ impl RuntimePool {
             loads: self.0.loads.clone(),
             worker,
         };
-        let runtime = Runtime::for_pool(config, self.0.runtime.clone(), worker)?;
+        let runtime = Runtime::for_pool(config, &self.0.runtime, worker)?;
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         let (commands, receiver) = bounded(1);
         let (status, responses) = bounded(1);
@@ -656,7 +640,7 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
                     entries.remove(&id);
                 }
                 Err(_) => {
-                    Runtime::runtime().unwrap().stop();
+                    entry.runtime.stop_pool();
                 }
             }
         }
