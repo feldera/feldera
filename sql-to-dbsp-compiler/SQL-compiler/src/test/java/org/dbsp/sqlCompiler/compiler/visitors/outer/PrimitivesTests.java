@@ -8,6 +8,7 @@ import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.annotation.CompactName;
 import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
@@ -20,6 +21,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceMultisetOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayOutputOperator;
@@ -632,6 +634,64 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertEquals(input + ".shard_accintegral", hash(integral.output));
     }
 
+    /** A non-linear aggregate becomes a kernel that reads the changes of the input, the integral
+     * of the input after the step, and the integral of the output before the step.  An
+     * accumulator feeds the output of the kernel to the integral of the output.  The kernel
+     * keeps the list of aggregates of the aggregate. */
+    @Test
+    public void aggregateBecomesKernel() {
+        DBSPCircuit circuit = this.gen2Circuit("""
+                CREATE TABLE t(k INT, v INT);
+                CREATE VIEW a AS SELECT k, ARRAY_AGG(v) FROM t GROUP BY k;""");
+        Assert.assertTrue(all(circuit, DBSPAggregateOperator.class).isEmpty());
+        DBSPAggregateKernelOperator kernel = single(circuit, DBSPAggregateKernelOperator.class);
+        Assert.assertNotNull(kernel.aggregateList);
+        OutputPort changes = kernel.inputs.get(0);
+        OutputPort after = kernel.inputs.get(1);
+        OutputPort before = kernel.inputs.get(2);
+        assertReads(changes, DBSPAccumulatorOperator.class, 1);
+        assertReads(after, DBSPIntegralInputOperator.class, 0);
+        assertReads(before, DBSPIntegralOutputOperator.class, 0);
+        DBSPIntegralInputOperator input = after.node().to(DBSPIntegralInputOperator.class);
+        Assert.assertEquals(changes.node().getOutput(0), input.input());
+        List<DBSPIntegralInputOperator> integrals = all(circuit, DBSPIntegralInputOperator.class);
+        Assert.assertEquals(2, integrals.size());
+        DBSPIntegralInputOperator output = Linq.where(integrals, integral -> integral.output == before.node()).get(0);
+        assertReads(output.input(), DBSPAccumulatorOperator.class, 0);
+        Assert.assertEquals(kernel.outputPort(), output.input().node().inputs.get(0));
+        // As in dbsp, the integral of the input is named after the input, and the integral of
+        // the output after the aggregate
+        String source = hash(changes.node().inputs.get(0).node());
+        Assert.assertEquals(source + ".shard_accintegral", hash(input));
+        Assert.assertEquals(hash(kernel) + ".integral", hash(output));
+        Assert.assertEquals(hash(kernel) + ".integral", hash(output.output));
+    }
+
+    /** An aggregate and a join that reads its output share the two halves of the integral of
+     * that output: the kernel of the aggregate reads the output half, and a kernel of the join
+     * reads the input half.  The kernel of a MAX has a function. */
+    @Test
+    public void aggregateAndJoinShareIntegral() {
+        DBSPCircuit circuit = this.gen2Circuit("""
+                CREATE TABLE t(k INT NOT NULL, v INT NOT NULL);
+                CREATE TABLE b(k INT NOT NULL, z INT NOT NULL);
+                CREATE VIEW j AS SELECT a.k, a.m, b.z
+                FROM b JOIN (SELECT k, MAX(v) AS m FROM t GROUP BY k) a ON a.k = b.k;""");
+        DBSPAggregateKernelOperator aggregate = single(circuit, DBSPAggregateKernelOperator.class);
+        Assert.assertNull(aggregate.aggregateList);
+        DBSPOperator before = aggregate.inputs.get(2).node();
+        // The integrals of the input of the aggregate, of its output, and of the table b
+        List<DBSPIntegralInputOperator> integrals = all(circuit, DBSPIntegralInputOperator.class);
+        Assert.assertEquals(3, integrals.size());
+        List<DBSPIntegralInputOperator> shared = Linq.where(integrals, integral -> integral.output == before);
+        Assert.assertEquals(1, shared.size());
+        OutputPort after = shared.get(0).outputPort();
+        List<DBSPJoinKernelOperator> kernels = all(circuit, DBSPJoinKernelOperator.class);
+        Assert.assertEquals(1, Linq.where(kernels, kernel -> kernel.inputs.contains(after)).size());
+        // As in dbsp, the shared integral keeps the name that the aggregate gives it
+        Assert.assertEquals(hash(aggregate) + ".integral", hash(shared.get(0)));
+    }
+
     /** NOW() is a chain aggregate; a join reads its output. */
     static final String ISSUE_8088 = """
                 CREATE TABLE t(k INT, d DATE);
@@ -733,14 +793,16 @@ public class PrimitivesTests extends SqlIoTest {
     }
 
     /** The lowering keeps every persistent id of the circuit: as in dbsp, the sum of a join and
-     * the kernels of a chain aggregate and of a distinct have the id of the operator that they
-     * replace. */
+     * the kernels of a chain aggregate, of a distinct and of an aggregate have the id of the
+     * operator that they replace. */
     @Test
     public void loweringKeepsPersistentIds() {
         DBSPCompiler compiler = this.gen2Compiler(JOINS + """
                 CREATE TABLE t(k INT, v INT) WITH ('append_only' = 'true');
                 CREATE VIEW mn AS SELECT k, MIN(v) FROM t GROUP BY k;
-                CREATE VIEW d AS SELECT DISTINCT v FROM t;""");
+                CREATE VIEW d AS SELECT DISTINCT v FROM t;
+                CREATE TABLE u(k INT, v INT);
+                CREATE VIEW mx AS SELECT k, MAX(v) FROM u GROUP BY k;""");
         DBSPCircuit circuit = finalCircuit(compiler);
         Set<String> beforeLowering = persistentIds(circuit);
         Set<String> afterLowering = persistentIds(new Gen2Lowering(compiler).apply(circuit));
