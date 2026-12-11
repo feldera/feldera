@@ -5,6 +5,7 @@ import org.dbsp.sqlCompiler.circuit.ICircuit;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeltaOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPInputMapWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperatorWithError;
@@ -76,6 +77,11 @@ public class Graph extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPAccumulatorOperator operator) {
+        this.addOperator(operator);
+    }
+
+    @Override
+    public void postorder(DBSPLinearAggregateKernelOperator operator) {
         this.addOperator(operator);
     }
 
