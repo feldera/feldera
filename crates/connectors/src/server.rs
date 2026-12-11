@@ -8895,7 +8895,8 @@ pub mod test_http {
 
     /// When the leader of a distributed Delta Lake output cannot commit, every
     /// part reports the error, and no part counts its rows as written.  The
-    /// connector stays unhealthy until a later step commits.
+    /// leader gives up the batch and retries nothing, so every part stays
+    /// healthy, and a later step commits.
     #[cfg(all(feature = "with-deltalake", unix))]
     #[engine_test(requires(Multihost))]
     pub fn multihost_distributed_delta_commit_failure(engine: &dyn PipelineTestEngine) {
@@ -8947,7 +8948,6 @@ pub mod test_http {
             set_mode(0o755);
             errors.expect("every part should report the failed commit");
 
-            // The later steps commit nothing, so the leader keeps the error.
             let healths = async |pipeline: &MultihostTestPipeline| {
                 let mut healths = Vec::new();
                 for server in &pipeline.servers {
@@ -8961,16 +8961,19 @@ pub mod test_http {
                 }
                 healths
             };
-            let unhealthy = healths(&pipeline).await;
+            // A given-up batch is an error only.
+            let after_error = healths(&pipeline).await;
             assert!(
-                unhealthy.iter().flatten().any(|health| health
-                    .description
-                    .as_deref()
-                    .is_some_and(|d| d.starts_with("gave up the batch"))),
-                "{unhealthy:?}"
+                after_error
+                    .iter()
+                    .all(|health| health.as_ref().is_some_and(|health| matches!(
+                        health.status,
+                        feldera_types::adapter_stats::ConnectorHealthStatus::Healthy
+                    ))),
+                "{after_error:?}"
             );
 
-            // A step that commits makes every part healthy.
+            // A later step commits, and every part stays healthy.
             TestHttpSender::send_stream(
                 pipeline.servers[0].post("/ingress/test_input1"),
                 &[for_ids(300..600)],
@@ -8997,7 +9000,7 @@ pub mod test_http {
                 }
             })
             .await
-            .expect("every part should be healthy once a step commits");
+            .expect("a later step should commit, with every part healthy");
         });
     }
 
