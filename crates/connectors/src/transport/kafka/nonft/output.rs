@@ -812,19 +812,18 @@ mod tests {
         endpoint.push_buffer(b"will expire").unwrap();
         // This push waits until the first delivery fails and frees its queue slot.
         endpoint.push_buffer(b"also expires").unwrap();
-        wait(
-            || callbacks.metric("kafka_output_delivery_errors_total") == 2.0,
-            15_000,
-        )
-        .expect("the explicit timeout must still apply");
+        // Wait for the reports and not for the metric: the producer thread
+        // counts a failed delivery before it reports it.
+        wait(|| callbacks.errors().len() == 2, 15_000)
+            .expect("the explicit timeout must still apply");
         let errors = callbacks.errors();
         assert!(
-            errors.len() == 2
-                && errors
-                    .iter()
-                    .all(|(fatal, tag, _)| !fatal && *tag == Some("kafka_nonft_delivery")),
+            errors
+                .iter()
+                .all(|(fatal, tag, _)| !fatal && *tag == Some("kafka_nonft_delivery")),
             "{errors:?}"
         );
+        assert_eq!(callbacks.metric("kafka_output_delivery_errors_total"), 2.0);
         assert_no_loss_in_health(&callbacks);
         cluster.broker_up(1).unwrap();
         // Use this producer's connection and metadata: probing with another
