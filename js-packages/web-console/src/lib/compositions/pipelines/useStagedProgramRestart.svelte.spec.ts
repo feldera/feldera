@@ -34,6 +34,7 @@ vi.mock('$app/state', () => ({ page: { data: { feldera } } }))
 // Imported AFTER vi.mock so the mocks take effect.
 import { usePipelineList, useUpdatePipelineList } from './usePipelineList.svelte'
 import {
+  STOP_TIMEOUT_MS,
   useStagedProgramRestart,
   useStagedProgramRestartWatcher
 } from './useStagedProgramRestart.svelte'
@@ -174,6 +175,29 @@ describe('useStagedProgramRestart: restart', () => {
     expect(entry()).toBeUndefined()
     expect(toasts).toEqual(['Restarting the pipeline with the changes: Unable to kill'])
     expect(api.postPipelineStartStaged).not.toHaveBeenCalled()
+  })
+
+  it('ends a restart whose stop hangs, and reports it', async () => {
+    vi.useFakeTimers()
+    try {
+      mountWatcher()
+      poll(pipeline('Running', staged('Success')))
+      const done = restarts.restart(pipeline('Running', staged('Success')), 2)
+      await vi.advanceTimersByTimeAsync(0)
+      poll(pipeline('Stopping', staged('Success')))
+      await vi.advanceTimersByTimeAsync(STOP_TIMEOUT_MS - 1)
+      expect(entry()?.phase).toBe('restarting')
+
+      await vi.advanceTimersByTimeAsync(1)
+      await done
+      expect(entry()).toBeUndefined()
+      expect(api.postPipelineStartStaged).not.toHaveBeenCalled()
+      expect(toasts).toEqual([
+        'Restarting the pipeline with the changes: The pipeline did not stop in 10 minutes'
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('does not start a pipeline that was deleted while it stopped', async () => {

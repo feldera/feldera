@@ -5,7 +5,11 @@
 import { describe, expect, it } from 'vitest'
 import type { StagedProgramRestart } from '#lib/compositions/pipelines/useStagedProgramRestart.svelte.ts'
 import type { PipelineStatus, StagedProgramStatus } from '#lib/services/pipelineManager.ts'
-import { stagedDiffSubject, stagedProgramBannerState } from './stagedProgram'
+import {
+  stagedDiffSubject,
+  stagedProgramBannerState,
+  stagedReviewDescription
+} from './stagedProgram'
 
 const staged = (status: StagedProgramStatus['status'], version = 2): StagedProgramStatus => ({
   version,
@@ -30,14 +34,17 @@ describe('stagedProgramBannerState', () => {
     ['SqlError', 'Fix the errors to apply your changes', 'schedule', 'Schedule', true],
     ['RustError', 'Fix the errors to apply your changes', 'schedule', 'Schedule', true],
     ['SystemError', 'Fix the errors to apply your changes', 'schedule', 'Schedule', true]
-  ] as const)('a running pipeline with a %s staged program shows "%s" and %s', (status, message, action, label, isDisabled) => {
-    expect(stagedProgramBannerState('Running', staged(status), undefined)).toEqual({
-      isRestarting: false,
-      title: 'Code changed',
-      message,
-      apply: { action, label, isDisabled }
-    })
-  })
+  ] as const)(
+    'a running pipeline with a %s staged program shows "%s" and %s',
+    (status, message, action, label, isDisabled) => {
+      expect(stagedProgramBannerState('Running', staged(status), undefined)).toEqual({
+        isRestarting: false,
+        title: 'Code changed',
+        message,
+        apply: { action, label, isDisabled }
+      })
+    }
+  )
 
   it('a stopped pipeline starts instead of restarting', () => {
     expect(stagedProgramBannerState('Stopped', staged('Success'), undefined)).toMatchObject({
@@ -91,5 +98,37 @@ describe('stagedDiffSubject', () => {
   it('is SQL when no file has a running version', () => {
     expect(stagedDiffSubject([{ name: 'program.sql' }, stubs])).toBe('SQL')
     expect(stagedDiffSubject([])).toBe('SQL')
+  })
+})
+
+describe('stagedReviewDescription', () => {
+  const stateLoss =
+    'The restart stops the pipeline without a checkpoint, so the pipeline loses its state.'
+
+  it('warns that the open-source edition loses the state of a running pipeline', () => {
+    expect(
+      stagedReviewDescription({ action: 'restart', isStopped: false, isEnterprise: false })
+    ).toBe(
+      `The pipeline restarts with your changes. ${stateLoss} Review how they change the pipeline.`
+    )
+    expect(
+      stagedReviewDescription({ action: 'schedule', isStopped: false, isEnterprise: false })
+    ).toBe(
+      `The pipeline restarts with your changes when they compile. ${stateLoss} Review how they change the pipeline.`
+    )
+  })
+
+  it('has no warning when the enterprise edition stops with a checkpoint', () => {
+    expect(
+      stagedReviewDescription({ action: 'restart', isStopped: false, isEnterprise: true })
+    ).toBe('The pipeline restarts with your changes. Review how they change the pipeline.')
+  })
+
+  it('a stopped pipeline starts, and has no state to lose', () => {
+    expect(
+      stagedReviewDescription({ action: 'schedule', isStopped: true, isEnterprise: false })
+    ).toBe(
+      'The pipeline starts with your changes when they compile. Review how they change the pipeline.'
+    )
   })
 })

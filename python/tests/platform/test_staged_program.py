@@ -20,7 +20,7 @@ CREATE MATERIALIZED VIEW v1 AS SELECT x FROM t;
 SQL_V2 = SQL_V1 + "CREATE MATERIALIZED VIEW v2 AS SELECT x * 2 AS y FROM t;\n"
 
 
-def start_running_pipeline(pipeline_name: str, **runtime_config):
+def start_running_pipeline(pipeline_name: str, sql: str = SQL_V1, **runtime_config):
     if "staged_program" not in (
         get(f"{API_PREFIX}/config").json().get("unstable_features") or ""
     ).split(","):
@@ -28,7 +28,7 @@ def start_running_pipeline(pipeline_name: str, **runtime_config):
     pipeline = PipelineBuilder(
         TEST_CLIENT,
         pipeline_name,
-        sql=SQL_V1,
+        sql=sql,
         runtime_config=RuntimeConfig(
             workers=FELDERA_TEST_NUM_WORKERS,
             hosts=FELDERA_TEST_NUM_HOSTS,
@@ -143,3 +143,23 @@ def test_staged_program_discard_and_errors(pipeline_name):
     assert err.value.error_code == "StagedProgramNotReady"
     assert pipeline.status() == PipelineStatus.STOPPED
     assert pipeline.program_code() == active_code
+
+
+@gen_pipeline_name
+def test_staged_program_diff_refuses_lateness(pipeline_name):
+    """The diff of a staged program fails if the program has lateness, which blocks a bootstrap."""
+    sql = """CREATE TABLE t(x INT) WITH ('materialized' = 'true');
+CREATE MATERIALIZED VIEW v1 AS SELECT COUNT(*) AS c FROM t;
+LATENESS v1.c 0;
+"""
+    pipeline = start_running_pipeline(pipeline_name, sql=sql)
+    pipeline.stage(
+        sql=sql + "CREATE MATERIALIZED VIEW v2 AS SELECT MAX(x) AS m FROM t;\n",
+        timeout_s=600.0,
+    )
+
+    response = get(f"{API_PREFIX}/pipelines/{pipeline_name}/staged/diff")
+    assert response.status_code == 400, response.text
+    error = response.json()
+    assert error["error_code"] == "BootstrapNotAllowed", error
+    assert "lateness" in error["message"]
