@@ -9707,6 +9707,42 @@ export type PatchStagedProgramResponses = {
 export type PatchStagedProgramResponse =
   PatchStagedProgramResponses[keyof PatchStagedProgramResponses]
 
+export type GetStagedProgramDiffData = {
+  body?: never
+  path: {
+    /**
+     * Unique pipeline name
+     */
+    pipeline_name: string
+  }
+  query?: never
+  url: '/v0/pipelines/{pipeline_name}/staged/diff'
+}
+
+export type GetStagedProgramDiffErrors = {
+  /**
+   * The change cannot be bootstrapped
+   */
+  400: ErrorResponse
+  /**
+   * Pipeline with that name does not exist, it has no staged program, or the SQL of the active or the staged program is not compiled
+   */
+  404: ErrorResponse
+  500: ErrorResponse
+}
+
+export type GetStagedProgramDiffError = GetStagedProgramDiffErrors[keyof GetStagedProgramDiffErrors]
+
+export type GetStagedProgramDiffResponses = {
+  /**
+   * Diff successfully computed
+   */
+  200: PipelineDiff
+}
+
+export type GetStagedProgramDiffResponse =
+  GetStagedProgramDiffResponses[keyof GetStagedProgramDiffResponses]
+
 export type PostPipelineStartData = {
   body?: never
   path: {

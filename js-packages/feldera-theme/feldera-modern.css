@@ -144,17 +144,17 @@
   --color-success-contrast-800: var(--color-success-contrast-light);
   --color-success-contrast-900: var(--color-success-contrast-light);
   --color-success-contrast-950: var(--color-success-contrast-light);
-  --color-warning-50: oklch(98.02% 0.11 108.28deg);
-  --color-warning-100: oklch(93.99% 0.12 106.58deg);
-  --color-warning-200: oklch(89.75% 0.14 104.66deg);
-  --color-warning-300: oklch(85.8% 0.15 102.97deg);
-  --color-warning-400: oklch(81.59% 0.15 101.16deg);
+  --color-warning-50: oklch(98.66% 0.023 95.95deg);
+  --color-warning-100: oklch(96.32% 0.037 96.36deg);
+  --color-warning-200: oklch(91.64% 0.065 97.16deg);
+  --color-warning-300: oklch(86.96% 0.093 97.97deg);
+  --color-warning-400: oklch(82.28% 0.122 98.77deg);
   --color-warning-500: oklch(77.6% 0.15 99.58deg);
-  --color-warning-600: oklch(71.88% 0.14 99.55deg);
-  --color-warning-700: oklch(66.05% 0.13 99.55deg);
-  --color-warning-800: oklch(60.08% 0.12 99.51deg);
-  --color-warning-900: oklch(53.96% 0.11 99.49deg);
-  --color-warning-950: oklch(47.66% 0.1 99.44deg);
+  --color-warning-600: oklch(65.58% 0.124 98.77deg);
+  --color-warning-700: oklch(53.56% 0.099 97.97deg);
+  --color-warning-800: oklch(41.53% 0.073 97.16deg);
+  --color-warning-900: oklch(29.51% 0.048 96.35deg);
+  --color-warning-950: oklch(23.5% 0.035 95.95deg);
   --color-warning-contrast-dark: var(--color-surface-950);
   --color-warning-contrast-light: var(--color-surface-50);
   --color-warning-contrast-50: var(--color-warning-contrast-dark);
@@ -524,4 +524,10 @@
 .pane-divider-vertical:hover,
 .pane-divider-vertical:active {
   background-color: var(--color-secondary-500);
+}
+
+/* Skeleton gives the tonal warning text shade 950-50, which looks like regular text. Shade
+   700-300 sets the warning apart. */
+@utility preset-tonal-warning {
+  color: var(--color-warning-800-200);
 }

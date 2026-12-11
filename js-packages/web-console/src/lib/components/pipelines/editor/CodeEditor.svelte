@@ -42,6 +42,7 @@
   import { useSkeletonTheme } from '#lib/compositions/useSkeletonTheme.svelte.ts'
   import { effectMonacoContentPlaceholder } from '#lib/components/monacoEditor/effectMonacoContentPlaceholder.svelte.ts'
   import { GenericOverlayWidget } from '#lib/components/monacoEditor/GenericOverlayWidget.ts'
+  import MonacoDiffEditor from '#lib/components/monacoEditor/MonacoDiffEditor.svelte'
   import { useCodeEditorSettings } from '#lib/compositions/pipelines/useCodeEditorSettings.svelte.ts'
   import { felderaCompilerMarkerSource } from '#lib/functions/pipelines/monaco.ts'
   import type { Snippet } from '#lib/types/svelte.ts'
@@ -62,6 +63,7 @@
     fileTab,
     beforeTextArea,
     autoSave,
+    showDiff = false,
     confirmSave = async () => true,
     downstreamChanged: _downstreamChanged = $bindable(),
     saveFile: _saveFile = $bindable(async () => false),
@@ -79,6 +81,8 @@
       readOnlyMessage?: string
       // Unsaved content to load over the saved content when the editor opens the file.
       initialDraft?: string
+      // The text to compare with in the diff view. The file has no diff view without it.
+      original?: string
     }[]
     currentFileName: string
     editDisabled?: boolean
@@ -95,6 +99,8 @@
     beforeTextArea?: Snippet
     /** Whether edits save on their own. Defaults to the user's Autosave setting. */
     autoSave?: boolean
+    /** Show the diff with `original` instead of the editor, for a file that has one. */
+    showDiff?: boolean
     /**
      * Called before every save except the debounced autosave, which saves without it.
      * Resolve to `false` to cancel the save. Turn `autoSave` off while saves need a
@@ -331,6 +337,8 @@
   let conflictWidgetRef: HTMLElement = $state(undefined!)
   const darkMode = useDarkMode()
   const theme = useSkeletonTheme()
+  let monacoTheme = $derived(['feldera-dark', 'feldera-light'][+(darkMode.current === 'light')])
+  let diffOriginal = $derived(showDiff ? file.original : undefined)
 </script>
 
 <div class="hidden" bind:this={conflictWidgetRef}>
@@ -425,7 +433,7 @@
             },
             fontFamily: theme.config.monospaceFontFamily,
             fontSize: editorFontSize.value,
-            theme: ['feldera-dark', 'feldera-light'][+(darkMode.current === 'light')],
+            theme: monacoTheme,
             automaticLayout: true,
             lineNumbersMinChars: 3,
             // A little room under the file tabs, so the first line doesn't touch them.
@@ -450,6 +458,25 @@
           }}
         />
       </div>
+      {#if diffOriginal !== undefined}
+        <!-- Covers the editor, which stays mounted to keep its state. -->
+        <div class="ph-mask absolute h-full w-full bg-white dark:bg-dark">
+          <MonacoDiffEditor
+            original={diffOriginal}
+            modified={currentModel}
+            onsave={() => void saveAll()}
+            options={{
+              fontFamily: theme.config.monospaceFontFamily,
+              fontSize: editorFontSize.value,
+              readOnly: isReadOnly,
+              lineNumbersMinChars: 3,
+              padding: { top: 4 },
+              renderOverviewRuler: false,
+              minimap: { enabled: false }
+            }}
+          />
+        </div>
+      {/if}
     </div>
   </div>
 {/snippet}

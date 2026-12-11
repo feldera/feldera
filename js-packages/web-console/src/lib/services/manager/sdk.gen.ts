@@ -128,6 +128,9 @@ import type {
   GetRemoteCheckpointsData,
   GetRemoteCheckpointsErrors,
   GetRemoteCheckpointsResponses,
+  GetStagedProgramDiffData,
+  GetStagedProgramDiffErrors,
+  GetStagedProgramDiffResponses,
   GetTenantData,
   GetTenantErrors,
   GetTenantResponses,
@@ -1710,6 +1713,33 @@ export const patchStagedProgram = <ThrowOnError extends boolean = true>(
       'Content-Type': 'application/json',
       ...options.headers
     }
+  })
+
+/**
+ * Compute Staged Program Diff
+ *
+ * Required role: `read` or higher.
+ *
+ * Compute the diff between the active program and the staged program, without modifying or
+ * restarting the pipeline. A start with the staged program from a checkpoint computes the same
+ * diff.
+ *
+ * The diff uses the stored output of the SQL compiler. It is available as soon as the SQL of the
+ * staged program compiles, and it does not run the compiler.
+ */
+export const getStagedProgramDiff = <ThrowOnError extends boolean = true>(
+  options: Options<GetStagedProgramDiffData, ThrowOnError>
+): RequestResult<GetStagedProgramDiffResponses, GetStagedProgramDiffErrors, ThrowOnError, 'data'> =>
+  (options.client ?? client).get<
+    GetStagedProgramDiffResponses,
+    GetStagedProgramDiffErrors,
+    ThrowOnError,
+    'data'
+  >({
+    responseStyle: 'data',
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/v0/pipelines/{pipeline_name}/staged/diff',
+    ...options
   })
 
 /**

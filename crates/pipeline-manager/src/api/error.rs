@@ -13,30 +13,86 @@ use std::{borrow::Cow, error::Error as StdError, fmt, fmt::Display};
 pub enum ApiError {
     // This is unlikely, possibly impossible, to happen as the endpoint will
     // very likely already not be matched if it misses a URL-encoded parameter.
-    MissingUrlEncodedParam { param: &'static str },
-    InvalidUuidParam { value: String, error: String },
-    InvalidChecksumParam { value: String, error: String },
-    InvalidVersionParam { value: String, error: String },
-    InvalidLogCursorParam { value: String, error: String },
-    UnsupportedPipelineAction { action: String, reason: String },
-    InvalidBootstrapConfig { reason: String },
-    InvalidConnectorAction { action: String },
-    UnableToConnect { reason: String },
-    LockTimeout { value: String, timeout: Duration },
-    UnableToCreateSupportBundle { reason: String },
-    InvalidSupportBundleParameter { reason: String },
-    UnableToFetchCircuitProfile { reason: String },
-    ProgramInfoMissesDataflow { pipeline_name: String },
-    InvalidProgramInfo { error: String },
-    ProgramNotCompiled { pipeline_name: String },
-    CompilerUnavailable { reason: String },
-    CompilerTimeout { timeout_secs: u64 },
-    InvalidRuntimeVersion { error: String },
-    InvalidNewProgramSql { error: String },
-    NewProgramCompilationFailed { error: String },
-    BootstrapNotAllowed { error: String },
+    MissingUrlEncodedParam {
+        param: &'static str,
+    },
+    InvalidUuidParam {
+        value: String,
+        error: String,
+    },
+    InvalidChecksumParam {
+        value: String,
+        error: String,
+    },
+    InvalidVersionParam {
+        value: String,
+        error: String,
+    },
+    InvalidLogCursorParam {
+        value: String,
+        error: String,
+    },
+    UnsupportedPipelineAction {
+        action: String,
+        reason: String,
+    },
+    InvalidBootstrapConfig {
+        reason: String,
+    },
+    InvalidConnectorAction {
+        action: String,
+    },
+    UnableToConnect {
+        reason: String,
+    },
+    LockTimeout {
+        value: String,
+        timeout: Duration,
+    },
+    UnableToCreateSupportBundle {
+        reason: String,
+    },
+    InvalidSupportBundleParameter {
+        reason: String,
+    },
+    UnableToFetchCircuitProfile {
+        reason: String,
+    },
+    ProgramInfoMissesDataflow {
+        pipeline_name: String,
+    },
+    InvalidProgramInfo {
+        error: String,
+    },
+    ProgramNotCompiled {
+        pipeline_name: String,
+    },
+    StagedProgramNotCompiled {
+        pipeline_name: String,
+        program_status: String,
+    },
+    CompilerUnavailable {
+        reason: String,
+    },
+    CompilerTimeout {
+        timeout_secs: u64,
+    },
+    InvalidRuntimeVersion {
+        error: String,
+    },
+    InvalidNewProgramSql {
+        error: String,
+    },
+    NewProgramCompilationFailed {
+        error: String,
+    },
+    BootstrapNotAllowed {
+        error: String,
+    },
     RustUdfsNotAllowed,
-    JsonBodyTooLarge { error: String },
+    JsonBodyTooLarge {
+        error: String,
+    },
 }
 
 impl DetailedError for ApiError {
@@ -60,6 +116,7 @@ impl DetailedError for ApiError {
             Self::ProgramInfoMissesDataflow { .. } => Cow::from("ProgramInfoMissesDataflow"),
             Self::InvalidProgramInfo { .. } => Cow::from("InvalidProgramInfo"),
             Self::ProgramNotCompiled { .. } => Cow::from("ProgramNotCompiled"),
+            Self::StagedProgramNotCompiled { .. } => Cow::from("StagedProgramNotCompiled"),
             Self::CompilerUnavailable { .. } => Cow::from("CompilerUnavailable"),
             Self::CompilerTimeout { .. } => Cow::from("CompilerTimeout"),
             Self::InvalidRuntimeVersion { .. } => Cow::from("InvalidRuntimeVersion"),
@@ -136,6 +193,15 @@ impl Display for ApiError {
                     "Pipeline '{pipeline_name}' has not been compiled yet. Please compile the pipeline first."
                 )
             }
+            Self::StagedProgramNotCompiled {
+                pipeline_name,
+                program_status,
+            } => {
+                write!(
+                    f,
+                    "The SQL of the staged program of pipeline '{pipeline_name}' is not compiled. Its compilation status is {program_status}. Wait until the SQL compiles. If it failed, correct the program and stage it again."
+                )
+            }
             Self::CompilerUnavailable { reason } => {
                 write!(f, "The compiler service is unavailable: {reason}")
             }
@@ -201,6 +267,7 @@ impl ResponseError for ApiError {
             Self::ProgramInfoMissesDataflow { .. } => StatusCode::NOT_FOUND,
             Self::InvalidProgramInfo { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::ProgramNotCompiled { .. } => StatusCode::NOT_FOUND,
+            Self::StagedProgramNotCompiled { .. } => StatusCode::NOT_FOUND,
             Self::CompilerUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::CompilerTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             Self::InvalidRuntimeVersion { .. } => StatusCode::BAD_REQUEST,

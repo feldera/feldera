@@ -38,7 +38,8 @@ use actix_web::{
 use chrono::{DateTime, Utc};
 use feldera_types::adapter_stats::PipelineStatsErrorsResponse;
 use feldera_types::config::{
-    InputEndpointConfig, OutputEndpointConfig, ResourceConfig, RuntimeConfig,
+    InputEndpointConfig, OutputEndpointConfig, PipelineConfigProgramInfo, ResourceConfig,
+    RuntimeConfig,
 };
 #[allow(unused_imports)] // Used by the OpenAPI annotation.
 use feldera_types::deployment::PipelineDeployment;
@@ -1581,6 +1582,94 @@ pub(crate) async fn delete_staged_program(
         .json(PipelineInfoInternal::new(pipeline)))
 }
 
+/// Compute Staged Program Diff
+///
+/// Compute the diff between the active program and the staged program, without modifying or
+/// restarting the pipeline. A start with the staged program from a checkpoint computes the same
+/// diff.
+///
+/// The diff uses the stored output of the SQL compiler. It is available as soon as the SQL of the
+/// staged program compiles, and it does not run the compiler.
+#[utoipa::path(
+    context_path = "/v0",
+    security(("JSON web token (JWT) or API key" = [])),
+    params(
+        ("pipeline_name" = String, Path, description = "Unique pipeline name"),
+    ),
+    responses(
+        (status = OK
+            , description = "Diff successfully computed"
+            , body = PipelineDiff),
+        (status = NOT_FOUND
+            , description = "Pipeline with that name does not exist, it has no staged program, or the SQL of the active or the staged program is not compiled"
+            , body = ErrorResponse),
+        (status = BAD_REQUEST
+            , description = "The change cannot be bootstrapped"
+            , body = ErrorResponse),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
+    ),
+    tag = "Pipeline Lifecycle"
+)]
+#[get("/pipelines/{pipeline_name}/staged/diff")]
+pub(crate) async fn get_staged_program_diff(
+    state: WebData<ServerState>,
+    tenant_id: ReqData<TenantId>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, ManagerError> {
+    let pipeline_name = path.into_inner();
+    let pipeline = state
+        .db
+        .lock()
+        .await
+        .get_pipeline(*tenant_id, &pipeline_name)
+        .await?;
+    let Some(staged) = &pipeline.staged_program else {
+        return Err(DBError::StagedProgramNotFound.into());
+    };
+    // The compiler stores the program info when the SQL compiles, and a change to the program
+    // clears it. A missing value thus means that the SQL is not compiled.
+    let Some(active_info) = &pipeline.program_info else {
+        return Err(ApiError::ProgramNotCompiled { pipeline_name }.into());
+    };
+    let Some(staged_info) = &staged.program_info else {
+        return Err(ApiError::StagedProgramNotCompiled {
+            pipeline_name,
+            program_status: staged.program_status.to_string(),
+        }
+        .into());
+    };
+    let active_subset = diffable_program_info(active_info, "active", &pipeline_name)?;
+    let staged_subset = diffable_program_info(staged_info, "staged", &pipeline_name)?;
+    let diff = compute_pipeline_diff(&active_subset, &staged_subset).map_err(|e| {
+        ApiError::BootstrapNotAllowed {
+            error: e.to_string(),
+        }
+    })?;
+    Ok(HttpResponse::Ok()
+        .insert_header(CacheControl(vec![CacheDirective::NoCache]))
+        .json(diff))
+}
+
+/// Parses a stored program info into the part that `compute_pipeline_diff` compares.
+/// `which` names the program in the error message.
+fn diffable_program_info(
+    program_info: &serde_json::Value,
+    which: &str,
+    pipeline_name: &str,
+) -> Result<PipelineConfigProgramInfo, ManagerError> {
+    let program_info: ProgramInfo =
+        serde_json::from_value(program_info.clone()).map_err(|e| ApiError::InvalidProgramInfo {
+            error: format!("failed to parse the {which} program info: {e}"),
+        })?;
+    if program_info.dataflow.is_none() {
+        return Err(ApiError::ProgramInfoMissesDataflow {
+            pipeline_name: pipeline_name.to_string(),
+        }
+        .into());
+    }
+    Ok(program_info.to_pipeline_config_program_info())
+}
+
 /// Refuses a `runtime_config` that the runner refuses at start, so that it fails now instead of
 /// at the next start. Only new values are checked: stored ones still load.
 fn check_runtime_config_limits(
@@ -1894,14 +1983,7 @@ pub(crate) async fn post_pipeline_diff(
     let Some(program_info_value) = &pipeline.program_info else {
         return Err(ApiError::ProgramNotCompiled { pipeline_name }.into());
     };
-    let old_program_info: ProgramInfo = serde_json::from_value(program_info_value.clone())
-        .map_err(|e| ApiError::InvalidProgramInfo {
-            error: format!("failed to parse the current program info: {e}"),
-        })?;
-    if old_program_info.dataflow.is_none() {
-        return Err(ApiError::ProgramInfoMissesDataflow { pipeline_name }.into());
-    }
-    let old_subset = old_program_info.to_pipeline_config_program_info();
+    let old_subset = diffable_program_info(program_info_value, "current", &pipeline_name)?;
 
     // Determine the new SQL program and runtime version.
     let new_program_code = request
