@@ -1,19 +1,25 @@
 //! Pinned single-worker circuits sharing foreground and merger threads.
 
-use super::CircuitConfig;
 use super::dbsp_handle::{
-    CommandEnvelope, CommonCommandOutcome, ReplySender, Response, run_common_command,
+    CommandEnvelope, CommonCommandOutcome, Mode, ReplySender, Response, run_common_command,
+    wait_for_command,
 };
 use super::runtime::{RuntimeHandle, WorkerPanicInfo};
+use super::CircuitConfig;
 use crate::profile::{Profiler, RuntimeIdle};
 use crate::{DBSPHandle, Error, RootCircuit, Runtime, RuntimeError};
 use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
 use feldera_buffer_cache::ThreadType;
+use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy};
+use feldera_types::size::ConfigSize;
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 /// Physical resources shared by all circuits attached to a pool.
@@ -23,7 +29,13 @@ pub struct PoolConfig {
     merger_threads: usize,
     cache_mib: usize,
     max_rss_bytes: Option<u64>,
+    reserved_memory_bytes: u64,
     pin_cpus: Vec<usize>,
+    buffer_cache_strategy: Option<BufferCacheStrategy>,
+    buffer_max_buckets: Option<usize>,
+    buffer_cache_allocation_strategy: Option<BufferCacheAllocationStrategy>,
+    fbuf_slab_size_per_class: Option<ConfigSize>,
+    adaptive_bloom_filter: bool,
 }
 
 impl PoolConfig {
@@ -34,7 +46,13 @@ impl PoolConfig {
             merger_threads: threads,
             cache_mib: 256,
             max_rss_bytes: None,
+            reserved_memory_bytes: 0,
             pin_cpus: Vec::new(),
+            buffer_cache_strategy: None,
+            buffer_max_buckets: None,
+            buffer_cache_allocation_strategy: None,
+            fbuf_slab_size_per_class: None,
+            adaptive_bloom_filter: false,
         }
     }
     /// Set the shared merger thread count.
@@ -52,9 +70,42 @@ impl PoolConfig {
         self.max_rss_bytes = bytes;
         self
     }
+    /// Set the memory reserved outside DBSP when computing the effective RSS limit.
+    pub fn with_reserved_memory_bytes(mut self, bytes: u64) -> Self {
+        self.reserved_memory_bytes = bytes;
+        self
+    }
     /// Pin physical foreground and merger threads using DBSP's CPU mapping.
     pub fn with_pin_cpus(mut self, cpus: Vec<usize>) -> Self {
         self.pin_cpus = cpus;
+        self
+    }
+    /// Set the buffer-cache eviction strategy (`s3_fifo` or `lru`).
+    pub fn with_buffer_cache_strategy(mut self, strategy: BufferCacheStrategy) -> Self {
+        self.buffer_cache_strategy = Some(strategy);
+        self
+    }
+    /// Set the maximum shard buckets for sharded buffer caches.
+    pub fn with_buffer_max_buckets(mut self, buckets: usize) -> Self {
+        self.buffer_max_buckets = Some(buckets);
+        self
+    }
+    /// Set how buffer caches are assigned to foreground and background threads.
+    pub fn with_buffer_cache_allocation_strategy(
+        mut self,
+        strategy: BufferCacheAllocationStrategy,
+    ) -> Self {
+        self.buffer_cache_allocation_strategy = Some(strategy);
+        self
+    }
+    /// Set the target retained size per `FBuf` slab size class.
+    pub fn with_fbuf_slab_size_per_class(mut self, size: ConfigSize) -> Self {
+        self.fbuf_slab_size_per_class = Some(size);
+        self
+    }
+    /// Enable or disable the shared adaptive Bloom filter manager.
+    pub fn with_adaptive_bloom_filter(mut self, enabled: bool) -> Self {
+        self.adaptive_bloom_filter = enabled;
         self
     }
 }
@@ -91,15 +142,16 @@ struct PoolInner {
     runtime: Runtime,
     senders: Vec<Sender<Message>>,
     loads: Arc<Vec<AtomicUsize>>,
+    worker_exec_nanos: Arc<Vec<AtomicU64>>,
     placement: Mutex<()>,
     next_id: AtomicU64,
     counters: Arc<Counters>,
 }
 
 impl PoolInner {
-    fn shutdown(&self) -> std::thread::Result<()> {
+    fn shutdown(&self) -> Result<(), Error> {
         if Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.runtime)) {
-            return Err(Box::new(
+            return Err(unsupported(
                 "cannot synchronously shut down a pool from its own worker",
             ));
         }
@@ -113,11 +165,19 @@ impl PoolInner {
             let _ = sender.send(Message::Shutdown);
         }
         // Tokio disallows dropping a runtime from an asynchronous executor.
-        if tokio::runtime::Handle::try_current().is_ok() {
-            std::thread::spawn(move || handle.join()).join()?
+        let joined = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(move || handle.join())
+                .join()
+                .and_then(|res| res)
         } else {
             handle.join()
+        };
+        if joined.is_err() {
+            return Err(Error::Runtime(RuntimeError::WorkerPanic {
+                panic_info: self.runtime.collect_panic_info(),
+            }));
         }
+        Ok(())
     }
 }
 
@@ -174,24 +234,52 @@ impl RuntimePool {
                 .map(|_| AtomicUsize::new(0))
                 .collect::<Vec<_>>(),
         );
+        let worker_exec_nanos = Arc::new(
+            (0..config.threads)
+                .map(|_| AtomicU64::new(0))
+                .collect::<Vec<_>>(),
+        );
         let counters = Arc::new(Counters::default());
         let mut circuit_config = CircuitConfig::with_workers(config.threads)
             .with_max_rss_bytes(config.max_rss_bytes)
+            .with_reserved_memory_bytes(config.reserved_memory_bytes)
             .with_pin_cpus(config.pin_cpus.clone());
         circuit_config.dev_tweaks.merger_threads = Some(config.merger_threads as u16);
+        circuit_config.dev_tweaks.buffer_cache_strategy = config.buffer_cache_strategy;
+        circuit_config.dev_tweaks.buffer_max_buckets = config.buffer_max_buckets;
+        circuit_config.dev_tweaks.buffer_cache_allocation_strategy =
+            config.buffer_cache_allocation_strategy;
+        circuit_config.dev_tweaks.fbuf_slab_size_per_class = config.fbuf_slab_size_per_class;
+        if config.adaptive_bloom_filter {
+            circuit_config.dev_tweaks.adaptive_bloom_filter = Some(true);
+        }
         let worker_counters = counters.clone();
+        let exec_nanos = worker_exec_nanos.clone();
         let handle = Runtime::run_pool(circuit_config, config.cache_mib, move |_| {
             let worker = Runtime::worker_index();
             let receiver = receivers.into_iter().nth(worker).unwrap();
-            worker_loop(receiver, &worker_counters);
+            worker_loop(receiver, &worker_counters, &exec_nanos[worker]);
         })?;
         let runtime = handle.runtime().clone();
+        // Wake idle foreground workers immediately if the pool stops due to a
+        // panic or shutdown, avoiding periodic idle polling.
+        if let Some(merger_rt) = runtime.tokio_merger_runtime() {
+            let shutdown_senders = senders.clone();
+            let cancellation = runtime.cancellation_token();
+            merger_rt.spawn(async move {
+                cancellation.cancelled().await;
+                for sender in shutdown_senders {
+                    let _ = sender.send(Message::Shutdown);
+                }
+            });
+        }
         Ok(Self(Arc::new(PoolInner {
             config,
             handle: Mutex::new(Some(handle)),
             runtime,
             senders,
             loads,
+            worker_exec_nanos,
             placement: Mutex::new(()),
             next_id: AtomicU64::new(0),
             counters,
@@ -200,7 +288,7 @@ impl RuntimePool {
 
     /// Stop all circuits and join pool threads. Repeated calls are harmless.
     /// An operator that never returns can prevent shutdown from completing.
-    pub fn shutdown(&self) -> std::thread::Result<()> {
+    pub fn shutdown(&self) -> Result<(), Error> {
         self.0.shutdown()
     }
 
@@ -255,14 +343,15 @@ impl RuntimePool {
         }
         let worker = {
             let _placement = self.0.placement.lock().unwrap();
-            let worker = self
-                .0
-                .loads
-                .iter()
-                .enumerate()
-                .min_by_key(|(i, load)| (load.load(Ordering::Relaxed), *i))
-                .unwrap()
-                .0;
+            let worker = (0..self.0.loads.len())
+                .min_by_key(|&i| {
+                    (
+                        self.0.loads[i].load(Ordering::Relaxed),
+                        self.0.worker_exec_nanos[i].load(Ordering::Relaxed),
+                        i,
+                    )
+                })
+                .unwrap();
             self.0.loads[worker].fetch_add(1, Ordering::Relaxed);
             worker
         };
@@ -273,7 +362,7 @@ impl RuntimePool {
         let runtime = Runtime::for_pool(config, &self.0.runtime, worker)?;
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
         let (commands, receiver) = unbounded();
-        let (initialized, result) = bounded(1);
+        let (initialized, mut result) = tokio::sync::oneshot::channel();
         let context = runtime.clone();
         let build = Box::new(move |local_tokio: &Rc<tokio::runtime::Runtime>| {
             let runtime_idle = RuntimeIdle::new();
@@ -332,21 +421,41 @@ impl RuntimePool {
             worker,
             id,
         };
-        let (io, fingerprint) = loop {
-            match result.recv_timeout(Duration::from_millis(100)) {
-                Ok(Ok(result)) => break result,
-                Ok(Err(error)) => return Err(error),
-                Err(crossbeam::channel::RecvTimeoutError::Timeout)
-                    if !self.0.runtime.kill_requested() => {}
-                Err(_) => {
-                    return Err(if self.panicked() {
-                        Error::Runtime(RuntimeError::WorkerPanic {
-                            panic_info: self.panic_info(),
-                        })
-                    } else {
-                        terminated()
-                    });
+        let init_result = wait_for_command(async {
+            let cancellation = self.0.runtime.cancellation_token();
+            let panic = self.0.runtime.panic_token();
+            let mut cancelled = std::pin::pin!(cancellation.cancelled());
+            let mut panicked = std::pin::pin!(panic.cancelled());
+            futures::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = Pin::new(&mut result).poll(cx) {
+                    return Poll::Ready(Some(res));
                 }
+                if panicked.as_mut().poll(cx).is_ready() || cancelled.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await
+        });
+        let (io, fingerprint) = match init_result {
+            Some(Ok(Ok(result))) => result,
+            Some(Ok(Err(error))) => {
+                return Err(if self.panicked() {
+                    Error::Runtime(RuntimeError::WorkerPanic {
+                        panic_info: self.panic_info(),
+                    })
+                } else {
+                    error
+                });
+            }
+            Some(Err(_)) | None => {
+                return Err(if self.panicked() {
+                    Error::Runtime(RuntimeError::WorkerPanic {
+                        panic_info: self.panic_info(),
+                    })
+                } else {
+                    terminated()
+                });
             }
         };
         let handle = RuntimeHandle::pooled(runtime, registration);
@@ -384,19 +493,21 @@ fn validate(config: &CircuitConfig) -> Result<(), Error> {
         || tweaks.buffer_max_buckets.is_some()
         || tweaks.buffer_cache_allocation_strategy.is_some()
         || tweaks.fbuf_slab_size_per_class.is_some()
+        || tweaks.adaptive_bloom_filter.is_some()
         || config
             .storage
             .as_ref()
             .is_some_and(|storage| storage.options.cache_size.is_some())
     {
         return Err(invalid(
-            "configure thread, memory, cache and allocator resources on the pool",
+            "configure thread, memory, cache, allocator and Bloom filter resources on the pool",
         ));
     }
-    if config
-        .storage
-        .as_ref()
-        .is_some_and(|storage| storage.init_checkpoint.is_some() || storage.defer_restore)
+    if config.mode == Mode::Persistent
+        || config
+            .storage
+            .as_ref()
+            .is_some_and(|storage| storage.init_checkpoint.is_some() || storage.defer_restore)
     {
         return Err(unsupported("checkpoint restore and bootstrap"));
     }
@@ -555,16 +666,18 @@ impl Entry {
     }
 }
 
-fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
+fn worker_loop(receiver: Receiver<Message>, counters: &Counters, worker_exec_nanos: &AtomicU64) {
     let local_tokio = RootCircuit::new_shared_local_tokio_runtime()
         .expect("failed to create local Tokio runtime for pool worker");
     let mut entries: HashMap<u64, Entry> = HashMap::new();
     let mut ready = VecDeque::new();
     while !Runtime::kill_in_progress() {
-        // Process a bounded number of incoming messages so producers cannot starve steps.
+        // Process up to 64 wake messages and at most one Create/Remove control
+        // message per iteration so control operations cannot starve steps.
+        let mut control_handled = false;
         for index in 0..64 {
             let message = if ready.is_empty() && index == 0 {
-                receiver.recv_timeout(Duration::from_millis(100)).ok()
+                receiver.recv().ok()
             } else {
                 receiver.try_recv().ok()
             };
@@ -573,10 +686,14 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
             };
             match message {
                 Message::Create(id, build) => {
+                    if Runtime::kill_in_progress() {
+                        break;
+                    }
                     if let Ok(Some(entry)) = catch_unwind(AssertUnwindSafe(|| build(&local_tokio)))
                     {
                         entries.insert(id, entry);
                     }
+                    control_handled = true;
                 }
                 Message::Wake(id) => {
                     if let Some(entry) = entries.get_mut(&id) {
@@ -598,10 +715,15 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
                     if let Some(ack) = ack {
                         let _ = ack.send(());
                     }
+                    control_handled = true;
                 }
                 Message::Shutdown => {
                     Runtime::runtime().unwrap().stop();
+                    break;
                 }
+            }
+            if control_handled && !ready.is_empty() {
+                break;
             }
         }
         if Runtime::kill_in_progress() {
@@ -623,12 +745,14 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
                 let elapsed = start.elapsed();
                 (result, elapsed, entry.stepped, entry.record_execution)
             };
+            let elapsed_nanos = elapsed.as_nanos() as u64;
             if record_execution {
                 entry.runtime.record_execution(elapsed);
             }
+            worker_exec_nanos.fetch_add(elapsed_nanos, Ordering::Relaxed);
             counters
                 .execution_nanos
-                .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+                .fetch_add(elapsed_nanos, Ordering::Relaxed);
             if stepped {
                 counters.steps.fetch_add(1, Ordering::Relaxed);
             }

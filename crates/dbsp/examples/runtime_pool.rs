@@ -176,8 +176,7 @@ fn main() -> Result<()> {
             pool.stats().registered_circuits == 0,
             "circuit registrations survived teardown"
         );
-        pool.shutdown()
-            .map_err(|_| anyhow::anyhow!("pool shutdown panicked"))?;
+        pool.shutdown()?;
     }
     drop(pool);
     let teardown = teardown.elapsed();

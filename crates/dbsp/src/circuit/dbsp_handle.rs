@@ -1365,7 +1365,7 @@ where
 }
 
 // Command completion can be waited on from inside another executor, too.
-fn wait_for_command<F: Future>(future: F) -> F::Output {
+pub(super) fn wait_for_command<F: Future>(future: F) -> F::Output {
     struct Wake(crossbeam::sync::Unparker);
     impl std::task::Wake for Wake {
         fn wake(self: Arc<Self>) {

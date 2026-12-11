@@ -590,3 +590,271 @@ fn concurrent_shutdown_callers_wait_for_workers() {
         "shutdown returned before the worker exited"
     );
 }
+
+#[test]
+fn dropped_retrieve_profile_async_does_not_corrupt_or_deadlock() {
+    let pool = pool(1);
+    let (mut query, (input, output)) =
+        circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    input.push(10, 1);
+    query.transaction().unwrap();
+    assert_eq!(output.consolidate(), zset! {10 => 1});
+
+    // Drop several async profile requests mid-flight; none may block the pool
+    // worker or leave stale responses for subsequent commands.
+    for _ in 0..8 {
+        let _ = query.retrieve_profile_async().now_or_never();
+    }
+
+    input.push(20, 1);
+    futures::executor::block_on(query.transaction_async()).unwrap();
+    assert_eq!(output.consolidate(), zset! {20 => 1});
+
+    let profile = futures::executor::block_on(query.retrieve_profile_async()).unwrap();
+    assert!(profile.total_used_bytes().is_ok());
+
+    drop(query);
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn pooled_circuit_joins_aux_threads_and_rejects_after_kill() {
+    use crossbeam::sync::Parker;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let pool = pool(1);
+    let (query, _) = circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    let runtime = query.runtime().clone();
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_clone = exited.clone();
+    let (started_tx, started_rx) = crossbeam::channel::bounded(1);
+    runtime
+        .spawn_aux_thread("pooled-aux-test", Parker::new(), move |parker| {
+            let _ = started_tx.send(());
+            while !Runtime::kill_in_progress() {
+                parker.park();
+            }
+            exited_clone.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Dropping the circuit must unpark and join its auxiliary thread.
+    drop(query);
+    assert!(
+        exited.load(Ordering::SeqCst),
+        "pooled circuit aux thread was not joined on drop"
+    );
+
+    // After pool shutdown, spawning an aux thread must fail with Killed.
+    let (query2, _) = circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    let runtime2 = query2.runtime().clone();
+    pool.shutdown().unwrap();
+    assert!(matches!(
+        runtime2.spawn_aux_thread("late-aux", Parker::new(), |_| {}),
+        Err(dbsp::SchedulerError::Killed)
+    ));
+}
+
+#[test]
+fn pool_config_knobs_and_persistent_mode_validation() {
+    use dbsp::circuit::Mode;
+    use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy};
+    use feldera_types::size::ConfigSize;
+
+    let pool = RuntimePool::start(
+        PoolConfig::with_threads(2)
+            .with_merger_threads(1)
+            .with_cache_mib(8)
+            .with_reserved_memory_bytes(1024 * 1024)
+            .with_buffer_cache_strategy(BufferCacheStrategy::S3Fifo)
+            .with_buffer_max_buckets(4)
+            .with_buffer_cache_allocation_strategy(
+                BufferCacheAllocationStrategy::SharedPerWorkerPair,
+            )
+            .with_fbuf_slab_size_per_class(ConfigSize::from_bytes(64 * 1024))
+            .with_adaptive_bloom_filter(true),
+    )
+    .unwrap();
+
+    // Persistent mode and per-circuit adaptive_bloom_filter must be rejected.
+    let mut persistent = CircuitConfig::with_workers(1).with_runtime_pool(pool.clone());
+    persistent.mode = Mode::Persistent;
+    assert!(Runtime::init_circuit(persistent, |_| Ok(())).is_err());
+
+    let mut per_circuit_bloom = CircuitConfig::with_workers(1).with_runtime_pool(pool.clone());
+    per_circuit_bloom.dev_tweaks.adaptive_bloom_filter = Some(true);
+    assert!(Runtime::init_circuit(per_circuit_bloom, |_| Ok(())).is_err());
+
+    // Pooled circuit inherits the pool's shared adaptive Bloom filter manager.
+    let (mut query, _) = circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    assert!(query.runtime().bloom_filter_max_modules().is_some());
+    query.transaction().unwrap();
+    drop(query);
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn constructor_panic_returns_worker_panic_info() {
+    let pool = pool(1);
+    let result = Runtime::init_circuit(
+        CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
+        |_| -> Result<(), anyhow::Error> {
+            panic!("constructor boom");
+        },
+    );
+    match result {
+        Err(dbsp::Error::Runtime(dbsp::RuntimeError::WorkerPanic { panic_info })) => {
+            assert!(
+                !panic_info.is_empty(),
+                "expected recorded panic_info on constructor panic"
+            );
+            assert!(
+                panic_info
+                    .iter()
+                    .any(|(_, _, info)| info.to_string().contains("constructor boom")),
+                "expected constructor panic message, got {panic_info:?}"
+            );
+        }
+        other => panic!("expected WorkerPanic, got {other:?}"),
+    }
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_from_pool_worker_returns_unsupported_error() {
+    let pool = pool(1);
+    let worker_pool = pool.clone();
+    let shutdown_result = Arc::new(Mutex::new(None));
+    let result_slot = shutdown_result.clone();
+    let (mut query, _) = Runtime::init_circuit(
+        CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
+        move |c| {
+            let (stream, input) = c.add_input_zset::<u64>();
+            stream.inspect(move |_| {
+                *result_slot.lock().unwrap() = Some(worker_pool.shutdown());
+            });
+            Ok(input)
+        },
+    )
+    .unwrap();
+    query.transaction().unwrap();
+    let res = shutdown_result.lock().unwrap().take().unwrap();
+    assert!(matches!(
+        res,
+        Err(dbsp::Error::Runtime(
+            dbsp::RuntimeError::UnsupportedPoolOperation(_)
+        ))
+    ));
+    drop(query);
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn dedicated_fatal_command_error_joins_workers_and_releases_storage_lock() {
+    use crossbeam::sync::Parker;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dedicated");
+    std::fs::create_dir_all(&path).unwrap();
+
+    let (mut handle, _) = circuit(
+        CircuitConfig::with_workers(1)
+            .with_splitter_chunk_size_records(1)
+            .with_storage(Some(storage(&path))),
+    );
+    let aux_exited = Arc::new(AtomicBool::new(false));
+    let aux_exited_clone = aux_exited.clone();
+    let (started_tx, started_rx) = crossbeam::channel::bounded(1);
+    handle
+        .runtime()
+        .spawn_aux_thread("dedicated-aux-join-test", Parker::new(), move |parker| {
+            let _ = started_tx.send(());
+            while !Runtime::kill_in_progress() {
+                parker.park();
+            }
+            // Brief sleep so kill_async (non-joining) would observe false.
+            std::thread::sleep(Duration::from_millis(50));
+            aux_exited_clone.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+    // Stepping outside a transaction fails with a fatal scheduler error and
+    // must join workers and aux threads (rather than detaching them via
+    // kill_async) so the storage directory lock is released immediately.
+    assert!(matches!(
+        handle.step(),
+        Err(dbsp::Error::Scheduler(
+            dbsp::SchedulerError::StepWithoutTransaction
+        ))
+    ));
+    assert!(
+        aux_exited.load(Ordering::SeqCst),
+        "dedicated fatal error returned without joining aux threads"
+    );
+    drop(handle);
+
+    // Reopening the same storage directory succeeds immediately only if the
+    // previous runtime's worker threads and storage lock were cleanly released.
+    let (mut reopened, _) =
+        circuit(CircuitConfig::with_workers(1).with_storage(Some(storage(&path))));
+    reopened.transaction().unwrap();
+    reopened.kill().unwrap();
+}
+
+#[test]
+fn output_handle_outliving_spilled_pooled_circuit_does_not_deadlock() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("spilled");
+    std::fs::create_dir_all(&path).unwrap();
+    let pool = pool(1);
+
+    let (mut query, (input, output)) = Runtime::init_circuit(
+        CircuitConfig::with_workers(1)
+            .with_runtime_pool(pool.clone())
+            .with_storage(Some(storage(&path))),
+        |c| {
+            let (stream, input) = c.add_input_zset::<u64>();
+            Ok((input, stream.distinct().accumulate_output()))
+        },
+    )
+    .unwrap();
+    for i in 0..16 {
+        input.push(i, 1);
+        query.transaction().unwrap();
+    }
+    // Keep `output` alive across circuit drop and pool shutdown.
+    drop(query);
+    pool.shutdown().unwrap();
+    assert!(!output.concat().consolidate().is_empty());
+}
+
+#[test]
+fn cpu_profiler_runtime_idle_is_isolated_across_pooled_circuits() {
+    let pool = pool(1);
+    let (mut first, (in1, _)) =
+        circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    let (mut second, (in2, _)) =
+        circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    first.enable_cpu_profiler().unwrap();
+    second.enable_cpu_profiler().unwrap();
+
+    in1.push(1, 1);
+    in2.push(2, 1);
+    first.transaction().unwrap();
+    second.transaction().unwrap();
+
+    // Drop the most recently constructed circuit, then step and profile the
+    // first circuit; its context switch must still install its own RuntimeIdle.
+    drop(second);
+    in1.push(3, 1);
+    first.transaction().unwrap();
+    let profile = first.retrieve_profile().unwrap();
+    assert!(profile.total_used_bytes().unwrap().bytes > 0);
+    assert!(first.runtime_elapsed() > Duration::ZERO);
+
+    drop(first);
+    pool.shutdown().unwrap();
+}
