@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
@@ -14,6 +15,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IPrimitive;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDistinctKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperator;
@@ -178,6 +180,61 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
                 new DBSPDistinctKernelOperator(node, changes.getOutput(1), integral.output.outputPort()),
                 streamId(operator.outputPort()));
         this.map(operator.outputPort(), kernel.outputPort(), true);
+    }
+
+    /** The incremental aggregate: the kernel reads the changes of the input, the input after the
+     * step, and the output before the step.  The integral of the output is on a back-edge.
+     * <pre>{@code
+     *                                             input
+     *                                               |
+     *                                               v
+     *                                        [ Accumulator ]
+     *                             1: changes  |           | 0: spine
+     *                                         |           v
+     *                                         |   [ IntegralInput ]
+     *                                         |           | after
+     *                                         v           v
+     * .....> [ IntegralOutput ] --before--> [  AggregateKernel  ] --> output
+     * :                                               |
+     * :                                               v
+     * :                                        [ Accumulator ]
+     * :                                               | 0: spine
+     * :                                               v
+     * :...................................... [ IntegralInput ]
+     * }</pre> */
+    @Override
+    public void postorder(DBSPAggregateOperator operator) {
+        OutputPort input = this.mapped(operator.input());
+        // The aggregate is IIncremental, so its input is a stream of changes
+        Utilities.enforce(input.kind() == StreamKind.DELTA,
+                () -> "Aggregate " + operator + " reads " + input.kind());
+        CalciteRelNode node = operator.getRelNode();
+        RegionAnnotation region = this.newRegion(operator);
+        @Nullable String aggregate = streamId(operator.outputPort());
+        // dbsp names the integral of the output after the aggregate
+        @Nullable String outputIntegral = extend(aggregate, ".integral");
+        var changes = this.inheritAnnotations(operator, region, new DBSPAccumulatorOperator(node, input),
+                extend(streamId(input), ".accumulator"));
+        this.addOperator(changes);
+        // dbsp names the integral of the input after the input stream
+        var inputIntegral = this.addIntegral(
+                operator, region, changes.getOutput(0), extend(streamId(input), ".shard_accintegral"));
+        var previous = this.inheritAnnotations(operator, region,
+                new DBSPIntegralOutputOperator(node, operator.outputType), outputIntegral);
+        this.addOperator(previous);
+        var kernel = this.inheritAnnotations(operator, region,
+                new DBSPAggregateKernelOperator(node, operator.getOutputIndexedZSetType(),
+                        operator.getAggregator(), operator.aggregateList,
+                        changes.getOutput(1), inputIntegral.outputPort(), previous.outputPort()),
+                aggregate);
+        this.addOperator(kernel);
+        var output = this.inheritAnnotations(operator, region,
+                new DBSPAccumulatorOperator(node, kernel.outputPort()),
+                extend(streamId(kernel.outputPort()), ".accumulator"));
+        this.addOperator(output);
+        this.addOperator(this.inheritAnnotations(operator, region,
+                new DBSPIntegralInputOperator(node, output.getOutput(0), previous), outputIntegral));
+        this.map(operator.outputPort(), kernel.outputPort(), false);
     }
 
     /** The incremental join of two streams of changes: the changes of L join R are
