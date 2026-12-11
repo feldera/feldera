@@ -1,7 +1,10 @@
 use crate::controller::ConsistentSnapshot;
 use crate::{Controller, PipelineError};
 use actix_web::{HttpRequest, HttpResponse, http::header, web::Payload};
-use actix_ws::{AggregatedMessage, CloseCode, CloseReason, Closed, Session as WsSession};
+use actix_ws::{
+    AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, Closed,
+    Session as WsSession,
+};
 use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchema, ParamValues};
@@ -159,6 +162,22 @@ async fn adhoc_query_handler(
     Ok(())
 }
 
+/// Reads client messages while a query runs, and answers pings. Returns when the
+/// client closes the connection.
+async fn wait_for_client_close(stream: &mut AggregatedMessageStream, mut ws_session: WsSession) {
+    while let Some(msg) = stream.next().await {
+        match msg {
+            Ok(AggregatedMessage::Ping(msg)) => {
+                if ws_session.pong(&msg).await.is_err() {
+                    return;
+                }
+            }
+            Ok(AggregatedMessage::Close(_)) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
 pub async fn adhoc_websocket(
     controller: Controller,
     req: HttpRequest,
@@ -194,9 +213,13 @@ pub async fn adhoc_websocket(
                             let df = execute_sql(&controller, &args.sql).await;
                             match df {
                                 Ok(df) => {
-                                    // If the query is successful, we handle it based on the format.
-                                    let result =
-                                        adhoc_query_handler(df, ws_session.clone(), args).await;
+                                    // Run the query and read the socket at the same time. If the
+                                    // client closes the socket first, the query future is dropped,
+                                    // which cancels the query.
+                                    let result = tokio::select! {
+                                        result = adhoc_query_handler(df, ws_session.clone(), args) => result,
+                                        () = wait_for_client_close(&mut stream, ws_session.clone()) => Err(Closed),
+                                    };
                                     let outcome = if result.is_ok() {
                                         "completed"
                                     } else {
@@ -206,13 +229,10 @@ pub async fn adhoc_websocket(
                                         "ad-hoc query {outcome} after {:.3}s",
                                         start.elapsed().as_secs_f64()
                                     );
-                                    if result.is_err() {
-                                        // Connection was closed, we exit the loop.
-                                        return;
-                                    } else {
-                                        ws_close(ws_session, CloseCode::Normal).await;
-                                        return;
-                                    }
+                                    // Also replies to a close from the client, so the client
+                                    // does not wait for the close handshake to time out.
+                                    ws_close(ws_session, CloseCode::Normal).await;
+                                    return;
                                 }
                                 Err(e) => {
                                     let _r = ws_session
