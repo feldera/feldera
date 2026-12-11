@@ -10,13 +10,15 @@ use feldera_types::{
     config::FtModel, config_diagnostics::deserialization_error, program_schema::Relation,
     secret_redaction::SecretRedactor, transport::pubsub::PubSubInputConfig,
 };
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use google_cloud_gax::conn::Environment;
+use google_cloud_gax::grpc::Status;
 use google_cloud_pubsub::{
     client::{Client, ClientConfig, google_cloud_auth::credentials::CredentialsFile},
+    subscriber::ReceivedMessage,
     subscription::{SeekTo, Subscription},
 };
-use std::{sync::Arc, thread, time::SystemTime};
+use std::{fmt::Display, sync::Arc, thread, time::SystemTime};
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::JoinHandle,
@@ -173,57 +175,20 @@ impl PubSubReader {
                         PipelineState::Running => {
                             if cancel.is_none() {
                                 // TODO: Do we need to tune the config (the parameter to subscribe)?
-                                let mut stream = subscription
+                                let stream = subscription
                                     .subscribe(None)
                                     .await
                                     .map_err(|e| anyhow!("error subscribing to messages: {e}"))?;
 
-                                let consumer = consumer.clone();
-                                let mut parser = parser.fork();
                                 let token = CancellationToken::new();
-                                let token_clone = token.clone();
-                                let handle = tokio::spawn({
-                                    let queue = queue.clone();
-                                    let redactor = redactor.clone();
-                                    async move {
-                                        // None if the stream is cancelled
-                                        while let Some(message) = tokio::select! {
-                                            message = stream.next() => message,
-                                            _ = token_clone.cancelled() => None,
-                                        } {
-                                            let data = message.message.data.as_slice();
-                                            // Use the time when we start processing the message as the ingestion timestamp,
-                                            // since we don't have a way to get the time we _start_ reading the message.
-                                            let timestamp = Utc::now();
-                                            queue.push(parser.parse(data, None), timestamp);
-                                            // Pub/Sub delivers a message that is not
-                                            // acknowledged again, so a failed ack
-                                            // loses nothing.  It can duplicate the
-                                            // message, which at-least-once delivery
-                                            // allows.
-                                            if let Err(e) = message.ack().await {
-                                                warn!(
-                                                    "{}",
-                                                    redactor.redact(&format!(
-                                                        "Pub/Sub may deliver a message again, because acknowledging it failed: {e}"
-                                                    ))
-                                                );
-                                            }
-                                        }
-                                        if !token_clone.is_cancelled() {
-                                            // Nothing reads the subscription any
-                                            // more.
-                                            consumer.report_diagnostic(
-                                                true,
-                                                ConnectorDiagnostic::from_anyhow(
-                                                    anyhow!("the Pub/Sub message stream ended"),
-                                                    &redactor,
-                                                ),
-                                                Some("pubsub"),
-                                            );
-                                        }
-                                    }
-                                });
+                                let handle = tokio::spawn(read_messages(
+                                    stream,
+                                    token.clone(),
+                                    queue.clone(),
+                                    parser.fork(),
+                                    consumer.clone(),
+                                    redactor.clone(),
+                                ));
                                 cancel = Some((token, handle));
                             }
                         }
@@ -237,6 +202,72 @@ impl PubSubReader {
             let _ = handle.await;
         }
         Ok(())
+    }
+}
+
+/// A message of a subscription.  A test substitutes its own type for the
+/// message of the service.
+trait Message: Send + Sync {
+    type AckError: Display + Send;
+
+    fn data(&self) -> &[u8];
+
+    fn ack(&self) -> impl Future<Output = Result<(), Self::AckError>> + Send;
+}
+
+impl Message for ReceivedMessage {
+    type AckError = Status;
+
+    fn data(&self) -> &[u8] {
+        &self.message.data
+    }
+
+    fn ack(&self) -> impl Future<Output = Result<(), Status>> + Send {
+        ReceivedMessage::ack(self)
+    }
+}
+
+/// Queues and acknowledges the messages of `stream` until `token` is
+/// cancelled.  Reports a fatal error if `stream` ends before that.
+async fn read_messages<M: Message>(
+    mut stream: impl Stream<Item = M> + Unpin,
+    token: CancellationToken,
+    queue: Arc<InputQueue>,
+    mut parser: Box<dyn Parser>,
+    consumer: Box<dyn InputConsumer>,
+    redactor: Arc<SecretRedactor>,
+) {
+    // None if the stream is cancelled
+    while let Some(message) = tokio::select! {
+        message = stream.next() => message,
+        _ = token.cancelled() => None,
+    } {
+        // Use the time when we start processing the message as the ingestion timestamp,
+        // since we don't have a way to get the time we _start_ reading the message.
+        let timestamp = Utc::now();
+        queue.push(parser.parse(message.data(), None), timestamp);
+        // Pub/Sub delivers a message that is not acknowledged again, so a
+        // failed ack loses nothing.  It can duplicate the message, which
+        // at-least-once delivery allows.
+        if let Err(e) = message.ack().await {
+            warn!(
+                "{}",
+                redactor.redact(&format!(
+                    "Pub/Sub may deliver a message again, because acknowledging it failed: {e}"
+                ))
+            );
+        }
+    }
+    if !token.is_cancelled() {
+        // Nothing reads the subscription any more.
+        consumer.report_diagnostic(
+            true,
+            ConnectorDiagnostic::from_anyhow(
+                anyhow!("the Pub/Sub message stream ended"),
+                &redactor,
+            ),
+            Some("pubsub"),
+        );
     }
 }
 
@@ -303,4 +334,162 @@ async fn pubsub_config(config: &PubSubInputConfig) -> Result<ClientConfig, AnyEr
     }
 
     Ok(client_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Message, read_messages};
+    use crate::{
+        InputConsumer, Parser,
+        format::{InputBuffer, ParseError, Splitter},
+        transport::InputQueue,
+    };
+    use feldera_adapterlib::{ConnectorMetadata, catalog::StagedBuffers, test::MockInputConsumer};
+    use feldera_types::secret_redaction::SecretRedactor;
+    use futures::{FutureExt, StreamExt, future, stream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    /// A message whose acknowledgment gives a fixed result.
+    struct FakeMessage {
+        data: &'static [u8],
+        ack: Result<(), &'static str>,
+        /// Counts the acknowledgments that the reader requests.
+        acks: Arc<AtomicUsize>,
+    }
+
+    impl Message for FakeMessage {
+        type AckError = &'static str;
+
+        fn data(&self) -> &[u8] {
+            self.data
+        }
+
+        async fn ack(&self) -> Result<(), &'static str> {
+            self.acks.fetch_add(1, Ordering::Relaxed);
+            self.ack
+        }
+    }
+
+    /// Records the data that the reader gives it.
+    #[derive(Clone, Default)]
+    struct RecordingParser(Arc<Mutex<Vec<u8>>>);
+
+    impl Parser for RecordingParser {
+        fn parse(
+            &mut self,
+            data: &[u8],
+            _metadata: Option<ConnectorMetadata>,
+        ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+            self.0.lock().unwrap().extend_from_slice(data);
+            (None, Vec::new())
+        }
+        fn stage(&self, _buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            panic!("stage not used")
+        }
+        fn splitter(&self) -> Box<dyn Splitter> {
+            panic!("splitter not used")
+        }
+        fn fork(&self) -> Box<dyn Parser> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// What `read_messages` did with a stream.
+    struct Outcome {
+        parsed: Vec<u8>,
+        acks: usize,
+        /// Each error that the reader reported: whether it was fatal, and its
+        /// text.
+        errors: Vec<(bool, String)>,
+    }
+
+    /// Runs `read_messages` over the messages `(data, ack result)`.  After
+    /// them, the stream ends if `ends`, and otherwise stays open until the
+    /// reader asks for one more message, which cancels the read as a pause
+    /// does.
+    fn read(messages: &[(&'static [u8], Result<(), &'static str>)], ends: bool) -> Outcome {
+        let acks = Arc::new(AtomicUsize::new(0));
+        let messages: Vec<_> = messages
+            .iter()
+            .map(|&(data, ack)| FakeMessage {
+                data,
+                ack,
+                acks: acks.clone(),
+            })
+            .collect();
+        let token = CancellationToken::new();
+        let tail = if ends {
+            stream::empty().boxed()
+        } else {
+            let token = token.clone();
+            async move {
+                token.cancel();
+                future::pending::<FakeMessage>().await
+            }
+            .into_stream()
+            .boxed()
+        };
+
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new({
+            let errors = errors.clone();
+            move |fatal, error| errors.lock().unwrap().push((fatal, error.to_string()))
+        })));
+        let consumer: Box<dyn InputConsumer> = Box::new(consumer);
+        let parser = RecordingParser::default();
+
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(read_messages(
+                stream::iter(messages).chain(tail),
+                token,
+                Arc::new(InputQueue::new(consumer.clone())),
+                Box::new(parser.clone()),
+                consumer,
+                Arc::new(SecretRedactor::default()),
+            ));
+
+        let parsed = parser.0.lock().unwrap().clone();
+        let errors = errors.lock().unwrap().clone();
+        Outcome {
+            parsed,
+            acks: acks.load(Ordering::Relaxed),
+            errors,
+        }
+    }
+
+    /// A failed ack loses nothing, because Pub/Sub delivers the message
+    /// again, so the reader reports no error and reads on.  A pause that
+    /// stops the read is not an error either.
+    #[test]
+    fn a_failed_ack_is_not_an_error() {
+        let outcome = read(
+            &[
+                (b"first,", Err("the service is unavailable")),
+                (b"second", Ok(())),
+            ],
+            false,
+        );
+        assert_eq!(outcome.parsed, b"first,second");
+        assert_eq!(outcome.acks, 2);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    }
+
+    /// Nothing reads the subscription after the message stream ends, so the
+    /// reader reports a fatal error.  It queues the messages that came before.
+    #[test]
+    fn the_end_of_the_stream_is_a_fatal_error() {
+        let outcome = read(&[(b"last", Ok(()))], true);
+        assert_eq!(outcome.parsed, b"last");
+        assert_eq!(
+            outcome.errors,
+            [(true, "the Pub/Sub message stream ended".to_string())]
+        );
+    }
 }
