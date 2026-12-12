@@ -39,7 +39,9 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessRetai
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.DBSPDeclaration;
@@ -412,6 +414,49 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                     .copyAnnotations(operator);
         }
         this.map(operator, result);
+    }
+
+    @Override
+    public void postorder(DBSPAggregateKernelOperator operator) {
+        DBSPType outputType = this.transform(operator.outputType);
+        @Nullable DBSPExpression function = this.transformN(operator.function);
+        @Nullable DBSPAggregateList aggregate = null;
+        if (operator.aggregateList != null)
+            aggregate = this.transform.apply(operator.aggregateList).to(DBSPAggregateList.class);
+        List<OutputPort> inputs = Linq.map(operator.inputs, this::mapped);
+
+        DBSPSimpleOperator result = operator;
+        if (!outputType.sameType(operator.outputType)
+                || Linq.different(inputs, operator.inputs)
+                || aggregate != operator.aggregateList
+                || function != operator.function) {
+            result = new DBSPAggregateKernelOperator(operator.getRelNode(),
+                    outputType.to(DBSPTypeIndexedZSet.class), (DBSPAggregator) function, aggregate,
+                    inputs.get(0), inputs.get(1), inputs.get(2))
+                    .copyAnnotations(operator);
+        }
+        this.map(operator, result);
+    }
+
+    @Override
+    public void postorder(DBSPLinearAggregateKernelOperator operator) {
+        DBSPType outputType = this.transform(operator.outputType);
+        DBSPExpression function = this.transform(operator.function);
+        DBSPExpression postProcess = this.transform(operator.postProcess);
+        List<OutputPort> inputs = Linq.map(operator.inputs, this::mapped);
+
+        IMultiOutput result = operator;
+        if (!outputType.sameType(operator.outputType)
+                || Linq.different(inputs, operator.inputs)
+                || postProcess != operator.postProcess
+                || function != operator.function) {
+            result = new DBSPLinearAggregateKernelOperator(operator.getRelNode(),
+                    outputType.to(DBSPTypeIndexedZSet.class), function.to(DBSPClosureExpression.class),
+                    postProcess.to(DBSPClosureExpression.class), inputs.get(0), inputs.get(1))
+                    .copyAnnotations(operator)
+                    .to(DBSPLinearAggregateKernelOperator.class);
+        }
+        this.map(operator, result, true);
     }
 
     @Override

@@ -307,12 +307,28 @@ public abstract class CircuitVisitor
         return this.preorder((DBSPOperator) node);
     }
 
+    public VisitDecision preorder(DBSPAggregateKernelOperator node) {
+        return this.preorder((DBSPSimpleOperator) node);
+    }
+
     public VisitDecision preorder(DBSPChainAggregateKernelOperator node) {
+        return this.preorder((DBSPBinaryOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPConsolidateOperator node) {
+        return this.preorder((DBSPUnaryOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPDistinctKernelOperator node) {
         return this.preorder((DBSPBinaryOperator) node);
     }
 
     public VisitDecision preorder(DBSPJoinKernelOperator node) {
         return this.preorder((DBSPBinaryOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPLinearAggregateKernelOperator node) {
+        return this.preorder((DBSPOperator) node);
     }
 
     public VisitDecision preorder(DBSPMapOperator node) {
@@ -710,12 +726,28 @@ public abstract class CircuitVisitor
         this.postorder((DBSPOperator) node);
     }
 
+    public void postorder(DBSPAggregateKernelOperator node) {
+        this.postorder((DBSPSimpleOperator) node);
+    }
+
     public void postorder(DBSPChainAggregateKernelOperator node) {
+        this.postorder((DBSPBinaryOperator) node);
+    }
+
+    public void postorder(DBSPConsolidateOperator node) {
+        this.postorder((DBSPUnaryOperator) node);
+    }
+
+    public void postorder(DBSPDistinctKernelOperator node) {
         this.postorder((DBSPBinaryOperator) node);
     }
 
     public void postorder(DBSPJoinKernelOperator node) {
         this.postorder((DBSPBinaryOperator) node);
+    }
+
+    public void postorder(DBSPLinearAggregateKernelOperator node) {
+        this.postorder((DBSPOperator) node);
     }
 
     public void postorder(DBSPMapOperator node) {

@@ -19,6 +19,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IGCOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IStateful;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.backend.rust.ToRustInnerVisitor;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
@@ -316,58 +317,57 @@ public class ToDotNodesVisitor extends CircuitVisitor {
                 .replace("}", "\\}");
     }
 
-    @Override
-    public VisitDecision preorder(DBSPInputMapWithWaterlineOperator node) {
-        String name = node.getNodeName(false) + " " + node.operation + " " + node.tableName;
+    /** Draws an operator with several outputs as a record: a cell with the id, the operation,
+     * the annotations and {@code functions}, then one cell for each output, with its label.
+     * @param functions  The functions of the operator as text; can be empty. */
+    VisitDecision multiOutput(DBSPOperator node, String operation, String functions, String... outputs) {
         this.stream.append(node.getNodeName(false))
                 .append(" [ shape=record")
-                .append(" label=\"<p0>")
-                .append(name)
-                .append("|<p1> E")
-                .append("|<p2> W");
+                .append(" label=\"<pN>")
+                .append(node.getIdString())
+                .append(" ")
+                .append(operation)
+                .append(annotations(node))
+                .append(functions);
+        for (int i = 0; i < outputs.length; i++)
+            this.stream.append("|<p")
+                    .append(i)
+                    .append("> ")
+                    .append(outputs[i]);
         this.stream.append("\" ]")
                 .newline();
         return VisitDecision.STOP;
     }
 
+    /** Port 0 is the data; port 1, E, is the error stream; port 2, W, is the waterline. */
+    @Override
+    public VisitDecision preorder(DBSPInputMapWithWaterlineOperator node) {
+        return this.multiOutput(node, node.operation + " " + node.tableName, "", "out", "E", "W");
+    }
+
+    /** Port 0 is the data; port 1, E, is the error stream. */
     @Override
     public VisitDecision preorder(DBSPOperatorWithError node) {
-        this.stream.append(node.getNodeName(false))
-                .append(" [ shape=record")
-                .append(" label=\"<pN>")
-                .append(node.getIdString())
-                .append("|<p0>")
-                .append(shorten(node.operation))
-                .append(annotations(node))
-                .append("|<p1> E");
-        if (this.details >= 3) {
-            this.stream
-                    .append("(")
-                    // additional quoting needed in operators with ports
-                    .append(quoteSymbols(this.convertFunction(node.function)))
-                    .append(", ")
-                    .append(quoteSymbols(this.convertFunction(node.error)))
-                    .append(")\\l");
-        }
-        this.stream.append("\" ]")
-                .newline();
-        return VisitDecision.STOP;
+        String functions = "";
+        if (this.details >= 3)
+            // additional quoting needed in operators with ports
+            functions = "(" + quoteSymbols(this.convertFunction(node.function)) + ", " +
+                    quoteSymbols(this.convertFunction(node.error)) + ")\\l";
+        return this.multiOutput(node, shorten(node.operation), functions, "out", "E");
     }
 
     /** Port 0, spine, holds the changes of the step folded into one spine; port 1, changes, is a
      * snapshot of that spine. */
     @Override
     public VisitDecision preorder(DBSPAccumulatorOperator node) {
-        this.stream.append(node.getNodeName(false))
-                .append(" [ shape=record")
-                .append(" label=\"<pN>")
-                .append(node.getIdString())
-                .append(" ")
-                .append(DBSPAccumulatorOperator.OPERATION)
-                .append(annotations(node))
-                .append("|<p0> spine|<p1> changes\" ]")
-                .newline();
-        return VisitDecision.STOP;
+        return this.multiOutput(node, DBSPAccumulatorOperator.OPERATION, "", "spine", "changes");
+    }
+
+    /** Port 0, sums, holds the changes of the sums of each group; port 1, changes, holds the
+     * changes of the aggregate. */
+    @Override
+    public VisitDecision preorder(DBSPLinearAggregateKernelOperator node) {
+        return this.multiOutput(node, DBSPLinearAggregateKernelOperator.OPERATION, "", "sums", "changes");
     }
 
     @Override

@@ -10,7 +10,8 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.merkle.CheckPersistentIds;
 public class Gen2Lowering extends Passes {
     public Gen2Lowering(DBSPCompiler compiler) {
         super("Gen2Lowering", compiler);
-        this.add(new LowerToPrimitives(compiler));
+        // A lowering can produce operators that the next application lowers
+        this.add(new Repeat(compiler, new LowerToPrimitives(compiler)));
         this.add(new DeadCode(compiler, true));
         this.add(new CSE(compiler));
         this.add(new CompactNames(compiler));

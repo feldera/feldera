@@ -28,6 +28,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperatorWithError;
 import org.dbsp.sqlCompiler.circuit.operator.IMultiOutput;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
@@ -98,6 +99,11 @@ public class RemoveOperators extends CircuitCloneVisitor {
 
     @Override
     public VisitDecision preorder(DBSPAccumulatorOperator node) {
+        return this.replaceMultiOutputIfKept(node);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPLinearAggregateKernelOperator node) {
         return this.replaceMultiOutputIfKept(node);
     }
 
