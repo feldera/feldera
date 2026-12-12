@@ -26,6 +26,7 @@ use feldera_adapterlib::transport::{
     InputEndpoint, InputReaderCommand, Resume, Watermark, parse_resume_info,
 };
 use feldera_adapterlib::utils::datafusion::{integer_lateness, lateness_millis};
+use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
 use feldera_types::coordination::{InputFloor, InputShard, OrderKey};
 use feldera_types::program_schema::{Relation, SqlType};
@@ -43,9 +44,9 @@ use rdkafka::{
     ClientConfig, ClientContext, Message,
     config::FromClientConfigAndContext,
     consumer::{BaseConsumer, Consumer, ConsumerContext},
-    error::{KafkaError, KafkaResult},
+    error::{KafkaError, KafkaResult, RDKafkaErrorCode},
 };
-use rdkafka::{Offset, TopicPartitionList};
+use rdkafka::{Offset, Statistics, TopicPartitionList};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 #[cfg(any(test, feature = "testing"))]
@@ -76,9 +77,9 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 /// the partitions still hold the offsets that it waits for.
 const REPLAY_STALL_CHECK: Duration = Duration::from_secs(1);
 
-// Size of the circular buffer used to pass errors from ClientContext
-// to the worker thread.
-const ERROR_BUFFER_SIZE: usize = 1000;
+// Size of the circular buffer used to pass errors and statistics from
+// ClientContext to the worker thread.
+const EVENT_BUFFER_SIZE: usize = 1000;
 
 /// A Kafka message's headers borrowed as `(key, value)` pairs for header
 /// filtering.  A `None` value denotes a header present with a null value.
@@ -235,9 +236,8 @@ impl ClientContext for KafkaFtInputContext {
     }
 
     fn error(&self, error: KafkaError, reason: &str) {
-        // eprintln!("Kafka error: {error}");
         if let Some(endpoint) = self.endpoint.lock().unwrap().upgrade() {
-            endpoint.push_error(error, reason);
+            endpoint.push_event(ClientEvent::Error(error, reason.to_string()));
         }
     }
 
@@ -245,16 +245,228 @@ impl ClientContext for KafkaFtInputContext {
         generate_oauthbearer_token(&self.oauthbearer_config)
     }
 
-    fn stats(&self, statistics: rdkafka::Statistics) {
+    fn stats(&self, statistics: Statistics) {
         let _guard = span(&self.topic);
         self.memory_use_reporter
             .lock()
             .unwrap()
             .update(buffered_bytes(&statistics));
+        if let Some(endpoint) = self.endpoint.lock().unwrap().upgrade() {
+            endpoint.push_event(ClientEvent::Statistics(BrokerSnapshot::new(
+                &statistics,
+                &self.topic,
+            )));
+        }
     }
 }
 
 impl ConsumerContext for KafkaFtInputContext {}
+
+/// Returns whether `error` is a failure to reach a broker, which librdkafka
+/// retries.
+fn is_connection_error(error: &KafkaError) -> bool {
+    matches!(
+        error.rdkafka_error_code(),
+        Some(
+            RDKafkaErrorCode::BrokerTransportFailure
+                | RDKafkaErrorCode::AllBrokersDown
+                | RDKafkaErrorCode::Resolve
+                | RDKafkaErrorCode::OperationTimedOut
+                | RDKafkaErrorCode::Authentication
+                | RDKafkaErrorCode::SSL
+        )
+    )
+}
+
+/// An event of the Kafka client, which the poller thread handles in order.
+enum ClientEvent {
+    /// An error, with its description.
+    Error(KafkaError, String),
+    Statistics(BrokerSnapshot),
+}
+
+/// The state of the brokers, and the partition leaders of the topic, from the
+/// statistics of the Kafka client.
+#[derive(Debug, Default)]
+struct BrokerSnapshot {
+    /// The brokers that are up, by id.
+    up: HashSet<i32>,
+
+    /// The leader of each partition of the topic, or -1 if it has none.
+    /// `None` if the client has no metadata for the topic.
+    leaders: Option<BTreeMap<i32, i32>>,
+}
+
+impl BrokerSnapshot {
+    fn new(statistics: &Statistics, topic: &str) -> Self {
+        Self {
+            // A bootstrap broker has id -1.  It leads no partition.
+            up: statistics
+                .brokers
+                .values()
+                .filter(|broker| broker.nodeid >= 0 && broker.state == "UP")
+                .map(|broker| broker.nodeid)
+                .collect(),
+            // librdkafka adds an internal partition -1.
+            leaders: statistics.topics.get(topic).map(|topic| {
+                topic
+                    .partitions
+                    .values()
+                    .filter(|partition| partition.partition >= 0)
+                    .map(|partition| (partition.partition, partition.leader))
+                    .collect()
+            }),
+        }
+    }
+
+    /// Returns why the client cannot fetch some of `partitions` of `topic`, or
+    /// `None` if the leader of each one is up.
+    fn problem(&self, topic: &str, partitions: &[i32]) -> Option<String> {
+        let Some(leaders) = &self.leaders else {
+            return (!partitions.is_empty())
+                .then(|| format!("the Kafka client has no metadata for topic '{topic}'"));
+        };
+        // The description leaves out the state of each broker, which changes
+        // often while librdkafka tries to connect, so that it changes only
+        // when the set of brokers that are down changes.
+        let mut no_leader = Vec::new();
+        let mut down = BTreeMap::<i32, usize>::new();
+        for partition in partitions {
+            match leaders
+                .get(partition)
+                .copied()
+                .filter(|leader| *leader >= 0)
+            {
+                None => no_leader.push(*partition),
+                Some(leader) if !self.up.contains(&leader) => *down.entry(leader).or_default() += 1,
+                Some(_) => (),
+            }
+        }
+        let n_down = down.values().sum::<usize>();
+        if no_leader.is_empty() && n_down == 0 {
+            return None;
+        }
+        let mut causes = down
+            .keys()
+            .map(|leader| format!("no connection to broker {leader}"))
+            .collect::<Vec<_>>();
+        if !no_leader.is_empty() {
+            causes.push(format!(
+                "no leader for partitions {}",
+                no_leader.iter().join(", ")
+            ));
+        }
+        Some(format!(
+            "cannot fetch {} of {} partitions of topic '{topic}' ({})",
+            no_leader.len() + n_down,
+            partitions.len(),
+            causes.join("; ")
+        ))
+    }
+}
+
+/// The first error of an outage of the Kafka client.
+struct Outage {
+    first_error: String,
+
+    /// Why the client cannot fetch, from the latest statistics after
+    /// `first_error`, if any came.
+    problem: Option<String>,
+}
+
+/// The health of a reader, from the errors and the statistics of its Kafka
+/// client.
+///
+/// A connection error (see [is_connection_error]) loses no data, because the
+/// reader reads by offset and librdkafka retries.  Many errors do not stop a
+/// fetch, for example an error
+/// on the connection to a bootstrap broker or to the group coordinator, so
+/// the reader is unhealthy only once statistics that come after the error show
+/// a partition that it reads whose leader is not up.  librdkafka reports no
+/// recovery, so the reader is healthy again when statistics show the leader of
+/// each partition up.
+///
+/// Without statistics, a connection error makes the reader unhealthy, and a
+/// message that it reads makes it healthy again.
+struct ReaderHealth {
+    topic: String,
+    partitions: Vec<i32>,
+
+    /// Whether the client sends statistics.
+    statistics: bool,
+
+    outage: Option<Outage>,
+
+    /// The description published last, or `None` if healthy.
+    published: Option<String>,
+}
+
+impl ReaderHealth {
+    fn new(config: &KafkaInputConfig, partitions: &[i32]) -> Self {
+        Self {
+            topic: config.topic.clone(),
+            partitions: partitions.to_vec(),
+            statistics: config
+                .kafka_options
+                .get("statistics.interval.ms")
+                .and_then(|interval| interval.trim().parse::<u64>().ok())
+                .is_some_and(|interval| interval > 0),
+            outage: None,
+            published: None,
+        }
+    }
+
+    fn error(&mut self, reason: String) {
+        self.outage.get_or_insert(Outage {
+            first_error: reason,
+            problem: None,
+        });
+    }
+
+    fn statistics(&mut self, snapshot: &BrokerSnapshot) {
+        if let Some(outage) = &mut self.outage {
+            match snapshot.problem(&self.topic, &self.partitions) {
+                Some(problem) => outage.problem = Some(problem),
+                None => self.outage = None,
+            }
+        }
+    }
+
+    fn message(&mut self) {
+        if !self.statistics {
+            self.outage = None;
+        }
+    }
+
+    /// The unhealthy description, or `None` if healthy.
+    fn description(&self) -> Option<String> {
+        let outage = self.outage.as_ref()?;
+        if self.statistics {
+            let problem = outage.problem.as_ref()?;
+            Some(format!(
+                "{problem}; librdkafka retries; first error: {}",
+                outage.first_error
+            ))
+        } else {
+            Some(format!(
+                "librdkafka retries after an error: {}",
+                outage.first_error
+            ))
+        }
+    }
+
+    /// Publishes the health to `consumer` if it changed.
+    fn publish(&mut self, consumer: &dyn InputConsumer, redactor: &SecretRedactor) {
+        let description = self.description();
+        if description != self.published {
+            consumer.update_connector_health(match &description {
+                Some(description) => ConnectorHealth::unhealthy(&redactor.redact(description)),
+                None => ConnectorHealth::healthy(),
+            });
+            self.published = description;
+        }
+    }
+}
 
 struct KafkaFtHasher(BTreeMap<i32, Xxh3Default>);
 
@@ -302,7 +514,7 @@ impl KafkaFtHasher {
 
 struct KafkaFtInputReaderInner {
     kafka_consumer: Arc<BaseConsumer<KafkaFtInputContext>>,
-    errors: ArrayQueue<(KafkaError, String)>,
+    events: ArrayQueue<ClientEvent>,
 
     /// With `synchronize_partitions`, the global floor: the reader stages only
     /// the messages whose ranks it admits (see [PartitionReceiver::rank_at],
@@ -552,6 +764,7 @@ impl KafkaFtInputReaderInner {
         self.kafka_consumer
             .assign(&assignment)
             .map_err(|error| self.refine_error(error).1)?;
+        let mut health = ReaderHealth::new(&config, &partitions);
         #[cfg(any(test, feature = "testing"))]
         if DELAY_SPLIT.lock().unwrap().contains(topic) {
             // Let librdkafka fetch into the main queue before the split.
@@ -628,6 +841,7 @@ impl KafkaFtInputReaderInner {
                 Err(KafkaError::PartitionEOF(p)) if receivers.contains_key(&p) => {
                     receivers[&p].eof.store(true, Ordering::Relaxed);
                 }
+                Err(e) if is_connection_error(&e) => self.push_connection_error(e),
                 Err(e) => {
                     let (fatal, e) = self.refine_error(e);
                     report_error(fatal, e, Some("kafka-poll"));
@@ -744,6 +958,7 @@ impl KafkaFtInputReaderInner {
 
                 // Poll the Kafka consumer. We don't want messages from it but it's obligatory.
                 match self.poll_main() {
+                    Some(Err(e)) if is_connection_error(&e) => self.push_connection_error(e),
                     Some(Err(e)) => {
                         let (fatal, e) = self.refine_error(e);
                         report_error(fatal, e, Some("kafka-poll"));
@@ -759,6 +974,12 @@ impl KafkaFtInputReaderInner {
                     None => (),
                 }
 
+                if progress {
+                    health.message();
+                }
+                if self.handle_client_events(&mut health, &**consumer) {
+                    return Ok(());
+                }
                 if receivers.values().any(|receiver| receiver.fatal_error()) {
                     return Ok(());
                 }
@@ -1001,6 +1222,7 @@ impl KafkaFtInputReaderInner {
             // within the polling thread.
             match self.poll_main() {
                 None => (),
+                Some(Err(e)) if is_connection_error(&e) => self.push_connection_error(e),
                 Some(Err(e)) => {
                     let (fatal, e) = self.refine_error(e);
                     report_error(fatal, e, Some("kafka-poll"));
@@ -1015,14 +1237,11 @@ impl KafkaFtInputReaderInner {
                 }
             }
 
-            while let Some((error, reason)) = self.pop_error() {
-                let (fatal, _e) = self.refine_error(error);
-                // `reason` contains a human-readable description of the
-                // error.
-                report_error(fatal, anyhow!(reason), None);
-                if fatal {
-                    return Ok(());
-                }
+            if n_read > 0 {
+                health.message();
+            }
+            if self.handle_client_events(&mut health, &**consumer) {
+                return Ok(());
             }
 
             if receivers.values().any(|r| r.fatal_error()) {
@@ -1077,13 +1296,52 @@ impl KafkaFtInputReaderInner {
         }
     }
 
-    fn push_error(&self, error: KafkaError, reason: &str) {
+    fn push_event(&self, event: ClientEvent) {
         // `force_push` makes the queue operate as a circular buffer.
-        self.errors.force_push((error, reason.to_string()));
+        self.events.force_push(event);
     }
 
-    fn pop_error(&self) -> Option<(KafkaError, String)> {
-        self.errors.pop()
+    /// Passes `error`, which the consumer queue gave, to the health, as if it
+    /// came from [ClientContext::error].
+    fn push_connection_error(&self, error: KafkaError) {
+        let reason = error.to_string();
+        self.push_event(ClientEvent::Error(error, reason));
+    }
+
+    /// Handles the errors and statistics of the Kafka client, and publishes
+    /// the health.  Returns true after a fatal error, which it reports.
+    fn handle_client_events(
+        &self,
+        health: &mut ReaderHealth,
+        consumer: &dyn InputConsumer,
+    ) -> bool {
+        let redactor = &self.kafka_consumer.context().redactor;
+        while let Some(event) = self.events.pop() {
+            match event {
+                ClientEvent::Error(error, reason) => {
+                    // `reason` contains a human-readable description of the
+                    // error.
+                    let connection = is_connection_error(&error);
+                    let fatal = self.refine_error(error).0;
+                    if connection && !fatal {
+                        warn!("{}", redactor.redact(&reason));
+                        health.error(reason);
+                    } else {
+                        consumer.report_diagnostic(
+                            fatal,
+                            ConnectorDiagnostic::from_anyhow(anyhow!(reason), redactor),
+                            None,
+                        );
+                        if fatal {
+                            return true;
+                        }
+                    }
+                }
+                ClientEvent::Statistics(snapshot) => health.statistics(&snapshot),
+            }
+        }
+        health.publish(consumer, redactor);
+        false
     }
 
     /// Pause all partitions assigned to the consumer.
@@ -1222,7 +1480,7 @@ impl KafkaFtInputReader {
 
         let inner = Arc::new(KafkaFtInputReaderInner {
             kafka_consumer: Arc::new(kafka_consumer),
-            errors: ArrayQueue::new(ERROR_BUFFER_SIZE),
+            events: ArrayQueue::new(EVENT_BUFFER_SIZE),
             input_floor: Mutex::new(InputFloor::NotReady),
             slack: if config.synchronize_partitions {
                 kafka_lateness_slack(&config.topic, schema, config.lateness_unit_ms)
@@ -2152,5 +2410,240 @@ impl RecvThread {
                 self.parker.park_timeout(Duration::from_secs(1));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::{BrokerSnapshot, ReaderHealth};
+    use feldera_adapterlib::test::MockInputConsumer;
+    use feldera_types::{
+        adapter_stats::ConnectorHealthStatus, secret_redaction::SecretRedactor,
+        transport::kafka::KafkaInputConfig,
+    };
+    use rdkafka::statistics::{Broker, Partition, Statistics, Topic};
+    use serde_json::json;
+
+    /// Statistics in which the brokers have the given states, and in which
+    /// topic `t`, if `leaders` is not `None`, has partitions with the given
+    /// leaders.
+    fn statistics(brokers: &[(i32, &str)], leaders: Option<&[(i32, i32)]>) -> Statistics {
+        let mut brokers = brokers
+            .iter()
+            .map(|&(id, state)| {
+                let broker = Broker {
+                    name: format!("localhost:9092/{id}"),
+                    nodeid: id,
+                    state: state.to_string(),
+                    ..Default::default()
+                };
+                (broker.name.clone(), broker)
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        // A bootstrap broker that is down must not matter.
+        brokers.insert(
+            "localhost:9092/bootstrap".to_string(),
+            Broker {
+                nodeid: -1,
+                state: "DOWN".to_string(),
+                ..Default::default()
+            },
+        );
+        let mut topics = std::collections::HashMap::new();
+        if let Some(leaders) = leaders {
+            // librdkafka's internal partition -1 has no leader, and must not
+            // matter.
+            let partitions = leaders
+                .iter()
+                .chain(&[(-1, -1)])
+                .map(|&(partition, leader)| {
+                    (
+                        partition,
+                        Partition {
+                            partition,
+                            leader,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            topics.insert(
+                "t".to_string(),
+                Topic {
+                    topic: "t".to_string(),
+                    partitions,
+                    ..Default::default()
+                },
+            );
+        }
+        Statistics {
+            brokers,
+            topics,
+            ..Default::default()
+        }
+    }
+
+    fn snapshot(brokers: &[(i32, &str)], leaders: Option<&[(i32, i32)]>) -> BrokerSnapshot {
+        BrokerSnapshot::new(&statistics(brokers, leaders), "t")
+    }
+
+    /// Only a failure to reach a broker goes to the health.  A fatal error,
+    /// and an error that can lose data, such as an offset reset, stay errors.
+    #[test]
+    fn only_a_connection_error_goes_to_the_health() {
+        use super::is_connection_error;
+        use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+        for code in [
+            RDKafkaErrorCode::BrokerTransportFailure,
+            RDKafkaErrorCode::AllBrokersDown,
+            RDKafkaErrorCode::Resolve,
+            RDKafkaErrorCode::OperationTimedOut,
+            RDKafkaErrorCode::Authentication,
+            RDKafkaErrorCode::SSL,
+        ] {
+            assert!(is_connection_error(&KafkaError::Global(code)), "{code:?}");
+            assert!(
+                is_connection_error(&KafkaError::MessageConsumption(code)),
+                "{code:?}"
+            );
+        }
+        for code in [
+            RDKafkaErrorCode::Fatal,
+            RDKafkaErrorCode::OffsetOutOfRange,
+            RDKafkaErrorCode::AutoOffsetReset,
+            RDKafkaErrorCode::TopicAuthorizationFailed,
+            RDKafkaErrorCode::UnknownTopicOrPartition,
+        ] {
+            assert!(!is_connection_error(&KafkaError::Global(code)), "{code:?}");
+            assert!(
+                !is_connection_error(&KafkaError::MessageConsumption(code)),
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_snapshot_names_what_stops_a_fetch() {
+        let leaders = [(0, 1), (1, 2), (2, 2), (3, -1), (4, 3)];
+        let all_up = snapshot(&[(1, "UP"), (2, "UP"), (3, "UP")], Some(&leaders[..3]));
+        assert_eq!(all_up.problem("t", &[0, 1, 2]), None);
+
+        let down = snapshot(&[(1, "UP"), (2, "DOWN"), (3, "CONNECT")], Some(&leaders));
+        assert_eq!(
+            down.problem("t", &[0, 1, 2, 3, 4]).as_deref(),
+            Some(
+                "cannot fetch 4 of 5 partitions of topic 't' (no connection to broker 2; \
+                 no connection to broker 3; no leader for partitions 3)"
+            )
+        );
+        // Only the partitions that the reader reads matter.
+        assert_eq!(down.problem("t", &[0]), None);
+        assert_eq!(down.problem("t", &[]), None);
+
+        // A leader that the statistics do not list is not up.
+        let unknown = snapshot(&[(1, "UP")], Some(&[(0, 7)]));
+        assert_eq!(
+            unknown.problem("t", &[0]).as_deref(),
+            Some("cannot fetch 1 of 1 partitions of topic 't' (no connection to broker 7)")
+        );
+
+        let no_topic = snapshot(&[(1, "UP")], None);
+        assert_eq!(
+            no_topic.problem("t", &[0]).as_deref(),
+            Some("the Kafka client has no metadata for topic 't'")
+        );
+    }
+
+    fn reader_health(statistics_interval: &str) -> ReaderHealth {
+        let config: KafkaInputConfig = serde_json::from_value(json!({
+            "topic": "t",
+            "statistics.interval.ms": statistics_interval,
+        }))
+        .unwrap();
+        ReaderHealth::new(&config, &[0, 1])
+    }
+
+    /// The descriptions that `consumer` received, with `None` for healthy.
+    fn published(consumer: &MockInputConsumer) -> Vec<Option<String>> {
+        consumer
+            .state()
+            .health
+            .iter()
+            .map(|health| match health.status {
+                ConnectorHealthStatus::Healthy => None,
+                _ => Some(health.description.clone().unwrap()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn statistics_confirm_an_outage_and_its_end() {
+        let consumer = MockInputConsumer::new();
+        let redactor = SecretRedactor::default();
+        let mut health = reader_health("100");
+        let up = snapshot(&[(1, "UP")], Some(&[(0, 1), (1, 1)]));
+        let down = snapshot(&[(1, "DOWN")], Some(&[(0, 1), (1, 1)]));
+
+        // Statistics alone do not make the reader unhealthy: a broker is not
+        // up for a moment while the client starts.
+        health.statistics(&down);
+        health.publish(&consumer, &redactor);
+        assert_eq!(published(&consumer), Vec::<Option<String>>::new());
+
+        // An error that statistics show stops no fetch makes the reader
+        // unhealthy at no time.
+        health.error("bootstrap: Connection refused".into());
+        health.publish(&consumer, &redactor);
+        health.statistics(&up);
+        health.publish(&consumer, &redactor);
+        assert_eq!(published(&consumer), Vec::<Option<String>>::new());
+
+        // The reader is unhealthy only once statistics confirm the error.
+        health.error("broker 1: Connection refused".into());
+        health.publish(&consumer, &redactor);
+        assert_eq!(published(&consumer), Vec::<Option<String>>::new());
+        // The description keeps the first error of the outage.
+        health.error("broker 1: Connection reset".into());
+        health.publish(&consumer, &redactor);
+        health.statistics(&down);
+        health.publish(&consumer, &redactor);
+        health.statistics(&down);
+        health.publish(&consumer, &redactor);
+        // With statistics, a message does not end the outage, because it can
+        // come from a partition whose leader is up.
+        health.message();
+        health.publish(&consumer, &redactor);
+        health.statistics(&up);
+        health.publish(&consumer, &redactor);
+
+        assert_eq!(
+            published(&consumer),
+            [
+                Some(
+                    "cannot fetch 2 of 2 partitions of topic 't' (no connection to broker 1); \
+                     librdkafka retries; first error: broker 1: Connection refused"
+                        .into()
+                ),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn without_statistics_a_message_ends_the_outage() {
+        let consumer = MockInputConsumer::new();
+        let redactor = SecretRedactor::default();
+        let mut health = reader_health("0");
+        health.error("broker 1: Connection refused".into());
+        health.publish(&consumer, &redactor);
+        health.message();
+        health.publish(&consumer, &redactor);
+        assert_eq!(
+            published(&consumer),
+            [
+                Some("librdkafka retries after an error: broker 1: Connection refused".into()),
+                None,
+            ]
+        );
     }
 }
