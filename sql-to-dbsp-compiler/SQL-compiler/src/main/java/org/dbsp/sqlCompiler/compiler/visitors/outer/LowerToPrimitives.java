@@ -5,6 +5,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
@@ -12,6 +13,8 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPNegateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
@@ -28,6 +31,10 @@ import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKerne
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 import org.dbsp.util.HashString;
@@ -408,5 +415,66 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         DBSPClosureExpression function = LowerCircuitVisitor.lowerJoinFilterMapFunctions(
                 this.compiler(), operator.getClosureFunction(), operator.filter, operator.map);
         this.lowerJoin(operator, function);
+    }
+
+    /** The antijoin: the rows of the left input whose key the right input does not have.  A
+     * distinct and a join compute the rows of the left input whose key the right input has, and
+     * the output is the left input minus these rows.
+     * <pre>{@code
+     * left                    right
+     *   |                       |
+     *   |                       v
+     *   |             [ MapIndex: the keys ]
+     *   |                       |
+     *   +---------.             v
+     *   |         |        [ Distinct ]
+     *   |         v             |
+     *   |    [ JoinIndex ] <----'
+     *   |         |
+     *   |         v
+     *   |     [ Negate ]
+     *   v         |
+     * [ Sum ] <---'
+     *   |
+     *   v
+     * output
+     * }</pre> */
+    @Override
+    public void postorder(DBSPAntiJoinOperator operator) {
+        OutputPort left = this.mapped(operator.left());
+        OutputPort right = this.mapped(operator.right());
+        // The antijoin is IIncremental, so both inputs are streams of changes
+        Utilities.enforce(left.kind() == StreamKind.DELTA && right.kind() == StreamKind.DELTA,
+                () -> "Antijoin " + operator + " reads " + left.kind() + " and " + right.kind());
+        CalciteRelNode node = operator.getRelNode();
+        RegionAnnotation region = this.newRegion(operator);
+        @Nullable String antijoin = streamId(operator.outputPort());
+        DBSPVariablePath pair = right.getOutputIndexedZSetType().getKVRefType().var();
+        DBSPClosureExpression keyOnly = new DBSPRawTupleExpression(
+                pair.field(0).deref().applyClone(), new DBSPTupleExpression()).closure(pair);
+        var keys = this.inheritAnnotations(operator, region,
+                new DBSPMapIndexOperator(node, keyOnly, right), extend(antijoin, ".keys"));
+        this.addOperator(keys);
+        var distinct = this.inheritAnnotations(operator, region,
+                new DBSPDistinctOperator(node, keys.outputPort()), extend(antijoin, ".distinct"));
+        this.addOperator(distinct);
+        // The join produces the rows of the left input whose key the right input has
+        DBSPTypeIndexedZSet leftType = left.getOutputIndexedZSetType();
+        DBSPVariablePath key = leftType.keyType.ref().var();
+        DBSPVariablePath row = leftType.elementType.ref().var();
+        DBSPVariablePath unit = new DBSPTypeTuple().ref().var();
+        DBSPClosureExpression leftRow = new DBSPRawTupleExpression(
+                key.deref().applyClone(), row.deref().applyClone()).closure(key, row, unit);
+        var matched = this.inheritAnnotations(operator, region,
+                new DBSPJoinIndexOperator(node, leftType, leftRow, left, distinct.outputPort(), false),
+                extend(antijoin, ".join"));
+        this.addOperator(matched);
+        var negated = this.inheritAnnotations(operator, region,
+                new DBSPNegateOperator(node, matched.outputPort()), extend(antijoin, ".neg"));
+        this.addOperator(negated);
+        // The output of the antijoin keeps the id of the antijoin
+        var difference = this.inheritAnnotations(operator, region,
+                new DBSPSumOperator(node, left, negated.outputPort()), antijoin);
+        this.map(operator.outputPort(), difference.outputPort(), true);
     }
 }

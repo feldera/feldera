@@ -10,6 +10,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
@@ -17,6 +18,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPNegateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
@@ -790,6 +792,50 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertEquals(3, sum.inputs.size());
     }
 
+    /** The accumulator of 'circuit' that reads 'stream'. */
+    static DBSPAccumulatorOperator accumulatorOf(DBSPCircuit circuit, OutputPort stream) {
+        return Linq.where(all(circuit, DBSPAccumulatorOperator.class),
+                accumulator -> accumulator.inputs.get(0).equals(stream)).get(0);
+    }
+
+    /** An antijoin becomes the keys of its right input, the primitives of a distinct of these
+     * keys and of a join of the left input with them, a Negate, and a Sum with the left input.
+     * The lowering replaces the antijoin with a distinct and a join, and its next application
+     * replaces these two.  A LEFT JOIN with a condition on both sides has an antijoin. */
+    @Test
+    public void antijoinBecomesDistinctAndJoin() {
+        DBSPCompiler compiler = this.gen2Compiler("""
+                CREATE TABLE t(k INT, v INT);
+                CREATE TABLE u(k INT, w INT);
+                CREATE VIEW lf AS SELECT t.k, t.v, u.w FROM t LEFT JOIN u ON t.k = u.k AND t.v > u.w;""");
+        DBSPCircuit unlowered = finalCircuit(compiler);
+        Assert.assertEquals(1, all(unlowered, DBSPAntiJoinOperator.class).size());
+        DBSPCircuit circuit = new Gen2Lowering(compiler).apply(unlowered);
+        new TestSerialize(compiler).apply(circuit);
+        Assert.assertTrue(all(circuit, DBSPAntiJoinOperator.class).isEmpty());
+        Assert.assertTrue(all(circuit, DBSPDistinctOperator.class).isEmpty());
+        DBSPDistinctKernelOperator distinct = single(circuit, DBSPDistinctKernelOperator.class);
+        // The region of the distinct is inside the region of the antijoin
+        List<String> regions = Linq.map(distinct.annotations.get(RegionAnnotation.class), RegionAnnotation::getTag);
+        Assert.assertEquals(List.of("antijoin", "distinct"), regions);
+        // The distinct reads the keys of the right input
+        Assert.assertTrue(distinct.left().node().inputs.get(0).node().is(DBSPMapIndexOperator.class));
+        DBSPNegateOperator negate = single(circuit, DBSPNegateOperator.class);
+        DBSPOperator matched = negate.input().node();
+        Assert.assertTrue(matched.is(DBSPSumOperator.class));
+        List<DBSPJoinKernelOperator> kernels = Linq.map(
+                matched.inputs, input -> input.node().to(DBSPJoinKernelOperator.class));
+        // One kernel of the join reads the changes of the distinct
+        OutputPort keys = accumulatorOf(circuit, distinct.outputPort()).getOutput(1);
+        Assert.assertEquals(1, Linq.where(kernels, kernel -> kernel.inputs.contains(keys)).size());
+        // The output is the left input minus the rows that the join produces
+        DBSPSumOperator difference = Linq.where(all(circuit, DBSPSumOperator.class),
+                sum -> sum.inputs.contains(negate.outputPort())).get(0);
+        Assert.assertEquals(negate.outputPort(), difference.inputs.get(1));
+        OutputPort left = accumulatorOf(circuit, difference.inputs.get(0)).getOutput(1);
+        Assert.assertEquals(1, Linq.where(kernels, kernel -> kernel.inputs.contains(left)).size());
+    }
+
     /** NOW() is a chain aggregate; a join reads its output. */
     static final String ISSUE_8088 = """
                 CREATE TABLE t(k INT, d DATE);
@@ -890,9 +936,10 @@ public class PrimitivesTests extends SqlIoTest {
         return result;
     }
 
-    /** The lowering keeps every persistent id of the circuit: as in dbsp, the sum of a join and
-     * the kernels of a chain aggregate, of a distinct, of an aggregate and of a linear aggregate,
-     * and the consolidation of an atomic sum, have the id of the operator that they replace. */
+    /** The lowering keeps every persistent id of the circuit: as in dbsp, the sum of a join or
+     * of an antijoin, the kernels of a chain aggregate, of a distinct, of an aggregate and of a
+     * linear aggregate, and the consolidation of an atomic sum, have the id of the operator that
+     * they replace. */
     @Test
     public void loweringKeepsPersistentIds() {
         DBSPCompiler compiler = this.gen2Compiler(JOINS + """
@@ -902,7 +949,8 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE TABLE u(k INT, v INT);
                 CREATE VIEW mx AS SELECT k, MAX(v) FROM u GROUP BY k;
                 CREATE VIEW sm AS SELECT k, SUM(v) FROM u GROUP BY k;
-                CREATE VIEW g AS SELECT MAX(v) FROM u;""");
+                CREATE VIEW g AS SELECT MAX(v) FROM u;
+                CREATE VIEW lf AS SELECT t.k, t.v, u.v AS w FROM t LEFT JOIN u ON t.k = u.k AND t.v > u.v;""");
         DBSPCircuit circuit = finalCircuit(compiler);
         Set<String> beforeLowering = persistentIds(circuit);
         Set<String> afterLowering = persistentIds(new Gen2Lowering(compiler).apply(circuit));
