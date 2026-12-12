@@ -69,6 +69,7 @@ use std::{any::TypeId, ops::RangeInclusive, sync::Mutex};
 use std::{
     borrow::Cow,
     future::Future,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicIsize, AtomicU32},
@@ -88,6 +89,7 @@ use tokio::{
     sync::{Notify, futures::OwnedNotified},
     task::yield_now,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::trace;
 mod index_set;
 mod list_merger;
@@ -826,7 +828,9 @@ where
 /// Awaiting `notify` blocks until merging catches up; `report` then describes
 /// the wait for the metric and the profile.
 struct BackpressureWait {
-    notify: OwnedNotified,
+    notify: Pin<Box<OwnedNotified>>,
+    cancel: CancellationToken,
+    panic: CancellationToken,
     name: Arc<String>,
     start: Instant,
     initial_loose: usize,
@@ -847,9 +851,16 @@ impl BackpressureWait {
         BackpressureWaitReport,
     ) {
         let notify = self.notify;
+        let cancel = self.cancel;
+        let panic = self.panic;
         let wait = async move {
             let _parked = ParkingFor::new(ParkReason::MergeBackpressure);
-            notify.await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = panic.cancelled() => {}
+                _ = notify => {}
+            }
         };
         (
             wait,
@@ -1065,9 +1076,13 @@ where
 
         // Wait for the loose batch count to drop below the threshold.
         let _parked = ParkingFor::new(ParkReason::MergeBackpressure);
+        let cancel = self.merge_workers.runtime.cancellation_token();
+        let panic = self.merge_workers.runtime.panic_token();
         loop {
             let notify = self.no_backpressure.notified();
-            if Runtime::kill_in_progress() {
+            tokio::pin!(notify);
+            notify.as_mut().enable();
+            if cancel.is_cancelled() || panic.is_cancelled() || Runtime::kill_in_progress() {
                 break;
             }
             {
@@ -1076,7 +1091,12 @@ where
                     break;
                 }
             }
-            notify.await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = panic.cancelled() => break,
+                _ = notify => {}
+            }
         }
 
         self.record_backpressure_wait(BackpressureWaitReport {
@@ -1095,13 +1115,21 @@ where
     /// `merge_backpressure_wait_time_seconds` and the profile. Awaiting this
     /// without reporting is how a wait becomes invisible.
     fn backpressure_waiter(&self) -> Option<BackpressureWait> {
-        let notify = self.no_backpressure.clone().notified_owned();
+        let mut notify = Box::pin(self.no_backpressure.clone().notified_owned());
+        notify.as_mut().enable();
+        let cancel = self.merge_workers.runtime.cancellation_token();
+        let panic = self.merge_workers.runtime.panic_token();
+        if cancel.is_cancelled() || panic.is_cancelled() || Runtime::kill_in_progress() {
+            return None;
+        }
         let state = self.state.lock().unwrap();
         let loose = state.count_loose_batches();
         loose.should_apply_backpressure().then(|| {
             let total = state.count_all_batches();
             BackpressureWait {
                 notify,
+                cancel,
+                panic,
                 name: state.name.clone(),
                 start: Instant::now(),
                 initial_loose: loose.0,
@@ -2847,7 +2875,9 @@ mod tests {
 
     fn backpressure_wait() -> BackpressureWait {
         BackpressureWait {
-            notify: Arc::new(Notify::new()).notified_owned(),
+            notify: Box::pin(Arc::new(Notify::new()).notified_owned()),
+            cancel: super::CancellationToken::new(),
+            panic: super::CancellationToken::new(),
             name: Arc::new("spine".into()),
             start: Instant::now(),
             initial_loose: LooseBatchCount::HIGH_THRESHOLD,
@@ -3924,5 +3954,130 @@ mod runtime_pool_tests {
         assert!(futures::executor::block_on(task).unwrap_err().is_panic());
         assert!(futures::executor::block_on(circuit.transaction_async()).is_err());
         pool.shutdown().unwrap();
+    }
+
+    #[test]
+    fn backpressure_waits_wake_on_cancellation_and_panic() {
+        use crate::{
+            DynZWeight, ZWeight,
+            dynamic::DynData,
+            trace::{OrdKeyBatch, OrdKeyBatchFactories},
+        };
+
+        type TestBatch = OrdKeyBatch<DynData, (), DynZWeight>;
+
+        fn make_stalled_merger(runtime: Runtime) -> AsyncMerger<TestBatch> {
+            let factories = <OrdKeyBatchFactories<DynData, (), DynZWeight>>::new::<i32, (), ZWeight>();
+            let merger = AsyncMerger::<TestBatch>::new(
+                runtime,
+                0,
+                &factories,
+                Arc::new(String::from("backpressure_cancel_test")),
+                TraceRole::Integral,
+            );
+            // Insert enough loose batches directly into slot 0 without waking
+            // mergers, so backpressure will never be relieved by merging.
+            let empty = Arc::new(TestBatch::dyn_empty(&factories));
+            {
+                let mut state = merger.state.lock().unwrap();
+                for _ in 0..LooseBatchCount::HIGH_THRESHOLD {
+                    state.slots[0].loose_batches.push_back(empty.clone());
+                }
+            }
+            merger
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        // 1. Cancellation wakes both `backpressure_wait` and `BackpressureWait::split`.
+        {
+            let pool =
+                RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
+            let (circuit, _) = Runtime::init_circuit(
+                CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
+                |_| Ok(()),
+            )
+            .unwrap();
+            let runtime = circuit.runtime().clone();
+            let merger = make_stalled_merger(runtime.clone());
+
+            let (split_wait, _) = merger
+                .backpressure_waiter()
+                .expect("backpressure should be active")
+                .split();
+
+            let cancel_handle = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(circuit);
+            });
+
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(merger.backpressure_wait(), split_wait);
+                })
+                .await
+                .expect("backpressure waiters hung after runtime cancellation");
+            });
+
+            cancel_handle.join().unwrap();
+            assert!(merger.backpressure_waiter().is_none());
+            drop(merger);
+            drop(runtime);
+            pool.shutdown().unwrap();
+        }
+
+        // 2. Merger panic wakes both `backpressure_wait` and `BackpressureWait::split`.
+        {
+            let pool =
+                RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
+            let (circuit, _) = Runtime::init_circuit(
+                CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
+                |_| Ok(()),
+            )
+            .unwrap();
+            let runtime = circuit.runtime().clone();
+            let merger = make_stalled_merger(runtime.clone());
+
+            let (split_wait, _) = merger
+                .backpressure_waiter()
+                .expect("backpressure should be active")
+                .split();
+
+            let panic_runtime = runtime.clone();
+            let panic_handle = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                let executor = panic_runtime.tokio_merger_runtime().unwrap();
+                let cache = panic_runtime.get_buffer_cache(0, ThreadType::Background);
+                let slabs = panic_runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
+                let task = executor.spawn(scope_tokio_merger_locals(
+                    panic_runtime,
+                    0,
+                    cache,
+                    slabs,
+                    async {
+                        panic!("injected merger panic during backpressure wait");
+                    },
+                ));
+                let _ = futures::executor::block_on(task);
+            });
+
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(merger.backpressure_wait(), split_wait);
+                })
+                .await
+                .expect("backpressure waiters hung after merger panic");
+            });
+
+            panic_handle.join().unwrap();
+            assert!(merger.backpressure_waiter().is_none());
+            drop(merger);
+            drop(runtime);
+            drop(circuit);
+            pool.shutdown().unwrap();
+        }
     }
 }
