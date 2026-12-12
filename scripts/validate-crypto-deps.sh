@@ -59,9 +59,9 @@ fi
 
 # One AWS-LC, not two. aws-lc-sys and aws-lc-fips-sys are separate crates, so
 # cargo cannot unify them; a tree holding both compiles and links the whole
-# library twice. Adopting the FIPS module means moving aws-lc-rs to the fips
-# feature and building AWS-LC with -DFIPS=1 in scripts/install-librdkafka.sh at
-# the same time, so that librdkafka and the Rust side agree.
+# library twice. The fips feature moves aws-lc-rs to aws-lc-fips-sys, and the
+# Enterprise images link librdkafka against the same module
+# (scripts/install-aws-lc-fips.sh, AWS_LC_FIPS=1 in scripts/install-librdkafka.sh).
 backends=$(echo "$packages" | grep -E "^aws-lc(-fips)?-sys v" | awk '{print $1}' | sort -u)
 if [ "$(echo "$backends" | grep -c .)" -gt 1 ]; then
     echo "error: two AWS-LC implementations are in the dependency tree:"

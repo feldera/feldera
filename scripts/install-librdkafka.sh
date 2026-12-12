@@ -15,14 +15,15 @@
 # The librdkafka and AWS-LC versions are derived from the lockfile, so neither
 # can drift from what the crates expect: rdkafka-sys names its vendored version
 # in its own, as `4.10.0+2.12.1`, and aws-lc-sys vendors one AWS-LC release.
+#
+# AWS_LC_FIPS=1 links librdkafka against the shared AWS-LC FIPS module that
+# install-aws-lc-fips.sh put in $AWS_LC_FIPS_DIR instead, the copy the Rust side
+# of Enterprise pipelines loads too.
 set -euo pipefail
 
 PREFIX="${PREFIX:-/usr/local}"
-# Switching to the FIPS-validated module means building AWS-LC with -DFIPS=1
-# and moving aws-lc-rs to aws-lc-fips-sys in the same change. Doing one without
-# the other leaves two AWS-LC copies in the binary; validate-crypto-deps.sh
-# fails when that happens.
 AWS_LC_FIPS="${AWS_LC_FIPS:-0}"
+AWS_LC_FIPS_DIR="${AWS_LC_FIPS_DIR:-/opt/aws-lc-fips}"
 
 script_path="${BASH_SOURCE[0]:-$0}"
 repo_root=$(cd "$(dirname "$script_path")/.." 2>/dev/null && pwd) || repo_root="."
@@ -68,7 +69,7 @@ fi
 # upstream ref cannot change what gets built. An aws-lc-sys bump in the
 # lockfile fails here until the new release is reviewed and its commit added.
 aws_lc_commit="${AWS_LC_COMMIT:-}"
-if [ -z "$aws_lc_commit" ]; then
+if [ -z "$aws_lc_commit" ] && [ "$AWS_LC_FIPS" != "1" ]; then
     aws_lc_sys_version=""
     if [ -f "$lockfile" ]; then
         aws_lc_sys_version=$(grep -A1 'name = "aws-lc-sys"' "$lockfile" |
@@ -86,7 +87,15 @@ if [ -z "$aws_lc_commit" ]; then
     esac
 fi
 
-echo "librdkafka v$librdkafka_version ($librdkafka_commit), AWS-LC $aws_lc_commit, prefix $PREFIX"
+if [ "$AWS_LC_FIPS" = "1" ]; then
+    [ -f "$AWS_LC_FIPS_DIR/lib/libssl-awslcfips4.so.0" ] || {
+        echo "error: no AWS-LC FIPS install in $AWS_LC_FIPS_DIR; run install-aws-lc-fips.sh first." >&2
+        exit 1
+    }
+    echo "librdkafka v$librdkafka_version ($librdkafka_commit), AWS-LC FIPS in $AWS_LC_FIPS_DIR, prefix $PREFIX"
+else
+    echo "librdkafka v$librdkafka_version ($librdkafka_commit), AWS-LC $aws_lc_commit, prefix $PREFIX"
+fi
 
 for tool in cmake git awk go make cc; do
     command -v "$tool" >/dev/null || { echo "error: $tool is required." >&2; exit 1; }
@@ -115,28 +124,36 @@ fetch_pinned() {
 # AWS-LC. BUILD_LIBSSL is off by default and librdkafka links libssl, so the
 # default build is not enough. The symbol prefix stays: aws-lc-rs links its own
 # copy into the same binary, and the prefix is what keeps the two apart.
-fetch_pinned https://github.com/aws/aws-lc.git "$aws_lc_commit" "$work/aws-lc"
-cmake -S "$work/aws-lc" -B "$work/aws-lc-build" \
-    -DCMAKE_BUILD_TYPE=Release \
-    "-DCMAKE_C_FLAGS=-fPIC -w" \
-    -DCMAKE_INSTALL_PREFIX="$work/aws-lc-install" \
-    -DBUILD_LIBSSL=ON \
-    -DBUILD_SHARED_LIBS=OFF \
-    -DBUILD_TESTING=OFF \
-    -DBUILD_TOOL=OFF \
-    -DFIPS="$AWS_LC_FIPS" >"$work/aws-lc-configure.log" 2>&1
-if ! cmake --build "$work/aws-lc-build" --parallel "$jobs" >"$work/aws-lc-build.log" 2>&1; then
-    echo "error: AWS-LC build failed." >&2
-    tail -40 "$work/aws-lc-build.log" >&2
-    exit 1
-fi
-cmake --install "$work/aws-lc-build" >"$work/aws-lc-install.log" 2>&1
+build_aws_lc() {
+    fetch_pinned https://github.com/aws/aws-lc.git "$aws_lc_commit" "$work/aws-lc"
+    cmake -S "$work/aws-lc" -B "$work/aws-lc-build" \
+        -DCMAKE_BUILD_TYPE=Release \
+        "-DCMAKE_C_FLAGS=-fPIC -w" \
+        -DCMAKE_INSTALL_PREFIX="$work/aws-lc-install" \
+        -DBUILD_LIBSSL=ON \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBUILD_TESTING=OFF \
+        -DBUILD_TOOL=OFF >"$work/aws-lc-configure.log" 2>&1
+    if ! cmake --build "$work/aws-lc-build" --parallel "$jobs" >"$work/aws-lc-build.log" 2>&1; then
+        echo "error: AWS-LC build failed." >&2
+        tail -40 "$work/aws-lc-build.log" >&2
+        exit 1
+    fi
+    cmake --install "$work/aws-lc-build" >"$work/aws-lc-install.log" 2>&1
 
-aws_lc_lib=$(dirname "$(find "$work/aws-lc-install" -name libcrypto.a -print -quit)")
-aws_lc_include="$work/aws-lc-install/include"
-for lib in libcrypto.a libssl.a; do
-    [ -f "$aws_lc_lib/$lib" ] || { echo "error: AWS-LC did not produce $lib." >&2; exit 1; }
-done
+    aws_lc_lib=$(dirname "$(find "$work/aws-lc-install" -name libcrypto.a -print -quit)")
+    aws_lc_include="$work/aws-lc-install/include"
+    for lib in libcrypto.a libssl.a; do
+        [ -f "$aws_lc_lib/$lib" ] || { echo "error: AWS-LC did not produce $lib." >&2; exit 1; }
+    done
+}
+
+if [ "$AWS_LC_FIPS" = "1" ]; then
+    aws_lc_lib="$AWS_LC_FIPS_DIR/lib"
+    aws_lc_include="$AWS_LC_FIPS_DIR/include"
+else
+    build_aws_lc
+fi
 
 # librdkafka.
 fetch_pinned https://github.com/confluentinc/librdkafka.git "$librdkafka_commit" "$work/librdkafka"
@@ -221,6 +238,14 @@ if [ -n "$shared" ]; then
             exit 1
         fi
     fi
+fi
+if [ "$AWS_LC_FIPS" = "1" ]; then
+    for module_lib in libssl-awslcfips4.so.0 libcrypto-awslcfips4.so.0; do
+        readelf -d "$PREFIX/lib/librdkafka.so.1" | grep -qF "Shared library: [$module_lib]" || {
+            echo "error: librdkafka does not link $module_lib from $AWS_LC_FIPS_DIR." >&2
+            exit 1
+        }
+    done
 fi
 
 command -v ldconfig >/dev/null && ldconfig 2>/dev/null || true

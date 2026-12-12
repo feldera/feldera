@@ -1884,6 +1884,12 @@ pub(super) fn cargo_command_with_minimal_env() -> Result<Command, RustCompilatio
         command.env("CARGO_INCREMENTAL", cargo_incremental);
     }
 
+    // The installed AWS-LC FIPS module, which pipelines then link instead of compiling
+    // the module from source.
+    if let Some(fips_module_dir) = std::env::var_os("AWS_LC_FIPS_SYS_SYSTEM_DIR") {
+        command.env("AWS_LC_FIPS_SYS_SYSTEM_DIR", fips_module_dir);
+    }
+
     // Other AWS variables stay out, so that a malicious build script cannot read
     // credentials from the environment.
     for (name, value) in inherited_env_vars {
