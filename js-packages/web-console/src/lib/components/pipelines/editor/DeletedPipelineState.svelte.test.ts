@@ -80,6 +80,12 @@ function writablePipelineProp(): WritablePipeline {
     },
     async patch() {
       return pipeline
+    },
+    async patchStaged() {
+      return pipeline
+    },
+    async discardStaged() {
+      return pipeline
     }
   }
 }

@@ -9,6 +9,7 @@ import {
   deleteApiKey as _deleteApiKey,
   deleteOidcTrust as _deleteOidcTrust,
   deletePipeline as _deletePipeline,
+  deleteStagedProgram as _deleteStagedProgram,
   deleteTenant as _deleteTenant,
   deleteTenantUser as _deleteTenantUser,
   getCheckpointStatus as _getCheckpointStatus,
@@ -25,11 +26,13 @@ import {
   getPipelineInputConnectorStatus as _getPipelineInputConnectorStatus,
   getPipelineOutputConnectorStatus as _getPipelineOutputConnectorStatus,
   getPipelineStats as _getPipelineStats,
+  getStagedProgramDiff as _getStagedProgramDiff,
   listOidcTrust as _listOidcTrust,
   listTenants as _listTenants,
   listTenantUsers as _listTenantUsers,
   type ProgramStatus as _ProgramStatus,
   patchPipeline as _patchPipeline,
+  patchStagedProgram as _patchStagedProgram,
   patchTenant as _patchTenant,
   postApiKey as _postApiKey,
   postOidcTrust as _postOidcTrust,
@@ -64,6 +67,7 @@ import {
   postPipelineResume,
   postPipelineStart,
   postPipelineStop,
+  type StagedProgramInfo,
   startSamplyProfile,
   type TenantInfo,
   type TenantMember
@@ -90,6 +94,7 @@ export type {
 } from '#lib/services/manager/index.ts'
 
 import { match, P } from 'ts-pattern'
+import { toPipelineDiff } from '#lib/functions/pipelines/pipelineDiff.ts'
 import type { XgressRecord } from '#lib/types/pipelineManager.ts'
 
 export type { ProgramSchema } from '#lib/services/manager/index.ts'
@@ -258,6 +263,32 @@ export const programStatusOf = (status: PipelineStatus) =>
     .with('SqlError', 'RustError', 'SystemError', (programStatus) => programStatus)
     .exhaustive()
 
+/** The compilation status of the program that replaces the active program at the next start. */
+const toStagedProgramStatus = (staged: StagedProgramInfo | null | undefined) =>
+  staged
+    ? {
+        version: staged.program_version,
+        status: staged.program_status,
+        statusSince: staged.program_status_since,
+        platformVersion: staged.platform_version
+      }
+    : undefined
+
+/** The code of the staged program. Present only when the request selects all fields. */
+const toStagedProgram = (staged: StagedProgramInfo | null | undefined) =>
+  staged && staged.program_code !== undefined && staged.program_code !== null
+    ? {
+        programCode: staged.program_code,
+        programUdfRs: staged.udf_rust ?? '',
+        programUdfToml: staged.udf_toml ?? '',
+        programConfig: staged.program_config!,
+        compilerOutput: toCompilerOutput(staged.program_error)
+      }
+    : undefined
+
+export type StagedProgramStatus = NonNullable<ReturnType<typeof toStagedProgramStatus>>
+export type StagedProgram = NonNullable<ReturnType<typeof toStagedProgram>>
+
 const toPipelineThumb = (
   pipeline: Omit<ExtendedPipelineDescr, 'program_code' | 'program_error' | 'udf_rust' | 'udf_toml'>
 ) => ({
@@ -281,6 +312,7 @@ const toPipelineThumb = (
   deploymentResourcesStatusSince: new Date(pipeline.deployment_resources_status_since),
   programConfig: pipeline.program_config!,
   deploymentRuntimeStatusDetails: pipeline.deployment_runtime_status_details,
+  stagedProgramStatus: toStagedProgramStatus(pipeline.staged_program),
   connectors: pipeline.connectors
     ? {
         numErrors: pipeline.connectors.num_errors
@@ -341,6 +373,8 @@ const toExtendedPipeline = ({
   deploymentResourcesStatus: pipeline.deployment_resources_status,
   deploymentResourcesStatusSince: new Date(pipeline.deployment_resources_status_since),
   deploymentRuntimeStatusDetails: pipeline.deployment_runtime_status_details,
+  stagedProgramStatus: toStagedProgramStatus(pipeline.staged_program),
+  stagedProgram: toStagedProgram(pipeline.staged_program),
   connectors: pipeline.connectors
     ? {
         numErrors: pipeline.connectors.num_errors
@@ -469,6 +503,61 @@ export const patchPipeline = async (
       ...options
     }),
     toExtendedPipeline
+  )
+}
+
+export type StagedProgramPatch = Partial<
+  Pick<Pipeline, 'programCode' | 'programUdfRs' | 'programUdfToml' | 'programConfig'>
+>
+
+/** Stages a program that compiles while the pipeline runs the active program. */
+export const patchStagedProgram = async (
+  pipeline_name: string,
+  program: StagedProgramPatch,
+  options?: FetchOptions
+) => {
+  return mapResponse(
+    _patchStagedProgram({
+      path: { pipeline_name },
+      body: {
+        program_code: program.programCode,
+        udf_rust: program.programUdfRs,
+        udf_toml: program.programUdfToml,
+        program_config: program.programConfig
+      },
+      ...options
+    }),
+    toExtendedPipeline
+  )
+}
+
+export const deleteStagedProgram = async (pipeline_name: string, options?: FetchOptions) => {
+  return mapResponse(
+    _deleteStagedProgram({ path: { pipeline_name }, ...options }),
+    toExtendedPipeline
+  )
+}
+
+/** The tables, views and connectors that a start with the staged program changes. */
+export const getStagedProgramDiff = async (pipeline_name: string, options?: FetchOptions) => {
+  return mapResponse(_getStagedProgramDiff({ path: { pipeline_name }, ...options }), toPipelineDiff)
+}
+
+/** Makes the staged program with this version active and starts the pipeline. */
+export const postPipelineStartStaged = async (
+  pipeline_name: string,
+  staged_program_version: number,
+  initial: 'running' | 'paused' | 'standby',
+  options?: FetchOptions
+) => {
+  return mapResponse(
+    postPipelineStart({
+      path: { pipeline_name },
+      // The user approved the changes in the review before the restart
+      query: { initial, bootstrap_policy: 'allow', staged_program_version },
+      ...options
+    }),
+    (v) => v
   )
 }
 

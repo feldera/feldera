@@ -16,7 +16,11 @@ vi.mock('#lib/services/manager/index.ts', async (importOriginal) => {
     getPipeline: vi.fn(),
     listPipelines: vi.fn(),
     patchPipeline: vi.fn(),
-    putPipeline: vi.fn()
+    putPipeline: vi.fn(),
+    patchStagedProgram: vi.fn(),
+    deleteStagedProgram: vi.fn(),
+    getStagedProgramDiff: vi.fn(),
+    postPipelineStart: vi.fn()
   }
 })
 
@@ -28,7 +32,10 @@ import {
   getPipelines,
   getPipelineThumb,
   getSamplyProfile,
+  getStagedProgramDiff,
   patchPipeline,
+  patchStagedProgram,
+  postPipelineStartStaged,
   putPipeline
 } from '#lib/services/pipelineManager.ts'
 
@@ -215,5 +222,149 @@ describe('getSamplyProfile', () => {
       )
     )
     await expect(getSamplyProfile('p', false)).rejects.toThrow(/no profile/)
+  })
+})
+
+describe('staged program', () => {
+  const stagedStatus = {
+    program_version: 3,
+    program_status: 'SqlCompiled',
+    program_status_since: '2026-12-11T13:13:02Z',
+    platform_version: '0.396.0'
+  }
+  const stagedCode = {
+    ...stagedStatus,
+    program_code: 'CREATE TABLE t(y INT);',
+    udf_rust: null,
+    udf_toml: 'y = "2"',
+    program_config: { profile: 'optimized' },
+    program_error: { sql_compilation: null, rust_compilation: null, system_error: null }
+  }
+  /** A running pipeline as the API returns it, with the given staged program. */
+  const descriptor = (staged_program: unknown) => ({
+    id: 'id-p',
+    name: 'p',
+    description: '',
+    tags: [],
+    created_at: '2026-12-01T00:00:00Z',
+    version: 1,
+    platform_version: '0.364.0',
+    runtime_config: {},
+    program_config: {},
+    program_code: 'CREATE TABLE t(x INT);',
+    udf_rust: '',
+    udf_toml: '',
+    program_version: 2,
+    program_status: 'Success',
+    program_status_since: '2026-12-01T00:00:00Z',
+    program_error: { sql_compilation: null, rust_compilation: null, system_error: null },
+    program_info: null,
+    deployment_status: 'Running',
+    deployment_status_since: '2026-12-01T00:00:00Z',
+    deployment_desired_status: 'Running',
+    deployment_desired_status_since: '2026-12-01T00:00:00Z',
+    deployment_resources_status: 'Provisioned',
+    deployment_runtime_status: 'Running',
+    deployment_error: null,
+    refresh_version: 1,
+    storage_status: 'InUse',
+    staged_program
+  })
+
+  it('reads the status and the code of a staged program', async () => {
+    vi.mocked(sdkManager.getPipeline).mockResolvedValue(descriptor(stagedCode) as never)
+    const pipeline = await getExtendedPipeline('p')
+    expect(pipeline.stagedProgramStatus).toEqual({
+      version: 3,
+      status: 'SqlCompiled',
+      statusSince: '2026-12-11T13:13:02Z',
+      platformVersion: '0.396.0'
+    })
+    expect(pipeline.stagedProgram).toMatchObject({
+      programCode: 'CREATE TABLE t(y INT);',
+      programUdfRs: '',
+      programUdfToml: 'y = "2"',
+      programConfig: { profile: 'optimized' }
+    })
+    // The staged program does not replace the active one
+    expect(pipeline.programCode).toBe('CREATE TABLE t(x INT);')
+    expect(pipeline.platformVersion).toBe('0.364.0')
+  })
+
+  it('has only the status when the response leaves out the code', async () => {
+    vi.mocked(sdkManager.getPipeline).mockResolvedValue(descriptor(stagedStatus) as never)
+    const pipeline = await getExtendedPipeline('p')
+    expect(pipeline.stagedProgramStatus?.version).toBe(3)
+    expect(pipeline.stagedProgram).toBeUndefined()
+  })
+
+  it.each([null, undefined])('has neither without a staged program (%s)', async (staged) => {
+    vi.mocked(sdkManager.getPipeline).mockResolvedValue(descriptor(staged) as never)
+    const pipeline = await getExtendedPipeline('p')
+    expect(pipeline.stagedProgramStatus).toBeUndefined()
+    expect(pipeline.stagedProgram).toBeUndefined()
+  })
+
+  it('the pipeline list has the status of the staged program', async () => {
+    vi.mocked(sdkManager.listPipelines).mockResolvedValue([descriptor(stagedStatus)] as never)
+    const [thumb] = await getPipelines()
+    expect(thumb.stagedProgramStatus).toMatchObject({ version: 3, status: 'SqlCompiled' })
+  })
+
+  it('stages only the files that changed', async () => {
+    vi.mocked(sdkManager.patchStagedProgram).mockResolvedValue(descriptor(stagedCode) as never)
+    await patchStagedProgram('p', { programUdfToml: 'y = "2"' })
+    expect(sdkManager.patchStagedProgram).toHaveBeenCalledWith({
+      path: { pipeline_name: 'p' },
+      body: {
+        program_code: undefined,
+        udf_rust: undefined,
+        udf_toml: 'y = "2"',
+        program_config: undefined
+      }
+    })
+  })
+
+  it('starts with the staged program version, and allows the bootstrap the user approved', async () => {
+    vi.mocked(sdkManager.postPipelineStart).mockResolvedValue(undefined as never)
+    await postPipelineStartStaged('p', 3, 'paused')
+    expect(sdkManager.postPipelineStart).toHaveBeenCalledWith({
+      path: { pipeline_name: 'p' },
+      query: { initial: 'paused', bootstrap_policy: 'allow', staged_program_version: 3 }
+    })
+  })
+
+  it('reads the diff of the staged program', async () => {
+    vi.mocked(sdkManager.getStagedProgramDiff).mockResolvedValue({
+      program_diff: {
+        added_tables: [],
+        removed_tables: [],
+        modified_tables: [],
+        added_views: ['v2'],
+        removed_views: [],
+        modified_views: ['v1']
+      },
+      program_diff_error: null,
+      added_input_connectors: [],
+      modified_input_connectors: [],
+      removed_input_connectors: [],
+      added_output_connectors: [],
+      modified_output_connectors: [],
+      removed_output_connectors: []
+    } as never)
+    const diff = await getStagedProgramDiff('p')
+    expect(diff.views).toEqual({ added: ['v2'], removed: [], modified: ['v1'] })
+    expect(diff.error).toBeUndefined()
+  })
+
+  it('reports a staged program that is not compiled yet', async () => {
+    vi.mocked(sdkManager.getStagedProgramDiff).mockRejectedValue({
+      message: "The SQL of the staged program of pipeline 'p' is not compiled",
+      error_code: 'StagedProgramNotCompiled',
+      details: {}
+    })
+    const err = (await catchRejection(getStagedProgramDiff('p'))) as Error
+    expect(err).toBeInstanceOf(Error)
+    expect((err.cause as ErrorResponse).error_code).toBe('StagedProgramNotCompiled')
   })
 })

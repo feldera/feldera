@@ -22,7 +22,7 @@
     extractErrorMarkers,
     felderaCompilerMarkerSource
   } from '#lib/functions/pipelines/monaco.ts'
-  import { type PipelineAction } from '#lib/services/pipelineManager.ts'
+  import { type Pipeline, type PipelineAction } from '#lib/services/pipelineManager.ts'
   import { useUpdatePipelineList } from '#lib/compositions/pipelines/usePipelineList.svelte.ts'
   import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
   import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
@@ -45,6 +45,21 @@
   } from '#lib/compositions/pipelines/usePastedLink.svelte.ts'
   import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
   import { useCodeEditorSettings } from '#lib/compositions/pipelines/useCodeEditorSettings.svelte.ts'
+  import { stagedOrActiveProgram } from '#lib/compositions/useWritablePipeline.svelte.ts'
+  import { useStagedProgramRestart } from '#lib/compositions/pipelines/useStagedProgramRestart.svelte.ts'
+  import { useContextDrawer } from '#lib/compositions/layout/useContextDrawer.svelte.ts'
+  import { useIsEnterprise } from '#lib/compositions/useEdition.svelte.ts'
+  import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
+  import {
+    stagedDiffSubject,
+    stagedProgramBannerState,
+    stagedReviewDescription,
+    type StagedProgramApply
+  } from '#lib/functions/pipelines/stagedProgram.ts'
+  import type { PipelineDiff } from '#lib/types/pipelineManager.ts'
+  import StagedProgramBanner from '#lib/components/pipelines/editor/StagedProgramBanner.svelte'
+  import ReviewPipelineChanges from '#lib/components/pipelines/editor/ReviewPipelineChangesDialog.svelte'
+  import DeleteDialog, { deleteDialogProps } from '#lib/components/dialogs/DeleteDialog.svelte'
 
   let {
     pipeline,
@@ -88,10 +103,25 @@
           isUpgradeRequired(pipeline.current, runtimeVersion)))
   )
 
+  // With the `staged_program` feature, a code change of a pipeline that is not stopped goes to
+  // a staged program. The staged program compiles next to the running program, and a restart
+  // applies it. The editor also edits the staged program of a stopped pipeline, because the
+  // manager refuses a change to the active program while a staged program exists.
+  const isStagingEnabled = $derived(page.data.feldera!.unstableFeatures.includes('staged_program'))
+  let isEditingStaged = $derived(
+    isStagingEnabled &&
+      !deleted &&
+      nonNull(pipeline.current.status) &&
+      (!isPipelineCodeEditable(pipeline.current.status) || !!pipeline.current.stagedProgramStatus)
+  )
+  let editProgramDisabled = $derived(editCodeDisabled && !isEditingStaged)
+
   // Editing pipeline code additionally needs write:pipeline_code. Kept separate
   // from editCodeDisabled so the permission does not leak into config gating.
   const codeEdit = usePermission('write:pipeline_code')
-  let codeReadOnly = $derived(editCodeDisabled || !codeEdit.allowed)
+  const canExecute = usePermission('exec:pipeline')
+  const isEnterprise = useIsEnterprise()
+  let codeReadOnly = $derived(editProgramDisabled || !codeEdit.allowed)
 
   const { updatePipelines } = useUpdatePipelineList()
 
@@ -108,9 +138,19 @@
     cbs.map((cb) => cb(pipelineName))
   }
 
+  let program = $derived(
+    isEditingStaged ? stagedOrActiveProgram(pipeline.current) : pipeline.current
+  )
+  // The running program to compare the staged program with, if there is one.
+  let comparedProgram = $derived(pipeline.current.stagedProgram ? pipeline.current : undefined)
+
   const programErrors = $derived(
     programErrorsPerFile(
-      extractProgramErrors(programErrorReport(pipeline.current))(pipeline.current)
+      extractProgramErrors(programErrorReport({ ...pipeline.current, ...program }))({
+        ...pipeline.current,
+        // Before the first edit is staged, the errors are those of the active program
+        compilerOutput: (pipeline.current.stagedProgram ?? pipeline.current).compilerOutput
+      })
     )
   )
 
@@ -123,8 +163,12 @@
   let pastedLinkFiles = $derived(pastedLinks.get(pipeline.current.id))
 
   let files = $derived.by(() => {
-    const current = pipeline.current
-    const patch = pipeline.patch
+    const current = program
+    const info = pipeline.current.programInfo
+    const compared = comparedProgram
+    const patch = isEditingStaged
+      ? (fields: Partial<Pipeline>) => pipeline.patchStaged(fields, true)
+      : (fields: Partial<Pipeline>) => pipeline.patch(fields, true)
     const drafts = pastedLinkFiles
     const lockUdfRs = !rustUdfsAllowed && current.programUdfRs.trim() === ''
     const lockUdfToml = !rustUdfsAllowed && current.programUdfToml.trim() === ''
@@ -136,7 +180,7 @@
             return current.programCode
           },
           set current(programCode: string) {
-            patch({ programCode }, true)
+            patch({ programCode })
           }
         },
         language: 'feldera-sql' as const,
@@ -144,13 +188,14 @@
           errors ? { [felderaCompilerMarkerSource]: extractErrorMarkers(errors) } : undefined)(
           programErrors['program.sql']
         ),
-        initialDraft: drafts?.['program.sql']
+        initialDraft: drafts?.['program.sql'],
+        original: compared?.programCode
       },
       {
         name: `stubs.rs`,
         access: {
           get current() {
-            return current.programInfo?.udf_stubs ?? ''
+            return info?.udf_stubs ?? ''
           }
         },
         language: 'rust' as const,
@@ -173,7 +218,7 @@
                 return current.programUdfRs
               },
               set current(programUdfRs: string) {
-                patch({ programUdfRs }, true)
+                patch({ programUdfRs })
               }
             },
         language: 'rust' as const,
@@ -182,6 +227,8 @@
           programErrors['udf.rs']
         ),
         initialDraft: lockUdfRs ? undefined : drafts?.['udf.rs'],
+        // A locked UDF file cannot change, so it has no diff
+        original: lockUdfRs ? undefined : compared?.programUdfRs,
         placeholder: lockUdfRs
           ? `// ${rustUdfsOffMessage}.`
           : `// UDF implementation in Rust.
@@ -205,7 +252,7 @@ pub fn my_udf(input: String) -> Result<String, Box<dyn std::error::Error>> {
                 return current.programUdfToml
               },
               set current(programUdfToml: string) {
-                patch({ programUdfToml }, true)
+                patch({ programUdfToml })
               }
             },
         language: 'graphql' as const,
@@ -214,6 +261,7 @@ pub fn my_udf(input: String) -> Result<String, Box<dyn std::error::Error>> {
           programErrors['udf.toml']
         ),
         initialDraft: lockUdfToml ? undefined : drafts?.['udf.toml'],
+        original: lockUdfToml ? undefined : compared?.programUdfToml,
         placeholder: lockUdfToml
           ? `# ${rustUdfsOffMessage}.`
           : `# List Rust dependencies required by udf.rs.
@@ -315,6 +363,73 @@ example = "1.0"`,
     pipeline.current.status === 'Stopped' && pipeline.current.storageStatus === 'InUse'
   )
   let isEditorFocused = $state(false)
+
+  const api = usePipelineManager()
+  const contextDrawer = useContextDrawer()
+  const stagedRestart = useStagedProgramRestart()
+  let stagedBanner = $derived(
+    stagedProgramBannerState(
+      pipeline.current.status,
+      pipeline.current.stagedProgramStatus,
+      stagedRestart.get(pipelineId)
+    )
+  )
+  let showDiff = $state(false)
+  $effect(() => {
+    if (!comparedProgram) {
+      showDiff = false
+    }
+  })
+  let canDiffCurrentFile = $derived(
+    files.find((file) => file.name === currentPipelineFile[pipelineId])?.original !== undefined
+  )
+  let diffSubject = $derived(stagedDiffSubject(files))
+
+  // The review of the staged changes that the context drawer shows
+  let stagedReview = $state<{
+    apply: StagedProgramApply
+    version: number
+    versionChange: { from: string; to: string } | undefined
+    description: string
+    changes: Promise<PipelineDiff>
+  }>()
+  const noChanges = { added: [], removed: [], modified: [] }
+  const reviewWithError = (e: unknown): PipelineDiff => ({
+    tables: noChanges,
+    views: noChanges,
+    inputConnectors: noChanges,
+    outputConnectors: noChanges,
+    error: e instanceof Error ? e.message : String(e)
+  })
+  const applyStagedProgram = (apply: StagedProgramApply) => {
+    const staged = pipeline.current.stagedProgramStatus
+    if (apply.action === 'unschedule') {
+      stagedRestart.cancel(pipelineId)
+      return
+    }
+    if (!staged) {
+      return
+    }
+    stagedReview = {
+      apply,
+      version: staged.version,
+      versionChange:
+        pipeline.current.platformVersion === staged.platformVersion
+          ? undefined
+          : { from: pipeline.current.platformVersion, to: staged.platformVersion },
+      description: stagedReviewDescription({
+        action: apply.action,
+        isStopped: pipeline.current.status === 'Stopped',
+        isEnterprise: isEnterprise.value
+      }),
+      changes: api.getStagedProgramDiff(pipelineName).catch(reviewWithError)
+    }
+    contextDrawer.content = reviewStagedChanges
+  }
+  // Leaves `stagedReview` set, because the drawer renders the review while the drawer closes
+  const closeStagedReview = () => {
+    contextDrawer.content = null
+  }
 
   $effect(() => {
     if (!codeEditorRef) {
@@ -444,6 +559,7 @@ example = "1.0"`,
   readOnlyMessage={!codeEdit.allowed ? 'You have read-only access' : undefined}
   bind:currentFileName={currentPipelineFile[pipelineId]}
   autoSave={autoSaveFiles.value && !pastedLinkFiles}
+  {showDiff}
   {confirmSave}
   bind:downstreamChanged
   bind:saveFile
@@ -453,6 +569,17 @@ example = "1.0"`,
   bind:isFocused={isEditorFocused}
 >
   {#snippet beforeTextArea()}
+    {#if stagedBanner}
+      <StagedProgramBanner
+        state={stagedBanner}
+        bind:showDiff
+        canDiff={canDiffCurrentFile}
+        {diffSubject}
+        canApply={codeEdit.allowed && canExecute.allowed}
+        onDiscard={() => (globalDialog.dialog = discardStagedDialog)}
+        onApply={() => stagedBanner?.apply && applyStagedProgram(stagedBanner.apply)}
+      />
+    {/if}
     <FocusBanner show={showEditorBanner} isFocused={isEditorFocused}>
       {#snippet content()}
         <StorageInUseBanner {pipelineName} {runtimeVersion} />
@@ -511,6 +638,53 @@ example = "1.0"`,
   cancels the save, the page stays open.
 -->
 <UnsavedPipelineChanges unsavedChanges={downstreamChanged} save={() => saveFile()} />
+
+{#snippet discardStagedDialog()}
+  <DeleteDialog
+    {...deleteDialogProps(
+      'Discard',
+      `Discard the changes to ${pipelineName}?`,
+      async () => {
+        stagedRestart.cancel(pipelineId)
+        await pipeline.discardStaged()
+      },
+      'Revert to the version that is currently running. This action is irreversible.'
+    )()}
+  ></DeleteDialog>
+{/snippet}
+
+{#snippet reviewStagedChanges()}
+  {#if stagedReview}
+    {@const review = stagedReview}
+    {#await review.changes}
+      <div class="flex items-center gap-2 p-4">Computing the changes...</div>
+    {:then changes}
+      <ReviewPipelineChanges
+        {changes}
+        description={review.description}
+        versionChange={review.versionChange}
+        approveLabel={review.apply.action === 'schedule' ? 'Schedule restart' : review.apply.label}
+        approvingLabel={review.apply.action === 'schedule' ? 'Scheduling...' : 'Restarting...'}
+        onCancel={closeStagedReview}
+        onApprove={async () => {
+          if (review.apply.action === 'schedule') {
+            stagedRestart.schedule(pipeline.current, review.version)
+          } else {
+            void stagedRestart.restart(pipeline.current, review.version)
+          }
+        }}
+      >
+        {#snippet titleEnd()}
+          <button
+            class="fd fd-x btn-icon btn text-[20px]"
+            aria-label="Close"
+            onclick={closeStagedReview}
+          ></button>
+        {/snippet}
+      </ReviewPipelineChanges>
+    {/await}
+  {/if}
+{/snippet}
 
 {#snippet pastedLinkSaveDialog()}
   {#if pastedLinkSaveRequest}

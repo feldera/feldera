@@ -39,9 +39,13 @@ export const parsePipelineDiff = (
   if (!approvalDiff) {
     throw new Error('Pipeline diff data is not available')
   }
+  return toPipelineDiff(approvalDiff)
+}
 
+/** Parses a diff that the manager computed, such as an approval diff or a staged program diff. */
+export const toPipelineDiff = (diff: unknown): PipelineDiff => {
   try {
-    const rawDiff = va.parse(pipelineDiffSchema, approvalDiff)
+    const rawDiff = va.parse(pipelineDiffSchema, diff)
     return {
       tables: rawDiff.program_diff
         ? {
