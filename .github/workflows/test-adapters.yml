@@ -58,6 +58,10 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_PASSWORD: clickhouse
       dynamodb:
         image: amazon/dynamodb-local:3.3.2@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86
       iceberg-rest:
@@ -166,6 +170,8 @@ jobs:
           # Service containers live on the job's docker network under the
           # dind runners and are addressed by service name, not localhost.
           REDIS_URL: redis://redis:6379/0
+          CLICKHOUSE_URL: http://clickhouse:8123
+          CLICKHOUSE_PASSWORD: clickhouse
           DYNAMODB_ENDPOINT: http://dynamodb:8000
           # Pinned: the Iceberg credentials step exports AWS_REGION.
           DYNAMODB_REGION: us-east-1

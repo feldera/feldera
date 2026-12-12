@@ -1771,6 +1771,50 @@ public class ConnectorTests extends BaseSQLTests {
     // ---- DynamoDB transport config ----
 
     @Test
+    public void clickhouseInputValidConfig() {
+        cleanTableConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_input",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "filter": "x > 0",
+                    "num_parsers": 8,
+                    "settings": {"max_threads": "8"},
+                    "transaction": true
+                  }
+                }""");
+    }
+
+    @Test
+    public void clickhouseInputZeroParsers() {
+        tableConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_input",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "num_parsers": 0
+                  }
+                }""",
+                "\"num_parsers\" must be greater than 0");
+    }
+
+    @Test
+    public void clickhouseInputUnknownField() {
+        tableConnectorTest("""
+                "transport": {
+                  "name": "clickhouse_input",
+                  "config": {
+                    "url": "http://localhost:8123",
+                    "table": "orders",
+                    "query": "SELECT 1"
+                  }
+                }""",
+                "unknown field \"query\"");
+    }
+
+    @Test
     public void dynamodbOutputValidConfig() {
         viewConnectorTest("""
                 "transport": {

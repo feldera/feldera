@@ -278,9 +278,11 @@ orchestration:
 
 - Delta Lake (see [Delta Lake transactions]).  This connector starts
   transactions by default.
+- ClickHouse (see [ClickHouse transactions])
 - Data generator (see [Datagen input connector config parameters])
 
 [Delta Lake transactions]: /connectors/sources/delta#transactions
+[ClickHouse transactions]: /connectors/sources/clickhouse#transactions
 [Datagen input connector config parameters]: /connectors/sources/datagen#config-parameters
 
 ## Limitations

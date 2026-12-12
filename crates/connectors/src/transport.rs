@@ -204,6 +204,7 @@ pub fn input_transport_config_to_endpoint(
         | TransportConfig::DeltaTableInput(_)
         | TransportConfig::DeltaTableOutput(_)
         | TransportConfig::DynamoDBOutput(_)
+        | TransportConfig::ClickHouseInput(_)
         | TransportConfig::PostgresInput(_)
         | TransportConfig::PostgresCdcInput(_)
         | TransportConfig::PostgresOutput(_)

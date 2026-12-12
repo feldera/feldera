@@ -13,6 +13,7 @@ use crate::secret_ref::MaybeSecretRef;
 use crate::secret_resolver::default_secrets_directory;
 use crate::size::{ConfigSize, LegacySizeUnit};
 use crate::transport::adhoc::AdHocInputConfig;
+use crate::transport::clickhouse::ClickHouseReaderConfig;
 use crate::transport::clock::{ClockConfig, ClockTimezoneOffset};
 use crate::transport::datagen::DatagenInputConfig;
 use crate::transport::delta_table::{
@@ -4433,6 +4434,9 @@ pub enum TransportConfig {
     // However, DynamoDB is a single word, so override the tag to `dynamodb_output`.
     #[serde(rename = "dynamodb_output")]
     DynamoDBOutput(DynamoDBWriterConfig),
+    // Snake case would rename "ClickHouseInput" to `click_house_input`.
+    #[serde(rename = "clickhouse_input")]
+    ClickHouseInput(ClickHouseReaderConfig),
     RedisOutput(RedisOutputConfig),
     // Prevent rust from complaining about large size difference between enum variants.
     IcebergInput(Box<IcebergReaderConfig>),
@@ -4569,6 +4573,7 @@ impl TransportConfig {
             TransportConfig::DeltaTableInput(_) => "delta_table_input".to_string(),
             TransportConfig::DeltaTableOutput(_) => "delta_table_output".to_string(),
             TransportConfig::DynamoDBOutput(_) => "dynamodb_output".to_string(),
+            TransportConfig::ClickHouseInput(_) => "clickhouse_input".to_string(),
             TransportConfig::IcebergInput(_) => "iceberg_input".to_string(),
             TransportConfig::IcebergOutput(_) => "iceberg_output".to_string(),
             TransportConfig::PostgresInput(_) => "postgres_input".to_string(),

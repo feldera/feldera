@@ -58,6 +58,7 @@ impl SensitiveValues for TransportConfig {
             Self::PostgresOutput(c) => c.visit_sensitive_values(visit),
             Self::S2Input(c) => c.visit_sensitive_values(visit),
             Self::S2Output(c) => c.visit_sensitive_values(visit),
+            Self::ClickHouseInput(c) => c.visit_sensitive_values(visit),
             Self::FileInput(_)
             | Self::FileOutput(_)
             | Self::Datagen(_)

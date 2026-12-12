@@ -500,6 +500,7 @@ It contains the following fields:
         feldera_types::transport::delta_table::DeltaTableWriterConfig,
         feldera_types::transport::dynamodb::DynamoDBWriteMode,
         feldera_types::transport::dynamodb::DynamoDBWriterConfig,
+        feldera_types::transport::clickhouse::ClickHouseReaderConfig,
         feldera_types::transport::iceberg::IcebergReaderConfig,
         feldera_types::transport::iceberg::IcebergWriterConfig,
         feldera_types::transport::iceberg::IcebergWriteMode,

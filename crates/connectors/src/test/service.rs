@@ -46,11 +46,14 @@ pub enum Service {
     S3,
     /// The Pub/Sub emulator at `PUBSUB_EMULATOR_HOST`, by default `127.0.0.1:8685`.
     PubSubEmulator,
+    /// The HTTP interface of a ClickHouse server at `CLICKHOUSE_URL`, by default
+    /// `http://localhost:8123`.
+    ClickHouse,
 }
 
 impl Service {
     /// Every service, in the order of declaration.
-    pub const ALL: [Service; 8] = [
+    pub const ALL: [Service; 9] = [
         Service::Kafka,
         Service::Postgres,
         Service::PostgresTls,
@@ -59,6 +62,7 @@ impl Service {
         Service::Redis,
         Service::S3,
         Service::PubSubEmulator,
+        Service::ClickHouse,
     ];
 
     /// Returns where the cases find the service: its address, or for [`Service::Nats`], the
@@ -82,6 +86,7 @@ impl Service {
             Service::Redis => env_or("REDIS_URL", "redis://localhost:6379/0"),
             Service::S3 => env_or("FELDERA_ICEBERG_S3_ENDPOINT", "http://localhost:9000"),
             Service::PubSubEmulator => env_or("PUBSUB_EMULATOR_HOST", "127.0.0.1:8685"),
+            Service::ClickHouse => env_or("CLICKHOUSE_URL", "http://localhost:8123"),
         }
     }
 
@@ -105,7 +110,11 @@ impl Service {
                 names_a_ca(|name| std::env::var_os(name))
                     && url_endpoint(&address).is_some_and(|endpoint| answers(&endpoint))
             }
-            Service::Postgres | Service::DynamoDbLocal | Service::Redis | Service::S3 => {
+            Service::Postgres
+            | Service::DynamoDbLocal
+            | Service::Redis
+            | Service::S3
+            | Service::ClickHouse => {
                 url_endpoint(&address).is_some_and(|endpoint| answers(&endpoint))
             }
         }
