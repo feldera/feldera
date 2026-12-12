@@ -5,6 +5,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
@@ -18,6 +19,7 @@ import org.dbsp.sqlCompiler.circuit.operator.IPrimitive;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPConsolidateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDistinctKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOutputOperator;
@@ -29,10 +31,12 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 import org.dbsp.util.HashString;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /** Replaces each operator with a group of {@link IPrimitive} operators.
@@ -290,6 +294,47 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         this.addOperator(this.inheritAnnotations(operator, region,
                 new DBSPIntegralInputOperator(node, state.getOutput(0), previous), integral));
         this.map(operator.outputPort(), kernel.getOutput(1), false);
+    }
+
+    /** The atomic sum: an accumulator gathers the changes of all the inputs in the step, and a
+     * consolidation of these changes is the output.  A Sum adds the inputs when there are
+     * several.
+     * <pre>{@code
+     * input 0 ... input n
+     *       |     |
+     *       v     v
+     *      [  Sum  ]
+     *          |
+     *          v
+     *   [ Accumulator ]
+     *          | 1: changes
+     *          v
+     *   [ Consolidate ] --> output
+     * }</pre> */
+    @Override
+    public void postorder(DBSPAtomicSumOperator operator) {
+        List<OutputPort> inputs = Linq.map(operator.inputs, this::mapped);
+        if (inputs.get(0).kind() != StreamKind.DELTA) {
+            super.postorder(operator);
+            return;
+        }
+        CalciteRelNode node = operator.getRelNode();
+        RegionAnnotation region = this.newRegion(operator);
+        @Nullable String sum = streamId(operator.outputPort());
+        OutputPort gathered = inputs.get(0);
+        if (inputs.size() > 1) {
+            var all = this.inheritAnnotations(operator, region, new DBSPSumOperator(node, inputs),
+                    extend(sum, ".sum"));
+            this.addOperator(all);
+            gathered = all.outputPort();
+        }
+        var changes = this.inheritAnnotations(operator, region, new DBSPAccumulatorOperator(node, gathered),
+                extend(streamId(gathered), ".accumulator"));
+        this.addOperator(changes);
+        // The output of the atomic sum keeps the id of the atomic sum
+        var consolidated = this.inheritAnnotations(operator, region,
+                new DBSPConsolidateOperator(node, changes.getOutput(1)), sum);
+        this.map(operator.outputPort(), consolidated.outputPort(), true);
     }
 
     /** The incremental join of two streams of changes: the changes of L join R are

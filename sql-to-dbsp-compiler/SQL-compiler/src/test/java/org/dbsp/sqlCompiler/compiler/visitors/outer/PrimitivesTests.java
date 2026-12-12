@@ -10,6 +10,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.OperatorHash;
 import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
@@ -24,6 +25,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPConsolidateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDistinctKernelOperator;
@@ -225,6 +227,15 @@ public class PrimitivesTests extends SqlIoTest {
         DBSPTypeIndexedZSet type = indexed.getOutputIndexedZSetType();
         circuit.addOperator(new DBSPChainAggregateOperator(CalciteEmptyRel.INSTANCE,
                 chainInit(type), chainStep(false, type), type, indexed.outputPort()));
+        return circuit;
+    }
+
+    /** An atomic sum of table T alone, whose stream kind is 'kind'. */
+    static DBSPCircuit atomicSumCircuit(StreamKind kind) {
+        DBSPCircuit circuit = new DBSPCircuit(new ProgramMetadata(), true);
+        var source = source(kind);
+        circuit.addOperator(source);
+        circuit.addOperator(new DBSPAtomicSumOperator(CalciteEmptyRel.INSTANCE, source.outputPort()));
         return circuit;
     }
 
@@ -433,6 +444,22 @@ public class PrimitivesTests extends SqlIoTest {
         DBSPCircuit kept = new LowerToPrimitives(compiler).apply(chainAggregateCircuit(StreamKind.COLLECTION));
         single(kept, DBSPChainAggregateOperator.class);
         Assert.assertTrue(all(kept, DBSPChainAggregateKernelOperator.class).isEmpty());
+    }
+
+    /** The lowering of an atomic sum of one stream of changes adds no Sum: the accumulator reads
+     * the stream.  The lowering keeps an atomic sum of a collection. */
+    @Test
+    public void atomicSumOfOneStreamHasNoSum() {
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPCircuit lowered = new LowerToPrimitives(compiler).apply(atomicSumCircuit(StreamKind.DELTA));
+        new ValidateStreamKinds(compiler).apply(lowered);
+        Assert.assertTrue(all(lowered, DBSPAtomicSumOperator.class).isEmpty());
+        Assert.assertTrue(all(lowered, DBSPSumOperator.class).isEmpty());
+        DBSPAccumulatorOperator accumulator = single(lowered, DBSPAccumulatorOperator.class);
+        Assert.assertTrue(accumulator.inputs.get(0).node().is(DBSPSourceMultisetOperator.class));
+        Assert.assertEquals(accumulator.getOutput(1), single(lowered, DBSPConsolidateOperator.class).input());
+        DBSPCircuit kept = new LowerToPrimitives(compiler).apply(atomicSumCircuit(StreamKind.COLLECTION));
+        single(kept, DBSPAtomicSumOperator.class);
     }
 
     @Test
@@ -748,6 +775,21 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertNotSame(linear.postProcess, newLinear.postProcess);
     }
 
+    /** The atomic sum of an aggregate without GROUP BY becomes a Sum of its three inputs, an
+     * accumulator, and a consolidation that reads the changes of the accumulator. */
+    @Test
+    public void atomicSumBecomesConsolidate() {
+        DBSPCircuit circuit = this.gen2Circuit("""
+                CREATE TABLE t(v INT);
+                CREATE VIEW g AS SELECT MAX(v) FROM t;""");
+        Assert.assertTrue(all(circuit, DBSPAtomicSumOperator.class).isEmpty());
+        DBSPConsolidateOperator consolidate = single(circuit, DBSPConsolidateOperator.class);
+        assertReads(consolidate.input(), DBSPAccumulatorOperator.class, 1);
+        DBSPOperator sum = consolidate.input().node().inputs.get(0).node();
+        Assert.assertTrue(sum.is(DBSPSumOperator.class));
+        Assert.assertEquals(3, sum.inputs.size());
+    }
+
     /** NOW() is a chain aggregate; a join reads its output. */
     static final String ISSUE_8088 = """
                 CREATE TABLE t(k INT, d DATE);
@@ -849,8 +891,8 @@ public class PrimitivesTests extends SqlIoTest {
     }
 
     /** The lowering keeps every persistent id of the circuit: as in dbsp, the sum of a join and
-     * the kernels of a chain aggregate, of a distinct, of an aggregate and of a linear aggregate
-     * have the id of the operator that they replace. */
+     * the kernels of a chain aggregate, of a distinct, of an aggregate and of a linear aggregate,
+     * and the consolidation of an atomic sum, have the id of the operator that they replace. */
     @Test
     public void loweringKeepsPersistentIds() {
         DBSPCompiler compiler = this.gen2Compiler(JOINS + """
@@ -859,7 +901,8 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE VIEW d AS SELECT DISTINCT v FROM t;
                 CREATE TABLE u(k INT, v INT);
                 CREATE VIEW mx AS SELECT k, MAX(v) FROM u GROUP BY k;
-                CREATE VIEW sm AS SELECT k, SUM(v) FROM u GROUP BY k;""");
+                CREATE VIEW sm AS SELECT k, SUM(v) FROM u GROUP BY k;
+                CREATE VIEW g AS SELECT MAX(v) FROM u;""");
         DBSPCircuit circuit = finalCircuit(compiler);
         Set<String> beforeLowering = persistentIds(circuit);
         Set<String> afterLowering = persistentIds(new Gen2Lowering(compiler).apply(circuit));
