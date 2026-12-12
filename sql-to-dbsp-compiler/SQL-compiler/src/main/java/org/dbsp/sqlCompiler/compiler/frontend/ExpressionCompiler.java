@@ -35,17 +35,21 @@ import org.apache.calcite.rex.RexLambda;
 import org.apache.calcite.rex.RexLambdaRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexVisitorImpl;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlSyntax;
+import org.apache.calcite.sql.fun.SqlQuantifyOperator;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.util.DateString;
 import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.apache.calcite.util.TimestampWithTimeZoneString;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
-import org.dbsp.sqlCompiler.compiler.Documentation;
 import org.dbsp.sqlCompiler.compiler.ICompilerComponent;
 import org.dbsp.sqlCompiler.compiler.errors.BaseCompilerException;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
@@ -54,6 +58,7 @@ import org.dbsp.sqlCompiler.compiler.errors.SourcePosition;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.ExternalFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.NonBmpLiterals;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.WarnFloatingPointEquality;
@@ -165,8 +170,6 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             "CURRENT_DATE", "CAST(NOW() AS DATE)",
             "CURRENT_TIME", "CAST(NOW() AS TIME)",
             "LOCALTIME", "CAST(NOW() AS TIME)");
-    public static final Documentation.Link QUANTIFIED_ARRAY_DOCUMENTATION =
-            new Documentation.Link("sql/unsupported-operations", "quantified-comparisons-with-arrays");
 
     private final TypeCompiler typeCompiler;
     @Nullable
@@ -1145,8 +1148,75 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         return new DBSPApplyExpression(node, "check_map_keyN", key.getType(), key);
     }
 
+    /** A lambda parameter name that no enclosing lambda binds */
+    private String freshLambdaParameter() {
+        String name = "element";
+        for (int i = 0; this.lambdaParameters.get(name) != null; i++)
+            name = "element" + i;
+        return name;
+    }
+
+    /** Increase by {@code shift} the de Bruijn indexes of the references in
+     * {@code expression} to parameters of enclosing lambdas */
+    private static RexNode shiftLambdaRefs(RexNode expression, int shift) {
+        return expression.accept(new RexShuttle() {
+            /** Number of parameters of the lambdas in {@code expression} that enclose the current node */
+            int nestedParameterCount = 0;
+
+            @Override
+            public RexNode visitLambda(RexLambda lambda) {
+                int count = lambda.getParameters().size();
+                this.nestedParameterCount += count;
+                RexNode result = super.visitLambda(lambda);
+                this.nestedParameterCount -= count;
+                return result;
+            }
+
+            @Override
+            public RexNode visitLambdaRef(RexLambdaRef ref) {
+                if (ref.getIndex() < this.nestedParameterCount)
+                    return ref;
+                return new RexLambdaRef(ref.getIndex() + shift, ref.getName(), ref.getType());
+            }
+        });
+    }
+
+    /** Rewrite {@code x op SOME (a)} as {@code ARRAY_EXISTS(a, e -> x op e)}, and
+     * {@code x op ALL (a)} as {@code NOT ARRAY_EXISTS(a, e -> NOT (x op e))};
+     * ARRAY_EXISTS has the three-valued results of SOME */
+    private RexNode quantifiedToArrayExists(RexCall call, SqlQuantifyOperator quantified) {
+        // Sub-queries are RexSubQuery objects, removed before the expressions are compiled
+        Utilities.enforce(!(call instanceof RexSubQuery), () -> "Unexpected sub-query " + call);
+        Utilities.enforce(call.operands.size() == 2, () -> "Expected 2 operands in " + call);
+        Utilities.enforce(quantified.kind == SqlKind.SOME || quantified.kind == SqlKind.ALL,
+                () -> "Unexpected quantifier " + quantified.kind);
+        SqlParserPos pos = call.getParserPosition();
+        // The new lambda encloses the value, so the value's references to enclosing lambdas shift by 1
+        RexNode value = shiftLambdaRefs(call.operands.get(0), 1);
+        RexNode array = call.operands.get(1);
+        // Calcite makes this call only for a collection; the type compiler rejects MULTISET
+        Utilities.enforce(SqlTypeUtil.isCollection(array.getType()),
+                () -> "Expected an ARRAY or MULTISET operand in " + call);
+        boolean all = quantified.kind == SqlKind.ALL;
+        // NOT (x op e) is x op' e, with op' the negated comparison
+        SqlKind comparison = all ? quantified.comparisonKind.negateNullSafe() : quantified.comparisonKind;
+        RelDataType elementType = Objects.requireNonNull(array.getType().getComponentType());
+        RexLambdaRef element = new RexLambdaRef(0, this.freshLambdaParameter(), elementType);
+        RexNode compare = this.rexBuilder.makeCall(pos, RexUtil.op(comparison), List.of(value, element));
+        RexNode predicate = this.rexBuilder.makeLambdaCall(compare, List.of(element));
+        RexNode exists = this.rexBuilder.makeCall(pos, call.getType(),
+                CustomFunctions.ArrayExistsFunction.INSTANCE, List.of(array, predicate));
+        if (!all)
+            return exists;
+        return this.rexBuilder.makeCall(pos, SqlStdOperatorTable.NOT, List.of(exists));
+    }
+
     @Override
     public DBSPExpression visitCall(RexCall call) {
+        if (call.getOperator() instanceof SqlQuantifyOperator quantified) {
+            RexNode exists = this.quantifiedToArrayExists(call, quantified);
+            return exists.accept(this);
+        }
         CalciteObject node = CalciteObject.create(this.context, call);
         DBSPType type = this.typeCompiler.convertType(node.getPositionRange(), call.getType(), false);
         // If type is NULL we can skip the call altogether...
@@ -2553,11 +2623,6 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 }
                 return current;
             }
-            case SOME:
-            case ALL:
-                // Sub-query, VALUES, and list operands never get here, so the operand is an array
-                throw new UnsupportedException("Comparisons with SOME, ANY, or ALL over an array are not supported.\n" +
-                        QUANTIFIED_ARRAY_DOCUMENTATION.citation(), node.getPositionRange());
             case DOT:
             default:
                 throw new UnimplementedException("Function " + Utilities.singleQuote(call.getOperator().toString())

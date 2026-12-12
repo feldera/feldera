@@ -96,8 +96,8 @@ but always return a Boolean value (sometimes nullable):
   </tr>
   <tr>
     <td><a id="any"></a><code>value &lt;OP&gt; ANY (query)</code></td>
-    <td><code>true</code> if the comparison holds for some row of the query; <code>NULL</code> if it holds for no row and some comparison is <code>NULL</code>; <code>false</code> otherwise, also when the query has no rows.  <code>&lt;OP&gt;</code> is one of <code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, and <code>&gt;=</code>; the query can be a <code>VALUES</code> list</td>
-    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>; example: <code>10 &lt;= ANY (VALUES 10, 20, 30)</code> is <code>true</code></td>
+    <td><code>true</code> if the comparison holds for some row of the query; <code>NULL</code> if it holds for no row and some comparison is <code>NULL</code>; <code>false</code> otherwise, also when the query has no rows.  <code>&lt;OP&gt;</code> is one of <code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, and <code>&gt;=</code>; the query can be a <code>VALUES</code> list.  In place of the query, an array gives one row for each element; the result is <code>NULL</code> if the array is <code>NULL</code></td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>; examples: <code>10 &lt;= ANY (VALUES 10, 20, 30)</code> is <code>true</code>, <code>3 = ANY (ARRAY[1, 2, NULL])</code> is <code>NULL</code></td>
   </tr>
   <tr>
     <td><a id="some"></a><code>value &lt;OP&gt; SOME (query)</code></td>
@@ -106,8 +106,8 @@ but always return a Boolean value (sometimes nullable):
   </tr>
   <tr>
     <td><a id="all"></a><code>value &lt;OP&gt; ALL (query)</code></td>
-    <td><code>true</code> if the comparison holds for every row of the query, also when the query has no rows; <code>NULL</code> if it fails for no row and some comparison is <code>NULL</code>; <code>false</code> otherwise</td>
-    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>; example: <code>10 &lt;= ALL (VALUES 10, 20, 30)</code> is <code>true</code></td>
+    <td><code>true</code> if the comparison holds for every row of the query, also when the query has no rows; <code>NULL</code> if it fails for no row and some comparison is <code>NULL</code>; <code>false</code> otherwise.  As for <code>ANY</code>, the query can be an array</td>
+    <td>rejected for <a href="#comparing-row-values"><code>ROW</code> values</a>; examples: <code>10 &lt;= ALL (VALUES 10, 20, 30)</code> is <code>true</code>, <code>3 &gt; ALL (ARRAY[1, 2])</code> is <code>true</code></td>
   </tr>
   <tr>
     <td><a id="exists"></a><code>EXISTS query</code></td>
