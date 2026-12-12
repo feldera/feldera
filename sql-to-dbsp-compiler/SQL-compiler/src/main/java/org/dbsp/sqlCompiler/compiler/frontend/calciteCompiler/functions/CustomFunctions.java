@@ -368,8 +368,8 @@ public class CustomFunctions {
 
     // The existing EXISTS Calcite function clashes with the SQL keyword EXISTS, so it's difficult to use
     // correctly; we rename the function to ARRAY_EXISTS
-    static class ArrayExistsFunction extends CalciteFunctionClone {
-        static final ArrayExistsFunction INSTANCE = new ArrayExistsFunction();
+    public static class ArrayExistsFunction extends CalciteFunctionClone {
+        public static final ArrayExistsFunction INSTANCE = new ArrayExistsFunction();
 
         private ArrayExistsFunction() {
             super("ARRAY_EXISTS", SqlLibraryOperators.EXISTS,
