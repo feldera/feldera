@@ -1,18 +1,41 @@
+# AWS_LC_FIPS=1 (the Enterprise images) builds the shared AWS-LC FIPS module,
+# which librdkafka and the Rust side of pipelines both link, into
+# /opt/aws-lc-fips. Otherwise the directory stays empty.
+ARG AWS_LC_FIPS=0
+
+# The AWS-LC FIPS module with the Rust bindings that aws-lc-fips-sys reads.
+FROM ubuntu:24.04 AS aws-lc-fips
+ARG AWS_LC_FIPS
+ENV DEBIAN_FRONTEND=noninteractive
+COPY scripts/install-aws-lc-fips.sh /tmp/install-aws-lc-fips.sh
+COPY Cargo.lock /tmp/Cargo.lock
+RUN set -eu; mkdir -p /opt/aws-lc-fips; \
+  if [ "$AWS_LC_FIPS" = "1" ]; then \
+    apt-get update --fix-missing; \
+    apt-get install -y git cmake build-essential golang-go perl curl ca-certificates libclang-dev; \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c rustfmt; \
+    . "$HOME/.cargo/env"; \
+    cargo install --locked bindgen-cli@0.73.2; \
+    CARGO_LOCK=/tmp/Cargo.lock PREFIX=/opt/aws-lc-fips bash /tmp/install-aws-lc-fips.sh; \
+  fi
+
 # librdkafka, built against AWS-LC rather than the system OpenSSL.
 #
 # This is a separate stage because building AWS-LC needs Go and cmake, and
 # neither belongs in the shipped image. Only the installed library crosses over.
 FROM ubuntu:24.04 AS librdkafka
+ARG AWS_LC_FIPS
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update --fix-missing && apt-get install -y \
   git cmake build-essential pkg-config golang-go \
   libsasl2-dev zlib1g-dev libzstd-dev
+COPY --from=aws-lc-fips /opt/aws-lc-fips /opt/aws-lc-fips
 COPY scripts/install-librdkafka.sh /tmp/install-librdkafka.sh
 # The script reads the librdkafka version from the lockfile, so the library and
 # the crate expecting it cannot drift apart. A stale image fails loudly at the
 # pkg-config probe rather than building against the wrong version.
 COPY Cargo.lock /tmp/Cargo.lock
-RUN CARGO_LOCK=/tmp/Cargo.lock PREFIX=/usr/local bash /tmp/install-librdkafka.sh
+RUN AWS_LC_FIPS=$AWS_LC_FIPS CARGO_LOCK=/tmp/Cargo.lock PREFIX=/usr/local bash /tmp/install-librdkafka.sh
 
 # The base image contains tools to build the code given that
 # we need a Java and Rust compiler to run alongside the pipeline manager
@@ -73,7 +96,11 @@ RUN sed -i -e 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && \
 COPY --from=librdkafka /usr/local/lib/librdkafka* /usr/local/lib/
 COPY --from=librdkafka /usr/local/include/librdkafka /usr/local/include/librdkafka
 COPY --from=librdkafka /usr/local/lib/pkgconfig/rdkafka*.pc /usr/local/lib/pkgconfig/
-RUN ldconfig \
+COPY --from=aws-lc-fips /opt/aws-lc-fips /opt/aws-lc-fips
+RUN if [ -d /opt/aws-lc-fips/lib ]; then \
+    echo /opt/aws-lc-fips/lib > /etc/ld.so.conf.d/aws-lc-fips.conf; \
+  fi \
+  && ldconfig \
   # A NEEDED entry for libssl or libcrypto means librdkafka found a system
   # OpenSSL and preferred it over AWS-LC, which is the failure this whole
   # arrangement exists to prevent and is invisible at run time.
