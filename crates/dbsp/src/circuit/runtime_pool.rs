@@ -1,17 +1,15 @@
 //! Pinned single-worker circuits sharing foreground and merger threads.
 
-use super::dbsp_handle::{
-    CommandEnvelope, CommonCommandOutcome, Mode, ReplySender, Response, run_common_command,
-    wait_for_command,
-};
-use super::runtime::{RuntimeHandle, WorkerPanicInfo};
 use super::CircuitConfig;
+use super::dbsp_handle::{Command, Mode, Response, StatusSender, wait_for_command};
+use super::runtime::{RuntimeHandle, WorkerPanicInfo};
 use crate::profile::{Profiler, RuntimeIdle};
 use crate::{DBSPHandle, Error, RootCircuit, Runtime, RuntimeError};
 use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
 use feldera_buffer_cache::ThreadType;
 use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy};
 use feldera_types::size::ConfigSize;
+use futures::task::AtomicWaker;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -255,11 +253,15 @@ impl RuntimePool {
         }
         let worker_counters = counters.clone();
         let exec_nanos = worker_exec_nanos.clone();
-        let handle = Runtime::run_pool(circuit_config, config.cache_mib, move |_| {
-            let worker = Runtime::worker_index();
-            let receiver = receivers.into_iter().nth(worker).unwrap();
-            worker_loop(receiver, &worker_counters, &exec_nanos[worker]);
-        })?;
+        let handle = Runtime::run_with_cache(
+            circuit_config,
+            move |_| {
+                let worker = Runtime::worker_index();
+                let receiver = receivers.into_iter().nth(worker).unwrap();
+                worker_loop(receiver, &worker_counters, &exec_nanos[worker]);
+            },
+            Some(config.cache_mib),
+        )?;
         let runtime = handle.runtime().clone();
         // Wake idle foreground workers immediately if the pool stops due to a
         // panic or shutdown, avoiding periodic idle polling.
@@ -322,6 +324,9 @@ impl RuntimePool {
     pub(super) fn panicked(&self) -> bool {
         self.0.runtime.panicked()
     }
+    pub(super) fn panic_receiver(&self) -> Receiver<()> {
+        self.0.runtime.panic_receiver()
+    }
 
     pub(super) fn init<F, T>(
         &self,
@@ -359,9 +364,12 @@ impl RuntimePool {
             loads: self.0.loads.clone(),
             worker,
         };
-        let runtime = Runtime::for_pool(config, &self.0.runtime, worker)?;
+        let runtime = Runtime::for_pool(config, self.0.runtime.clone(), worker)?;
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
-        let (commands, receiver) = unbounded();
+        let (commands, receiver) = bounded(1);
+        let (status, responses) = bounded(1);
+        let waker = Arc::new(AtomicWaker::new());
+        let status = StatusSender::new(status, waker.clone());
         let (initialized, mut result) = tokio::sync::oneshot::channel();
         let context = runtime.clone();
         let build = Box::new(move |local_tokio: &Rc<tokio::runtime::Runtime>| {
@@ -392,7 +400,8 @@ impl RuntimePool {
                         circuit: Some(circuit),
                         profiler,
                         commands: receiver,
-                        in_flight_tx_reply: None,
+                        status,
+                        transaction: false,
                         queued: None,
                         stepped: false,
                         record_execution: false,
@@ -459,7 +468,14 @@ impl RuntimePool {
             }
         };
         let handle = RuntimeHandle::pooled(runtime, registration);
-        let dbsp = DBSPHandle::new(None, handle, vec![commands], fingerprint)?;
+        let dbsp = DBSPHandle::new(
+            None,
+            handle,
+            vec![commands],
+            vec![responses],
+            fingerprint,
+            waker,
+        )?;
         Ok((dbsp, io))
     }
 }
@@ -562,8 +578,9 @@ struct Entry {
     runtime: Runtime,
     circuit: Option<super::CircuitHandle>,
     profiler: Profiler,
-    commands: Receiver<CommandEnvelope>,
-    in_flight_tx_reply: Option<ReplySender>,
+    commands: Receiver<Command>,
+    status: StatusSender,
+    transaction: bool,
     queued: Option<Instant>,
     stepped: bool,
     record_execution: bool,
@@ -603,7 +620,7 @@ impl Entry {
         self.stepped = false;
         self.record_execution = false;
         let circuit = self.circuit.as_mut().unwrap();
-        if self.in_flight_tx_reply.is_some() {
+        if self.transaction {
             self.record_execution = true;
             match circuit.step() {
                 Ok(()) => {
@@ -611,56 +628,120 @@ impl Entry {
                     if !circuit.is_commit_complete() {
                         return TurnResult::Continue;
                     }
-                    if let Some(reply) = self.in_flight_tx_reply.take() {
-                        let _ = reply.send(Ok(Response::Unit));
-                    }
-                    return if self.commands.is_empty() {
-                        TurnResult::Idle
-                    } else {
-                        TurnResult::Continue
-                    };
+                    self.transaction = false;
+                    let _ = self.status.send(Ok(Response::Unit));
+                    return TurnResult::Idle;
                 }
                 Err(error) => {
-                    if let Some(reply) = self.in_flight_tx_reply.take() {
-                        let _ = reply.send(Err(error));
-                    }
+                    self.transaction = false;
+                    let _ = self.status.send(Err(error));
                     return TurnResult::Remove;
                 }
             }
         }
-        let Ok(envelope) = self.commands.try_recv() else {
+        let Ok(command) = self.commands.try_recv() else {
             return TurnResult::Idle;
         };
-        let error_is_fatal = envelope.command.error_is_fatal();
-        match run_common_command(circuit, &self.profiler, envelope.command, true) {
-            CommonCommandOutcome::YieldTransaction { stepped } => {
-                self.stepped = stepped;
+        let error_is_fatal = command.error_is_fatal();
+        let result = match command {
+            Command::Transaction => {
                 self.record_execution = true;
-                self.in_flight_tx_reply = Some(envelope.reply);
-                TurnResult::Continue
+                circuit
+                    .start_transaction()
+                    .and_then(|()| circuit.start_commit_transaction())
+                    .and_then(|()| {
+                        if !circuit.is_commit_complete() {
+                            circuit.step()?;
+                            self.stepped = true;
+                        }
+                        Ok(())
+                    })
+                    .map(|()| {
+                        if !circuit.is_commit_complete() {
+                            self.transaction = true;
+                            return None;
+                        }
+                        Some(Response::Unit)
+                    })
             }
-            CommonCommandOutcome::Done {
-                result,
-                stepped,
-                record_execution,
-            } => {
-                self.stepped = stepped;
-                self.record_execution = record_execution;
-                let failed = result.is_err();
-                let _ = envelope.reply.send(result);
-                if failed && error_is_fatal {
+            Command::StartTransaction => {
+                self.record_execution = true;
+                circuit.start_transaction().map(|()| Some(Response::Unit))
+            }
+            Command::CommitTransaction => {
+                self.record_execution = true;
+                circuit
+                    .start_commit_transaction()
+                    .map(|()| Some(Response::Unit))
+            }
+            Command::Step => {
+                self.record_execution = true;
+                circuit.step().map(|()| {
+                    self.stepped = true;
+                    Some(Response::CommitComplete(circuit.is_commit_complete()))
+                })
+            }
+            Command::CommitProgress => Ok(Some(Response::CommitProgress(circuit.commit_progress()))),
+            Command::EnableProfiler => {
+                self.profiler.enable_cpu_profiler(circuit.runtime_idle());
+                Ok(Some(Response::Unit))
+            }
+            Command::RetrieveGraph => Ok(Some(Response::Graph(self.profiler.dump_graph()))),
+            Command::RetrieveProfile { runtime_elapsed } => Ok(Some(Response::Profile(
+                self.profiler.profile(runtime_elapsed),
+            ))),
+            Command::GetLir => Ok(Some(Response::Lir(circuit.lir()))),
+            Command::SetAutoRebalance(enable) => {
+                circuit.set_auto_rebalance(enable).map(|()| Some(Response::Unit))
+            }
+            Command::SetBalancerHintsByGlobalId(hints) => Ok(Some(Response::SetBalancerHints(
+                hints
+                    .into_iter()
+                    .map(|(id, hint)| circuit.set_balancer_hint_by_global_id(&id, hint))
+                    .collect(),
+            ))),
+            Command::SetBalancerHints(hints) => Ok(Some(Response::SetBalancerHints(
+                hints
+                    .into_iter()
+                    .map(|(id, hint)| circuit.set_balancer_hint(&id, hint))
+                    .collect(),
+            ))),
+            Command::GetCurrentBalancerPolicies => Ok(Some(Response::CurrentBalancerPolicies(
+                circuit.get_current_balancer_policies(),
+            ))),
+            Command::GetCurrentBalancerPolicy(id) => Ok(Some(Response::CurrentBalancerPolicy(
+                circuit.get_current_balancer_policy(&id),
+            ))),
+            #[cfg(any(test, feature = "testing"))]
+            Command::InjectFatalError => {
+                Err(Error::IO(std::io::Error::other("injected fatal error")))
+            }
+            Command::Rebalance => {
+                circuit.rebalance();
+                Ok(Some(Response::Unit))
+            }
+            Command::StartCompaction => {
+                circuit.start_compaction();
+                Ok(Some(Response::Unit))
+            }
+            Command::IsCompactionComplete => Ok(Some(Response::IsCompactionComplete(
+                circuit.is_compaction_complete(),
+            ))),
+            _ => Err(unsupported("checkpoint restore and bootstrap")),
+        };
+        match result {
+            Ok(None) => TurnResult::Continue,
+            Ok(Some(response)) => {
+                let _ = self.status.send(Ok(response));
+                TurnResult::Idle
+            }
+            Err(error) => {
+                let _ = self.status.send(Err(error));
+                if error_is_fatal {
                     TurnResult::Remove
-                } else if self.commands.is_empty() {
-                    TurnResult::Idle
                 } else {
-                    TurnResult::Continue
+                    TurnResult::Idle
                 }
-            }
-            CommonCommandOutcome::Unsupported(_) => {
-                let _ = envelope
-                    .reply
-                    .send(Err(unsupported("checkpoint restore and bootstrap")));
-                TurnResult::Remove
             }
         }
     }

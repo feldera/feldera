@@ -32,13 +32,14 @@ circuits.
 
 ## Design
 
-The pool owns one `SharedResources` object and N foreground threads.
-`SharedResources` holds the shared physical resources: the merger Tokio
-runtime, the buffer caches, and the slab allocators. It also holds the RSS
-monitor, the manager for adaptive Bloom filters, the shared panic state, and
-the root kill signal. A dedicated circuit owns a private `SharedResources`
-object. A pooled circuit shares the pool object and stores its assigned
-physical worker index.
+The pool owns one root `Runtime` and N foreground threads. The root runtime
+holds the shared physical resources: the merger Tokio runtime, the buffer
+caches, and the slab allocators. It also holds the RSS monitor, the manager for
+adaptive Bloom filters, the shared panic state, and the root kill signal. A
+dedicated circuit owns its own `Runtime`. A pooled circuit gets a lightweight
+`Runtime` that points to the pool's root `Runtime` and stores its assigned
+physical worker index, delegating shared resources and deriving a child kill
+signal from the pool.
 
 Each foreground thread is one physical worker. Each worker owns one local Tokio
 runtime with one thread. Each worker runs a loop that serves many circuits.
@@ -139,26 +140,25 @@ does not stall other circuits on the same worker.
    unsupported configuration (refer to [Limits](#limits-of-the-first-version)).
 3. The pool selects the physical worker with the fewest circuits. It breaks ties
    by lower total run time, and then by lower index.
-4. The pool makes a circuit `Runtime` that shares the `SharedResources` of the
-   pool and points to the selected worker.
+4. The pool makes a circuit `Runtime` attached to the pool's root `Runtime` and
+   the selected physical worker.
 5. The pool sends a `Create` message to the worker. The worker builds the
    circuit graph on its own thread with the local Tokio runtime of the worker.
 6. The caller gets a `DBSPHandle` and the input handles.
 
 ### Commands and transactions
 
-Dedicated and pooled circuits share one command runner and one reply protocol.
-Each command carries a one-use reply channel (a channel that sends one reply).
-The handle sends the command and its reply channel to the circuit, and then
-wakes the worker. The worker puts the circuit at the back of its ready queue.
-When the circuit gets to the front, the worker runs one turn.
+Pooled circuits use the same bounded command and status channels as dedicated
+circuits, with an `AtomicWaker` on the status sender so async callers can wait
+without blocking a thread. The handle sends a command to the circuit and wakes
+the worker. The worker puts the circuit at the back of its ready queue. When the
+circuit gets to the front, the worker runs one turn.
 
 In one turn, the worker runs one full step or one administrative command. For
 `Transaction`, the first turn starts the transaction, starts the commit, and
 runs the first step. If the transaction requires more steps, the worker puts
 the circuit at the back of the ready queue again. When the command finishes,
-the worker sends the reply on the one-use channel. Even if the caller dropped
-the future, sending on that channel never blocks the worker thread.
+the worker sends the reply on the status channel and wakes the handle.
 
 Use `transaction_async()` and `retrieve_profile_async()` to wait without a
 blocked thread. Synchronous methods such as `transaction()` are also available.
@@ -166,10 +166,10 @@ Use `accumulate_output()` to read the full delta of a transaction. One
 transaction can contain more than one step.
 
 If the caller drops an async command future (`transaction_async()` or
-`retrieve_profile_async()`), the submitted work continues. The worker discards
-the reply on the closed channel without blocking or corrupting later commands.
-If the caller drops a `transaction_async()` future, the next command on the
-handle waits until that transaction finishes before it submits new work.
+`retrieve_profile_async()`), the submitted work continues. `DBSPHandle` tracks
+the in-flight command so the next command drains and discards its reply before
+submitting new work. At most one command is in flight per handle at a time, so
+sending a reply never blocks the worker or corrupts later commands.
 
 For a pooled circuit, `runtime_elapsed()` counts only step and transaction run
 time on the foreground worker. It does not count queue wait time,

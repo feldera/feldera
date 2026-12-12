@@ -154,7 +154,7 @@ where
     F: Future,
 {
     TOKIO_RUNTIME.scope(
-        runtime,
+        std::cell::RefCell::new(Some(runtime)),
         TOKIO_WORKER_INDEX.scope(
             worker_index,
             TOKIO_BUFFER_CACHE.scope(buffer_cache, TOKIO_FBUF_SLABS.scope(slab_allocator, future)),
