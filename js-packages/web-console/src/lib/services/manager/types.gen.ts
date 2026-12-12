@@ -5238,6 +5238,40 @@ export type PostgresCdcReaderConfig = {
 }
 
 /**
+ * The value of an extra column in a row that the connector inserts.
+ */
+export type PostgresColumnInsert = 'default'
+
+/**
+ * The value of an extra column in a row that the connector updates.
+ */
+export type PostgresColumnUpdate = 'default'
+
+/**
+ * A PostgreSQL column that is not part of the output view.
+ *
+ * The configuration accepts two forms:
+ *
+ * - A string, such as `"batch_label"`, names a column whose value the
+ * `set_extra_columns` connector command supplies while the pipeline runs.
+ * - An object, such as `{"name": "updated_at", "on_update": "default"}`,
+ * names a column that PostgreSQL populates according to a fixed policy.
+ */
+export type PostgresExtraColumn = string | PostgresExtraColumnPolicy
+
+/**
+ * How PostgreSQL populates a column that is not part of the output view.
+ */
+export type PostgresExtraColumnPolicy = {
+  /**
+   * The name of the PostgreSQL column.
+   */
+  name: string
+  on_insert?: PostgresColumnInsert
+  on_update: PostgresColumnUpdate
+}
+
+/**
  * Postgres input connector configuration.
  */
 export type PostgresReaderConfig = {
@@ -5365,12 +5399,18 @@ export type PostgresWriterConfig = {
    */
   cdc_ts_column?: string
   /**
-   * The names of the extra columns in the Postgres table that are not part of the view schema.
+   * The columns of the PostgreSQL table that are not part of the view schema.
    *
-   * These connector can write user-defined values, configured using the `set_extra_columns` connector command,
-   * to these columns.
+   * A string names a column to which the connector writes a user-defined
+   * value, configured using the `set_extra_columns` connector command.
+   *
+   * An object names a column that PostgreSQL populates. For example,
+   * `{"name": "updated_at", "on_update": "default"}` omits `updated_at`
+   * from every insert and sets it to `DEFAULT` on every update, so that
+   * PostgreSQL evaluates the column's default in both cases. Objects are
+   * supported only in `materialized` mode.
    */
-  extra_columns?: Array<string>
+  extra_columns?: Array<PostgresExtraColumn>
   /**
    * The maximum buffer size for a single operation, such as `"1Mi"`.
    * Note that the buffers of `INSERT`, `UPDATE` and `DELETE` queries are

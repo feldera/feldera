@@ -1443,7 +1443,12 @@ impl PostgresOutputEndpointCommandHandler {
     ) -> Self {
         Self {
             extra_columns,
-            allowed_extra_column_names: config.extra_columns.iter().cloned().collect(),
+            allowed_extra_column_names: config
+                .extra_columns
+                .iter()
+                .filter(|column| column.is_runtime_value())
+                .map(|column| column.name().to_owned())
+                .collect(),
         }
     }
 }
@@ -1529,7 +1534,7 @@ impl Drop for PostgresOutputEndpoint {
     }
 }
 
-/// Ensures `config.extra_columns` has no duplicates and no name matches a column in `value_schema`.
+/// Ensures `config.extra_columns` names no column twice and no column of `value_schema`.
 fn validate_extra_columns_against_value_schema(
     endpoint_name: &str,
     config: &PostgresWriterConfig,
@@ -1542,7 +1547,8 @@ fn validate_extra_columns_against_value_schema(
         .collect();
 
     let mut seen = HashSet::new();
-    for name in &config.extra_columns {
+    for column in &config.extra_columns {
+        let name = column.name();
         if !seen.insert(name) {
             return Err(ControllerError::invalid_transport_configuration(
                 endpoint_name,
@@ -2093,6 +2099,199 @@ pub mod tests {
             .expect("failed to drop table");
     }
 
+    /// A config that writes to `table` with one runtime-value column,
+    /// `batch_label`, and `policy_columns` that reset to their defaults on
+    /// update.
+    #[cfg(test)]
+    fn config_with_update_defaults(table: &str, policy_columns: &[&str]) -> PostgresWriterConfig {
+        let mut extra_columns = vec![json!("batch_label")];
+        extra_columns.extend(
+            policy_columns
+                .iter()
+                .map(|name| json!({"name": name, "on_update": "default"})),
+        );
+        let mut config = make_config(table);
+        config.extra_columns = serde_json::from_value(json!(extra_columns)).unwrap();
+        config
+    }
+
+    #[test]
+    fn set_extra_columns_rejects_columns_with_a_policy() {
+        use super::CommandHandler;
+
+        let config = config_with_update_defaults("t", &["updated_at"]);
+        let handler = super::PostgresOutputEndpointCommandHandler::new(Default::default(), &config);
+
+        assert_eq!(
+            handler
+                .command(json!({"set_extra_columns": {"batch_label": "batch1"}}))
+                .unwrap(),
+            json!({"batch_label": "batch1"})
+        );
+        let error = handler
+            .command(json!({"set_extra_columns": {"updated_at": null}}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("updated_at") && error.contains(r#"["batch_label"]"#),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn extra_columns_reject_a_name_listed_in_both_forms() {
+        let mut config = make_config("t");
+        config.extra_columns = serde_json::from_value(json!([
+            "stamp", {"name": "stamp", "on_update": "default"}
+        ]))
+        .unwrap();
+        let error =
+            super::validate_extra_columns_against_value_schema("test", &config, &value_relation())
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("duplicate name"), "{error}");
+    }
+
+    #[test]
+    fn extra_columns_reject_a_policy_for_a_view_column() {
+        let mut config = make_config("t");
+        config.extra_columns =
+            serde_json::from_value(json!([{"name": "id", "on_update": "default"}])).unwrap();
+        let error =
+            super::validate_extra_columns_against_value_schema("test", &config, &value_relation())
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("output view"), "{error}");
+    }
+
+    #[cfg(test)]
+    const STAMPED_TABLE: &str = r#"CREATE TEMP TABLE stamped (
+        id int PRIMARY KEY, s text, batch_label text,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        "Review""State" text DEFAULT 'pending',
+        created_at timestamptz DEFAULT now()
+    )"#;
+
+    /// Overwrites every column that the connector does not copy from the view,
+    /// so that a later write shows which of them it resets.
+    #[cfg(test)]
+    const STAMPED_MARK: &str = r#"UPDATE stamped SET updated_at = 'epoch', "Review""State" = 'done',
+        created_at = 'epoch', batch_label = 'old'"#;
+
+    /// Counts the rows whose policy columns hold their defaults again, while
+    /// `created_at`, which has no policy, keeps its marked value.
+    #[cfg(test)]
+    const STAMPED_RESET_COUNT: &str = r#"SELECT count(*) FROM stamped
+        WHERE updated_at > 'epoch' AND "Review""State" = 'pending' AND created_at = 'epoch'"#;
+
+    #[cfg(test)]
+    fn stamped_statements(
+        client: &mut postgres::Client,
+        config: &PostgresWriterConfig,
+    ) -> super::PreparedStatements {
+        client.batch_execute(STAMPED_TABLE).unwrap();
+        let value = relation("v", vec![int_field("id"), varchar_field("s")], true);
+        super::PreparedStatements::new(&key_relation(), &value, config, client, || ())
+            .map_err(super::BackoffError::inner)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    fn query_count(client: &mut postgres::Client, query: &str) -> i64 {
+        client.query_one(query, &[]).unwrap().get(0)
+    }
+
+    #[test]
+    fn insert_applies_defaults_to_columns_with_a_policy() {
+        let mut client = postgres_client();
+        let config = config_with_update_defaults("stamped", &["updated_at", "Review\"State"]);
+        let statements = stamped_statements(&mut client, &config);
+
+        // Both the plain insert and the update of a missing row insert the row.
+        let rows = [
+            (
+                &statements.insert,
+                r#"[{"id":1,"s":"a","batch_label":"b"}]"#,
+            ),
+            (
+                &statements.upsert,
+                r#"[{"id":2,"s":"a","batch_label":"b"}]"#,
+            ),
+        ];
+        for (statement, row) in rows {
+            client.execute(statement, &[&row]).unwrap();
+        }
+        let initialized = r#"SELECT count(*) FROM stamped
+            WHERE updated_at = created_at AND "Review""State" = 'pending' AND batch_label = 'b'"#;
+        assert_eq!(query_count(&mut client, initialized), 2);
+    }
+
+    #[test]
+    fn update_and_conflict_reset_columns_to_their_defaults() {
+        let mut client = postgres_client();
+        let config = config_with_update_defaults("stamped", &["updated_at", "Review\"State"]);
+        let statements = stamped_statements(&mut client, &config);
+
+        let row = r#"[{"id":1,"s":"first","batch_label":"current"}]"#;
+        client.execute(&statements.insert, &[&row]).unwrap();
+        for statement in [&statements.insert, &statements.upsert] {
+            client.execute(STAMPED_MARK, &[]).unwrap();
+            client.execute(statement, &[&row]).unwrap();
+            assert_eq!(query_count(&mut client, STAMPED_RESET_COUNT), 1);
+            let label: String = client
+                .query_one("SELECT batch_label FROM stamped", &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(label, "current");
+        }
+    }
+
+    #[test]
+    fn ignored_insert_keeps_columns_but_update_resets_them() {
+        let mut client = postgres_client();
+        let mut config = config_with_update_defaults("stamped", &["updated_at", "Review\"State"]);
+        config.on_conflict_do_nothing = true;
+        let statements = stamped_statements(&mut client, &config);
+
+        let row = r#"[{"id":1,"s":"first","batch_label":"current"}]"#;
+        client.execute(&statements.insert, &[&row]).unwrap();
+
+        client.execute(STAMPED_MARK, &[]).unwrap();
+        client.execute(&statements.insert, &[&row]).unwrap();
+        assert_eq!(query_count(&mut client, STAMPED_RESET_COUNT), 0);
+
+        client.execute(&statements.upsert, &[&row]).unwrap();
+        assert_eq!(query_count(&mut client, STAMPED_RESET_COUNT), 1);
+    }
+
+    // `SET column = DEFAULT` writes NULL when the column declares no default.
+    #[test]
+    fn update_fails_for_a_not_null_column_without_a_default() {
+        let mut client = postgres_client();
+        client
+            .batch_execute(
+                "CREATE TEMP TABLE undefaulted (id int PRIMARY KEY, s text, batch_label text,
+                 stamp timestamptz NOT NULL)",
+            )
+            .unwrap();
+        client
+            .batch_execute("INSERT INTO undefaulted VALUES (1, 'a', NULL, now())")
+            .unwrap();
+        let config = config_with_update_defaults("undefaulted", &["stamp"]);
+        let value = relation("v", vec![int_field("id"), varchar_field("s")], true);
+        let statements =
+            super::PreparedStatements::new(&key_relation(), &value, &config, &mut client, || ())
+                .map_err(super::BackoffError::inner)
+                .unwrap();
+
+        let row = r#"[{"id":1,"s":"b"}]"#;
+        let error = client.execute(&statements.upsert, &[&row]).unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&postgres::error::SqlState::NOT_NULL_VIOLATION)
+        );
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_postgres_table_name() {
@@ -2297,7 +2496,10 @@ pub mod tests {
                 cdc_op_column: "__feldera_op".to_owned(),
                 cdc_ts_column: "__feldera_ts".to_owned(),
                 threads,
-                extra_columns,
+                extra_columns: extra_columns
+                    .into_iter()
+                    .map(feldera_types::transport::postgres::PostgresExtraColumn::RuntimeValue)
+                    .collect(),
             }
         }
 

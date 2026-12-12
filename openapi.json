@@ -15077,6 +15077,53 @@
         ],
         "description": "Postgres CDC input connector configuration.\n\nUses logical replication to capture ongoing changes from a Postgres database.\nRequires a pre-created publication. Automatic source migrations require a\nsuperuser; with administrator-installed source objects and\n`run_source_migrations = false`, a replication role with the documented\nsource-table and etl state-store privileges can be used instead.\nTables must have primary keys and `REPLICA IDENTITY FULL` is recommended\nfor UPDATE/DELETE support."
       },
+      "PostgresColumnInsert": {
+        "type": "string",
+        "description": "The value of an extra column in a row that the connector inserts.",
+        "enum": [
+          "default"
+        ]
+      },
+      "PostgresColumnUpdate": {
+        "type": "string",
+        "description": "The value of an extra column in a row that the connector updates.",
+        "enum": [
+          "default"
+        ]
+      },
+      "PostgresExtraColumn": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "A column whose value is supplied by the `set_extra_columns` command."
+          },
+          {
+            "$ref": "#/components/schemas/PostgresExtraColumnPolicy"
+          }
+        ],
+        "description": "A PostgreSQL column that is not part of the output view.\n\nThe configuration accepts two forms:\n\n- A string, such as `\"batch_label\"`, names a column whose value the\n`set_extra_columns` connector command supplies while the pipeline runs.\n- An object, such as `{\"name\": \"updated_at\", \"on_update\": \"default\"}`,\nnames a column that PostgreSQL populates according to a fixed policy."
+      },
+      "PostgresExtraColumnPolicy": {
+        "type": "object",
+        "description": "How PostgreSQL populates a column that is not part of the output view.",
+        "required": [
+          "name",
+          "on_update"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name of the PostgreSQL column."
+          },
+          "on_insert": {
+            "$ref": "#/components/schemas/PostgresColumnInsert"
+          },
+          "on_update": {
+            "$ref": "#/components/schemas/PostgresColumnUpdate"
+          }
+        },
+        "additionalProperties": false
+      },
       "PostgresReaderConfig": {
         "allOf": [
           {
@@ -15221,9 +15268,9 @@
               "extra_columns": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/PostgresExtraColumn"
                 },
-                "description": "The names of the extra columns in the Postgres table that are not part of the view schema.\n\nThese connector can write user-defined values, configured using the `set_extra_columns` connector command,\nto these columns."
+                "description": "The columns of the PostgreSQL table that are not part of the view schema.\n\nA string names a column to which the connector writes a user-defined\nvalue, configured using the `set_extra_columns` connector command.\n\nAn object names a column that PostgreSQL populates. For example,\n`{\"name\": \"updated_at\", \"on_update\": \"default\"}` omits `updated_at`\nfrom every insert and sets it to `DEFAULT` on every update, so that\nPostgreSQL evaluates the column's default in both cases. Objects are\nsupported only in `materialized` mode."
               },
               "max_buffer_size": {
                 "type": "string",
