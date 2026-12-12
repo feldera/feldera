@@ -41,8 +41,10 @@ dedicated circuit owns its own `Runtime`. A pooled circuit gets a lightweight
 physical worker index, delegating shared resources and deriving a child kill
 signal from the pool.
 
-Each foreground thread is one physical worker. Each worker owns one local Tokio
-runtime with one thread. Each worker runs a loop that serves many circuits.
+Each foreground thread is one physical worker that runs a loop serving many
+circuits. Each worker owns one lightweight `current_thread` Tokio runtime (no
+extra OS thread, no I/O or timer driver) to drive DBSP's async circuit
+scheduler inline on that thread.
 
 ![Each circuit runs on one fixed worker. All circuits share the mergers.](runtime_pool.svg)
 
@@ -79,10 +81,15 @@ commands at the same time.
 
 ### Context switch
 
-Before each turn, the worker installs the context of the circuit on its thread.
-The context is the circuit `Runtime`, worker index 0, and the foreground thread
-type. It also includes the foreground buffer cache, the slab pool, and
-`RuntimeIdle` (the wait-time counter of the circuit).
+DBSP operators, storage, allocators, profiling guards, and the panic hook do
+not take a context parameter; they read ambient thread-local state instead
+(assuming one circuit per thread). To let many circuits share one thread
+without modifying that code, the worker swaps those thread-locals to the active
+circuit before each turn: the circuit `Runtime`, logical worker index 0, the
+thread type (`Foreground`, which distinguishes worker threads from background
+merger threads for stats, worker lookup, and panic slots), the foreground
+buffer cache, the slab pool, and `RuntimeIdle` (the wait-time counter of the
+circuit).
 
 All circuits on a worker share its local Tokio runtime. The park and unpark
 hooks of that Tokio runtime read the active thread-local `RuntimeIdle`. As a
@@ -119,7 +126,7 @@ does not stall other circuits on the same worker.
 | Resource | Owner |
 | --- | --- |
 | Foreground threads | Pool |
-| Local Tokio runtime with one thread | Pool, one for each foreground worker |
+| Local `current_thread` Tokio runtime (no extra thread, no I/O/timer driver) | Pool, one for each foreground worker |
 | Merger threads (one Tokio runtime) | Pool |
 | Buffer caches | Pool, one foreground and background pair for each worker. The circuits on a worker share its pair. |
 | Slab allocator | Pool, one for each worker |
