@@ -118,7 +118,19 @@ impl StaticTestEngine {
             controller::relation(),
             |row| records::BasicKey { id: row.id },
         );
+        engine.serve_index::<records::BasicKey, records::Basic>(
+            clickhouse::key_relation(),
+            clickhouse::relation(),
+            |row| records::BasicKey { id: row.id },
+        );
+        engine.serve_index::<crate::test::data::DeltaTestKey, records::EveryType>(
+            clickhouse::every_type_key_relation(),
+            clickhouse::every_type_relation(),
+            |row| crate::test::data::DeltaTestKey { bigint: row.bigint },
+        );
         engine.serve::<records::Basic>(clickhouse::input_relation(), BTreeMap::new());
+        engine
+            .serve::<records::EveryType>(clickhouse::input_every_type_relation(), BTreeMap::new());
         engine.serve::<records::CsvInput>(csv_parser::relation(), BTreeMap::new());
         engine.serve::<records::Basic>(csv_parser::basic_relation(), BTreeMap::new());
         engine.serve::<TestStruct2>(datagen::assorted_relation(), BTreeMap::new());

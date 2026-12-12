@@ -22,7 +22,7 @@ pub(crate) mod dynamodb;
 pub mod iceberg;
 pub(crate) mod postgres;
 
-pub use crate::integrated::clickhouse::ClickHouseInputEndpoint;
+pub use crate::integrated::clickhouse::{ClickHouseInputEndpoint, ClickHouseOutputEndpoint};
 #[cfg(feature = "with-dynamodb")]
 pub use crate::integrated::dynamodb::DynamoDBOutputEndpoint;
 #[cfg(feature = "with-postgres-cdc")]
@@ -117,6 +117,16 @@ pub fn create_integrated_output_endpoint(
             shutdown,
             is_index,
             redactor.clone(),
+        )?),
+        TransportConfig::ClickHouseOutput(config) => Box::new(ClickHouseOutputEndpoint::new(
+            endpoint_id,
+            endpoint_name,
+            config,
+            key_schema,
+            schema,
+            controller,
+            shutdown,
+            is_index,
         )?),
         transport => {
             return Err(ControllerError::unknown_output_transport(

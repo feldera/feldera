@@ -9545,6 +9545,82 @@
           }
         }
       },
+      "ClickHouseWriterConfig": {
+        "type": "object",
+        "description": "ClickHouse output connector configuration.\n\nThe connector writes each change to a view with a unique key as one row\nof a [`ReplacingMergeTree`] table, with a version column and a delete\nflag. The table must be created with\n`ENGINE = ReplacingMergeTree(<version_column>, <is_deleted_column>)` and\n`ORDER BY` the columns of the view's unique key.\n\n[`ReplacingMergeTree`]: https://clickhouse.com/docs/engines/table-engines/mergetree-family/replacingmergetree",
+        "required": [
+          "url",
+          "table"
+        ],
+        "properties": {
+          "database": {
+            "type": "string",
+            "description": "ClickHouse database that contains `table`.",
+            "default": "default"
+          },
+          "is_deleted_column": {
+            "type": "string",
+            "description": "`UInt8` column that is 1 for a deleted row and 0 for a row that is\npresent.",
+            "default": "_is_deleted"
+          },
+          "max_concurrent_inserts": {
+            "type": "integer",
+            "description": "Maximum number of INSERTs that run at the same time on each of the\n`threads`.",
+            "default": 4,
+            "minimum": 0
+          },
+          "max_retries": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Maximum number of retries for an INSERT that fails because of a\nnetwork error or a ClickHouse server error (HTTP 5xx).\n\nEach retry waits longer than the previous one, up to 32 seconds.\nSet to `null` to retry until ClickHouse recovers, which holds back the\npipeline in the meantime. Defaults to `10`.",
+            "default": 10,
+            "nullable": true,
+            "minimum": 0
+          },
+          "max_rows_per_insert": {
+            "type": "integer",
+            "description": "Maximum number of rows in one INSERT. An output batch with more rows\nis written with more than one INSERT.",
+            "default": 100000,
+            "minimum": 0
+          },
+          "password": {
+            "type": "string",
+            "description": "Password of the ClickHouse user.",
+            "nullable": true
+          },
+          "settings": {
+            "type": "object",
+            "description": "ClickHouse [settings] for each INSERT, for example\n`{\"async_insert\": \"1\"}`.\n\n[settings]: https://clickhouse.com/docs/operations/settings/settings",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "table": {
+            "type": "string",
+            "description": "ClickHouse table to write to."
+          },
+          "threads": {
+            "type": "integer",
+            "description": "Number of threads that write an output batch. Each thread writes one\nrange of keys, with at least `max_rows_per_insert` rows. Defaults to\n`1`.",
+            "default": 1,
+            "minimum": 0
+          },
+          "url": {
+            "type": "string",
+            "description": "URL of the ClickHouse HTTP interface, e.g. `http://localhost:8123`\nor `https://abc.clickhouse.cloud:8443`."
+          },
+          "user": {
+            "type": "string",
+            "description": "ClickHouse user.",
+            "default": "default"
+          },
+          "version_column": {
+            "type": "string",
+            "description": "`UInt64` column that receives the version of each row.\n\nAll rows that the connector writes for one output batch have the same\nversion, and each batch has a higher version than the batch before it.",
+            "default": "_version"
+          }
+        }
+      },
       "ClientMetadata": {
         "type": "object",
         "description": "Client-generated data stored alongside a pipeline.\n\nThe fields are stored together as a single JSON object in the\n`client_metadata` text column, so adding a field needs no migration.\nDeserialization is lenient: missing keys take their default and unknown\nkeys are ignored. [`PatchClientMetadata`] is the optional, per-field form\nused by `PATCH` request bodies.",
@@ -18082,6 +18158,24 @@
                 "type": "string",
                 "enum": [
                   "clickhouse_input"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "config"
+            ],
+            "properties": {
+              "config": {
+                "$ref": "#/components/schemas/ClickHouseWriterConfig"
+              },
+              "name": {
+                "type": "string",
+                "enum": [
+                  "clickhouse_output"
                 ]
               }
             }
