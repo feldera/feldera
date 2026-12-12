@@ -215,16 +215,78 @@ public class QuantifiedSubQueryTests extends ScottBaseTests {
                 (1 row)""");
     }
 
-    /** Quantified comparisons with an array are rejected */
+    /** Quantified comparisons with arrays, empty arrays, and NULL arrays; each comparison
+     * with SOME and with ALL */
     @Test
     public void testArray() {
-        // The newline checks that nothing follows the URL
-        this.statementsFailingInCompilation("CREATE VIEW V AS SELECT empno = ANY (ARRAY[7369, 7499]) AS x FROM emp;", """
-                error: Not supported: Comparisons with SOME, ANY, or ALL over an array are not supported.
-                See https://docs.feldera.com/sql/unsupported-operations#quantified-comparisons-with-arrays
-                """);
-        this.statementsFailingInCompilation("CREATE VIEW V AS SELECT ename FROM emp WHERE empno > ALL (ARRAY[7369, 7499]);",
-                "Not supported: Comparisons with SOME, ANY, or ALL over an array are not supported.");
+        // Validated on Postgres, with the emp rows in a VALUES list
+        this.qst("""
+                SELECT ename,
+                  mgr = SOME (ARRAY[7839, NULL]) AS eq,
+                  mgr <> ALL (ARRAY[7839, 7782]) AS ne,
+                  sal < SOME (ARRAY[2000, 3000]) AS lt,
+                  sal <= ALL (ARRAY[2450, 5000]) AS le,
+                  sal > ALL (CAST(ARRAY() AS INT ARRAY)) AS gt,
+                  comm >= SOME (CAST(ARRAY() AS INT ARRAY)) AS ge,
+                  sal = SOME (CAST(NULL AS INT ARRAY)) AS n
+                FROM emp WHERE deptno = 10;
+                 ENAME  | EQ   | NE    | LT    | LE    | GT   | GE    | N
+                --------+------+-------+-------+-------+------+-------+---
+                 CLARK  | true | false | true  | true  | true | false |
+                 KING   |      |       | false | false | true | false |
+                 MILLER |      | false | true  | true  | true | false |
+                (3 rows)
+
+                SELECT ename,
+                  comm = ALL (ARRAY[comm, 300]) AS eq,
+                  sal < ALL (ARRAY[comm, 1500]) AS lt,
+                  sal >= ALL (ARRAY[comm, 1250]) AS ge,
+                  sal <> SOME (ARRAY[comm, sal]) AS ne,
+                  sal > SOME (ARRAY[comm, 1500]) AS gt,
+                  sal <= SOME (ARRAY[comm, 1000]) AS le
+                FROM emp WHERE deptno = 30;
+                 ENAME  | EQ    | LT    | GE    | NE   | GT    | LE
+                --------+-------+-------+-------+------+-------+------
+                 ALLEN  | true  | false | true  | true | true  | false
+                 BLAKE  |       | false |       |      | true  |
+                 JAMES  |       |       | false |      |       | true
+                 MARTIN | false | true  | false | true | false | true
+                 TURNER | false | false | true  | true | true  | false
+                 WARD   | false | false | true  | true | true  | false
+                (6 rows)
+
+                SELECT ename FROM emp WHERE mgr <> ALL (ARRAY[7698, 7839]);
+                 ENAME
+                --------
+                 ADAMS
+                 FORD
+                 MILLER
+                 SCOTT
+                 SMITH
+                (5 rows)""");
+    }
+
+    /** Quantified comparisons with an array column, also in the body of a lambda whose
+     * parameter is named like the lambda parameter of the rewritten comparison */
+    @Test
+    public void testArrayColumn() {
+        // Validated on Postgres; Postgres has no TRANSFORM, so the elements of r
+        // were validated one comparison at a time.  Calcite rejects SOME on the bare
+        // parameter, which has type ANY when Calcite first validates the lambda
+        var ccs = this.getCCS("""
+                CREATE TABLE T(x INT, a INT ARRAY, b INT ARRAY);
+                CREATE VIEW V AS SELECT x, x = SOME (a) AS eq, x <> ALL (a) AS ne,
+                  TRANSFORM(a, element -> CAST(element AS INT) = SOME (b)) AS r FROM T;""");
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES(1, ARRAY[1, 2, NULL], ARRAY[2, 3]), (3, ARRAY[1, 2, NULL], ARRAY[2, 3]),
+                  (NULL, ARRAY[1, 2, NULL], ARRAY[2, 3]), (2, ARRAY(), NULL), (4, NULL, NULL);""", """
+                 x  | eq   | ne    | r
+                -------------------------
+                 1  | true | false | { false, true, NULL }
+                 3  |NULL  |NULL   | { false, true, NULL }
+                NULL|NULL  |NULL   | { false, true, NULL }
+                 2  | false| true  | {}
+                 4  |NULL  |NULL   |NULL""");
     }
 
     /** {@code <=>} and {@code IS [NOT] DISTINCT FROM} cannot be quantified; the parser would
