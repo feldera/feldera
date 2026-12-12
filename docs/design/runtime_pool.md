@@ -123,19 +123,19 @@ does not stall other circuits on the same worker.
 
 ### Resources
 
-| Resource | Owner |
-| --- | --- |
-| Foreground threads | Pool |
-| Local `current_thread` Tokio runtime (no extra thread, no I/O/timer driver) | Pool, one for each foreground worker |
-| Merger threads (one Tokio runtime) | Pool |
-| Buffer caches | Pool, one foreground and background pair for each worker. The circuits on a worker share its pair. |
-| Slab allocator | Pool, one for each worker |
-| RSS monitor, memory pressure, and manager for adaptive Bloom filters | Pool |
-| Panic state (panic info, panic signal, and panic token) | Pool |
-| Kill signal | Pool, with one child signal for each circuit |
-| Circuit graph, logical clock, and `RuntimeIdle` | Circuit |
-| Storage backend, namespace, directory lock, and auxiliary threads | Circuit |
-| Operator configuration | Circuit |
+| Resource                                                                    | Owner                                                                                              |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Foreground threads                                                          | Pool                                                                                               |
+| Local `current_thread` Tokio runtime (no extra thread, no I/O/timer driver) | Pool, one for each foreground worker                                                               |
+| Merger threads (one Tokio runtime)                                          | Pool                                                                                               |
+| Buffer caches                                                               | Pool, one foreground and background pair for each worker. The circuits on a worker share its pair. |
+| Slab allocator                                                              | Pool, one for each worker                                                                          |
+| RSS monitor, memory pressure, and manager for adaptive Bloom filters        | Pool                                                                                               |
+| Panic state (panic info, panic signal, and panic token)                     | Pool                                                                                               |
+| Kill signal                                                                 | Pool, with one child signal for each circuit                                                       |
+| Circuit graph, logical clock, and `RuntimeIdle`                             | Circuit                                                                                            |
+| Storage backend, namespace, directory lock, and auxiliary threads           | Circuit                                                                                            |
+| Operator configuration                                                      | Circuit                                                                                            |
 
 ## Life cycle
 
