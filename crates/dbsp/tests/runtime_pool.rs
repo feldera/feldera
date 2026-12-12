@@ -858,3 +858,61 @@ fn cpu_profiler_runtime_idle_is_isolated_across_pooled_circuits() {
     drop(first);
     pool.shutdown().unwrap();
 }
+
+#[test]
+fn pooled_kill_and_drop_wait_for_slow_aux_thread_and_release_storage_lock() {
+    use crossbeam::sync::Parker;
+    use dbsp::storage::dirlock::LockedDirectory;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let temp = tempfile::tempdir().unwrap();
+    let pool = pool(1);
+
+    for use_kill in [true, false] {
+        let path = temp.path().join(if use_kill { "kill" } else { "drop" });
+        std::fs::create_dir_all(&path).unwrap();
+
+        let (mut query, (input, _)) = circuit(
+            CircuitConfig::with_workers(1)
+                .with_runtime_pool(pool.clone())
+                .with_storage(Some(storage(&path))),
+        );
+        // Trigger a transaction so spine merger tasks are active too.
+        input.push(1, 1);
+        query.transaction().unwrap();
+
+        let runtime = query.runtime().clone();
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_clone = exited.clone();
+        let (started_tx, started_rx) = crossbeam::channel::bounded(1);
+        runtime
+            .spawn_aux_thread("slow-pooled-aux", Parker::new(), move |parker| {
+                let _ = started_tx.send(());
+                while !Runtime::kill_in_progress() {
+                    parker.park();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                exited_clone.store(true, Ordering::SeqCst);
+            })
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(runtime);
+
+        if use_kill {
+            query.kill().unwrap();
+        } else {
+            drop(query);
+        }
+
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "slow aux thread had not exited when {} returned",
+            if use_kill { "kill()" } else { "drop()" }
+        );
+        let lock = LockedDirectory::new_blocking(&path, Duration::ZERO)
+            .expect("storage directory lock was still held after teardown");
+        drop(lock);
+    }
+
+    pool.shutdown().unwrap();
+}

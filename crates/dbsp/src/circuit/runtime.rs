@@ -483,6 +483,14 @@ struct RuntimeInner {
     store: LocalStore,
     kill_signal: KillSignal,
     aux_threads: Mutex<Vec<(JoinHandle<()>, Unparker)>>,
+    /// Serializes `join_aux_threads` so a synchronous `join()` waits if an
+    /// asynchronous cleanup task has already drained `aux_threads` and is
+    /// still joining them.
+    aux_join_lock: Mutex<()>,
+    /// Set by a non-pool caller before stopping a pooled circuit so
+    /// `Entry::drop` skips spawning asynchronous cleanup and lets `join()`
+    /// complete teardown synchronously.
+    caller_waits_cleanup: AtomicBool,
     buffer_caches: Vec<EnumMap<ThreadType, Arc<BufferCache>>>,
 
     /// Core IDs to pin foreground workers to.
@@ -717,6 +725,7 @@ impl RuntimeInner {
     /// aux thread that reaches for `aux_threads` on its way out would
     /// otherwise deadlock against the join waiting for it.
     fn join_aux_threads(&self) {
+        let _join_guard = self.aux_join_lock.lock().unwrap();
         let aux_threads: Vec<_> = self.aux_threads.lock().unwrap().drain(..).collect();
         for (handle, _unparker) in aux_threads {
             let _ = handle.join();
@@ -879,6 +888,8 @@ impl RuntimeInner {
             storage,
             store: TypedDashMap::new(),
             aux_threads: Mutex::new(Vec::new()),
+            aux_join_lock: Mutex::new(()),
+            caller_waits_cleanup: AtomicBool::new(false),
             buffer_caches,
             fbuf_slab_allocators,
             worker_sequence_numbers: (0..nworkers).map(|_| AtomicUsize::new(0)).collect(),
@@ -1411,6 +1422,16 @@ impl Runtime {
         while *count != 0 {
             count = self.inner().mergers_done.wait(count).unwrap();
         }
+    }
+
+    pub(super) fn set_caller_waits_cleanup(&self) {
+        self.inner()
+            .caller_waits_cleanup
+            .store(true, Ordering::Release);
+    }
+
+    pub(super) fn caller_waits_cleanup(&self) -> bool {
+        self.inner().caller_waits_cleanup.load(Ordering::Acquire)
     }
 
     /// Completes pooled circuit cleanup synchronously: joins auxiliary threads,
@@ -2570,6 +2591,9 @@ impl RuntimeHandle {
     /// even if the circuit has not been fully evaluated for the current
     /// clock cycle.
     pub fn kill(self) -> ThreadResult<()> {
+        if self.registration.is_some() {
+            return self.join();
+        }
         self.kill_async();
         self.join()
     }
@@ -2598,6 +2622,9 @@ impl RuntimeHandle {
     pub fn join(self) -> ThreadResult<()> {
         if let Some(registration) = self.registration {
             let deferred = registration.on_pool_thread();
+            if !deferred {
+                self.runtime.set_caller_waits_cleanup();
+            }
             self.runtime.stop();
             self.runtime.inner().unpark_aux_threads();
             registration.remove();

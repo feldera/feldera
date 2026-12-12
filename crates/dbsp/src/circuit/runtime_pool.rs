@@ -405,7 +405,6 @@ impl RuntimePool {
                         queued: None,
                         stepped: false,
                         record_execution: false,
-                        caller_waits_cleanup: false,
                     };
                     if initialized.send(Ok((io, fingerprint))).is_ok() {
                         Some(entry)
@@ -584,7 +583,6 @@ struct Entry {
     queued: Option<Instant>,
     stepped: bool,
     record_execution: bool,
-    caller_waits_cleanup: bool,
 }
 
 impl Drop for Entry {
@@ -599,7 +597,7 @@ impl Drop for Entry {
         // thread teardown. Callers outside the pool wait synchronously in
         // `RuntimeHandle::join`; deferred drops and error teardowns finish
         // cleanup off the worker thread.
-        if !self.caller_waits_cleanup {
+        if !self.runtime.caller_waits_cleanup() {
             self.runtime.finish_pooled_cleanup_async();
         }
     }
@@ -787,11 +785,6 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters, worker_exec_nan
                     }
                 }
                 Message::Remove(id, ack) => {
-                    if ack.is_some()
-                        && let Some(entry) = entries.get_mut(&id)
-                    {
-                        entry.caller_waits_cleanup = true;
-                    }
                     entries.remove(&id);
                     if let Some(ack) = ack {
                         let _ = ack.send(());
