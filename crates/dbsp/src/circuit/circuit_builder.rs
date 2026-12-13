@@ -83,7 +83,7 @@ use std::{
     marker::PhantomData,
     mem::{take, transmute},
     ops::{AddAssign, Deref},
-    panic::Location,
+    panic::{AssertUnwindSafe, Location, catch_unwind, resume_unwind},
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
@@ -7580,26 +7580,39 @@ pub struct CircuitHandle {
 
 impl Drop for CircuitHandle {
     fn drop(&mut self) {
-        struct ClearOnDrop<'a>(&'a mut RootCircuit);
-        impl Drop for ClearOnDrop<'_> {
-            fn drop(&mut self) {
-                // We must explicitly deallocate all nodes in the circuit to break
-                // cyclic `Rc` references between circuits and streams, even if
-                // `clock_end` panics.
-                self.0.clear();
+        // Catch panics from `clock_end` (or event logging) so `clear()` always
+        // runs before unwinding continues.
+        //
+        // We must explicitly deallocate all nodes in the circuit to break
+        // cyclic `Rc` references between circuits and streams (`RootCircuit`
+        // -> nodes -> `Stream` -> `RootCircuit`). Alternatively, we could use
+        // weak references to break cycles, but we'd have to pay the cost of
+        // upgrading weak references on each access.
+        //
+        // Skipping `clear()` on a panic would leak the entire operator graph
+        // (traces, spines, merger state, storage handles). With runtime
+        // pooling, `runtime_pool::Entry::drop` catches panics when dropping
+        // `CircuitHandle` and keeps reusing the worker thread for other
+        // circuits, turning such a panic into a permanent leak for the rest
+        // of the process instead of tearing down a dedicated worker thread.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.circuit
+                .log_scheduler_event(&SchedulerEvent::clock_end());
+
+            // Prevent nested panic when `drop` is invoked while panicking
+            // and `clock_end` triggers another panic due to violated invariants
+            // since the original panic interrupted normal execution.  A circuit
+            // dropped in the middle of a transaction violates them too: for
+            // example, a streaming operator can be in the middle of an evaluation.
+            if !panicking() && self.executor.is_commit_complete() {
+                self.circuit.clock_end(0)
             }
-        }
-        let circuit = ClearOnDrop(&mut self.circuit);
+        }));
 
-        circuit.0.log_scheduler_event(&SchedulerEvent::clock_end());
+        self.circuit.clear();
 
-        // Prevent nested panic when `drop` is invoked while panicking
-        // and `clock_end` triggers another panic due to violated invariants
-        // since the original panic interrupted normal execution.  A circuit
-        // dropped in the middle of a transaction violates them too: for
-        // example, a streaming operator can be in the middle of an evaluation.
-        if !panicking() && self.executor.is_commit_complete() {
-            circuit.0.clock_end(0)
+        if let Err(payload) = result {
+            resume_unwind(payload);
         }
     }
 }
