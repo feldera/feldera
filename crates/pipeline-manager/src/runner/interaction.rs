@@ -586,13 +586,14 @@ impl RunnerInteraction {
         request: HttpRequest,
         body: Payload,
         timeout: Option<Duration>, // If no timeout is specified, a default timeout is used
+        length: StreamLength,
     ) -> Result<HttpResponse, ManagerError> {
         let (location, _cache_hit) = self.check_pipeline(tenant_id, pipeline_name).await?;
         let url = self
             .common_config
             .pipeline_url(&location, endpoint, request.query_string());
         let timeout = timeout.unwrap_or(Self::PIPELINE_HTTP_REQUEST_TIMEOUT);
-        streaming_proxy(client, &url, pipeline_name, &request, body, timeout).await
+        streaming_proxy(client, &url, pipeline_name, &request, body, timeout, length).await
     }
 
     pub(crate) async fn get_logs_from_pipeline(
@@ -747,6 +748,16 @@ fn is_missing_route(status: actix_web::http::StatusCode, body: &[u8]) -> bool {
         && serde_json::from_slice::<ErrorResponse>(body).is_err()
 }
 
+/// How long a response streamed from a pipeline runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamLength {
+    /// The pipeline ends the response. If its connection closes first, the response is cut
+    /// short and the client must get an error.
+    Bounded,
+    /// The response runs until the pipeline stops, as egress and the time series stream do.
+    UntilPipelineStops,
+}
+
 /// Core streaming proxy: forwards `request` + `body` to `url` and streams
 /// the response back. Extracted from [`RunnerInteraction`] so it can be
 /// unit-tested without a database.
@@ -761,6 +772,7 @@ pub(crate) async fn streaming_proxy(
     request: &HttpRequest,
     body: Payload,
     timeout: Duration,
+    length: StreamLength,
 ) -> Result<HttpResponse, ManagerError> {
     // `.no_decompress()` suppresses awc's own `Accept-Encoding` header and keeps the
     // pipeline's bytes as they are; the manager never decodes a streamed body.
@@ -818,13 +830,24 @@ pub(crate) async fn streaming_proxy(
     }
     // A stopped pipeline closes its connection. Over HTTP, awc ends the body there. Over
     // HTTPS, a killed pipeline cannot send close_notify, and rustls reports the close as
-    // an error that would abort the response, so end the body there as well.
-    let body = response.take_while(|chunk| {
+    // an error that aborts the response. That error is the client's only sign of a cut-short
+    // response, so swallow it only for a stream that ends when the pipeline stops.
+    let pipeline_name = pipeline_name.to_string();
+    let body = response.take_while(move |chunk| {
         let is_closed_without_close_notify = matches!(
             chunk,
             Err(PayloadError::Incomplete(Some(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof
         );
-        future::ready(!is_closed_without_close_notify)
+        let is_end_of_stream =
+            is_closed_without_close_notify && length == StreamLength::UntilPipelineStops;
+        if is_end_of_stream {
+            info!(
+                pipeline = pipeline_name,
+                pipeline_id = "N/A",
+                "Pipeline closed its connection without TLS close_notify, ending the stream. Request: {request_str}"
+            );
+        }
+        future::ready(!is_end_of_stream)
     });
     Ok(builder.streaming(body))
 }
@@ -883,6 +906,7 @@ mod tests {
             &req,
             payload,
             Duration::from_secs(10),
+            StreamLength::Bounded,
         )
         .await
         .unwrap_err();
@@ -911,6 +935,7 @@ mod tests {
             &req,
             payload,
             Duration::from_secs(10),
+            StreamLength::Bounded,
         )
         .await
         .unwrap_err();
@@ -932,14 +957,29 @@ mod tests {
         }
     }
 
+    /// How the test pipeline ends its connection mid-response.
+    #[derive(Clone, Copy, Debug)]
+    enum PipelineClose {
+        /// As a killed pipeline does: with TLS, without close_notify.
+        Killed,
+        /// After bytes that are not a TLS record, so the client reads an error other than EOF.
+        Corrupt,
+    }
+
     /// Serves one request with the start of a chunked response, then closes the
-    /// connection mid-stream as a killed pipeline does: with TLS, without close_notify.
+    /// connection mid-response when the returned sender says so.
     fn serve_stream_then_close(
         tls: Option<Arc<rustls::ServerConfig>>,
-    ) -> (u16, std::thread::JoinHandle<()>) {
+        close: PipelineClose,
+    ) -> (
+        u16,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (close_now, should_close) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut tcp, _) = listener.accept().unwrap();
             let response = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n";
@@ -956,26 +996,34 @@ mod tests {
                     stream.flush().unwrap();
                 }
             }
+            should_close.recv().unwrap();
+            if let PipelineClose::Corrupt = close {
+                tcp.write_all(b"not a TLS record").unwrap();
+            }
             // A FIN rather than a reset, so the client reads the bytes before the close.
             tcp.shutdown(std::net::Shutdown::Write).unwrap();
             let _ = std::io::copy(&mut tcp, &mut std::io::sink());
         });
-        (port, server)
+        (port, close_now, server)
     }
 
-    /// When a pipeline closes its connection mid-stream, the client gets the bytes sent
-    /// so far and a clean end of the stream, over HTTPS as over HTTP.
+    /// When a pipeline closes its connection mid-response, a stream that runs until the
+    /// pipeline stops ends cleanly. Any other response, or any other error, fails.
     #[actix_web::test]
-    async fn test_streaming_proxy_ends_the_stream_when_the_pipeline_closes() {
+    async fn test_streaming_proxy_ends_only_streams_that_run_until_the_pipeline_stops() {
+        use PipelineClose::{Corrupt, Killed};
+        use StreamLength::{Bounded, UntilPipelineStops};
         setup();
         let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let cert = certified.cert.der().clone();
         let key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
-        let server_config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key.into())
-            .unwrap();
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key.into())
+                .unwrap(),
+        );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
         let client_config = rustls::ClientConfig::builder()
@@ -985,11 +1033,17 @@ mod tests {
             .connector(awc::Connector::new().rustls_0_23(Arc::new(client_config)))
             .finish();
 
-        for (scheme, client, tls) in [
-            ("http", awc::Client::default(), None),
-            ("https", https_client, Some(Arc::new(server_config))),
+        for (scheme, length, close, is_clean_end) in [
+            ("http", UntilPipelineStops, Killed, true),
+            ("https", UntilPipelineStops, Killed, true),
+            ("https", Bounded, Killed, false),
+            ("https", UntilPipelineStops, Corrupt, false),
         ] {
-            let (port, server) = serve_stream_then_close(tls);
+            let (client, tls) = match scheme {
+                "https" => (https_client.clone(), Some(server_config.clone())),
+                _ => (awc::Client::default(), None),
+            };
+            let (port, close_now, server) = serve_stream_then_close(tls, close);
             let url = format!("{scheme}://127.0.0.1:{port}/egress/v");
             let (req, payload) = test_get_request(&[]);
             let response = streaming_proxy(
@@ -999,14 +1053,21 @@ mod tests {
                 &req,
                 payload,
                 Duration::from_secs(10),
+                length,
             )
             .await
             .unwrap();
+            close_now.send(()).unwrap();
             let body = to_bytes(response.into_body())
                 .await
                 .map_err(|e| e.to_string());
             server.join().unwrap();
-            assert_eq!(body, Ok("hello".into()), "{scheme}");
+            let case = format!("{scheme} {length:?} {close:?}");
+            if is_clean_end {
+                assert_eq!(body, Ok("hello".into()), "{case}");
+            } else {
+                assert!(body.is_err(), "{case}: {body:?}");
+            }
         }
     }
 
@@ -1124,6 +1185,7 @@ mod tests {
             &req,
             payload,
             Duration::from_secs(10),
+            StreamLength::Bounded,
         )
         .await
         .unwrap();
@@ -1164,6 +1226,7 @@ mod tests {
             &req,
             payload,
             Duration::from_secs(10),
+            StreamLength::Bounded,
         )
         .await
         .unwrap();
@@ -1204,6 +1267,7 @@ mod tests {
             &req,
             payload,
             Duration::from_secs(10),
+            StreamLength::Bounded,
         )
         .await
         .unwrap();

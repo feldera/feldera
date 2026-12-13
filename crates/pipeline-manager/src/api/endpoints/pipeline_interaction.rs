@@ -8,6 +8,7 @@ use crate::common_error::CommonError;
 use crate::db::storage::Storage;
 use crate::db::types::tenant::TenantId;
 use crate::error::ManagerError;
+use crate::runner::interaction::StreamLength;
 use actix_http::StatusCode;
 use actix_web::{
     HttpRequest, HttpResponse, get,
@@ -120,6 +121,7 @@ pub(crate) async fn http_input(
             req,
             body,
             Some(Duration::from_secs(30)),
+            StreamLength::Bounded,
         )
         .await
 }
@@ -213,6 +215,7 @@ pub(crate) async fn http_output(
             req,
             body,
             Some(Duration::MAX),
+            StreamLength::UntilPipelineStops,
         )
         .await
 }
@@ -656,6 +659,7 @@ pub(crate) async fn post_pipeline_output_connector_command(
             req,
             body,
             None,
+            StreamLength::Bounded,
         )
         .await
 }
@@ -897,6 +901,7 @@ pub(crate) async fn get_pipeline_time_series_stream(
             request,
             body,
             Some(Duration::MAX),
+            StreamLength::UntilPipelineStops,
         )
         .await
 }
@@ -954,6 +959,7 @@ pub(crate) async fn get_pipeline_circuit_json_profile(
             request,
             body,
             Some(Duration::from_secs(120)),
+            StreamLength::Bounded,
         )
         .await
 }
@@ -1658,6 +1664,7 @@ pub(crate) async fn get_pipeline_samply_profile(
             request,
             body,
             Some(Duration::MAX),
+            StreamLength::Bounded,
         )
         .await
 }
@@ -1718,6 +1725,7 @@ pub(crate) async fn get_pipeline_heap_profile(
             request,
             body,
             Some(Duration::from_secs(120)),
+            StreamLength::Bounded,
         )
         .await
 }
@@ -2133,6 +2141,7 @@ pub(crate) async fn pipeline_adhoc_sql(
                 request,
                 body,
                 Some(Duration::MAX),
+                StreamLength::Bounded,
             )
             .await
     }
@@ -2470,6 +2479,7 @@ pub(crate) async fn clock_advance(
             request,
             body,
             None,
+            StreamLength::Bounded,
         )
         .await
 }
