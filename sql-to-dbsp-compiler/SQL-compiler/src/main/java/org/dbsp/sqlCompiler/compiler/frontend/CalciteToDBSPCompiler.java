@@ -191,8 +191,6 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.statement.DBSPFunctionItem;
-import org.dbsp.sqlCompiler.ir.statement.DBSPItem;
-import org.dbsp.sqlCompiler.ir.statement.DBSPStructItem;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.sqlCompiler.ir.type.ICollectionType;
@@ -3199,9 +3197,8 @@ public class CalciteToDBSPCompiler extends RelVisitor
         }
 
         DBSPTypeStruct struct = new DBSPTypeStruct(object, stat.typeName, fields, false);
+        // The circuit uses tuples and anonymous structs for the type, so only the compiler holds it
         this.compiler.registerUDT(stat.typeName, struct);
-        DBSPItem item = new DBSPStructItem(struct, null);
-        this.getCircuit().addDeclaration(new DBSPDeclaration(item));
         return null;
     }
 

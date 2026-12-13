@@ -3,8 +3,10 @@ package org.dbsp.sqlCompiler.compiler.sql.functions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.util.Utilities;
+import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Set;
 import java.util.function.Function;
 
 public class FunctionsTest extends SqlIoTest {
@@ -167,6 +169,31 @@ public class FunctionsTest extends SqlIoTest {
                  result
                 --------
                  t""");
+    }
+
+    @Test
+    public void unusedFunctions() {
+        // ABS makes each body too expensive for UDFInliner
+        var ccs = this.getCCS("""
+                CREATE FUNCTION unused(x BIGINT) RETURNS BIGINT AS ABS(x) + 1;
+                CREATE FUNCTION inner_f(x BIGINT) RETURNS BIGINT AS ABS(x) * 2;
+                CREATE FUNCTION outer_f(x BIGINT) RETURNS BIGINT AS inner_f(x) + ABS(x);
+                CREATE FUNCTION two() RETURNS BIGINT AS ABS(CAST(-2 AS BIGINT));
+                CREATE TABLE T(x BIGINT, y BIGINT DEFAULT two());
+                CREATE VIEW V AS SELECT x, outer_f(x) AS o, y FROM T;""");
+        Set<String> declared = ccs.getCircuit().declarationMap.keySet();
+        Assert.assertFalse(declared.contains("unused"));
+        Assert.assertTrue(declared.contains("outer_f"));
+        // Only the body of outer_f calls inner_f
+        Assert.assertTrue(declared.contains("inner_f"));
+        // Only the DEFAULT of T.y calls two
+        Assert.assertTrue(declared.contains("two"));
+        // Validated on DuckDB 2.0
+        ccs.stepWeightOne("INSERT INTO T VALUES (-3, 1), (4, NULL);", """
+                 x  | o  | y
+                -------------
+                 -3 | 9  | 1
+                 4  | 12 |NULL""");
     }
 
     @Test
