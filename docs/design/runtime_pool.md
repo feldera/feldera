@@ -267,19 +267,19 @@ input.push(42, 1);
 query.transaction_async().await?;
 ```
 
-| `PoolConfig` method | Sets | Default |
-| --- | --- | --- |
-| `with_threads(n)` | Number of foreground threads (physical workers) | Required, must be more than 0 |
-| `with_merger_threads(m)` | Number of shared merger threads | Same as `n`. Must be more than 0 and not more than 65,535 |
-| `with_cache_mib(mib)` | Total buffer-cache budget for all workers, in MiB | 256 |
-| `with_max_rss_bytes(bytes)` | RSS limit for the shared memory-pressure monitor | No limit |
-| `with_reserved_memory_bytes(bytes)` | Memory reserved outside DBSP for the RSS limit | 0 |
-| `with_pin_cpus(cpus)` | CPU pins for the foreground and merger threads | No pins |
-| `with_buffer_cache_strategy(strategy)` | Buffer-cache eviction strategy (`s3_fifo` or `lru`) | Default `DevTweaks` strategy |
-| `with_buffer_max_buckets(buckets)` | Maximum shard buckets for sharded buffer caches | Default `DevTweaks` value |
-| `with_buffer_cache_allocation_strategy(strategy)` | Assignment of caches to foreground and background threads | Default `DevTweaks` value |
-| `with_fbuf_slab_size_per_class(size)` | Target retained size for each `FBuf` slab size class | Default `DevTweaks` value |
-| `with_adaptive_bloom_filter(enabled)` | Flag for the shared manager for adaptive Bloom filters | `false` |
+| `PoolConfig` method                               | Sets                                                      | Default                                                   |
+| ------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------- |
+| `with_threads(n)`                                 | Number of foreground threads (physical workers)           | Required, must be more than 0                             |
+| `with_merger_threads(m)`                          | Number of shared merger threads                           | Same as `n`. Must be more than 0 and not more than 65,535 |
+| `with_cache_mib(mib)`                             | Total buffer-cache budget for all workers, in MiB         | 256                                                       |
+| `with_max_rss_bytes(bytes)`                       | RSS limit for the shared memory-pressure monitor          | No limit                                                  |
+| `with_reserved_memory_bytes(bytes)`               | Memory reserved outside DBSP for the RSS limit            | 0                                                         |
+| `with_pin_cpus(cpus)`                             | CPU pins for the foreground and merger threads            | No pins                                                   |
+| `with_buffer_cache_strategy(strategy)`            | Buffer-cache eviction strategy (`s3_fifo` or `lru`)       | Default `DevTweaks` strategy                              |
+| `with_buffer_max_buckets(buckets)`                | Maximum shard buckets for sharded buffer caches           | Default `DevTweaks` value                                 |
+| `with_buffer_cache_allocation_strategy(strategy)` | Assignment of caches to foreground and background threads | Default `DevTweaks` value                                 |
+| `with_fbuf_slab_size_per_class(size)`             | Target retained size for each `FBuf` slab size class      | Default `DevTweaks` value                                 |
+| `with_adaptive_bloom_filter(enabled)`             | Flag for the shared manager for adaptive Bloom filters    | `false`                                                   |
 
 The cache budget does not limit operator state, queued input, or spill files.
 Storage location, compression, and spill thresholds stay in
@@ -288,3 +288,47 @@ Storage location, compression, and spill thresholds stay in
 `RuntimePool::stats()` gives the number of circuits and the thread counts. It
 also gives the number of finished steps, the total queue time, and the total
 run time.
+
+## Follow-up
+
+### Unifying the two `Runtime` roles
+
+Today, `dbsp::Runtime` (`RuntimeInner`) serves two different roles inside a
+pool:
+
+- The **pool's root `Runtime`** owns the shared physical resources (worker
+  threads, merger Tokio runtime, buffer caches, slab allocators, RSS monitor,
+  adaptive Bloom filter manager, panic state, and root kill signal).
+- Each **pooled circuit's `Runtime`** owns per-circuit state (layout, storage,
+  local store, auxiliary threads, child kill signal) and forwards shared
+  resource access to the root `Runtime` via `pool: Option<(Runtime, usize)>`,
+  leaving unused placeholder fields for the shared resources on each child
+  instance.
+
+Keeping both roles on the same `RuntimeInner` struct is an intentional tradeoff
+to stay close to upstream `feldera/dbsp` and minimize rebase conflicts in a
+fork. At some point—especially if this design is upstreamed—these two roles
+should be unified into one cleaner ownership model by extracting the shared
+physical resources out of `RuntimeInner` (for example into an `Arc<SharedResources>`
+owned privately by a dedicated circuit and shared by a pool), removing the
+unused fields and per-accessor forwarding branches.
+
+### Per-circuit panic isolation
+
+Today, a panic in a circuit constructor, a foreground operator, or a background
+merger task stops the entire pool and fails all peer circuits with
+`WorkerPanic`. As a follow-up, panics in these paths should fail and tear down
+only the affected circuit while keeping peer circuits running. Doing this safely
+requires per-circuit panic reporting/tokens and ensuring that an unwind inside
+one circuit cannot poison shared pool state (buffer caches, slab allocators,
+the adaptive Bloom filter manager, or the worker's shared local Tokio runtime).
+
+### Detecting and handling hung operators
+
+Today, scheduling and shutdown are strictly cooperative: an operator that never
+returns wedges its foreground worker indefinitely, stalling all peer circuits on
+that worker and preventing `pool.shutdown()` from finishing. Detecting a hung
+turn (for example, via a watchdog that tracks step duration) is straightforward,
+but recovering from one is difficult: Rust cannot safely terminate a thread
+mid-execution, and peer circuits on that worker hold non-`Send` `Rc` state that
+cannot be migrated to another thread while the worker is stuck.
