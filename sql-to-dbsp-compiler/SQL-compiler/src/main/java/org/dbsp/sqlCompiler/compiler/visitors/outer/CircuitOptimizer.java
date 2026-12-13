@@ -230,6 +230,8 @@ public class CircuitOptimizer extends Passes {
         this.add(new ValidateRecursiveOperators(compiler));
         this.add(new LowerAsof(compiler));
         this.add(new LowerCircuitVisitor(compiler));
+        // Before ExpandCasts, which hides constant arrays in casts.
+        this.add(new ConstantArrayContains(compiler));
         this.add(new AdjustSqlIndex(compiler).circuitRewriter(true));
         this.add(new OptimizeWithGraph(compiler, g -> new BalancedJoins(compiler, g), 1));
         this.add(new OptimizeWithGraph(compiler, g -> new ChainVisitor(compiler, g)));

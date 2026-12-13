@@ -1,7 +1,13 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
+import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 public class ArrayFunctionsTests extends SqlIoTest {
     @Test
@@ -293,6 +299,72 @@ public class ArrayFunctionsTests extends SqlIoTest {
             (1 row)
             """
         );
+    }
+
+    @Test
+    public void constantArrayContains() {
+        // Arrays at and above the size limit of ConstantArrayContains
+        String evens = IntStream.range(0, 256)
+                .mapToObj(i -> Integer.toString(2 * i))
+                .collect(Collectors.joining(", "));
+        String letters = IntStream.range(0, 16)
+                .mapToObj(i -> "'" + (char) ('a' + i) + "'")
+                .collect(Collectors.joining(", "));
+        // -0.0 equals the needle 0.0
+        String doubles = "-0.0E0, " + IntStream.range(0, 15)
+                .mapToObj(i -> (1.5 * i - 10) + "E0")
+                .collect(Collectors.joining(", "));
+        // Rows with equal first fields.  The rows have the type of the needle: a cast would hide
+        // the constant array from ConstantArrayContains.
+        String rows = IntStream.range(0, 14)
+                .mapToObj(i -> "ROW(" + i + ", CAST('" + (char) ('a' + i) + "' AS VARCHAR))")
+                .collect(Collectors.joining(", ")) +
+                ", ROW(2, CAST('a' AS VARCHAR)), ROW(2, CAST('z' AS VARCHAR))";
+        // Arrays of different lengths, prefixes of each other, and an array of NULLs
+        String arrays = IntStream.range(0, 13)
+                .mapToObj(i -> "ARRAY[" + (2 * i) + ", " + (2 * i + 1) + "]")
+                .collect(Collectors.joining(", ")) + ", ARRAY[2], ARRAY[2, 3, 4], ARRAY[NULL, NULL]";
+        var ccs = this.getCCS("CREATE FUNCTION evens() RETURNS BIGINT ARRAY AS (CASE WHEN TRUE THEN " +
+                "CAST(ARRAY[" + evens + "] AS BIGINT ARRAY) ELSE CAST(NULL AS BIGINT ARRAY) END);\n" +
+                "CREATE TABLE T(id INT NOT NULL, x INT, s VARCHAR, d DOUBLE);\n" +
+                "CREATE VIEW V AS SELECT id,\n" +
+                "ARRAY_CONTAINS(ARRAY[" + letters + ", 'a'], s) AS sn,\n" +
+                "ARRAY_CONTAINS(ARRAY[" + letters + ", NULL], s) AS sw,\n" +
+                "ARRAY_CONTAINS(CAST(ARRAY[" + evens + "] AS BIGINT ARRAY), x) AS xn,\n" +
+                "ARRAY_CONTAINS(evens(), x) AS fn,\n" +
+                "CARDINALITY(ARRAY_FILTER(ARRAY[x, x + 1, NULL], u -> ARRAY_CONTAINS(evens(), CAST(u AS BIGINT)))) AS c,\n" +
+                "ARRAY_CONTAINS(ARRAY[" + doubles + "], d) AS dn,\n" +
+                "ARRAY_CONTAINS(ARRAY[" + rows + "], ROW(COALESCE(x, -1), COALESCE(s, ''))) AS rn,\n" +
+                "ARRAY_CONTAINS(ARRAY[" + arrays + "], ARRAY[x, x + 1]) AS an\n" +
+                "FROM T;");
+        int[] searches = new int[1];
+        int[] scans = new int[1];
+        InnerVisitor counter = new InnerVisitor(ccs.compiler) {
+            @Override
+            public void postorder(DBSPApplyExpression expression) {
+                String name = expression.getFunctionName();
+                if (name == null)
+                    return;
+                if (name.startsWith("array_contains_sorted"))
+                    searches[0]++;
+                else if (name.startsWith("array_contains"))
+                    scans[0]++;
+            }
+        };
+        ccs.visit(counter.getCircuitVisitor(false));
+        Assert.assertEquals(8, searches[0]);
+        Assert.assertEquals(0, scans[0]);
+        // Rows 1, 2 and 4, and the columns rn and an of row 3, validated on DuckDB 2.0
+        // (list_contains, evens() as a macro).  The other columns of row 3 have a NULL needle:
+        // DuckDB returns NULL, and the expected values follow testArrayContains.
+        // With ConstantArrayContains disabled, the array scan gives the same rows.
+        ccs.stepWeightOne("INSERT INTO T VALUES (1, 2, 'a', 0.0), (2, 3, 'q', -8.5), (3, NULL, NULL, NULL), (4, 600, 'p', 3.0);", """
+                 id | sn    | sw    | xn    | fn    | c | dn    | rn    | an
+                -----------------------------------------------------------------
+                 1  | true  | true  | true  | true  | 1 | true  | true  | true
+                 2  | false | false | false | false | 1 | true  | false | false
+                 3  | false | true  | false | false | 0 | false | false | true
+                 4  | true  | true  | false | false | 0 | false | false | false""");
     }
 
     @Test
