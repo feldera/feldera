@@ -1856,6 +1856,12 @@ public class Regression1Tests extends SqlIoTest {
                  r
                 ---
                  { 1 }
+                (1 row)
+
+                SELECT SAFE_CAST(ARRAY['1', 'a'] AS INT ARRAY);
+                 r
+                ---
+                NULL
                 (1 row)""");
     }
 
