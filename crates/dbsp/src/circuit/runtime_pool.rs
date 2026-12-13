@@ -371,6 +371,8 @@ impl RuntimePool {
         let waker = Arc::new(AtomicWaker::new());
         let status = StatusSender::new(status, waker.clone());
         let (initialized, mut result) = tokio::sync::oneshot::channel();
+        let execution_nanos = Arc::new(AtomicU64::new(0));
+        let entry_execution_nanos = execution_nanos.clone();
         let context = runtime.clone();
         let build = Box::new(move |local_tokio: &Rc<tokio::runtime::Runtime>| {
             let runtime_idle = RuntimeIdle::new();
@@ -405,6 +407,7 @@ impl RuntimePool {
                         queued: None,
                         stepped: false,
                         record_execution: false,
+                        execution_nanos: entry_execution_nanos,
                     };
                     if initialized.send(Ok((io, fingerprint))).is_ok() {
                         Some(entry)
@@ -428,6 +431,7 @@ impl RuntimePool {
             pool: self.clone(),
             worker,
             id,
+            execution_nanos,
         };
         let init_result = wait_for_command(async {
             let cancellation = self.0.runtime.cancellation_token();
@@ -534,8 +538,12 @@ pub(super) struct Registration {
     pub(super) pool: RuntimePool,
     worker: usize,
     id: u64,
+    execution_nanos: Arc<AtomicU64>,
 }
 impl Registration {
+    pub(super) fn execution_elapsed(&self) -> Duration {
+        Duration::from_nanos(self.execution_nanos.load(Ordering::Relaxed))
+    }
     pub(super) fn wake(&self) {
         let _ = self.pool.0.senders[self.worker].send(Message::Wake(self.id));
     }
@@ -583,6 +591,7 @@ struct Entry {
     queued: Option<Instant>,
     stepped: bool,
     record_execution: bool,
+    execution_nanos: Arc<AtomicU64>,
 }
 
 impl Drop for Entry {
@@ -821,7 +830,9 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters, worker_exec_nan
             };
             let elapsed_nanos = elapsed.as_nanos() as u64;
             if record_execution {
-                entry.runtime.record_execution(elapsed);
+                entry
+                    .execution_nanos
+                    .fetch_add(elapsed_nanos, Ordering::Relaxed);
             }
             worker_exec_nanos.fetch_add(elapsed_nanos, Ordering::Relaxed);
             counters

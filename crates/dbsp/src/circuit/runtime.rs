@@ -443,12 +443,35 @@ struct MemoryLimit {
     page_cache: Option<page_cache::Target>,
 }
 
-struct RuntimeInner {
-    pool: Option<(Runtime, usize)>,
-    pool_root: bool,
-    execution_nanos: AtomicU64,
+/// Per-circuit state kept only for circuits running inside a [RuntimePool].
+struct PooledState {
+    parent: Runtime,
+    worker: usize,
     merger_tasks: Mutex<usize>,
     mergers_done: std::sync::Condvar,
+    /// Serializes `join_aux_threads` so a synchronous `join()` waits if an
+    /// asynchronous cleanup task has already drained `aux_threads` and is
+    /// still joining them.
+    aux_join_lock: Mutex<()>,
+    /// Set by a non-pool caller before stopping a pooled circuit so
+    /// `Entry::drop` skips spawning asynchronous cleanup and lets `join()`
+    /// complete teardown synchronously.
+    caller_waits_cleanup: AtomicBool,
+}
+
+/// Role this runtime plays with respect to a [RuntimePool].
+enum PoolRole {
+    /// A regular standalone runtime that owns its own threads and resources.
+    Standalone,
+    /// The root runtime of a [RuntimePool], which owns the pool's shared
+    /// threads, caches, slab allocators, RSS monitor, and panic state.
+    Root,
+    /// A circuit hosted inside a [RuntimePool].
+    Circuit(Box<PooledState>),
+}
+
+struct RuntimeInner {
+    pool: PoolRole,
     layout: Layout,
     mode: Mode,
     step_size: StepSize,
@@ -483,14 +506,6 @@ struct RuntimeInner {
     store: LocalStore,
     kill_signal: KillSignal,
     aux_threads: Mutex<Vec<(JoinHandle<()>, Unparker)>>,
-    /// Serializes `join_aux_threads` so a synchronous `join()` waits if an
-    /// asynchronous cleanup task has already drained `aux_threads` and is
-    /// still joining them.
-    aux_join_lock: Mutex<()>,
-    /// Set by a non-pool caller before stopping a pooled circuit so
-    /// `Entry::drop` skips spawning asynchronous cleanup and lets `join()`
-    /// complete teardown synchronously.
-    caller_waits_cleanup: AtomicBool,
     buffer_caches: Vec<EnumMap<ThreadType, Arc<BufferCache>>>,
 
     /// Core IDs to pin foreground workers to.
@@ -503,9 +518,6 @@ struct RuntimeInner {
     /// Panic info collected from failed worker threads.
     panic_info: Vec<EnumMap<ThreadType, RwLock<Option<WorkerPanicInfo>>>>,
     panic_signal: PanicSignal,
-    /// Cancelled, after `panic_signal` is raised, when any thread of this
-    /// runtime panics, so that an async waiter for a worker's reply wakes up.
-    panic_token: CancellationToken,
 
     /// Tokio runtime that runs async merger tasks (see `AsyncMerger`).
     tokio_merger_runtime: Mutex<Option<TokioRuntime>>,
@@ -676,6 +688,8 @@ impl KillSignal {
 struct PanicSignal {
     sender: Mutex<Option<Sender<()>>>,
     receiver: Receiver<()>,
+    /// Cancelled after `sender` is dropped so an async waiter wakes up.
+    token: CancellationToken,
 }
 
 impl PanicSignal {
@@ -684,6 +698,7 @@ impl PanicSignal {
         Self {
             sender: Mutex::new(Some(sender)),
             receiver,
+            token: CancellationToken::new(),
         }
     }
 
@@ -695,6 +710,7 @@ impl PanicSignal {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        self.token.cancel();
     }
 
     /// Whether the signal is raised.
@@ -706,9 +722,25 @@ impl PanicSignal {
     fn receiver(&self) -> Receiver<()> {
         self.receiver.clone()
     }
+
+    /// A token that [PanicSignal::raise] cancels, for awaiting a panic.
+    fn token(&self) -> CancellationToken {
+        self.token.clone()
+    }
 }
 
 impl RuntimeInner {
+    fn pooled(&self) -> Option<&PooledState> {
+        match &self.pool {
+            PoolRole::Circuit(state) => Some(state),
+            PoolRole::Standalone | PoolRole::Root => None,
+        }
+    }
+
+    fn is_pool_root(&self) -> bool {
+        matches!(self.pool, PoolRole::Root)
+    }
+
     /// Wakes every aux thread so that it can notice the kill signal.
     fn unpark_aux_threads(&self) {
         for (_handle, unparker) in self.aux_threads.lock().unwrap().iter() {
@@ -725,7 +757,9 @@ impl RuntimeInner {
     /// aux thread that reaches for `aux_threads` on its way out would
     /// otherwise deadlock against the join waiting for it.
     fn join_aux_threads(&self) {
-        let _join_guard = self.aux_join_lock.lock().unwrap();
+        let _join_guard = self
+            .pooled()
+            .map(|pooled| pooled.aux_join_lock.lock().unwrap());
         let aux_threads: Vec<_> = self.aux_threads.lock().unwrap().drain(..).collect();
         for (handle, _unparker) in aux_threads {
             let _ = handle.join();
@@ -857,16 +891,26 @@ impl RuntimeInner {
             enabled
         });
 
+        let kill_signal = pool
+            .as_ref()
+            .map(|(runtime, _)| runtime.inner().kill_signal.child())
+            .unwrap_or_default();
+        let pool = match (pool, cache_mib.is_some()) {
+            (Some((parent, worker)), _) => PoolRole::Circuit(Box::new(PooledState {
+                parent,
+                worker,
+                merger_tasks: Mutex::new(0),
+                mergers_done: std::sync::Condvar::new(),
+                aux_join_lock: Mutex::new(()),
+                caller_waits_cleanup: AtomicBool::new(false),
+            })),
+            (None, true) => PoolRole::Root,
+            (None, false) => PoolRole::Standalone,
+        };
+
         Ok(Self {
-            pool_root: cache_mib.is_some(),
-            execution_nanos: AtomicU64::new(0),
-            merger_tasks: Mutex::new(0),
-            mergers_done: std::sync::Condvar::new(),
-            kill_signal: pool
-                .as_ref()
-                .map(|(runtime, _)| runtime.inner().kill_signal.child())
-                .unwrap_or_default(),
             pool,
+            kill_signal,
             pin_cpus_fg,
             pin_cpus_bg,
             layout: config.layout,
@@ -888,8 +932,6 @@ impl RuntimeInner {
             storage,
             store: TypedDashMap::new(),
             aux_threads: Mutex::new(Vec::new()),
-            aux_join_lock: Mutex::new(()),
-            caller_waits_cleanup: AtomicBool::new(false),
             buffer_caches,
             fbuf_slab_allocators,
             worker_sequence_numbers: (0..nworkers).map(|_| AtomicUsize::new(0)).collect(),
@@ -897,7 +939,6 @@ impl RuntimeInner {
                 .map(|_| EnumMap::from_fn(|_| RwLock::new(None)))
                 .collect(),
             panic_signal: PanicSignal::new(),
-            panic_token: CancellationToken::new(),
             tokio_merger_runtime: Mutex::new(None),
             exchange_listener: Mutex::new(config.exchange_listener),
             exchange_tls,
@@ -938,8 +979,8 @@ impl RuntimeInner {
     }
 
     fn memory_pressure(&self) -> MemoryPressure {
-        if let Some((runtime, _)) = &self.pool {
-            return runtime.current_memory_pressure();
+        if let Some(pooled) = self.pooled() {
+            return pooled.parent.current_memory_pressure();
         }
         self.memory_pressure.load(Ordering::Relaxed)
     }
@@ -951,8 +992,8 @@ impl RuntimeInner {
     }
 
     fn max_rss(&self) -> Option<u64> {
-        if let Some((runtime, _)) = &self.pool {
-            return runtime.max_rss_bytes();
+        if let Some(pooled) = self.pooled() {
+            return pooled.parent.max_rss_bytes();
         }
         self.memory_limit().limit
     }
@@ -1367,33 +1408,22 @@ impl Runtime {
         )?)))
     }
 
-    pub(super) fn record_execution(&self, duration: Duration) {
-        self.inner()
-            .execution_nanos
-            .fetch_add(duration.as_nanos() as u64, Ordering::Relaxed);
-    }
-
-    pub(super) fn execution_elapsed(&self) -> Duration {
-        Duration::from_nanos(self.inner().execution_nanos.load(Ordering::Relaxed))
-    }
-
     pub(super) fn belongs_to_pool(&self, pool: &Runtime) -> bool {
         Arc::ptr_eq(&self.0, &pool.0)
             || self
                 .inner()
-                .pool
-                .as_ref()
-                .is_some_and(|(parent, _)| Arc::ptr_eq(&parent.0, &pool.0))
+                .pooled()
+                .is_some_and(|pooled| Arc::ptr_eq(&pooled.parent.0, &pool.0))
     }
 
     pub(super) fn on_own_pool_thread(&self) -> bool {
-        self.inner().pool.as_ref().is_some_and(|(pool, _)| {
-            Runtime::runtime().is_some_and(|current| current.belongs_to_pool(pool))
+        self.inner().pooled().is_some_and(|pooled| {
+            Runtime::runtime().is_some_and(|current| current.belongs_to_pool(&pooled.parent))
         })
     }
 
     pub(super) fn is_pooled(&self) -> bool {
-        self.inner().pool.is_some()
+        self.inner().pooled().is_some()
     }
 
     pub(super) fn stop(&self) {
@@ -1401,8 +1431,8 @@ impl Runtime {
     }
 
     pub(super) fn stop_pool(&self) {
-        if let Some((parent, _)) = &self.inner().pool {
-            parent.stop();
+        if let Some(pooled) = self.inner().pooled() {
+            pooled.parent.stop();
         } else {
             self.stop();
         }
@@ -1413,25 +1443,33 @@ impl Runtime {
     }
 
     pub(crate) fn track_merger(&self) -> MergerTaskGuard {
-        *self.inner().merger_tasks.lock().unwrap() += 1;
-        MergerTaskGuard(self.clone())
+        if let Some(pooled) = self.inner().pooled() {
+            *pooled.merger_tasks.lock().unwrap() += 1;
+            MergerTaskGuard(Some(self.clone()))
+        } else {
+            MergerTaskGuard(None)
+        }
     }
 
     pub(super) fn wait_for_mergers(&self) {
-        let mut count = self.inner().merger_tasks.lock().unwrap();
-        while *count != 0 {
-            count = self.inner().mergers_done.wait(count).unwrap();
+        if let Some(pooled) = self.inner().pooled() {
+            let mut count = pooled.merger_tasks.lock().unwrap();
+            while *count != 0 {
+                count = pooled.mergers_done.wait(count).unwrap();
+            }
         }
     }
 
     pub(super) fn set_caller_waits_cleanup(&self) {
-        self.inner()
-            .caller_waits_cleanup
-            .store(true, Ordering::Release);
+        if let Some(pooled) = self.inner().pooled() {
+            pooled.caller_waits_cleanup.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn caller_waits_cleanup(&self) -> bool {
-        self.inner().caller_waits_cleanup.load(Ordering::Acquire)
+        self.inner()
+            .pooled()
+            .is_some_and(|pooled| pooled.caller_waits_cleanup.load(Ordering::Acquire))
     }
 
     /// Completes pooled circuit cleanup synchronously: joins auxiliary threads,
@@ -1447,7 +1485,10 @@ impl Runtime {
     /// store immediately; otherwise runs [`Self::finish_pooled_cleanup`] on a
     /// blocking task of the shared merger runtime.
     pub(super) fn finish_pooled_cleanup_async(&self) {
-        let has_mergers = *self.inner().merger_tasks.lock().unwrap() != 0;
+        let has_mergers = self
+            .inner()
+            .pooled()
+            .is_some_and(|pooled| *pooled.merger_tasks.lock().unwrap() != 0);
         let has_aux = !self.inner().aux_threads.lock().unwrap().is_empty();
         if !has_mergers && !has_aux {
             self.local_store().clear();
@@ -1456,9 +1497,8 @@ impl Runtime {
         let runtime = self.clone();
         let owner = self
             .inner()
-            .pool
-            .as_ref()
-            .map(|(parent, _)| parent)
+            .pooled()
+            .map(|pooled| &pooled.parent)
             .unwrap_or(self);
         let handle = owner
             .inner()
@@ -1706,7 +1746,7 @@ impl Runtime {
     /// Returns `(current, max)`, reporting the amount of the buffer cache
     /// that is currently used and its maximum size, both in bytes.
     pub fn cache_occupancy(&self) -> (usize, usize) {
-        if self.0.storage.is_some() || self.0.pool_root {
+        if self.0.storage.is_some() || self.0.is_pool_root() {
             let mut seen = HashSet::new();
             self.0
                 .buffer_caches
@@ -1724,7 +1764,7 @@ impl Runtime {
 
     /// Returns aggregate statistics for the `FBuf` slab pools used by storage.
     pub fn fbuf_slabs_stats(&self) -> FBufSlabsStats {
-        if self.0.storage.is_some() || self.0.pool_root {
+        if self.0.storage.is_some() || self.0.is_pool_root() {
             let mut seen = HashSet::new();
             self.0
                 .fbuf_slab_allocators
@@ -1889,8 +1929,8 @@ impl Runtime {
     }
 
     pub fn memory_pressure_epoch(&self) -> u64 {
-        if let Some((runtime, _)) = &self.inner().pool {
-            return runtime.memory_pressure_epoch();
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.memory_pressure_epoch();
         }
         self.inner().memory_pressure_epoch.load(Ordering::Relaxed)
     }
@@ -1916,15 +1956,15 @@ impl Runtime {
     }
 
     pub(crate) fn bloom_filter_manager(&self) -> &BloomFilterManager {
-        if let Some((parent, _)) = &self.inner().pool {
-            return parent.bloom_filter_manager();
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.bloom_filter_manager();
         }
         &self.inner().bloom_filter_manager
     }
 
     pub(crate) fn memory_pressure_notify(&self) -> Arc<Notify> {
-        if let Some((runtime, _)) = &self.inner().pool {
-            return runtime.memory_pressure_notify();
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.memory_pressure_notify();
         }
         self.inner().memory_pressure_notify.clone()
     }
@@ -2171,9 +2211,8 @@ impl Runtime {
         self.inner().kill_signal.is_raised()
             || self
                 .inner()
-                .pool
-                .as_ref()
-                .is_some_and(|(pool, _)| pool.kill_requested())
+                .pooled()
+                .is_some_and(|pooled| pooled.parent.kill_requested())
     }
 
     pub fn cancellation_token(&self) -> CancellationToken {
@@ -2186,31 +2225,31 @@ impl Runtime {
     /// The panic is recorded before the token is cancelled, so a waiter that
     /// wakes on it observes the panic info.
     pub(crate) fn panic_token(&self) -> CancellationToken {
-        if let Some((parent, _)) = &self.inner().pool {
-            return parent.panic_token();
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.panic_token();
         }
-        self.inner().panic_token.clone()
+        self.inner().panic_signal.token()
     }
 
     /// Returns a receiver that becomes ready, as disconnected, once any thread
     /// of this runtime (or its pool) has panicked.
     pub(super) fn panic_receiver(&self) -> Receiver<()> {
-        if let Some((parent, _)) = &self.inner().pool {
-            return parent.panic_receiver();
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.panic_receiver();
         }
         self.inner().panic_signal.receiver()
     }
 
     pub(super) fn panicked(&self) -> bool {
-        if let Some((parent, _)) = &self.inner().pool {
-            return parent.panicked();
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.panicked();
         }
         self.inner().panic_signal.is_raised()
     }
 
     pub(super) fn collect_panic_info(&self) -> Vec<(usize, ThreadType, WorkerPanicInfo)> {
-        if let Some((parent, _)) = &self.inner().pool {
-            return parent.collect_panic_info();
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.collect_panic_info();
         }
         let mut result = Vec::new();
         let panic_info = &self.inner().panic_info;
@@ -2231,8 +2270,8 @@ impl Runtime {
         worker: usize,
         thread_type: ThreadType,
     ) -> Option<WorkerPanicInfo> {
-        if let Some((parent, slot)) = &self.inner().pool {
-            return parent.worker_panic_info(*slot, thread_type);
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.worker_panic_info(pooled.worker, thread_type);
         }
         if let Ok(guard) = self.inner().panic_info[worker][thread_type].read() {
             guard.clone()
@@ -2253,24 +2292,24 @@ impl Runtime {
             return;
         };
         let panic_info = WorkerPanicInfo::new(panic_info);
-        if let Some((parent, worker)) = &self.inner().pool {
+        if let Some(pooled) = self.inner().pooled() {
             // A panic in any pooled circuit fails the whole pool.  Record the
             // first panic info before raising signals, so that a waiter woken
             // by the signal or token finds it and teardown panics cannot
             // overwrite it.
-            if let Ok(mut guard) = parent.inner().panic_info[*worker][thread_type].write() {
+            if let Ok(mut guard) =
+                pooled.parent.inner().panic_info[pooled.worker][thread_type].write()
+            {
                 guard.get_or_insert(panic_info.clone());
             }
-            parent.inner().panic_signal.raise();
-            parent.inner().panic_token.cancel();
-            parent.stop();
+            pooled.parent.inner().panic_signal.raise();
+            pooled.parent.stop();
         }
         if let Ok(mut guard) = self.inner().panic_info[local_worker_offset][thread_type].write() {
             guard.get_or_insert(panic_info);
         }
         self.inner().panic_signal.raise();
-        self.inner().panic_token.cancel();
-        if self.inner().pool_root {
+        if self.inner().is_pool_root() {
             self.stop();
         }
     }
@@ -2291,21 +2330,20 @@ impl Runtime {
     /// * `payload` - the payload of the task's panic.
     pub(crate) fn report_task_panic(&self, task: &str, payload: &(dyn Any + Send)) {
         let panic_info = WorkerPanicInfo::from_task_panic(task, payload);
-        if let Some((parent, worker)) = &self.inner().pool {
-            if let Ok(mut guard) = parent.inner().panic_info[*worker][ThreadType::Background].write()
+        if let Some(pooled) = self.inner().pooled() {
+            if let Ok(mut guard) =
+                pooled.parent.inner().panic_info[pooled.worker][ThreadType::Background].write()
             {
                 guard.get_or_insert(panic_info.clone());
             }
-            parent.inner().panic_signal.raise();
-            parent.inner().panic_token.cancel();
-            parent.stop();
+            pooled.parent.inner().panic_signal.raise();
+            pooled.parent.stop();
         }
         if let Ok(mut guard) = self.inner().panic_info[0][ThreadType::Background].write() {
             guard.get_or_insert(panic_info);
         }
         self.inner().panic_signal.raise();
-        self.inner().panic_token.cancel();
-        if self.inner().pool_root {
+        if self.inner().is_pool_root() {
             self.stop();
         }
     }
@@ -2320,8 +2358,8 @@ impl Runtime {
         if self.kill_requested() {
             return None;
         }
-        if let Some((runtime, _)) = &self.inner().pool {
-            return runtime.tokio_merger_runtime();
+        if let Some(pooled) = self.inner().pooled() {
+            return pooled.parent.tokio_merger_runtime();
         }
         self.inner()
             .tokio_merger_runtime
@@ -2528,12 +2566,16 @@ where
     }
 }
 
-pub(crate) struct MergerTaskGuard(Runtime);
+pub(crate) struct MergerTaskGuard(Option<Runtime>);
 impl Drop for MergerTaskGuard {
     fn drop(&mut self) {
-        let mut count = self.0.inner().merger_tasks.lock().unwrap();
-        *count -= 1;
-        self.0.inner().mergers_done.notify_all();
+        if let Some(runtime) = &self.0
+            && let Some(pooled) = runtime.inner().pooled()
+        {
+            let mut count = pooled.merger_tasks.lock().unwrap();
+            *count -= 1;
+            pooled.mergers_done.notify_all();
+        }
     }
 }
 
@@ -2563,6 +2605,14 @@ impl RuntimeHandle {
             registration: Some(registration),
             workers: Vec::new(),
         }
+    }
+
+    /// Returns the pooled circuit's accumulated foreground execution time,
+    /// or `None` if this is a standalone runtime.
+    pub(super) fn pooled_execution_elapsed(&self) -> Option<Duration> {
+        self.registration
+            .as_ref()
+            .map(super::runtime_pool::Registration::execution_elapsed)
     }
 
     /// Unpark worker thread.

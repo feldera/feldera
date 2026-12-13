@@ -1936,8 +1936,8 @@ impl DBSPHandle {
                 .unwrap()
                 .record_elapsed(start);
             if let Some(handle) = &self.runtime {
-                if handle.runtime().is_pooled() {
-                    self.runtime_elapsed = handle.runtime().execution_elapsed();
+                if let Some(elapsed) = handle.pooled_execution_elapsed() {
+                    self.runtime_elapsed = elapsed;
                 } else {
                     self.runtime_elapsed += start.elapsed()
                         * handle.runtime().layout().local_workers().len() as u32
@@ -2566,10 +2566,12 @@ impl DBSPHandle {
     /// For a pooled circuit, returns its accumulated foreground execution time,
     /// excluding time waiting in the pool queue and asynchronous merger work.
     pub fn runtime_elapsed(&self) -> Duration {
-        if let Some(handle) = &self.runtime
-            && handle.runtime().is_pooled()
+        if let Some(elapsed) = self
+            .runtime
+            .as_ref()
+            .and_then(RuntimeHandle::pooled_execution_elapsed)
         {
-            return handle.runtime().execution_elapsed();
+            return elapsed;
         }
         self.runtime_elapsed
     }

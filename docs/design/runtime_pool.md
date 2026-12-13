@@ -301,7 +301,7 @@ pool:
   adaptive Bloom filter manager, panic state, and root kill signal).
 - Each **pooled circuit's `Runtime`** owns per-circuit state (layout, storage,
   local store, auxiliary threads, child kill signal) and forwards shared
-  resource access to the root `Runtime` via `pool: Option<(Runtime, usize)>`,
+  resource access to the root `Runtime` via `pool: PoolRole`,
   leaving unused placeholder fields for the shared resources on each child
   instance.
 
