@@ -576,6 +576,24 @@ where
     Some(array_contains_(vector, element))
 }
 
+/// The result of `array_contains_` for a `vector` that `sort_array(vector, true)` sorted.
+#[doc(hidden)]
+pub fn array_contains_sorted_<T>(vector: Array<T>, element: T) -> bool
+where
+    T: Ord,
+{
+    vector.binary_search(&element).is_ok()
+}
+
+#[doc(hidden)]
+pub fn array_contains_sortedN<T>(vector: Option<Array<T>>, element: T) -> Option<bool>
+where
+    T: Ord,
+{
+    let vector = vector?;
+    Some(array_contains_sorted_(vector, element))
+}
+
 #[doc(hidden)]
 pub fn array_distinct<T>(vector: Array<T>) -> Array<T>
 where

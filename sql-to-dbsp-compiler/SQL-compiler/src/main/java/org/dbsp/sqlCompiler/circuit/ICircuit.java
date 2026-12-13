@@ -7,7 +7,7 @@ import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
 
 import javax.annotation.Nullable;
 
-/** Something that looks like a circuit: contains operators, and possibly declarations */
+/** Something that looks like a circuit: contains operators */
 public interface ICircuit extends IDBSPOuterNode {
     void addOperator(DBSPOperator operator);
     @Nullable
