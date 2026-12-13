@@ -232,13 +232,13 @@ shutdown.
 
 ### Failures
 
-| Failure | Result |
-| --- | --- |
-| Operator or scheduler returns an error | Only that circuit stops. The handle gets the original error. |
-| Panic in a constructor | The whole pool stops. The caller and all waiting peer callers get `WorkerPanic`. |
-| Panic in a foreground operator | The whole pool stops. All callers that wait get `WorkerPanic`. |
-| Panic in a merger task | The whole pool stops. All callers that wait get `WorkerPanic`. |
-| Operator does not return | The worker stays blocked. Shutdown cannot finish. |
+| Failure                                | Result                                                                           |
+| -------------------------------------- | -------------------------------------------------------------------------------- |
+| Operator or scheduler returns an error | Only that circuit stops. The handle gets the original error.                     |
+| Panic in a constructor                 | The whole pool stops. The caller and all waiting peer callers get `WorkerPanic`. |
+| Panic in a foreground operator         | The whole pool stops. All callers that wait get `WorkerPanic`.                   |
+| Panic in a merger task                 | The whole pool stops. All callers that wait get `WorkerPanic`.                   |
+| Operator does not return               | The worker stays blocked. Shutdown cannot finish.                                |
 
 The shared panic state records the first panic for each slot before it raises
 the panic signal and cancels the panic token. As a result, waiters always see
