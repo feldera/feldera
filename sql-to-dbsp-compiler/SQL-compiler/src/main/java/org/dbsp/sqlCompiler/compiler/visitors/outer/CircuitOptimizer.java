@@ -136,6 +136,8 @@ public class CircuitOptimizer extends Passes {
         this.add(new DeterministicFunctions(compiler));
         this.add(new NoConnectorMetadata(compiler).getCircuitVisitor(true));
         this.add(new StopOnError(compiler));
+        // After DeterministicFunctions and NoConnectorMetadata, which check unused functions too
+        this.add(new RemoveUnusedFunctions(compiler));
         this.add(new RecursiveComponents(compiler));
         this.add(new DeadCode(compiler, options.languageOptions.generateInputForEveryTable));
         if (options.languageOptions.outputsAreSets)
@@ -261,6 +263,7 @@ public class CircuitOptimizer extends Passes {
         // this.add(new TestSerialize(compiler));
         this.add(new CheckHints(compiler));
         this.add(new ComparatorDeclarations(compiler, new DeclareComparators(compiler)));
+        this.add(new RemoveUnusedFunctions(compiler));
         // Before the Merkle hashes, so that they hash the circuit the Gen-2 engine reads
         this.add(new Conditional(compiler, new Gen2Passes(compiler), () -> options.ioOptions.gen2));
         this.add(new CompactNames(compiler));
