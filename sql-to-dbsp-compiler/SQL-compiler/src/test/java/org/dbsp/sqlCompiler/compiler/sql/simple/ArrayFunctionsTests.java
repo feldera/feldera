@@ -1,7 +1,13 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
+import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 public class ArrayFunctionsTests extends SqlIoTest {
     @Test
@@ -293,6 +299,55 @@ public class ArrayFunctionsTests extends SqlIoTest {
             (1 row)
             """
         );
+    }
+
+    @Test
+    public void constantArrayContains() {
+        // Arrays at the size limits of ConstantArrayContains
+        String evens = IntStream.range(0, 256)
+                .mapToObj(i -> Integer.toString(2 * i))
+                .collect(Collectors.joining(", "));
+        String letters = IntStream.range(0, 16)
+                .mapToObj(i -> "'" + (char) ('a' + i) + "'")
+                .collect(Collectors.joining(", "));
+        var ccs = this.getCCS("CREATE FUNCTION evens() RETURNS BIGINT ARRAY AS (CASE WHEN TRUE THEN " +
+                "CAST(ARRAY[" + evens + "] AS BIGINT ARRAY) ELSE CAST(NULL AS BIGINT ARRAY) END);\n" +
+                "CREATE TABLE T(id INT NOT NULL, x INT, s VARCHAR);\n" +
+                "CREATE VIEW V AS SELECT id,\n" +
+                "ARRAY_CONTAINS(ARRAY[" + letters + ", 'a'], s) AS sn,\n" +
+                "ARRAY_CONTAINS(ARRAY[" + letters + ", NULL], s) AS sw,\n" +
+                "ARRAY_CONTAINS(CAST(ARRAY[" + evens + "] AS BIGINT ARRAY), x) AS xn,\n" +
+                "ARRAY_CONTAINS(evens(), x) AS fn,\n" +
+                "CARDINALITY(ARRAY_FILTER(ARRAY[x, x + 1, NULL], u -> ARRAY_CONTAINS(evens(), CAST(u AS BIGINT)))) AS c\n" +
+                "FROM T;");
+        int[] lookups = new int[1];
+        int[] scans = new int[1];
+        InnerVisitor counter = new InnerVisitor(ccs.compiler) {
+            @Override
+            public void postorder(DBSPApplyExpression expression) {
+                String name = expression.getFunctionName();
+                if ("map_contains_key__".equals(name))
+                    lookups[0]++;
+                else if (name != null && name.startsWith("array_contains"))
+                    scans[0]++;
+            }
+        };
+        ccs.visit(counter.getCircuitVisitor(false));
+        Assert.assertEquals(5, lookups[0]);
+        Assert.assertEquals(0, scans[0]);
+        Assert.assertTrue(ccs.getCircuit().declarationMap.containsKey("evens_keys"));
+        // ConstantArrayContains replaces every call of evens
+        Assert.assertFalse(ccs.getCircuit().declarationMap.containsKey("evens"));
+        // Rows 1, 2 and 4 validated on DuckDB 2.0 (list_contains, evens() as a macro).
+        // For row 3, DuckDB returns NULL for a NULL needle; the expected values follow testArrayContains.
+        // With ConstantArrayContains disabled, the array scan gives the same rows.
+        ccs.stepWeightOne("INSERT INTO T VALUES (1, 2, 'a'), (2, 3, 'q'), (3, NULL, NULL), (4, 600, 'p');", """
+                 id | sn    | sw    | xn    | fn    | c
+                -----------------------------------------
+                 1  | true  | true  | true  | true  | 1
+                 2  | false | false | false | false | 1
+                 3  | false | true  | false | false | 0
+                 4  | true  | true  | false | false | 0""");
     }
 
     @Test

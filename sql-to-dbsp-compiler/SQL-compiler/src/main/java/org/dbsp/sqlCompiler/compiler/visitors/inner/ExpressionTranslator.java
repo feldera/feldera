@@ -81,7 +81,7 @@ public class ExpressionTranslator extends TranslateVisitor<IDBSPInnerNode> imple
         this.translationMap.clear();
     }
 
-    boolean done(IDBSPInnerNode node) {
+    protected boolean done(IDBSPInnerNode node) {
         return this.maybeGet(node) != null;
     }
 
