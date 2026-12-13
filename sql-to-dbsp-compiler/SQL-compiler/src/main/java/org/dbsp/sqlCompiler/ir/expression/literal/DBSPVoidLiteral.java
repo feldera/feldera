@@ -3,22 +3,34 @@ package org.dbsp.sqlCompiler.ir.expression.literal;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
+import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.ir.ISameValue;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVoid;
 import org.dbsp.util.IIndentStream;
+import org.dbsp.util.Utilities;
 
-/** In literal the () value has type void, but that's confusing.
- * There should exist an empty tuple.  This is a literal of type void. */
-public class DBSPVoidLiteral extends DBSPLiteral {
+import javax.annotation.Nullable;
+
+/** The value {@code ()}, the only value of {@link DBSPTypeVoid}. */
+public final class DBSPVoidLiteral extends DBSPLiteral {
     public DBSPVoidLiteral() {
         super(CalciteObject.EMPTY, DBSPTypeVoid.INSTANCE, false);
     }
 
     @Override
+    public void accept(InnerVisitor visitor) {
+        VisitDecision decision = visitor.preorder(this);
+        if (decision.stop()) return;
+        visitor.push(this);
+        visitor.pop(this);
+        visitor.postorder(this);
+    }
+
+    @Override
     public DBSPLiteral getWithNullable(boolean mayBeNull) {
-        if (mayBeNull)
-            throw new RuntimeException("nullable void literal does not exist");
+        Utilities.enforce(!mayBeNull, () -> "() has no nullable form");
         return this;
     }
 
@@ -33,8 +45,8 @@ public class DBSPVoidLiteral extends DBSPLiteral {
     }
 
     @Override
-    public boolean sameValue(ISameValue expression) {
-        return expression.is(DBSPVoidLiteral.class);
+    public boolean sameValue(@Nullable ISameValue o) {
+        return o != null && o.is(DBSPVoidLiteral.class);
     }
 
     @Override
