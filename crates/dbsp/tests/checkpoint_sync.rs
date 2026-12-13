@@ -11,9 +11,9 @@
 //! same totals.
 
 use dbsp::circuit::metrics::FILES_OPEN;
-use dbsp::storage::backend::posixio_impl::PosixBackend;
+use dbsp::storage::backend::posixio_impl::{PerFileCommitSet, PosixBackend};
 use feldera_storage::metrics::{COMMIT_ALL_LATENCY_MICROSECONDS, SYNC_LATENCY_MICROSECONDS};
-use feldera_storage::{CommitSet, PerFileCommitSet, StorageBackend, commit_each, fbuf::FBuf};
+use feldera_storage::{CommitSet, StorageBackend, fbuf::FBuf};
 use feldera_types::config::{FileBackendConfig, StorageCacheConfig, StorageSyncMode};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -109,7 +109,7 @@ fn commit_all_batches_by_strategy() {
     // per_file in groups: the set fsyncs each full group as files are added,
     // but the checkpoint is still one observation, recorded by `commit`.
     let grouped = backend(&tmpdir.path().join("grouped"), StorageSyncMode::PerFile);
-    let files = PerFileCommitSet::new(commit_each).with_group_files(5);
+    let files = PerFileCommitSet::new().with_group_files(5);
     write_files(&grouped, &files);
     assert_eq!(
         counts(),

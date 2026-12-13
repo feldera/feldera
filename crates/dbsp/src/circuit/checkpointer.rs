@@ -1132,6 +1132,10 @@ mod test {
         fn usage(&self) -> Arc<std::sync::atomic::AtomicI64> {
             self.inner.usage()
         }
+
+        fn commit_set(&self) -> Arc<dyn feldera_storage::CommitSet> {
+            self.inner.commit_set()
+        }
     }
 
     struct ListFailingBackend {
@@ -1186,6 +1190,10 @@ mod test {
 
         fn usage(&self) -> Arc<std::sync::atomic::AtomicI64> {
             self.inner.usage()
+        }
+
+        fn commit_set(&self) -> Arc<dyn feldera_storage::CommitSet> {
+            self.inner.commit_set()
         }
     }
 

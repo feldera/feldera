@@ -8,16 +8,14 @@ use crate::Runtime;
 use crate::circuit::metrics::{FILES_CREATED, FILES_DELETED, FILES_OPEN, FILES_SYNCED};
 use crate::profile::{BlockingFor, ParkReason};
 use crate::storage::{buffer_cache::FBuf, init};
-#[cfg(target_os = "linux")]
-use feldera_storage::metrics::COMMIT_ALL_LATENCY_MICROSECONDS;
 use feldera_storage::metrics::{
-    READ_BLOCKS_BYTES, READ_LATENCY_MICROSECONDS, SYNC_LATENCY_MICROSECONDS, WRITE_BLOCKS_BYTES,
-    WRITE_LATENCY_MICROSECONDS,
+    COMMIT_ALL_LATENCY_MICROSECONDS, READ_BLOCKS_BYTES, READ_LATENCY_MICROSECONDS,
+    SYNC_LATENCY_MICROSECONDS, WRITE_BLOCKS_BYTES, WRITE_LATENCY_MICROSECONDS,
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_storage::{
-    CommitSet, FileCommitter, PerFileCommitSet, StorageBackend, StorageBackendFactory,
-    StorageFileType, StoragePath, StoragePathPart, append_to_path, default_read_async,
+    CommitSet, FileCommitter, StorageBackend, StorageBackendFactory, StorageFileType, StoragePath,
+    StoragePathPart, append_to_path, default_read_async,
 };
 use feldera_types::config::{
     FileBackendConfig, StorageBackendConfig, StorageCacheConfig, StorageConfig, StorageSyncMode,
@@ -1116,16 +1114,110 @@ impl StorageBackend for PosixBackend {
                 base: self.base.clone(),
                 files: AtomicUsize::new(0),
             }),
-            SyncStrategy::PerFile => Arc::new(PerFileCommitSet::new(sync_in_parallel)),
+            SyncStrategy::PerFile => Arc::new(PerFileCommitSet::new()),
         }
     }
 }
 
-/// Makes `files` durable with [commit_in_parallel]. This is a
-/// [feldera_storage::SyncFiles].
-fn sync_in_parallel(files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageError> {
-    let _blocked = BlockingFor::new(ParkReason::StorageSync);
-    commit_in_parallel(files)
+/// How many files a [PerFileCommitSet] collects before it makes them durable,
+/// by default.
+pub const COMMIT_GROUP_FILES: usize = 1024;
+
+/// A [CommitSet] that makes files durable one by one, with
+/// `commit_in_parallel`.
+///
+/// The set keeps each file open until the file is durable. A file that nothing
+/// keeps open can lose a write error: the kernel records the error in the
+/// file's inode, and it can evict the inode, so that a later fsync reports
+/// success. To keep the number of open files bounded, the set makes its files
+/// durable each time it has a group of them.
+pub struct PerFileCommitSet {
+    /// The files that are not durable yet.
+    pending: Mutex<Vec<Arc<dyn FileCommitter>>>,
+
+    /// The time spent making files durable. Making a group durable holds this
+    /// lock, so that groups are made durable one at a time: then the total is
+    /// the time that passed, not a sum of times that overlap.
+    sync_time: Mutex<Duration>,
+
+    /// How many files to collect before making them durable.
+    group_files: usize,
+}
+
+impl PerFileCommitSet {
+    /// Returns an empty set that makes its files durable in groups of
+    /// [COMMIT_GROUP_FILES].
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(Vec::new()),
+            sync_time: Mutex::new(Duration::ZERO),
+            group_files: COMMIT_GROUP_FILES,
+        }
+    }
+
+    /// Returns this set with groups of `group_files` files.
+    pub fn with_group_files(mut self, group_files: usize) -> Self {
+        self.group_files = group_files;
+        self
+    }
+
+    /// Returns the number of files that are not durable yet.
+    pub fn pending(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    /// Makes `files` durable and adds the time that took to the total.
+    fn sync_group(&self, files: Vec<Arc<dyn FileCommitter>>) -> Result<(), StorageError> {
+        let mut sync_time = self.sync_time.lock().unwrap();
+        let start = Instant::now();
+        let result = {
+            let _blocked = BlockingFor::new(ParkReason::StorageSync);
+            commit_in_parallel(&files)
+        };
+        *sync_time += start.elapsed();
+        result
+    }
+}
+
+impl Default for PerFileCommitSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommitSet for PerFileCommitSet {
+    fn add(&self, file: Arc<dyn FileCommitter>) -> Result<(), StorageError> {
+        let group = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.push(file);
+            (pending.len() >= self.group_files).then(|| std::mem::take(&mut *pending))
+        };
+        match group {
+            Some(group) => self.sync_group(group),
+            None => Ok(()),
+        }
+    }
+
+    fn commit(&self) -> Result<(), StorageError> {
+        let rest = std::mem::take(&mut *self.pending.lock().unwrap());
+        if !rest.is_empty() {
+            self.sync_group(rest)?;
+        }
+        let sync_time = std::mem::take(&mut *self.sync_time.lock().unwrap());
+        if !sync_time.is_zero() {
+            COMMIT_ALL_LATENCY_MICROSECONDS.record_duration(sync_time);
+        }
+        Ok(())
+    }
+}
+
+impl Debug for PerFileCommitSet {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PerFileCommitSet")
+            .field("pending", &self.pending())
+            .field("group_files", &self.group_files)
+            .finish()
+    }
 }
 
 /// A [CommitSet] that makes all of a checkpoint's files durable with one
@@ -1217,7 +1309,7 @@ inventory::submit! {
 
 #[cfg(test)]
 mod tests {
-    use feldera_storage::{CommitSet, PerFileCommitSet, StorageBackend, StoragePath};
+    use feldera_storage::{CommitSet, StorageBackend, StoragePath};
     use feldera_types::config::{FileBackendConfig, StorageCacheConfig, StorageSyncMode};
     use std::{path::Path, sync::Arc};
 
@@ -1227,8 +1319,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::syncfs::{mount_is_exclusive, unescape_mountinfo};
     use super::{
-        CONCURRENT_SYNCS, MUTABLE_EXTENSION, PosixBackend, SyncStrategy, SyncfsObstacle,
-        WRITE_BATCH_BYTES, append_to_path, commit_in_parallel, sync_in_parallel,
+        CONCURRENT_SYNCS, MUTABLE_EXTENSION, PerFileCommitSet, PosixBackend, SyncStrategy,
+        SyncfsObstacle, WRITE_BATCH_BYTES, append_to_path, commit_in_parallel,
         syncfs::has_own_filesystem,
     };
     use super::{FileId, FileRw, StorageError};
@@ -1275,6 +1367,41 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// Threads that share a [PerFileCommitSet] make every file durable once,
+    /// and the set never has a full group pending.
+    #[test]
+    fn per_file_commit_set_from_threads() {
+        const THREADS: usize = 8;
+        const FILES: usize = 1000;
+        let commits = Arc::new(AtomicUsize::new(0));
+        let set = Arc::new(PerFileCommitSet::new().with_group_files(7));
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..FILES {
+                        set.add(CountingCommitter::arc(&commits, false)).unwrap();
+                        assert!(set.pending() < 7);
+                    }
+                });
+            }
+        });
+        set.commit().unwrap();
+        assert_eq!(commits.load(Ordering::Relaxed), THREADS * FILES);
+        assert_eq!(set.pending(), 0);
+    }
+
+    /// A failure to make a file durable is reported by [CommitSet::add] if the
+    /// file is in a full group, and otherwise by [CommitSet::commit].
+    #[test]
+    fn per_file_commit_set_reports_errors() {
+        let commits = Arc::new(AtomicUsize::new(0));
+        let set = PerFileCommitSet::new().with_group_files(2);
+        set.add(CountingCommitter::arc(&commits, true)).unwrap();
+        assert!(set.add(CountingCommitter::arc(&commits, false)).is_err());
+        set.add(CountingCommitter::arc(&commits, true)).unwrap();
+        assert!(set.commit().is_err());
     }
 
     /// Linux 5.8 is where `syncfs` started reporting writeback errors, and an
@@ -1576,7 +1703,7 @@ mod tests {
             },
         ));
 
-        let files = PerFileCommitSet::new(sync_in_parallel).with_group_files(4);
+        let files = PerFileCommitSet::new().with_group_files(4);
         let mut open = Vec::new();
         for i in 0..10 {
             let path = StoragePath::from(format!("file-{i}"));
