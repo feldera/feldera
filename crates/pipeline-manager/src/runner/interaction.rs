@@ -10,11 +10,12 @@ use crate::runner::pipeline_logs::FollowMode;
 use actix_web::http::header::{self, HeaderValue};
 use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder, http::Method, web::Payload};
 use actix_ws::{CloseCode, CloseReason};
-use awc::error::{ConnectError, SendRequestError};
+use awc::error::{ConnectError, PayloadError, SendRequestError};
 use awc::{ClientRequest, ClientResponse};
 use crossbeam::sync::ShardedLock;
 use feldera_types::error::ErrorResponse;
 use feldera_types::query::{MAX_WS_FRAME_SIZE, WS_SUBPROTOCOL};
+use futures_util::{StreamExt, future};
 use std::fmt::Display;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -466,7 +467,7 @@ impl RunnerInteraction {
     ) -> Result<HttpResponse, ManagerError> {
         use awc::ws::Frame;
         use bytestring::ByteString;
-        use futures_util::{SinkExt, StreamExt};
+        use futures_util::SinkExt;
 
         let (location, _cache_hit) = self.check_pipeline(tenant_id, pipeline_name).await?;
 
@@ -815,7 +816,17 @@ pub(crate) async fn streaming_proxy(
     if !response.headers().contains_key(header::CONTENT_ENCODING) {
         builder.insert_header(actix_http::ContentEncoding::Identity);
     }
-    Ok(builder.streaming(response))
+    // A stopped pipeline closes its connection. Over HTTP, awc ends the body there. Over
+    // HTTPS, a killed pipeline cannot send close_notify, and rustls reports the close as
+    // an error that would abort the response, so end the body there as well.
+    let body = response.take_while(|chunk| {
+        let is_closed_without_close_notify = matches!(
+            chunk,
+            Err(PayloadError::Incomplete(Some(e))) if e.kind() == std::io::ErrorKind::UnexpectedEof
+        );
+        future::ready(!is_closed_without_close_notify)
+    });
+    Ok(builder.streaming(body))
 }
 
 #[cfg(test)]
@@ -905,6 +916,98 @@ mod tests {
         .unwrap_err();
         server.join().unwrap();
         assert_eq!(err.error_code(), "PipelineInteractionUnreachable");
+    }
+
+    /// Reads up to the end of the request head.
+    fn read_request_head(stream: &mut impl std::io::Read) {
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).unwrap();
+            assert!(
+                n > 0,
+                "connection closed before the end of the request head"
+            );
+            head.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// Serves one request with the start of a chunked response, then closes the
+    /// connection mid-stream as a killed pipeline does: with TLS, without close_notify.
+    fn serve_stream_then_close(
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let response = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n";
+            match tls {
+                None => {
+                    read_request_head(&mut tcp);
+                    tcp.write_all(response).unwrap();
+                }
+                Some(config) => {
+                    let mut tls_conn = rustls::ServerConnection::new(config).unwrap();
+                    let mut stream = rustls::Stream::new(&mut tls_conn, &mut tcp);
+                    read_request_head(&mut stream);
+                    stream.write_all(response).unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+            // A FIN rather than a reset, so the client reads the bytes before the close.
+            tcp.shutdown(std::net::Shutdown::Write).unwrap();
+            let _ = std::io::copy(&mut tcp, &mut std::io::sink());
+        });
+        (port, server)
+    }
+
+    /// When a pipeline closes its connection mid-stream, the client gets the bytes sent
+    /// so far and a clean end of the stream, over HTTPS as over HTTP.
+    #[actix_web::test]
+    async fn test_streaming_proxy_ends_the_stream_when_the_pipeline_closes() {
+        setup();
+        let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let cert = certified.cert.der().clone();
+        let key =
+            rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+        let server_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key.into())
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let https_client = awc::Client::builder()
+            .connector(awc::Connector::new().rustls_0_23(Arc::new(client_config)))
+            .finish();
+
+        for (scheme, client, tls) in [
+            ("http", awc::Client::default(), None),
+            ("https", https_client, Some(Arc::new(server_config))),
+        ] {
+            let (port, server) = serve_stream_then_close(tls);
+            let url = format!("{scheme}://127.0.0.1:{port}/egress/v");
+            let (req, payload) = test_get_request(&[]);
+            let response = streaming_proxy(
+                &client,
+                &url,
+                "test-pipeline",
+                &req,
+                payload,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            let body = to_bytes(response.into_body())
+                .await
+                .map_err(|e| e.to_string());
+            server.join().unwrap();
+            assert_eq!(body, Ok("hello".into()), "{scheme}");
+        }
     }
 
     /// An old runner's bare 404 must not read as an unknown pipeline.
