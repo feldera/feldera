@@ -2522,37 +2522,38 @@ fn check_unordered(
 }
 
 /// A pipeline whose output goes to `topic` of a broker that does not exist does not start: the
-/// output endpoint fails to fetch the topic's metadata.
-fn check_output_errors(
-    engine: &dyn PipelineTestEngine,
-    topic: &str,
-    inputs: JsonValue,
-    start_from: bool,
-) {
+/// output endpoint fails to reach the broker.  With `fault_tolerant`, the pipeline uses the
+/// `exactly_once` model, so the Kafka output is the fault-tolerant one.
+fn check_output_errors(engine: &dyn PipelineTestEngine, topic: &str, fault_tolerant: bool) {
     init_test_logger();
     // The connector retries until `initialization_timeout`, because the
     // broker could be down only for a short time.
-    let mut transport = json!({
-        "bootstrap.servers": "localhost:11111",
-        "topic": topic,
-        "initialization_timeout": "5s",
-    });
-    if start_from {
-        transport["start_from"] = json!("earliest");
-    }
-    let config: PipelineConfig = serde_json::from_value(json!({
+    let mut config = json!({
         "name": "test",
         "workers": 4,
-        "inputs": inputs,
+        "inputs": {},
         "outputs": {
             "test_output": {
                 "stream": "test_output1",
-                "transport": { "name": "kafka_output", "config": transport },
+                "transport": {
+                    "name": "kafka_output",
+                    "config": {
+                        "bootstrap.servers": "localhost:11111",
+                        "topic": topic,
+                        "initialization_timeout": "5s",
+                    }
+                },
                 "format": { "name": "csv" }
             }
         }
-    }))
-    .unwrap();
+    });
+    let tempdir = TempDir::new().unwrap();
+    if fault_tolerant {
+        config["storage_config"] = json!({ "path": tempdir.path() });
+        config["storage"] = json!(true);
+        config["fault_tolerance"] = json!({ "model": "exactly_once" });
+    }
+    let config: PipelineConfig = serde_json::from_value(config).unwrap();
     match engine.controller(
         &TestCircuit::identity(relation()),
         &config,
@@ -2560,11 +2561,23 @@ fn check_output_errors(
     ) {
         Ok(_) => panic!("the pipeline started"),
         Err(error) => {
-            let expected = format!(
-                "FATAL error on output endpoint 'test_output': error retrieving metadata for topic '{topic}': Meta data fetch error: "
+            // The fault-tolerant connector fails in `init_transactions`, the
+            // other one when it fetches the topic's metadata.
+            let call = if fault_tolerant {
+                "Transaction error: ".to_string()
+            } else {
+                format!("error retrieving metadata for topic '{topic}': Meta data fetch error: ")
+            };
+            let error = error.to_string();
+            assert!(
+                error.starts_with(&format!(
+                    "FATAL error on output endpoint 'test_output': {call}"
+                )),
+                "unexpected error: {error}"
             );
             assert!(
-                error.to_string().starts_with(&expected),
+                error.contains("Connection refused")
+                    && error.contains("`initialization_timeout` of 5s passed"),
                 "unexpected error: {error}"
             );
         }
@@ -2572,20 +2585,15 @@ fn check_output_errors(
 }
 
 /// A fault-tolerant output connector to a broker that does not exist does not start.
-#[engine_test(ignore)]
+#[engine_test(requires(Storage, FaultTolerance))]
 pub fn output_errors_fault_tolerant(engine: &dyn PipelineTestEngine) {
-    check_output_errors(
-        engine,
-        "ft_end_to_end_test_output_topic",
-        JsonValue::Null,
-        true,
-    );
+    check_output_errors(engine, "ft_end_to_end_test_output_topic", true);
 }
 
 /// An output connector to a broker that does not exist does not start.
 #[engine_test]
 pub fn output_errors(engine: &dyn PipelineTestEngine) {
-    check_output_errors(engine, "end_to_end_test_output_topic", json!({}), false);
+    check_output_errors(engine, "end_to_end_test_output_topic", false);
 }
 
 /// One round of [`check_fault_tolerance`].
