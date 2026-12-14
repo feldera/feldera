@@ -60,6 +60,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
     usePipelineList,
     useUpdatePipelineList
   } from '#lib/compositions/pipelines/usePipelineList.svelte.ts'
+  import { useStagedProgramRestart } from '#lib/compositions/pipelines/useStagedProgramRestart.svelte.ts'
   import { useConceptualHq } from '#lib/compositions/useConceptualHq.svelte.ts'
   import { useIsEnterprise } from '#lib/compositions/useEdition.svelte.ts'
   import { usePermission } from '#lib/compositions/usePermission.svelte.ts'
@@ -91,6 +92,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
     unsavedChanges,
     onActionSuccess,
     saveFile,
+    onRevertStaged,
     class: _class = ''
   }: {
     pipeline: WritablePipeline<true>
@@ -101,6 +103,8 @@ groups related actions into multi-action dropdowns when multiple options are ava
     onActionSuccess?: (pipelineName: string, action: PipelineAction) => void
     /** Saves all unsaved files. Resolves to `false` if the user cancels the save. */
     saveFile: () => Promise<boolean>
+    /** Discards the staged program. The "..." menu offers it while the pipeline has one. */
+    onRevertStaged?: () => void
     class?: string
   } = $props()
 
@@ -162,6 +166,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
     _configurations,
     _saveFile,
     _unschedule,
+    _cancel_staged_start,
     _storage_indicator
   }
 
@@ -192,7 +197,8 @@ groups related actions into multi-action dropdowns when multiple options are ava
     '_stop',
     '_start_pending',
     '_start_error',
-    '_unschedule'
+    '_unschedule',
+    '_cancel_staged_start'
   ])
   const WRITE_ACTIONS = new Set<keyof typeof actions>(['_more'])
   const CODE_ACTIONS = new Set<keyof typeof actions>(['_saveFile'])
@@ -208,6 +214,8 @@ groups related actions into multi-action dropdowns when multiple options are ava
     ? (['_stop', '_kill'] as const)
     : (['_kill', '_stop'] as const)
 
+  const stagedRestart = useStagedProgramRestart()
+
   // Helper function to get raw actions for current pipeline status
   const getRawActions = (status: typeof pipeline.current.status) => {
     const startable: (keyof typeof actions)[] = [
@@ -219,10 +227,36 @@ groups related actions into multi-action dropdowns when multiple options are ava
       '_configurations',
       '_more'
     ]
+    // A stopped pipeline starts its staged program, if it has one. A start waits for the
+    // staged program to compile, and the user can cancel the wait.
+    const stoppedActions = (): (keyof typeof actions)[] => {
+      const staged = pipeline.current.stagedProgramStatus
+      if (!staged) {
+        return startable
+      }
+      if (stagedRestart.get(pipeline.current.id)?.phase === 'scheduled') {
+        return [
+          '_cancel_staged_start',
+          '_start_pending',
+          '_storage_indicator',
+          '_saveFile',
+          '_configurations',
+          '_more'
+        ]
+      }
+      return match(staged.status)
+        .returnType<(keyof typeof actions)[]>()
+        .with('SqlError', 'RustError', 'SystemError', () =>
+          unsavedChanges
+            ? startable
+            : ['_start_error', '_storage_indicator', '_saveFile', '_configurations', '_more']
+        )
+        .otherwise(() => startable)
+    }
     return filterByPermission(
       match(status)
         .returnType<(keyof typeof actions)[]>()
-        .with('Stopped', () => startable)
+        .with('Stopped', stoppedActions)
         .with('Preparing', 'Provisioning', 'Initializing', () => [
           '_kill',
           '_spinner',
@@ -438,12 +472,44 @@ groups related actions into multi-action dropdowns when multiple options are ava
       () => false
     )
 
+  // Starts the staged program of a stopped pipeline, or schedules the start for when it compiles.
+  // Returns `false` if `action` is not a start of a stopped pipeline with a staged program.
+  const startStagedProgram = async (action: PipelineAction) => {
+    const initial = match(action)
+      .with('start', () => 'running' as const)
+      .with('start_paused', () => 'paused' as const)
+      .with('standby', () => 'standby' as const)
+      .otherwise(() => undefined)
+    if (pipeline.current.status !== 'Stopped' || !initial) {
+      return false
+    }
+    // The save before the start can stage a new version, which the open pipeline does not
+    // show yet
+    const thumb = await api.getPipelineThumb(pipeline.current.name)
+    const staged = thumb.stagedProgramStatus
+    if (!staged) {
+      return false
+    }
+    // The user did not review the changes, so the pipeline waits until the user approves them
+    const options = { initial, isReviewed: false }
+    match(staged.status)
+      .with('Success', () => void stagedRestart.restart(thumb, staged.version, options))
+      .with('SqlError', 'RustError', 'SystemError', () =>
+        toastError('Starting the pipeline')(new Error('Resolve errors before running'))
+      )
+      .otherwise(() => stagedRestart.schedule(thumb, staged.version, options))
+    return true
+  }
+
   const performStartAction = async (
     action: PipelineAction,
     pipelineName: string
     // nextStatus: PipelineStatus
   ) => {
     if (!(await saveBeforeStart())) {
+      return
+    }
+    if (await startStagedProgram(action)) {
       return
     }
     const callbacks =
@@ -794,6 +860,20 @@ groups related actions into multi-action dropdowns when multiple options are ava
         {#if deleteDisabledReason}
           <Tooltip class="whitespace-nowrap" placement="top">{deleteDisabledReason}</Tooltip>
         {/if}
+        {#if onRevertStaged && pipeline.current.stagedProgramStatus && canWriteCode.allowed}
+          <button
+            class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left"
+            onclick={() => {
+              close()
+              onRevertStaged()
+            }}
+            data-testid="btn-revert-staged-program"
+          >
+            <span class="fd fd-undo-2 text-[16px]"></span>
+            Revert to last run
+          </button>
+          <Tooltip placement="top">Discard your changes to the code that ran last</Tooltip>
+        {/if}
       </div>
     {/snippet}
   </Popup>
@@ -987,6 +1067,19 @@ groups related actions into multi-action dropdowns when multiple options are ava
   </button>
   <Tooltip class="whitespace-nowrap" placement="top">
     The pipeline is scheduled to start automatically after compilation
+  </Tooltip>
+{/snippet}
+
+{#snippet _cancel_staged_start()}
+  <button
+    class="{buttonClass} {longClass} {basicBtnColor}"
+    onclick={() => stagedRestart.cancel(pipeline.current.id)}
+    data-testid="btn-cancel-staged-start"
+  >
+    Cancel start
+  </button>
+  <Tooltip class="whitespace-nowrap" placement="top">
+    The pipeline starts with your changes when they compile
   </Tooltip>
 {/snippet}
 

@@ -53,13 +53,17 @@
   import {
     stagedDiffSubject,
     stagedProgramBannerState,
+    stagedReviewSqlStatus,
     stagedReviewDescription,
     type StagedProgramApply
   } from '#lib/functions/pipelines/stagedProgram.ts'
   import type { PipelineDiff } from '#lib/types/pipelineManager.ts'
   import StagedProgramBanner from '#lib/components/pipelines/editor/StagedProgramBanner.svelte'
   import ReviewPipelineChanges from '#lib/components/pipelines/editor/ReviewPipelineChangesDialog.svelte'
-  import DeleteDialog, { deleteDialogProps } from '#lib/components/dialogs/DeleteDialog.svelte'
+  import GenericDialog from '#lib/components/dialogs/GenericDialog.svelte'
+  import { editorBannerSlide } from '#lib/components/pipelines/editor/editorBanner.ts'
+  import { slide } from 'svelte/transition'
+  import { match } from 'ts-pattern'
 
   let {
     pipeline,
@@ -103,17 +107,12 @@
           isUpgradeRequired(pipeline.current, runtimeVersion)))
   )
 
-  // With the `staged_program` feature, a code change of a pipeline that is not stopped goes to
-  // a staged program. The staged program compiles next to the running program, and a restart
-  // applies it. The editor also edits the staged program of a stopped pipeline, because the
-  // manager refuses a change to the active program while a staged program exists.
+  // With the `staged_program` feature, every code change goes to a staged program. The staged
+  // program compiles next to the running program, and a restart or the next start applies it.
+  // Until then, the active program keeps the code that ran last, so that the user can revert to
+  // it, also on a stopped pipeline.
   const isStagingEnabled = $derived(page.data.feldera!.unstableFeatures.includes('staged_program'))
-  let isEditingStaged = $derived(
-    isStagingEnabled &&
-      !deleted &&
-      nonNull(pipeline.current.status) &&
-      (!isPipelineCodeEditable(pipeline.current.status) || !!pipeline.current.stagedProgramStatus)
-  )
+  let isEditingStaged = $derived(isStagingEnabled && !deleted && nonNull(pipeline.current.status))
   let editProgramDisabled = $derived(editCodeDisabled && !isEditingStaged)
 
   // Editing pipeline code additionally needs write:pipeline_code. Kept separate
@@ -141,8 +140,8 @@
   let program = $derived(
     isEditingStaged ? stagedOrActiveProgram(pipeline.current) : pipeline.current
   )
-  // The running program to compare the staged program with, if there is one.
-  let comparedProgram = $derived(pipeline.current.stagedProgram ? pipeline.current : undefined)
+  // The active program, to compare the edited code with. A stopped pipeline ran it last.
+  let comparedProgram = $derived(isEditingStaged ? pipeline.current : undefined)
 
   const programErrors = $derived(
     programErrorsPerFile(
@@ -367,12 +366,16 @@ example = "1.0"`,
   const api = usePipelineManager()
   const contextDrawer = useContextDrawer()
   const stagedRestart = useStagedProgramRestart()
+  let changedFileNames: string[] = $state([])
+  let isAutoSave = $derived(autoSaveFiles.value && !pastedLinkFiles)
   let stagedBanner = $derived(
-    stagedProgramBannerState(
-      pipeline.current.status,
-      pipeline.current.stagedProgramStatus,
-      stagedRestart.get(pipelineId)
-    )
+    stagedProgramBannerState({
+      status: pipeline.current.status,
+      staged: pipeline.current.stagedProgramStatus,
+      restart: stagedRestart.get(pipelineId),
+      isEdited: changedFileNames.length > 0,
+      isAutoSave
+    })
   )
   let showDiff = $state(false)
   $effect(() => {
@@ -385,14 +388,15 @@ example = "1.0"`,
   )
   let diffSubject = $derived(stagedDiffSubject(files))
 
-  // The review of the staged changes that the context drawer shows
-  let stagedReview = $state<{
-    apply: StagedProgramApply
-    version: number
-    versionChange: { from: string; to: string } | undefined
-    description: string
-    changes: Promise<PipelineDiff>
-  }>()
+  // The review of the staged changes in the context drawer. It follows the staged program, so
+  // it shows the changes of a new edit, and it waits for the SQL to compile.
+  let isReviewOpen = $derived(contextDrawer.content === reviewStagedChanges)
+  let reviewedVersion = $derived(
+    isReviewOpen ? pipeline.current.stagedProgramStatus?.version : undefined
+  )
+  let reviewedSqlStatus = $derived(
+    stagedReviewSqlStatus(pipeline.current.stagedProgramStatus?.status)
+  )
   const noChanges = { added: [], removed: [], modified: [] }
   const reviewWithError = (e: unknown): PipelineDiff => ({
     tables: noChanges,
@@ -401,32 +405,43 @@ example = "1.0"`,
     outputConnectors: noChanges,
     error: e instanceof Error ? e.message : String(e)
   })
-  const applyStagedProgram = (apply: StagedProgramApply) => {
+  // The manager computes the changes from the compiled SQL of both programs
+  let reviewedChanges = $derived(
+    reviewedVersion === undefined
+      ? undefined
+      : match(reviewedSqlStatus)
+          .with('compiling', () => undefined)
+          .with('error', () =>
+            Promise.resolve(reviewWithError('Fix the SQL errors to review your changes'))
+          )
+          .with('compiled', () => api.getStagedProgramDiff(pipelineName).catch(reviewWithError))
+          .exhaustive()
+  )
+  let versionChange = $derived.by(() => {
     const staged = pipeline.current.stagedProgramStatus
+    return !staged || staged.platformVersion === pipeline.current.platformVersion
+      ? undefined
+      : { from: pipeline.current.platformVersion, to: staged.platformVersion }
+  })
+  const applyStagedProgram = (apply: StagedProgramApply) => {
     if (apply.action === 'unschedule') {
       stagedRestart.cancel(pipelineId)
       return
     }
-    if (!staged) {
+    contextDrawer.show(reviewStagedChanges, { width: 'w-[100vw] sm:w-[26rem]' })
+  }
+  const approveStagedProgram = async () => {
+    const version = pipeline.current.stagedProgramStatus?.version
+    const action = stagedBanner?.apply?.action
+    if (version === undefined) {
       return
     }
-    stagedReview = {
-      apply,
-      version: staged.version,
-      versionChange:
-        pipeline.current.platformVersion === staged.platformVersion
-          ? undefined
-          : { from: pipeline.current.platformVersion, to: staged.platformVersion },
-      description: stagedReviewDescription({
-        action: apply.action,
-        isStopped: pipeline.current.status === 'Stopped',
-        isEnterprise: isEnterprise.value
-      }),
-      changes: api.getStagedProgramDiff(pipelineName).catch(reviewWithError)
+    if (action === 'schedule') {
+      stagedRestart.schedule(pipeline.current, version, { isReviewed: true })
+    } else if (action === 'restart') {
+      void stagedRestart.restart(pipeline.current, version, { isReviewed: true })
     }
-    contextDrawer.content = reviewStagedChanges
   }
-  // Leaves `stagedReview` set, because the drawer renders the review while the drawer closes
   const closeStagedReview = () => {
     contextDrawer.content = null
   }
@@ -567,18 +582,21 @@ example = "1.0"`,
   {statusBarEnd}
   {toolBarStart}
   bind:isFocused={isEditorFocused}
+  bind:changedFileNames
 >
   {#snippet beforeTextArea()}
     {#if stagedBanner}
-      <StagedProgramBanner
-        state={stagedBanner}
-        bind:showDiff
-        canDiff={canDiffCurrentFile}
-        {diffSubject}
-        canApply={codeEdit.allowed && canExecute.allowed}
-        onDiscard={() => (globalDialog.dialog = discardStagedDialog)}
-        onApply={() => stagedBanner?.apply && applyStagedProgram(stagedBanner.apply)}
-      />
+      <div transition:slide={editorBannerSlide}>
+        <StagedProgramBanner
+          state={stagedBanner}
+          bind:showDiff
+          canDiff={canDiffCurrentFile}
+          {diffSubject}
+          canApply={codeEdit.allowed && canExecute.allowed}
+          onDiscard={() => (globalDialog.dialog = discardStagedDialog)}
+          onApply={() => stagedBanner?.apply && applyStagedProgram(stagedBanner.apply)}
+        />
+      </div>
     {/if}
     <FocusBanner show={showEditorBanner} isFocused={isEditorFocused}>
       {#snippet content()}
@@ -604,12 +622,28 @@ example = "1.0"`,
       {@render editor()}
     {/if}
   {/snippet}
-  {#snippet fileTab(text, onClick, isCurrent, isSaved)}
-    <!-- An unsaved file gets a dot after its name. -->
+  {#snippet fileTab(text, onClick, isCurrent, isSaved, isChanged)}
+    <!-- An unsaved file gets a 10px ring after its name. A saved file that differs from the code
+         that runs gets a blue dot at the same place. -->
     <button class={fileTabClass(isCurrent)} onclick={onClick} data-testid="btn-file-tab">
       {text}
-      {#if !isSaved}
-        <span class="size-1.5 shrink-0 rounded-full bg-current" title="Unsaved changes"></span>
+      {#if !isSaved || isChanged}
+        <!-- The 6px box of the dot, so that the larger ring does not move the tab text -->
+        <span class="relative size-1.5 shrink-0">
+          {#if !isSaved}
+            <span
+              class="absolute -inset-0.5 rounded-full border-2 border-current"
+              title="Unsaved changes"
+              data-testid="box-file-tab-unsaved"
+            ></span>
+          {:else}
+            <span
+              class="absolute inset-0 rounded-full bg-(--line-change-changed)"
+              title="Differs from the code that runs"
+              data-testid="box-file-tab-changed"
+            ></span>
+          {/if}
+        </span>
       {/if}
     </button>
   {/snippet}
@@ -626,6 +660,7 @@ example = "1.0"`,
         unsavedChanges={downstreamChanged}
         onActionSuccess={handleActionSuccess}
         {saveFile}
+        onRevertStaged={() => (globalDialog.dialog = discardStagedDialog)}
       ></PipelineActions>
     </div>
   {/snippet}
@@ -640,39 +675,44 @@ example = "1.0"`,
 <UnsavedPipelineChanges unsavedChanges={downstreamChanged} save={() => saveFile()} />
 
 {#snippet discardStagedDialog()}
-  <DeleteDialog
-    {...deleteDialogProps(
-      'Discard',
-      `Discard the changes to ${pipelineName}?`,
-      async () => {
-        stagedRestart.cancel(pipelineId)
-        await pipeline.discardStaged()
+  <GenericDialog
+    danger
+    content={{
+      title: 'Discard your changes?',
+      description:
+        pipeline.current.status === 'Stopped'
+          ? 'The editor goes back to the code that ran last.'
+          : 'The editor goes back to the code that is running now. The pipeline is not affected.',
+      onSuccess: {
+        name: 'Discard',
+        callback: async () => {
+          stagedRestart.cancel(pipelineId)
+          await pipeline.discardStaged()
+          globalDialog.dialog = null
+        },
+        'data-testid': 'btn-discard-staged-program'
       },
-      'Revert to the version that is currently running. This action is irreversible.'
-    )()}
-  ></DeleteDialog>
+      onCancel: { name: 'Keep editing' }
+    }}
+  ></GenericDialog>
 {/snippet}
 
 {#snippet reviewStagedChanges()}
-  {#if stagedReview}
-    {@const review = stagedReview}
-    {#await review.changes}
-      <div class="flex items-center gap-2 p-4">Computing the changes...</div>
+  {#if reviewedChanges}
+    {#await reviewedChanges}
+      {@render reviewPlaceholder('Computing the changes...')}
     {:then changes}
+      {@const isScheduled = stagedBanner?.apply?.action === 'schedule'}
       <ReviewPipelineChanges
         {changes}
-        description={review.description}
-        versionChange={review.versionChange}
-        approveLabel={review.apply.action === 'schedule' ? 'Schedule restart' : review.apply.label}
-        approvingLabel={review.apply.action === 'schedule' ? 'Scheduling...' : 'Restarting...'}
+        description={stagedReviewDescription(isScheduled ? 'schedule' : 'restart')}
+        isStateLost={!isEnterprise.value}
+        {versionChange}
+        approveLabel={isScheduled ? 'Restart when compiled' : 'Restart'}
+        approvingLabel={isScheduled ? 'Scheduling...' : 'Restarting...'}
+        isApproveDisabled={!stagedBanner?.apply || stagedBanner.apply.isDisabled}
         onCancel={closeStagedReview}
-        onApprove={async () => {
-          if (review.apply.action === 'schedule') {
-            stagedRestart.schedule(pipeline.current, review.version)
-          } else {
-            void stagedRestart.restart(pipeline.current, review.version)
-          }
-        }}
+        onApprove={approveStagedProgram}
       >
         {#snippet titleEnd()}
           <button
@@ -683,7 +723,17 @@ example = "1.0"`,
         {/snippet}
       </ReviewPipelineChanges>
     {/await}
+  {:else}
+    {@render reviewPlaceholder('Waiting for the SQL of your changes to compile...')}
   {/if}
+{/snippet}
+
+{#snippet reviewPlaceholder(text: string)}
+  <div class="flex items-center justify-between gap-2">
+    {text}
+    <button class="fd fd-x btn-icon btn text-[20px]" aria-label="Close" onclick={closeStagedReview}
+    ></button>
+  </div>
 {/snippet}
 
 {#snippet pastedLinkSaveDialog()}

@@ -15,8 +15,10 @@
     onApprove,
     titleEnd,
     description = 'This pipeline has been modified while it was suspended. Please review the following updates before resuming.',
-    approveLabel = 'Approve and Continue',
+    approveLabel = 'Approve and continue',
     approvingLabel = 'Approving...',
+    isApproveDisabled = false,
+    isStateLost = false,
     versionChange
   }: {
     changes: PipelineDiff
@@ -26,6 +28,12 @@
     description?: string
     approveLabel?: string
     approvingLabel?: string
+    isApproveDisabled?: boolean
+    /**
+     * Whether the pipeline starts without its state, so that all tables restart empty and all
+     * views recompute. The lists then show which tables and views changed.
+     */
+    isStateLost?: boolean
     /** The Feldera versions that compiled the running and the new program, when they differ */
     versionChange?: { from: string; to: string }
   } = $props()
@@ -61,15 +69,31 @@
 <div
   class="bg-white-dark sticky -top-4 z-10 -m-4 mb-0 flex flex-nowrap justify-between p-4 md:-top-6 md:-m-6 md:mb-0 md:p-6"
 >
-  <div class="place-self-center text-2xl font-semibold">Review Pipeline Changes</div>
+  <div class="place-self-center text-2xl font-semibold">Review pipeline changes</div>
   {@render titleEnd?.()}
 </div>
-<div class="flex flex-col gap-2 md:gap-4">
+<!-- The lists of a group take two columns when the drawer is wide, whatever the window width -->
+<div class="@container flex flex-col gap-2 md:gap-4">
+  {#if isStateLost}
+    <div
+      class="flex gap-2 rounded-container preset-tonal-warning p-4"
+      data-testid="box-review-state-lost"
+    >
+      <span class="fd fd-triangle-alert mt-0.5 text-[16px]"></span>
+      <div>
+        <div class="font-semibold">The pipeline loses its state</div>
+        <div>
+          The restart stops the pipeline without a checkpoint. All tables restart empty, and all
+          views recompute.
+        </div>
+      </div>
+    </div>
+  {/if}
   {#if changes.error}
     <div class="mb-4 rounded-container border border-warning-500 p-4 text-warning-950-50">
       <div class="flex items-center gap-2">
         <span class="fd fd-circle-alert text-[20px] text-warning-500"></span>
-        <span class="font-semibold">Error Computing Changes</span>
+        <span class="font-semibold">Error computing changes</span>
       </div>
       <div class="mt-2">{changes.error}</div>
     </div>
@@ -137,8 +161,8 @@
         {#snippet header(open, toggle)}
           {#snippet title()}
             {numRelationsToRemove === 1
-              ? `One Deleted Table or View`
-              : `${numRelationsToRemove} Deleted Tables and Views`}
+              ? `One deleted table or view`
+              : `${numRelationsToRemove} deleted tables and views`}
           {/snippet}
           {@render dropdownHeader(open, toggle, title)}
         {/snippet}
@@ -147,10 +171,10 @@
             <div class="pb-4 text-surface-500">
               These resources have been deleted and will no longer be available
             </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-12">
+            <div class="grid grid-cols-1 gap-4 @lg:grid-cols-2 @lg:gap-12">
               {#if changes.tables.removed.length > 0}
                 {@render list(
-                  'Deleted Tables',
+                  'Deleted tables',
                   changes.tables.removed,
                   `fd fd-circle-slash ${errorTextClass}`,
                   'line-through'
@@ -158,7 +182,7 @@
               {/if}
               {#if changes.views.removed.length > 0}
                 {@render list(
-                  'Deleted Views',
+                  'Deleted views',
                   changes.views.removed,
                   `fd fd-circle-slash ${errorTextClass}`,
                   'line-through'
@@ -176,19 +200,25 @@
       <InlineDropdown bind:open={showToReinitialize}>
         {#snippet header(open, toggle)}
           {#snippet title()}
-            {numTablesToBackfill === 1
-              ? `One Table to Be Reinitialized`
-              : `${numTablesToBackfill} Tables to Be Reinitialized`}
+            {isStateLost
+              ? numTablesToBackfill === 1
+                ? `One changed table`
+                : `${numTablesToBackfill} changed tables`
+              : numTablesToBackfill === 1
+                ? `One table to reinitialize`
+                : `${numTablesToBackfill} tables to reinitialize`}
           {/snippet}
           {@render dropdownHeader(open, toggle, title)}
         {/snippet}
         {#snippet content()}
           <div transition:slide={{ duration: 150 }}>
-            <div class="pb-4 text-surface-500">
-              These tables will restart empty. Input connectors will backfill data from the
-              beginning
-            </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-12">
+            {#if !isStateLost}
+              <div class="pb-4 text-surface-500">
+                These tables will restart empty. Input connectors will backfill data from the
+                beginning
+              </div>
+            {/if}
+            <div class="grid grid-cols-1 gap-4 @lg:grid-cols-2 @lg:gap-12">
               {#if changes.tables.modified.length > 0}
                 {@render list(
                   'Modified',
@@ -211,18 +241,24 @@
       <InlineDropdown bind:open={showToRecompute}>
         {#snippet header(open, toggle)}
           {#snippet title()}
-            {numViewsToRecompute === 1
-              ? `One View to Be Recomputed`
-              : `${numViewsToRecompute} Views to Be Recomputed`}
+            {isStateLost
+              ? numViewsToRecompute === 1
+                ? `One changed view`
+                : `${numViewsToRecompute} changed views`
+              : numViewsToRecompute === 1
+                ? `One view to recompute`
+                : `${numViewsToRecompute} views to recompute`}
           {/snippet}
           {@render dropdownHeader(open, toggle, title)}
         {/snippet}
         {#snippet content()}
           <div transition:slide={{ duration: 150 }}>
-            <div class="pb-4 text-surface-500">
-              These views will be fully recomputed and streamed to any attached output connectors
-            </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-12">
+            {#if !isStateLost}
+              <div class="pb-4 text-surface-500">
+                These views will be fully recomputed and streamed to any attached output connectors
+              </div>
+            {/if}
+            <div class="grid grid-cols-1 gap-4 @lg:grid-cols-2 @lg:gap-12">
               {#if changes.views.modified.length > 0}
                 {@render list(
                   'Modified',
@@ -246,18 +282,18 @@
         {#snippet header(open, toggle)}
           {#snippet title()}
             {numConnectorsToRemove === 1
-              ? `One Deleted Connector`
-              : `${numConnectorsToRemove} Deleted Connectors`}
+              ? `One deleted connector`
+              : `${numConnectorsToRemove} deleted connectors`}
           {/snippet}
           {@render dropdownHeader(open, toggle, title)}
         {/snippet}
         {#snippet content()}
           <div transition:slide={{ duration: 150 }}>
             <div class="pb-4 text-surface-500">These connectors have been deleted.</div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-12">
+            <div class="grid grid-cols-1 gap-4 @lg:grid-cols-2 @lg:gap-12">
               {#if changes.inputConnectors.removed.length > 0}
                 {@render list(
-                  'Deleted Input Connectors',
+                  'Deleted input connectors',
                   changes.inputConnectors.removed,
                   `fd fd-circle-slash ${errorTextClass}`,
                   'line-through'
@@ -265,7 +301,7 @@
               {/if}
               {#if changes.outputConnectors.removed.length > 0}
                 {@render list(
-                  'Deleted Output Connectors',
+                  'Deleted output connectors',
                   changes.outputConnectors.removed,
                   `fd fd-circle-slash ${errorTextClass}`,
                   'line-through'
@@ -284,8 +320,8 @@
         {#snippet header(open, toggle)}
           {#snippet title()}
             {numConnectorsToBackfill === 1
-              ? `One Input Connector to Be Reinitialized`
-              : `${numConnectorsToBackfill} Input Connectors to Be Reinitialized`}
+              ? `One input connector to reinitialize`
+              : `${numConnectorsToBackfill} input connectors to reinitialize`}
           {/snippet}
           {@render dropdownHeader(open, toggle, title)}
         {/snippet}
@@ -294,7 +330,7 @@
             <div class="pb-4 text-surface-500">
               These input connectors will be reset to the initial state.
             </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-12">
+            <div class="grid grid-cols-1 gap-4 @lg:grid-cols-2 @lg:gap-12">
               {#if changes.inputConnectors.modified.length > 0}
                 {@render list(
                   'Modified',
@@ -322,8 +358,8 @@
         {#snippet header(open, toggle)}
           {#snippet title()}
             {numConnectorsToRecompute === 1
-              ? `One Output Connector to Be Recomputed`
-              : `${numConnectorsToRecompute} Output Connectors to Be Recomputed`}
+              ? `One output connector to recompute`
+              : `${numConnectorsToRecompute} output connectors to recompute`}
           {/snippet}
           {@render dropdownHeader(open, toggle, title)}
         {/snippet}
@@ -332,7 +368,7 @@
             <div class="pb-4 text-surface-500">
               These connectors will receive any future updates to the views they are attached to.
             </div>
-            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-12">
+            <div class="grid grid-cols-1 gap-4 @lg:grid-cols-2 @lg:gap-12">
               {#if changes.outputConnectors.modified.length > 0}
                 {@render list(
                   'Modified',
@@ -371,6 +407,8 @@
       {:then _}
         <button
           class="btn preset-filled-primary-500"
+          disabled={isApproveDisabled}
+          data-testid="btn-review-approve"
           onclick={() => {
             approvingPromise = onApprove().then(() => onCancel())
           }}

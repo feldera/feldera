@@ -16,3 +16,22 @@ declare module 'virtual:feldera-triage-plugins' {
   const plugins: TriagePlugin[]
   export default plugins
 }
+
+// The line diff of the Monaco diff editor. Monaco does not export it in its public API.
+declare module 'monaco-editor/esm/vs/editor/common/diff/linesDiffComputers.js' {
+  type LineRange = { startLineNumber: number; endLineNumberExclusive: number }
+  export const linesDiffComputers: {
+    getDefault(): {
+      computeDiff(
+        originalLines: string[],
+        modifiedLines: string[],
+        options: {
+          ignoreTrimWhitespace: boolean
+          maxComputationTimeMs: number
+          computeMoves: boolean
+          extendToSubwords?: boolean
+        }
+      ): { changes: { original: LineRange; modified: LineRange }[]; hitTimeout: boolean }
+    }
+  }
+}

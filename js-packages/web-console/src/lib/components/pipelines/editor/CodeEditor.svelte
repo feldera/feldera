@@ -7,6 +7,9 @@
       view: editor.ICodeEditorViewState | null
     }
   > = {}
+  // Counts the edits of each open file, so that the effects that read the text of a model rerun
+  // on an edit. A model is not reactive.
+  const editCounts: Record<string, number> = $state({})
 
   /**
    * Dispose a file's resources by path. Safe to call when the file is not open —
@@ -20,6 +23,7 @@
     openFiles[filePath].sync[Symbol.dispose]()
     openFiles[filePath].model.dispose()
     delete openFiles[filePath]
+    delete editCounts[filePath]
   }
 
   registerFelderaMonaco()
@@ -45,6 +49,7 @@
   import MonacoDiffEditor from '#lib/components/monacoEditor/MonacoDiffEditor.svelte'
   import { useCodeEditorSettings } from '#lib/compositions/pipelines/useCodeEditorSettings.svelte.ts'
   import { felderaCompilerMarkerSource } from '#lib/functions/pipelines/monaco.ts'
+  import { computeLineChanges } from '#lib/functions/pipelines/lineChanges.ts'
   import type { Snippet } from '#lib/types/svelte.ts'
 
   void MonacoImports // Explicitly import all monaco-editor esm modules
@@ -67,7 +72,8 @@
     confirmSave = async () => true,
     downstreamChanged: _downstreamChanged = $bindable(),
     saveFile: _saveFile = $bindable(async () => false),
-    isFocused: _isFocused = $bindable(false)
+    isFocused: _isFocused = $bindable(false),
+    changedFileNames = $bindable([])
   }: {
     path: string
     files: {
@@ -81,7 +87,8 @@
       readOnlyMessage?: string
       // Unsaved content to load over the saved content when the editor opens the file.
       initialDraft?: string
-      // The text to compare with in the diff view. The file has no diff view without it.
+      // The text to compare with in the diff view and in the gutter that marks changed lines.
+      // Without it, the file has no diff view and no gutter marks.
       original?: string
     }[]
     currentFileName: string
@@ -95,7 +102,9 @@
     /** Rendered before the file tabs, at the start of the tab row. */
     toolBarStart?: Snippet
     toolBarEnd?: Snippet<[{ saveFile: () => void }]>
-    fileTab: Snippet<[text: string, onclick: () => void, isCurrent: boolean, isSaved: boolean]>
+    fileTab: Snippet<
+      [text: string, onclick: () => void, isCurrent: boolean, isSaved: boolean, isChanged: boolean]
+    >
     beforeTextArea?: Snippet
     /** Whether edits save on their own. Defaults to the user's Autosave setting. */
     autoSave?: boolean
@@ -111,6 +120,8 @@
     /** Saves all unsaved files. Resolves to `false` if `confirmSave` cancels the save. */
     saveFile?: () => Promise<boolean>
     isFocused?: boolean
+    /** The files whose text, saved or not, differs from their `original`. Read-only. */
+    changedFileNames?: string[]
   } = $props()
 
   /**
@@ -218,12 +229,14 @@
     )
     model.onDidChangeContent((e) => {
       sync.touch()
+      editCounts[filePath] = (editCounts[filePath] ?? 0) + 1
     })
     openFiles[filePath] = {
       sync,
       model,
       view: null
     }
+    editCounts[filePath] = 0
     if (file.initialDraft) {
       // Fires onDidChangeContent, so the file shows as unsaved.
       model.setValue(file.initialDraft)
@@ -334,6 +347,66 @@
     _saveFile = saveAll
   })
 
+  // The text in the editor, or the saved text of a file that the editor did not open
+  const readText = (file: (typeof files)[number]) => {
+    const filePath = getFilePath(file)
+    void editCounts[filePath]
+    return openFiles[filePath]?.model.getValue() ?? file.access.current
+  }
+
+  $effect(() => {
+    changedFileNames = files
+      .filter((file) => file.original !== undefined && readText(file) !== file.original)
+      .map((file) => file.name)
+  })
+
+  const lineChangeClasses = {
+    added: 'line-change-added',
+    changed: 'line-change-changed',
+    deleted: 'line-change-deleted'
+  }
+  // The gutter decorations that mark the lines that differ from `original`
+  let lineChanges: editor.IEditorDecorationsCollection | undefined = $state.raw()
+  // Counts the model swaps of the editor. The editor swaps its model after `currentModel`
+  // changes, so the gutter effect must run again after the swap.
+  let editorModelChanges = $state(0)
+  $effect(() => {
+    if (!editorRef) {
+      return
+    }
+    lineChanges = editorRef.createDecorationsCollection()
+    const listener = editorRef.onDidChangeModel(() => editorModelChanges++)
+    return () => {
+      listener.dispose()
+      lineChanges?.clear()
+    }
+  })
+  $effect(() => {
+    void editorModelChanges
+    if (!lineChanges || editorRef.getModel() !== currentModel) {
+      return
+    }
+    const original = file.original
+    void editCounts[filePath]
+    if (original === undefined) {
+      lineChanges.clear()
+      return
+    }
+    lineChanges.set(
+      computeLineChanges(original, currentModel.getValue()).map(({ kind, first, last }) => {
+        // A deletion marks the top of the next line, or the bottom of the last line
+        const isAtEnd = kind === 'deleted' && first > currentModel.getLineCount()
+        const line = isAtEnd ? first - 1 : first
+        return {
+          range: new MonacoImports.Range(line, 1, kind === 'deleted' ? line : last, 1),
+          options: {
+            linesDecorationsClassName: `${lineChangeClasses[kind]}${isAtEnd ? ' at-end' : ''}`
+          }
+        }
+      })
+    )
+  })
+
   let conflictWidgetRef: HTMLElement = $state(undefined!)
   const darkMode = useDarkMode()
   const theme = useSkeletonTheme()
@@ -385,7 +458,8 @@
             file.name,
             () => (currentFileName = file.name),
             file.name === currentFileName,
-            !(openFiles[getFilePath(file)]?.sync.downstreamChanged ?? false)
+            !(openFiles[getFilePath(file)]?.sync.downstreamChanged ?? false),
+            changedFileNames.includes(file.name)
           )}
         {/each}
       </div>

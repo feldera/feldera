@@ -1,5 +1,5 @@
 /**
- * The banner over the code editor while a staged program differs from the running program:
+ * The banner over the code editor while the code differs from the code that runs:
  * its text, its diff toggle and the buttons that discard or apply the changes.
  */
 import { describe, expect, it, vi } from 'vitest'
@@ -16,9 +16,10 @@ const compiled: StagedProgramBannerState = {
 }
 const compiling: StagedProgramBannerState = {
   isRestarting: false,
+  isCompiling: true,
   title: 'Code changed',
   message: 'Compiling your changes',
-  apply: { action: 'schedule', label: 'Schedule', isDisabled: true }
+  apply: { action: 'schedule', label: 'Restart', isDisabled: false }
 }
 const restarting: StagedProgramBannerState = {
   isRestarting: true,
@@ -104,13 +105,18 @@ describe('StagedProgramBanner.svelte', () => {
     })
   })
 
-  it('explains Schedule in a tooltip, also while it is disabled', async () => {
-    renderBanner({ state: compiling })
-    await expect.element(applyButton()).toHaveTextContent('Schedule')
-    await expect.element(applyButton()).toBeDisabled()
-    await expect
-      .element(await tooltipOf(applyButton()))
-      .toHaveTextContent('Schedule pipeline restart after compilation')
+  it('says that Restart waits for the compilation, also while Restart is disabled', async () => {
+    for (const isDisabled of [false, true]) {
+      const { unmount } = renderBanner({
+        state: { ...compiling, apply: { ...compiling.apply!, isDisabled } }
+      })
+      await expect.element(applyButton()).toHaveTextContent('Restart')
+      await expect.element(applyButton()).toHaveProperty('disabled', isDisabled)
+      await expect
+        .element(await tooltipOf(applyButton()))
+        .toHaveTextContent('Restarts when your changes compile')
+      unmount()
+    }
   })
 
   it('has no tooltip on Restart', async () => {
@@ -128,12 +134,24 @@ describe('StagedProgramBanner.svelte', () => {
     await expect.element(diffButton()).toBeEnabled()
   })
 
-  it('during the restart shows a spinner, disables Discard and has no apply button', async () => {
+  it('swaps the pen for a spinner while compiling, without moving the message', async () => {
+    const messageLeft = () => page.getByText('Code changed').element().getBoundingClientRect().left
+    const { unmount } = renderBanner({ state: compiled })
+    await expect.element(page.getByTestId('box-staged-program-spinner')).not.toBeInTheDocument()
+    const left = messageLeft()
+    unmount()
+    renderBanner({ state: compiling })
+    await expect.element(page.getByTestId('box-staged-program-spinner')).toBeVisible()
+    expect(messageLeft()).toBe(left)
+  })
+
+  it('during the restart shows a spinner, and has no Discard and no apply button', async () => {
     renderBanner({ state: restarting })
+    await expect.element(page.getByTestId('box-staged-program-spinner')).toBeVisible()
     await expect
       .element(page.getByTestId('box-staged-program-banner'))
       .toHaveTextContent('Restarting · Applying your changes')
-    await expect.element(discardButton()).toBeDisabled()
+    await expect.element(discardButton()).not.toBeInTheDocument()
     await expect.element(applyButton()).not.toBeInTheDocument()
   })
 })

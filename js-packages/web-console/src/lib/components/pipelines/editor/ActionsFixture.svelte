@@ -10,10 +10,14 @@
 
   let {
     pipeline: pipelineProp,
-    deleted = false
+    deleted = false,
+    unsavedChanges = false,
+    onRevertStaged
   }: {
     pipeline: { current: ExtendedPipeline }
     deleted?: boolean
+    unsavedChanges?: boolean
+    onRevertStaged?: () => void
   } = $props()
 
   const pipeline: WritablePipeline<true> = {
@@ -36,6 +40,7 @@
   {pipeline}
   {deleted}
   editConfigDisabled={deleted}
-  unsavedChanges={false}
+  {unsavedChanges}
   saveFile={async () => true}
+  {onRevertStaged}
 ></Actions>

@@ -37,11 +37,17 @@
   data-testid="box-staged-program-banner"
 >
   <div class="flex min-w-0 items-center gap-2">
-    {#if state.isRestarting}
-      <IconLoader class="h-4 flex-none animate-spin fill-current"></IconLoader>
-    {:else}
-      <span class="fd fd-pen text-[16px]"></span>
-    {/if}
+    <!-- A 16px box for both icons, so that the message does not move when they swap -->
+    <span class="flex size-4 flex-none items-center justify-center">
+      {#if state.isRestarting || state.isCompiling}
+        <IconLoader
+          class="size-4 animate-spin fill-current"
+          data-testid="box-staged-program-spinner"
+        ></IconLoader>
+      {:else}
+        <span class="fd fd-pen text-[16px]"></span>
+      {/if}
+    </span>
     <span class="truncate">
       <span class="font-medium">{state.title}</span> · {state.message}
     </span>
@@ -63,14 +69,16 @@
       ></button>
     </div>
     <Tooltip placement="top">{diffTooltip}</Tooltip>
-    <button
-      class="btn preset-outlined-surface-200-800 btn-sm"
-      disabled={!canApply || state.isRestarting}
-      onclick={onDiscard}
-      data-testid="btn-staged-program-discard"
-    >
-      Discard
-    </button>
+    {#if !state.isRestarting}
+      <button
+        class="btn preset-outlined-surface-200-800 btn-sm"
+        disabled={!canApply}
+        onclick={onDiscard}
+        data-testid="btn-staged-program-discard"
+      >
+        Discard
+      </button>
+    {/if}
     {#if state.apply}
       <!-- Attaches the tooltip to the wrapper, as for the diff button -->
       <div class="flex">
@@ -86,7 +94,7 @@
         </button>
       </div>
       {#if state.apply.action === 'schedule'}
-        <Tooltip placement="top">Schedule pipeline restart after compilation</Tooltip>
+        <Tooltip placement="top">Restarts when your changes compile</Tooltip>
       {/if}
     {/if}
   </div>

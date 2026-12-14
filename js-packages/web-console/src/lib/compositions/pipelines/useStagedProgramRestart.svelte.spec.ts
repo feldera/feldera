@@ -59,6 +59,8 @@ const listed = () => usePipelineList().pipelines?.find((p) => p.id === 'id-p')
 
 const restarts = useStagedProgramRestart()
 const entry = () => restarts.get('id-p')
+// The options of a restart that the user approved in the review
+const reviewed = { isReviewed: true }
 /** Waits for pending promises, then for the effects they cause. */
 const settle = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
@@ -88,8 +90,8 @@ describe('useStagedProgramRestart: restart', () => {
   it('kills a running pipeline, waits until it is stopped, then starts the staged program', async () => {
     mountWatcher()
     poll(pipeline('Running', staged('Success')))
-    const done = restarts.restart(pipeline('Running', staged('Success')), 2)
-    expect(entry()).toEqual({ phase: 'restarting', version: 2, isStarted: false })
+    const done = restarts.restart(pipeline('Running', staged('Success')), 2, reviewed)
+    expect(entry()).toEqual({ phase: 'restarting', version: 2, isStart: false, isStarted: false })
     await settle()
     expect(action.postPipelineAction).toHaveBeenCalledWith('p', 'kill')
 
@@ -102,8 +104,8 @@ describe('useStagedProgramRestart: restart', () => {
 
     poll(pipeline('Stopped', staged('Success')))
     await done
-    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running')
-    expect(entry()).toEqual({ phase: 'restarting', version: 2, isStarted: true })
+    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running', 'allow')
+    expect(entry()).toEqual({ phase: 'restarting', version: 2, isStart: false, isStarted: true })
     // The list shows the start before the next poll
     expect(listed()).toMatchObject({ status: 'Preparing', stagedProgramStatus: undefined })
   })
@@ -112,7 +114,7 @@ describe('useStagedProgramRestart: restart', () => {
     feldera.edition = 'Enterprise'
     mountWatcher()
     poll(pipeline('Running', staged('Success')))
-    void restarts.restart(pipeline('Running', staged('Success')), 2)
+    void restarts.restart(pipeline('Running', staged('Success')), 2, reviewed)
     await settle()
     expect(action.postPipelineAction).toHaveBeenCalledWith('p', 'stop')
   })
@@ -120,9 +122,9 @@ describe('useStagedProgramRestart: restart', () => {
   it('starts a stopped pipeline without stopping it', async () => {
     mountWatcher()
     poll(pipeline('Stopped', staged('Success')))
-    await restarts.restart(pipeline('Stopped', staged('Success')), 2)
+    await restarts.restart(pipeline('Stopped', staged('Success')), 2, reviewed)
     expect(action.postPipelineAction).not.toHaveBeenCalled()
-    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running')
+    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running', 'allow')
   })
 
   it.each([
@@ -134,17 +136,17 @@ describe('useStagedProgramRestart: restart', () => {
   ] as const)('a %s pipeline starts %s again', async (status, initial) => {
     mountWatcher()
     poll(pipeline(status, staged('Success')))
-    const done = restarts.restart(pipeline(status, staged('Success')), 2)
+    const done = restarts.restart(pipeline(status, staged('Success')), 2, reviewed)
     await settle()
     poll(pipeline('Stopped', staged('Success')))
     await done
-    expect(api.postPipelineStartStaged).toHaveBeenCalledWith('p', 2, initial)
+    expect(api.postPipelineStartStaged).toHaveBeenCalledWith('p', 2, initial, 'allow')
   })
 
   it('ends after the pipeline initializes with the staged program, not on an older poll', async () => {
     mountWatcher()
     poll(pipeline('Stopped', staged('Success')))
-    await restarts.restart(pipeline('Stopped', staged('Success')), 2)
+    await restarts.restart(pipeline('Stopped', staged('Success')), 2, reviewed)
 
     // A poll sent before the start still shows the staged program
     poll(pipeline('Stopped', staged('Success')))
@@ -161,7 +163,7 @@ describe('useStagedProgramRestart: restart', () => {
     api.postPipelineStartStaged.mockRejectedValue(new Error('StagedProgramNotReady'))
     mountWatcher()
     poll(pipeline('Stopped', staged('Success')))
-    await restarts.restart(pipeline('Stopped', staged('Success')), 2)
+    await restarts.restart(pipeline('Stopped', staged('Success')), 2, reviewed)
     expect(entry()).toBeUndefined()
     expect(toasts).toEqual(['Restarting the pipeline with the changes: StagedProgramNotReady'])
     expect(listed()?.status).toBe('Stopped')
@@ -171,7 +173,7 @@ describe('useStagedProgramRestart: restart', () => {
     action.postPipelineAction.mockRejectedValue(new Error('Unable to kill'))
     mountWatcher()
     poll(pipeline('Running', staged('Success')))
-    await restarts.restart(pipeline('Running', staged('Success')), 2)
+    await restarts.restart(pipeline('Running', staged('Success')), 2, reviewed)
     expect(entry()).toBeUndefined()
     expect(toasts).toEqual(['Restarting the pipeline with the changes: Unable to kill'])
     expect(api.postPipelineStartStaged).not.toHaveBeenCalled()
@@ -182,7 +184,7 @@ describe('useStagedProgramRestart: restart', () => {
     try {
       mountWatcher()
       poll(pipeline('Running', staged('Success')))
-      const done = restarts.restart(pipeline('Running', staged('Success')), 2)
+      const done = restarts.restart(pipeline('Running', staged('Success')), 2, reviewed)
       await vi.advanceTimersByTimeAsync(0)
       poll(pipeline('Stopping', staged('Success')))
       await vi.advanceTimersByTimeAsync(STOP_TIMEOUT_MS - 1)
@@ -203,7 +205,7 @@ describe('useStagedProgramRestart: restart', () => {
   it('does not start a pipeline that was deleted while it stopped', async () => {
     mountWatcher()
     poll(pipeline('Running', staged('Success')))
-    const done = restarts.restart(pipeline('Running', staged('Success')), 2)
+    const done = restarts.restart(pipeline('Running', staged('Success')), 2, reviewed)
     await settle()
     poll()
     await done
@@ -217,10 +219,15 @@ describe('useStagedProgramRestart: scheduled restart', () => {
   it('waits while the staged program compiles, then restarts', async () => {
     mountWatcher()
     poll(pipeline('Running', staged('Pending')))
-    restarts.schedule(pipeline('Running'), 2)
+    restarts.schedule(pipeline('Running'), 2, reviewed)
     for (const status of ['Pending', 'CompilingSql', 'SqlCompiled', 'CompilingRust'] as const) {
       poll(pipeline('Running', staged(status)))
-      expect(entry(), status).toEqual({ phase: 'scheduled', version: 2 })
+      expect(entry(), status).toEqual({
+        phase: 'scheduled',
+        version: 2,
+        isStart: false,
+        options: reviewed
+      })
     }
     expect(action.postPipelineAction).not.toHaveBeenCalled()
 
@@ -230,23 +237,39 @@ describe('useStagedProgramRestart: scheduled restart', () => {
     expect(action.postPipelineAction).toHaveBeenCalledExactlyOnceWith('p', 'kill')
     poll(pipeline('Stopped', staged('Success')))
     await settle()
-    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running')
+    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running', 'allow')
   })
 
   it('starts a stopped pipeline when the staged program compiles', async () => {
     mountWatcher()
     poll(pipeline('Stopped', staged('CompilingRust')))
-    restarts.schedule(pipeline('Stopped'), 2)
+    restarts.schedule(pipeline('Stopped'), 2, reviewed)
     poll(pipeline('Stopped', staged('Success')))
     await settle()
     expect(action.postPipelineAction).not.toHaveBeenCalled()
-    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running')
+    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running', 'allow')
+  })
+
+  it('a start from the toolbar keeps its initial state and waits for the approval', async () => {
+    mountWatcher()
+    poll(pipeline('Stopped', staged('CompilingRust')))
+    restarts.schedule(pipeline('Stopped'), 2, { initial: 'paused', isReviewed: false })
+    expect(entry()).toMatchObject({ phase: 'scheduled', isStart: true })
+    poll(pipeline('Stopped', staged('Success')))
+    expect(entry()).toMatchObject({ phase: 'restarting', isStart: true })
+    await settle()
+    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith(
+      'p',
+      2,
+      'paused',
+      'await_approval'
+    )
   })
 
   it.each(['SqlError', 'RustError', 'SystemError'] as const)('is cancelled by a %s', (status) => {
     mountWatcher()
     poll(pipeline('Running', staged('CompilingSql')))
-    restarts.schedule(pipeline('Running'), 2)
+    restarts.schedule(pipeline('Running'), 2, reviewed)
     poll(pipeline('Running', staged(status)))
     expect(entry()).toBeUndefined()
     expect(action.postPipelineAction).not.toHaveBeenCalled()
@@ -255,7 +278,7 @@ describe('useStagedProgramRestart: scheduled restart', () => {
   it('is cancelled by a new edit, even one that compiles', () => {
     mountWatcher()
     poll(pipeline('Running', staged('CompilingSql')))
-    restarts.schedule(pipeline('Running'), 2)
+    restarts.schedule(pipeline('Running'), 2, reviewed)
     poll(pipeline('Running', staged('Success', 3)))
     expect(entry()).toBeUndefined()
     expect(action.postPipelineAction).not.toHaveBeenCalled()
@@ -264,12 +287,12 @@ describe('useStagedProgramRestart: scheduled restart', () => {
   it('is cancelled by a discard and by the deletion of the pipeline', () => {
     mountWatcher()
     poll(pipeline('Running', staged('CompilingSql')))
-    restarts.schedule(pipeline('Running'), 2)
+    restarts.schedule(pipeline('Running'), 2, reviewed)
     poll(pipeline('Running'))
     expect(entry()).toBeUndefined()
 
     poll(pipeline('Running', staged('CompilingSql')))
-    restarts.schedule(pipeline('Running'), 2)
+    restarts.schedule(pipeline('Running'), 2, reviewed)
     poll()
     expect(entry()).toBeUndefined()
   })
@@ -277,7 +300,7 @@ describe('useStagedProgramRestart: scheduled restart', () => {
   it('is cancelled by the user', () => {
     mountWatcher()
     poll(pipeline('Running', staged('CompilingSql')))
-    restarts.schedule(pipeline('Running'), 2)
+    restarts.schedule(pipeline('Running'), 2, reviewed)
     restarts.cancel('id-p')
     poll(pipeline('Running', staged('Success')))
     expect(entry()).toBeUndefined()

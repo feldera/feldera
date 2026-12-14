@@ -1,6 +1,7 @@
 /**
  * The review of the changes before a restart with a staged program: the line that says which
- * Feldera versions compiled the running and the new program.
+ * Feldera versions compiled the running and the new program, the warning that the restart loses
+ * the state, and the lists of changes.
  */
 import { describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
@@ -13,6 +14,7 @@ vi.mock('$app/state', () => ({
 
 // Imported AFTER vi.mock so the mock takes effect.
 import ReviewPipelineChangesDialog from './ReviewPipelineChangesDialog.svelte'
+import ReviewDrawerFixture from './ReviewDrawerFixture.svelte'
 
 const noChanges = { added: [], removed: [], modified: [] }
 const changes: PipelineDiff = {
@@ -23,14 +25,24 @@ const changes: PipelineDiff = {
   error: undefined
 }
 
-const renderReview = (versionChange?: { from: string; to: string }) =>
+const renderReview = (
+  versionChange?: { from: string; to: string },
+  props: Partial<Parameters<typeof ReviewPipelineChangesDialog>[1]> = {}
+) =>
   render(ReviewPipelineChangesDialog, {
     changes,
     onCancel: () => {},
     onApprove: async () => {},
     description: 'The pipeline restarts with your changes.',
-    versionChange
+    versionChange,
+    ...props
   })
+
+const changedTablesAndViews: PipelineDiff = {
+  ...changes,
+  tables: { added: ['t2'], removed: [], modified: ['t1'] },
+  views: { added: ['v2', 'v3'], removed: [], modified: ['v1'] }
+}
 
 const toggle = () => page.getByTestId('btn-review-version-change')
 
@@ -70,5 +82,80 @@ describe('ReviewPipelineChangesDialog.svelte', () => {
     await expect.element(page.getByText('The pipeline restarts with your changes.')).toBeVisible()
     await expect.element(page.getByText(/Version change/)).not.toBeInTheDocument()
     await expect.element(toggle()).not.toBeInTheDocument()
+  })
+
+  it('puts the state loss first, and lists what changed', async () => {
+    const { container } = renderReview(undefined, {
+      changes: changedTablesAndViews,
+      isStateLost: true
+    })
+    const stateLost = page.getByTestId('box-review-state-lost')
+    await expect.element(stateLost).toHaveTextContent('The pipeline loses its state')
+    await expect
+      .element(stateLost)
+      .toHaveTextContent('All tables restart empty, and all views recompute.')
+    // The warning comes before the description and the lists
+    const text = container.textContent!
+    expect(text.indexOf('loses its state')).toBeLessThan(text.indexOf('restarts with your changes'))
+    await expect.element(page.getByText('2 changed tables')).toBeVisible()
+    await expect.element(page.getByText('3 changed views')).toBeVisible()
+    await expect.element(page.getByText(/to reinitialize|to recompute/)).not.toBeInTheDocument()
+    await expect.element(page.getByText(/will restart empty/)).not.toBeInTheDocument()
+  })
+
+  it('without a state loss, lists what restarts, in sentence case', async () => {
+    renderReview(undefined, { changes: changedTablesAndViews })
+    await expect.element(page.getByText('Review pipeline changes')).toBeVisible()
+    await expect.element(page.getByTestId('box-review-state-lost')).not.toBeInTheDocument()
+    await expect.element(page.getByText('2 tables to reinitialize')).toBeVisible()
+    await expect.element(page.getByText('3 views to recompute')).toBeVisible()
+    await expect.element(page.getByText(/These tables will restart empty/)).toBeVisible()
+    await expect
+      .element(page.getByTestId('btn-review-approve'))
+      .toHaveTextContent('Approve and continue')
+  })
+
+  it.each([
+    [true, 'One changed table', 'One changed view'],
+    [false, 'One table to reinitialize', 'One view to recompute']
+  ])(
+    'with isStateLost %s, names one table "%s" and one view "%s"',
+    async (isStateLost, table, view) => {
+      renderReview(undefined, {
+        changes: {
+          ...changes,
+          tables: { ...noChanges, added: ['t'] },
+          views: { ...noChanges, added: ['v'] }
+        },
+        isStateLost
+      })
+      await expect.element(page.getByText(table)).toBeVisible()
+      await expect.element(page.getByText(view)).toBeVisible()
+    }
+  )
+
+  it('shows the error in sentence case', async () => {
+    renderReview(undefined, { changes: { ...changes, error: 'Fix the SQL errors' } })
+    await expect.element(page.getByText('Error computing changes')).toBeVisible()
+    await expect.element(page.getByText('Fix the SQL errors')).toBeVisible()
+  })
+
+  it('disables the approval on request', async () => {
+    const onApprove = vi.fn(async () => {})
+    renderReview(undefined, { isApproveDisabled: true, onApprove, approveLabel: 'Restart' })
+    await expect.element(page.getByTestId('btn-review-approve')).toBeDisabled()
+    await expect.element(page.getByTestId('btn-review-approve')).toHaveTextContent('Restart')
+    expect(onApprove).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['w-[26rem]', 1],
+    ['w-[60rem]', 2]
+  ])('in a %s drawer, lays the lists of a group in %s columns', async (width, columns) => {
+    render(ReviewDrawerFixture, { width, changes: changedTablesAndViews })
+    const grid = page.getByText('t1').element().closest('.grid')!
+    await expect
+      .poll(() => getComputedStyle(grid).gridTemplateColumns.split(' ').length)
+      .toBe(columns)
   })
 })

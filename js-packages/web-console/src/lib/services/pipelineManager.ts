@@ -548,13 +548,13 @@ export const postPipelineStartStaged = async (
   pipeline_name: string,
   staged_program_version: number,
   initial: 'running' | 'paused' | 'standby',
+  bootstrap_policy: 'allow' | 'await_approval',
   options?: FetchOptions
 ) => {
   return mapResponse(
     postPipelineStart({
       path: { pipeline_name },
-      // The user approved the changes in the review before the restart
-      query: { initial, bootstrap_policy: 'allow', staged_program_version },
+      query: { initial, bootstrap_policy, staged_program_version },
       ...options
     }),
     (v) => v
