@@ -46,11 +46,12 @@ async fn ws_close(ws_session: WsSession, code: CloseCode) {
         .await;
 }
 
+/// Runs the query and sends its result. Returns whether the query ran without an error.
 async fn adhoc_query_handler(
     df: DataFrame,
     mut ws_session: WsSession,
     args: AdhocQueryArgs,
-) -> Result<(), Closed> {
+) -> Result<bool, Closed> {
     // Set up execution before encoding. Planning and execute-time-setup
     // errors (e.g. selecting from a non-materialized source) surface here;
     // report them on the websocket and close, matching the per-format error
@@ -62,7 +63,7 @@ async fn adhoc_query_handler(
                 .text(serde_json::to_string(&e).unwrap_or_else(|_| e.to_string()))
                 .await?;
             ws_close(ws_session, CloseCode::Error).await;
-            return Ok(());
+            return Ok(false);
         }
     };
 
@@ -77,7 +78,7 @@ async fn adhoc_query_handler(
                     Err(e) => {
                         ws_session.text(format!("ERROR: {}", e)).await?;
                         ws_close(ws_session, CloseCode::Error).await;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
@@ -94,7 +95,7 @@ async fn adhoc_query_handler(
                             .text(serde_json::to_string(&json_err).unwrap())
                             .await?;
                         ws_close(ws_session, CloseCode::Error).await;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
@@ -117,7 +118,7 @@ async fn adhoc_query_handler(
                             )
                             .await?;
                         ws_close(ws_session, CloseCode::Error).await;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
@@ -138,7 +139,7 @@ async fn adhoc_query_handler(
                             )
                             .await?;
                         ws_close(ws_session, CloseCode::Error).await;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
@@ -154,12 +155,13 @@ async fn adhoc_query_handler(
                         .text(serde_json::to_string(&e).unwrap_or(e.to_string()))
                         .await?;
                     ws_close(ws_session, CloseCode::Error).await;
+                    return Ok(false);
                 }
             }
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// Reads client messages while a query runs, and answers pings. Returns when the
@@ -220,10 +222,10 @@ pub async fn adhoc_websocket(
                                         result = adhoc_query_handler(df, ws_session.clone(), args) => result,
                                         () = wait_for_client_close(&mut stream, ws_session.clone()) => Err(Closed),
                                     };
-                                    let outcome = if result.is_ok() {
-                                        "completed"
-                                    } else {
-                                        "stopped, the client closed the connection"
+                                    let outcome = match result {
+                                        Ok(true) => "completed",
+                                        Ok(false) => "failed",
+                                        Err(Closed) => "stopped, the client closed the connection",
                                     };
                                     info!(
                                         "ad-hoc query {outcome} after {:.3}s",
@@ -235,6 +237,10 @@ pub async fn adhoc_websocket(
                                     return;
                                 }
                                 Err(e) => {
+                                    info!(
+                                        "ad-hoc query failed after {:.3}s",
+                                        start.elapsed().as_secs_f64()
+                                    );
                                     let _r = ws_session
                                         .text(serde_json::to_string(&e).unwrap_or(e.to_string()))
                                         .await;
