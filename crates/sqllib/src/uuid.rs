@@ -111,6 +111,11 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for Uuid {
                 })
             }
 
+            // Gives a clear error when `deserialize_any` finds a NULL.
+            fn visit_none<E: de::Error>(self) -> Result<Uuid, E> {
+                Err(E::custom("required UUID value is null"))
+            }
+
             fn visit_seq<A>(self, mut seq: A) -> Result<Uuid, A::Error>
             where
                 A: de::SeqAccess<'vi>,
@@ -141,7 +146,8 @@ impl<'de, AUX> DeserializeWithContext<'de, SqlSerdeConfig, AUX> for Uuid {
 
         match config.uuid_format {
             UuidFormat::String => deserializer.deserialize_str(UuidVisitor),
-            UuidFormat::Binary => deserializer.deserialize_bytes(UuidVisitor),
+            // The column type selects the visitor: text to `visit_str`, bytes to `visit_bytes`.
+            UuidFormat::Binary => deserializer.deserialize_any(UuidVisitor),
         }
     }
 }
