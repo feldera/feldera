@@ -766,12 +766,7 @@ impl RuntimeInner {
         }
     }
 
-    #[cfg(test)]
-    fn new(config: CircuitConfig) -> Result<Self, DbspError> {
-        Self::with_resources(config, None, None)
-    }
-
-    fn with_resources(
+    fn new(
         config: CircuitConfig,
         pool: Option<(Runtime, usize)>,
         cache_mib: Option<usize>,
@@ -1228,9 +1223,7 @@ impl Runtime {
         let workers = config.layout.local_workers();
         let num_merger_threads = config.num_merger_threads();
 
-        let runtime = Self(Arc::new(RuntimeInner::with_resources(
-            config, None, cache_mib,
-        )?));
+        let runtime = Self(Arc::new(RuntimeInner::new(config, None, cache_mib)?));
 
         // Install custom panic hook.
         let previous_hook = previous_panic_hook();
@@ -1401,7 +1394,7 @@ impl Runtime {
         if config.step_size == StepSize::FullSteps {
             config.dev_tweaks.splitter_chunk_size_records = Some(u64::MAX);
         }
-        Ok(Self(Arc::new(RuntimeInner::with_resources(
+        Ok(Self(Arc::new(RuntimeInner::new(
             config,
             Some((parent, worker)),
             None,
@@ -3056,9 +3049,13 @@ pub(crate) mod tests {
         assert!(path.exists(), "persistent storage is not cleaned up");
     }
 
+    fn runtime_inner(config: CircuitConfig) -> RuntimeInner {
+        RuntimeInner::new(config, None, None).unwrap()
+    }
+
     #[test]
     fn s3_fifo_is_the_default_buffer_cache_strategy() {
-        let inner = RuntimeInner::new(CircuitConfig::with_workers(1)).unwrap();
+        let inner = runtime_inner(CircuitConfig::with_workers(1));
         assert_eq!(
             inner.buffer_caches[0][ThreadType::Foreground].strategy(),
             BufferCacheStrategy::S3Fifo
@@ -3067,7 +3064,7 @@ pub(crate) mod tests {
 
     #[test]
     fn default_s3_fifo_cache_shares_backend_per_worker_pair() {
-        let inner = RuntimeInner::new(CircuitConfig::with_workers(2)).unwrap();
+        let inner = runtime_inner(CircuitConfig::with_workers(2));
         assert!(
             inner.buffer_caches[0][ThreadType::Foreground]
                 .shares_backend_with(&inner.buffer_caches[0][ThreadType::Background])
@@ -3084,10 +3081,9 @@ pub(crate) mod tests {
 
     #[test]
     fn lru_can_still_be_selected_explicitly() {
-        let inner = RuntimeInner::new(
+        let inner = runtime_inner(
             CircuitConfig::with_workers(1).with_buffer_cache_strategy(BufferCacheStrategy::Lru),
-        )
-        .unwrap();
+        );
         assert_eq!(
             inner.buffer_caches[0][ThreadType::Foreground].strategy(),
             BufferCacheStrategy::Lru
@@ -3110,14 +3106,11 @@ pub(crate) mod tests {
             StorageOptions::default(),
         )
         .unwrap();
-        let runtime = Runtime(Arc::new(
-            RuntimeInner::new(
-                CircuitConfig::with_workers(workers)
-                    .with_storage(Some(storage))
-                    .with_buffer_cache_strategy(BufferCacheStrategy::Lru),
-            )
-            .unwrap(),
-        ));
+        let runtime = Runtime(Arc::new(runtime_inner(
+            CircuitConfig::with_workers(workers)
+                .with_storage(Some(storage))
+                .with_buffer_cache_strategy(BufferCacheStrategy::Lru),
+        )));
 
         assert_eq!(
             runtime.cache_occupancy(),
@@ -3130,7 +3123,7 @@ pub(crate) mod tests {
         let config = CircuitConfig::with_workers(2).with_buffer_cache_allocation_strategy(
             BufferCacheAllocationStrategy::SharedPerWorkerPair,
         );
-        let inner = RuntimeInner::new(config).unwrap();
+        let inner = runtime_inner(config);
         assert!(
             inner.buffer_caches[0][ThreadType::Foreground]
                 .shares_backend_with(&inner.buffer_caches[0][ThreadType::Background])
@@ -3143,7 +3136,7 @@ pub(crate) mod tests {
 
     #[test]
     fn fbuf_slabs_are_shared_per_worker_pair() {
-        let inner = RuntimeInner::new(CircuitConfig::with_workers(2)).unwrap();
+        let inner = runtime_inner(CircuitConfig::with_workers(2));
         assert!(Arc::ptr_eq(
             &inner.fbuf_slab_allocators[0][ThreadType::Foreground],
             &inner.fbuf_slab_allocators[0][ThreadType::Background],
@@ -3161,8 +3154,7 @@ pub(crate) mod tests {
     #[test]
     fn fbuf_slabs_honor_bytes_per_class_dev_tweak() {
         let inner =
-            RuntimeInner::new(CircuitConfig::with_workers(1).with_fbuf_slab_bytes_per_class(4096))
-                .unwrap();
+            runtime_inner(CircuitConfig::with_workers(1).with_fbuf_slab_bytes_per_class(4096));
         let allocator = inner.fbuf_slab_allocators[0][ThreadType::Foreground].clone();
         let previous = set_thread_slab_pool(Some(allocator.clone()));
 
@@ -3180,7 +3172,7 @@ pub(crate) mod tests {
     fn sieve_can_share_one_global_cache_when_requested() {
         let config = CircuitConfig::with_workers(2)
             .with_buffer_cache_allocation_strategy(BufferCacheAllocationStrategy::Global);
-        let inner = RuntimeInner::new(config).unwrap();
+        let inner = runtime_inner(config);
         let global = inner.buffer_caches[0][ThreadType::Foreground].clone();
         assert!(global.shares_backend_with(&inner.buffer_caches[0][ThreadType::Background]));
         assert!(global.shares_backend_with(&inner.buffer_caches[1][ThreadType::Foreground]));
@@ -3194,7 +3186,7 @@ pub(crate) mod tests {
             .with_buffer_cache_allocation_strategy(
                 BufferCacheAllocationStrategy::SharedPerWorkerPair,
             );
-        let inner = RuntimeInner::new(config).unwrap();
+        let inner = runtime_inner(config);
         assert!(
             !inner.buffer_caches[0][ThreadType::Foreground]
                 .shares_backend_with(&inner.buffer_caches[0][ThreadType::Background])
@@ -3219,16 +3211,13 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let runtime = Runtime(Arc::new(
-            RuntimeInner::new(
-                CircuitConfig::with_workers(1)
-                    .with_storage(Some(storage))
-                    .with_buffer_cache_allocation_strategy(
-                        BufferCacheAllocationStrategy::SharedPerWorkerPair,
-                    ),
-            )
-            .unwrap(),
-        ));
+        let runtime = Runtime(Arc::new(runtime_inner(
+            CircuitConfig::with_workers(1)
+                .with_storage(Some(storage))
+                .with_buffer_cache_allocation_strategy(
+                    BufferCacheAllocationStrategy::SharedPerWorkerPair,
+                ),
+        )));
 
         runtime.get_buffer_cache(0, ThreadType::Foreground).insert(
             FileId::new(),
@@ -3253,14 +3242,11 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let runtime = Runtime(Arc::new(
-            RuntimeInner::new(
-                CircuitConfig::with_workers(2)
-                    .with_storage(Some(storage))
-                    .with_buffer_cache_allocation_strategy(BufferCacheAllocationStrategy::Global),
-            )
-            .unwrap(),
-        ));
+        let runtime = Runtime(Arc::new(runtime_inner(
+            CircuitConfig::with_workers(2)
+                .with_storage(Some(storage))
+                .with_buffer_cache_allocation_strategy(BufferCacheAllocationStrategy::Global),
+        )));
 
         runtime.get_buffer_cache(1, ThreadType::Background).insert(
             FileId::new(),
@@ -3282,9 +3268,9 @@ pub(crate) mod tests {
             StorageOptions::default(),
         )
         .unwrap();
-        let runtime = Runtime(Arc::new(
-            RuntimeInner::new(CircuitConfig::with_workers(1).with_storage(Some(storage))).unwrap(),
-        ));
+        let runtime = Runtime(Arc::new(runtime_inner(
+            CircuitConfig::with_workers(1).with_storage(Some(storage)),
+        )));
 
         let previous = set_thread_slab_pool(Some(
             runtime.get_fbuf_slab_allocator(0, ThreadType::Foreground),
