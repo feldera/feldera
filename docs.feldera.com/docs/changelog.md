@@ -10,6 +10,8 @@ Source edition can be found on github.
 
 ## Unreleased
 
+## v0.397.0
+
 - Incompatible change (`VARIANT`, Rust UDFs): the setting
   `FELDERA_FLAT_VARIANT` and the enum `feldera_sqllib::Variant` are removed.
   `VARIANT` values always use `feldera_sqllib::SqlVariant`, which is the
