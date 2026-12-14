@@ -8,16 +8,28 @@ import { useToast } from '#lib/compositions/useToastNotification.ts'
 import type { PipelineStatus, PipelineThumb } from '#lib/services/pipelineManager.ts'
 import { usePipelineList, useUpdatePipelineList } from './usePipelineList.svelte'
 
+export type StagedProgramStartOptions = {
+  /** The state to start in. By default, the state that the pipeline has before the restart. */
+  initial?: 'running' | 'paused' | 'standby'
+  /**
+   * Whether the user approved the changes in the review, so that the start allows the bootstrap.
+   * Otherwise the pipeline waits until the user approves the changes, as on a normal start.
+   */
+  isReviewed: boolean
+}
+
 /**
  * A restart with the staged program that this browser asked for. The manager does not know
- * about it, so it is lost on a page reload.
+ * about it, so it is lost on a page reload. `isStart` is set if the pipeline was stopped when
+ * the user asked, so that the restart is only a start.
  * - `scheduled`: restart when the staged program with `version` compiles.
  * - `restarting`: the pipeline stops, then starts with the staged program. `isStarted` is set
  *   after the start request, and the entry stays until the pipeline leaves `Initializing`.
  */
-export type StagedProgramRestart =
-  | { phase: 'scheduled'; version: number }
-  | { phase: 'restarting'; version: number; isStarted: boolean }
+export type StagedProgramRestart = { version: number; isStart: boolean } & (
+  | { phase: 'scheduled'; options: StagedProgramStartOptions }
+  | { phase: 'restarting'; isStarted: boolean }
+)
 
 type RestartedPipeline = Pick<PipelineThumb, 'id' | 'name' | 'status'>
 
@@ -26,7 +38,11 @@ const restarts: Record<string, StagedProgramRestart> = $state({})
 
 // Set by `useStagedProgramRestartWatcher`, so that a restart continues after the user leaves the
 // page that started it.
-let restartPipeline: (pipeline: RestartedPipeline, version: number) => Promise<void> = undefined!
+let restartPipeline: (
+  pipeline: RestartedPipeline,
+  version: number,
+  options: StagedProgramStartOptions
+) => Promise<void> = undefined!
 
 const startingStatuses: PipelineStatus[] = ['Preparing', 'Provisioning', 'Initializing']
 
@@ -48,12 +64,17 @@ export const useStagedProgramRestart = () => {
       return restarts[pipelineId]
     },
     /** Stops the pipeline, then starts it with the staged program `version`. */
-    restart(pipeline: RestartedPipeline, version: number) {
-      return restartPipeline(pipeline, version)
+    restart(pipeline: RestartedPipeline, version: number, options: StagedProgramStartOptions) {
+      return restartPipeline(pipeline, version, options)
     },
     /** Restart when the staged program `version` compiles. */
-    schedule(pipeline: RestartedPipeline, version: number) {
-      restarts[pipeline.id] = { phase: 'scheduled', version }
+    schedule(pipeline: RestartedPipeline, version: number, options: StagedProgramStartOptions) {
+      restarts[pipeline.id] = {
+        phase: 'scheduled',
+        version,
+        isStart: pipeline.status === 'Stopped',
+        options
+      }
     },
     cancel(pipelineId: string) {
       delete restarts[pipelineId]
@@ -98,10 +119,12 @@ export const useStagedProgramRestartWatcher = () => {
         throw new Error(`The pipeline did not stop in ${STOP_TIMEOUT_MS / 60_000} minutes`)
       })
 
-  restartPipeline = async (pipeline, version) => {
+  restartPipeline = async (pipeline, version, options) => {
     const { id, name } = pipeline
-    const initial = initialStateAfterRestart(pipeline.status)
-    restarts[id] = { phase: 'restarting', version, isStarted: false }
+    const initial = options.initial ?? initialStateAfterRestart(pipeline.status)
+    // A scheduled restart keeps the `isStart` that `schedule` set when the user asked
+    const isStart = restarts[id]?.isStart ?? pipeline.status === 'Stopped'
+    restarts[id] = { phase: 'restarting', version, isStart, isStarted: false }
     try {
       if (pipeline.status !== 'Stopped') {
         // Only the enterprise edition can stop with a checkpoint
@@ -111,7 +134,12 @@ export const useStagedProgramRestartWatcher = () => {
         }
       }
       discardPendingListRefresh()
-      await api.postPipelineStartStaged(name, version, initial)
+      await api.postPipelineStartStaged(
+        name,
+        version,
+        initial,
+        options.isReviewed ? 'allow' : 'await_approval'
+      )
     } catch (e) {
       delete restarts[id]
       if (e instanceof Error) {
@@ -121,7 +149,7 @@ export const useStagedProgramRestartWatcher = () => {
     }
     discardPendingListRefresh()
     updatePipeline(name, (p) => ({ ...p, status: 'Preparing', stagedProgramStatus: undefined }))
-    restarts[id] = { phase: 'restarting', version, isStarted: true }
+    restarts[id] = { phase: 'restarting', version, isStart, isStarted: true }
   }
 
   $effect(() => {
@@ -149,7 +177,7 @@ export const useStagedProgramRestartWatcher = () => {
           continue
         }
         match(staged.status)
-          .with('Success', () => void restartPipeline(pipeline, entry.version))
+          .with('Success', () => void restartPipeline(pipeline, entry.version, entry.options))
           .with('SqlError', 'RustError', 'SystemError', () => delete restarts[id])
           .otherwise(() => {})
       }

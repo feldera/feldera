@@ -325,14 +325,17 @@ describe('staged program', () => {
     })
   })
 
-  it('starts with the staged program version, and allows the bootstrap the user approved', async () => {
-    vi.mocked(sdkManager.postPipelineStart).mockResolvedValue(undefined as never)
-    await postPipelineStartStaged('p', 3, 'paused')
-    expect(sdkManager.postPipelineStart).toHaveBeenCalledWith({
-      path: { pipeline_name: 'p' },
-      query: { initial: 'paused', bootstrap_policy: 'allow', staged_program_version: 3 }
-    })
-  })
+  it.each(['allow', 'await_approval'] as const)(
+    'starts with the staged program version and the bootstrap policy %s',
+    async (bootstrap_policy) => {
+      vi.mocked(sdkManager.postPipelineStart).mockResolvedValue(undefined as never)
+      await postPipelineStartStaged('p', 3, 'paused', bootstrap_policy)
+      expect(sdkManager.postPipelineStart).toHaveBeenCalledWith({
+        path: { pipeline_name: 'p' },
+        query: { initial: 'paused', bootstrap_policy, staged_program_version: 3 }
+      })
+    }
+  )
 
   it('reads the diff of the staged program', async () => {
     vi.mocked(sdkManager.getStagedProgramDiff).mockResolvedValue({

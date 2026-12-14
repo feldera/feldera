@@ -1,5 +1,6 @@
 <script lang="ts">
   import { slide } from 'svelte/transition'
+  import { editorBannerSlide } from '#lib/components/pipelines/editor/editorBanner.ts'
   import type { Snippet } from '#lib/types/svelte.ts'
 
   const {
@@ -42,7 +43,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="focus-banner"
-    transition:slide
+    transition:slide={editorBannerSlide}
     onmousedown={() => {
       isInteracting = true
     }}

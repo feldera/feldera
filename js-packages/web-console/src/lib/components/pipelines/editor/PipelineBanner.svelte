@@ -2,6 +2,7 @@
   import { ClipboardCopyButton } from 'common-ui'
   import { errorBorderClass, errorTextClass } from 'common-ui/statusTone'
   import { slide } from 'svelte/transition'
+  import { editorBannerSlide } from '#lib/components/pipelines/editor/editorBanner.ts'
 
   const {
     header,
@@ -51,7 +52,7 @@
 </script>
 
 <div
-  transition:slide
+  transition:slide={editorBannerSlide}
   class="flex flex-nowrap gap-2 rounded-md border {style === 'info'
     ? 'border-surface-500'
     : style === 'warning'

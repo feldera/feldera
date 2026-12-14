@@ -268,7 +268,7 @@
     <NavigationExtras inline></NavigationExtras>
   </OverlayDrawer>
   <OverlayDrawer
-    width="w-[100vw] md:w-[50vw] max-w-3xl"
+    width={contextDrawer.width ?? 'w-[100vw] md:w-[50vw] max-w-3xl'}
     side="right"
     bind:open={() => !!contextDrawer.content, () => (contextDrawer.content = null)}
     modal={false}

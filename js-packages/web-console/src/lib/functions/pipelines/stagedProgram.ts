@@ -3,7 +3,8 @@ import type { StagedProgramRestart } from '#lib/compositions/pipelines/useStaged
 import type { PipelineStatus, StagedProgramStatus } from '#lib/services/pipelineManager.ts'
 
 /**
- * What the button that applies the staged program does:
+ * What the main button of the banner does. Its label is "Restart" in every state but a
+ * scheduled restart, so that the button does not change its label while the code compiles.
  * - `restart`: review the changes, then restart now. The staged program is compiled.
  * - `schedule`: review the changes, then restart when the staged program compiles.
  * - `unschedule`: cancel a scheduled restart.
@@ -24,85 +25,104 @@ export const stagedDiffSubject = (files: { name: string; original?: string }[]) 
     : ('code' as const)
 
 /**
- * The description at the top of the review of the staged changes.
- * The open-source edition stops a running pipeline with `kill`, without a checkpoint, so the
- * review warns that the restart loses the state. A stopped pipeline has no state to lose.
+ * Whether the SQL of the staged program compiled, so that the manager can compute the changes
+ * for the review. `undefined` means that the edit is not staged yet, and it compiles after the
+ * save.
  */
-export const stagedReviewDescription = ({
-  action,
-  isStopped,
-  isEnterprise
-}: {
-  action: 'restart' | 'schedule'
-  isStopped: boolean
-  isEnterprise: boolean
-}) => {
-  const when = action === 'schedule' ? ' when they compile' : ''
-  const stateLoss =
-    isStopped || isEnterprise
-      ? ''
-      : ' The restart stops the pipeline without a checkpoint, so the pipeline loses its state.'
-  return `The pipeline ${isStopped ? 'starts' : 'restarts'} with your changes${when}.${stateLoss} Review how they change the pipeline.`
-}
+export const stagedReviewSqlStatus = (status: StagedProgramStatus['status'] | undefined) =>
+  match(status)
+    .with(undefined, 'Pending', 'CompilingSql', () => 'compiling' as const)
+    .with('SqlError', () => 'error' as const)
+    .with(
+      'SqlCompiled',
+      'CompilingRust',
+      'Success',
+      'RustError',
+      'SystemError',
+      () => 'compiled' as const
+    )
+    .exhaustive()
+
+/** The description at the top of the review of the staged changes. */
+export const stagedReviewDescription = (action: 'restart' | 'schedule') =>
+  `The pipeline restarts with your changes${action === 'schedule' ? ' when they compile' : ''}.`
 
 export type StagedProgramBannerState = {
   isRestarting: boolean
+  /** Whether the changes compile, so that the banner shows a spinner */
+  isCompiling?: boolean
   title: string
   message: string
   apply?: StagedProgramApply
 }
 
 /**
- * The banner over the code editor while the staged program differs from the active program.
- * `undefined` if no banner shows. The manager discards a staged program that is equal to the
- * active program, so a staged program always differs.
+ * The banner over the code editor while the code differs from the code that runs. `undefined`
+ * if no banner shows. A stopped pipeline shows no banner, because nothing runs, and the toolbar
+ * starts the pipeline with the staged program.
+ * @param isEdited Whether the editor holds code that differs from the code that runs. The editor
+ *   knows of an edit before the manager stages it, so the banner shows at the first keystroke.
+ *   The manager discards a staged program that is equal to the active program, so a staged
+ *   program always differs.
+ * @param isAutoSave Whether the editor saves an edit on its own, which stages it.
  */
-export const stagedProgramBannerState = (
-  status: PipelineStatus,
-  staged: StagedProgramStatus | undefined,
+export const stagedProgramBannerState = ({
+  status,
+  staged,
+  restart,
+  isEdited,
+  isAutoSave
+}: {
+  status: PipelineStatus
+  staged: StagedProgramStatus | undefined
   restart: StagedProgramRestart | undefined
-): StagedProgramBannerState | undefined => {
+  isEdited: boolean
+  isAutoSave: boolean
+}): StagedProgramBannerState | undefined => {
+  // The toolbar shows the progress of a start
   if (restart?.phase === 'restarting') {
-    return { isRestarting: true, title: 'Restarting', message: 'Applying your changes' }
+    return restart.isStart
+      ? undefined
+      : { isRestarting: true, title: 'Restarting', message: 'Applying your changes' }
   }
-  if (!staged) {
+  if (status === 'Stopped' || (!staged && !isEdited)) {
     return undefined
   }
-  const isStopped = status === 'Stopped'
   const changed = { isRestarting: false, title: 'Code changed' }
   if (restart?.phase === 'scheduled') {
     return {
       ...changed,
-      message: `${isStopped ? 'Starts' : 'Restarts'} when your changes compile`,
-      apply: { action: 'unschedule', label: 'Unschedule', isDisabled: false }
+      message: 'Restarts when your changes compile',
+      apply: { action: 'unschedule', label: 'Cancel', isDisabled: false }
     }
   }
-  const schedule = (isDisabled: boolean) =>
-    ({ action: 'schedule', label: 'Schedule', isDisabled }) as const
-  return (
-    match(staged.status)
-      .returnType<StagedProgramBannerState>()
-      .with('Success', () => ({
-        ...changed,
-        message: `${isStopped ? 'Start' : 'Restart'} to apply your changes`,
-        apply: { action: 'restart', label: isStopped ? 'Start' : 'Restart', isDisabled: false }
-      }))
-      .with('SqlError', 'RustError', 'SystemError', () => ({
-        ...changed,
-        message: 'Fix the errors to apply your changes',
-        apply: schedule(true)
-      }))
-      // The SQL compiled, so the review can show the changes
-      .with('SqlCompiled', 'CompilingRust', () => ({
-        ...changed,
-        message: 'Compiling your changes',
-        apply: schedule(false)
-      }))
-      .with('Pending', 'CompilingSql', () => ({
-        ...changed,
-        message: 'Compiling your changes',
-        apply: schedule(true)
-      }))
-      .exhaustive()
-  )
+  const compiling = {
+    ...changed,
+    isCompiling: true,
+    message: 'Compiling your changes',
+    apply: { action: 'schedule', label: 'Restart', isDisabled: false }
+  } as const
+  if (!staged) {
+    // The edit is not staged yet, so there is no version to schedule
+    return {
+      ...compiling,
+      isCompiling: isAutoSave,
+      message: isAutoSave ? compiling.message : 'Save to compile your changes',
+      apply: { ...compiling.apply, isDisabled: true }
+    }
+  }
+  return match(staged.status)
+    .returnType<StagedProgramBannerState>()
+    .with('Success', () => ({
+      ...changed,
+      message: 'Restart to apply your changes',
+      apply: { action: 'restart', label: 'Restart', isDisabled: false }
+    }))
+    .with('SqlError', 'RustError', 'SystemError', () => ({
+      ...changed,
+      message: 'Fix the errors to apply your changes',
+      apply: { action: 'restart', label: 'Restart', isDisabled: true }
+    }))
+    .with('Pending', 'CompilingSql', 'SqlCompiled', 'CompilingRust', () => compiling)
+    .exhaustive()
 }
