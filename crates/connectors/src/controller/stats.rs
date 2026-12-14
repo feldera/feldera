@@ -655,12 +655,23 @@ pub struct ControllerStatus {
     /// an endpoint that keeps to the `InputReader` contract never reports
     /// after its removal. Only `stop`, which removes every endpoint during a
     /// step, or a reader that breaks the contract, reports to an endpoint that
-    /// is gone. The records are in the circuit either way, so their size is
-    /// stashed here instead and credited by the next step. Otherwise
+    /// is gone. (Input that an endpoint reported before `stop` removed it goes
+    /// to [`Self::stopped_input`] instead.) The records are in the circuit
+    /// either way, so their size is stashed here instead and credited by the
+    /// next step. Otherwise
     /// `total_processed_records` would stay permanently below
     /// `total_input_records`, and a client waiting for the pipeline to catch up
     /// with an ad hoc write would wait forever.
     orphaned_input: Mutex<BufferSize>,
+
+    /// Input that endpoints handed to the circuit before `stop` removed them,
+    /// and that the circuit thread had not yet collected, with the name of
+    /// each endpoint.
+    ///
+    /// The step in progress takes it as if the endpoints were still there, so
+    /// that it journals the input.  Otherwise a restart from the journal would
+    /// lose input, such as the rows of an ad hoc INSERT that already returned.
+    stopped_input: Mutex<HashMap<EndpointId, (String, StepResults)>>,
 
     /// Notified when an input endpoint finishes (see
     /// [InputEndpointStatus::finished]), so that the labels that
@@ -711,6 +722,7 @@ impl ControllerStatus {
             inputs: RwLock::new(BTreeMap::new()),
             outputs: RwLock::new(BTreeMap::new()),
             orphaned_input: Mutex::new(BufferSize::empty()),
+            stopped_input: Mutex::new(HashMap::new()),
             input_completion_notify: Arc::new(Notify::new()),
         }
     }
@@ -982,6 +994,32 @@ impl ControllerStatus {
     /// which counts it as processed; see [`Self::orphaned_input`].
     pub(super) fn credit_input(&self, amt: BufferSize) {
         *self.orphaned_input.lock().unwrap() += amt;
+    }
+
+    /// Removes every input endpoint, keeping the input that they reported and
+    /// that the circuit thread has not collected in [`Self::stopped_input`].
+    /// Returns the readers of the endpoints, for the caller to disconnect.
+    pub(super) fn remove_all_inputs(&self) -> Vec<Arc<dyn InputReader>> {
+        let inputs = std::mem::take(&mut *self.inputs.write());
+        let mut stopped_input = self.stopped_input.lock().unwrap();
+        inputs
+            .into_iter()
+            .filter_map(|(endpoint_id, status)| {
+                if let Some(results) = status.progress.lock().unwrap().take() {
+                    stopped_input.insert(endpoint_id, (status.endpoint_name.clone(), results));
+                }
+                status.reader
+            })
+            .collect()
+    }
+
+    /// Takes the input that endpoint `endpoint_id` reported before `stop`
+    /// removed it; see [`Self::stopped_input`].
+    pub(super) fn take_stopped_input(
+        &self,
+        endpoint_id: &EndpointId,
+    ) -> Option<(String, StepResults)> {
+        self.stopped_input.lock().unwrap().remove(endpoint_id)
     }
 
     /// Takes the input stashed by [`Self::orphan_input`], for the caller to
