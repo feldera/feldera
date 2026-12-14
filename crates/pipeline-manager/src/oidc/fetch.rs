@@ -10,9 +10,11 @@ use jsonwebtoken::DecodingKey;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tracing::warn;
 
 #[derive(Deserialize)]
 pub(crate) struct OidcDiscoveryDocument {
@@ -25,6 +27,18 @@ pub(crate) struct OidcDiscoveryDocument {
 
 /// Timeout for OIDC discovery / JWKS HTTP requests.
 const OIDC_FETCH_TIMEOUT_SECONDS: u64 = 10;
+
+/// How long the API server repeats a failed fetch from the login provider at
+/// startup. An attempt that starts in the window can end one fetch timeout
+/// later, and the server does not answer its health check before that. Thus
+/// the window must stay well below the time a deployment gives the server to
+/// become healthy, which is 50 s in the CI workflows.
+pub(crate) const STARTUP_RETRY_WINDOW: Duration = Duration::from_secs(20);
+
+/// The wait before the second attempt of [`retry_until`]. Each later wait is
+/// twice the one before, up to [`MAX_RETRY_BACKOFF`].
+const FIRST_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Who chose the issuer, which decides where its fetches may go.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,6 +145,47 @@ impl OidcClients {
     }
 }
 
+/// True if the same request can succeed later: the issuer did not answer, or
+/// it answered that it cannot serve the request now.
+pub(crate) fn is_transient(error: &reqwest::Error) -> bool {
+    match error.status() {
+        Some(status) => {
+            status.is_server_error()
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        }
+        None => error.is_timeout() || error.is_request() || error.is_body(),
+    }
+}
+
+/// Call `attempt` until it succeeds, until it fails with an error that is not
+/// `transient`, or until the wait before the next call would end after
+/// `give_up_at`. Returns the result of the last call.
+pub(crate) async fn retry_until<T, E, F>(
+    what: &str,
+    give_up_at: tokio::time::Instant,
+    transient: impl Fn(&E) -> bool,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T, E>
+where
+    E: std::fmt::Debug,
+    F: Future<Output = Result<T, E>>,
+{
+    let mut backoff = FIRST_RETRY_BACKOFF;
+    loop {
+        let error = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        if !transient(&error) || tokio::time::Instant::now() + backoff > give_up_at {
+            return Err(error);
+        }
+        warn!("{what} failed, next attempt in {backoff:?}: {error:?}");
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_RETRY_BACKOFF);
+    }
+}
+
 /// Fetch an issuer's OIDC discovery document.
 pub(crate) async fn fetch_discovery_document(
     issuer: &str,
@@ -146,6 +201,9 @@ pub(crate) async fn fetch_discovery_document(
         .get(&discovery_url)
         .send()
         .await?
+        // Else an error page is reported as a document that does not parse,
+        // and a caller cannot tell an outage from a wrong issuer URL.
+        .error_for_status()?
         .json()
         .await
 }
@@ -200,8 +258,101 @@ pub(crate) async fn fetch_issuer_jwks(
 mod test {
     use super::*;
     use crate::oidc::destination::TenantIssuerPolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Run [`retry_until`] over an attempt that fails its first `failures`
+    /// calls. Returns the result, the number of calls and the time they took.
+    async fn retry(
+        failures: usize,
+        transient: bool,
+    ) -> (Result<(), &'static str>, usize, Duration) {
+        let calls = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let retries = retry_until(
+            "test fetch",
+            started + STARTUP_RETRY_WINDOW,
+            |_: &&str| transient,
+            || {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                async move { if call < failures { Err("down") } else { Ok(()) } }
+            },
+        );
+        // The time is paused, so this bound makes retries that do not stop a
+        // failure and not a hang.
+        let result = tokio::time::timeout(10 * STARTUP_RETRY_WINDOW, retries)
+            .await
+            .expect("retry_until did not stop");
+        (result, calls.into_inner(), started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_until_repeats_a_transient_failure() {
+        // Waits of 1 s and 2 s come before the third call.
+        assert_eq!((Ok(()), 3, Duration::from_secs(3)), retry(2, true).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_until_does_not_repeat_a_permanent_failure() {
+        assert_eq!((Err("down"), 1, Duration::ZERO), retry(1, false).await);
+    }
+
+    /// No call starts after the window: the calls are at 0, 1, 3, 7, 12 and
+    /// 17 s, and the wait of 5 s after the last one would end at 22 s.
+    #[tokio::test(start_paused = true)]
+    async fn retry_until_stops_at_the_end_of_the_window() {
+        let (result, calls, elapsed) = retry(usize::MAX, true).await;
+        assert_eq!(
+            (Err("down"), 6, Duration::from_secs(17)),
+            (result, calls, elapsed)
+        );
+        assert!(elapsed <= STARTUP_RETRY_WINDOW);
+    }
+
+    /// An issuer that does not answer, or that answers with a server error, is
+    /// worth another attempt. An issuer that answers with a wrong document or
+    /// that does not have the document is not.
+    #[tokio::test]
+    async fn only_an_issuer_outage_is_transient() {
+        crate::ensure_default_crypto_provider();
+        let clients = OidcClients::new(&[]).unwrap();
+        let discovery_error = async |issuer: &str| {
+            fetch_discovery_document(issuer, OidcDestination::OperatorConfigured, &clients)
+                .await
+                .err()
+                .map(|e| is_transient(&e))
+        };
+
+        let answers = [
+            (ResponseTemplate::new(503), Some(true)),
+            (ResponseTemplate::new(429), Some(true)),
+            (ResponseTemplate::new(404), Some(false)),
+            (
+                ResponseTemplate::new(200).set_body_string("not JSON"),
+                Some(false),
+            ),
+            (
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jwks_uri": "x" })),
+                None,
+            ),
+        ];
+        for (answer, transient) in answers {
+            let issuer = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/.well-known/openid-configuration"))
+                .respond_with(answer)
+                .mount(&issuer)
+                .await;
+            assert_eq!(transient, discovery_error(&issuer.uri()).await);
+        }
+
+        // A port with no listener refuses the connection.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        assert_eq!(Some(true), discovery_error(&closed).await);
+    }
 
     /// Holding the clients must not lose the destination policy: the one a
     /// tenant-registered issuer gets still refuses to resolve a loopback host,

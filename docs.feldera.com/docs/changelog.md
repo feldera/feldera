@@ -40,6 +40,23 @@ Source edition can be found on github.
   elsewhere authenticated as the ADC principal.  With `emulator` set, it now
   ignores `credentials`.
 
+- Behavior change (authentication): when the API server cannot get the
+  signing keys of the authentication provider, a request with a bearer token
+  now gets `503 Service Unavailable` with the error code
+  `AuthProviderUnavailable` and a `Retry-After` header.  Before, it got
+  `401 Unauthorized`, as if the token were invalid.  This applies when the
+  provider does not answer or answers with a server error.  The Python SDK
+  sends such a request again.
+
+  At startup, the API server now reads the signing keys before it serves
+  requests, so a later provider outage does not fail the first login.  It
+  tries a failed request to the provider again for up to 20 seconds.  After
+  that time, the server stops if it has no OIDC discovery document, as
+  before, and it starts without the keys if only the keys are missing
+  ([#8244](https://github.com/feldera/feldera/issues/8244)).  A host name in
+  `FELDERA_AUTH_ISSUER` that does not resolve looks like a provider that does
+  not answer, so the server now stops after about 20 seconds, not at once.
+
 ## v0.397.0
 
 - Incompatible change (`VARIANT`, Rust UDFs): the setting

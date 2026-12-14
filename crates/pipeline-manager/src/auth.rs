@@ -46,7 +46,12 @@
 //! pipeline manager side, we store a hash of the API key in the database along
 //! with the permissions.
 
-use std::{collections::HashMap, env, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    sync::Arc,
+    time::Duration,
+};
 
 use actix_web::HttpMessage;
 use actix_web::body::MessageBody;
@@ -70,6 +75,7 @@ use url::Url;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::api::error::ApiError;
 use crate::api::main::ServerState;
 use crate::config::{ApiServerConfig, BasePath};
 use crate::db::error::DBError;
@@ -79,13 +85,13 @@ use crate::db::types::role::Role;
 use crate::db::types::tenant::TenantId;
 use crate::db::types::user::{MembershipOrigin, UserMembership};
 use crate::oidc::fetch::{
-    OidcClients, OidcDestination, fetch_issuer_jwks, fetch_jwks_uri_from_discovery,
+    OidcClients, OidcDestination, fetch_issuer_jwks, fetch_jwks_uri_from_discovery, is_transient,
+    retry_until,
 };
 use crate::oidc::userinfo::{
     PROFILE_REFRESH_TTL_SECONDS, deserialize_bool_or_string, fetch_user_profile,
     resolve_userinfo_endpoint,
 };
-use reqwest::Certificate;
 
 /// The authenticated principal behind a request, resolved by `auth_validator`
 /// and stored in request extensions. The RBAC middleware reads `role`; handlers
@@ -971,6 +977,18 @@ async fn bearer_auth(
             .install(&req);
             Ok(req)
         }
+        Err(error) if error.is_transient() => {
+            // A provider that does not answer says nothing about the token. A
+            // 401 would tell the user to log in again during a provider outage,
+            // and a client would not try the request again.
+            error!("The login provider's signing keys are unavailable: {error:?}");
+            let issuer = configuration.provider.issuer().to_string();
+            Err((
+                crate::error::ManagerError::from(ApiError::AuthProviderUnavailable { issuer })
+                    .into(),
+                req,
+            ))
+        }
         Err(error) => {
             let descr = match error {
                 AuthError::JwkFetch(e) => {
@@ -1271,6 +1289,9 @@ pub(crate) struct ProviderGenericOidc {
 /// fails or cools down they stay in use for up to [`JWK_STALE_LIMIT`]. Else one
 /// failed fetch would reject every token of the issuer for the whole cooldown.
 ///
+/// A miss in the cooldown of a refresh that the issuer did not answer gives
+/// [`AuthError::IssuerUnreachable`], the same transient error as the refresh.
+///
 /// The refresh runs in its own task, without the cache lock. A slow issuer then
 /// delays only the misses for that issuer, and a request dropped mid-fetch
 /// cannot leave the refresh half done.
@@ -1299,6 +1320,9 @@ where
         }
         if cache.cooling_down(issuer) {
             return cache.usable(issuer, kid).ok_or_else(|| {
+                if cache.unreachable.contains(issuer) {
+                    return AuthError::IssuerUnreachable;
+                }
                 AuthError::JwkShape(format!(
                     "kid '{kid}' not in the cached JWKS of '{issuer}', which was refreshed \
                      or failed to refresh less than {cooldown:?} ago"
@@ -1316,6 +1340,11 @@ where
         let keys = fetch.await;
         let mut cache = task_cache.lock().await;
         cache.start_cooldown(&task_issuer, cooldown);
+        if keys.as_ref().is_err_and(AuthError::is_transient) {
+            cache.unreachable.insert(task_issuer.clone());
+        } else {
+            cache.unreachable.remove(&task_issuer);
+        }
         cache.insert(&task_issuer, keys?);
         Ok::<(), AuthError>(())
     });
@@ -1331,6 +1360,57 @@ where
         }
         (None, Err(e)) => Err(e),
         (None, Ok(())) => Err(not_found()),
+    }
+}
+
+/// The `jwks_uri` of the login provider `issuer`, with the retries of
+/// [`generic_oidc_auth_config`].
+async fn discover_login_jwks_uri(
+    issuer: &str,
+    clients: &OidcClients,
+    give_up_at: tokio::time::Instant,
+) -> Result<String, String> {
+    retry_until(
+        "OIDC discovery of the login provider",
+        give_up_at,
+        is_transient,
+        || fetch_jwks_uri_from_discovery(issuer, OidcDestination::OperatorConfigured, clients),
+    )
+    .await
+    // Debug, because the Display of a reqwest error leaves out the cause.
+    .map_err(|e| {
+        format!(
+            "cannot read the OIDC discovery document of the login provider \
+             '{issuer}' (FELDERA_AUTH_ISSUER): {e:?}"
+        )
+    })
+}
+
+/// Put the login provider's signing keys in the cache before the first login
+/// needs them, with retries until `give_up_at`. A later fetch failure then
+/// keeps these keys in use (see [`resolve_issuer_jwk`]) instead of failing the
+/// login. Not fatal: without the keys, the first login fetches them.
+pub(crate) async fn prefetch_login_jwks(
+    state: &ServerState,
+    provider: &AuthProvider,
+    give_up_at: tokio::time::Instant,
+) {
+    let keys = retry_until(
+        "Fetch of the login provider's signing keys",
+        give_up_at,
+        AuthError::is_transient,
+        || fetch_jwk_keys(provider, &state.oidc_clients),
+    )
+    .await;
+    match keys {
+        Ok(keys) => {
+            let mut cache = state.issuer_jwk_cache.lock().await;
+            cache.insert(provider.issuer(), keys);
+        }
+        Err(e) => warn!(
+            "Cannot fetch the login provider's signing keys at startup, \
+             the first login will fetch them: {e:?}"
+        ),
     }
 }
 
@@ -1390,9 +1470,14 @@ pub(crate) fn aws_auth_config() -> AuthConfiguration {
     }
 }
 
+/// Build the login configuration of a generic OIDC provider from its discovery
+/// document. Repeats a fetch that the provider did not answer until
+/// `give_up_at`, so a short provider or network outage does not stop the API
+/// server at startup.
 pub(crate) async fn generic_oidc_auth_config(
     api_config: &crate::config::ApiServerConfig,
-    extra_roots: &[Certificate],
+    clients: &OidcClients,
+    give_up_at: tokio::time::Instant,
 ) -> Result<AuthConfiguration, Box<dyn std::error::Error>> {
     let client_id = env::var("FELDERA_AUTH_CLIENT_ID")
         .expect("Missing environment variable FELDERA_AUTH_CLIENT_ID");
@@ -1401,12 +1486,7 @@ pub(crate) async fn generic_oidc_auth_config(
 
     // Use OIDC discovery to fetch jwks_uri. The operator set this issuer, so it
     // may name a provider on the deployment's own network.
-    let jwk_uri = fetch_jwks_uri_from_discovery(
-        &iss,
-        OidcDestination::OperatorConfigured,
-        &OidcClients::new(extra_roots)?,
-    )
-    .await?;
+    let jwk_uri = discover_login_jwks_uri(&iss, clients, give_up_at).await?;
 
     let validation = login_validation(&iss, Some(&api_config.auth_audience));
 
@@ -1534,6 +1614,9 @@ where
 pub(crate) enum AuthError {
     JwtDecoding(jsonwebtoken::errors::Error),
     JwkFetch(reqwest::Error),
+    /// The issuer did not answer the last key fetch, and the refresh cooldown
+    /// stops a new fetch.
+    IssuerUnreachable,
     JwkShape(String),
     NoTenantFound,
     InsufficientGroups,
@@ -1546,11 +1629,26 @@ impl std::fmt::Display for AuthError {
         match self {
             AuthError::JwtDecoding(err) => err.fmt(f),
             AuthError::JwkFetch(err) => err.fmt(f),
+            AuthError::IssuerUnreachable => {
+                f.write_str("The issuer did not answer the last fetch of its signing keys.")
+            }
             AuthError::JwkShape(err) => err.fmt(f),
             AuthError::NoTenantFound => f.write_str("You are not authorized to access any Feldera tenant. Contact your administrator if you need access to Feldera."),
             AuthError::InsufficientGroups => f.write_str("User does not belong to required groups for access."),
             AuthError::MissingTenantHeader => f.write_str("Feldera-Tenant header is required when access token contains multiple tenants."),
             AuthError::UnauthorizedTenant(tenant) => write!(f, "You are not authorized to access tenant '{}'. Check your access token's tenants claim.", tenant),
+        }
+    }
+}
+
+impl AuthError {
+    /// True if the keys are missing because the issuer did not answer, so the
+    /// error says nothing about the token.
+    fn is_transient(&self) -> bool {
+        match self {
+            AuthError::JwkFetch(e) => is_transient(e),
+            AuthError::IssuerUnreachable => true,
+            _ => false,
         }
     }
 }
@@ -1676,6 +1774,8 @@ pub struct IssuerJwkCache {
     issuers: HashMap<String, IssuerKeys>,
     /// When each issuer's refresh cooldown ends.
     cooldown_until: HashMap<String, tokio::time::Instant>,
+    /// The issuers that did not answer their last refresh.
+    unreachable: HashSet<String>,
     /// One gate per issuer, so concurrent misses cost a single fetch. Never
     /// replaced, so a refresh in flight always holds the issuer's only gate.
     refresh_gates: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -1707,6 +1807,7 @@ impl IssuerJwkCache {
         Self {
             issuers: HashMap::new(),
             cooldown_until: HashMap::new(),
+            unreachable: HashSet::new(),
             refresh_gates: HashMap::new(),
         }
     }
@@ -1792,10 +1893,16 @@ async fn fetch_jwk_oidc_keys(
 ) -> Result<HashMap<String, DecodingKey>, AuthError> {
     let client = clients.for_destination(OidcDestination::OperatorConfigured);
 
-    let response = client.get(url).send().await.map_err(|e| {
-        debug!("JWK fetch request failed: {:?}", e);
-        AuthError::JwkFetch(e)
-    })?;
+    // An error status is a failed fetch, not a key set with a wrong shape.
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| {
+            debug!("JWK fetch request failed: {:?}", e);
+            AuthError::JwkFetch(e)
+        })?;
 
     let keys_as_json = response.json::<Value>().await.map_err(|e| {
         debug!("Failed to read JWK response: {}", e);
@@ -2431,12 +2538,216 @@ mod test {
             .to_request();
 
         let before = tokio::time::Instant::now();
-        assert_eq!(401, test::call_service(&app, req).await.status());
+        assert_eq!(503, test::call_service(&app, req).await.status());
         // Bounds instead of a timed retry, so a stalled machine cannot change
         // the result.
         let second = Duration::from_secs(1);
         let until = state.issuer_jwk_cache.lock().await.cooldown_until["some-iss"];
         assert!(before + second <= until && until <= tokio::time::Instant::now() + second);
+    }
+
+    /// The status, the `Retry-After` header and the error code of a login
+    /// with a correctly signed token, when the provider gives `jwks_answer` to
+    /// each fetch of its keys. The second login comes in the cooldown of the
+    /// fetch that the first one started.
+    async fn logins_with_jwks_answer(
+        jwks_answer: wiremock::ResponseTemplate,
+    ) -> [(StatusCode, Option<String>, Option<String>); 2] {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let jwks = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(jwks_answer)
+            .expect(1)
+            .mount(&jwks)
+            .await;
+        let jwk_uri = format!("{}/jwks", jwks.uri());
+        let (app, state, _db) = login_app(
+            None,
+            None,
+            validation("some-client", "some-iss"),
+            &jwk_uri,
+            default_manager_test_config(),
+        )
+        .await;
+        let (token, _) = setup(default_claim()).await;
+        let login = async || {
+            let req = test::TestRequest::get()
+                .uri("/")
+                .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
+                .to_request();
+            let res = test::call_service(&app, req).await;
+            let retry_after = res.headers().get(http::header::RETRY_AFTER);
+            let retry_after = retry_after.map(|v| v.to_str().unwrap().to_string());
+            let status = res.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&test::read_body(res).await).unwrap_or_default();
+            let error_code = body["error_code"].as_str().map(String::from);
+            (status, retry_after, error_code)
+        };
+
+        let first = login().await;
+        // The login cooldown is one second. Make it longer, so that a stalled
+        // machine cannot move the second login out of it.
+        let mut cache = state.issuer_jwk_cache.lock().await;
+        cache.start_cooldown("some-iss", Duration::from_secs(600));
+        drop(cache);
+        [first, login().await]
+    }
+
+    /// A provider that cannot serve its keys says nothing about the token. The
+    /// login gets a 503 that a client can try again, not a 401, also in the
+    /// cooldown that stops a new fetch.
+    #[tokio::test]
+    async fn a_login_gets_503_while_the_provider_is_unavailable() {
+        let unavailable = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(crate::error::SERVICE_UNAVAILABLE_RETRY_AFTER_SECONDS.to_string()),
+            Some("AuthProviderUnavailable".to_string()),
+        );
+        let logins = logins_with_jwks_answer(wiremock::ResponseTemplate::new(503)).await;
+        assert_eq!([unavailable.clone(), unavailable], logins);
+    }
+
+    /// A provider that answers, but not with usable keys, stays a 401. Another
+    /// attempt does not help.
+    #[tokio::test]
+    async fn a_login_gets_401_when_the_provider_answers_without_keys() {
+        use wiremock::ResponseTemplate;
+
+        for answer in [
+            ResponseTemplate::new(404),
+            ResponseTemplate::new(200).set_body_string("not JSON"),
+        ] {
+            for (status, retry_after, _) in logins_with_jwks_answer(answer).await {
+                assert_eq!((StatusCode::UNAUTHORIZED, None), (status, retry_after));
+            }
+        }
+    }
+
+    /// An RSA key, the JWKS document that publishes it as `rsa01`, and a login
+    /// token that it signed.
+    fn jwks_and_token() -> (serde_json::Value, String) {
+        use rsa::traits::PublicKeyParts;
+
+        let rsa = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let b64 = |bytes: Vec<u8>| super::URL_SAFE_NO_PAD.encode(bytes);
+        let jwks = serde_json::json!({ "keys": [{
+            "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rsa01",
+            "n": b64(rsa.n().to_bytes_be()), "e": b64(rsa.e().to_bytes_be()),
+        }] });
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("rsa01".to_string());
+        let pem = rsa.to_pkcs1_pem(LineEnding::LF).unwrap();
+        let key = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+        (jwks, encode(&header, &default_claim(), &key).unwrap())
+    }
+
+    /// The keys that startup fetched serve a login while the provider is down.
+    /// Without the fetch at startup, that login is the first to ask for the
+    /// keys, and it fails.
+    #[tokio::test]
+    async fn keys_fetched_at_startup_serve_a_login_during_a_provider_outage() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (jwks, token) = jwks_and_token();
+        let provider = MockServer::start().await;
+        // The provider serves its keys once, to startup. After that it is down.
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(jwks))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(0)
+            .mount(&provider)
+            .await;
+        let jwk_uri = format!("{}/jwks", provider.uri());
+        let (app, state, _db) = login_app(
+            None,
+            None,
+            validation("some-client", "some-iss"),
+            &jwk_uri,
+            default_manager_test_config(),
+        )
+        .await;
+
+        let login_provider = AuthProvider::AwsCognito(auth::ProviderAwsCognito {
+            issuer: "some-iss".to_string(),
+            jwk_uri: jwk_uri.clone(),
+            login_url: "some".to_string(),
+            logout_url: "some".to_string(),
+        });
+        let now = tokio::time::Instant::now();
+        auth::prefetch_login_jwks(&state, &login_provider, now).await;
+
+        let req = test::TestRequest::get()
+            .uri("/")
+            .insert_header((http::header::AUTHORIZATION, format!("Bearer {token}")))
+            .to_request();
+        assert_eq!(200, test::call_service(&app, req).await.status());
+    }
+
+    /// Startup reads the discovery document again after the provider fails to
+    /// serve it once.
+    #[tokio::test]
+    async fn startup_discovery_repeats_after_a_provider_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        ensure_default_crypto_provider();
+        let provider = MockServer::start().await;
+        let discovery =
+            || Mock::given(method("GET")).and(path("/.well-known/openid-configuration"));
+        discovery()
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&provider)
+            .await;
+        discovery()
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "jwks_uri": "keys" })),
+            )
+            .expect(1)
+            .mount(&provider)
+            .await;
+
+        let give_up_at = tokio::time::Instant::now() + Duration::from_secs(60);
+        let clients = OidcClients::new(&[]).unwrap();
+        let jwks_uri = auth::discover_login_jwks_uri(&provider.uri(), &clients, give_up_at).await;
+        assert_eq!(Ok("keys".to_string()), jwks_uri);
+    }
+
+    /// A provider without a discovery document is a wrong configuration.
+    /// Startup fails at once, and the error names the setting to correct.
+    #[tokio::test]
+    async fn startup_discovery_fails_at_once_for_a_wrong_issuer() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        ensure_default_crypto_provider();
+        let provider = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&provider)
+            .await;
+
+        let give_up_at = tokio::time::Instant::now() + Duration::from_secs(60);
+        let clients = OidcClients::new(&[]).unwrap();
+        let error = auth::discover_login_jwks_uri(&provider.uri(), &clients, give_up_at)
+            .await
+            .unwrap_err();
+        assert!(error.contains("FELDERA_AUTH_ISSUER"), "{error}");
+        assert!(error.contains(&provider.uri()), "{error}");
     }
 
     #[tokio::test]
@@ -3107,6 +3418,37 @@ mod test {
                 .is_ok()
         );
         assert_eq!(3, count());
+    }
+
+    /// An issuer counts as unreachable only until it answers again.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_from_the_issuer_ends_the_unreachable_state() {
+        let cache = Arc::new(Mutex::new(super::IssuerJwkCache::new()));
+        let resolve = async |keys: Result<(), AuthError>, kid: &'static str| {
+            let fetch = move || async move { keys.map(|()| one_key()) };
+            super::resolve_issuer_jwk(&cache, "iss", kid, fetch, COOLDOWN)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.is_transient())
+        };
+        let transient = Err(true);
+        let permanent = Err(false);
+
+        // The outage, also during its cooldown.
+        let outage = || Err(AuthError::IssuerUnreachable);
+        assert_eq!(transient, resolve(outage(), "real").await);
+        assert_eq!(transient, resolve(Ok(()), "real").await);
+
+        // The issuer answers: an unknown kid is a permanent error again.
+        tokio::time::advance(COOLDOWN).await;
+        assert_eq!(Ok(()), resolve(Ok(()), "real").await);
+        assert_eq!(permanent, resolve(Ok(()), "unknown").await);
+
+        // A permanent failure after the outage is not an outage.
+        tokio::time::advance(COOLDOWN).await;
+        let bad_answer = Err(AuthError::JwkShape("no keys".to_string()));
+        assert_eq!(permanent, resolve(bad_answer, "unknown").await);
+        assert_eq!(permanent, resolve(Ok(()), "unknown").await);
     }
 
     /// Misses that queue behind a refresh find the keys it fetched, rather
