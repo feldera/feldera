@@ -5608,7 +5608,14 @@ impl CircuitThread {
             let mut failed_replay = None;
             waiting.retain(|&endpoint_id, _| {
                 let Some(status) = statuses.get(&endpoint_id) else {
-                    // Only `stop` removes an endpoint while a step runs.
+                    // Only `stop` removes an endpoint while a step runs.  It
+                    // keeps the input that the endpoint already reported.
+                    if let Some((endpoint_name, results)) =
+                        self.controller.status.take_stopped_input(&endpoint_id)
+                    {
+                        total_consumed += results.amt;
+                        step_metadata.insert(endpoint_id, (endpoint_name, results));
+                    }
                     return false;
                 };
                 let Some(results) = mem::take(&mut *status.progress.lock().unwrap()) else {
@@ -11489,16 +11496,11 @@ impl ControllerInner {
         // end up getting recorded in the journal.
         self.set_terminated();
 
-        // Prevent nested panic when stopping the pipeline in response to a panic.
-        let mut inputs = self.status.inputs.write();
-
-        for ep in inputs.values() {
-            if let Some(reader) = ep.reader.as_ref() {
-                reader.disconnect();
-            }
+        // A step in progress still journals the input that the endpoints
+        // reported before their removal.
+        for reader in self.status.remove_all_inputs() {
+            reader.disconnect();
         }
-        inputs.clear();
-        drop(inputs);
 
         self.unpark_circuit();
         self.unpark_backpressure();

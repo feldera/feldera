@@ -5770,6 +5770,77 @@ pub fn adhoc_insert_removed_before_collection_replays(engine: &dyn PipelineTestE
     controller.stop().unwrap();
 }
 
+/// An ad hoc INSERT that returns just before a stop must still have its input
+/// journaled.
+///
+/// The INSERT returns once the step has taken its rows, before the step
+/// collects its endpoint's reply.  A stop in that window removes every input
+/// endpoint, so the step must collect the reply anyway, or a restart from the
+/// journal loses a row whose INSERT succeeded.
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn adhoc_insert_before_stop_replays(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let tempdir = TempDir::new().unwrap();
+    let controller = start_exactly_once_controller(engine, &tempdir);
+    let config = controller.inner.status.pipeline_config.clone();
+
+    // Hold the step that asked the INSERT's endpoint for input until the stop
+    // has removed the endpoints.
+    let held = Arc::new(AtomicBool::new(false));
+    *controller.inner.collect_input_hook.lock().unwrap() = Some(Box::new({
+        let held = held.clone();
+        move |inner, names| {
+            if !names.iter().any(|name| name.starts_with("adhoc-ingress-")) {
+                return false;
+            }
+            let stopped = wait(
+                || {
+                    inner.state() == super::PipelineState::Terminated
+                        && inner.status.input_status().is_empty()
+                },
+                10_000,
+            );
+            held.store(stopped.is_ok(), Ordering::Release);
+            true
+        }
+    }));
+    insert_row(&controller, 1).unwrap();
+    controller.stop().unwrap();
+    assert!(
+        held.load(Ordering::Acquire),
+        "the stop did not come before the step collected the INSERT's input"
+    );
+
+    // Restart from the journal.
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let controller = engine
+        .controller(
+            &identity(&[None]),
+            &config,
+            Box::new({
+                let errors = errors.clone();
+                move |e, _| errors.lock().unwrap().push(e.to_string())
+            }),
+        )
+        .unwrap_or_else(|e| panic!("restart failed: {e}"));
+    controller.start();
+    let replayed = wait(
+        || !controller.is_replaying() || !errors.lock().unwrap().is_empty(),
+        10_000,
+    );
+    let errors = errors.lock().unwrap().clone();
+    assert!(errors.is_empty(), "replay failed: {errors:?}");
+    replayed.expect("replay never finished");
+    let _ = wait(|| count_rows(&controller, "test_input1") >= 1, 10_000);
+    assert_eq!(
+        count_rows(&controller, "test_input1"),
+        1,
+        "the restart lost the INSERT's row"
+    );
+    controller.stop().unwrap();
+}
+
 /// An input endpoint disconnected after a step collected its input, but before
 /// the step was journaled, must still exist when replay feeds it that input,
 /// even though an earlier journal entry already added it.
