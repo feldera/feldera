@@ -71,6 +71,23 @@ The test code has the following dependencies:
   sudo apt install nats-server -y
   ```
 
+- `S2` (`s2-lite`):
+
+  The integration tests for the S2 input and output connectors talk to an
+  S2-compatible server at `S2_ENDPOINT` (default `http://127.0.0.1:8080`).
+
+  With the S2 CLI:
+
+  ```sh
+  s2 lite --port 8080 --no-dashboard
+  ```
+
+  Or with Docker:
+
+  ```sh
+  docker run -p 8080:8080 --rm -d ghcr.io/s2-streamstore/s2:0.55.0 lite --bind-address 0.0.0.0 --port 8080 --no-dashboard
+  ```
+
 ## DBSP application server demo
 
 This directory also contains a demo application runnign a very simple
