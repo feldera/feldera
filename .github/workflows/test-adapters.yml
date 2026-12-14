@@ -108,6 +108,14 @@ jobs:
               sed "s/127.0.0.1/redpanda/" /etc/redpanda/redpanda.yaml > /tmp/redpanda.yaml
               exec /opt/redpanda/bin/redpanda -c 2 --redpanda-cfg /tmp/redpanda.yaml'
 
+      # Not a service container: the official S2 image uses entrypoint `./s2`
+      # with no default CMD, so starting `s2 lite` requires passing subcommand
+      # arguments, which GHA services don't support.
+      - name: Start S2 Lite server
+        run: |
+          docker run -d --name s2-lite --network ${{ job.container.network }} \
+            ghcr.io/s2-streamstore/s2:0.55.0 lite --bind-address 0.0.0.0 --port 8080 --no-dashboard
+
       - name: Setup uv
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
@@ -127,6 +135,16 @@ jobs:
           done
           echo "redpanda did not become healthy" >&2
           docker logs redpanda >&2
+          exit 1
+
+      - name: Wait for S2 Lite server
+        run: |
+          for _ in $(seq 1 30); do
+            curl -fsS http://s2-lite:8080/health >/dev/null 2>&1 && exit 0
+            sleep 1
+          done
+          echo "s2-lite did not become healthy" >&2
+          docker logs s2-lite >&2
           exit 1
 
       - name: Configure AWS Credentials
@@ -171,6 +189,7 @@ jobs:
           DYNAMODB_REGION: us-east-1
           POSTGRES_URL: postgres://postgres:password@postgres:5432
           REDPANDA_BROKERS: redpanda
+          S2_ENDPOINT: http://s2-lite:8080
           FELDERA_ICEBERG_REST_URI: http://iceberg-rest:8181
           FELDERA_ICEBERG_WAREHOUSE: gs://feldera-ci-test-feldera-ci/iceberg-follow
           # The bucket is shared and both matrix legs run at once.
@@ -250,10 +269,14 @@ jobs:
           DELTA_TABLE_TEST_UNITY_ACCESS_TOKEN: ${{ steps.databricks-oidc.outputs.token }}
           DELTA_TABLE_TEST_UNITY_HOST: ${{ vars.DATABRICKS_WORKSPACE_HOST }}
 
-      # Detach redpanda before the runner tears down the job network.
+      # Detach sidecar containers before the runner tears down the job network.
       - name: Stop Redpanda broker
         if: always()
         run: docker rm -f redpanda
+
+      - name: Stop S2 Lite server
+        if: always()
+        run: docker rm -f s2-lite || true
 
   # We can't run the pubsub tests on aarch64 because we don't have a
   # arm image for the pubsub emulator:

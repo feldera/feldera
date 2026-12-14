@@ -2,6 +2,7 @@
 //! a service answers.
 
 use std::ffi::OsString;
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -46,11 +47,14 @@ pub enum Service {
     S3,
     /// The Pub/Sub emulator at `PUBSUB_EMULATOR_HOST`, by default `127.0.0.1:8685`.
     PubSubEmulator,
+    /// An S2-compatible server (such as `s2-lite`) at `S2_ENDPOINT`, by default
+    /// `http://127.0.0.1:8080`.
+    S2,
 }
 
 impl Service {
     /// Every service, in the order of declaration.
-    pub const ALL: [Service; 8] = [
+    pub const ALL: [Service; 9] = [
         Service::Kafka,
         Service::Postgres,
         Service::PostgresTls,
@@ -59,6 +63,7 @@ impl Service {
         Service::Redis,
         Service::S3,
         Service::PubSubEmulator,
+        Service::S2,
     ];
 
     /// Returns where the cases find the service: its address, or for [`Service::Nats`], the
@@ -82,6 +87,7 @@ impl Service {
             Service::Redis => env_or("REDIS_URL", "redis://localhost:6379/0"),
             Service::S3 => env_or("FELDERA_ICEBERG_S3_ENDPOINT", "http://localhost:9000"),
             Service::PubSubEmulator => env_or("PUBSUB_EMULATOR_HOST", "127.0.0.1:8685"),
+            Service::S2 => env_or("S2_ENDPOINT", "http://127.0.0.1:8080"),
         }
     }
 
@@ -108,6 +114,16 @@ impl Service {
             Service::Postgres | Service::DynamoDbLocal | Service::Redis | Service::S3 => {
                 url_endpoint(&address).is_some_and(|endpoint| answers(&endpoint))
             }
+            Service::S2 => Url::parse(&address).ok().is_some_and(|url| {
+                let Some(endpoint) = url_endpoint(&address) else {
+                    return false;
+                };
+                match url.scheme() {
+                    "http" => s2_answers(&endpoint),
+                    "https" => answers(&endpoint),
+                    _ => false,
+                }
+            }),
         }
     }
 }
@@ -153,6 +169,65 @@ fn answers(endpoint: &str) -> bool {
     })
 }
 
+/// Returns `true` if an S2 server responds with HTTP 2xx to `GET /health` at `endpoint`.
+///
+/// Checking `/health` rather than a bare TCP connect avoids false positives from
+/// other local services (such as Feldera's `pipeline-manager`, which also defaults
+/// to port 8080 and exposes `/healthz` instead of `/health`).
+fn s2_answers(endpoint: &str) -> bool {
+    let Ok(addresses) = endpoint.to_socket_addrs() else {
+        return false;
+    };
+    for address in addresses {
+        let Ok(mut stream) = TcpStream::connect_timeout(&address, PROBE_TIMEOUT) else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+        let request =
+            format!("GET /health HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(request.as_bytes()).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 64];
+        let mut len = 0;
+        while len < buf.len() {
+            match stream.read(&mut buf[len..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    len += n;
+                    if buf[..len].contains(&b'\n') {
+                        break;
+                    }
+                }
+            }
+        }
+        if is_http_2xx(&buf[..len]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_http_2xx(response: &[u8]) -> bool {
+    let Some(line_end) = response.iter().position(|&b| b == b'\n') else {
+        return false;
+    };
+    let line = response[..line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&response[..line_end]);
+    let Some(rest) = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
+    else {
+        return false;
+    };
+    matches!(
+        rest.split(|&b| b == b' ').next().unwrap_or_default(),
+        [b'2', b'0'..=b'9', b'0'..=b'9']
+    )
+}
+
 /// Returns `true` if a directory in `path`, a value of `PATH`, holds a file named `binary`.
 fn on_path(binary: &str, path: Option<OsString>) -> bool {
     path.is_some_and(|path| {
@@ -166,7 +241,7 @@ mod tests {
     use std::net::TcpListener;
     use std::path::Path;
 
-    use super::{Service, answers, names_a_ca, on_path, url_endpoint, with_port};
+    use super::{Service, answers, names_a_ca, on_path, s2_answers, url_endpoint, with_port};
 
     /// A probe finds a server that listens, and no server where none listens.
     #[test]
@@ -243,5 +318,44 @@ mod tests {
         for (index, service) in Service::ALL.into_iter().enumerate() {
             assert_eq!(service as usize, index, "{service:?}");
         }
+    }
+
+    /// The S2 probe sends `GET /health`, accepts HTTP 2xx, rejects 404 (such as another
+    /// service bound to port 8080), and returns false when nothing listens.
+    #[test]
+    fn s2_probe_checks_health_endpoint() {
+        use std::io::{Read, Write};
+
+        let spawn_responder = |response: &'static [u8]| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 256];
+                let n = stream.read(&mut req).unwrap();
+                assert!(
+                    req[..n].starts_with(b"GET /health HTTP/1.1\r\n"),
+                    "unexpected probe request: {:?}",
+                    String::from_utf8_lossy(&req[..n])
+                );
+                let _ = stream.write_all(response);
+            });
+            (addr, thread)
+        };
+
+        let (ok_addr, ok_thread) =
+            spawn_responder(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+        assert!(s2_answers(&ok_addr));
+        ok_thread.join().unwrap();
+
+        let (not_found_addr, not_found_thread) =
+            spawn_responder(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        assert!(!s2_answers(&not_found_addr));
+        not_found_thread.join().unwrap();
+
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = unused.local_addr().unwrap().to_string();
+        drop(unused);
+        assert!(!s2_answers(&closed_addr));
     }
 }
