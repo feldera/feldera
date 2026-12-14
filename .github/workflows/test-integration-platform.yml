@@ -227,7 +227,8 @@ jobs:
         if: vars.OIDC_TEST_ISSUER != '' && vars.OIDC_TEST_CLIENT_ID != ''
         run: |
           ISSUER_URL="${{ vars.OIDC_TEST_ISSUER }}"
-          curl -f -s "${ISSUER_URL%/}/.well-known/openid-configuration" > /dev/null
+          # The provider is an external service: try again after a slow or failed answer.
+          curl -f -s --retry 4 --max-time 15 "${ISSUER_URL%/}/.well-known/openid-configuration" > /dev/null
 
       - name: Validate and run packaged demos
         if: ${{ vars.CI_DRY_RUN != 'true' }}
@@ -303,7 +304,8 @@ jobs:
           echo "Testing OIDC discovery endpoint: ${{ vars.OIDC_TEST_ISSUER }}"
           ISSUER_URL="${{ vars.OIDC_TEST_ISSUER }}"
           ISSUER_URL="${ISSUER_URL%/}" # Strip trailing slash
-          curl -f -s "${ISSUER_URL}/.well-known/openid-configuration" > /dev/null
+          # The provider is an external service: try again after a slow or failed answer.
+          curl -f -s --retry 4 --max-time 15 "${ISSUER_URL}/.well-known/openid-configuration" > /dev/null
           echo "OIDC discovery endpoint is accessible"
 
       # feldera-ci has no OAuth secret; the Unity Catalog deletion-vector

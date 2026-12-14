@@ -49,8 +49,13 @@ VOLUME_ATTRIBUTES_CLASS = os.environ.get("FELDERA_TEST_VOLUME_ATTRIBUTES_CLASS")
 # Pipeline create (POST /pipelines) and replace or update (PUT/PATCH /pipelines/<name>).
 _PIPELINE_WRITE_PATH = re.compile(rf"^{API_PREFIX}/pipelines(/[^/?]+)?/?(\?.*)?$")
 
-# How long `http_request` retries a 503 `PipelineInteractionConnectFailed`.
-CONNECT_FAILED_RETRY_S = 30.0
+# The 503 error codes that `http_request` retries, and for how long. With each
+# of them the manager did not apply the request: it could not connect to the
+# pipeline, or it could not get the keys that verify the bearer token.
+NOT_APPLIED_ERROR_CODES = frozenset(
+    {"PipelineInteractionConnectFailed", "AuthProviderUnavailable"}
+)
+NOT_APPLIED_RETRY_S = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -103,10 +108,10 @@ def http_request(method: str, path: str, **kwargs) -> requests.Response:
     """
     Low-level request wrapper. Raises only on network errors.
 
-    The only retry is on a 503 `PipelineInteractionConnectFailed`, for up to
-    `CONNECT_FAILED_RETRY_S`. The manager never reached the pipeline, so the
-    request was not applied and resending it is safe, even for ingress. Any
-    other response, including other 503s, is returned as is.
+    The only retry is on a 503 with one of `NOT_APPLIED_ERROR_CODES`, for up
+    to `NOT_APPLIED_RETRY_S`. The manager did not apply the request, so
+    resending it is safe, even for ingress. Any other response, including
+    other 503s, is returned as is.
 
     Args:
         method: HTTP method (GET, POST, etc.)
@@ -137,30 +142,27 @@ def http_request(method: str, path: str, **kwargs) -> requests.Response:
     # Provide a default timeout to avoid hanging tests.
     timeout = kwargs.pop("timeout", 30)
     kwargs["verify"] = FELDERA_REQUESTS_VERIFY
-    deadline = time.monotonic() + CONNECT_FAILED_RETRY_S
+    deadline = time.monotonic() + NOT_APPLIED_RETRY_S
     while True:
         resp = requests.request(
             method.upper(), url, headers=headers, timeout=timeout, **kwargs
         )
-        if not _is_connect_failed(resp) or time.monotonic() >= deadline:
+        if not _is_not_applied(resp) or time.monotonic() >= deadline:
             return resp
         logger.warning("%s %s: %s; retrying", method.upper(), path, resp.text)
         resp.close()
         time.sleep(0.5)
 
 
-def _is_connect_failed(resp: requests.Response) -> bool:
-    """True if the manager could not connect to the pipeline."""
+def _is_not_applied(resp: requests.Response) -> bool:
+    """True if the manager answered 503 with one of `NOT_APPLIED_ERROR_CODES`."""
     if resp.status_code != HTTPStatus.SERVICE_UNAVAILABLE:
         return False
     try:
         body = resp.json()
     except ValueError:
         return False
-    return (
-        isinstance(body, dict)
-        and body.get("error_code") == "PipelineInteractionConnectFailed"
-    )
+    return isinstance(body, dict) and body.get("error_code") in NOT_APPLIED_ERROR_CODES
 
 
 def get(path: str, **kw) -> requests.Response:
