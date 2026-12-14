@@ -24,7 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 mod executor;
 mod format;
@@ -211,7 +211,9 @@ pub async fn adhoc_websocket(
                     match maybe_args {
                         Ok(args) => {
                             let start = Instant::now();
-                            info!("ad-hoc query started: {:?}", args.sql);
+                            // The SQL can hold user data, so only the debug log shows it.
+                            info!("ad-hoc query started ({} bytes of SQL)", args.sql.len());
+                            debug!("ad-hoc query SQL: {:?}", args.sql);
                             let df = execute_sql(&controller, &args.sql).await;
                             match df {
                                 Ok(df) => {
