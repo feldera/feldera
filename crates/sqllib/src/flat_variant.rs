@@ -95,10 +95,10 @@ pub(crate) const TAG_TIME: u8 = 16;
 pub(crate) const TAG_TIMESTAMP: u8 = 17;
 pub(crate) const TAG_SHORT_INTERVAL: u8 = 18;
 pub(crate) const TAG_LONG_INTERVAL: u8 = 19;
-pub const TAG_BINARY: u8 = 20;
+pub(crate) const TAG_BINARY: u8 = 20;
 pub(crate) const TAG_GEO_POINT: u8 = 21;
 pub(crate) const TAG_UUID: u8 = 22;
-pub const TAG_ARRAY: u8 = 23;
+pub(crate) const TAG_ARRAY: u8 = 23;
 pub(crate) const TAG_MAP: u8 = 24;
 pub(crate) const TAG_TIMESTAMP_TZ: u8 = 25;
 
@@ -136,7 +136,7 @@ impl FlatVariant {
     ///
     /// The bytes must be a valid encoding (produced by this module); no
     /// validation is performed beyond non-emptiness.
-    pub fn from_bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
         assert!(!bytes.is_empty(), "encoded value cannot be empty");
         FlatVariant {
             buf: Arc::from(bytes),
@@ -146,7 +146,7 @@ impl FlatVariant {
     }
 
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buf[self.start as usize..(self.start + self.len) as usize]
     }
 
@@ -447,9 +447,9 @@ impl SizeOf for FlatVariant {
 /// Read access to one encoded array or map: the child count, the range of
 /// each element or key, and the range of each map value, all resolved
 /// through the end-offset tables in O(1) per child.
-pub struct Container<'a> {
+pub(crate) struct Container<'a> {
     body: &'a [u8],
-    pub count: usize,
+    pub(crate) count: usize,
     is_map: bool,
 }
 
@@ -460,7 +460,7 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
 
 impl<'a> Container<'a> {
     /// `value` is one complete encoded value with an Array or Map tag.
-    pub fn new(value: &'a [u8]) -> Self {
+    pub(crate) fn new(value: &'a [u8]) -> Self {
         let is_map = match value[0] {
             TAG_ARRAY => false,
             TAG_MAP => true,
@@ -488,7 +488,7 @@ impl<'a> Container<'a> {
 
     /// Range of element `i` (array) or key `i` (map), relative to the start
     /// of the complete value (including its tag byte).
-    pub fn element(&self, i: usize) -> Range<usize> {
+    pub(crate) fn element(&self, i: usize) -> Range<usize> {
         debug_assert!(i < self.count);
         let base = self.payload_base();
         let start = if i == 0 { 0 } else { self.end(0, i - 1) };
@@ -709,7 +709,7 @@ impl EndTable {
 
 impl Writer {
     #[inline]
-    pub fn scalar(&mut self, tag: u8, payload: &[u8]) -> Range<usize> {
+    pub(crate) fn scalar(&mut self, tag: u8, payload: &[u8]) -> Range<usize> {
         let start = self.out.len();
         self.out.push(tag);
         self.out.extend_from_slice(payload);
@@ -718,7 +718,7 @@ impl Writer {
 
     /// Append a complete, already encoded value verbatim.
     #[inline]
-    pub fn raw(&mut self, value: &[u8]) -> Range<usize> {
+    pub(crate) fn raw(&mut self, value: &[u8]) -> Range<usize> {
         let start = self.out.len();
         self.out.extend_from_slice(value);
         start..self.out.len()
@@ -793,7 +793,7 @@ impl Writer {
     }
 
     /// Assemble an array from child value ranges within this writer.
-    pub fn array(&mut self, children: &[Range<usize>]) -> Range<usize> {
+    pub(crate) fn array(&mut self, children: &[Range<usize>]) -> Range<usize> {
         let start = self.out.len();
         self.out.push(TAG_ARRAY);
         self.out
@@ -1205,11 +1205,7 @@ pub(crate) fn build_document<E>(
 }
 
 /// [`build_document`] for encoders that cannot fail.
-///
-/// Public so other crates can build documents with [`Writer`]; not part of
-/// the supported API.
-#[doc(hidden)]
-pub fn build_document_infallible(
+pub(crate) fn build_document_infallible(
     enc: impl FnOnce(&mut Writer) -> Range<usize>,
 ) -> FlatVariant {
     match build_document::<std::convert::Infallible>(|w| Ok(enc(w))) {
@@ -1429,7 +1425,7 @@ pub struct ArchivedFlatVariant {
 
 impl ArchivedFlatVariant {
     #[inline]
-    pub fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
 }
