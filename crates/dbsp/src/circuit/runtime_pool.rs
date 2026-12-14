@@ -253,15 +253,11 @@ impl RuntimePool {
         }
         let worker_counters = counters.clone();
         let exec_nanos = worker_exec_nanos.clone();
-        let handle = Runtime::run_with_cache(
-            circuit_config,
-            move |_| {
-                let worker = Runtime::worker_index();
-                let receiver = receivers.into_iter().nth(worker).unwrap();
-                worker_loop(receiver, &worker_counters, &exec_nanos[worker]);
-            },
-            Some(config.cache_mib),
-        )?;
+        let handle = Runtime::run_pool(circuit_config, config.cache_mib, move |_| {
+            let worker = Runtime::worker_index();
+            let receiver = receivers.into_iter().nth(worker).unwrap();
+            worker_loop(receiver, &worker_counters, &exec_nanos[worker]);
+        })?;
         let runtime = handle.runtime().clone();
         // Wake idle foreground workers immediately if the pool stops due to a
         // panic or shutdown, avoiding periodic idle polling.

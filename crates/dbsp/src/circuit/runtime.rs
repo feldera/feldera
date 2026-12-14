@@ -470,6 +470,18 @@ enum PoolRole {
     Circuit(Box<PooledState>),
 }
 
+/// Initialization arguments describing how a new [RuntimeInner] participates
+/// in a [RuntimePool].
+enum PoolInit {
+    /// A regular standalone runtime.
+    Standalone,
+    /// The root runtime of a [RuntimePool], with its total shared buffer-cache
+    /// budget in MiB.
+    Root { cache_mib: usize },
+    /// A circuit hosted inside a [RuntimePool] on `worker`.
+    Circuit { parent: Runtime, worker: usize },
+}
+
 struct RuntimeInner {
     pool: PoolRole,
     layout: Layout,
@@ -766,11 +778,7 @@ impl RuntimeInner {
         }
     }
 
-    fn new(
-        config: CircuitConfig,
-        pool: Option<(Runtime, usize)>,
-        cache_mib: Option<usize>,
-    ) -> Result<Self, DbspError> {
+    fn new(config: CircuitConfig, pool: PoolInit) -> Result<Self, DbspError> {
         let nworkers = config.layout.local_workers().len();
         let buffer_cache_strategy = config.dev_tweaks.buffer_cache_strategy();
         let buffer_max_buckets = config.dev_tweaks.buffer_max_buckets;
@@ -802,54 +810,58 @@ impl RuntimeInner {
             None
         };
 
-        let total_cache_bytes = if let Some(cache_mib) = cache_mib {
-            cache_mib.saturating_mul(1024 * 1024)
-        } else if let Some(storage) = &storage {
-            match storage.options.cache_size {
-                Some(cache_size) => cache_size.as_usize(),
-                None => 256usize
-                    .saturating_mul(1024 * 1024)
-                    .saturating_mul(nworkers)
-                    .saturating_mul(ThreadType::LENGTH),
-            }
-        } else {
-            // Dummy buffer cache.
-            1
-        };
-
-        if pool.is_none() {
-            info!(
-                "Setting up buffer caches: {buffer_cache_strategy:?} {buffer_cache_allocation_strategy:?} buckets={buffer_max_buckets:?} total_size={:?} MiB",
-                total_cache_bytes / (1024 * 1024)
-            );
-        }
-        let buffer_caches = if let Some((runtime, worker)) = &pool {
-            vec![runtime.inner().buffer_caches[*worker].clone()]
-        } else {
-            build_buffer_caches(
-                nworkers,
-                total_cache_bytes,
-                buffer_cache_strategy,
-                buffer_max_buckets,
-                buffer_cache_allocation_strategy,
-            )
-        };
-
-        if pool.is_none() {
-            info!("Setting up FBuf slab allocators: bytes_per_class={fbuf_slab_bytes_per_class}");
-        }
-        let fbuf_slab_allocators = if let Some((runtime, worker)) = &pool {
-            vec![runtime.inner().fbuf_slab_allocators[*worker].clone()]
-        } else {
-            (0..nworkers)
-                .map(|_| {
-                    let allocator = Arc::new(FBufSlabs::new(fbuf_slab_bytes_per_class));
-                    enum_map! {
-                        ThreadType::Foreground => allocator.clone(),
-                        ThreadType::Background => allocator.clone(),
+        let (buffer_caches, fbuf_slab_allocators) = match &pool {
+            PoolInit::Circuit { parent, worker } => (
+                vec![parent.inner().buffer_caches[*worker].clone()],
+                vec![parent.inner().fbuf_slab_allocators[*worker].clone()],
+            ),
+            PoolInit::Standalone | PoolInit::Root { .. } => {
+                let total_cache_bytes = match pool {
+                    PoolInit::Root { cache_mib } => cache_mib.saturating_mul(1024 * 1024),
+                    PoolInit::Standalone => {
+                        if let Some(storage) = &storage {
+                            match storage.options.cache_size {
+                                Some(cache_size) => cache_size.as_usize(),
+                                None => 256usize
+                                    .saturating_mul(1024 * 1024)
+                                    .saturating_mul(nworkers)
+                                    .saturating_mul(ThreadType::LENGTH),
+                            }
+                        } else {
+                            // Dummy buffer cache.
+                            1
+                        }
                     }
-                })
-                .collect()
+                    PoolInit::Circuit { .. } => unreachable!(),
+                };
+
+                info!(
+                    "Setting up buffer caches: {buffer_cache_strategy:?} {buffer_cache_allocation_strategy:?} buckets={buffer_max_buckets:?} total_size={:?} MiB",
+                    total_cache_bytes / (1024 * 1024)
+                );
+                let buffer_caches = build_buffer_caches(
+                    nworkers,
+                    total_cache_bytes,
+                    buffer_cache_strategy,
+                    buffer_max_buckets,
+                    buffer_cache_allocation_strategy,
+                );
+
+                info!(
+                    "Setting up FBuf slab allocators: bytes_per_class={fbuf_slab_bytes_per_class}"
+                );
+                let fbuf_slab_allocators = (0..nworkers)
+                    .map(|_| {
+                        let allocator = Arc::new(FBufSlabs::new(fbuf_slab_bytes_per_class));
+                        enum_map! {
+                            ThreadType::Foreground => allocator.clone(),
+                            ThreadType::Background => allocator.clone(),
+                        }
+                    })
+                    .collect();
+
+                (buffer_caches, fbuf_slab_allocators)
+            }
         };
 
         let (pin_cpus_fg, pin_cpus_bg) = map_pin_cpus(&config);
@@ -886,21 +898,20 @@ impl RuntimeInner {
             enabled
         });
 
-        let kill_signal = pool
-            .as_ref()
-            .map(|(runtime, _)| runtime.inner().kill_signal.child())
-            .unwrap_or_default();
-        let pool = match (pool, cache_mib.is_some()) {
-            (Some((parent, worker)), _) => PoolRole::Circuit(Box::new(PooledState {
-                parent,
-                worker,
-                merger_tasks: Mutex::new(0),
-                mergers_done: std::sync::Condvar::new(),
-                aux_join_lock: Mutex::new(()),
-                caller_waits_cleanup: AtomicBool::new(false),
-            })),
-            (None, true) => PoolRole::Root,
-            (None, false) => PoolRole::Standalone,
+        let (kill_signal, pool) = match pool {
+            PoolInit::Circuit { parent, worker } => (
+                parent.inner().kill_signal.child(),
+                PoolRole::Circuit(Box::new(PooledState {
+                    parent,
+                    worker,
+                    merger_tasks: Mutex::new(0),
+                    mergers_done: std::sync::Condvar::new(),
+                    aux_join_lock: Mutex::new(()),
+                    caller_waits_cleanup: AtomicBool::new(false),
+                })),
+            ),
+            PoolInit::Root { .. } => (KillSignal::default(), PoolRole::Root),
+            PoolInit::Standalone => (KillSignal::default(), PoolRole::Standalone),
         };
 
         Ok(Self {
@@ -1205,13 +1216,24 @@ impl Runtime {
                 "Runtime::run cannot host pooled circuits".into(),
             )));
         }
-        Self::run_with_cache(config, circuit, None)
+        Self::run_inner(config, PoolInit::Standalone, circuit)
     }
 
-    pub(super) fn run_with_cache<F>(
-        mut config: CircuitConfig,
+    pub(super) fn run_pool<F>(
+        config: CircuitConfig,
+        cache_mib: usize,
         circuit: F,
-        cache_mib: Option<usize>,
+    ) -> Result<RuntimeHandle, DbspError>
+    where
+        F: FnOnce(Parker) + Clone + Send + 'static,
+    {
+        Self::run_inner(config, PoolInit::Root { cache_mib }, circuit)
+    }
+
+    fn run_inner<F>(
+        mut config: CircuitConfig,
+        pool: PoolInit,
+        circuit: F,
     ) -> Result<RuntimeHandle, DbspError>
     where
         F: FnOnce(Parker) + Clone + Send + 'static,
@@ -1223,7 +1245,7 @@ impl Runtime {
         let workers = config.layout.local_workers();
         let num_merger_threads = config.num_merger_threads();
 
-        let runtime = Self(Arc::new(RuntimeInner::new(config, None, cache_mib)?));
+        let runtime = Self(Arc::new(RuntimeInner::new(config, pool)?));
 
         // Install custom panic hook.
         let previous_hook = previous_panic_hook();
@@ -1247,7 +1269,7 @@ impl Runtime {
                 })
                 .on_thread_start(move || {
                     set_current_thread_type(ThreadType::Background);
-                    if cache_mib.is_some() {
+                    if runtime_clone.inner().is_pool_root() {
                         let index = merger_index.fetch_add(1, Ordering::Relaxed);
                         if let Some(core) = runtime_clone.inner().pin_cpus_bg.get(index)
                             && !core_affinity::set_for_current(*core)
@@ -1396,8 +1418,7 @@ impl Runtime {
         }
         Ok(Self(Arc::new(RuntimeInner::new(
             config,
-            Some((parent, worker)),
-            None,
+            PoolInit::Circuit { parent, worker },
         )?)))
     }
 
@@ -2851,7 +2872,7 @@ impl ExactSizeIterator for WorkerLocations {}
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{Parker, Runtime, RuntimeInner};
+    use super::{Parker, PoolInit, Runtime, RuntimeInner};
     use crate::{
         Circuit, RootCircuit,
         circuit::{
@@ -3050,7 +3071,7 @@ pub(crate) mod tests {
     }
 
     fn runtime_inner(config: CircuitConfig) -> RuntimeInner {
-        RuntimeInner::new(config, None, None).unwrap()
+        RuntimeInner::new(config, PoolInit::Standalone).unwrap()
     }
 
     #[test]
