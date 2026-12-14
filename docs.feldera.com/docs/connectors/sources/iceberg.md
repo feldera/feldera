@@ -152,7 +152,7 @@ The following table lists supported Iceberg data types and corresponding Feldera
 | `timestamp_ns`              | `TIMESTAMP`      | Timestamp values are truncated to the microsecond.|
 | `timestamptz`               | `TIMESTAMP WITH TIME ZONE` | Timestamp values are truncated to the microsecond.|
 | `timestamptz_ns`            | `TIMESTAMP WITH TIME ZONE` | Timestamp values are truncated to the microsecond.|
-| `string`                    | `STRING`         |               |
+| `string`                    | `STRING`, `UUID` | A `UUID` column decodes each string as a UUID, for example `123e4567-e89b-12d3-a456-426655440000`.|
 | `fixed(L)`                  | `BINARY(L)`      |               |
 | `binary`                    | `VARBINARY`      |               |
 | `uuid`                      | `UUID`           |               |

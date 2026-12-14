@@ -4828,6 +4828,189 @@ mod variant_tests {
         );
     }
 
+    #[derive(Clone, Debug, PartialEq)]
+    struct UuidRecord {
+        id: Option<feldera_sqllib::Uuid>,
+        ids: Option<feldera_sqllib::Array<feldera_sqllib::Uuid>>,
+    }
+
+    deserialize_table_record!(UuidRecord["UuidRecord", SqlVariant, 2] {
+        (id, "id", false, Option<feldera_sqllib::Uuid>, |_| Some(None)),
+        (ids, "ids", false, Option<feldera_sqllib::Array<feldera_sqllib::Uuid>>, |_| Some(None))
+    });
+
+    const UUID_TEXT: &str = "123e4567-e89b-12d3-a456-426655440000";
+
+    fn read_uuids(id: ArrayRef, ids: ArrayRef) -> Result<Vec<UuidRecord>, String> {
+        let batch = RecordBatch::try_from_iter(vec![("id", id), ("ids", ids)]).unwrap();
+        Vec::<UuidRecord>::deserialize_with_context(
+            serde_arrow::Deserializer::from_record_batch(&batch).unwrap(),
+            &iceberg_input_serde_config(),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn uuid_list(values: ArrayRef, offsets: &[i32]) -> ArrayRef {
+        use datafusion::arrow::array::ListArray;
+        use datafusion::arrow::buffer::OffsetBuffer;
+        let field = Arc::new(ArrowField::new("item", values.data_type().clone(), true));
+        Arc::new(ListArray::new(
+            field,
+            OffsetBuffer::new(offsets.to_vec().into()),
+            values,
+            None,
+        ))
+    }
+
+    /// Reads UUID text from `string` and `list<string>` columns.
+    #[test]
+    fn iceberg_config_reads_uuid_from_string() {
+        use datafusion::arrow::array::{LargeStringArray, StringArray, StringViewArray};
+
+        let uuid = Some(feldera_sqllib::Uuid::from(
+            UUID_TEXT.parse::<uuid::Uuid>().unwrap(),
+        ));
+        let expected = vec![
+            UuidRecord {
+                id: uuid.clone(),
+                ids: Some(Arc::new(vec![uuid.clone().unwrap(); 2])),
+            },
+            UuidRecord {
+                id: None,
+                ids: Some(Arc::new(vec![])),
+            },
+        ];
+        let columns: [(ArrayRef, ArrayRef); 3] = [
+            (
+                Arc::new(StringArray::from(vec![Some(UUID_TEXT), None])),
+                Arc::new(StringArray::from(vec![UUID_TEXT, UUID_TEXT])),
+            ),
+            (
+                Arc::new(LargeStringArray::from(vec![Some(UUID_TEXT), None])),
+                Arc::new(LargeStringArray::from(vec![UUID_TEXT, UUID_TEXT])),
+            ),
+            (
+                Arc::new(StringViewArray::from(vec![Some(UUID_TEXT), None])),
+                Arc::new(StringViewArray::from(vec![UUID_TEXT, UUID_TEXT])),
+            ),
+        ];
+        for (id, items) in columns {
+            let ty = id.data_type().clone();
+            let records = read_uuids(id, uuid_list(items, &[0, 2, 2]));
+            assert_eq!(records, Ok(expected.clone()), "{ty}");
+        }
+    }
+
+    /// A 16-character string gave a wrong UUID, not an error.
+    #[test]
+    fn iceberg_config_rejects_invalid_uuid_string() {
+        use datafusion::arrow::array::StringArray;
+
+        let ids = || uuid_list(Arc::new(StringArray::from(Vec::<&str>::new())), &[0, 0]);
+        for text in ["not-a-uuid", "0123456789abcdef"] {
+            let error = read_uuids(Arc::new(StringArray::from(vec![text])), ids()).unwrap_err();
+            assert!(error.contains("UUID parsing failed"), "{text}: {error}");
+        }
+        let items = Arc::new(StringArray::from(vec![UUID_TEXT, "bad"]));
+        let error = read_uuids(
+            Arc::new(StringArray::from(vec![UUID_TEXT])),
+            uuid_list(items, &[0, 2]),
+        )
+        .unwrap_err();
+        assert!(error.contains("UUID parsing failed"), "{error}");
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct RequiredUuid {
+        id: feldera_sqllib::Uuid,
+    }
+
+    deserialize_table_record!(RequiredUuid["RequiredUuid", SqlVariant, 1] {
+        (id, "id", false, feldera_sqllib::Uuid, |_| None)
+    });
+
+    #[test]
+    fn iceberg_config_rejects_null_in_required_uuid() {
+        use datafusion::arrow::array::{FixedSizeBinaryArray, StringArray};
+
+        let nulls: [ArrayRef; 2] = [
+            Arc::new(StringArray::from(vec![None::<&str>])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    [None::<[u8; 16]>].into_iter(),
+                    16,
+                )
+                .unwrap(),
+            ),
+        ];
+        for id in nulls {
+            let batch = RecordBatch::try_from_iter(vec![("id", id)]).unwrap();
+            let error = Vec::<RequiredUuid>::deserialize_with_context(
+                serde_arrow::Deserializer::from_record_batch(&batch).unwrap(),
+                &iceberg_input_serde_config(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("value is null"), "{error}");
+        }
+    }
+
+    /// UUID text in a fixed binary column stays an error.
+    #[test]
+    fn iceberg_config_reads_uuid_from_fixed_binary() {
+        use datafusion::arrow::array::{FixedSizeBinaryArray, StringArray};
+
+        let bytes: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let uuid = feldera_sqllib::Uuid::from_bytes(bytes);
+        let id = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some(bytes), None].into_iter(),
+            16,
+        )
+        .unwrap();
+        let items = FixedSizeBinaryArray::try_from_iter([bytes, bytes].into_iter()).unwrap();
+        let records = read_uuids(Arc::new(id), uuid_list(Arc::new(items), &[0, 2, 2]));
+        assert_eq!(
+            records,
+            Ok(vec![
+                UuidRecord {
+                    id: Some(uuid.clone()),
+                    ids: Some(Arc::new(vec![uuid.clone(); 2])),
+                },
+                UuidRecord {
+                    id: None,
+                    ids: Some(Arc::new(vec![]))
+                },
+            ])
+        );
+
+        let text = FixedSizeBinaryArray::try_from_iter([UUID_TEXT.as_bytes()].into_iter()).unwrap();
+        let ids = uuid_list(Arc::new(StringArray::from(Vec::<&str>::new())), &[0, 0]);
+        let error = read_uuids(Arc::new(text), ids).unwrap_err();
+        assert!(error.contains("UUID parsing failed"), "{error}");
+    }
+
+    #[test]
+    fn iceberg_config_reads_uuid_from_dictionary_and_binary() {
+        use datafusion::arrow::array::{BinaryArray, DictionaryArray, StringArray};
+        use datafusion::arrow::datatypes::Int32Type;
+
+        let uuid = feldera_sqllib::Uuid::from(UUID_TEXT.parse::<uuid::Uuid>().unwrap());
+        let empty = || uuid_list(Arc::new(StringArray::from(Vec::<&str>::new())), &[0, 0]);
+        let dict: DictionaryArray<Int32Type> = vec![UUID_TEXT].into_iter().collect();
+        let records = read_uuids(Arc::new(dict), empty());
+        assert_eq!(records.map(|r| r[0].id.clone()), Ok(Some(uuid)));
+
+        let bytes: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let bin = BinaryArray::from(vec![&bytes[..]]);
+        let records = read_uuids(Arc::new(bin), empty());
+        let expected = feldera_sqllib::Uuid::from_bytes(bytes);
+        assert_eq!(records.map(|r| r[0].id.clone()), Ok(Some(expected)));
+
+        let short = BinaryArray::from(vec![&bytes[..15]]);
+        let error = read_uuids(Arc::new(short), empty()).unwrap_err();
+        assert!(error.contains("UUID parsing failed"), "{error}");
+    }
+
     /// A deserializer configuration is only as good as the settings around it:
     /// the Iceberg configuration reads UUIDs as bytes, and that must not
     /// disturb a VARIANT column in the same record.

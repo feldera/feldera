@@ -10,6 +10,9 @@ in-crate Rust tests (that drive a `Controller` in-process) cannot cover:
   included.
 * ``test_iceberg_snapshot_uuid`` — Iceberg's fixed[16] UUID reads back as a
   SQL UUID, values and NULLs intact.
+* ``test_iceberg_snapshot_uuid_from_string`` — Iceberg string and list<string>
+  columns of UUID text read into SQL UUID and UUID ARRAY. A malformed string
+  rejects its record batch with a parse error.
 * ``test_iceberg_snapshot_resume_no_reingest`` — with at-least-once fault
   tolerance, suspending after a completed snapshot and resuming re-reads
   nothing: the data survives and the connector reports zero re-ingested
@@ -463,6 +466,75 @@ def test_iceberg_snapshot_uuid(pipeline_name):
         pipeline.stop(force=True)
     finally:
         loc.remove_if_local()
+
+
+@enterprise_only
+def test_iceberg_snapshot_uuid_from_string(pipeline_name):
+    """UUID text reads into UUID and UUID ARRAY. A malformed string rejects its batch."""
+    from pyiceberg.schema import Schema
+    from pyiceberg.types import ListType, LongType, NestedField, StringType
+    import pyarrow as pa
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "u", StringType(), required=False),
+        NestedField(3, "us", ListType(4, StringType(), False), required=False),
+    )
+    arrow_schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False),
+            pa.field("u", pa.string()),
+            pa.field("us", pa.list_(pa.string())),
+        ]
+    )
+    uuids = [str(uuidlib.UUID(int=i * 0x1111_1111_1111_1111)) for i in range(4)]
+    rows = [
+        {"id": i, "u": None if i == 0 else u, "us": None if i == 0 else [u, None]}
+        for i, u in enumerate(uuids)
+    ]
+    tables = {TABLE: rows, "t_bad": [{"id": 0, "u": "0123456789abcdef", "us": None}]}
+
+    locs = [IcebergTestLocation.create(pipeline_name) for _ in tables]
+    try:
+        ddl = []
+        for loc, (table, table_rows) in zip(locs, tables.items()):
+            loc.create_table(schema)
+            loc.append(pa.Table.from_pylist(table_rows, schema=arrow_schema))
+            connector = {
+                "name": CONNECTOR,
+                "transport": {
+                    "name": "iceberg_input",
+                    "config": loc.connector_config(mode="snapshot"),
+                },
+            }
+            connectors = json.dumps([connector]).replace("'", "''")
+            ddl.append(
+                f"CREATE TABLE {table} (id BIGINT NOT NULL, u UUID, us UUID ARRAY) "
+                f"WITH ('materialized' = 'true', 'connectors' = '{connectors}');"
+            )
+        pipeline = _build_pipeline(pipeline_name, "\n".join(ddl))
+        pipeline.start()
+        _wait_for_completed(pipeline, pipeline_name)
+
+        got = list(pipeline.query_arrow_dicts(f"SELECT * FROM {TABLE} ORDER BY id"))
+        assert got == rows
+
+        def bad_status():
+            return pipeline.input_connector_stats("t_bad", CONNECTOR)
+
+        wait_for_condition(
+            "parse error for the batch with a malformed UUID",
+            lambda: bad_status().metrics.num_parse_errors > 0,
+            timeout_s=60.0,
+            poll_interval_s=0.5,
+        )
+        assert "UUID parsing failed" in bad_status().parse_errors[0].message
+        assert list(pipeline.query("SELECT * FROM t_bad")) == []
+
+        pipeline.stop(force=True)
+    finally:
+        for loc in locs:
+            loc.remove_if_local()
 
 
 @enterprise_only

@@ -33,7 +33,6 @@ pub fn iceberg_input_serde_config() -> SqlSerdeConfig {
         // `order_columns` gives a decimal as its significand when the scale
         // matches; otherwise `serde_arrow` gives it as a string.
         .with_decimal_format(DecimalFormat::I128)
-        // Iceberg stores UUID as a physical 16-byte fixed binary, so the
-        // deserializer must read it as bytes, not a string.
+        // Iceberg `uuid` is 16 bytes. A `string` column is also decoded as a UUID.
         .with_uuid_format(UuidFormat::Binary)
 }
