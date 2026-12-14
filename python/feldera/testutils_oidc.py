@@ -15,6 +15,38 @@ from typing import Optional, Dict, Any
 from dataclasses import dataclass
 
 
+# The statuses with which the provider says that it cannot serve the request
+# now. A request with such an answer, or with no answer, is sent again.
+_TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_PROVIDER_ATTEMPTS = 4
+_PROVIDER_FIRST_WAIT_SECONDS = 2.0
+
+
+def _provider_request(method: str, url: str, **kwargs) -> requests.Response:
+    """Send a request to the OIDC provider, again after a transient failure.
+
+    The provider is an external service, so one slow or failed answer must not
+    fail a test run. The wait doubles after each attempt. Returns the answer of
+    the last attempt, also when its status is an error.
+    """
+    wait = _PROVIDER_FIRST_WAIT_SECONDS
+    for _ in range(_PROVIDER_ATTEMPTS - 1):
+        try:
+            response = requests.request(method, url, timeout=30, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            failure = repr(e)
+        else:
+            if response.status_code not in _TRANSIENT_STATUS_CODES:
+                return response
+            failure = f"status {response.status_code}"
+        print(
+            f"🔐 AUTH: {method} {url} failed ({failure}), next attempt in {wait:.0f}s"
+        )
+        time.sleep(wait)
+        wait *= 2
+    return requests.request(method, url, timeout=30, **kwargs)
+
+
 @dataclass
 class OidcTestConfig:
     """Configuration for OIDC authentication tests using Resource Owner Password Flow"""
@@ -65,7 +97,7 @@ class OidcTestHelper:
             discovery_url = (
                 f"{self.config.issuer.rstrip('/')}/.well-known/openid-configuration"
             )
-            response = requests.get(discovery_url, timeout=30)
+            response = _provider_request("GET", discovery_url)
             response.raise_for_status()
             self._discovery_doc = response.json()
         return self._discovery_doc
@@ -75,7 +107,7 @@ class OidcTestHelper:
         if self._jwks is None:
             discovery_doc = self.get_discovery_document()
             jwks_uri = discovery_doc["jwks_uri"]
-            response = requests.get(jwks_uri, timeout=30)
+            response = _provider_request("GET", jwks_uri)
             response.raise_for_status()
             self._jwks = response.json()
         return self._jwks
@@ -340,7 +372,7 @@ def fetch_oidc_token() -> Optional[Dict[str, Any]]:
             "Accept": "application/json",
         }
 
-        response = requests.post(token_endpoint, data=data, headers=headers, timeout=30)
+        response = _provider_request("POST", token_endpoint, data=data, headers=headers)
 
         if not response.ok:
             print(f"🔐 AUTH: ❌ Token request FAILED: {response.status_code}")

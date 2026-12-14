@@ -43,9 +43,16 @@ def test_retries_connect_failed():
     assert calls == 3
 
 
+def test_retries_auth_provider_unavailable():
+    # The manager could not verify the token, so it did not apply the request.
+    resp, calls = _request([_response(503, "AuthProviderUnavailable"), _response(200)])
+    assert resp.status_code == 200
+    assert calls == 2
+
+
 def test_gives_up_on_connect_failed_after_deadline():
     # Read when setting the deadline, then after each response.
-    times = iter([0.0, 0.0, helper.CONNECT_FAILED_RETRY_S])
+    times = iter([0.0, 0.0, helper.NOT_APPLIED_RETRY_S])
     resp, calls = _request(
         [
             _response(503, "PipelineInteractionConnectFailed"),
