@@ -270,6 +270,10 @@ public class SqlToRelCompiler implements IWritesLogs {
 
     /** Views which have been defined */
     private final Set<ProgramIdentifier> definedViews;
+    /** Records which user-defined functions, aggregates, and types the program uses.
+     * Shared among sub-compilers that are used to compile generated SQL.
+     * Unused declarations are reported at the end of compilation. */
+    private final UsedDeclarations usedDeclarations;
     // Changing this may break all sorts of things.  Calcite is very brittle to this kind of stuff.
     public static final Casing UNQUOTED_CASING = Casing.TO_LOWER;
     // Other databases that have this null collation:
@@ -388,6 +392,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         this.validator = null;
         this.converter = null;
         this.usedViewDeclarations = new HashSet<>();
+        this.usedDeclarations = new UsedDeclarations();
         this.declaredViews = new HashMap<>();
         this.relBuilder = this.converterConfig.getRelBuilderFactory()
                 .create(this.cluster, null)
@@ -398,7 +403,8 @@ public class SqlToRelCompiler implements IWritesLogs {
     }
 
     /** Create a copy of the 'source' compiler which can be used to compile
-     * some generated SQL without affecting its data structures */
+     * some generated SQL without affecting its data structures,
+     * except {@link #usedDeclarations} */
     public SqlToRelCompiler(SqlToRelCompiler source) {
         this(source, source.errorReporter);
     }
@@ -420,6 +426,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         this.copySchema(source.rootSchema);
         this.rootSchema.add(this.calciteCatalog.schemaName, this.calciteCatalog);
         this.usedViewDeclarations = new HashSet<>(source.usedViewDeclarations);
+        this.usedDeclarations = source.usedDeclarations;
         this.definedViews = new HashSet<>(source.definedViews);
         this.extraValidator = source.extraValidator;
         this.relBuilder = source.relBuilder;
@@ -564,6 +571,7 @@ public class SqlToRelCompiler implements IWritesLogs {
             reporter.reportWarning(dv.getPosition(), "Unused view declaration",
                     "Declared recursive view " + Utilities.singleQuote(declared.toString()) + " not used");
         }
+        this.usedDeclarations.report(reporter);
     }
 
     /** Additional validation tests on top of Calcite.
@@ -1027,6 +1035,7 @@ public class SqlToRelCompiler implements IWritesLogs {
             SqlIdentifier identifier = udtObject.getTypeName();
             ProgramIdentifier name = ProgramIdentifier.fromSqlId(identifier);
             if (this.udt.containsKey(name)) {
+                this.usedDeclarations.useType(name);
                 RelDataType result = Utilities.getExists(this.udt, name);
                 Boolean nullable = typeSpec.getNullable();
                 if (nullable != null && nullable)
@@ -2149,6 +2158,8 @@ public class SqlToRelCompiler implements IWritesLogs {
         if (decl.getReplace())
             throw new UnsupportedException("REPLACE not supported for CREATE AGGREGATE", object);
         validateUserDefinedName("Aggregate", decl.getName());
+        UsedDeclarations.Declaration declaration = this.usedDeclarations.start(
+                UsedDeclarations.DeclarationKind.AGGREGATE, decl.getName());
         List<Map.Entry<String, RelDataType>> parameters = Linq.map(
                 decl.getParameters(), param -> {
                     SqlAttributeDefinition attr = (SqlAttributeDefinition) param;
@@ -2165,6 +2176,8 @@ public class SqlToRelCompiler implements IWritesLogs {
             returnType = this.createNullableType(returnType);
         SqlUserDefinedAggregationFunction function = this.customFunctions.createAggregate(
                 object, decl.getName(), decl.isLinear(), structType, returnType);
+        this.usedDeclarations.end();
+        this.usedDeclarations.defineOperator(function, declaration);
         return new CreateAggregateStatement(node, function);
     }
 
@@ -2176,6 +2189,8 @@ public class SqlToRelCompiler implements IWritesLogs {
         if (decl.getReplace())
             throw new UnsupportedException("OR REPLACE not supported for CREATE FUNCTION", object);
         validateUserDefinedName("Function", decl.getName());
+        UsedDeclarations.Declaration declaration = this.usedDeclarations.start(
+                UsedDeclarations.DeclarationKind.FUNCTION, decl.getName());
         List<Map.Entry<String, RelDataType>> parameters = Linq.map(
                 decl.getParameters(), param -> {
                     SqlAttributeDefinition attr = (SqlAttributeDefinition) param;
@@ -2193,6 +2208,8 @@ public class SqlToRelCompiler implements IWritesLogs {
         RexNode bodyExp = this.createFunction(decl, sources);
         ExternalFunction function = this.customFunctions.createUDF(
                 CalciteObject.create(node), decl.getName(), structType, returnType, bodyExp);
+        this.usedDeclarations.end();
+        this.usedDeclarations.defineOperator(function, declaration);
         return new CreateFunctionStatement(node, function);
     }
 
@@ -2219,6 +2236,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         validated.accept(new WarnFloatingPointEquality(
                 this.getValidator(), this.errorReporter, this.sourcePositionRemap));
         validated.accept(new RejectFilter());
+        validated.accept(this.usedDeclarations.recordCalls());
         return DBSPCompiler.timed("Calcite.toRel", () -> converter.convertQuery(validated, false, true));
     }
 
@@ -2777,12 +2795,20 @@ public class SqlToRelCompiler implements IWritesLogs {
             }
         };
         ProgramIdentifier typeName = ProgramIdentifier.fromSqlId(ct.name);
+        UsedDeclarations.Declaration declaration = this.usedDeclarations.start(
+                UsedDeclarations.DeclarationKind.TYPE, ct.name);
         RelDataType relDataType = proto.apply(this.typeFactory);
-        this.rootSchema.add(typeName.name(), proto);
+        this.usedDeclarations.end();
+        // Calcite applies the proto to resolve the type name in a query
+        this.rootSchema.add(typeName.name(), factory -> {
+            this.usedDeclarations.useType(typeName);
+            return proto.apply(factory);
+        });
         CreateTypeStatement result = new CreateTypeStatement(node, ct, typeName, relDataType);
         boolean success = this.calciteCatalog.addType(typeName, this.errorReporter, result);
         if (!success)
             return null;
+        this.usedDeclarations.defineType(declaration);
         return result;
     }
 }
