@@ -310,6 +310,7 @@ class TestRetryBehavior:
             "PipelineInteractionNotDeployed",
             "PipelineInteractionConnectFailed",
             "CompilerUnavailable",
+            "AuthProviderUnavailable",
         ],
     )
     def test_post_503_not_applied_is_retried(self, code):

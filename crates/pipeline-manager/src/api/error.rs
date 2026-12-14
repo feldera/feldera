@@ -37,6 +37,7 @@ pub enum ApiError {
     BootstrapNotAllowed { error: String },
     RustUdfsNotAllowed,
     JsonBodyTooLarge { error: String },
+    AuthProviderUnavailable { issuer: String },
 }
 
 impl DetailedError for ApiError {
@@ -68,6 +69,7 @@ impl DetailedError for ApiError {
             Self::BootstrapNotAllowed { .. } => Cow::from("BootstrapNotAllowed"),
             Self::RustUdfsNotAllowed => Cow::from("RustUdfsNotAllowed"),
             Self::JsonBodyTooLarge { .. } => Cow::from("JsonBodyTooLarge"),
+            Self::AuthProviderUnavailable { .. } => Cow::from("AuthProviderUnavailable"),
         }
     }
 }
@@ -170,6 +172,12 @@ impl Display for ApiError {
                     "{error} Raise the limit with --max-json-body-bytes or FELDERA_MAX_JSON_BODY_BYTES."
                 )
             }
+            Self::AuthProviderUnavailable { issuer } => {
+                write!(
+                    f,
+                    "The authentication provider '{issuer}' did not send its signing keys, so the server cannot verify the bearer token. The token is not rejected. Try again in a few seconds. If the error continues, make sure that the server can connect to the provider."
+                )
+            }
         }
     }
 }
@@ -209,6 +217,7 @@ impl ResponseError for ApiError {
             Self::BootstrapNotAllowed { .. } => StatusCode::BAD_REQUEST,
             Self::RustUdfsNotAllowed => StatusCode::BAD_REQUEST,
             Self::JsonBodyTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::AuthProviderUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 

@@ -8,7 +8,7 @@ use crate::db::probe::DbProbe;
 use crate::db::storage_postgres::StoragePostgres;
 use crate::error::ManagerError;
 use crate::license::LicenseCheck;
-use crate::oidc::fetch::OidcClients;
+use crate::oidc::fetch::{OidcClients, STARTUP_RETRY_WINDOW};
 use crate::oidc::userinfo::UserProfileCache;
 use crate::runner::interaction::RunnerInteraction;
 use crate::unstable_features;
@@ -1211,12 +1211,9 @@ pub(crate) struct ServerState {
     /// Which logins have had their profile read from the identity provider
     /// recently, and where each issuer's UserInfo endpoint lives.
     pub user_profiles: Arc<Mutex<UserProfileCache>>,
-    /// Roots an OIDC fetch trusts on top of the platform's, read once here so
-    /// that authenticating a request never touches the filesystem.
-    pub oidc_root_certs: Vec<reqwest::Certificate>,
     /// The HTTP clients OIDC fetches use, built once: constructing one loads
     /// the platform's root certificate store, which is far too slow to do per
-    /// request.
+    /// request. They trust the configured roots on top of the platform's.
     pub oidc_clients: OidcClients,
     probe: Arc<Mutex<DbProbe>>,
     pub demos: Vec<Demo>,
@@ -1247,7 +1244,6 @@ impl ServerState {
             issuer_jwk_cache: Arc::new(Mutex::new(IssuerJwkCache::new())),
             user_profiles: Arc::new(Mutex::new(UserProfileCache::new())),
             oidc_clients: OidcClients::new(&oidc_root_certs)?,
-            oidc_root_certs,
             probe: DbProbe::new(db_copy).await,
             demos,
             license_check,
@@ -1323,11 +1319,19 @@ pub async fn run(
     let state = WebData::new(
         ServerState::new(common_config.clone(), api_config.clone(), db, license_check).await?,
     );
+    // One window for all the startup fetches from the login provider.
+    let give_up_at = tokio::time::Instant::now() + STARTUP_RETRY_WINDOW;
     let auth_configuration = match api_config.auth_provider {
         crate::config::AuthProviderType::None => None,
         crate::config::AuthProviderType::AwsCognito => Some(crate::auth::aws_auth_config()),
         crate::config::AuthProviderType::GenericOidc => {
-            match crate::auth::generic_oidc_auth_config(&api_config, &state.oidc_root_certs).await {
+            match crate::auth::generic_oidc_auth_config(
+                &api_config,
+                &state.oidc_clients,
+                give_up_at,
+            )
+            .await
+            {
                 Ok(config) => Some(config),
                 Err(e) => {
                     error!("Failed to configure generic OIDC authentication: {}", e);
@@ -1339,6 +1343,9 @@ pub async fn run(
             }
         }
     };
+    if let Some(auth_configuration) = &auth_configuration {
+        crate::auth::prefetch_login_jwks(&state, &auth_configuration.provider, give_up_at).await;
+    }
     // We instantiate an awc::Client that can be used if the api-server needs to
     // make outgoing calls. This object is not meant to have more than one instance
     // per thread (otherwise, it causes high resource pressure on both CPU and fds).

@@ -54,7 +54,8 @@ _NOT_APPLIED_STATUS_CODES = frozenset({408, 429})
 
 # Manager error codes sent with a 503 when the request was not applied: the
 # database rolled back the transaction, or the manager refused the request
-# before any side effect. One exception: pause, resume, activate and approve
+# before any side effect. `AuthProviderUnavailable` is such a refusal: the
+# manager could not get the keys that verify the bearer token. One exception: pause, resume, activate and approve
 # forward to the pipeline before a database call, so a DB error code there can
 # follow an applied action. Repeating those actions asks for the same state,
 # so the retry is harmless.
@@ -65,6 +66,7 @@ _NOT_APPLIED_ERROR_CODES = frozenset(
         "PipelineInteractionNotDeployed",
         "PipelineInteractionConnectFailed",
         "CompilerUnavailable",
+        "AuthProviderUnavailable",
     }
 )
 
