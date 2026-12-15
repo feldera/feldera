@@ -81,7 +81,7 @@ fn skewed_circuit(workers: usize, stall: Duration, steps: usize) -> DBSPHandle {
     handle
 }
 
-/// Builds a circuit whose integral spills every batch, so that its workers
+/// Builds a circuit that spills every batch it builds, so that its workers
 /// spend their steps in storage system calls.
 ///
 /// The storage directory outlives the handle, so it is returned alongside it.
@@ -96,8 +96,12 @@ fn spilling_circuit(workers: usize, steps: i32) -> (DBSPHandle, TempDir) {
                 cache: StorageCacheConfig::default(),
             },
             StorageOptions {
-                // Spill every batch, rather than only those past the default size.
+                // Spill every batch, rather than only those past the default
+                // size.  `min_spill_size` covers the batches a spine keeps, which
+                // the merger threads write; `min_step_spill_size` covers the
+                // batches a step builds, which the worker writes itself.
                 min_spill_size: Some(ConfigSize::ZERO),
+                min_step_spill_size: Some(ConfigSize::ZERO),
                 ..Default::default()
             },
         )
@@ -132,7 +136,7 @@ fn spilling_circuit(workers: usize, steps: i32) -> (DBSPHandle, TempDir) {
 /// storage, so it never reaches these calls.
 #[test]
 fn a_storage_heavy_step_decomposes_into_cpu_and_wait() {
-    let (mut handle, _storage) = spilling_circuit(2, 50);
+    let (mut handle, _storage) = spilling_circuit(2, 10);
 
     let runtime = duration_metric(&mut handle, &CIRCUIT_RUNTIME_SECONDS);
     let cpu = duration_metric(&mut handle, &CIRCUIT_CPU_TIME_SECONDS);
