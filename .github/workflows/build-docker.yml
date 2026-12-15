@@ -2,6 +2,10 @@ name: Build and Publish Docker Image
 
 on:
   workflow_call:
+    outputs:
+      image_digest:
+        description: "Digest of the multi-arch image this run pushed, sha256:<hex>"
+        value: ${{ jobs.merge-manifests.outputs.digest }}
 
 permissions:
   contents: read
@@ -134,6 +138,8 @@ jobs:
     name: Merge Docker Manifests
     runs-on: ubuntu-latest-amd64
     needs: build-docker
+    outputs:
+      digest: ${{ steps.inspect.outputs.digest }}
     steps:
       - name: Download digests
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -172,8 +178,18 @@ jobs:
             $(printf '${{ vars.FELDERA_IMAGE_NAME }}@sha256:%s ' *)
 
       - name: Inspect image
+        id: inspect
+        env:
+          IMAGE_REF: ${{ vars.FELDERA_IMAGE_NAME }}:${{ steps.meta.outputs.version }}
         run: |
-          docker buildx imagetools inspect ${{ vars.FELDERA_IMAGE_NAME }}:${{ steps.meta.outputs.version }}
+          docker buildx imagetools inspect "$IMAGE_REF"
+          # tests pull by this digest, so a later push to the tag cannot change what they run
+          digest=$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{json .Manifest}}' | jq -r .digest)
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Could not read the image digest, got: $digest"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:

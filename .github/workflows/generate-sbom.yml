@@ -2,6 +2,11 @@ name: Generate SBOMs
 
 on:
   workflow_call:
+    inputs:
+      image_digest:
+        description: "Image digest to scan, sha256:<hex>. Empty means this ref's sha- tag."
+        required: false
+        type: string
 
 env:
   REGISTRY: ghcr.io
@@ -32,9 +37,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create image SBOM
+        env:
+          IMAGE_REF: ${{ vars.FELDERA_IMAGE_NAME }}${{ inputs.image_digest && format('@{0}', inputs.image_digest) || format(':sha-{0}', github.sha) }}
         run: |
-          IMAGE_REF=${{ vars.FELDERA_IMAGE_NAME }}:sha-${GITHUB_SHA}
-          syft "$IMAGE_REF" --output spdx-json=feldera-sbom-image-${GITHUB_SHA}.spdx.json
+          syft "$IMAGE_REF" --output "spdx-json=feldera-sbom-image-${GITHUB_SHA}.spdx.json"
 
       - name: Download web-console and profiler-app SBOMs
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7

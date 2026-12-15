@@ -7,6 +7,10 @@ on:
         description: "Image tag to test. Empty means this ref's own sha- tag."
         required: false
         type: string
+      image_digest:
+        description: "Image digest to test, sha256:<hex>. Wins over image_tag."
+        required: false
+        type: string
   workflow_dispatch:
     inputs:
       image_tag:
@@ -28,8 +32,8 @@ jobs:
 
     services:
       pipeline-manager:
-        # the sha- tag comes from this repo's own build; pin by digest later
-        image: ${{ vars.FELDERA_IMAGE_NAME }}:${{ inputs.image_tag || format('sha-{0}', github.sha) }} # zizmor: ignore[unpinned-images]
+        # pinned by digest in the merge queue; a manual run may still pass a tag
+        image: ${{ vars.FELDERA_IMAGE_NAME }}${{ inputs.image_digest && format('@{0}', inputs.image_digest) || format(':{0}', inputs.image_tag || format('sha-{0}', github.sha)) }} # zizmor: ignore[unpinned-images]
         env:
           AUTH_PROVIDER: none
           RUST_LOG: info
@@ -107,7 +111,7 @@ jobs:
     runs-on: ubuntu-latest-amd64
     timeout-minutes: 20
     env:
-      FELDERA_IMAGE: ${{ vars.FELDERA_IMAGE_NAME }}:${{ inputs.image_tag || format('sha-{0}', github.sha) }}
+      FELDERA_IMAGE: ${{ vars.FELDERA_IMAGE_NAME }}${{ inputs.image_digest && format('@{0}', inputs.image_digest) || format(':{0}', inputs.image_tag || format('sha-{0}', github.sha)) }}
       OIDC_ISSUER: http://localhost:9876
 
     steps:

@@ -8,6 +8,10 @@ on:
         description: "Image tag to test. Empty means this ref's own sha- tag."
         required: false
         type: string
+      image_digest:
+        description: "Image digest to test, sha256:<hex>. Wins over image_tag."
+        required: false
+        type: string
   workflow_dispatch:
     inputs:
       image_tag:
@@ -36,7 +40,7 @@ jobs:
           docker network create --internal --driver bridge no-internet-net
       - name: Start pipeline-manager in background
         env:
-          FELDERA_IMAGE: ${{ vars.FELDERA_IMAGE_NAME }}:${{ inputs.image_tag || format('sha-{0}', github.sha) }}
+          FELDERA_IMAGE: ${{ vars.FELDERA_IMAGE_NAME }}${{ inputs.image_digest && format('@{0}', inputs.image_digest) || format(':{0}', inputs.image_tag || format('sha-{0}', github.sha)) }}
         run: |
           docker run -d \
             --pull missing \
@@ -100,7 +104,7 @@ jobs:
       # same port.
       - name: Start pipeline-manager with HTTPS
         env:
-          FELDERA_IMAGE: ${{ vars.FELDERA_IMAGE_NAME }}:${{ inputs.image_tag || format('sha-{0}', github.sha) }}
+          FELDERA_IMAGE: ${{ vars.FELDERA_IMAGE_NAME }}${{ inputs.image_digest && format('@{0}', inputs.image_digest) || format(':{0}', inputs.image_tag || format('sha-{0}', github.sha)) }}
         run: |
           mkdir test-tls
           echo -e "[x509_v3]\nsubjectAltName = @alt_names\n\n[alt_names]\nDNS.1 = localhost\nIP.1 = 127.0.0.1\n" > test-tls/x509_v3_test.ext
@@ -169,7 +173,7 @@ jobs:
         run: uv run --locked pytest tests/platform_rbac --timeout=2400 --maxfail=1 -vv
         working-directory: python
         env:
-          FELDERA_TEST_IMAGE: ${{ vars.FELDERA_IMAGE_NAME }}:${{ inputs.image_tag || format('sha-{0}', github.sha) }}
+          FELDERA_TEST_IMAGE: ${{ vars.FELDERA_IMAGE_NAME }}${{ inputs.image_digest && format('@{0}', inputs.image_digest) || format(':{0}', inputs.image_tag || format('sha-{0}', github.sha)) }}
           PYTHONPATH: ${{ github.workspace }}/python
 
       - name: Logs & Cleanup
@@ -212,8 +216,8 @@ jobs:
       image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
     services:
       pipeline-manager:
-        # the sha- tag comes from this repo's own build; pin by digest later
-        image: ${{ vars.FELDERA_IMAGE_NAME }}:${{ inputs.image_tag || format('sha-{0}', github.sha) }} # zizmor: ignore[unpinned-images]
+        # pinned by digest in the merge queue; a manual run may still pass a tag
+        image: ${{ vars.FELDERA_IMAGE_NAME }}${{ inputs.image_digest && format('@{0}', inputs.image_digest) || format(':{0}', inputs.image_tag || format('sha-{0}', github.sha)) }} # zizmor: ignore[unpinned-images]
         env:
           AUTH_PROVIDER: ${{ vars.OIDC_TEST_ISSUER && 'generic-oidc' || 'none' }}
           FELDERA_AUTH_CLIENT_ID: ${{ vars.OIDC_TEST_CLIENT_ID }}
@@ -284,8 +288,8 @@ jobs:
       image: us-central1-docker.pkg.dev/feldera-ci/ghcr-remote/feldera/feldera-dev:sha-6b55e7712dc63d4bef432a1468e360209a32c2e3
     services:
       pipeline-manager:
-        # the sha- tag comes from this repo's own build; pin by digest later
-        image: ${{ vars.FELDERA_IMAGE_NAME }}:${{ inputs.image_tag || format('sha-{0}', github.sha) }} # zizmor: ignore[unpinned-images]
+        # pinned by digest in the merge queue; a manual run may still pass a tag
+        image: ${{ vars.FELDERA_IMAGE_NAME }}${{ inputs.image_digest && format('@{0}', inputs.image_digest) || format(':{0}', inputs.image_tag || format('sha-{0}', github.sha)) }} # zizmor: ignore[unpinned-images]
         env:
           # Configure OIDC authentication if available, otherwise use no auth
           AUTH_PROVIDER: ${{ vars.OIDC_TEST_ISSUER && 'generic-oidc' || 'none' }}
