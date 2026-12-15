@@ -1716,6 +1716,50 @@ async fn prepare_workspace(
     Ok(())
 }
 
+/// Whether `static-connectors` of the runtime at `runtime_sources` declares the `fips`
+/// feature. Cargo fails a build that requests a feature the runtime lacks.
+async fn runtime_has_fips_feature(runtime_sources: &Path) -> Result<bool, RustCompilationError> {
+    let manifest_path = runtime_sources.join("crates/static-connectors/Cargo.toml");
+    let manifest = match tokio::fs::read_to_string(&manifest_path).await {
+        Ok(manifest) => manifest,
+        // Runtimes from before `static-connectors`.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(RustCompilationError::SystemError(format!(
+                "Unable to read '{}': {e}",
+                manifest_path.display()
+            )));
+        }
+    };
+    let manifest: toml::Table = manifest.parse().map_err(|e| {
+        RustCompilationError::SystemError(format!(
+            "Unable to parse '{}': {e}",
+            manifest_path.display()
+        ))
+    })?;
+    Ok(manifest
+        .get("features")
+        .and_then(|features| features.get("fips"))
+        .is_some())
+}
+
+/// The cargo features that the pipeline build requests from the runtime at `runtime_sources`.
+///
+/// Enterprise pipelines run their cryptography on the FIPS module when the compiler does.
+/// Only the Enterprise images ship the module for pipelines: the OSS images build this
+/// binary with `fips`, but their pipelines compile without the module. Runtimes from
+/// before the split of `fips` from `feldera-enterprise` either lack the feature or turn it
+/// on through `feldera-enterprise`.
+async fn pipeline_cargo_features(
+    runtime_sources: &Path,
+) -> Result<Vec<&'static str>, RustCompilationError> {
+    let is_enterprise_fips_build = cfg!(all(feature = "feldera-enterprise", feature = "fips"));
+    if is_enterprise_fips_build && runtime_has_fips_feature(runtime_sources).await? {
+        return Ok(vec!["static-connectors/fips"]);
+    }
+    Ok(Vec::new())
+}
+
 /// Calls the compiler on the project with the provided source checksum and using the compilation profile.
 #[allow(clippy::too_many_arguments)]
 async fn call_compiler(
@@ -1787,6 +1831,11 @@ async fn call_compiler(
         .arg(profile.to_string())
         // rustc diagnostics as JSON on stdout; `human` cannot be combined with `json`.
         .arg("--message-format=json");
+    for feature in
+        pipeline_cargo_features(Path::new(&runtime_selector.runtime_sources(config))).await?
+    {
+        command.arg("--features").arg(feature);
+    }
 
     let compilation_info = run_cargo_build(
         command,
@@ -2747,8 +2796,8 @@ mod test {
     use crate::compiler::rust_compiler::{
         STALE_TEMP_UPLOAD_MAX_AGE, calculate_source_checksum, decide_cleanup,
         decide_pipeline_binary_cleanup, is_permanent_upload_rejection, pipeline_binary_filename,
-        program_info_filename, sccache_env_vars, sccache_message, valid_pipeline_binary_filenames,
-        valid_program_info_filenames,
+        pipeline_cargo_features, program_info_filename, runtime_has_fips_feature, sccache_env_vars,
+        sccache_message, valid_pipeline_binary_filenames, valid_program_info_filenames,
     };
     use crate::compiler::test::{CompilerTest, list_content_as_sorted_names};
     use crate::compiler::util::{
@@ -2762,6 +2811,48 @@ mod test {
     use crate::db::types::utils::validate_program_info;
     use crate::db::types::version::Version;
     use std::collections::HashSet;
+    use std::path::Path;
+
+    /// Only a runtime whose `static-connectors` declares `fips` gets the feature requested.
+    #[tokio::test]
+    async fn runtime_fips_feature_follows_static_connectors_manifest() {
+        let runtime = tempfile::tempdir().unwrap();
+        assert!(!runtime_has_fips_feature(runtime.path()).await.unwrap());
+
+        let manifest_dir = runtime.path().join("crates/static-connectors");
+        tokio::fs::create_dir_all(&manifest_dir).await.unwrap();
+        let manifest = manifest_dir.join("Cargo.toml");
+        tokio::fs::write(&manifest, "[features]\nfeldera-enterprise = []\n")
+            .await
+            .unwrap();
+        assert!(!runtime_has_fips_feature(runtime.path()).await.unwrap());
+
+        tokio::fs::write(&manifest, "[features]\nfips = [\"dbsp_connectors/fips\"]\n")
+            .await
+            .unwrap();
+        assert!(runtime_has_fips_feature(runtime.path()).await.unwrap());
+    }
+
+    /// The platform runtime builds pipelines on the FIPS module.
+    #[tokio::test]
+    async fn platform_runtime_has_fips_feature() {
+        let repository_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert!(runtime_has_fips_feature(&repository_root).await.unwrap());
+    }
+
+    /// Only an Enterprise build with `fips` requests the FIPS module for pipelines; an OSS
+    /// build with `fips` does not.
+    #[tokio::test]
+    async fn pipeline_fips_module_needs_enterprise_and_fips() {
+        let repository_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let features = pipeline_cargo_features(&repository_root).await.unwrap();
+        let is_enterprise_fips_build = cfg!(all(feature = "feldera-enterprise", feature = "fips"));
+        assert_eq!(
+            features == ["static-connectors/fips"],
+            is_enterprise_fips_build,
+            "{features:?}"
+        );
+    }
 
     /// A pipeline with Rust UDFs fails to compile when the instance does not allow them.
     #[tokio::test]
