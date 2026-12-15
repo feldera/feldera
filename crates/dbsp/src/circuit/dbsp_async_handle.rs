@@ -44,7 +44,7 @@ pub(super) enum PoolResponse {
     Lir(LirCircuit),
 }
 
-/// A command paired with a per-command reply channel for [`AsyncDBSPHandle`].
+/// A command paired with a per-command reply channel for [`DBSPAsyncHandle`].
 ///
 /// Using a dedicated oneshot per command means dropping an in-flight future
 /// simply discards its reply when the worker finishes, without blocking the
@@ -62,14 +62,14 @@ pub(super) type PoolRequest = (PoolCommand, oneshot::Sender<Result<PoolResponse,
 /// worker; commands execute in FIFO order, and the dropped future's reply is
 /// discarded cleanly.
 #[derive(Debug)]
-pub struct AsyncDBSPHandle {
+pub struct DBSPAsyncHandle {
     runtime: Option<RuntimeHandle>,
     command_sender: Option<Sender<PoolRequest>>,
     fingerprint: u64,
     main_transaction_start: Option<Instant>,
 }
 
-impl AsyncDBSPHandle {
+impl DBSPAsyncHandle {
     pub(super) fn new(
         runtime: RuntimeHandle,
         command_sender: Sender<PoolRequest>,
@@ -327,7 +327,7 @@ impl AsyncDBSPHandle {
     }
 }
 
-impl Drop for AsyncDBSPHandle {
+impl Drop for DBSPAsyncHandle {
     fn drop(&mut self) {
         if self.runtime.is_some() {
             let _ = self.kill_inner();

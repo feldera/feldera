@@ -1,7 +1,7 @@
 use dbsp::circuit::{CircuitConfig, CircuitStorageConfig, StorageConfig, StorageOptions};
 use dbsp::utils::Tup2;
 use dbsp::{
-    AsyncDBSPHandle, DBSPHandle, OrdZSet, OutputHandle, PoolConfig, Runtime, RuntimePool,
+    DBSPAsyncHandle, DBSPHandle, OrdZSet, OutputHandle, PoolConfig, Runtime, RuntimePool,
     ZSetHandle, zset,
 };
 use futures::{FutureExt, future::join_all};
@@ -30,7 +30,7 @@ fn dedicated_circuit(
 fn pooled_circuit(
     pool: &RuntimePool,
     config: CircuitConfig,
-) -> (AsyncDBSPHandle, (ZSetHandle<u64>, OutputHandle<OrdZSet<u64>>)) {
+) -> (DBSPAsyncHandle, (ZSetHandle<u64>, OutputHandle<OrdZSet<u64>>)) {
     pool.init_circuit(config, |c| {
         let (stream, input) = c.add_input_zset::<u64>();
         Ok((input, stream.distinct().output()))
@@ -389,7 +389,7 @@ fn distinct_pool_threads_run_concurrently() {
         handles.push(handle);
     }
     futures::executor::block_on(async {
-        for result in join_all(handles.iter_mut().map(AsyncDBSPHandle::transaction)).await {
+        for result in join_all(handles.iter_mut().map(DBSPAsyncHandle::transaction)).await {
             result.unwrap();
         }
     });

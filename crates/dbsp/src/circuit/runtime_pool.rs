@@ -1,7 +1,7 @@
 //! Pinned single-worker circuits sharing foreground and merger threads.
 
 use super::CircuitConfig;
-use super::async_dbsp_handle::{AsyncDBSPHandle, PoolCommand, PoolRequest, PoolResponse};
+use super::dbsp_async_handle::{DBSPAsyncHandle, PoolCommand, PoolRequest, PoolResponse};
 use super::dbsp_handle::Mode;
 use super::runtime::{RuntimeHandle, WorkerPanicInfo};
 use crate::profile::{Profiler, RuntimeIdle};
@@ -332,13 +332,13 @@ impl RuntimePool {
         self.0.runtime.panic_receiver()
     }
 
-    /// Initialize a single-worker circuit hosted on this pool, returning an
-    /// [`AsyncDBSPHandle`] and the constructor's output handles.
+    /// Initialize a single-worker circuit hosted on this pool, returning a
+    /// [`DBSPAsyncHandle`] and the constructor's output handles.
     pub fn init_circuit<F, T>(
         &self,
         config: impl Into<CircuitConfig>,
         constructor: F,
-    ) -> Result<(AsyncDBSPHandle, T), Error>
+    ) -> Result<(DBSPAsyncHandle, T), Error>
     where
         F: FnOnce(&mut RootCircuit) -> Result<T, anyhow::Error> + Clone + Send + 'static,
         T: Send + 'static,
@@ -476,7 +476,7 @@ impl RuntimePool {
             }
         };
         let handle = RuntimeHandle::pooled(runtime, registration);
-        let dbsp = AsyncDBSPHandle::new(handle, commands, fingerprint);
+        let dbsp = DBSPAsyncHandle::new(handle, commands, fingerprint);
         Ok((dbsp, io))
     }
 }

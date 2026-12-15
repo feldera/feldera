@@ -14,10 +14,10 @@
 //! feeding data into the circuits and output handles for obtaining their
 //! output.
 
-mod async_dbsp_handle;
+mod dbsp_async_handle;
 mod dbsp_handle;
 mod runtime_pool;
-pub use async_dbsp_handle::AsyncDBSPHandle;
+pub use dbsp_async_handle::DBSPAsyncHandle;
 pub use runtime_pool::{PoolConfig, PoolStats, RuntimePool};
 
 pub(crate) mod runtime;

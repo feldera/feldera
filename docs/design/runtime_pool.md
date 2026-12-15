@@ -151,11 +151,11 @@ does not stall other circuits on the same worker.
    the selected physical worker.
 5. The pool sends a `Create` message to the worker. The worker builds the
    circuit graph on its own thread with the local Tokio runtime of the worker.
-6. The caller gets an `AsyncDBSPHandle` and the input handles.
+6. The caller gets a `DBSPAsyncHandle` and the input handles.
 
 ### Commands and transactions
 
-Pooled circuits are controlled through `AsyncDBSPHandle`, where each command
+Pooled circuits are controlled through `DBSPAsyncHandle`, where each command
 carries a per-command oneshot reply channel. The handle sends the command to
 the circuit and wakes the worker. The worker puts the circuit at the back of
 its ready queue. When the circuit gets to the front, the worker runs one turn.
@@ -166,12 +166,12 @@ runs the first step. If the transaction requires more steps, the worker puts
 the circuit at the back of the ready queue again. When the command finishes,
 the worker sends the reply on the command's oneshot reply channel.
 
-Use `AsyncDBSPHandle` methods such as `transaction().await` and
+Use `DBSPAsyncHandle` methods such as `transaction().await` and
 `retrieve_profile().await` to wait without a blocked thread. Use
 `accumulate_output()` to read the full delta of a transaction. One transaction
 can contain more than one step.
 
-If the caller drops an `AsyncDBSPHandle` command future, the submitted work
+If the caller drops a `DBSPAsyncHandle` command future, the submitted work
 continues. When it finishes, the worker discards the reply on the closed
 oneshot channel without blocking or corrupting later commands. Commands execute
 in FIFO order on each worker, so subsequent commands naturally run after any
@@ -183,7 +183,7 @@ administrative commands, or background merger work.
 
 ### Removal
 
-1. The caller drops the `AsyncDBSPHandle` or calls `kill()`.
+1. The caller drops the `DBSPAsyncHandle` or calls `kill()`.
 2. The handle stops the circuit. Stopping the circuit raises its child kill
    signal, cancels its merger tasks, and wakes its auxiliary threads. Then the
    handle sends a `Remove` message to the worker.

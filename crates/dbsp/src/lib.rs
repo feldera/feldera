@@ -100,7 +100,7 @@ pub use crate::time::Timestamp;
 pub use algebra::{DynZWeight, ZWeight};
 
 pub use circuit::{
-    AsyncDBSPHandle, ChildCircuit, Circuit, CircuitBase, CircuitHandle, Consensus, DBSPHandle,
+    ChildCircuit, Circuit, CircuitBase, CircuitHandle, Consensus, DBSPAsyncHandle, DBSPHandle,
     NestedCircuit, PoolConfig, PoolStats, RootCircuit, Runtime, RuntimeError, RuntimePool,
     SchedulerError, Stream, WeakRuntime,
 };

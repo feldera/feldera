@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 use dbsp::circuit::{CircuitConfig, CircuitStorageConfig, StorageConfig, StorageOptions};
 use dbsp::utils::Tup2;
-use dbsp::{AsyncDBSPHandle, DBSPHandle, OrdZSet, PoolConfig, Runtime, RuntimePool};
+use dbsp::{DBSPAsyncHandle, DBSPHandle, OrdZSet, PoolConfig, Runtime, RuntimePool};
 use futures::future::join_all;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ struct Args {
 }
 
 enum Handle {
-    Pooled(AsyncDBSPHandle),
+    Pooled(DBSPAsyncHandle),
     Dedicated(DBSPHandle),
 }
 
