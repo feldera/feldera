@@ -1,6 +1,9 @@
 use dbsp::circuit::{CircuitConfig, CircuitStorageConfig, StorageConfig, StorageOptions};
 use dbsp::utils::Tup2;
-use dbsp::{DBSPHandle, OrdZSet, OutputHandle, PoolConfig, Runtime, RuntimePool, ZSetHandle, zset};
+use dbsp::{
+    AsyncDBSPHandle, DBSPHandle, OrdZSet, OutputHandle, PoolConfig, Runtime, RuntimePool,
+    ZSetHandle, zset,
+};
 use futures::{FutureExt, future::join_all};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,13 +25,23 @@ fn circuit(config: CircuitConfig) -> (DBSPHandle, (ZSetHandle<u64>, OutputHandle
     .unwrap()
 }
 
+fn async_circuit(
+    config: CircuitConfig,
+) -> (AsyncDBSPHandle, (ZSetHandle<u64>, OutputHandle<OrdZSet<u64>>)) {
+    Runtime::init_circuit_async(config, |c| {
+        let (stream, input) = c.add_input_zset::<u64>();
+        Ok((input, stream.distinct().output()))
+    })
+    .unwrap()
+}
+
 #[test]
 fn pooled_and_dedicated_retractions_match() {
     let pool = pool(2);
     let mut queries = (0..8)
-        .map(|_| circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone())))
+        .map(|_| async_circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone())))
         .collect::<Vec<_>>();
-    let (mut dedicated, (input, output)) = circuit(CircuitConfig::with_workers(2));
+    let (mut dedicated, (input, output)) = async_circuit(CircuitConfig::with_workers(2));
     for data in [
         vec![Tup2(1, 1), Tup2(2, 2)],
         vec![Tup2(2, -1)],
@@ -40,8 +53,8 @@ fn pooled_and_dedicated_retractions_match() {
         }
         futures::executor::block_on(async {
             let (dedicated_result, pooled_results) = futures::join!(
-                dedicated.transaction_async(),
-                join_all(queries.iter_mut().map(|(h, _)| h.transaction_async()))
+                dedicated.transaction(),
+                join_all(queries.iter_mut().map(|(h, _)| h.transaction()))
             );
             dedicated_result.unwrap();
             for result in pooled_results {
@@ -178,21 +191,21 @@ fn drop_one_circuit_and_shutdown_pool() {
 fn dropped_async_future_is_drained_before_next_transaction() {
     let pool = pool(1);
     let (mut query, (input, output)) =
-        circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool));
+        async_circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool));
     input.push(1, 1);
-    let _ = query.transaction_async().now_or_never();
+    let _ = query.transaction().now_or_never();
     // The first transaction remains pending even if its future was dropped.
-    query.commit_progress().unwrap();
+    futures::executor::block_on(query.commit_progress()).unwrap();
     assert_eq!(output.consolidate(), zset! {1 => 1});
     input.push(2, 1);
-    query.transaction().unwrap();
+    futures::executor::block_on(query.transaction()).unwrap();
     assert_eq!(output.consolidate(), zset! {2 => 1});
 }
 
 #[test]
 fn foreground_panic_stops_pool_and_wakes_async_callers() {
     let pool = pool(1);
-    let (mut bad, _) = Runtime::init_circuit(
+    let (mut bad, _) = Runtime::init_circuit_async(
         CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
         |c| {
             let (stream, input) = c.add_input_zset::<u64>();
@@ -201,9 +214,10 @@ fn foreground_panic_stops_pool_and_wakes_async_callers() {
         },
     )
     .unwrap();
-    let (mut good, _) = circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    let (mut good, _) =
+        async_circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
     futures::executor::block_on(async {
-        let (bad, good) = futures::join!(bad.transaction_async(), good.transaction_async());
+        let (bad, good) = futures::join!(bad.transaction(), good.transaction());
         assert!(bad.is_err());
         assert!(good.is_err());
     });
@@ -296,7 +310,7 @@ fn shared_mergers_spill_independent_circuits() {
         .map(|id| {
             let path = temp.path().join(format!("circuit-{id}"));
             std::fs::create_dir_all(&path).unwrap();
-            circuit(
+            async_circuit(
                 CircuitConfig::with_workers(1)
                     .with_runtime_pool(pool.clone())
                     .with_storage(Some(storage(&path))),
@@ -308,7 +322,7 @@ fn shared_mergers_spill_independent_circuits() {
             input.push(id as u64 * 1000 + round, 1);
         }
         futures::executor::block_on(async {
-            for result in join_all(queries.iter_mut().map(|(h, _)| h.transaction_async())).await {
+            for result in join_all(queries.iter_mut().map(|(h, _)| h.transaction())).await {
                 result.unwrap();
             }
         });
@@ -317,12 +331,16 @@ fn shared_mergers_spill_independent_circuits() {
         }
     }
     for (h, _) in &mut queries {
-        h.start_compaction().unwrap();
-        h.wait_for_compaction(Duration::from_secs(30)).unwrap();
+        futures::executor::block_on(h.start_compaction()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !futures::executor::block_on(h.is_compaction_complete()).unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     drop(queries.remove(0));
     for (h, _) in &mut queries {
-        h.transaction().unwrap();
+        futures::executor::block_on(h.transaction()).unwrap();
     }
     drop(queries);
     assert_eq!(pool.stats().registered_circuits, 0);
@@ -338,7 +356,7 @@ fn transactions_yield_between_steps_but_not_inside_a_step() {
     let (release, released) = crossbeam::channel::bounded(1);
     let once = Arc::new(AtomicBool::new(false));
     let a_events = events.clone();
-    let (mut a, input) = Runtime::init_circuit(
+    let (mut a, input) = Runtime::init_circuit_async(
         CircuitConfig::with_workers(1)
             .with_runtime_pool(pool.clone())
             .with_splitter_chunk_size_records(1),
@@ -358,7 +376,7 @@ fn transactions_yield_between_steps_but_not_inside_a_step() {
     )
     .unwrap();
     let b_events = events.clone();
-    let (mut b, _) = Runtime::init_circuit(
+    let (mut b, _) = Runtime::init_circuit_async(
         CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
         move |c| {
             let (stream, input) = c.add_input_zset::<u64>();
@@ -368,14 +386,14 @@ fn transactions_yield_between_steps_but_not_inside_a_step() {
     )
     .unwrap();
     input.append(&mut (0..16).map(|x| Tup2(x, 1)).collect());
-    assert!(a.transaction_async().now_or_never().is_none());
+    assert!(a.transaction().now_or_never().is_none());
     entry.recv_timeout(Duration::from_secs(30)).unwrap();
-    assert!(b.transaction_async().now_or_never().is_none());
+    assert!(b.transaction().now_or_never().is_none());
     assert_eq!(*events.lock().unwrap(), vec!['A']);
     release.send(()).unwrap();
-    // Administrative commands first drain the transactions whose futures were dropped.
-    a.commit_progress().unwrap();
-    b.commit_progress().unwrap();
+    // Administrative commands run in FIFO order behind transactions whose futures were dropped.
+    futures::executor::block_on(a.commit_progress()).unwrap();
+    futures::executor::block_on(b.commit_progress()).unwrap();
     let events = events.lock().unwrap();
     let b_index = events.iter().position(|event| *event == 'B').unwrap();
     assert!(b_index > 0);
@@ -392,7 +410,7 @@ fn distinct_pool_threads_run_concurrently() {
     let mut handles = Vec::new();
     for _ in 0..2 {
         let barrier = barrier.clone();
-        let (handle, _) = Runtime::init_circuit(
+        let (handle, _) = Runtime::init_circuit_async(
             CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
             move |c| {
                 let (stream, input) = c.add_input_zset::<u64>();
@@ -406,7 +424,7 @@ fn distinct_pool_threads_run_concurrently() {
         handles.push(handle);
     }
     futures::executor::block_on(async {
-        for result in join_all(handles.iter_mut().map(DBSPHandle::transaction_async)).await {
+        for result in join_all(handles.iter_mut().map(AsyncDBSPHandle::transaction)).await {
             result.unwrap();
         }
     });
@@ -431,12 +449,16 @@ fn async_profile_matches_blocking_profile() {
     use dbsp::circuit::metadata::STATE_RECORDS_COUNT;
 
     let pool = pool(1);
-    let (mut query, (input, _output)) =
+    let (mut sync_query, (sync_input, _)) =
         circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
-    input.append(&mut vec![Tup2(1, 1), Tup2(2, 1), Tup2(3, 1)]);
-    query.transaction().unwrap();
-    let blocking = query.retrieve_profile().unwrap();
-    let pooled = futures::executor::block_on(query.retrieve_profile_async()).unwrap();
+    let (mut async_query, (async_input, _)) =
+        async_circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+    sync_input.append(&mut vec![Tup2(1, 1), Tup2(2, 1), Tup2(3, 1)]);
+    async_input.append(&mut vec![Tup2(1, 1), Tup2(2, 1), Tup2(3, 1)]);
+    sync_query.transaction().unwrap();
+    futures::executor::block_on(async_query.transaction()).unwrap();
+    let blocking = sync_query.retrieve_profile().unwrap();
+    let pooled = futures::executor::block_on(async_query.retrieve_profile()).unwrap();
     assert_eq!(
         pooled
             .attribute_total_as_count(&STATE_RECORDS_COUNT)
@@ -452,7 +474,8 @@ fn async_profile_matches_blocking_profile() {
             > 0
     );
     assert!(pooled.total_used_bytes().unwrap().bytes > 0);
-    drop(query);
+    drop(sync_query);
+    drop(async_query);
     pool.shutdown().unwrap();
 }
 
@@ -544,8 +567,8 @@ fn dropping_a_peer_from_a_pool_worker_defers_cleanup() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn last_owner_can_be_dropped_from_an_async_executor() {
-    let (mut query, _) = circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool(1)));
-    query.transaction_async().await.unwrap();
+    let (mut query, _) = async_circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool(1)));
+    query.transaction().await.unwrap();
     drop(query);
 }
 
@@ -595,22 +618,22 @@ fn concurrent_shutdown_callers_wait_for_workers() {
 fn dropped_retrieve_profile_async_does_not_corrupt_or_deadlock() {
     let pool = pool(1);
     let (mut query, (input, output)) =
-        circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
+        async_circuit(CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()));
     input.push(10, 1);
-    query.transaction().unwrap();
+    futures::executor::block_on(query.transaction()).unwrap();
     assert_eq!(output.consolidate(), zset! {10 => 1});
 
     // Drop several async profile requests mid-flight; none may block the pool
     // worker or leave stale responses for subsequent commands.
     for _ in 0..8 {
-        let _ = query.retrieve_profile_async().now_or_never();
+        let _ = query.retrieve_profile().now_or_never();
     }
 
     input.push(20, 1);
-    futures::executor::block_on(query.transaction_async()).unwrap();
+    futures::executor::block_on(query.transaction()).unwrap();
     assert_eq!(output.consolidate(), zset! {20 => 1});
 
-    let profile = futures::executor::block_on(query.retrieve_profile_async()).unwrap();
+    let profile = futures::executor::block_on(query.retrieve_profile()).unwrap();
     assert!(profile.total_used_bytes().is_ok());
 
     drop(query);

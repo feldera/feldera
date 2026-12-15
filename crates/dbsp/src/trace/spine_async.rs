@@ -3945,12 +3945,12 @@ mod runtime_pool_tests {
     #[test]
     fn merger_panic_cancels_every_circuit() {
         let pool = RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
-        let (mut circuit1, _) = Runtime::init_circuit(
+        let (mut circuit1, _) = Runtime::init_circuit_async(
             CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
             |_| Ok(()),
         )
         .unwrap();
-        let (mut circuit2, _) = Runtime::init_circuit(
+        let (mut circuit2, _) = Runtime::init_circuit_async(
             CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
             |_| Ok(()),
         )
@@ -3964,7 +3964,7 @@ mod runtime_pool_tests {
         }));
         assert!(futures::executor::block_on(task).unwrap_err().is_panic());
         for circuit in [&mut circuit1, &mut circuit2] {
-            let result = futures::executor::block_on(circuit.transaction_async());
+            let result = futures::executor::block_on(circuit.transaction());
             assert!(
                 matches!(result, Err(DbspError::Runtime(RuntimeError::WorkerPanic { .. }))),
                 "expected WorkerPanic, got {result:?}"

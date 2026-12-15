@@ -155,28 +155,30 @@ does not stall other circuits on the same worker.
 
 ### Commands and transactions
 
-Pooled circuits use the same bounded command and status channels as dedicated
-circuits, with an `AtomicWaker` on the status sender so async callers can wait
-without blocking a thread. The handle sends a command to the circuit and wakes
-the worker. The worker puts the circuit at the back of its ready queue. When the
-circuit gets to the front, the worker runs one turn.
+Synchronous callers use `Runtime::init_circuit(...)` to get a `DBSPHandle`
+backed by bounded command and status channels. Asynchronous callers use
+`Runtime::init_circuit_async(...)` to get an `AsyncDBSPHandle`, where each
+command carries a per-command oneshot reply channel. In both cases, the handle
+sends a command to the circuit and wakes the worker. The worker puts the circuit
+at the back of its ready queue. When the circuit gets to the front, the worker
+runs one turn.
 
 In one turn, the worker runs one full step or one administrative command. For
 `Transaction`, the first turn starts the transaction, starts the commit, and
 runs the first step. If the transaction requires more steps, the worker puts
 the circuit at the back of the ready queue again. When the command finishes,
-the worker sends the reply on the status channel and wakes the handle.
+the worker sends the reply on the command's reply channel.
 
-Use `transaction_async()` and `retrieve_profile_async()` to wait without a
-blocked thread. Synchronous methods such as `transaction()` are also available.
-Use `accumulate_output()` to read the full delta of a transaction. One
-transaction can contain more than one step.
+Use `AsyncDBSPHandle` methods such as `transaction().await` and
+`retrieve_profile().await` to wait without a blocked thread, or `DBSPHandle`
+for synchronous calls. Use `accumulate_output()` to read the full delta of a
+transaction. One transaction can contain more than one step.
 
-If the caller drops an async command future (`transaction_async()` or
-`retrieve_profile_async()`), the submitted work continues. `DBSPHandle` tracks
-the in-flight command so the next command drains and discards its reply before
-submitting new work. At most one command is in flight per handle at a time, so
-sending a reply never blocks the worker or corrupts later commands.
+If the caller drops an `AsyncDBSPHandle` command future, the submitted work
+continues. When it finishes, the worker discards the reply on the closed
+oneshot channel without blocking or corrupting later commands. Commands execute
+in FIFO order on each worker, so subsequent commands naturally run after any
+dropped command finishes.
 
 For a pooled circuit, `runtime_elapsed()` counts only step and transaction run
 time on the foreground worker. It does not count queue wait time,
@@ -258,13 +260,13 @@ let pool = RuntimePool::start(
         .with_cache_mib(256),
 )?;
 let config = CircuitConfig::with_workers(1).with_runtime_pool(pool.clone());
-let (mut query, input) = Runtime::init_circuit(config, |circuit| {
+let (mut query, input) = Runtime::init_circuit_async(config, |circuit| {
     let (stream, input) = circuit.add_input_zset::<u64>();
     stream.distinct().accumulate_output();
     Ok(input)
 })?;
 input.push(42, 1);
-query.transaction_async().await?;
+query.transaction().await?;
 ```
 
 | `PoolConfig` method                               | Sets                                                      | Default                                                   |

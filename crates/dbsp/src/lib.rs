@@ -100,9 +100,9 @@ pub use crate::time::Timestamp;
 pub use algebra::{DynZWeight, ZWeight};
 
 pub use circuit::{
-    ChildCircuit, Circuit, CircuitBase, CircuitHandle, Consensus, DBSPHandle, NestedCircuit,
-    PoolConfig, PoolStats, RootCircuit, Runtime, RuntimeError, RuntimePool, SchedulerError, Stream,
-    WeakRuntime,
+    AsyncDBSPHandle, ChildCircuit, Circuit, CircuitBase, CircuitHandle, Consensus, DBSPHandle,
+    NestedCircuit, PoolConfig, PoolStats, RootCircuit, Runtime, RuntimeError, RuntimePool,
+    SchedulerError, Stream, WeakRuntime,
 };
 #[cfg(not(feature = "backend-mode"))]
 pub use operator::FilterMap;

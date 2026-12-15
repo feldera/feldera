@@ -109,7 +109,7 @@ fn main() -> Result<()> {
                 },
             )?));
         }
-        let (handle, (input, output)) = Runtime::init_circuit(config, move |c| {
+        let (handle, (input, output)) = Runtime::init_circuit_async(config, move |c| {
             let (stream, input) = c.add_input_zset::<u64>();
             let output = if heavy {
                 let indexed = stream.map_index(|x| (0u64, *x));
@@ -141,7 +141,7 @@ fn main() -> Result<()> {
         let round_latencies = futures::executor::block_on(async {
             join_all(queries.iter_mut().map(|(handle, _, _, _, _)| async move {
                 let start = Instant::now();
-                handle.transaction_async().await.map(|()| start.elapsed())
+                handle.transaction().await.map(|()| start.elapsed())
             }))
             .await
         });
@@ -163,8 +163,15 @@ fn main() -> Result<()> {
     let execution = execution.elapsed();
     if args.spill {
         for (handle, _, _, _, _) in &mut queries {
-            handle.start_compaction()?;
-            handle.wait_for_compaction(Duration::from_secs(30))?;
+            futures::executor::block_on(handle.start_compaction())?;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut sleep_ms = 1u64;
+            while !futures::executor::block_on(handle.is_compaction_complete())? {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                anyhow::ensure!(!remaining.is_zero(), "timed out waiting for compaction");
+                std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+                sleep_ms = (sleep_ms * 2).min(1_000);
+            }
         }
     }
     let stats = pool.as_ref().map(RuntimePool::stats);

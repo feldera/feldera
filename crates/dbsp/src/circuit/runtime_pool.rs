@@ -1,24 +1,22 @@
 //! Pinned single-worker circuits sharing foreground and merger threads.
 
 use super::CircuitConfig;
-use super::dbsp_handle::{Command, Mode, Response, StatusSender, wait_for_command};
+use super::async_dbsp_handle::{AsyncCommand, AsyncDBSPHandle};
+use super::dbsp_handle::{Command, Mode, Response};
 use super::runtime::{RuntimeHandle, WorkerPanicInfo};
 use crate::profile::{Profiler, RuntimeIdle};
 use crate::{DBSPHandle, Error, RootCircuit, Runtime, RuntimeError};
-use crossbeam::channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam::channel::{Receiver, Select, Sender, bounded, unbounded};
 use feldera_buffer_cache::ThreadType;
 use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy};
 use feldera_types::size::ConfigSize;
-use futures::task::AtomicWaker;
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 
 /// Physical resources shared by all circuits attached to a pool.
 #[derive(Clone, Debug)]
@@ -139,6 +137,8 @@ struct PoolInner {
     handle: Mutex<Option<RuntimeHandle>>,
     runtime: Runtime,
     senders: Vec<Sender<Message>>,
+    shutdown_tx: Arc<Mutex<Option<Sender<()>>>>,
+    shutdown_rx: Receiver<()>,
     loads: Arc<Vec<AtomicUsize>>,
     worker_exec_nanos: Arc<Vec<AtomicU64>>,
     placement: Mutex<()>,
@@ -159,6 +159,7 @@ impl PoolInner {
             return Ok(());
         };
         handle.kill_async();
+        self.shutdown_tx.lock().unwrap().take();
         for sender in &self.senders {
             let _ = sender.send(Message::Shutdown);
         }
@@ -184,6 +185,7 @@ impl Drop for PoolInner {
         if Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.runtime)) {
             if let Some(handle) = self.handle.get_mut().unwrap().take() {
                 handle.kill_async();
+                self.shutdown_tx.lock().unwrap().take();
                 for sender in &self.senders {
                     let _ = sender.send(Message::Shutdown);
                 }
@@ -259,13 +261,17 @@ impl RuntimePool {
             worker_loop(receiver, &worker_counters, &exec_nanos[worker]);
         })?;
         let runtime = handle.runtime().clone();
-        // Wake idle foreground workers immediately if the pool stops due to a
-        // panic or shutdown, avoiding periodic idle polling.
+        let (shutdown_tx, shutdown_rx) = bounded(0);
+        let shutdown_tx = Arc::new(Mutex::new(Some(shutdown_tx)));
+        // Wake idle foreground workers and queued initializers immediately if
+        // the pool stops due to a panic or shutdown, avoiding periodic polling.
         if let Some(merger_rt) = runtime.tokio_merger_runtime() {
             let shutdown_senders = senders.clone();
+            let shutdown_tx = shutdown_tx.clone();
             let cancellation = runtime.cancellation_token();
             merger_rt.spawn(async move {
                 cancellation.cancelled().await;
+                shutdown_tx.lock().unwrap().take();
                 for sender in shutdown_senders {
                     let _ = sender.send(Message::Shutdown);
                 }
@@ -276,6 +282,8 @@ impl RuntimePool {
             handle: Mutex::new(Some(handle)),
             runtime,
             senders,
+            shutdown_tx,
+            shutdown_rx,
             loads,
             worker_exec_nanos,
             placement: Mutex::new(()),
@@ -333,6 +341,43 @@ impl RuntimePool {
         F: FnOnce(&mut RootCircuit) -> Result<T, anyhow::Error> + Clone + Send + 'static,
         T: Send + 'static,
     {
+        let (commands, receiver) = bounded(1);
+        let (status, responses) = bounded(1);
+        let channel = EntryChannel::Sync {
+            commands: receiver,
+            status,
+        };
+        let (handle, io, fingerprint) = self.init_entry(config, channel, constructor)?;
+        let dbsp = DBSPHandle::new(None, handle, vec![commands], vec![responses], fingerprint)?;
+        Ok((dbsp, io))
+    }
+
+    pub(super) fn init_async<F, T>(
+        &self,
+        config: CircuitConfig,
+        constructor: F,
+    ) -> Result<(AsyncDBSPHandle, T), Error>
+    where
+        F: FnOnce(&mut RootCircuit) -> Result<T, anyhow::Error> + Clone + Send + 'static,
+        T: Send + 'static,
+    {
+        let (commands, receiver) = unbounded();
+        let channel = EntryChannel::Async { commands: receiver };
+        let (handle, io, fingerprint) = self.init_entry(config, channel, constructor)?;
+        let dbsp = AsyncDBSPHandle::new(handle, vec![commands], fingerprint);
+        Ok((dbsp, io))
+    }
+
+    fn init_entry<F, T>(
+        &self,
+        config: CircuitConfig,
+        channel: EntryChannel,
+        constructor: F,
+    ) -> Result<(RuntimeHandle, T, u64), Error>
+    where
+        F: FnOnce(&mut RootCircuit) -> Result<T, anyhow::Error> + Clone + Send + 'static,
+        T: Send + 'static,
+    {
         validate(&config)?;
         if Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.0.runtime)) {
             return Err(unsupported(
@@ -362,11 +407,7 @@ impl RuntimePool {
         };
         let runtime = Runtime::for_pool(config, self.0.runtime.clone(), worker)?;
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
-        let (commands, receiver) = bounded(1);
-        let (status, responses) = bounded(1);
-        let waker = Arc::new(AtomicWaker::new());
-        let status = StatusSender::new(status, waker.clone());
-        let (initialized, mut result) = tokio::sync::oneshot::channel();
+        let (initialized, init_rx) = bounded(1);
         let execution_nanos = Arc::new(AtomicU64::new(0));
         let entry_execution_nanos = execution_nanos.clone();
         let context = runtime.clone();
@@ -397,9 +438,8 @@ impl RuntimePool {
                         runtime: context.clone(),
                         circuit: Some(circuit),
                         profiler,
-                        commands: receiver,
-                        status,
-                        transaction: false,
+                        channel,
+                        transaction: ActiveTransaction::None,
                         queued: None,
                         stepped: false,
                         record_execution: false,
@@ -429,25 +469,27 @@ impl RuntimePool {
             id,
             execution_nanos,
         };
-        let init_result = wait_for_command(async {
-            let cancellation = self.0.runtime.cancellation_token();
-            let panic = self.0.runtime.panic_token();
-            let mut cancelled = std::pin::pin!(cancellation.cancelled());
-            let mut panicked = std::pin::pin!(panic.cancelled());
-            futures::future::poll_fn(|cx| {
-                if let Poll::Ready(res) = Pin::new(&mut result).poll(cx) {
-                    return Poll::Ready(Some(res));
-                }
-                if panicked.as_mut().poll(cx).is_ready() || cancelled.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(None);
-                }
-                Poll::Pending
-            })
-            .await
-        });
+        let panic_rx = self.panic_receiver();
+        let mut select = Select::new();
+        let init_index = select.recv(&init_rx);
+        let panic_index = select.recv(&panic_rx);
+        let shutdown_index = select.recv(&self.0.shutdown_rx);
+        let ready = select.select();
+        let init_result = match ready.index() {
+            idx if idx == init_index => ready.recv(&init_rx).ok(),
+            idx if idx == panic_index => {
+                let _ = ready.recv(&panic_rx);
+                None
+            }
+            idx if idx == shutdown_index => {
+                let _ = ready.recv(&self.0.shutdown_rx);
+                None
+            }
+            _ => unreachable!(),
+        };
         let (io, fingerprint) = match init_result {
-            Some(Ok(Ok(result))) => result,
-            Some(Ok(Err(error))) => {
+            Some(Ok(result)) => result,
+            Some(Err(error)) => {
                 return Err(if self.panicked() {
                     Error::Runtime(RuntimeError::WorkerPanic {
                         panic_info: self.panic_info(),
@@ -456,7 +498,7 @@ impl RuntimePool {
                     error
                 });
             }
-            Some(Err(_)) | None => {
+            None => {
                 return Err(if self.panicked() {
                     Error::Runtime(RuntimeError::WorkerPanic {
                         panic_info: self.panic_info(),
@@ -467,15 +509,7 @@ impl RuntimePool {
             }
         };
         let handle = RuntimeHandle::pooled(runtime, registration);
-        let dbsp = DBSPHandle::new(
-            None,
-            handle,
-            vec![commands],
-            vec![responses],
-            fingerprint,
-            waker,
-        )?;
-        Ok((dbsp, io))
+        Ok((handle, io, fingerprint))
     }
 }
 
@@ -576,14 +610,64 @@ impl Drop for LoadLease {
     }
 }
 
+enum EntryChannel {
+    Sync {
+        commands: Receiver<Command>,
+        status: Sender<Result<Response, Error>>,
+    },
+    Async {
+        commands: Receiver<AsyncCommand>,
+    },
+}
+
+enum ActiveTransaction {
+    None,
+    Sync,
+    Async(oneshot::Sender<Result<Response, Error>>),
+}
+
+impl EntryChannel {
+    fn try_recv(&self) -> Option<(Command, Option<oneshot::Sender<Result<Response, Error>>>)> {
+        match self {
+            Self::Sync { commands, .. } => commands.try_recv().ok().map(|cmd| (cmd, None)),
+            Self::Async { commands } => commands
+                .try_recv()
+                .ok()
+                .map(|(cmd, reply)| (cmd, Some(reply))),
+        }
+    }
+
+    fn send(
+        &self,
+        reply: Option<oneshot::Sender<Result<Response, Error>>>,
+        result: Result<Response, Error>,
+    ) {
+        match (self, reply) {
+            (Self::Sync { status, .. }, None) => {
+                let _ = status.send(result);
+            }
+            (Self::Async { .. }, Some(reply)) => {
+                let _ = reply.send(result);
+            }
+            _ => unreachable!("mismatched EntryChannel and reply sender"),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Sync { commands, .. } => commands.is_empty(),
+            Self::Async { commands } => commands.is_empty(),
+        }
+    }
+}
+
 struct Entry {
     _load: LoadLease,
     runtime: Runtime,
     circuit: Option<super::CircuitHandle>,
     profiler: Profiler,
-    commands: Receiver<Command>,
-    status: StatusSender,
-    transaction: bool,
+    channel: EntryChannel,
+    transaction: ActiveTransaction,
     queued: Option<Instant>,
     stepped: bool,
     record_execution: bool,
@@ -619,30 +703,50 @@ enum TurnResult {
 }
 
 impl Entry {
+    fn next_turn(&self) -> TurnResult {
+        if self.channel.is_empty() {
+            TurnResult::Idle
+        } else {
+            TurnResult::Continue
+        }
+    }
+
     fn turn(&mut self) -> TurnResult {
         self.stepped = false;
         self.record_execution = false;
         let circuit = self.circuit.as_mut().unwrap();
-        if self.transaction {
+        if !matches!(self.transaction, ActiveTransaction::None) {
             self.record_execution = true;
             match circuit.step() {
                 Ok(()) => {
                     self.stepped = true;
+                    if self.runtime.kill_requested() {
+                        self.transaction = ActiveTransaction::None;
+                        return TurnResult::Remove;
+                    }
                     if !circuit.is_commit_complete() {
                         return TurnResult::Continue;
                     }
-                    self.transaction = false;
-                    let _ = self.status.send(Ok(Response::Unit));
-                    return TurnResult::Idle;
+                    let reply = match std::mem::replace(&mut self.transaction, ActiveTransaction::None) {
+                        ActiveTransaction::Sync => None,
+                        ActiveTransaction::Async(reply) => Some(reply),
+                        ActiveTransaction::None => unreachable!(),
+                    };
+                    self.channel.send(reply, Ok(Response::Unit));
+                    return self.next_turn();
                 }
                 Err(error) => {
-                    self.transaction = false;
-                    let _ = self.status.send(Err(error));
+                    let reply = match std::mem::replace(&mut self.transaction, ActiveTransaction::None) {
+                        ActiveTransaction::Sync => None,
+                        ActiveTransaction::Async(reply) => Some(reply),
+                        ActiveTransaction::None => unreachable!(),
+                    };
+                    self.channel.send(reply, Err(error));
                     return TurnResult::Remove;
                 }
             }
         }
-        let Ok(command) = self.commands.try_recv() else {
+        let Some((command, reply)) = self.channel.try_recv() else {
             return TurnResult::Idle;
         };
         let error_is_fatal = command.error_is_fatal();
@@ -661,7 +765,6 @@ impl Entry {
                     })
                     .map(|()| {
                         if !circuit.is_commit_complete() {
-                            self.transaction = true;
                             return None;
                         }
                         Some(Response::Unit)
@@ -732,18 +835,27 @@ impl Entry {
             ))),
             _ => Err(unsupported("checkpoint restore and bootstrap")),
         };
+        if self.runtime.kill_requested() {
+            return TurnResult::Remove;
+        }
         match result {
-            Ok(None) => TurnResult::Continue,
+            Ok(None) => {
+                self.transaction = match reply {
+                    None => ActiveTransaction::Sync,
+                    Some(reply) => ActiveTransaction::Async(reply),
+                };
+                TurnResult::Continue
+            }
             Ok(Some(response)) => {
-                let _ = self.status.send(Ok(response));
-                TurnResult::Idle
+                self.channel.send(reply, Ok(response));
+                self.next_turn()
             }
             Err(error) => {
-                let _ = self.status.send(Err(error));
+                self.channel.send(reply, Err(error));
                 if error_is_fatal {
                     TurnResult::Remove
                 } else {
-                    TurnResult::Idle
+                    self.next_turn()
                 }
             }
         }
