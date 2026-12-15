@@ -84,18 +84,24 @@ jobs:
     name: Generate SBOMs
     needs: [invoke-build-docker]
     uses: ./.github/workflows/generate-sbom.yml
+    with:
+      image_digest: ${{ needs.invoke-build-docker.outputs.image_digest }}
     secrets: inherit
 
   invoke-tests-web-console-e2e:
     name: Web Console End-to-End Tests
     needs: [invoke-build-docker]
     uses: ./.github/workflows/test-web-console-e2e.yml
+    with:
+      image_digest: ${{ needs.invoke-build-docker.outputs.image_digest }}
     secrets: inherit
 
   invoke-tests-integration-platform:
     name: Integration Tests
     needs: [invoke-build-docker]
     uses: ./.github/workflows/test-integration-platform.yml
+    with:
+      image_digest: ${{ needs.invoke-build-docker.outputs.image_digest }}
     # A called workflow gets no more than the calling job grants. This has
     # two independent reasons: the Unity Catalog deletion-vector test
     # authenticates to Databricks with an OIDC token the same way the Unity
