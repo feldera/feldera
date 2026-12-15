@@ -8585,7 +8585,7 @@ struct QueuedOutput {
     buffer: OutputBuffer,
 
     /// The batch that the endpoint is sending, from [`OutputSource::next`]
-    /// to [`OutputSource::delivered`].
+    /// to [`OutputSource::delivered`] or [`OutputSource::interrupted`].
     in_flight: Option<InFlight>,
 
     /// The endpoint's statistics, which follow its output through the queue
@@ -8765,6 +8765,13 @@ impl OutputSource for QueuedOutput {
             }
             None => {}
         }
+    }
+
+    /// Does not count the batch.  The destination may not have it, so the
+    /// endpoint's progress stays before it, and a checkpoint that waits for
+    /// the batch is not published (issue #8218).
+    fn interrupted(&mut self) {
+        self.in_flight = None;
     }
 }
 
@@ -9671,6 +9678,11 @@ pub struct ControllerInner {
     /// Runs after capturing the checkpoint's input snapshot.
     #[cfg(any(test, feature = "testing"))]
     checkpoint_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+
+    /// Runs on the checkpoint thread, with the result of the checkpoint's
+    /// background phase.
+    #[cfg(any(test, feature = "testing"))]
+    checkpoint_result_hook: Mutex<Option<CheckpointResultHook>>,
     #[cfg(any(test, feature = "testing"))]
     input_step_hook: Mutex<Option<InputStepHook>>,
 
@@ -9975,6 +9987,8 @@ impl ControllerInner {
                 input_completions: Mutex::new(Vec::new()),
                 #[cfg(any(test, feature = "testing"))]
                 checkpoint_snapshot_hook: Mutex::new(None),
+                #[cfg(any(test, feature = "testing"))]
+                checkpoint_result_hook: Mutex::new(None),
                 #[cfg(any(test, feature = "testing"))]
                 input_step_hook: Mutex::new(None),
             }
@@ -11428,10 +11442,6 @@ impl ControllerInner {
                     &controller,
                 );
             }
-            // A stop may have cut the send short.  An error of the encoder or
-            // of the endpoint does not hold the batch back.
-            let interrupted = controller.shutdown_token().is_cancelled();
-
             // After the output and before the count that completes tokens
             // moves.  The steps of an open transaction carry no count; they
             // are reported with the commit, after its output.
@@ -11440,7 +11450,13 @@ impl ControllerInner {
                     .consumer()
                     .steps_processed(processed.total_processed_steps);
             }
-            if interrupted {
+
+            // A stop may have cut the send short, or the commit that a
+            // distributed endpoint does in `steps_processed` (issue #8218).
+            // The token is never reset, so one read after both calls covers
+            // both.  An error of the encoder or of the endpoint does not hold
+            // the batch back.
+            if controller.shutdown_token().is_cancelled() {
                 source.interrupted();
             } else {
                 source.delivered();
@@ -13022,6 +13038,7 @@ impl RunningCheckpoint {
         let (sender, receiver) = oneshot::channel();
         let thread = CheckpointThread {
             status: circuit.controller.status.clone(),
+            shutdown: circuit.controller.shutdown_token().clone(),
             checkpoint,
             committer,
             written_before,
@@ -13029,10 +13046,16 @@ impl RunningCheckpoint {
             delay,
         };
         let unparker = circuit.parker.unparker().clone();
+        #[cfg(any(test, feature = "testing"))]
+        let controller = circuit.controller.clone();
         let join_handle = std::thread::Builder::new()
             .name(String::from("feldera-checkpoint"))
             .spawn(move || {
                 let result = Span::new("bg-checkpoint").in_scope(|| thread.run());
+                #[cfg(any(test, feature = "testing"))]
+                if let Some(hook) = controller.checkpoint_result_hook.lock().unwrap().take() {
+                    hook(&result);
+                }
                 let _ = sender.send(result);
                 unparker.unpark();
             })
@@ -13115,9 +13138,15 @@ fn wait_for_circuit_stop<T>(handle: JoinHandle<T>) -> thread::Result<T> {
     handle.join()
 }
 
+/// A test hook that takes the result of a checkpoint's background phase.
+#[cfg(any(test, feature = "testing"))]
+type CheckpointResultHook = Box<dyn FnOnce(&Result<Checkpoint, ControllerError>) + Send>;
+
 struct CheckpointThread {
     checkpoint: Checkpoint,
     status: Arc<ControllerStatus>,
+    /// [ControllerInner::shutdown_token], which ends the wait for the output.
+    shutdown: CancellationToken,
     committer: Box<dyn CheckpointCommitter>,
     written_before: u64,
     start_checkpoint: Instant,
@@ -13125,17 +13154,28 @@ struct CheckpointThread {
 }
 
 impl CheckpointThread {
-    fn run(mut self) -> Result<Checkpoint, ControllerError> {
-        // Commit all the operator checkpoints to stable storage.
-        let publisher = self.committer.commit()?;
-        let bytes_written = WRITE_BLOCKS_BYTES.sum() - self.written_before;
-
+    /// Waits until the output connectors have transmitted the output of the
+    /// first `threshold` records that the pipeline ingested.
+    ///
+    /// # Errors
+    ///
+    /// [ControllerError::ControllerExit], if `shutdown` is cancelled first.
+    /// The connectors then give up the output that they have not transmitted
+    /// (see `OutputEndpoint`), so the wait cannot end, and a checkpoint
+    /// published without that output loses it on a restart (issue #8218).
+    fn wait_for_output(
+        status: &ControllerStatus,
+        threshold: u64,
+        shutdown: &CancellationToken,
+    ) -> Result<(), ControllerError> {
         // Wait to complete outputs for all the records processed at the time
         // the checkpoint started.
         let mut long_wait = LongOperationWarning::new(Duration::from_secs(10));
-        let threshold = self.checkpoint.processed_records;
         loop {
-            let completed = self.status.num_total_completed_records();
+            // Read the token before the count, so that output that an endpoint
+            // counted before the stop does not cancel the checkpoint.
+            let stopped = shutdown.is_cancelled();
+            let completed = status.num_total_completed_records();
             if completed >= threshold {
                 if long_wait.elapsed() > Duration::from_secs(10) {
                     info!(
@@ -13145,7 +13185,15 @@ impl CheckpointThread {
                 }
                 break;
             }
-            let processed = self.status.num_total_processed_records();
+            // After the count: the stop does not cancel a checkpoint whose
+            // output is all transmitted.
+            if stopped {
+                info!(
+                    "Checkpoint cancelled: the pipeline stopped before the output connectors transmitted all the output of the {threshold} records that the checkpoint covers ({completed} records are complete). The checkpoint is not published; the last published checkpoint, if there is one, stays the one that a restart uses."
+                );
+                return Err(ControllerError::ControllerExit);
+            }
+            let processed = status.num_total_processed_records();
             sleep(Duration::from_millis(100));
             long_wait.check(|elapsed| {
                 if processed < threshold {
@@ -13156,7 +13204,7 @@ impl CheckpointThread {
                     );
                 } else {
                     // Computation is complete; we're waiting for the outputs to be transmitted.
-                    let pending_output_descr = self.status.pending_output_records().iter().filter_map(|(endpoint_name, (queued_records, queued_batches, buffered_records))| {
+                    let pending_output_descr = status.pending_output_records().iter().filter_map(|(endpoint_name, (queued_records, queued_batches, buffered_records))| {
                         if *queued_records > 0 || *buffered_records > 0 {
                             let queued_descr = if *queued_records > 0 {
                                 format!("{queued_records} queued records in {queued_batches} batches")
@@ -13181,6 +13229,19 @@ impl CheckpointThread {
                 }
             });
         }
+        Ok(())
+    }
+
+    fn run(mut self) -> Result<Checkpoint, ControllerError> {
+        // Commit all the operator checkpoints to stable storage.
+        let publisher = self.committer.commit()?;
+        let bytes_written = WRITE_BLOCKS_BYTES.sum() - self.written_before;
+
+        Self::wait_for_output(
+            &self.status,
+            self.checkpoint.processed_records,
+            &self.shutdown,
+        )?;
 
         // Every endpoint has now transmitted the output this checkpoint covers
         // and recorded what that came to. Those readings are the endpoint

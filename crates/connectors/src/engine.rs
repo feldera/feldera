@@ -772,8 +772,9 @@ pub trait OutputSource: Send {
     /// returned last, so the stop may have cut the send short; the thread exits next. By default
     /// the batch counts as sent ([`Self::delivered`]). A source that keeps a cursor for the
     /// connector can keep the cursor before the batch instead, so that the connector sends the
-    /// batch again after a restart. An error of the encoder or of the endpoint does not hold a
-    /// batch back.
+    /// batch again after a restart. The controller's own source does not count the batch, so
+    /// that a checkpoint that waits for the batch is not published. An error of the encoder
+    /// or of the endpoint does not hold a batch back.
     fn interrupted(&mut self) {
         self.delivered();
     }

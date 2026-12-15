@@ -1442,6 +1442,14 @@ struct OutputScript {
 
     /// Whether the endpoint waits in the end of a batch.
     waits_to_end: Arc<AtomicBool>,
+
+    /// The token of a stop of the pipeline: if set, the endpoint returns from
+    /// `steps_processed` only once the pipeline stops, as a part of a
+    /// distributed connector that waits for its leader's commit.
+    commits_at_stop: Arc<Mutex<Option<CancellationToken>>>,
+
+    /// Whether the endpoint waits in `steps_processed`.
+    waits_to_commit: Arc<AtomicBool>,
 }
 
 impl OutputScript {
@@ -1541,6 +1549,16 @@ impl OutputEndpoint for OutputScript {
             anyhow::bail!("the destination refused the batch");
         }
         Ok(())
+    }
+
+    fn steps_processed(&mut self, _count: Step) {
+        let stop = self.commits_at_stop.lock().unwrap().clone();
+        if let Some(stop) = stop {
+            self.waits_to_commit.store(true, Ordering::Release);
+            while !stop.is_cancelled() {
+                sleep(Duration::from_millis(10));
+            }
+        }
     }
 
     fn is_fault_tolerant(&self) -> bool {
@@ -1888,6 +1906,34 @@ pub fn a_batch_that_a_stop_cuts_short_is_not_sent(engine: &dyn PipelineTestEngin
             OutputEvent::Interrupted,
         ]
     );
+}
+
+/// A batch whose `steps_processed` call a stop cuts short is not counted as
+/// sent (issue #8218): a part of a distributed connector commits in that
+/// call, and gives the commit up when the pipeline stops.
+#[engine_test]
+pub fn a_commit_that_a_stop_cuts_short_is_not_sent(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine);
+    let script = pipeline.script.clone();
+    *script.commits_at_stop.lock().unwrap() = Some(pipeline.controller.shutdown_token().clone());
+    pipeline.controller.start();
+    script.hand_out(OutputBatch {
+        data: None,
+        batch_type: OutputBatchType::Delta,
+        transaction: 7,
+        processed_records: Some(pipeline.controller.status().committed()),
+    });
+    wait(
+        || script.waits_to_commit.load(Ordering::Acquire),
+        default_timeout_ms(),
+    )
+    .expect("the endpoint never heard of the processed steps");
+
+    // The stop joins the endpoint's thread, so the thread is done with the
+    // source when it returns.
+    pipeline.controller.stop().unwrap();
+    assert_eq!(*script.events.lock().unwrap(), [OutputEvent::Interrupted]);
 }
 
 /// The controller refuses an endpoint that asks for an initial snapshot, when
@@ -10891,6 +10937,48 @@ pub fn suspend_requested_while_a_checkpoint_runs_holds_the_later_records(
     assert_eq!(newest.processed_records, Some(2 * HELD_RECORDS as u64));
 }
 
+/// A stop that cuts short the output that a checkpoint waits for cancels the
+/// checkpoint (issue #8218).
+///
+/// A sink gives up its write when the pipeline stops.  The destination then
+/// does not have the batch, so the endpoint must not count the batch, and the
+/// controller must not publish the checkpoint: a restart from that checkpoint
+/// does not produce the batch again.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn stop_cancels_a_checkpoint_that_waits_for_output(engine: &dyn PipelineTestEngine) {
+    let held = HeldCheckpoint::start(engine);
+    let status = held.controller.inner.status.clone();
+    let (sender, background) = mpsc::channel();
+    *held.controller.inner.checkpoint_result_hook.lock().unwrap() = Some(Box::new(move |result| {
+        let result = result.as_ref().map(|_| ()).map_err(|e| e.to_string());
+        let _ = sender.send(result);
+    }));
+
+    // The stop comes before the write returns, as for a sink that waits for
+    // its destination until the shutdown token.
+    held.controller.initiate_stop();
+    held.hold.store(false, Ordering::Release);
+
+    // The stop joins the endpoint's thread, so the count is final.
+    held.controller.stop().unwrap();
+    assert_eq!(
+        status.num_total_completed_records(),
+        0,
+        "the endpoint counted a batch that the stop cut short"
+    );
+
+    // The stop does not join the checkpoint thread, so wait for its result
+    // before the look at storage.
+    let result = background
+        .recv_timeout(Duration::from_millis(default_timeout_ms()))
+        .expect("the checkpoint thread did not end after the stop");
+    assert_eq!(result, Err(ControllerError::ControllerExit.to_string()));
+    assert!(
+        published_checkpoints(engine, &held.config).is_empty(),
+        "the checkpoint was published without the output that the stop cut short"
+    );
+}
+
 /// The `CheckpointMetadata` that the state stored with checkpoint `uuid` names.
 fn checkpoint_state_circuit(
     engine: &dyn PipelineTestEngine,
@@ -16067,6 +16155,70 @@ fn test_removing_a_lagging_output_endpoint_republishes_completion() {
     );
 }
 
+/// The wait of a checkpoint for its output ends with an error when the
+/// pipeline stops, so that the controller does not publish the checkpoint
+/// without the output (issue #8218).  A checkpoint whose output is all
+/// transmitted is good, also after a stop.
+#[test]
+fn test_checkpoint_output_wait_ends_at_shutdown() {
+    use super::CheckpointThread;
+    use super::stats::ProcessedRecords;
+
+    // Records the circuit processes in the one step of this test.
+    const STEP_RECORDS: u64 = 10;
+
+    let status = Arc::new(test_controller_status("test_checkpoint_output_wait"));
+    status.add_output(&0, "out", &test_output_config(), None, true, Arc::default());
+
+    // The circuit evaluates one step, and its output is queued for the endpoint.
+    let step_processed = ProcessedRecords {
+        total_processed_input_records: STEP_RECORDS,
+        total_processed_steps: 1,
+    };
+    status
+        .global_metrics
+        .total_initiated_steps
+        .store(1, Ordering::Release);
+    status.processed_data(BufferSize {
+        records: STEP_RECORDS as usize,
+        bytes: 0,
+    });
+    status.set_committed(step_processed);
+    status.enqueue_batch(0, STEP_RECORDS as usize);
+
+    let shutdown = CancellationToken::new();
+    shutdown.cancel();
+
+    // The endpoint owes the output.  A wait that ignores the stop never
+    // returns, so it runs on a thread that the test does not join.
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn({
+        let status = status.clone();
+        let shutdown = shutdown.clone();
+        move || {
+            let result = CheckpointThread::wait_for_output(&status, STEP_RECORDS, &shutdown);
+            let _ = sender.send(result);
+        }
+    });
+    let result = receiver
+        .recv_timeout(Duration::from_millis(default_timeout_ms()))
+        .expect("the wait for the output did not end when the pipeline stopped");
+    assert!(
+        matches!(result, Err(ControllerError::ControllerExit)),
+        "{result:?}"
+    );
+
+    // The endpoint transmits the batch.
+    let parker = Parker::new();
+    status.output_batch(
+        0,
+        Some(step_processed),
+        STEP_RECORDS as usize,
+        parker.unparker(),
+    );
+    CheckpointThread::wait_for_output(&status, STEP_RECORDS, &shutdown).unwrap();
+}
+
 /// A bare [`ControllerStatus`] for the output-endpoint accounting tests.
 #[cfg(test)]
 fn test_controller_status(name: &str) -> crate::ControllerStatus {
@@ -18169,6 +18321,24 @@ mod queued_output_tests {
         assert_eq!(rows_of(&batch), Some(4));
         assert_eq!(batch.transaction, 8);
         assert_eq!(progress_of(&batch), Some(10));
+    }
+
+    /// A batch that a stop interrupted leaves the endpoint's progress where
+    /// it was, from the queue and from the buffer (issue #8218).
+    #[test]
+    fn an_interrupted_batch_leaves_the_progress() {
+        let mut fixture = Fixture::new(OutputBufferConfig::default());
+        fixture.queue(OutputBatchType::Delta, 7, Some(3), Some(10));
+        assert_eq!(rows_of(&fixture.batch()), Some(3));
+        fixture.source.interrupted();
+        assert_eq!(fixture.counts(), (3, 0, 0));
+
+        let mut fixture = Fixture::new(buffer(2, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+        assert_eq!(rows_of(&fixture.batch()), Some(2));
+        fixture.source.interrupted();
+        assert_eq!(fixture.counts(), (0, 2, 0));
     }
 
     /// While the buffer holds no rows, an entry with no rows moves the
