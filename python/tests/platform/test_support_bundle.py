@@ -3,8 +3,12 @@ import io
 import json
 import time
 import zipfile
+from http import HTTPStatus
+
+import pytest
 
 from feldera.pipeline_builder import PipelineBuilder
+from feldera.rest.errors import FelderaAPIError
 from feldera.runtime_config import RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 from tests import TEST_CLIENT
@@ -99,3 +103,52 @@ pub fn slow(x: i64) -> Result<i64, Box<dyn std::error::Error>> {{
     assert "worker_profiles" in profile
 
     pipeline.stop(force=True)
+
+
+@gen_pipeline_name
+def test_support_bundle_no_user_data(pipeline_name):
+    sql = "CREATE TABLE t (x INT); CREATE MATERIALIZED VIEW v AS SELECT * FROM t;"
+    pipeline = PipelineBuilder(TEST_CLIENT, pipeline_name, sql).create_or_replace()
+    pipeline.start()
+    try:
+        bad_value = "support_bundle_invalid_integer"
+        with pytest.raises(FelderaAPIError) as error:
+            TEST_CLIENT.push_to_pipeline(
+                pipeline_name,
+                "t",
+                "json",
+                [{"x": bad_value}],
+                array=True,
+                update_format="raw",
+            )
+        assert error.value.status_code == HTTPStatus.BAD_REQUEST
+        wait_for_condition(
+            "the input connector reports the parse error",
+            lambda: (
+                sum(e.metrics.num_parse_errors for e in pipeline.stats().inputs) == 1
+            ),
+            timeout_s=60.0,
+            poll_interval_s=1.0,
+        )
+
+        bundle = pipeline.support_bundle(no_user_data=True, limit=1)
+        with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+            names = archive.namelist()
+            assert not any(name.endswith("/logs.txt") for name in names)
+            (stats_path,) = [name for name in names if name.endswith("/stats.json")]
+            stats_bytes = archive.read(stats_path)
+            for name in names:
+                content = archive.read(name)
+                if name.endswith(".gz"):
+                    content = gzip.decompress(content)
+                assert bad_value.encode() not in content, name
+        stats = json.loads(stats_bytes)
+        (entry,) = [
+            entry
+            for connector in stats["inputs"]
+            for entry in connector.get("parse_errors") or []
+        ]
+        assert "record" not in entry
+        assert entry["message"] == "Message removed because no_user_data is true."
+    finally:
+        pipeline.stop(force=True)

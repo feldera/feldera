@@ -6692,6 +6692,15 @@
             }
           },
           {
+            "name": "no_user_data",
+            "in": "query",
+            "description": "Set this option to true to remove data records (rows that the pipeline\nreads or writes) from connector errors in `stats.json`. The manager\nreplaces the whole message of each parse error and each encode error\nwith `Message removed because no_user_data is true.` It does the same\nfor a transport error, a fatal error, or a health description that\nquotes a record. It removes the `record` field from each error whose\nmessage it replaces. Other transport errors, fatal errors, and health\ndescriptions keep their text. They can contain values that an external\nsystem reports, such as a database error.\n\nThe manager leaves out `logs.txt`. The manifests keep only the HTTP\nstatus of a failed step. Other files can still contain records. The\noption applies to the data that this download collects and the data that\nthe manager collected earlier. The default is false.\n\nThe manager sends the header `feldera-no-user-data: true` when it\napplies the option. An older Feldera instance ignores the option. `fda`\nand the Python SDK then stop with an error and do not save the bundle.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "system_config",
             "in": "query",
             "description": "Whether to collect system configuration data (default: true)",
@@ -6722,6 +6731,14 @@
         "responses": {
           "200": {
             "description": "Support bundle containing diagnostic information",
+            "headers": {
+              "feldera-no-user-data": {
+                "schema": {
+                  "type": "boolean"
+                },
+                "description": "Present with the value `true` when the bundle was made with `no_user_data`."
+              }
+            },
             "content": {
               "application/zip": {
                 "schema": {

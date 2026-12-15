@@ -23,9 +23,11 @@ use actix_web::http::Method;
 use actix_web::rt::time::timeout;
 use awc::Client;
 use chrono::{DateTime, Utc};
+use feldera_types::adapter_stats::{INVALID_BYTES_MARKER, INVALID_FRAGMENT_MARKER};
 use feldera_types::error::ErrorResponse;
 use futures_util::StreamExt;
 use serde::Deserialize;
+use serde_json::Value;
 use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::BTreeMap;
@@ -39,6 +41,9 @@ use utoipa::{IntoParams, ToSchema};
 
 const COLLECTION_TIMEOUT: Duration = Duration::from_secs(120);
 const SKIPPED_BY_USER: &str = "Skipped due to user request";
+
+const MISSING_FROM_DATA_SOURCE: &str =
+    "Missing from data source (field was added in newer version)";
 
 type BundleResult<T> = Result<T, String>;
 
@@ -101,6 +106,27 @@ pub struct SupportBundleParameters {
     #[serde(default = "collect")]
     pub source_code: bool,
 
+    /// Set this option to true to remove data records (rows that the pipeline
+    /// reads or writes) from connector errors in `stats.json`. The manager
+    /// replaces the whole message of each parse error and each encode error
+    /// with `Message removed because no_user_data is true.` It does the same
+    /// for a transport error, a fatal error, or a health description that
+    /// quotes a record. It removes the `record` field from each error whose
+    /// message it replaces. Other transport errors, fatal errors, and health
+    /// descriptions keep their text. They can contain values that an external
+    /// system reports, such as a database error.
+    ///
+    /// The manager leaves out `logs.txt`. The manifests keep only the HTTP
+    /// status of a failed step. Other files can still contain records. The
+    /// option applies to the data that this download collects and the data that
+    /// the manager collected earlier. The default is false.
+    ///
+    /// The manager sends the header `feldera-no-user-data: true` when it
+    /// applies the option. An older Feldera instance ignores the option. `fda`
+    /// and the Python SDK then stop with an error and do not save the bundle.
+    #[serde(default)]
+    pub no_user_data: bool,
+
     /// Whether to collect system configuration data (default: true)
     #[serde(default = "collect")]
     pub system_config: bool,
@@ -129,6 +155,7 @@ impl Default for SupportBundleParameters {
             stats: true,
             pipeline_config: true,
             source_code: true,
+            no_user_data: false,
             system_config: true,
             dataflow_graph: true,
             pipeline_events: true,
@@ -391,6 +418,91 @@ fn strip_source_code(config: &[u8]) -> BundleResult<Vec<u8>> {
     serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())
 }
 
+const REMOVED_MESSAGE: &str = "Message removed because no_user_data is true.";
+
+fn quotes_record(message: &str) -> bool {
+    message.contains(INVALID_FRAGMENT_MARKER) || message.contains(INVALID_BYTES_MARKER)
+}
+
+/// Remove records from the error lists and diagnostic strings of one connector.
+fn replace_connector_messages(connector: &mut Value) -> BundleResult<usize> {
+    let connector = connector
+        .as_object_mut()
+        .ok_or("Expected a connector object")?;
+    let mut replaced = 0;
+    for field in ["parse_errors", "transport_errors", "encode_errors"] {
+        let Some(list) = connector.get_mut(field).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        for error in list
+            .as_array_mut()
+            .ok_or_else(|| format!("Expected an array in {field}"))?
+        {
+            let error = error
+                .as_object_mut()
+                .ok_or("Expected a connector error object")?;
+            let has_record = match error.get("record") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(_)) => true,
+                _ => return Err("Expected text in record".into()),
+            };
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .ok_or("Expected text in message")?;
+            if field != "transport_errors" || has_record || quotes_record(message) {
+                error.shift_remove("record");
+                error.insert("message".into(), REMOVED_MESSAGE.into());
+                replaced += 1;
+            }
+        }
+    }
+    replaced += replace_diagnostic(connector.get_mut("fatal_error"))?;
+    if let Some(health) = connector.get_mut("health").filter(|v| !v.is_null()) {
+        let health = health
+            .as_object_mut()
+            .ok_or("Expected a connector health object")?;
+        replaced += replace_diagnostic(health.get_mut("description"))?;
+    }
+    Ok(replaced)
+}
+
+fn replace_diagnostic(value: Option<&mut Value>) -> BundleResult<usize> {
+    match value {
+        Some(Value::String(text)) if quotes_record(text) => {
+            *text = REMOVED_MESSAGE.into();
+            Ok(1)
+        }
+        None | Some(Value::String(_) | Value::Null) => Ok(0),
+        _ => Err("Expected text in the connector diagnostic".into()),
+    }
+}
+
+/// Returns the processed `stats.json` and the number of messages that it replaced.
+fn remove_user_data_from_stats(content: &[u8]) -> BundleResult<(Vec<u8>, usize)> {
+    let mut stats: Value = serde_json::from_slice(content).map_err(|e| {
+        format!(
+            "Invalid stats JSON at line {}, column {}",
+            e.line(),
+            e.column()
+        )
+    })?;
+    let mut replaced = 0;
+    for field in ["inputs", "outputs"] {
+        let connectors = stats
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| format!("Expected an array in {field}"))?;
+        for connector in connectors {
+            replaced += replace_connector_messages(connector)?;
+        }
+    }
+    Ok((
+        serde_json::to_vec_pretty(&stats).map_err(|e| e.to_string())?,
+        replaced,
+    ))
+}
+
 /// Extract a specific file from a ZIP archive
 fn extract_from_zip(zip_data: &[u8], filename: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
@@ -474,6 +586,10 @@ pub(crate) struct CollectionSummary {
     pub collected: Vec<String>,
     pub failed: Vec<CollectionFailure>,
     pub skipped: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_user_data: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub messages_replaced: Option<usize>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -492,6 +608,25 @@ impl CollectionSummary {
             file: file.to_string(),
             reason,
         });
+    }
+
+    fn collection_failed(&mut self, file: &str, reason: &str) {
+        if reason == SKIPPED_BY_USER {
+            return;
+        }
+        let reason = if !self.no_user_data || reason == MISSING_FROM_DATA_SOURCE {
+            reason.to_owned()
+        } else if let Some(code) = reason
+            .strip_prefix("HTTP ")
+            .and_then(|rest| rest.get(..3))
+            .filter(|code| code.bytes().all(|b| b.is_ascii_digit()))
+        {
+            format!("HTTP {code}")
+        } else {
+            // A stored reason can quote a remote response, so keep only the HTTP status.
+            "Reason removed because no_user_data is true.".to_owned()
+        };
+        self.failed(file, reason);
     }
 
     fn skipped(&mut self, file: &str) {
@@ -558,7 +693,7 @@ impl<'de> serde::Deserialize<'de> for SupportBundleData {
     {
         // Helper function to create a default error for missing fields
         fn missing_field_error<T>() -> BundleResult<T> {
-            Err("Missing from data source (field was added in newer version)".to_string())
+            Err(MISSING_FROM_DATA_SOURCE.to_string())
         }
 
         #[derive(serde::Deserialize)]
@@ -657,13 +792,10 @@ impl SupportBundleData {
                     skipped()
                 }
             },
-            async {
-                if params.logs {
-                    Self::collect_logs(state, client, tenant_id, pipeline_name).await
-                } else {
-                    skipped()
-                }
-            },
+            Self::collect_logs(
+                params,
+                collect_pipeline_logs(state, client, tenant_id, pipeline_name)
+            ),
             async {
                 if params.stats {
                     Self::collect_stats(state, client, tenant_id, pipeline_name).await
@@ -825,14 +957,14 @@ impl SupportBundleData {
     }
 
     async fn collect_logs(
-        state: &ServerState,
-        client: &awc::Client,
-        tenant_id: TenantId,
-        pipeline_name: &str,
+        params: &SupportBundleParameters,
+        fetch: impl Future<Output = Result<String, ManagerError>>,
     ) -> BundleResult<String> {
-        collect_pipeline_logs(state, client, tenant_id, pipeline_name)
-            .await
-            .map_err(|e| e.to_string())
+        if params.logs && !params.no_user_data {
+            fetch.await.map_err(|e| e.to_string())
+        } else {
+            Err(SKIPPED_BY_USER.to_owned())
+        }
     }
 
     /// Fetch `/stats` from the running pipeline, requesting
@@ -919,7 +1051,10 @@ impl SupportBundleData {
         use ZipContent::{Bytes, Gzip};
         use zip::CompressionMethod::{Deflated, Stored};
 
-        let mut summary = CollectionSummary::default();
+        let mut summary = CollectionSummary {
+            no_user_data: params.no_user_data,
+            ..Default::default()
+        };
 
         // Add circuit profile
         if params.circuit_profile {
@@ -941,11 +1076,7 @@ impl SupportBundleData {
                     }
                     Err(reason) => summary.failed("circuit_profile.json.gz", reason),
                 },
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("circuit_profile.json.gz", e.clone());
-                    }
-                }
+                Err(e) => summary.collection_failed("circuit_profile.json.gz", e),
             }
         } else {
             summary.skipped("circuit_profile.json.gz");
@@ -958,11 +1089,7 @@ impl SupportBundleData {
                     let _ = add_to_zip("heap_profile.pb.gz", Bytes(content, Stored));
                     summary.collected("heap_profile.pb.gz");
                 }
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("heap_profile.pb.gz", e.clone());
-                    }
-                }
+                Err(e) => summary.collection_failed("heap_profile.pb.gz", e),
             }
         } else {
             summary.skipped("heap_profile.pb.gz");
@@ -975,28 +1102,22 @@ impl SupportBundleData {
                     let _ = add_to_zip("metrics.txt", Bytes(content, Deflated));
                     summary.collected("metrics.txt");
                 }
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("metrics.txt", e.clone());
-                    }
-                }
+                Err(e) => summary.collection_failed("metrics.txt", e),
             }
         } else {
             summary.skipped("metrics.txt");
         }
 
-        // Add logs
-        if params.logs {
+        // Add logs. `no_user_data` leaves them out, because the log is not filtered.
+        if params.no_user_data {
+            summary.skipped("logs.txt");
+        } else if params.logs {
             match &self.logs {
                 Ok(content) => {
                     let _ = add_to_zip("logs.txt", Bytes(content.as_bytes(), Deflated));
                     summary.collected("logs.txt");
                 }
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("logs.txt", e.clone());
-                    }
-                }
+                Err(e) => summary.collection_failed("logs.txt", e),
             }
         } else {
             summary.skipped("logs.txt");
@@ -1005,15 +1126,21 @@ impl SupportBundleData {
         // Add stats
         if params.stats {
             match &self.stats {
+                Ok(content) if params.no_user_data => match remove_user_data_from_stats(content) {
+                    Ok((stats, count)) => {
+                        add_to_zip("stats.json", Bytes(&stats, Deflated))?;
+                        summary.collected("stats.json");
+                        summary.messages_replaced = Some(count);
+                    }
+                    Err(reason) => {
+                        summary.failed("stats.json", format!("Cannot apply no_user_data. {reason}"))
+                    }
+                },
                 Ok(content) => {
                     let _ = add_to_zip("stats.json", Bytes(content, Deflated));
                     summary.collected("stats.json");
                 }
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("stats.json", e.clone());
-                    }
-                }
+                Err(e) => summary.collection_failed("stats.json", e),
             }
         } else {
             summary.skipped("stats.json");
@@ -1060,14 +1187,12 @@ impl SupportBundleData {
                     }
                 },
                 Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        let name = if self.version > 0 {
-                            "pipeline_config.json"
-                        } else {
-                            "pipeline_config.json.gz"
-                        };
-                        summary.failed(name, e.clone());
-                    }
+                    let name = if self.version > 0 {
+                        "pipeline_config.json"
+                    } else {
+                        "pipeline_config.json.gz"
+                    };
+                    summary.collection_failed(name, e);
                 }
             }
         } else {
@@ -1081,11 +1206,7 @@ impl SupportBundleData {
                     let _ = add_to_zip("system_config.json", Bytes(content, Deflated));
                     summary.collected("system_config.json");
                 }
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("system_config.json", e.clone());
-                    }
-                }
+                Err(e) => summary.collection_failed("system_config.json", e),
             }
         } else {
             summary.skipped("system_config.json");
@@ -1098,11 +1219,7 @@ impl SupportBundleData {
                     let _ = add_to_zip("dataflow_graph.json", Bytes(content, Deflated));
                     summary.collected("dataflow_graph.json");
                 }
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("dataflow_graph.json", e.clone());
-                    }
-                }
+                Err(e) => summary.collection_failed("dataflow_graph.json", e),
             }
         } else {
             summary.skipped("dataflow_graph.json");
@@ -1117,11 +1234,7 @@ impl SupportBundleData {
                     let _ = add_to_zip("pipeline_events.json", Bytes(content, Deflated));
                     summary.collected("pipeline_events.json");
                 }
-                Err(e) => {
-                    if e != SKIPPED_BY_USER {
-                        summary.failed("pipeline_events.json", e.clone());
-                    }
-                }
+                Err(e) => summary.collection_failed("pipeline_events.json", e),
             }
         } else {
             summary.skipped("pipeline_events.json");
@@ -2153,6 +2266,7 @@ mod tests {
             stats: false,
             pipeline_config: true,
             source_code: true,
+            no_user_data: false,
             system_config: false,
             dataflow_graph: true,
             pipeline_events: false,
@@ -2178,6 +2292,166 @@ mod tests {
         assert_eq!(summary.failed.len(), 0);
         assert_eq!(summary.skipped.len(), 5);
         assert_eq!(zip_entries.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn no_user_data_skips_the_log_request() {
+        let params = SupportBundleParameters {
+            logs: true,
+            no_user_data: true,
+            ..Default::default()
+        };
+        let logs =
+            SupportBundleData::collect_logs(&params, async { panic!("Unexpected log request") })
+                .await;
+        assert_eq!(logs.unwrap_err(), SKIPPED_BY_USER);
+    }
+
+    #[test]
+    fn no_user_data_filters_connector_diagnostics() {
+        let errors = json!([
+            {"timestamp": "2026-03-08T05:26:42Z", "index": 1, "tag": "csv", "fatal": false,
+             "record": "row", "message": "invalid type: private value"},
+            {"index": 2, "message": "Invalid fragment: row"},
+            {"index": 3, "message": "Invalid bytes: [42]"},
+            {"index": 4, "message": "disconnected"},
+            {"index": 5, "record": "", "message": "empty input"},
+            {"index": 6, "message": "Parse error (event #1): bad ... private row'"}
+        ]);
+        let transport = json!([
+            {"timestamp": "2026-03-08T05:26:42Z", "index": 1, "tag": "csv", "fatal": false,
+             "message": REMOVED_MESSAGE},
+            {"index": 2, "message": REMOVED_MESSAGE},
+            {"index": 3, "message": REMOVED_MESSAGE},
+            errors[3], {"index": 5, "message": REMOVED_MESSAGE}, errors[5]
+        ]);
+        let mut all = transport.clone();
+        all[3]["message"] = REMOVED_MESSAGE.into();
+        all[5]["message"] = REMOVED_MESSAGE.into();
+        let input = json!({
+            "parse_errors": errors, "transport_errors": errors, "fatal_error": "Invalid bytes: [42]",
+            "metrics": {"num_parse_errors": 123}, "health": {"description": "offline"}
+        });
+        let output = json!({
+            "encode_errors": errors, "transport_errors": errors, "fatal_error": "offline",
+            "health": {"status": "Unhealthy", "description": "Invalid fragment: row"}
+        });
+        let mut stats =
+            json!({"inputs": [input, {}], "outputs": [output], "host_metrics": [{}, {}]});
+        let (filtered, count) =
+            remove_user_data_from_stats(&serde_json::to_vec(&stats).unwrap()).unwrap();
+        stats["inputs"][0]["parse_errors"] = all.clone();
+        stats["inputs"][0]["transport_errors"] = transport.clone();
+        stats["outputs"][0]["encode_errors"] = all;
+        stats["outputs"][0]["transport_errors"] = transport;
+        stats["inputs"][0]["fatal_error"] = REMOVED_MESSAGE.into();
+        stats["outputs"][0]["health"]["description"] = REMOVED_MESSAGE.into();
+        assert_eq!(serde_json::from_slice::<Value>(&filtered).unwrap(), stats);
+        assert_eq!(count, 22);
+    }
+
+    #[test]
+    fn no_user_data_replaces_a_fatal_parse_error() {
+        let mut connector = json!({"fatal_error": "Parse error (event #1): bad row\nInvalid fragment: 'private row'"});
+        assert_eq!(replace_connector_messages(&mut connector).unwrap(), 1);
+        assert_eq!(connector["fatal_error"], REMOVED_MESSAGE);
+    }
+
+    async fn export_stats_and_logs(
+        data: &SupportBundleData,
+        params: &SupportBundleParameters,
+    ) -> (BTreeMap<String, Vec<u8>>, Value) {
+        let mut files = BTreeMap::new();
+        let summary = data
+            .push_to_zip(
+                &mut |name, content| {
+                    if matches!(name, "stats.json" | "logs.txt") {
+                        files.insert(name.to_owned(), entry_data(content).0);
+                    }
+                    Ok(())
+                },
+                params,
+            )
+            .await
+            .unwrap();
+        (files, serde_json::to_value(summary).unwrap())
+    }
+
+    #[tokio::test]
+    async fn no_user_data_defaults_to_original_export() {
+        let mut data = SupportBundleData::test_data();
+        let stats =
+            br#"{ "inputs":[{"parse_errors":[{"record":"row","message":"row"}]}], "outputs":[] }"#;
+        data.stats = Ok(stats.to_vec());
+        let params = serde_json::from_value(json!({})).unwrap();
+        for params in [params, SupportBundleParameters::default()] {
+            let (files, summary) = export_stats_and_logs(&data, &params).await;
+            assert_eq!(files["stats.json"], stats);
+            assert_eq!(files["logs.txt"], b"test logs");
+            assert!(summary.get("no_user_data").is_none());
+            assert!(summary.get("messages_replaced").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_user_data_applies_to_stored_collection() {
+        let mut data = SupportBundleData::test_data();
+        data.stats = Ok(
+            br#"{"inputs":[{"parse_errors":[{"message":"Invalid fragment: row"}]}],"outputs":[]}"#
+                .to_vec(),
+        );
+        let stored = rmp_serde::to_vec(&data).unwrap();
+        let restored = rmp_serde::from_slice(&stored).unwrap();
+        let params = SupportBundleParameters {
+            collect: false,
+            no_user_data: true,
+            ..Default::default()
+        };
+        let (files, summary) = export_stats_and_logs(&restored, &params).await;
+        assert!(!files.contains_key("logs.txt"));
+        assert!(
+            summary["skipped"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("logs.txt"))
+        );
+        let stats: Value = serde_json::from_slice(&files["stats.json"]).unwrap();
+        assert_eq!(
+            stats["inputs"][0]["parse_errors"][0],
+            json!({"message": REMOVED_MESSAGE})
+        );
+        assert_eq!(summary["no_user_data"], true);
+        assert_eq!(summary["messages_replaced"], 1);
+    }
+
+    #[tokio::test]
+    async fn no_user_data_omits_unreadable_stats() {
+        let params = SupportBundleParameters {
+            no_user_data: true,
+            ..Default::default()
+        };
+        for invalid in [
+            "not JSON",
+            "[]",
+            "{}",
+            r#"{"inputs":[],"outputs":{}}"#,
+            r#"{"inputs":[{"parse_errors":{}}],"outputs":[]}"#,
+            r#"{"inputs":[{"parse_errors":[{"record":42,"message":"private"}]}],"outputs":[]}"#,
+        ] {
+            let mut data = SupportBundleData::test_data();
+            data.stats = Ok(invalid.as_bytes().to_vec());
+            let (files, summary) = export_stats_and_logs(&data, &params).await;
+            assert!(!files.contains_key("stats.json"));
+            let failures = summary["failed"].as_array().unwrap();
+            let failure = failures.iter().find(|f| f["file"] == "stats.json").unwrap();
+            assert!(
+                failure["reason"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Cannot apply no_user_data.")
+            );
+            assert!(summary.get("messages_replaced").is_none());
+        }
     }
 
     /// Without the source code, `pipeline_config.json` keeps the rest of the
@@ -3132,6 +3406,7 @@ mod tests {
             dataflow_graph: false,
             pipeline_events: true,
             source_code: true,
+            no_user_data: false,
         };
         let bundle = SupportBundleData::collect(
             &state,
@@ -3292,6 +3567,7 @@ mod tests {
             stats: false,
             pipeline_config: true,
             source_code: true,
+            no_user_data: false,
             system_config: false,
             dataflow_graph: true,
             pipeline_events: false,

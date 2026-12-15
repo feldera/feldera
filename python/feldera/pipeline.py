@@ -2354,6 +2354,7 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
         stats: bool = True,
         pipeline_config: bool = True,
         source_code: bool = True,
+        no_user_data: bool = False,
         system_config: bool = True,
         dataflow_graph: bool = True,
         pipeline_events: bool = True,
@@ -2382,6 +2383,10 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
             excerpts in the compiler messages from the pipeline configuration.
             The dataflow graph is a separate item, controlled by
             ``dataflow_graph``.
+        :param no_user_data: Replace connector error messages that can quote data
+            records with a fixed text, and leave out the log. Other files can still
+            contain records. Raises FelderaError if the instance does not support
+            the option.
         :param system_config: Whether to collect system configuration data (default: True)
         :param dataflow_graph: Whether to collect dataflow graph (default: True)
         :param pipeline_events: Whether to collect pipeline monitor events (default: True)
@@ -2409,6 +2414,8 @@ pipeline '{self.name}' to sync checkpoint '{uuid}'"""
             params["pipeline_config"] = "false"
         if not source_code:
             params["source_code"] = "false"
+        if no_user_data:
+            params["no_user_data"] = "true"
         if not system_config:
             params["system_config"] = "false"
         if not dataflow_graph:

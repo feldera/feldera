@@ -216,6 +216,11 @@ impl ConnectorHealth {
     }
 }
 
+/// Text that comes before a quoted text record in a parse error message.
+pub const INVALID_FRAGMENT_MARKER: &str = "Invalid fragment:";
+/// Text that comes before a quoted binary record in a parse error message.
+pub const INVALID_BYTES_MARKER: &str = "Invalid bytes:";
+
 #[derive(Debug, Default, Deserialize, Serialize, ToSchema, Clone, PartialEq, Eq)]
 pub struct ConnectorError {
     /// Timestamp when the error occurred, serialized as RFC3339 with microseconds.

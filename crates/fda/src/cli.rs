@@ -1036,6 +1036,9 @@ pub enum PipelineAction {
         /// Remove the program source code from the pipeline configuration.
         #[arg(long)]
         no_source_code: bool,
+        /// Replace connector error messages that can quote data records with a fixed text, and leave out the log.
+        #[arg(long)]
+        no_user_data: bool,
         /// Skip system configuration collection.
         #[arg(long)]
         no_system_config: bool,

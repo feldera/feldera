@@ -644,6 +644,52 @@ class TestClientMarksIdempotentEndpoints:
         assert client.http.get.call_args.kwargs["params"] == {"collect": "false"}
         assert client.http.get.call_args.kwargs["idempotent"] is True
 
+    def test_support_bundle_returns_bytes_with_the_requested_options(self):
+        from feldera.pipeline import Pipeline
+
+        client = self._client_with_mock_http()
+        response = client.http.get.return_value
+        response.iter_content.return_value = [b"zip"]
+        response.headers = {}
+        pipeline = Pipeline(client)
+        pipeline._inner = mock.Mock(name="pipeline")
+        pipeline._inner.name = "p"
+
+        assert pipeline.support_bundle() == b"zip"
+        assert client.http.get.call_args.kwargs["params"] == {}
+        response.headers["feldera-no-user-data"] = "true"
+        assert pipeline.support_bundle(no_user_data=True, limit=1) == b"zip"
+        assert client.http.get.call_args.kwargs["params"] == {
+            "limit": "1",
+            "no_user_data": "true",
+        }
+
+    def test_support_bundle_requires_confirmation_before_it_reads_or_writes(
+        self, tmp_path
+    ):
+        from feldera.pipeline import Pipeline
+        from feldera.rest.errors import FelderaError
+
+        client = self._client_with_mock_http()
+        response = client.http.get.return_value
+        response.headers = {}
+        response.iter_content.return_value = [b"zip"]
+        pipeline = Pipeline(client)
+        pipeline._inner = mock.Mock()
+        pipeline._inner.name = "p"
+        path = tmp_path / "bundle.zip"
+
+        with pytest.raises(FelderaError, match="The SDK did not return the bundle"):
+            pipeline.support_bundle(str(path), no_user_data=True)
+        assert not path.exists()
+        response.close.assert_called_once()
+        response.iter_content.assert_not_called()
+
+        response.headers["feldera-no-user-data"] = "false"
+        with pytest.raises(FelderaError, match="The SDK did not return the bundle"):
+            client.get_pipeline_support_bundle("p", params={"no_user_data": True})
+        response.iter_content.assert_not_called()
+
     def test_patch_pipeline_is_not_idempotent(self):
         # A replayed rename finds the old name gone; a 5xx must not retry it.
         client = self._client_with_mock_http()
