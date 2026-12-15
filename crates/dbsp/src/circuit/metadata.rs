@@ -405,7 +405,7 @@ pub const CIRCUIT_METRICS: [CircuitMetric; 87] = [
     CircuitMetric {
         name: CIRCUIT_WAIT_TIME_SECONDS,
         category: CircuitMetricCategory::Time,
-        description: "Time during a step when the worker was not running: its async runtime had nothing to run, for example while waiting for other workers at an exchange or for background work to finish, or its thread was blocked in a storage system call, reading a layer-file block, spilling blocks, fsyncing a layer file, or creating, renaming and unlinking one. 'circuit_wait_by_reason_seconds' says which. A system call counts only for the part its thread spends off the CPU: the rest of it runs in the kernel on the worker's own thread and is already in 'circuit_cpu_time_seconds'. Other blocking an operator does without yielding is not counted here and shows up instead as a low 'circuit_nonblocking_percent'.",
+        description: "Time during a step when the worker was not running: its async runtime had nothing to run, for example while waiting for other workers at an exchange or for background work to finish, or its thread was blocked in a storage system call, reading a layer-file block, spilling blocks, fsyncing a layer file, or creating, renaming and unlinking one. 'circuit_wait_by_reason_seconds' says which. A wait, whether for the runtime or in a system call, counts only for the part its thread spends off the CPU: the rest of it, such as going to sleep and waking up, runs in the kernel on the worker's own thread and is already in 'circuit_cpu_time_seconds'. Other blocking an operator does without yielding is not counted here and shows up instead as a low 'circuit_nonblocking_percent'.",
     },
     CircuitMetric {
         name: STEPS_COUNT,
