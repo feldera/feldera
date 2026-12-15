@@ -1,6 +1,7 @@
 name: Notify Failures To Slack
 on:
-  workflow_run:
+  # only posts to Slack for a scheduled run on main; no checkout, no shell
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["Java SLT Nightly"]
     types: [completed]
     branches:

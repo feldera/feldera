@@ -31,6 +31,10 @@ jobs:
           app-id: ${{ vars.CI_ACCESS_APP_ID }}
           private-key: ${{ secrets.CI_ACCESS_APP_PKEY }}
           owner: ${{ github.repository_owner }}
+          # the release reads this repo and pushes the docs site, nothing else
+          repositories: |
+            feldera
+            docs.feldera.com
           permission-contents: write
           permission-actions: read
           permission-workflows: write
@@ -38,22 +42,37 @@ jobs:
 
       - name: Set SHA_TO_RELEASE and CURRENT_VERSION
         if: github.event_name == 'repository_dispatch'
+        env:
+          INPUT_VERSION: ${{ github.event.client_payload.version }}
+          INPUT_SHA: ${{ github.event.client_payload.sha_to_release }}
         run: |
           echo "Setting version from repository_dispatch"
-          echo "CURRENT_VERSION=${{ github.event.client_payload.version }}" >> $GITHUB_ENV
-          echo "SHA_TO_RELEASE=${{ github.event.client_payload.sha_to_release }}" >> $GITHUB_ENV
+          echo "CURRENT_VERSION=${INPUT_VERSION}" >> "$GITHUB_ENV"
+          echo "SHA_TO_RELEASE=${INPUT_SHA}" >> "$GITHUB_ENV"
 
       - name: Set SHA_TO_RELEASE and CURRENT_VERSION
         if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_SHA: ${{ github.event.inputs.sha_to_release }}
         run: |
           echo "Setting version from workflow_dispatch"
-          echo "CURRENT_VERSION=${{ github.event.inputs.version }}" >> $GITHUB_ENV
-          echo "SHA_TO_RELEASE=${{ github.event.inputs.sha_to_release }}" >> $GITHUB_ENV
+          echo "CURRENT_VERSION=${INPUT_VERSION}" >> "$GITHUB_ENV"
+          echo "SHA_TO_RELEASE=${INPUT_SHA}" >> "$GITHUB_ENV"
 
       - name: Check SHA and version inputs
         run: |
           if [ -z "${SHA_TO_RELEASE}" ] || [ -z "${CURRENT_VERSION}" ]; then
             echo "Missing required release parameters"
+            exit 1
+          fi
+          # these values go into shell commands, tags and file names below
+          if ! [[ "${CURRENT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Version must look like 1.2.3, got: ${CURRENT_VERSION}"
+            exit 1
+          fi
+          if ! [[ "${SHA_TO_RELEASE}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "SHA to release must be a full 40 character commit SHA, got: ${SHA_TO_RELEASE}"
             exit 1
           fi
 
@@ -173,6 +192,8 @@ jobs:
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           version: latest
+          # a release must not reuse a buildx binary from the shared actions cache
+          cache-binary: false
 
       - name: Tag docker image with version
         if: ${{ vars.RELEASE_DRY_RUN == 'false' }}
