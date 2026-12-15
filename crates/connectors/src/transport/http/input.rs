@@ -7,7 +7,8 @@ use crate::{
     transport::InputReader,
 };
 use crate::{InputBuffer, ParseError, Parser};
-use actix_web::web::Payload;
+use actix_web::error::PayloadError;
+use actix_web::web::{Bytes, Payload};
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow};
 use atomic::Atomic;
 use chrono::{DateTime, Utc};
@@ -20,8 +21,10 @@ use feldera_storage::tokio::TOKIO;
 use feldera_types::config::FtModel;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
-use feldera_types::transport::http::HttpInputConfig;
-use futures_util::StreamExt;
+use feldera_types::transport::http::{
+    HTTP_INPUT_MAX_PAUSED_WAIT, HTTP_INPUT_MAX_REFUSAL_DRAIN, HttpInputConfig,
+};
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::{
@@ -32,7 +35,10 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout, timeout_at},
+};
 use tracing::{debug, info_span};
 use xxhash_rust::xxh3::Xxh3Default;
 
@@ -368,14 +374,49 @@ impl HttpInputEndpoint {
     ///
     /// Returns on reaching the end of the `payload` stream
     /// (if any) or when the pipeline terminates.
+    ///
+    /// The API server gives up on a request after a timeout of its own, and
+    /// the endpoint cannot see that. A request that the endpoint then applies
+    /// has no one to report to, and the client can send it a second time. So
+    /// a paused endpoint treats a request, which started at `started`, as
+    /// [`PausedLimits`] says.
     pub(crate) async fn complete_request(
         &self,
-        mut payload: Payload,
+        payload: Payload,
         force: bool,
         connector_metadata: Option<RequestMetadata>,
+        started: Instant,
     ) -> Result<(), PipelineError> {
+        self.complete_request_within(
+            payload,
+            force,
+            connector_metadata,
+            started,
+            PausedLimits::DEFAULT,
+        )
+        .await
+    }
+
+    /// [`Self::complete_request`] for any stream and any limits.
+    async fn complete_request_within<S>(
+        &self,
+        mut payload: S,
+        force: bool,
+        connector_metadata: Option<RequestMetadata>,
+        started: Instant,
+        limits: PausedLimits,
+    ) -> Result<(), PipelineError>
+    where
+        S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
+    {
         debug!("HTTP input endpoint '{}': start of request", self.name());
 
+        let refusal_deadline = started + limits.max_wait;
+        // True after the first push: from then on the pipeline holds part of the request.
+        let mut pushed = false;
+        let mut paused_tail_bytes = limits.tail_bytes;
+        let mut eoi = false;
+        let mut timestamp = Utc::now();
         let mut num_bytes = 0;
         let mut errors = CircularQueue::with_capacity(MAX_REPORTED_PARSE_ERRORS);
         let mut num_errors = 0;
@@ -392,57 +433,71 @@ impl HttpInputEndpoint {
                 .splitter(),
         );
         loop {
-            let pipeline_state = self.state();
-
-            let forced_state = if force && pipeline_state == PipelineState::Paused {
-                PipelineState::Running
-            } else {
-                pipeline_state
+            let paused = match self.state() {
+                PipelineState::Terminated => return Err(PipelineError::Terminating),
+                PipelineState::Paused => !force,
+                PipelineState::Running => false,
             };
+            if paused && !pushed {
+                // Nothing was pushed, so the refusal is exact. The deadline wins over a
+                // resume that comes too late.
+                let resumed = timeout_at(refusal_deadline, status_watch.changed())
+                    .await
+                    .is_ok();
+                if !resumed || Instant::now() >= refusal_deadline {
+                    // An HTTP client reads the answer only after it sent the body, so
+                    // take the rest of the body off the wire.
+                    let rest = async { while let Some(Ok(_)) = payload.next().await {} };
+                    let _ = timeout(limits.refusal_drain, rest).await;
+                    return Err(PipelineError::IngressPaused {
+                        waited_seconds: limits.max_wait.as_secs(),
+                    });
+                }
+                continue;
+            }
+            if paused && !eoi && paused_tail_bytes == 0 {
+                let _ = status_watch.changed().await;
+                continue;
+            }
 
-            match forced_state {
-                PipelineState::Paused => {
-                    let _ = status_watch.changed().await;
-                }
-                PipelineState::Terminated => {
-                    return Err(PipelineError::Terminating);
-                }
-                PipelineState::Running => {
-                    // Use the time when we started reading the next chunk of the payload as the
-                    // ingestion timestamp.
-                    let timestamp = Utc::now();
+            // The state is checked between a read and its push, so the first push never
+            // goes to an endpoint that was paused at that time.
+            while let Some(chunk) = splitter.next(eoi) {
+                pushed = true;
+                num_errors += self.push(chunk, connector_metadata.as_ref(), &mut errors, timestamp);
+            }
+            if eoi {
+                break;
+            }
 
-                    // Check pipeline status at least every second.
-                    let eoi = match timeout(Duration::from_millis(1_000), payload.next()).await {
-                        Err(_elapsed) => continue,
-                        Ok(Some(Err(e))) => {
-                            // A broken request body, for example a client that
-                            // hangs up, fails this request only. The endpoint is
-                            // shared by later requests to the same table, so a
-                            // fatal error here would stay in `/stats` while the
-                            // endpoint keeps accepting data.
-                            self.report_error(false, anyhow!(e.to_string()), None);
-                            Err(ControllerError::input_transport_error(
-                                self.name(),
-                                false,
-                                anyhow!(e),
-                            ))?
-                        }
-                        Ok(Some(Ok(bytes))) => {
-                            num_bytes += bytes.len();
-                            splitter.append(&bytes);
-                            false
-                        }
-                        Ok(None) => true,
-                    };
-                    while let Some(chunk) = splitter.next(eoi) {
-                        num_errors +=
-                            self.push(chunk, connector_metadata.as_ref(), &mut errors, timestamp);
-                    }
-                    if eoi {
-                        break;
-                    }
+            // Use the time when we started reading the next chunk of the payload as the
+            // ingestion timestamp.
+            timestamp = Utc::now();
+
+            // Check pipeline status at least every second.
+            match timeout(Duration::from_millis(1_000), payload.next()).await {
+                Err(_elapsed) => continue,
+                Ok(Some(Err(e))) => {
+                    // A broken request body, for example a client that
+                    // hangs up, fails this request only. The endpoint is
+                    // shared by later requests to the same table, so a
+                    // fatal error here would stay in `/stats` while the
+                    // endpoint keeps accepting data.
+                    self.report_error(false, anyhow!(e.to_string()), None);
+                    Err(ControllerError::input_transport_error(
+                        self.name(),
+                        false,
+                        anyhow!(e),
+                    ))?
                 }
+                Ok(Some(Ok(bytes))) => {
+                    num_bytes += bytes.len();
+                    if !force && self.state() == PipelineState::Paused {
+                        paused_tail_bytes = paused_tail_bytes.saturating_sub(bytes.len());
+                    }
+                    splitter.append(&bytes);
+                }
+                Ok(None) => eoi = true,
             }
         }
 
@@ -456,6 +511,29 @@ impl HttpInputEndpoint {
             Err(PipelineError::parse_errors(num_errors, errors.asc_iter()))
         }
     }
+}
+
+/// How a paused endpoint treats a request.
+#[derive(Clone, Copy)]
+struct PausedLimits {
+    /// A request that pushed no data is refused when the endpoint is still
+    /// paused this long after the start of the request.
+    max_wait: Duration,
+    /// How long the endpoint reads and discards the rest of the body of a
+    /// request that it refuses.
+    refusal_drain: Duration,
+    /// A request that pushed data cannot be refused. It can still read this
+    /// many bytes, so that a request with a short rest ends and the client
+    /// gets its answer. A longer request waits for the endpoint.
+    tail_bytes: usize,
+}
+
+impl PausedLimits {
+    const DEFAULT: Self = Self {
+        max_wait: HTTP_INPUT_MAX_PAUSED_WAIT,
+        refusal_drain: HTTP_INPUT_MAX_REFUSAL_DRAIN,
+        tail_bytes: 1 << 20,
+    };
 }
 
 impl InputEndpoint for HttpInputEndpoint {
@@ -523,10 +601,16 @@ impl From<Vec<JournaledChunk>> for Data {
 
 #[cfg(test)]
 mod test {
+    use std::cell::Cell;
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::task::Poll;
+    use std::time::Duration;
 
+    use actix_web::error::PayloadError;
+    use actix_web::web::Bytes;
     use feldera_adapterlib::ConnectorMetadata;
     use feldera_adapterlib::catalog::StagedBuffers;
     use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
@@ -534,13 +618,18 @@ mod test {
     use feldera_types::program_schema::Relation;
     use feldera_types::transport::http::HttpInputConfig;
     use feldera_types::variant::VariantValue;
+    use futures_util::{Stream, stream};
     use proptest::prelude::*;
     use serde_bytes::ByteBuf;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::time::{Instant, sleep, timeout};
 
-    use super::{Data, HttpInputEndpoint, REPLAY_GATES, RequestMetadata};
-    use crate::TransportInputEndpoint;
+    use super::{Data, HttpInputEndpoint, PausedLimits, REPLAY_GATES, RequestMetadata};
+    use crate::format::{LineSplitter, SpongeSplitter};
+    use crate::server::PipelineError;
     use crate::test::{MockInputConsumer, wait};
     use crate::transport::{InputReader, InputReaderCommand};
+    use crate::{PipelineState, TransportInputEndpoint};
 
     /// Returns what the VARIANT JSON parser of `feldera-sqllib` reads from
     /// `json`, with the errors that `RequestMetadata::parse` reports: the
@@ -830,5 +919,432 @@ mod test {
             ),
             "{error}"
         );
+    }
+
+    /// A parser that counts the chunks that an endpoint pushes: one for each
+    /// line, or one for the whole body when `sponge` is set, as for Parquet
+    /// or Avro.
+    struct CountingParser {
+        pushed: Arc<AtomicUsize>,
+        sponge: bool,
+    }
+
+    impl Parser for CountingParser {
+        fn parse(
+            &mut self,
+            _data: &[u8],
+            _metadata: Option<ConnectorMetadata>,
+        ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+            self.pushed.fetch_add(1, Ordering::AcqRel);
+            (None, Vec::new())
+        }
+
+        fn stage(&self, _buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            unreachable!("the test does not flush the queue")
+        }
+
+        fn splitter(&self) -> Box<dyn Splitter> {
+            if self.sponge {
+                Box::new(SpongeSplitter)
+            } else {
+                Box::new(LineSplitter)
+            }
+        }
+
+        fn fork(&self) -> Box<dyn Parser> {
+            unreachable!("the endpoint parses on one thread")
+        }
+    }
+
+    /// Opens an HTTP input endpoint named `name`, which starts paused. Returns
+    /// it with the number of chunks that it pushed.
+    fn open_counting(name: &str) -> (HttpInputEndpoint, Arc<AtomicUsize>) {
+        open_counting_with(name, false)
+    }
+
+    fn open_counting_with(name: &str, sponge: bool) -> (HttpInputEndpoint, Arc<AtomicUsize>) {
+        let pushed = Arc::new(AtomicUsize::new(0));
+        let endpoint = HttpInputEndpoint::new(HttpInputConfig {
+            name: name.to_string(),
+        });
+        endpoint
+            .open(
+                Box::new(MockInputConsumer::new()),
+                Box::new(CountingParser {
+                    pushed: pushed.clone(),
+                    sponge,
+                }),
+                Relation::empty(),
+                None,
+            )
+            .unwrap();
+        (endpoint, pushed)
+    }
+
+    fn line(text: &'static str) -> Result<Bytes, PayloadError> {
+        Ok(Bytes::from_static(text.as_bytes()))
+    }
+
+    /// The limits of the tests, which run on the paused clock of Tokio.
+    const LIMITS: PausedLimits = PausedLimits {
+        max_wait: Duration::from_secs(20),
+        refusal_drain: Duration::from_secs(5),
+        tail_bytes: 4,
+    };
+
+    /// A request body that the test sends item by item. `read` counts the
+    /// items that the endpoint took.
+    fn body<'a>(
+        mut receiver: UnboundedReceiver<Result<Bytes, PayloadError>>,
+        read: &'a Cell<usize>,
+    ) -> impl Stream<Item = Result<Bytes, PayloadError>> + Unpin + 'a {
+        stream::poll_fn(move |cx| {
+            let item = receiver.poll_recv(cx);
+            if matches!(item, Poll::Ready(Some(_))) {
+                read.set(read.get() + 1);
+            }
+            item
+        })
+    }
+
+    /// Waits until `condition` holds.
+    async fn until(condition: impl Fn() -> bool) {
+        timeout(Duration::from_secs(600), async {
+            while !condition() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the condition never held");
+    }
+
+    /// Waits for `request` to end. On the paused clock, a request that waits
+    /// with no limit fails here at once.
+    async fn ended<T>(request: impl Future<Output = T>) -> T {
+        timeout(Duration::from_secs(24 * 3600), request)
+            .await
+            .expect("the request never ended")
+    }
+
+    /// An endpoint that stays paused refuses a request at the limit and pushes
+    /// none of its data, so the client can send the request again (#8233).
+    #[tokio::test(start_paused = true)]
+    async fn paused_endpoint_refuses_a_request_before_its_first_push() {
+        let (endpoint, pushed) = open_counting("refuses");
+
+        let started = Instant::now();
+        let result = ended(endpoint.complete_request_within(
+            stream::iter([line("1\n")]),
+            false,
+            None,
+            started,
+            LIMITS,
+        ))
+        .await;
+
+        assert!(
+            matches!(result, Err(PipelineError::IngressPaused { .. })),
+            "{result:?}"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= LIMITS.max_wait && waited < LIMITS.max_wait + Duration::from_secs(1),
+            "{waited:?}"
+        );
+        assert_eq!(pushed.load(Ordering::Acquire), 0);
+    }
+
+    /// A refusal drops the data that the request read before the endpoint
+    /// paused: a first push does not go to a paused endpoint.
+    #[tokio::test(start_paused = true)]
+    async fn refusal_drops_the_data_that_the_request_read() {
+        let (endpoint, pushed) = open_counting("drops");
+        endpoint.inner.set_state(PipelineState::Running);
+
+        let (sender, receiver) = unbounded_channel();
+        let read = Cell::new(0);
+        let request = endpoint.complete_request_within(
+            body(receiver, &read),
+            false,
+            None,
+            Instant::now(),
+            LIMITS,
+        );
+        let client = async {
+            // Half a record, which the endpoint cannot push.
+            sender.send(line("1")).unwrap();
+            until(|| read.get() == 1).await;
+            endpoint.inner.set_state(PipelineState::Paused);
+            sender.send(line("\n2\n")).unwrap();
+            drop(sender);
+        };
+        let (result, ()) = ended(async { tokio::join!(request, client) }).await;
+
+        assert!(
+            matches!(result, Err(PipelineError::IngressPaused { .. })),
+            "{result:?}"
+        );
+        assert_eq!(read.get(), 2);
+        assert_eq!(pushed.load(Ordering::Acquire), 0);
+    }
+
+    /// A client reads the answer only after it sent the body. So the endpoint
+    /// takes the body of a request that it refuses off the wire, for a
+    /// limited time, and pushes none of it.
+    #[tokio::test(start_paused = true)]
+    async fn refusal_reads_and_discards_the_rest_of_the_body() {
+        let (endpoint, pushed) = open_counting("discards");
+
+        // The sender stays open: the body does not end.
+        let (sender, receiver) = unbounded_channel();
+        sender.send(line("1\n")).unwrap();
+        sender.send(line("2\n")).unwrap();
+        let read = Cell::new(0);
+        let started = Instant::now();
+        let result = ended(endpoint.complete_request_within(
+            body(receiver, &read),
+            false,
+            None,
+            started,
+            LIMITS,
+        ))
+        .await;
+
+        assert!(
+            matches!(result, Err(PipelineError::IngressPaused { .. })),
+            "{result:?}"
+        );
+        assert_eq!(read.get(), 2);
+        assert_eq!(pushed.load(Ordering::Acquire), 0);
+        let waited = started.elapsed();
+        let limit = LIMITS.max_wait + LIMITS.refusal_drain;
+        assert!(
+            waited >= limit && waited < limit + Duration::from_secs(1),
+            "{waited:?}"
+        );
+    }
+
+    /// A request waits for a paused endpoint that resumes within the limit.
+    #[tokio::test(start_paused = true)]
+    async fn request_waits_for_an_endpoint_that_resumes() {
+        let (endpoint, pushed) = open_counting("resumes");
+
+        let request = endpoint.complete_request_within(
+            stream::iter([line("1\n")]),
+            false,
+            None,
+            Instant::now(),
+            LIMITS,
+        );
+        let resume = async {
+            sleep(LIMITS.max_wait / 2).await;
+            assert_eq!(pushed.load(Ordering::Acquire), 0);
+            endpoint.inner.set_state(PipelineState::Running);
+        };
+        let (result, ()) = ended(async { tokio::join!(request, resume) }).await;
+
+        result.unwrap();
+        assert_eq!(pushed.load(Ordering::Acquire), 1);
+    }
+
+    /// A request that pushed data cannot be refused. When the endpoint pauses,
+    /// the request still reads a short rest and ends, so the client gets its
+    /// answer while the endpoint is paused.
+    #[tokio::test(start_paused = true)]
+    async fn request_that_pushed_data_ends_while_the_endpoint_is_paused() {
+        let (endpoint, pushed) = open_counting("ends");
+        endpoint.inner.set_state(PipelineState::Running);
+
+        let (sender, receiver) = unbounded_channel();
+        let read = Cell::new(0);
+        let request = endpoint.complete_request_within(
+            body(receiver, &read),
+            false,
+            None,
+            Instant::now(),
+            LIMITS,
+        );
+        let client = async {
+            sender.send(line("1\n")).unwrap();
+            until(|| pushed.load(Ordering::Acquire) == 1).await;
+            endpoint.inner.set_state(PipelineState::Paused);
+            sender.send(line("2\n")).unwrap();
+            drop(sender);
+        };
+        let (result, ()) = ended(async { tokio::join!(request, client) }).await;
+
+        result.unwrap();
+        assert_eq!(pushed.load(Ordering::Acquire), 2);
+        assert_eq!(endpoint.state(), PipelineState::Paused);
+    }
+
+    /// A request that pushed data and has a long rest waits for the paused
+    /// endpoint, with no refusal: a refusal would claim that nothing was
+    /// applied.
+    #[tokio::test(start_paused = true)]
+    async fn request_with_a_long_rest_waits_for_the_paused_endpoint() {
+        let (endpoint, pushed) = open_counting("waits");
+        endpoint.inner.set_state(PipelineState::Running);
+
+        let (sender, receiver) = unbounded_channel();
+        let read = Cell::new(0);
+        let finished = Cell::new(false);
+        let request = async {
+            let result = endpoint
+                .complete_request_within(body(receiver, &read), false, None, Instant::now(), LIMITS)
+                .await;
+            finished.set(true);
+            result
+        };
+        let client = async {
+            sender.send(line("1\n")).unwrap();
+            until(|| pushed.load(Ordering::Acquire) == 1).await;
+            endpoint.inner.set_state(PipelineState::Paused);
+            // These 6 bytes are more than `LIMITS.tail_bytes`.
+            sender.send(line("22\n")).unwrap();
+            sender.send(line("33\n")).unwrap();
+            drop(sender);
+            until(|| read.get() == 3).await;
+            sleep(10 * LIMITS.max_wait).await;
+            assert!(!finished.get(), "the request ended during the pause");
+            assert_eq!(pushed.load(Ordering::Acquire), 2);
+            endpoint.inner.set_state(PipelineState::Running);
+        };
+        let (result, ()) = ended(async { tokio::join!(request, client) }).await;
+
+        result.unwrap();
+        assert_eq!(pushed.load(Ordering::Acquire), 3);
+    }
+
+    /// A pipeline that stops during the wait ends the request with
+    /// `Terminating`, not with a refusal that asks the client to send it again.
+    #[tokio::test(start_paused = true)]
+    async fn termination_during_the_wait_is_not_a_refusal() {
+        let (endpoint, pushed) = open_counting("terminates");
+
+        let started = Instant::now();
+        let request = endpoint.complete_request_within(
+            stream::iter([line("1\n")]),
+            false,
+            None,
+            started,
+            LIMITS,
+        );
+        let stop = async {
+            sleep(LIMITS.max_wait / 2).await;
+            endpoint.inner.set_state(PipelineState::Terminated);
+        };
+        let (result, ()) = ended(async { tokio::join!(request, stop) }).await;
+
+        assert!(
+            matches!(result, Err(PipelineError::Terminating)),
+            "{result:?}"
+        );
+        assert!(
+            started.elapsed() < LIMITS.max_wait,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(pushed.load(Ordering::Acquire), 0);
+    }
+
+    /// `force=true` pushes to a paused endpoint at once, with no refusal.
+    #[tokio::test(start_paused = true)]
+    async fn forced_request_is_not_refused() {
+        let (endpoint, pushed) = open_counting("forced");
+
+        let started = Instant::now();
+        ended(endpoint.complete_request_within(
+            stream::iter([line("1\n")]),
+            true,
+            None,
+            started,
+            LIMITS,
+        ))
+        .await
+        .unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(pushed.load(Ordering::Acquire), 1);
+    }
+
+    /// An endpoint that resumes and pauses again before the request pushes
+    /// data does not restart the wait: the refusal comes at the first deadline.
+    #[tokio::test(start_paused = true)]
+    async fn pause_again_before_the_first_push_refuses_at_the_deadline() {
+        let (endpoint, pushed) = open_counting("pauses again");
+
+        let started = Instant::now();
+        let request = endpoint.complete_request_within(
+            stream::iter([line("1\n")]),
+            false,
+            None,
+            started,
+            LIMITS,
+        );
+        let flap = async {
+            sleep(LIMITS.max_wait / 2).await;
+            endpoint.inner.set_state(PipelineState::Running);
+            endpoint.inner.set_state(PipelineState::Paused);
+        };
+        let (result, ()) = ended(async { tokio::join!(request, flap) }).await;
+
+        assert!(
+            matches!(result, Err(PipelineError::IngressPaused { .. })),
+            "{result:?}"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= LIMITS.max_wait && waited < LIMITS.max_wait + Duration::from_secs(1),
+            "{waited:?}"
+        );
+        assert_eq!(pushed.load(Ordering::Acquire), 0);
+    }
+
+    /// A format such as Parquet or Avro pushes only at the end of the body.
+    /// When an upload takes longer than the limit and the endpoint pauses
+    /// near its end, the endpoint refuses the request at once: a wait would
+    /// pass the timeout of the API server, and the client could not know if
+    /// the data was applied. This is a documented limit.
+    #[tokio::test(start_paused = true)]
+    async fn long_upload_that_pushes_at_the_end_is_refused_at_once() {
+        let (endpoint, pushed) = open_counting_with("sponge", true);
+        endpoint.inner.set_state(PipelineState::Running);
+
+        let (sender, receiver) = unbounded_channel();
+        let read = Cell::new(0);
+        let started = Instant::now();
+        let request = async {
+            let result = endpoint
+                .complete_request_within(body(receiver, &read), false, None, started, LIMITS)
+                .await;
+            (result, started.elapsed())
+        };
+        let client = async {
+            sender.send(line("1\n")).unwrap();
+            sleep(LIMITS.max_wait + Duration::from_secs(5)).await;
+            sender.send(line("2\n")).unwrap();
+            until(|| read.get() == 2).await;
+            endpoint.inner.set_state(PipelineState::Paused);
+            sender.send(line("3\n")).unwrap();
+            drop(sender);
+        };
+        let ((result, waited), ()) = ended(async { tokio::join!(request, client) }).await;
+
+        assert!(
+            matches!(result, Err(PipelineError::IngressPaused { .. })),
+            "{result:?}"
+        );
+        let paused_at = LIMITS.max_wait + Duration::from_secs(5);
+        assert!(
+            waited >= paused_at && waited < paused_at + Duration::from_secs(2),
+            "{waited:?}"
+        );
+        assert_eq!(read.get(), 3);
+        assert_eq!(pushed.load(Ordering::Acquire), 0);
     }
 }

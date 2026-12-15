@@ -1,7 +1,25 @@
 use crate::coordination::Step;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::Duration;
 use utoipa::ToSchema;
+
+/// The longest time that an `/ingress` request waits for a paused HTTP input
+/// endpoint before the endpoint accepts any of its data.
+///
+/// The API server stops waiting for the pipeline after a timeout of its own,
+/// and the pipeline cannot see that. This limit must stay below that timeout
+/// for every pipeline version that the API server supports, or the client
+/// gets an error for a request that the pipeline applies later.
+pub const HTTP_INPUT_MAX_PAUSED_WAIT: Duration = Duration::from_secs(20);
+
+/// The longest time that an HTTP input endpoint reads and discards the rest of
+/// the body of an `/ingress` request that it refuses.
+///
+/// The API server reads the answer of the pipeline only after it sent the
+/// body. Its timeout must leave room for this time after
+/// [`HTTP_INPUT_MAX_PAUSED_WAIT`].
+pub const HTTP_INPUT_MAX_REFUSAL_DRAIN: Duration = Duration::from_secs(5);
 
 /// Configuration for data output via HTTP.
 ///

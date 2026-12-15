@@ -1154,6 +1154,51 @@ mod tests {
         to_bytes(resp.into_body()).await.unwrap().to_vec()
     }
 
+    /// A pipeline refuses an `/ingress` request that it did not apply with a 429
+    /// and a `Retry-After` header (#8233). Clients decide by these two to send
+    /// the request again, so the proxy must relay both, with the error body.
+    #[actix_web::test]
+    async fn test_streaming_proxy_relays_an_ingress_refusal() {
+        use actix_web::FromRequest as _;
+        setup();
+        let mock_server = MockServer::start().await;
+
+        let error = br#"{"message": "x", "error_code": "IngressPaused", "details": {}}"#;
+        Mock::given(method("POST"))
+            .and(path("/ingress/t0"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_bytes(error.to_vec())
+                    .insert_header("content-type", "application/json")
+                    .insert_header("retry-after", "5"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let url = format!("{}/ingress/t0", mock_server.uri());
+        let client = awc::Client::default();
+        let (req, mut inner_payload) = TestRequest::post().set_payload("1\n").to_http_parts();
+        let payload = Payload::from_request(&req, &mut inner_payload)
+            .into_inner()
+            .unwrap();
+        let resp = streaming_proxy(
+            &client,
+            &url,
+            "test-pipeline",
+            &req,
+            payload,
+            Duration::from_secs(10),
+            StreamLength::Bounded,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.status(), 429);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
+        assert_eq!(read_body(resp).await, error);
+    }
+
     /// The client's `Accept-Encoding` reaches the pipeline; a response without
     /// `Content-Encoding` is relayed as identity, explicitly, so the manager's
     /// `Compress` middleware (installed on the `App` in `api/main.rs`) leaves the stream alone.

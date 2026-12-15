@@ -23,11 +23,23 @@ use feldera_types::query_params::{
     SamplyProfileGetParams, SamplyProfileParams, StatsParams,
 };
 use feldera_types::runtime_status::BootstrapConfig;
+use feldera_types::transport::http::{HTTP_INPUT_MAX_PAUSED_WAIT, HTTP_INPUT_MAX_REFUSAL_DRAIN};
 use feldera_types::{program_schema::SqlIdentifier, query_params::ActivateParams};
 use std::time::Duration;
 use tracing::{debug, info};
 
 pub mod support_bundle;
+
+/// How long the API server waits for a pipeline to answer an `/ingress` request.
+const INGRESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+// A pipeline of this version refuses a held request within these two limits. If this timeout
+// came first, the client would get a 503 for a request that the pipeline applies later.
+// A pipeline of a version before these limits can still hold a request for longer.
+const _: () = assert!(
+    INGRESS_TIMEOUT.as_secs()
+        >= HTTP_INPUT_MAX_PAUSED_WAIT.as_secs() + HTTP_INPUT_MAX_REFUSAL_DRAIN.as_secs() + 5
+);
 
 /// Insert Data
 ///
@@ -44,6 +56,19 @@ pub mod support_bundle;
 /// On success, returns a completion token that can be passed to the
 /// '/completion_status' endpoint to check whether the pipeline has fully
 /// processed the data.
+///
+/// Input to the table can be on hold: the pipeline or the HTTP input connector
+/// of the table is paused, the pipeline is bootstrapping, or the pipeline
+/// cannot keep up with its input.  The pipeline then waits for about 20
+/// seconds.  If input is still on hold and the pipeline accepted no data from
+/// the request, it answers `429 Too Many Requests` with the error code
+/// `IngressPaused`.  No part of the request was applied, so it is safe to send
+/// it again.  A pipeline that runs an older runtime version holds the request
+/// with no limit.
+///
+/// After a `503 Service Unavailable` with the error code
+/// `PipelineInteractionUnreachable`, the outcome is unknown: the pipeline can
+/// have applied part or all of the request.
 // TODO: implement chunked and batch modes.
 #[utoipa::path(
     context_path = "/v0",
@@ -83,6 +108,10 @@ pub mod support_bundle;
             //     ("Input parse error" = (value = json!(examples::error_parse_errors()))),
             // )
         ),
+        (status = TOO_MANY_REQUESTS
+            , body = ErrorResponse
+            , description = "The pipeline did not accept the request. Error code `IngressPaused`: input to the table is on hold and no part of the request was applied; the `Retry-After` header gives the number of seconds to wait before sending the request again. Error code `ApiConnectionLimit`: the pipeline has too many open API connections."
+        ),
         (status = SERVICE_UNAVAILABLE
             , body = ErrorResponse
             , examples(
@@ -120,7 +149,7 @@ pub(crate) async fn http_input(
             &endpoint,
             req,
             body,
-            Some(Duration::from_secs(30)),
+            Some(INGRESS_TIMEOUT),
             StreamLength::Bounded,
         )
         .await

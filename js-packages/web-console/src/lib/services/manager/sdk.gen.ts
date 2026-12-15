@@ -1386,6 +1386,19 @@ export const getPipelineHeapProfile = <ThrowOnError extends boolean = true>(
  * On success, returns a completion token that can be passed to the
  * '/completion_status' endpoint to check whether the pipeline has fully
  * processed the data.
+ *
+ * Input to the table can be on hold: the pipeline or the HTTP input connector
+ * of the table is paused, the pipeline is bootstrapping, or the pipeline
+ * cannot keep up with its input.  The pipeline then waits for about 20
+ * seconds.  If input is still on hold and the pipeline accepted no data from
+ * the request, it answers `429 Too Many Requests` with the error code
+ * `IngressPaused`.  No part of the request was applied, so it is safe to send
+ * it again.  A pipeline that runs an older runtime version holds the request
+ * with no limit.
+ *
+ * After a `503 Service Unavailable` with the error code
+ * `PipelineInteractionUnreachable`, the outcome is unknown: the pipeline can
+ * have applied part or all of the request.
  */
 export const httpInput = <ThrowOnError extends boolean = true>(
   options: Options<HttpInputData, ThrowOnError>

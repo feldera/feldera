@@ -5283,6 +5283,7 @@ async fn input_endpoint(
     args: Query<IngressArgs>,
     payload: Payload,
 ) -> Result<HttpResponse, PipelineError> {
+    let started = tokio::time::Instant::now();
     // A local cache of HTTP input endpoints. We create one endpoint per (table_name, format) pair
     // in the controller. Caching them in a thread-local variable avoids acquiring the global controller
     // lock on every HTTP request.
@@ -5333,7 +5334,7 @@ async fn input_endpoint(
 
     // Call endpoint to complete request.
     endpoint
-        .complete_request(payload, args.force, connector_metadata)
+        .complete_request(payload, args.force, connector_metadata, started)
         .instrument(info_span!("http_input"))
         .await?;
 
@@ -7374,7 +7375,8 @@ pub mod test_http {
 
     impl TestHttpSender {
         /// Serialize `data` as `csv` and send it as part of HTTP request.
-        /// Returns the response as bytes.
+        /// Returns the response as bytes. Panics if the server refuses the
+        /// request, for example because input is on hold.
         pub(crate) async fn send_stream(req: ClientRequest, data: &[Updates]) -> Bytes {
             let data: Vec<Vec<u8>> = data
                 .iter()
@@ -7391,7 +7393,14 @@ pub mod test_http {
                 .await
                 .unwrap();
 
-            response.body().await.unwrap()
+            let body = response.body().await.unwrap();
+            assert!(
+                response.status().is_success(),
+                "{}: {}",
+                response.status(),
+                String::from_utf8_lossy(&body)
+            );
+            body
         }
 
         /// Serialize `data` as `csv` and send it as part of HTTP request;
@@ -7939,6 +7948,68 @@ pub mod test_http {
                     input.endpoint_name
                 );
             }
+        })
+    }
+
+    /// A paused pipeline refuses an `/ingress` request with a 429 and applies
+    /// none of it, so the client can send the request again (#8233). Before,
+    /// the pipeline held the request for longer than the API server waits,
+    /// and applied it after the client got a 503.
+    #[engine_test]
+    pub fn ingress_to_a_paused_pipeline_is_refused(engine: &dyn PipelineTestEngine) {
+        /// How long the API server waits for the pipeline to answer `/ingress`.
+        const API_SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+
+            // A new pipeline is paused.
+            let server = start_test_server(
+                engine,
+                &json!({"name": "test", "inputs": {}, "outputs": {}}),
+                Uuid::new_v4(),
+            )
+            .await;
+
+            let ingress = "/ingress/test_input1?format=json&update_format=raw";
+            let refused = |body: String| async {
+                let mut response = server
+                    .post(ingress)
+                    .timeout(API_SERVER_TIMEOUT)
+                    .send_body(body)
+                    .await
+                    .expect("the paused pipeline did not answer in time");
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert!(response.headers().contains_key("retry-after"));
+                let error: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(error["error_code"], "IngressPaused", "{error}");
+            };
+            // The second body does not fit the socket buffers, so the client is
+            // still sending it when the pipeline answers.
+            let row = r#"{"id": 1, "b": true, "i": null, "s": "a"}"#;
+            let large = format!("{row}\n").repeat((8 << 20) / row.len());
+            futures::join!(refused(row.to_string()), refused(large));
+
+            start_pipeline(&server).await;
+            let mut response = server
+                .post(ingress)
+                .timeout(REQUEST_TIMEOUT)
+                .send_body(r#"{"id": 2, "b": false, "i": 2, "s": "b"}"#)
+                .await
+                .unwrap();
+            assert!(
+                response.status().is_success(),
+                "{:?}",
+                response.body().await
+            );
+
+            let records: u64 = get_stats(&server)
+                .await
+                .inputs
+                .iter()
+                .map(|input| input.metrics.total_records)
+                .sum();
+            assert_eq!(records, 1, "the pipeline applied a refused request");
         })
     }
 
