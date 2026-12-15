@@ -293,7 +293,7 @@ class Pipeline:
         :param data: The JSON encoded data to be pushed to the pipeline. The data should be in the form:
             `{'col1': 'val1', 'col2': 'val2'}` or `[{'col1': 'val1', 'col2': 'val2'}, {'col1': 'val1', 'col2': 'val2'}]`
         :param update_format: The update format of the JSON data to be pushed to the pipeline. Must be one of:
-            "raw", "insert_delete". https://docs.feldera.com/formats/json#the-insertdelete-format
+            "raw", "insert_delete", "debezium". https://docs.feldera.com/formats/json
         :param force: `True` to push data even if the pipeline is paused. `False` by default.
         :param wait: If True, blocks until this input has been processed by the pipeline
         :param connector_metadata: Connector metadata for every record of this request,
@@ -314,8 +314,10 @@ class Pipeline:
         if not force and status == PipelineStatus.PAUSED:
             raise RuntimeError("Pipeline is paused, set force=True to push data")
 
-        if update_format not in ["raw", "insert_delete"]:
-            raise ValueError("update_format must be one of raw or insert_delete")
+        if update_format not in ["raw", "insert_delete", "debezium"]:
+            raise ValueError(
+                "update_format must be one of raw, insert_delete, debezium"
+            )
 
         array = True if isinstance(data, list) else False
         return self.client.push_to_pipeline(
