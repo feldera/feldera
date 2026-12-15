@@ -57,6 +57,15 @@ Source edition can be found on github.
   `FELDERA_AUTH_ISSUER` that does not resolve looks like a provider that does
   not answer, so the server now stops after about 20 seconds, not at once.
 
+- Bug fix (Python SDK): `listen(...).to_pandas()` and `foreach_chunk` failed with
+  `OutOfBoundsDatetime` for a `DATE` or `TIMESTAMP` value before 1677 or after
+  2262, such as `9999-12-31 23:59:59`, and lost the whole chunk.  The
+  DataFrame columns for `DATE` and `TIMESTAMP` now have the type
+  `datetime64[us]`, not `datetime64[ns]`, so all values from year 1 to 9999
+  convert ([#8371](https://github.com/feldera/feldera/issues/8371)).  Code
+  that compares these columns with `datetime64[ns]` values needs the unit
+  `us`.
+
 ## v0.397.0
 
 - Incompatible change (`VARIANT`, Rust UDFs): the setting

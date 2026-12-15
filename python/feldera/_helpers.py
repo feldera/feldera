@@ -35,7 +35,9 @@ def sql_type_to_pandas_type(sql_type: str):
         case "VARCHAR":
             return "string"
         case "DATE" | "TIMESTAMP":
-            return "datetime64[ns]"
+            # SQL DATE and TIMESTAMP cover years 1 to 9999, with microsecond
+            # precision. datetime64[ns] only covers about 1677 to 2262.
+            return "datetime64[us]"
         case "TIME" | "INTERVAL":
             return "timedelta64[ns]"
         case "ARRAY":
