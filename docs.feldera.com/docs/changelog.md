@@ -68,7 +68,10 @@ Source edition can be found on github.
   input connector reads the initial snapshot in groups of data files (new
   option `snapshot_chunk_size`, default `10Gi`). It records its position
   after each group. With `transaction_mode: none`, a pipeline that restarts
-  from a checkpoint continues after the last group that it read. A runtime
+  from a checkpoint continues after the last group that it read. With another
+  transaction mode, the connector uses groups only if the pipeline can resume
+  an open transaction after a restart, and otherwise reads the snapshot in one
+  query, as before. A runtime
   older than v0.393.0 does not resume from such a checkpoint correctly: it
   skips the rest of the snapshot.
 

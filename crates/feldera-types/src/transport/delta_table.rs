@@ -751,12 +751,14 @@ pub struct DeltaTableReaderConfig {
     /// reads the snapshot in groups of data files, and records the position
     /// after each group. With `transaction_mode` `none`, a pipeline that
     /// restarts from a checkpoint continues from that position, not from the
-    /// start. In another transaction mode, all the groups read into one
-    /// transaction. A group holds at least `scan_parallelism` files, so that
-    /// the files of one group are read in parallel. A snapshot has at most
-    /// 1,000 groups, so a group of a large table can be larger than this size.
-    /// When all the files fit in one group, the connector reads the snapshot
-    /// in one query. Default: `"10Gi"`.
+    /// start. In another transaction mode, the connector uses groups only if
+    /// the pipeline can resume an open transaction after a restart, and then
+    /// all the groups read into one transaction. Otherwise, it reads the
+    /// snapshot in one query. A group holds at least `scan_parallelism` files,
+    /// so that the files of one group are read in parallel. A snapshot has at
+    /// most 1,000 groups, so a group of a large table can be larger than this
+    /// size. When all the files fit in one group, the connector reads the
+    /// snapshot in one query. Default: `"10Gi"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub snapshot_chunk_size: Option<ConfigSize>,
