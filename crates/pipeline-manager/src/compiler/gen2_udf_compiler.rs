@@ -6,7 +6,7 @@
 use crate::compiler::rust_compiler::{
     FileDeliveryMode, FileUploadMetadata, RustCompilationCleanupError, RustCompilationError,
     RustCompilationResult, cargo_command_with_minimal_env, checksum_fields,
-    clear_target_dir_if_disk_full, deliver_binary, run_cargo_build,
+    clear_target_dir_if_disk_full, deliver_binary, run_cargo_build, set_pipeline_rustflags,
 };
 use crate::compiler::sql_compiler::{deliver_gen2_program_info, gen2_has_rust_udfs};
 use crate::compiler::util::{
@@ -363,9 +363,7 @@ async fn build_udf_library(
     program_version: Version,
 ) -> Result<RustCompilationInfo, RustCompilationError> {
     let mut command = cargo_command_with_minimal_env()?;
-    if let Some(env_rustflags) = std::env::var_os("RUSTFLAGS") {
-        command.env("RUSTFLAGS", env_rustflags);
-    }
+    set_pipeline_rustflags(&mut command);
     // To preserve panic locations and rustc's diagnostics, we use `cargo rustc` and remap the
     // UDF crate.
     let crate_name = crate_name_pipeline_udf(pipeline_id);
