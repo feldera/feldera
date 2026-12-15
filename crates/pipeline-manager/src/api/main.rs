@@ -435,6 +435,7 @@ It contains the following fields:
         feldera_types::config::FtConfig,
         feldera_types::config::InputEndpointConfig,
         feldera_types::config::ConnectorConfig,
+        feldera_types::config::ProcessConfig,
         feldera_types::config::OutputBufferConfig,
         feldera_types::config::OutputEndpointConfig,
         feldera_types::config::TransportConfig,

@@ -67,11 +67,14 @@ pub enum Capability {
     /// A pipeline with storage keeps each transaction that it commits, with no checkpoint and
     /// no fault tolerance: a restart resumes after the last one.
     DurableCommits,
+    /// The controller refuses an input connector that sets `process`, because the engine runs
+    /// no input connector in a process of its own.
+    RefusesProcessInput,
 }
 
 impl Capability {
     /// Every capability, in the order of declaration.
-    pub const ALL: [Capability; 19] = [
+    pub const ALL: [Capability; 20] = [
         Capability::Storage,
         Capability::Checkpoints,
         Capability::SuspendResume,
@@ -91,6 +94,7 @@ impl Capability {
         Capability::WallClock,
         Capability::ChunkedCommit,
         Capability::DurableCommits,
+        Capability::RefusesProcessInput,
     ];
 }
 

@@ -19485,3 +19485,102 @@ pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
     wait(has_output_error, default_timeout_ms()).unwrap();
     controller.stop().unwrap();
 }
+
+/// The configuration of an input connector of the table `test_input1` that runs in a process
+/// of its own, with the extra fields in `extra`. Its topic is a secret that no directory
+/// holds, so a pipeline that resolved the connector's secrets would fail on it.
+fn process_input_config(extra: serde_json::Value) -> serde_json::Value {
+    let mut config = json!({
+        "stream": "test_input1",
+        "transport": {"name": "kafka_input", "config": {
+            "topic": "${secret:kubernetes:absent/topic}",
+            "bootstrap.servers": "127.0.0.1:1"
+        }},
+        "format": {"name": "json"},
+        "process": {"address": "http://127.0.0.1:1", "commit_interval": "500ms"}
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    config
+}
+
+/// A pipeline on an engine that runs no input connector in a process of its own refuses to
+/// start with one, and the refusal comes before the connector's secrets are read.
+#[engine_test(requires(RefusesProcessInput))]
+pub fn a_pipeline_refuses_an_input_connector_in_a_process(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "inputs": {"orders": process_input_config(json!({}))},
+    }))
+    .unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let Err(error) = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    ) else {
+        panic!("the pipeline started with an input connector in a process");
+    };
+    assert_eq!(
+        error.to_string(),
+        "invalid controller configuration: invalid transport configuration for endpoint \
+         'orders': 'process' is set, but this \
+         pipeline runs no input connector in a process of its own"
+    );
+}
+
+/// An input connector that runs in a process of its own cannot set `soft_delete`,
+/// `distributed`, or a preprocessor, and its queue limits are checked, whatever the engine.
+#[engine_test]
+pub fn an_input_connector_in_a_process_refuses_what_runs_in_the_pipeline(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "inputs": {}})).unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let controller = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    let refusal = |refused: &str| {
+        format!(
+            "invalid controller configuration: invalid transport configuration for \
+             endpoint 'orders': an input connector \
+             that sets 'process' cannot set {refused}"
+        )
+    };
+    let cases = [
+        (json!({"soft_delete": true}), refusal("'soft_delete'")),
+        (json!({"distributed": true}), refusal("'distributed'")),
+        (
+            json!({"preprocessor": [{"name": "p", "message_oriented": true, "config": {}}]}),
+            refusal("'preprocessor'"),
+        ),
+        // The pipeline still checks what it can of a configuration that it hands on whole.
+        (
+            json!({"max_queued_records": 0}),
+            "invalid controller configuration: invalid backpressure configuration for \
+             endpoint 'orders': 'max_queued_records' must be greater than 0"
+                .to_string(),
+        ),
+    ];
+    for (extra, expected) in cases {
+        let endpoint_config: InputEndpointConfig =
+            serde_json::from_value(process_input_config(extra)).unwrap();
+        let error = controller
+            .inner
+            .add_input_endpoint("orders", endpoint_config, None, None)
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+    controller.stop().unwrap();
+}
