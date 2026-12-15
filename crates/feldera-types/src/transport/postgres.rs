@@ -431,10 +431,36 @@ pub struct PostgresExtraColumnPolicy {
     /// The name of the PostgreSQL column.
     pub name: String,
     /// The value of the column in a row that the connector inserts.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_column_policy")]
     pub on_insert: PostgresColumnInsert,
-    /// The value of the column in a row that the connector updates.
-    pub on_update: PostgresColumnUpdate,
+    /// If omitted, the connector leaves the column unchanged on update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_on_update"
+    )]
+    #[schema(value_type = PostgresColumnUpdate)]
+    pub on_update: Option<PostgresColumnUpdate>,
+}
+
+// Serde also accepts {"default": null} for a unit variant. Require a string
+// like the SQL compiler and OpenAPI schema, then let the enum check its name.
+fn deserialize_column_policy<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    use serde::de::IntoDeserializer;
+
+    let policy = String::deserialize(deserializer)?;
+    T::deserialize(policy.into_deserializer())
+}
+
+// Omission is allowed, but an explicit value must still be a policy string.
+fn deserialize_on_update<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PostgresColumnUpdate>, D::Error> {
+    deserialize_column_policy(deserializer).map(Some)
 }
 
 /// The value of an extra column in a row that the connector inserts.
@@ -609,11 +635,18 @@ impl PostgresWriterConfig {
             column
                 .validate_name()
                 .map_err(|expected| format!("extra_columns: expected {expected}"))?;
-            if self.mode == PostgresWriteMode::Cdc && !column.is_runtime_value() {
-                let name = column.name();
-                return Err(format!(
-                    "extra_columns: column {name:?} sets `on_update`, which is not supported in CDC mode because CDC mode only appends rows"
-                ));
+            if let PostgresExtraColumn::Policy(policy) = column {
+                let name = &policy.name;
+                if policy.on_insert == PostgresColumnInsert::Default && policy.on_update.is_none() {
+                    return Err(format!(
+                        "extra column '{name}' has no effect: set `on_update`"
+                    ));
+                }
+                if self.mode == PostgresWriteMode::Cdc && policy.on_update.is_some() {
+                    return Err(format!(
+                        "extra_columns: column {name:?} sets `on_update`, which is not supported in CDC mode because CDC mode only appends rows"
+                    ));
+                }
             }
         }
 
@@ -747,7 +780,7 @@ mod tests {
         let updated_at = PostgresExtraColumnPolicy {
             name: "updated_at".to_string(),
             on_insert: PostgresColumnInsert::Default,
-            on_update: PostgresColumnUpdate::Default,
+            on_update: Some(PostgresColumnUpdate::Default),
         };
         let synced_at = PostgresExtraColumnPolicy {
             name: "synced_at".to_string(),
@@ -787,6 +820,22 @@ mod tests {
     }
 
     #[test]
+    fn extra_columns_reject_policies_with_no_effect() {
+        for entry in [
+            json!({"name": "t"}),
+            json!({"name": "t", "on_insert": "default"}),
+        ] {
+            let config = writer_config(json!([entry]));
+            let serialized = serde_json::to_value(&config).unwrap();
+            assert!(serialized["extra_columns"][0].get("on_update").is_none());
+            assert_eq!(
+                config.validate().unwrap_err(),
+                "extra column 't' has no effect: set `on_update`"
+            );
+        }
+    }
+
+    #[test]
     fn extra_columns_reject_malformed_entries_with_specific_errors() {
         for (invalid, expected) in [
             (
@@ -798,10 +847,18 @@ mod tests {
                 "unknown variant `write_time`",
             ),
             (
+                json!({"name": "t", "on_update": {"default": null}}),
+                "expected a string",
+            ),
+            (
+                json!({"name": "t", "on_insert": {"default": null}, "on_update": "default"}),
+                "expected a string",
+            ),
+            (
                 json!({"name": "t", "on_update": "default", "on_delete": "default"}),
                 "unknown field `on_delete`",
             ),
-            (json!({"name": "t"}), "missing field `on_update`"),
+            (json!({"name": "t", "on_update": null}), "expected a string"),
             (json!({"on_update": "default"}), "missing field `name`"),
             (json!(7), "expected a column name or an object"),
             (json!(null), "expected a column name or an object"),

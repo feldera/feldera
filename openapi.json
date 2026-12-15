@@ -15213,8 +15213,7 @@
         "type": "object",
         "description": "How PostgreSQL populates a column that is not part of the output view.",
         "required": [
-          "name",
-          "on_update"
+          "name"
         ],
         "properties": {
           "name": {

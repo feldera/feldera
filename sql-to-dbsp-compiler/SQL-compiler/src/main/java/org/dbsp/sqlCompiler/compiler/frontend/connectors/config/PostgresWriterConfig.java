@@ -42,8 +42,6 @@ public class PostgresWriterConfig implements IValidateConfig {
             "A PostgreSQL column name cannot be empty or blank";
     private static final String EXTRA_COLUMN_NAME_HAS_NUL =
             "A PostgreSQL column name cannot contain a NUL character";
-    private static final String EXTRA_COLUMN_ON_UPDATE_MISSING =
-            quote(EXTRA_COLUMN_ON_UPDATE) + " is required in an object";
     private static final String EXTRA_COLUMN_ON_UPDATE_IN_CDC =
             quote(EXTRA_COLUMN_ON_UPDATE) + " is not supported in CDC mode";
 
@@ -183,16 +181,18 @@ public class PostgresWriterConfig implements IValidateConfig {
             return "Unknown field " + quote(unknownField) + "; " + EXTRA_COLUMN_EXPECTED_FIELDS;
         if (!column.path(EXTRA_COLUMN_NAME).isTextual())
             return EXTRA_COLUMN_NAME_NOT_STRING;
-        String nameError = extraColumnNameError(column.get(EXTRA_COLUMN_NAME).textValue());
+        String name = column.get(EXTRA_COLUMN_NAME).textValue();
+        String nameError = extraColumnNameError(name);
         if (nameError != null)
             return nameError;
-        if (!column.has(EXTRA_COLUMN_ON_UPDATE))
-            return EXTRA_COLUMN_ON_UPDATE_MISSING;
 
         for (String policyField : List.of(EXTRA_COLUMN_ON_INSERT, EXTRA_COLUMN_ON_UPDATE)) {
             if (column.has(policyField) && !isDefaultPolicy(column.get(policyField)))
                 return quote(policyField) + " must be " + quote(EXTRA_COLUMN_POLICY_DEFAULT);
         }
+        // Omitting a column from INSERT already gives it its default.
+        if (!column.has(EXTRA_COLUMN_ON_UPDATE))
+            return "extra column '" + name + "' has no effect: set `on_update`";
         if (mode == PostgresWriteMode.Cdc)
             return EXTRA_COLUMN_ON_UPDATE_IN_CDC;
         return null;

@@ -1404,10 +1404,16 @@ public class ConnectorTests extends BaseSQLTests {
                         "{\"name\": \"updated_at\", \"on_update\": \"write_time\"}"),
                 "\"on_update\" must be \"default\"");
         viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"updated_at\", \"on_update\": {\"default\": null}}"),
+                "\"on_update\" must be \"default\"");
+        viewConnectorTest(connector.formatted("materialized",
                         "{\"name\": \"updated_at\", \"on_insert\": \"write_time\", \"on_update\": \"default\"}"),
                 "\"on_insert\" must be \"default\"");
-        viewConnectorTest(connector.formatted("materialized", "{\"name\": \"updated_at\"}"),
-                "\"on_update\" is required in an object");
+        viewConnectorTest(connector.formatted("materialized", "{\"name\": \"t\"}"),
+                "extra column 't' has no effect: set `on_update`");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"t\", \"on_insert\": \"default\"}"),
+                "extra column 't' has no effect: set `on_update`");
         viewConnectorTest(connector.formatted("materialized", "{\"on_update\": \"default\"}"),
                 "\"name\" must be a string");
         viewConnectorTest(connector.formatted("materialized",

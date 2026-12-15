@@ -45,7 +45,7 @@ The schema of the PostgreSQL table should match the schema of the Feldera view, 
 ### Extra columns
 
 A PostgreSQL table may have more columns than the Feldera view that writes to
-it, e.g., a batch label or a modification timestamp. The value of
+it, e.g., a batch label or the time of the last write. The value of
 `extra_columns` is the list of these columns. Each entry takes one of two
 forms, and one connector can mix them:
 
@@ -96,9 +96,9 @@ and so writes an explicit NULL rather than letting PostgreSQL apply the default.
 
 #### PostgreSQL defaults on update
 
-An object entry asks PostgreSQL to evaluate the column's default again
-whenever the connector updates a row. The typical use is a modification
-timestamp:
+Use `"on_update": "default"` to have PostgreSQL evaluate a column's default
+again on update. For example, `updated_at` below records the last time the
+connector wrote the row, not the last time a value changed:
 
 ```sql
 CREATE TABLE account_features (
@@ -125,15 +125,19 @@ An object has the following fields:
 |-------------|-------------|---------------------------------------------------------------------------------------------------------------------|
 | `name`*     | string      | The name of the PostgreSQL column.                                                                                   |
 | `on_insert` | `"default"` | The connector omits the column from the `INSERT`, so that PostgreSQL evaluates the default. This is the only value. |
-| `on_update`*| `"default"` | The connector sets the column to `DEFAULT`, so that PostgreSQL evaluates the default again.                        |
+| `on_update` | `"default"` | The connector sets the column to `DEFAULT`. If omitted, the connector leaves the column unchanged on update.         |
+
+An entry must have an effect. For example, both `{"name": "t"}` and
+`{"name": "t", "on_insert": "default"}` are invalid: PostgreSQL already
+applies the default on insert when the view omits the column.
 
 Note the following behavior:
 
 - **The column must declare a default.** Without one, `SET column = DEFAULT`
   writes `NULL`, and the update fails if the column is `NOT NULL`.
-- **The value comes from PostgreSQL.** With `DEFAULT now()`, the column holds
-  the start time of the PostgreSQL transaction that wrote the row, not the
-  time of the event that caused the change.
+- **A replayed update also resets the column.** With `DEFAULT now()`,
+  PostgreSQL uses the start time of the transaction. A retry can give the
+  row a new timestamp even if none of the view values changed.
 - **An insert that overwrites a row counts as an update.** When the connector
   inserts a row whose key is already in the table, it overwrites the row and
   resets the column, even if the view columns do not change. For example, a
@@ -165,8 +169,9 @@ the rows that are not, for example a row that is missing because an earlier
 batch failed to write. This repairs a missing row only when its key gets an
 update: other missing rows stay missing. An update of an existing row changes
 only the view columns and any configured `extra_columns`.
-It does not check the other columns and does not use a
-value of a sequence. An update of a missing row is an insert: it fires
+It leaves other columns alone. A default that calls `nextval()` consumes a
+sequence value each time PostgreSQL evaluates it.
+An update of a missing row is an insert: it fires
 `INSERT` triggers, and fails if the table has a `NOT NULL` column with no
 default that the view does not write. With `on_conflict_do_nothing`, the
 connector writes an update as an `UPDATE` only, which does not change the
@@ -322,12 +327,15 @@ of the batch for longer when one thread finishes before the others.
   hold locks for a long time. Set `statement_timeout` to limit the time
   a statement can run.
 
-In CDC mode, when a commit fails because the connection drops, the connector
-cannot know whether PostgreSQL applied the commit. It writes the batch again,
-so the table can then contain the rows of that batch more than one time. The
-same is possible when PostgreSQL reports a temporary error for a commit that
-it applied in part, for example for a table with partitions on foreign
-servers.
+If the connection drops during `COMMIT`, the connector cannot tell whether
+PostgreSQL committed the batch. A retry can repeat writes that already
+succeeded. The same can happen after a temporary error on a partially applied
+commit, for example for a table with partitions on foreign servers.
+
+- In materialized mode, a repeated `UPDATE` or `ON CONFLICT DO UPDATE`
+  writes the same view values but evaluates `on_update: "default"` again.
+  An insert ignored by `ON CONFLICT DO NOTHING` leaves the existing row alone.
+- In CDC mode, the table can contain duplicate rows.
 
 ## Data type mapping
 

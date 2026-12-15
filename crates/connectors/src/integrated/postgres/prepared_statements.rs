@@ -32,26 +32,31 @@ impl RawQueries {
             .map(|f| f.name.sql_name())
             .collect();
 
-        // List supplied columns explicitly so Postgres applies DEFAULTs to any
-        // omitted column, instead of SELECT * forcing NULL into them (#6694).
-        let mut insert_columns: Vec<String> = value_schema
+        let view_columns: Vec<String> = value_schema
             .fields
             .iter()
             .map(|f| f.name.sql_name())
             .collect();
-        // `SET` clauses for the extra columns that PostgreSQL populates.
+        // The view supplies the same columns for both operations. Extra
+        // columns can have different policies for INSERT and UPDATE.
+        let mut insert_columns = view_columns.clone();
+        let mut update_from_source = view_columns;
         let mut policy_assignments = Vec::new();
         for column in &config.extra_columns {
             let name = quote_identifier(column.name());
             match column {
-                PostgresExtraColumn::RuntimeValue(_) => insert_columns.push(name),
+                PostgresExtraColumn::RuntimeValue(_) => {
+                    insert_columns.push(name.clone());
+                    update_from_source.push(name);
+                }
                 PostgresExtraColumn::Policy(policy) => {
                     match policy.on_insert {
-                        // An INSERT that omits the column gets its default.
+                        // Omit the column rather than selecting NULL (#6694).
                         PostgresColumnInsert::Default => (),
                     }
                     match policy.on_update {
-                        PostgresColumnUpdate::Default => {
+                        None => (),
+                        Some(PostgresColumnUpdate::Default) => {
                             policy_assignments.push(format!("{name} = DEFAULT"));
                         }
                     }
@@ -64,16 +69,16 @@ impl RawQueries {
             insert_columns.push(format!(r#""{}""#, config.cdc_op_column));
             insert_columns.push(format!(r#""{}""#, config.cdc_ts_column));
         }
-        // The `SET` list shared by UPDATE and ON CONFLICT DO UPDATE: copy every
-        // supplied column from `source`, then apply the extra column policies.
-        let update_columns = |source: &str| {
-            insert_columns
+        let insert_columns = insert_columns.join(", ");
+
+        // UPDATE reads from the input row; ON CONFLICT reads from EXCLUDED.
+        let update_assignments = |source: &str| {
+            update_from_source
                 .iter()
                 .map(|name| format!("{name} = {source}.{name}"))
                 .chain(policy_assignments.iter().cloned())
                 .join(", ")
         };
-        let insert_columns = insert_columns.join(", ");
 
         let mut raw_queries = RawQueries::default();
 
@@ -83,7 +88,7 @@ impl RawQueries {
         } else {
             let keys = keys.join(", ");
 
-            let columns = update_columns("EXCLUDED");
+            let columns = update_assignments("EXCLUDED");
 
             format!(" ({keys}) DO UPDATE SET {columns}")
         };
@@ -127,7 +132,7 @@ impl RawQueries {
             {
                 let table_alias = "t";
                 let new_alias = "n";
-                let columns = update_columns(new_alias);
+                let columns = update_assignments(new_alias);
 
                 let (table_fields, new_fields): (Vec<_>, Vec<_>) = keys
                     .iter()
