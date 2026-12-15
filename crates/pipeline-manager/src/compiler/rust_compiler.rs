@@ -31,6 +31,7 @@ use feldera_types::config::PipelineConfigProgramInfo;
 use futures_util::stream;
 use indoc::formatdoc;
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 use std::{process::Stdio, sync::Arc};
@@ -1820,9 +1821,7 @@ async fn call_compiler(
             resolve_runtime_sha(runtime_selector, config).await?,
         );
     }
-    if let Some(env_rustflags) = std::env::var_os("RUSTFLAGS") {
-        command.env("RUSTFLAGS", env_rustflags);
-    }
+    set_pipeline_rustflags(&mut command);
     command
         .current_dir(&workspace_dir)
         .arg("build")
@@ -1874,6 +1873,48 @@ async fn call_compiler(
         binary_size,
         program_info_integrity_checksum,
     ))
+}
+
+/// Stops the libgcc unwinder from looping forever on aarch64 Linux (llvm/llvm-project#250323).
+const AARCH64_LINUX_RUSTFLAGS: [&str; 2] = ["-C", "llvm-args=-tail-dup-placement=false"];
+
+/// Sets the rustflags of a pipeline or UDF build: the manager's `RUSTFLAGS`, plus the fix on
+/// aarch64 Linux.
+pub(super) fn set_pipeline_rustflags(command: &mut Command) {
+    set_rustflags(
+        command,
+        std::env::var_os("RUSTFLAGS"),
+        cfg!(all(target_arch = "aarch64", target_os = "linux")),
+    );
+}
+
+fn set_rustflags(command: &mut Command, rustflags: Option<OsString>, aarch64_linux: bool) {
+    match rustflags {
+        Some(mut rustflags) => {
+            if aarch64_linux {
+                if !rustflags.is_empty() {
+                    rustflags.push(" ");
+                }
+                rustflags.push(AARCH64_LINUX_RUSTFLAGS.join(" "));
+            }
+            command.env("RUSTFLAGS", rustflags);
+        }
+        // `RUSTFLAGS` would drop all config file rustflags. `--config` keeps the `target.*` ones
+        // but not `build.rustflags`.
+        None if aarch64_linux => {
+            command
+                .arg("--config")
+                .arg(rustflags_config_arg("aarch64", "linux"));
+        }
+        None => {}
+    }
+}
+
+/// A `--config` value that adds the fix to builds for `target_arch` and `target_os`.
+fn rustflags_config_arg(target_arch: &str, target_os: &str) -> String {
+    format!(
+        r#"target.'cfg(all(target_arch = "{target_arch}", target_os = "{target_os}"))'.rustflags = {AARCH64_LINUX_RUSTFLAGS:?}"#
+    )
 }
 
 /// AWS variables that `cargo` inherits so that sccache can assume the IRSA role of the pod.
@@ -2792,6 +2833,9 @@ async fn cleanup_rust_compilation(
 mod test {
     use crate::auth::TenantRecord;
     use crate::compiler::rust_compiler::prepare_workspace;
+    use crate::compiler::rust_compiler::{
+        AARCH64_LINUX_RUSTFLAGS, rustflags_config_arg, set_rustflags,
+    };
     use crate::compiler::rust_compiler::{RustCompilationError, perform_rust_compilation};
     use crate::compiler::rust_compiler::{
         STALE_TEMP_UPLOAD_MAX_AGE, calculate_source_checksum, decide_cleanup,
@@ -2911,6 +2955,100 @@ mod test {
                 "AWS_REGION",
                 "AWS_STS_REGIONAL_ENDPOINTS",
             ]
+        );
+    }
+
+    /// The rustflags a build gets: (`RUSTFLAGS`, cargo arguments).
+    fn rustflags_of(rustflags: Option<&str>, aarch64_linux: bool) -> (Option<String>, Vec<String>) {
+        let mut command = tokio::process::Command::new("cargo");
+        set_rustflags(&mut command, rustflags.map(Into::into), aarch64_linux);
+        let command = command.as_std();
+        let env = command
+            .get_envs()
+            .find(|(name, _)| *name == "RUSTFLAGS")
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned());
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        (env, args)
+    }
+
+    /// Only aarch64 Linux builds get the unwind fix. It extends `RUSTFLAGS` when the manager
+    /// has it, and otherwise comes through `--config`, which keeps cargo config file rustflags.
+    #[test]
+    fn rustflags_add_the_unwind_fix_on_aarch64_linux() {
+        let mold = "-C link-arg=-fuse-ld=mold";
+        let fix = "-C llvm-args=-tail-dup-placement=false";
+        assert_eq!(
+            rustflags_of(Some(mold), true),
+            (Some(format!("{mold} {fix}")), vec![])
+        );
+        assert_eq!(
+            rustflags_of(None, true),
+            (
+                None,
+                vec![
+                    "--config".to_string(),
+                    r#"target.'cfg(all(target_arch = "aarch64", target_os = "linux"))'.rustflags = ["-C", "llvm-args=-tail-dup-placement=false"]"#
+                        .to_string()
+                ]
+            )
+        );
+        assert_eq!(
+            rustflags_of(Some(mold), false),
+            (Some(mold.to_string()), vec![])
+        );
+        assert_eq!(rustflags_of(None, false), (None, vec![]));
+    }
+
+    /// The `--config` argument, with the host in its `cfg`, makes cargo pass the fix to rustc.
+    #[test]
+    fn config_arg_passes_the_fix_to_rustc() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"t\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "").unwrap();
+        let output = std::process::Command::new("cargo")
+            .arg("--config")
+            .arg(rustflags_config_arg(
+                std::env::consts::ARCH,
+                std::env::consts::OS,
+            ))
+            .args(["check", "--offline", "-v"])
+            .current_dir(dir.path())
+            .env("CARGO_TARGET_DIR", dir.path().join("target"))
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("-tail-dup-placement=false"), "{stderr}");
+    }
+
+    /// Fails when the toolchain no longer knows the flag, which would break every aarch64 build.
+    #[test]
+    fn rustc_accepts_the_aarch64_linux_rustflags() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("lib.rs");
+        std::fs::write(&source, "pub fn f() {}").unwrap();
+        let output = std::process::Command::new("rustc")
+            .args(AARCH64_LINUX_RUSTFLAGS)
+            .args(["--crate-type=lib", "--emit=obj", "--out-dir"])
+            .arg(dir.path())
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
