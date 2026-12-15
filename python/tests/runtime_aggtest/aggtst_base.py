@@ -446,13 +446,15 @@ class TstAccumulator:
             self.assert_expected_error(obj, e)
 
     def run_table_tests(self, pipeline_name_prefix: str):
-        """Test passing tables together in a single pipeline, failing tables separately in individual pipelines"""
+        """Test passing tables together in a single pipeline when no view does, failing tables separately in individual pipelines"""
         # Separate tables by whether they have a non-empty expected_error attribute
         failing_tables = self.filter_by_expected_error(self.tables, should_fail=True)
         passing_tables = self.filter_by_expected_error(self.tables, should_fail=False)
 
-        # Test all passing tables together
-        if passing_tables:
+        passing_views = self.filter_by_expected_error(self.views, should_fail=False)
+
+        # run_expected_successes loads the same tables, so compile them alone only when no view does
+        if passing_tables and not passing_views:
             if DEBUG:
                 print(f"Testing {len(passing_tables)} passing tables together...")
             sql = TstAccumulator.generate_sql(
