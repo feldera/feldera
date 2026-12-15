@@ -101,10 +101,20 @@ impl DBSPAsyncHandle {
         self.fingerprint
     }
 
-    /// Returns the accumulated foreground execution time for this pooled
-    /// circuit, excluding queue wait time and asynchronous merger work.
+    /// Returns the foreground execution time of this pooled circuit,
+    /// multiplied by 2 to account for background merger work.
+    ///
+    /// Like [`DBSPHandle::runtime_elapsed`](crate::DBSPHandle::runtime_elapsed),
+    /// which multiplies by the number of foreground and background threads,
+    /// the factor of 2 charges one merger thread per foreground worker. Queue
+    /// wait time is excluded.
+    ///
+    /// Note: this may be inaccurate. Merger threads are shared across the
+    /// pool, so the merger share is an estimate, not measured merger time: it
+    /// overstates it for circuits that merge little and understates it for
+    /// circuits whose merges outrun their foreground work.
     pub fn runtime_elapsed(&self) -> Duration {
-        Duration::from_nanos(self.execution_nanos.load(Ordering::Relaxed))
+        Duration::from_nanos(self.execution_nanos.load(Ordering::Relaxed)) * 2
     }
 
     fn kill_inner(&mut self) -> ThreadResult<()> {

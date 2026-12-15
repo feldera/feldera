@@ -177,9 +177,15 @@ oneshot channel without blocking or corrupting later commands. Commands execute
 in FIFO order on each worker, so subsequent commands naturally run after any
 dropped command finishes.
 
-For a pooled circuit, `runtime_elapsed()` counts only step and transaction run
-time on the foreground worker. It does not count queue wait time,
-administrative commands, or background merger work.
+For a pooled circuit, `runtime_elapsed()` counts step and transaction run time
+on the foreground worker, multiplied by 2 to account for background merger
+work, mirroring the dedicated handle's foreground-plus-background factor.
+It does not count queue wait time or administrative commands.
+
+This value may be inaccurate: merger threads are shared across the pool, so
+the merger share is an estimate, not measured merger time. It overstates merger
+work for circuits that merge little and understates it for merge-heavy
+circuits.
 
 ### Removal
 
