@@ -377,25 +377,20 @@ input:focus {
 }
 
 /* The gutter of the code editor marks the lines that differ from the code that runs: a green
-   bar for added lines, a blue bar for changed lines, and a red triangle where lines are
+   bar for added and changed lines, and a red triangle where lines are
    deleted. `CodeEditor.svelte` sets the classes on Monaco's line decorations. */
 :root {
   --line-change-added: #2f8a3e;
-  --line-change-changed: #2f6fb7;
   --line-change-deleted: #c4302b;
 }
 .dark {
   --line-change-added: #4fbf61;
-  --line-change-changed: #5ea4e8;
   --line-change-deleted: #ff6b5f;
 }
 .monaco-editor .line-change-added,
 .monaco-editor .line-change-changed {
   margin-left: 3px;
   border-left: 3px solid var(--line-change-added);
-}
-.monaco-editor .line-change-changed {
-  border-left-color: var(--line-change-changed);
 }
 /* The triangle sits on the border between two lines: at the top of the line after the
    deleted lines, or at the bottom of the last line. */
