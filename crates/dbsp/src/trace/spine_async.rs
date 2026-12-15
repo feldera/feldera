@@ -69,7 +69,6 @@ use std::{any::TypeId, ops::RangeInclusive, sync::Mutex};
 use std::{
     borrow::Cow,
     future::Future,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicIsize, AtomicU32},
@@ -828,7 +827,7 @@ where
 /// Awaiting `notify` blocks until merging catches up; `report` then describes
 /// the wait for the metric and the profile.
 struct BackpressureWait {
-    notify: Pin<Box<OwnedNotified>>,
+    notify: OwnedNotified,
     cancel: CancellationToken,
     panic: CancellationToken,
     name: Arc<String>,
@@ -1080,8 +1079,6 @@ where
         let panic = self.merge_workers.runtime.panic_token();
         loop {
             let notify = self.no_backpressure.notified();
-            tokio::pin!(notify);
-            notify.as_mut().enable();
             if cancel.is_cancelled() || panic.is_cancelled() || Runtime::kill_in_progress() {
                 break;
             }
@@ -1115,8 +1112,7 @@ where
     /// `merge_backpressure_wait_time_seconds` and the profile. Awaiting this
     /// without reporting is how a wait becomes invisible.
     fn backpressure_waiter(&self) -> Option<BackpressureWait> {
-        let mut notify = Box::pin(self.no_backpressure.clone().notified_owned());
-        notify.as_mut().enable();
+        let notify = self.no_backpressure.clone().notified_owned();
         let cancel = self.merge_workers.runtime.cancellation_token();
         let panic = self.merge_workers.runtime.panic_token();
         if cancel.is_cancelled() || panic.is_cancelled() || Runtime::kill_in_progress() {
@@ -2875,7 +2871,7 @@ mod tests {
 
     fn backpressure_wait() -> BackpressureWait {
         BackpressureWait {
-            notify: Box::pin(Arc::new(Notify::new()).notified_owned()),
+            notify: Arc::new(Notify::new()).notified_owned(),
             cancel: super::CancellationToken::new(),
             panic: super::CancellationToken::new(),
             name: Arc::new("spine".into()),
