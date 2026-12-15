@@ -378,6 +378,11 @@ const connectors = {
                 },
                 {
                     type: 'doc',
+                    id: 'connectors/sources/s2',
+                    label: 'S2'
+                },
+                {
+                    type: 'doc',
                     id: 'connectors/sources/debezium',
                     label: 'Debezium'
                 },
@@ -450,6 +455,11 @@ const connectors = {
                     type: 'doc',
                     id: 'connectors/sinks/nats',
                     label: 'NATS'
+                },
+                {
+                    type: 'doc',
+                    id: 'connectors/sinks/s2',
+                    label: 'S2'
                 },
                 {
                     type: 'doc',
