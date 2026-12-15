@@ -107,8 +107,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           tags: ${{ vars.FELDERA_IMAGE_NAME }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # No GHA layer cache: writing it costs about 4 min per build, and only a rare requeue on the same ref reads it.
 
       # If you wonder why this needs to be $RUNNER_TEMP here
       # and not ${{ runner.temp }}: https://github.com/actions/runner/issues/2498
