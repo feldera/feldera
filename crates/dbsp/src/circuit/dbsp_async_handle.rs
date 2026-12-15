@@ -11,7 +11,8 @@ use crossbeam::channel::Sender;
 use feldera_buffer_cache::ThreadType;
 use feldera_ir::LirCircuit;
 use feldera_types::circuit_profile::Graph;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::Result as ThreadResult;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -25,7 +26,7 @@ pub(super) enum PoolCommand {
     CommitProgress,
     EnableProfiler,
     RetrieveGraph,
-    RetrieveProfile { runtime_elapsed: Duration },
+    RetrieveProfile,
     GetLir,
     Rebalance,
     SetAutoRebalance(bool),
@@ -49,7 +50,10 @@ pub(super) enum PoolResponse {
 /// Using a dedicated oneshot per command means dropping an in-flight future
 /// simply discards its reply when the worker finishes, without blocking the
 /// worker or leaving stale responses for subsequent commands.
-pub(super) type PoolRequest = (PoolCommand, oneshot::Sender<Result<PoolResponse, DbspError>>);
+pub(super) type PoolRequest = (
+    PoolCommand,
+    oneshot::Sender<Result<PoolResponse, DbspError>>,
+);
 
 /// An asynchronous handle to control a single-worker circuit hosted in a
 /// [`RuntimePool`](crate::RuntimePool).
@@ -67,6 +71,10 @@ pub struct DBSPAsyncHandle {
     command_sender: Option<Sender<PoolRequest>>,
     fingerprint: u64,
     main_transaction_start: Option<Instant>,
+    /// Foreground execution time of this circuit, accumulated by the pool
+    /// worker. Held here rather than reached through `runtime` so the value
+    /// survives the handle being killed after an error.
+    execution_nanos: Arc<AtomicU64>,
 }
 
 impl DBSPAsyncHandle {
@@ -74,12 +82,14 @@ impl DBSPAsyncHandle {
         runtime: RuntimeHandle,
         command_sender: Sender<PoolRequest>,
         fingerprint: u64,
+        execution_nanos: Arc<AtomicU64>,
     ) -> Self {
         Self {
             runtime: Some(runtime),
             command_sender: Some(command_sender),
             fingerprint,
             main_transaction_start: None,
+            execution_nanos,
         }
     }
 
@@ -94,10 +104,7 @@ impl DBSPAsyncHandle {
     /// Returns the accumulated foreground execution time for this pooled
     /// circuit, excluding queue wait time and asynchronous merger work.
     pub fn runtime_elapsed(&self) -> Duration {
-        self.runtime
-            .as_ref()
-            .and_then(RuntimeHandle::pooled_execution_elapsed)
-            .unwrap_or(Duration::ZERO)
+        Duration::from_nanos(self.execution_nanos.load(Ordering::Relaxed))
     }
 
     fn kill_inner(&mut self) -> ThreadResult<()> {
@@ -262,11 +269,8 @@ impl DBSPAsyncHandle {
 
     /// Retrieve the circuit profile without blocking the calling thread.
     pub async fn retrieve_profile(&mut self) -> Result<DbspProfile, DbspError> {
-        let PoolResponse::Profile(profile) = self
-            .send_command(PoolCommand::RetrieveProfile {
-                runtime_elapsed: self.runtime_elapsed(),
-            })
-            .await?
+        let PoolResponse::Profile(profile) =
+            self.send_command(PoolCommand::RetrieveProfile).await?
         else {
             unreachable!("retrieve_profile returned an unexpected response");
         };

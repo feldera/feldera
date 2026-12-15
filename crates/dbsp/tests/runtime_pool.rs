@@ -30,7 +30,10 @@ fn dedicated_circuit(
 fn pooled_circuit(
     pool: &RuntimePool,
     config: CircuitConfig,
-) -> (DBSPAsyncHandle, (ZSetHandle<u64>, OutputHandle<OrdZSet<u64>>)) {
+) -> (
+    DBSPAsyncHandle,
+    (ZSetHandle<u64>, OutputHandle<OrdZSet<u64>>),
+) {
     pool.init_circuit(config, |c| {
         let (stream, input) = c.add_input_zset::<u64>();
         Ok((input, stream.distinct().output()))
@@ -148,6 +151,26 @@ fn constructor_and_execution_errors_leave_peers_alive() {
     ));
     futures::executor::block_on(good.transaction()).unwrap();
     assert_eq!(pool.stats().registered_circuits, 1);
+}
+
+/// A fatal command error kills the circuit's runtime; the accumulated
+/// execution time must survive that rather than resetting to zero.
+#[test]
+fn runtime_elapsed_survives_fatal_command_error() {
+    let pool = pool(1);
+    let (mut query, (input, _output)) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
+    input.push(1, 1);
+    futures::executor::block_on(query.transaction()).unwrap();
+    let elapsed = query.runtime_elapsed();
+    assert!(elapsed > Duration::ZERO);
+
+    // A step outside a transaction is fatal and kills the circuit.
+    assert!(futures::executor::block_on(query.step()).is_err());
+    // Accumulated execution time survives the fatal error without resetting.
+    assert!(query.runtime_elapsed() >= elapsed);
+
+    drop(query);
+    pool.shutdown().unwrap();
 }
 
 #[test]

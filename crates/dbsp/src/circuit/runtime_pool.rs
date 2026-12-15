@@ -434,7 +434,6 @@ impl RuntimePool {
             pool: self.clone(),
             worker,
             id,
-            execution_nanos,
         };
         let panic_rx = self.panic_receiver();
         let mut select = Select::new();
@@ -476,7 +475,7 @@ impl RuntimePool {
             }
         };
         let handle = RuntimeHandle::pooled(runtime, registration);
-        let dbsp = DBSPAsyncHandle::new(handle, commands, fingerprint);
+        let dbsp = DBSPAsyncHandle::new(handle, commands, fingerprint, execution_nanos);
         Ok((dbsp, io))
     }
 }
@@ -536,12 +535,8 @@ pub(super) struct Registration {
     pub(super) pool: RuntimePool,
     worker: usize,
     id: u64,
-    execution_nanos: Arc<AtomicU64>,
 }
 impl Registration {
-    pub(super) fn execution_elapsed(&self) -> Duration {
-        Duration::from_nanos(self.execution_nanos.load(Ordering::Relaxed))
-    }
     pub(super) fn wake(&self) {
         let _ = self.pool.0.senders[self.worker].send(Message::Wake(self.id));
     }
@@ -584,7 +579,7 @@ struct Entry {
     circuit: Option<super::CircuitHandle>,
     profiler: Profiler,
     commands: Receiver<PoolRequest>,
-    transaction: Option<oneshot::Sender<Result<PoolResponse, Error>>>,
+    transaction: Option<ReplySender>,
     queued: Option<Instant>,
     stepped: bool,
     record_execution: bool,
@@ -609,6 +604,9 @@ impl Drop for Entry {
     }
 }
 
+type ReplySender = oneshot::Sender<Result<PoolResponse, Error>>;
+type PendingReply = (ReplySender, Result<PoolResponse, Error>);
+
 enum TurnResult {
     /// Re-queue this circuit for another turn (either continuing a multi-step
     /// transaction or draining another queued command).
@@ -628,7 +626,7 @@ impl Entry {
         }
     }
 
-    fn turn(&mut self) -> TurnResult {
+    fn turn(&mut self) -> (TurnResult, Option<PendingReply>) {
         self.stepped = false;
         self.record_execution = false;
         let circuit = self.circuit.as_mut().unwrap();
@@ -639,22 +637,22 @@ impl Entry {
                     self.stepped = true;
                     if self.runtime.kill_requested() {
                         self.transaction = None;
-                        return TurnResult::Remove;
+                        return (TurnResult::Remove, None);
                     }
                     if !circuit.is_commit_complete() {
-                        return TurnResult::Continue;
+                        return (TurnResult::Continue, None);
                     }
-                    let _ = self.transaction.take().unwrap().send(Ok(PoolResponse::Unit));
-                    return self.next_turn();
+                    let reply = (self.transaction.take().unwrap(), Ok(PoolResponse::Unit));
+                    return (self.next_turn(), Some(reply));
                 }
                 Err(error) => {
-                    let _ = self.transaction.take().unwrap().send(Err(error));
-                    return TurnResult::Remove;
+                    let reply = (self.transaction.take().unwrap(), Err(error));
+                    return (TurnResult::Remove, Some(reply));
                 }
             }
         }
         let Ok((command, reply)) = self.commands.try_recv() else {
-            return TurnResult::Idle;
+            return (TurnResult::Idle, None);
         };
         let result = match command {
             PoolCommand::Transaction => {
@@ -695,16 +693,18 @@ impl Entry {
                     Some(PoolResponse::CommitComplete(circuit.is_commit_complete()))
                 })
             }
-            PoolCommand::CommitProgress => {
-                Ok(Some(PoolResponse::CommitProgress(circuit.commit_progress())))
-            }
+            PoolCommand::CommitProgress => Ok(Some(PoolResponse::CommitProgress(
+                circuit.commit_progress(),
+            ))),
             PoolCommand::EnableProfiler => {
                 self.profiler.enable_cpu_profiler(circuit.runtime_idle());
                 Ok(Some(PoolResponse::Unit))
             }
             PoolCommand::RetrieveGraph => Ok(Some(PoolResponse::Graph(self.profiler.dump_graph()))),
-            PoolCommand::RetrieveProfile { runtime_elapsed } => Ok(Some(PoolResponse::Profile(
-                self.profiler.profile(runtime_elapsed),
+            PoolCommand::RetrieveProfile => Ok(Some(PoolResponse::Profile(
+                self.profiler.profile(Duration::from_nanos(
+                    self.execution_nanos.load(Ordering::Relaxed),
+                )),
             ))),
             PoolCommand::GetLir => Ok(Some(PoolResponse::Lir(circuit.lir()))),
             PoolCommand::SetAutoRebalance(enable) => circuit
@@ -723,21 +723,15 @@ impl Entry {
             ))),
         };
         if self.runtime.kill_requested() {
-            return TurnResult::Remove;
+            return (TurnResult::Remove, None);
         }
         match result {
             Ok(None) => {
                 self.transaction = Some(reply);
-                TurnResult::Continue
+                (TurnResult::Continue, None)
             }
-            Ok(Some(response)) => {
-                let _ = reply.send(Ok(response));
-                self.next_turn()
-            }
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                TurnResult::Remove
-            }
+            Ok(Some(response)) => (self.next_turn(), Some((reply, Ok(response)))),
+            Err(error) => (TurnResult::Remove, Some((reply, Err(error)))),
         }
     }
 }
@@ -829,14 +823,24 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters, worker_exec_nan
             if stepped {
                 counters.steps.fetch_add(1, Ordering::Relaxed);
             }
+            // Send the reply after accounting so callers observe up-to-date
+            // `runtime_elapsed` and pool counters, but before `entries.remove`
+            // cancels the runtime token (which `send_command` races against).
             match result {
-                Ok(TurnResult::Continue) => {
-                    entry.queued = Some(Instant::now());
-                    ready.push_back(id);
-                }
-                Ok(TurnResult::Idle) => {}
-                Ok(TurnResult::Remove) => {
-                    entries.remove(&id);
+                Ok((turn, pending_reply)) => {
+                    if let Some((reply, response)) = pending_reply {
+                        let _ = reply.send(response);
+                    }
+                    match turn {
+                        TurnResult::Continue => {
+                            entry.queued = Some(Instant::now());
+                            ready.push_back(id);
+                        }
+                        TurnResult::Idle => {}
+                        TurnResult::Remove => {
+                            entries.remove(&id);
+                        }
+                    }
                 }
                 Err(_) => {
                     entry.runtime.stop_pool();

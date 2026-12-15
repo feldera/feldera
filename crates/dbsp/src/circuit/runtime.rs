@@ -2615,14 +2615,6 @@ impl RuntimeHandle {
         }
     }
 
-    /// Returns the pooled circuit's accumulated foreground execution time,
-    /// or `None` if this is a standalone runtime.
-    pub(super) fn pooled_execution_elapsed(&self) -> Option<Duration> {
-        self.registration
-            .as_ref()
-            .map(super::runtime_pool::Registration::execution_elapsed)
-    }
-
     /// Unpark worker thread.
     ///
     /// Workers release the CPU by parking when they have no work to do.
