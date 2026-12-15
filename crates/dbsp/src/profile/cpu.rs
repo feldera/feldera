@@ -271,12 +271,18 @@ impl Drop for BlockingFor {
     }
 }
 
-/// Time a worker's async runtime spent with nothing to run.
+/// Time a worker's async runtime spent off the CPU with nothing to run.
 ///
 /// The runtime that evaluates a circuit is a current-thread runtime owned by one
 /// worker, so the time it spends parked is time that worker had no runnable
 /// task: it is waiting for its peers at an exchange, for background work, or for
 /// an asynchronous operator to become ready.
+///
+/// A park counts only for the part its thread spends off the CPU.  Going to
+/// sleep and waking up run in the kernel on the worker's own thread, where
+/// `CLOCK_THREAD_CPUTIME_ID` counts them, so that part is already in
+/// `circuit_cpu_time_seconds`.  [`BlockingFor`] applies the same rule to a
+/// system call.
 ///
 /// [`CPUProfiler`] samples this at step boundaries, which is what attributes the
 /// idle time to a step and leaves out parks that happen outside one.
@@ -289,7 +295,9 @@ pub struct RuntimeIdle {
     base: Instant,
     /// When the current park started, or 0 when the runtime is not parked.
     park_start: Arc<AtomicU64>,
-    /// Total time parked.
+    /// The thread's CPU time, in nanoseconds, when the current park started.
+    park_start_cpu: Arc<AtomicU64>,
+    /// Total time parked off the CPU.
     total: Arc<AtomicU64>,
     /// The same total, split by the reason in force when the park began.
     by_reason: Arc<[AtomicU64; ParkReason::COUNT]>,
@@ -308,6 +316,7 @@ impl RuntimeIdle {
         Self {
             base: Instant::now(),
             park_start: Arc::new(AtomicU64::new(0)),
+            park_start_cpu: Arc::new(AtomicU64::new(0)),
             total: Arc::new(AtomicU64::new(0)),
             by_reason: Arc::new([const { AtomicU64::new(0) }; ParkReason::COUNT]),
             park_reason: Arc::new(AtomicUsize::new(0)),
@@ -319,20 +328,30 @@ impl RuntimeIdle {
     }
 
     /// Called by the runtime's `on_thread_park` hook.
+    ///
+    /// Reads the CPU clock before the wall clock here, and after it in
+    /// [`Self::unpark`], so the CPU interval contains the wall-clock one and a
+    /// park is never charged more than it spent off the CPU.
     pub fn park(&self) {
         self.park_reason
             .store(current_park_reason() as usize, Ordering::Release);
+        self.park_start_cpu
+            .store(ThreadCpuTime::now().0.as_nanos() as u64, Ordering::Release);
         self.park_start.store(self.now(), Ordering::Release);
     }
 
     /// Called by the runtime's `on_thread_unpark` hook.
     ///
-    /// An unpark without a preceding park adds nothing, which is what happens
-    /// for the unpark the runtime performs as it starts running.
+    /// Charges the park for the time its thread spent off the CPU.  An unpark
+    /// without a preceding park adds nothing, which is what happens for the
+    /// unpark the runtime performs as it starts running.
     pub fn unpark(&self) {
         let start = self.park_start.swap(0, Ordering::AcqRel);
         if start != 0 {
-            let parked = self.now().saturating_sub(start);
+            let wall = self.now().saturating_sub(start);
+            let start_cpu = Duration::from_nanos(self.park_start_cpu.load(Ordering::Acquire));
+            let cpu = ThreadCpuTime(start_cpu).elapsed().as_nanos() as u64;
+            let parked = wall.saturating_sub(cpu);
             self.total.fetch_add(parked, Ordering::Release);
             self.by_reason[self.park_reason.load(Ordering::Acquire)]
                 .fetch_add(parked, Ordering::Release);
@@ -356,7 +375,7 @@ impl RuntimeIdle {
         RUNTIME_IDLE.with(|idle| *idle.borrow_mut() = Some(self.clone()));
     }
 
-    /// Total time parked or blocked so far.
+    /// Total time parked or blocked off the CPU so far.
     pub fn total(&self) -> Duration {
         Duration::from_nanos(self.total.load(Ordering::Acquire))
     }
@@ -588,13 +607,13 @@ mod test {
         idle.by_reason()[reason as usize]
     }
 
-    /// Sleeps long enough for a guard that brackets it to measure the thread
-    /// off the CPU.
+    /// Sleeps long enough for a guard or a park that brackets it to measure the
+    /// thread off the CPU.
     fn nap() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    /// Burns enough time for the park that brackets it to measure above zero.
+    /// Keeps the thread on the CPU for 50 microseconds.
     fn spin() {
         let until = Instant::now() + Duration::from_micros(50);
         while Instant::now() < until {
@@ -697,7 +716,7 @@ mod test {
         {
             let _parked = ParkingFor::new(ParkReason::MergeBackpressure);
             idle.park();
-            spin();
+            nap();
         }
         // The declaration is gone by the time the runtime wakes up, which is
         // why the reason has to be latched at the park rather than the unpark.
@@ -722,7 +741,7 @@ mod test {
         for reason in ParkReason::ALL {
             let _parked = (reason != ParkReason::Unattributed).then(|| ParkingFor::new(reason));
             idle.park();
-            spin();
+            nap();
             idle.unpark();
         }
 
@@ -745,7 +764,7 @@ mod test {
         {
             let _parked = ParkingFor::new(ParkReason::Peers);
             idle.park();
-            spin();
+            nap();
         }
         idle.unpark();
 
@@ -802,6 +821,32 @@ mod test {
             parked_under(&idle, ParkReason::StorageWrite) <= off_cpu + Duration::from_millis(1),
             "charged {:?} of {off_cpu:?} spent off the CPU",
             parked_under(&idle, ParkReason::StorageWrite)
+        );
+    }
+
+    /// Going to sleep and waking up run in the kernel on the worker's own
+    /// thread, so the step's CPU time counts them.  A park must charge no more
+    /// than the time its thread was off the CPU, or the step's budget stops
+    /// closing for the same reason as with a system call.
+    #[test]
+    fn a_park_does_not_charge_time_on_the_cpu() {
+        let idle = RuntimeIdle::new();
+
+        let wall = Instant::now();
+        let cpu = ThreadCpuTime::now();
+        idle.park();
+        for _ in 0..200 {
+            spin();
+        }
+        idle.unpark();
+        // Measured outside the park, as for the guard above.
+        let cpu = cpu.elapsed();
+        let off_cpu = wall.elapsed().saturating_sub(cpu);
+
+        assert!(
+            idle.total() <= off_cpu + Duration::from_millis(1),
+            "charged {:?} of {off_cpu:?} spent off the CPU",
+            idle.total()
         );
     }
 
