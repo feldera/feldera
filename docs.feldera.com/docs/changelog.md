@@ -10,6 +10,22 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (REST API, HTTP input connector): the pipeline now
+  refuses an `/ingress` request when input to the table is still on hold
+  about 20 seconds after the start of the request and the pipeline accepted
+  no data from it.  Input is on hold while the pipeline or the connector
+  is paused, while the pipeline bootstraps, and while the input buffer of
+  the connector is full.  The answer is `429 Too Many Requests` with the error code
+  `IngressPaused`, and it is safe to
+  [send the request again](/connectors/sources/http#input-on-hold).  Before,
+  the pipeline held the request with no limit: the API server answered 503
+  after 30 seconds, and the pipeline applied the data later
+  ([#8233](https://github.com/feldera/feldera/issues/8233)).  A client that
+  sends data while input can be on hold for more than 20 seconds must now
+  send the request again after a 429.  The Python SDK does this
+  automatically.  A pipeline that runs an older runtime version keeps the
+  old behavior.
+
 - Behavior change (SQL): `%` and `MOD` with a `REAL` or `DOUBLE` operand
   compute a floating point value. The operands were converted to `DECIMAL`
   before.

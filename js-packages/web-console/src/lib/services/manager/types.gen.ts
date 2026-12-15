@@ -9532,6 +9532,10 @@ export type HttpInputErrors = {
    * Pipeline and/or table with that name does not exist
    */
   404: ErrorResponse
+  /**
+   * The pipeline did not accept the request. Error code `IngressPaused`: input to the table is on hold and no part of the request was applied; the `Retry-After` header gives the number of seconds to wait before sending the request again.
+   */
+  429: ErrorResponse
   500: ErrorResponse
   503: ErrorResponse
 }
