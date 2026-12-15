@@ -95,7 +95,7 @@ describe('stagedProgramBannerState', () => {
         isRestarting: false,
         title: 'Code changed',
         message: 'Restarts when your changes compile',
-        apply: { action: 'unschedule', label: 'Cancel', isDisabled: false }
+        apply: { action: 'unschedule', label: 'Cancel restart', isDisabled: false }
       })
     }
   })

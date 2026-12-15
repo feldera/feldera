@@ -405,18 +405,22 @@ example = "1.0"`,
     outputConnectors: noChanges,
     error: e instanceof Error ? e.message : String(e)
   })
-  // The manager computes the changes from the compiled SQL of both programs
-  let reviewedChanges = $derived(
-    reviewedVersion === undefined
-      ? undefined
-      : match(reviewedSqlStatus)
-          .with('compiling', () => undefined)
-          .with('error', () =>
-            Promise.resolve(reviewWithError('Fix the SQL errors to review your changes'))
-          )
-          .with('compiled', () => api.getStagedProgramDiff(pipelineName).catch(reviewWithError))
-          .exhaustive()
-  )
+  // The manager computes the changes from the compiled SQL of both programs. The result keeps
+  // the version that the user reviews, so that the approval applies only to that version.
+  let reviewedChanges = $derived.by(() => {
+    const version = reviewedVersion
+    if (version === undefined) {
+      return undefined
+    }
+    return match(reviewedSqlStatus)
+      .with('compiling', () => undefined)
+      .with('error', () =>
+        Promise.resolve(reviewWithError('Fix the SQL errors to review your changes'))
+      )
+      .with('compiled', () => api.getStagedProgramDiff(pipelineName).catch(reviewWithError))
+      .exhaustive()
+      ?.then((changes) => ({ version, changes }))
+  })
   let versionChange = $derived.by(() => {
     const staged = pipeline.current.stagedProgramStatus
     return !staged || staged.platformVersion === pipeline.current.platformVersion
@@ -430,16 +434,18 @@ example = "1.0"`,
     }
     contextDrawer.show(reviewStagedChanges, { width: 'w-[100vw] sm:w-[26rem]' })
   }
-  const approveStagedProgram = async () => {
+  const approveStagedProgram = async (reviewedVersion: number) => {
     const version = pipeline.current.stagedProgramStatus?.version
     const action = stagedBanner?.apply?.action
     if (version === undefined) {
       return
     }
+    // A program that changed after the review waits for the approval, as on a normal start
+    const options = { isReviewed: version === reviewedVersion }
     if (action === 'schedule') {
-      stagedRestart.schedule(pipeline.current, version, { isReviewed: true })
+      stagedRestart.schedule(pipeline.current, version, options)
     } else if (action === 'restart') {
-      void stagedRestart.restart(pipeline.current, version, { isReviewed: true })
+      void stagedRestart.restart(pipeline.current, version, options)
     }
   }
   const closeStagedReview = () => {
@@ -624,7 +630,7 @@ example = "1.0"`,
   {/snippet}
   {#snippet fileTab(text, onClick, isCurrent, isSaved, isChanged)}
     <!-- An unsaved file gets a 10px ring after its name. A saved file that differs from the code
-         that runs gets a blue dot at the same place. -->
+         that runs gets a green dot at the same place. -->
     <button class={fileTabClass(isCurrent)} onclick={onClick} data-testid="btn-file-tab">
       {text}
       {#if !isSaved || isChanged}
@@ -638,7 +644,7 @@ example = "1.0"`,
             ></span>
           {:else}
             <span
-              class="absolute inset-0 rounded-full bg-(--line-change-changed)"
+              class="absolute inset-0 rounded-full bg-(--line-change-added)"
               title="Differs from the code that runs"
               data-testid="box-file-tab-changed"
             ></span>
@@ -701,7 +707,7 @@ example = "1.0"`,
   {#if reviewedChanges}
     {#await reviewedChanges}
       {@render reviewPlaceholder('Computing the changes...')}
-    {:then changes}
+    {:then { version, changes }}
       {@const isScheduled = stagedBanner?.apply?.action === 'schedule'}
       <ReviewPipelineChanges
         {changes}
@@ -712,7 +718,7 @@ example = "1.0"`,
         approvingLabel={isScheduled ? 'Scheduling...' : 'Restarting...'}
         isApproveDisabled={!stagedBanner?.apply || stagedBanner.apply.isDisabled}
         onCancel={closeStagedReview}
-        onApprove={approveStagedProgram}
+        onApprove={() => approveStagedProgram(version)}
       >
         {#snippet titleEnd()}
           <button
