@@ -1036,6 +1036,7 @@ export type ConnectorConfig = OutputBufferConfig & {
    * Optional preprocessor configuration
    */
   preprocessor?: Array<PreprocessorConfig> | null
+  process?: ProcessConfig | null
   /**
    * Send a full snapshot of a materialized view when the connector first
    * starts. Valid for output connectors only.
@@ -5655,6 +5656,25 @@ export type PreprocessorConfig = {
    * All preprocessors with the same name will perform the same task.
    */
   name: string
+}
+
+/**
+ * How an input connector runs in a process of its own: the `process` field of its
+ * configuration.
+ */
+export type ProcessConfig = {
+  /**
+   * The address of the process's HTTP server, through which the pipeline activates the
+   * process and follows its status, such as `https://orders-kafka-0:8443`.  When unset,
+   * the pipeline runs the process itself, on its own host, and restarts it when it exits.
+   */
+  address?: string | null
+  /**
+   * The time between two commits of the process.  A shorter interval loses less work
+   * at a crash; a longer one makes fewer requests to the store.  When unset, the
+   * process chooses.
+   */
+  commit_interval?: string | null
 }
 
 /**

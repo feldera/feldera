@@ -901,9 +901,10 @@ fn refused_by(value: Option<String>) -> bool {
     value.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false"))
 }
 
-/// Resolves secret references in `config`, then refuses local paths if `refuse_local`.
-/// The error names only the property, because the value can come from a secret.
-/// It also names what to configure in place of the property.
+/// Checks `config`'s queue limits, then resolves its secret references and refuses local
+/// paths if `refuse_local`. The error names only the property, because the value can come
+/// from a secret, and names what to configure in place of the property. A connector that sets
+/// `process` keeps its references, because its process resolves them.
 fn resolve_connector_config(
     secrets_dir: &Path,
     endpoint_name: &str,
@@ -914,6 +915,9 @@ fn resolve_connector_config(
     config
         .validate_queue_limits()
         .map_err(|e| ControllerError::invalid_queue_limits(endpoint_name, &e))?;
+    if config.process.is_some() {
+        return Ok(config.clone());
+    }
     let resolved =
         resolve_secret_references_in_connector_config_with(secrets_dir, config, redactor)
             .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
@@ -931,6 +935,38 @@ fn resolve_connector_config(
         ));
     }
     Ok(resolved)
+}
+
+/// Refuses what an input connector that runs in a process of its own does not support:
+/// distribution over the hosts, soft deletes, and a preprocessor, which would run in the
+/// pipeline while the process parses.
+///
+/// # Arguments
+///
+/// * `endpoint_name` - The connector's name.
+/// * `config` - The connector's configuration, which sets `process`.
+/// * `distributed` - Whether the coordinator distributes the connector.
+///
+/// # Returns
+///
+/// `Ok(())`, or an error that names the first setting refused.
+fn check_process_input(
+    endpoint_name: &str,
+    config: &ConnectorConfig,
+    distributed: bool,
+) -> Result<(), ControllerError> {
+    let refused = [
+        (distributed || config.distributed, "'distributed'"),
+        (config.soft_delete, "'soft_delete'"),
+        (config.preprocessor.is_some(), "'preprocessor'"),
+    ];
+    match refused.into_iter().find(|(set, _)| *set) {
+        Some((_, refused)) => Err(ControllerError::invalid_transport_configuration(
+            endpoint_name,
+            &format!("an input connector that sets 'process' cannot set {refused}"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Returns a copy of `input_handle` that ingests deletions as insertions.
@@ -10350,17 +10386,23 @@ impl ControllerInner {
                 .or_insert_with(|| name.clone());
         }
         let redactor = Arc::new(SecretRedactor::new());
-        let endpoint = input_transport_config_to_endpoint(
-            &transport_config,
-            endpoint_name,
-            &self.secrets_dir,
-            shard,
-            &redactor,
-        )
-        .map_err(|e| {
-            ControllerError::input_transport_error(endpoint_name, true, e)
-                .with_text_in_log(transport_error_text_in_log(&transport_config))
-        })?;
+        // A connector in a process of its own has no transport in the pipeline: the engine
+        // makes its endpoint, as for an integrated connector.
+        let endpoint = if endpoint_config.connector_config.process.is_some() {
+            None
+        } else {
+            input_transport_config_to_endpoint(
+                &transport_config,
+                endpoint_name,
+                &self.secrets_dir,
+                shard,
+                &redactor,
+            )
+            .map_err(|e| {
+                ControllerError::input_transport_error(endpoint_name, true, e)
+                    .with_text_in_log(transport_error_text_in_log(&transport_config))
+            })?
+        };
 
         // If `endpoint` is `None`, it means that the endpoint config specifies an integrated
         // input connector.  Such endpoints are instantiated inside `add_input_endpoint`.
@@ -10534,6 +10576,14 @@ impl ControllerInner {
 
         debug!("Adding input endpoint '{endpoint_name}'; config: {endpoint_config:?}");
 
+        let in_process = endpoint_config.connector_config.process.is_some();
+        if in_process {
+            check_process_input(
+                endpoint_name,
+                &endpoint_config.connector_config,
+                distributed.is_some(),
+            )?;
+        }
         let resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
@@ -10708,15 +10758,28 @@ impl ControllerInner {
                             .to_string(),
                     });
                 }
-                let endpoint = create_integrated_input_endpoint(
-                    endpoint_name,
-                    &resolved_connector_config,
-                    &self.status.pipeline_config,
-                    self.datafusion_runtime_env.clone(),
-                    probe,
-                    distributed,
-                    redactor.clone(),
-                )?;
+                let endpoint = if in_process {
+                    input_handle
+                        .handle
+                        .process_endpoint(endpoint_name, &resolved_connector_config, probe)
+                        .ok_or_else(|| {
+                            ControllerError::invalid_transport_configuration(
+                                endpoint_name,
+                                "'process' is set, but this pipeline runs no input connector in a process of its own",
+                            )
+                        })?
+                        .map_err(|e| ControllerError::input_transport_error(endpoint_name, true, e))?
+                } else {
+                    create_integrated_input_endpoint(
+                        endpoint_name,
+                        &resolved_connector_config,
+                        &self.status.pipeline_config,
+                        self.datafusion_runtime_env.clone(),
+                        probe,
+                        distributed,
+                        redactor.clone(),
+                    )?
+                };
                 let seek = check_features(seek, endpoint.as_ref())?;
 
                 (

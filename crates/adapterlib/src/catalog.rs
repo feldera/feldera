@@ -17,6 +17,7 @@ use arrow::record_batch::RecordBatch;
 #[cfg(feature = "with-dynamodb")]
 use aws_sdk_dynamodb::types::AttributeValue;
 use dyn_clone::DynClone;
+use feldera_types::config::ConnectorConfig;
 use feldera_types::format::csv::CsvFormatConfig;
 use feldera_types::format::json::JsonFlavor;
 use feldera_types::program_schema::{Relation, SqlIdentifier};
@@ -27,7 +28,7 @@ use crate::errors::controller::ControllerError;
 use crate::format::InputBuffer;
 use crate::postprocess::PostprocessorRegistry;
 use crate::preprocess::PreprocessorRegistry;
-use crate::transport::Resume;
+use crate::transport::{InputConsumer, IntegratedInputEndpoint, Resume};
 
 /// Descriptor that specifies the format in which records are received
 /// or into which they should be encoded before sending.
@@ -308,6 +309,25 @@ pub trait DeCollectionHandle: Send + Sync {
     /// [`InputConsumer::extended`]: crate::transport::InputConsumer::extended
     fn flushed(&self, _records: u64, _resume: Option<&Resume>) -> AnyResult<()> {
         Ok(())
+    }
+
+    /// Returns the endpoint of the input connector `endpoint_name`, which runs in a process
+    /// of its own ([`ConnectorConfig::process`]) and feeds the collection through this
+    /// handle.
+    ///
+    /// `config` is the connector's configuration with its secret references unresolved: the
+    /// process resolves them, so the pipeline needs none of the connector's secrets.
+    /// `consumer` takes the endpoint's reports, as for any integrated connector.
+    ///
+    /// Returns `None` if the engine runs no input connector in a process of its own; the
+    /// controller then refuses the connector.  By default, it returns `None`.
+    fn process_endpoint(
+        &self,
+        _endpoint_name: &str,
+        _config: &ConnectorConfig,
+        _consumer: Box<dyn InputConsumer>,
+    ) -> Option<AnyResult<Box<dyn IntegratedInputEndpoint>>> {
+        None
     }
 }
 
