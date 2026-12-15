@@ -11,7 +11,6 @@ on:
 permissions:
   actions: read
   contents: read
-  id-token: write # exchanged for a Databricks token; see the Unity Catalog auth step below
 
 jobs:
   adapter-tests:
