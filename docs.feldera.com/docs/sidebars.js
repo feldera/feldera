@@ -588,6 +588,7 @@ const operations = {
         'operations/visualizing-profiles',
         'operations/required-domains',
         'operations/best_practices/best_practices',
+        'operations/blue-green-deployments',
         'operations/telemetry',
         'feature-maturity'
     ]

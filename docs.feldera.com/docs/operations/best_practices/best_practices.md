@@ -35,8 +35,9 @@ A shorter `checkpoint_interval` is a bound on the amount of redundant work perfo
 at the cost of more checkpoint writes.  Sixty seconds is the default and a
 reasonable starting point.
 
-For cross-region recovery or blue-green deployment strategies, also see [Checkpoint Sync] and
-[Fault Tolerance & Disaster Recovery].
+For cross-region recovery, also see [Checkpoint Sync] and
+[Fault Tolerance & Disaster Recovery]. For program changes or runtime upgrades
+that bootstrap views, see [Blue-Green Deployments].
 
 ## Provision 2-4x your input data size for storage
 
@@ -180,6 +181,7 @@ and ignores this setting.
 [Fault Tolerance]: /pipelines/fault-tolerance
 [Fault Tolerance & Disaster Recovery]: /pipelines/fault-tolerance-overview
 [Checkpoint Sync]: /pipelines/checkpoint-sync
+[Blue-Green Deployments]: /operations/blue-green-deployments
 [Creating Views]: /sql/grammar#creating-views
 [Materialized Tables and Views]: /sql/materialized
 [Transactions]: /pipelines/transactions

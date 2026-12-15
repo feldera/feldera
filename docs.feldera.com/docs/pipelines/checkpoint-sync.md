@@ -189,6 +189,9 @@ On its first start **B** pulls from `bucket-a/pipeline-a` (because
 `read_bucket` requires only read permissions on the source bucket
 (`ListBucket` and `GetObject`). See [S3 permissions](#s3-permissions).
 
+To use seeding to deploy a program change or runtime upgrade without stopping
+the live pipeline, see [Blue-Green Deployments](/operations/blue-green-deployments).
+
 ## Configuration reference
 
 ### `sync` configuration fields
