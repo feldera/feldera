@@ -137,10 +137,12 @@ tikv-jemallocator = { workspace = true, features = ["profiling", "unprefixed_mal
 
 [features]
 default = ["postgresql_embedded"]
-# The Enterprise edition runs its cryptography on the validated AWS-LC FIPS module.
-feldera-enterprise = ["fips"]
+feldera-enterprise = []
 feldera-enterprise-dev = ["feldera-enterprise"]
 runtime-version = []
+# The validated AWS-LC FIPS module, for this process and the pipelines it compiles.
+# Independent of feldera-enterprise, so an Enterprise build for a deterministic test
+# hypervisor can leave it off.
 fips = ["rustls/fips", "aws-lc-rs/fips", "rcgen/fips"]
 
 [build-dependencies]

@@ -93,8 +93,7 @@ pubsub-emulator-test = []
 # Google Cloud Application Default Credentials (ADC) must be configured. See
 # `src/transport/pubsub/gcp_tests.rs`.
 pubsub-gcp-test = []
-# The Enterprise edition runs its cryptography on the validated AWS-LC FIPS module.
-feldera-enterprise = ["fips"]
+feldera-enterprise = []
 iceberg-tests-fs = []
 iceberg-tests-glue = []
 iceberg-tests-rest = []
@@ -105,6 +104,8 @@ iceberg-tests-follow = []
 # Output tests against the Iceberg REST catalog of Databricks Unity Catalog.
 # Skipped unless DELTA_TABLE_TEST_UNITY_ACCESS_TOKEN and DELTA_TABLE_TEST_UNITY_HOST are set.
 iceberg-tests-unity = []
+# The validated AWS-LC FIPS module. Independent of feldera-enterprise, so an
+# Enterprise build for a deterministic test hypervisor can leave it off.
 fips = ["rustls/fips", "aws-lc-rs/fips"]
 bench-mode = []
 with-postgres-cdc = ["etl"]
