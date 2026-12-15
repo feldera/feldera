@@ -145,32 +145,62 @@ true,bar,buzz"#;
     });
 
     /// A fractional number with more significant digits than an `f64` holds
-    /// keeps all its digits in DECIMAL and VARIANT columns.
+    /// keeps all its digits in DECIMAL and VARIANT columns, in each form that
+    /// the DECIMAL parser accepts.
     #[test]
     fn csv_precise_numbers() {
-        let text = "1234567890123456789.5";
-        let record = csv::StringRecord::from(vec![text, text]);
-        let expected = PreciseRow {
-            decimal: text.parse().unwrap(),
-            variant: decimal::<1>(12_345_678_901_234_567_895),
-        };
+        let cases = [
+            (
+                "1234567890123456789.5",
+                decimal::<1>(12_345_678_901_234_567_895),
+            ),
+            (
+                "+1234567890123456789.5",
+                decimal::<1>(12_345_678_901_234_567_895),
+            ),
+            (
+                "-01234567890123456789.5",
+                decimal::<1>(-12_345_678_901_234_567_895),
+            ),
+            (
+                "1234567890123456789.",
+                decimal::<0>(1_234_567_890_123_456_789),
+            ),
+            (
+                "-.12345678901234567891",
+                decimal::<20>(-12_345_678_901_234_567_891),
+            ),
+            (
+                "+1.2345678901234567895e18",
+                decimal::<1>(12_345_678_901_234_567_895),
+            ),
+        ];
         let config = SqlSerdeConfig::default();
 
-        assert_eq!(
-            PreciseRow::deserialize_with_context(
-                &mut string_record_deserializer(&record, None),
-                &config
-            )
-            .unwrap(),
-            expected
-        );
-        assert_eq!(
-            PreciseRow::deserialize_with_context(
-                &mut byte_record_deserializer(record.as_byte_record(), None),
-                &config
-            )
-            .unwrap(),
-            expected
-        );
+        for (text, variant) in cases {
+            let record = csv::StringRecord::from(vec![text, text]);
+            let expected = PreciseRow {
+                decimal: text.parse().unwrap(),
+                variant,
+            };
+            assert_eq!(
+                PreciseRow::deserialize_with_context(
+                    &mut string_record_deserializer(&record, None),
+                    &config
+                )
+                .unwrap(),
+                expected,
+                "{text}"
+            );
+            assert_eq!(
+                PreciseRow::deserialize_with_context(
+                    &mut byte_record_deserializer(record.as_byte_record(), None),
+                    &config
+                )
+                .unwrap(),
+                expected,
+                "{text}"
+            );
+        }
     }
 }

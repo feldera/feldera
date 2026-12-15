@@ -164,8 +164,58 @@ impl<'r, T: DeRecord<'r>> DeRecord<'r> for DeRecordWrap<T> {
 /// gives the text of a number.
 const JSON_NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
-fn is_json_number(s: &str) -> bool {
-    s.parse::<serde_json::Number>().is_ok()
+/// Rewrites `s` as JSON number text with the same value, if `s` is a number in
+/// the decimal form that `f64::from_str` accepts.
+fn json_number_text(s: &str) -> Option<String> {
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    // JSON has no `+` sign.
+    let (negative, unsigned) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+        Some(at) => unsigned.split_at(at),
+        None => (unsigned, ""),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, Some(fraction)),
+        None => (mantissa, None),
+    };
+    // An exponent is `e` or `E`, an optional sign, and at least one digit.
+    let valid_exponent = match exponent.get(1..) {
+        None => true,
+        Some(e) => {
+            let exponent_digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+            !exponent_digits.is_empty() && digits(exponent_digits)
+        }
+    };
+    // `f64::from_str` accepts an empty side of the `.`, but not both.
+    if matches!(mantissa, "" | ".")
+        || !digits(integer)
+        || !digits(fraction.unwrap_or(""))
+        || !valid_exponent
+    {
+        return None;
+    }
+
+    // JSON has no leading zeros, and no empty integer part.
+    let integer = match integer.trim_start_matches('0') {
+        "" => "0",
+        significant => significant,
+    };
+    let mut text = String::with_capacity(s.len() + 2);
+    if negative {
+        text.push('-');
+    }
+    text.push_str(integer);
+    // JSON has no empty fraction. `1.` becomes `1.0`, not `1`, so that the
+    // text stays a fractional number.
+    if let Some(fraction) = fraction {
+        text.push('.');
+        text.push_str(if fraction.is_empty() { "0" } else { fraction });
+    }
+    text.push_str(exponent);
+    Some(text)
 }
 
 /// Gives the JSON number `text` to `visitor` as its exact text, the way
@@ -249,8 +299,8 @@ impl<'r> DeRecord<'r> for DeStringRecord<'r> {
         } else if let Some(n) = try_negative_integer128(x) {
             return visitor.visit_i128(n);
         }
-        if is_json_number(x) {
-            visit_json_number(visitor, x)
+        if let Some(text) = json_number_text(x) {
+            visit_json_number(visitor, &text)
         } else if let Some(n) = try_float(x) {
             visitor.visit_f64(n)
         } else {
@@ -339,8 +389,8 @@ impl<'r> DeRecord<'r> for DeByteRecord<'r> {
         } else if let Some(n) = try_negative_integer128_bytes(x) {
             return visitor.visit_i128(n);
         }
-        if let Some(s) = str::from_utf8(x).ok().filter(|s| is_json_number(s)) {
-            visit_json_number(visitor, s)
+        if let Some(text) = str::from_utf8(x).ok().and_then(json_number_text) {
+            visit_json_number(visitor, &text)
         } else if let Some(n) = try_float_bytes(x) {
             visitor.visit_f64(n)
         } else if let Ok(s) = str::from_utf8(x) {
@@ -770,8 +820,32 @@ mod tests {
     use serde::{Deserialize, de::DeserializeOwned};
 
     use super::byte_record_deserializer;
+    use super::json_number_text;
     use super::string_record_deserializer;
     use csv::ByteRecord;
+
+    #[test]
+    fn json_number_rewrite() {
+        let rewrites = [
+            ("1.5", "1.5"),
+            ("+1.5", "1.5"),
+            ("-007.5", "-7.5"),
+            ("000", "0"),
+            ("1.", "1.0"),
+            ("-.5", "-0.5"),
+            ("+.5E+3", "0.5E+3"),
+            ("1.e-3", "1.0e-3"),
+        ];
+        for (text, json) in rewrites {
+            assert_eq!(json_number_text(text).as_deref(), Some(json), "{text}");
+        }
+        for text in [
+            "", "+", "-", ".", "+.", "1.2.3", "--1", "+-1", "e5", ".e5", "1e", "1e+", "1e5.0",
+            "inf", "NaN", " 1.5", "1,5",
+        ] {
+            assert_eq!(json_number_text(text), None, "{text}");
+        }
+    }
 
     fn deserialize_byte_record<'de, D: Deserialize<'de>>(
         record: &'de ByteRecord,
