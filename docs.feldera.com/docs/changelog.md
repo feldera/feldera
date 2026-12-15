@@ -20,6 +20,13 @@ Source edition can be found on github.
   ([#8318](https://github.com/feldera/feldera/issues/8318)). The buffer is in
   use again for the output that follows the replay.
 
+- The [PostgreSQL sink](/connectors/sinks/postgresql#postgresql-defaults-on-update)
+  can now reset an extra column to its database default on update. For example,
+  add `{"name": "updated_at", "on_update": "default"}` to `extra_columns` to
+  track writes without putting `NOW()` in the view. Existing string entries
+  still work. The Rust field now takes `Vec<PostgresExtraColumn>` instead of
+  `Vec<String>`, and OpenAPI accepts strings or objects in the array.
+
 - A Kafka input or output connector that starts while the broker is not
   reachable for a short time now retries until `initialization_timeout`
   (default `60s`) passes. Before, a fault longer than a 10 s broker call

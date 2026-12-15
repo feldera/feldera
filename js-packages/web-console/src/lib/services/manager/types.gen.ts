@@ -5281,7 +5281,7 @@ export type PostgresExtraColumnPolicy = {
    */
   name: string
   on_insert?: PostgresColumnInsert
-  on_update: PostgresColumnUpdate
+  on_update?: PostgresColumnUpdate
 }
 
 /**

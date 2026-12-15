@@ -1014,13 +1014,11 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// A failure that is not retryable ends the batch: rewriting it would hit
     /// the same error, so the caller reports it instead.
     ///
-    /// One case stays ambiguous. When the commit itself fails on a lost
-    /// connection, whether the server applied it is unknowable, and this writes
-    /// the batch again. In `materialized` mode that is harmless, since an insert
-    /// resolves conflicts and updates and deletes are idempotent. In `cdc` mode
-    /// the target is append-only, so a batch that did commit gains a duplicate
-    /// set of rows. Duplicates are the lesser evil for an event log, and this
-    /// connector does not claim to be fault tolerant either way.
+    /// If the connection drops during COMMIT, the server may have committed
+    /// the batch even though the worker did not receive the reply. In
+    /// `materialized` mode a retry writes the same view values, but an UPDATE
+    /// (including ON CONFLICT DO UPDATE) evaluates column defaults again.
+    /// In `cdc` mode a retry can append duplicate rows.
     fn write_batch(&mut self) -> AnyResult<(usize, usize)> {
         let Some(pending) = self.pending_batch.take() else {
             return Ok((0, 0));
@@ -3586,6 +3584,59 @@ pub mod tests {
                 msg.contains("extra_columns") && msg.contains("output view"),
                 "unexpected error: {err:?}"
             );
+        }
+
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn extra_column_defaults_through_writer(engine: &dyn ConnectorTestEngine) {
+            use crate::integrated::postgres::test::{pg::TempPgTable, unique_pg_name};
+
+            let name = unique_pg_name("pg_extra_defaults");
+            let mut client = pg_client();
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE {name} (id int PRIMARY KEY, b bool, i bigint, s text,
+                     batch_label text NOT NULL, stamp text NOT NULL DEFAULT 'fresh')"
+                ))
+                .unwrap();
+            let mut table = TempPgTable {
+                client,
+                name: name.clone(),
+            };
+            let config = serde_json::from_value(json!({
+                "uri": postgres_url(), "table": name,
+                "extra_columns": ["batch_label", {"name": "stamp", "on_update": "default"}]
+            }))
+            .unwrap();
+            let mut endpoint = make_endpoint_from_config(&config, Weak::new());
+            let handler = endpoint.command_handler().unwrap();
+            let old = record(1, true, None, "before");
+            handler
+                .command(json!({"set_extra_columns": {"batch_label": "a"}}))
+                .unwrap();
+            encode_batch(
+                &mut endpoint,
+                &build_insert_batch(engine, std::slice::from_ref(&old)),
+            );
+
+            // Mark the row so the update must reapply the default.
+            let marked = table.client.execute(
+                &format!("UPDATE {name} SET stamp = 'old' WHERE batch_label = 'a' AND stamp = 'fresh'"),
+                &[],
+            ).unwrap();
+            assert_eq!(marked, 1);
+
+            handler
+                .command(json!({"set_extra_columns": {"batch_label": "b"}}))
+                .unwrap();
+            let new = record(1, true, None, "after");
+            encode_batch(&mut endpoint, &build_upsert_batch(engine, &[(old, new)]));
+            let row = table
+                .client
+                .query_one(&format!("SELECT s, batch_label, stamp FROM {name}"), &[])
+                .unwrap();
+            assert_eq!(row.get::<_, &str>(0), "after");
+            assert_eq!(row.get::<_, &str>(1), "b");
+            assert_eq!(row.get::<_, &str>(2), "fresh");
         }
 
         /// A batch uses the extra column values of the time when `encode` took
