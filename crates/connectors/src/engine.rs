@@ -661,6 +661,14 @@ pub trait EngineRuntime: Send + Sync {
         true
     }
 
+    /// Whether a restart resumes the transaction that was open when the pipeline stopped
+    /// ([`CircuitDriver::open_transaction`]). Then a position that an input connector reports
+    /// inside a transaction is a point that a restart can resume from. By default the engine
+    /// resumes no open transaction.
+    fn resumes_open_transactions(&self) -> bool {
+        false
+    }
+
     /// Records that the API or an input endpoint joined the transaction that started last
     /// ([`CircuitDriver::start_transaction`]), which is still open: `initiators` holds every
     /// initiator of the transaction now. The controller calls it on the thread of the API

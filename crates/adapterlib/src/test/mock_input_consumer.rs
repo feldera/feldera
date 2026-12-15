@@ -44,6 +44,10 @@ pub struct MockInputConsumerState {
     /// pipeline that restarts from a checkpoint.
     pub resumes_transaction: bool,
 
+    /// What `InputConsumer::resumes_open_transactions` reports.  False by
+    /// default, as for the static engine.
+    pub resumes_open_transactions: bool,
+
     /// True if the transaction in progress is one that every host requests
     /// (see `InputConsumer::start_transaction_on_all_hosts`).
     pub transaction_on_all_hosts: bool,
@@ -94,6 +98,7 @@ impl MockInputConsumerState {
             error_cb: None,
             transaction_in_progress: false,
             resumes_transaction: false,
+            resumes_open_transactions: false,
             transaction_on_all_hosts: false,
             open_transaction: None,
             custom_metrics: None,
@@ -244,6 +249,10 @@ impl InputConsumer for MockInputConsumer {
             state.transaction_on_all_hosts = false;
         }
         state.resumes_transaction
+    }
+
+    fn resumes_open_transactions(&self) -> bool {
+        self.state().resumes_open_transactions
     }
 
     fn commit_transaction(&self) {

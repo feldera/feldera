@@ -2098,20 +2098,21 @@ impl DeltaTableInputEndpointInner {
     }
 
     /// Flushes queued input to the circuit, for [InputReaderCommand::Queue].
+    ///
+    /// The flush stops after the position that follows a group of snapshot
+    /// files, so that the pipeline gets each such position. With
+    /// `checkpoint_requested`, the flush also stops after any other position,
+    /// and after a rollback.
     fn queue(&self, checkpoint_requested: bool) {
-        // When initiating a checkpoint, try to stop at a delta table transaction boundary.
-        let stop_at: &dyn Fn(&QueueEntry) -> bool = if checkpoint_requested {
-            &|entry: &QueueEntry| {
-                matches!(
-                    entry,
-                    QueueEntry::ResumeInfo(Some(_)) | QueueEntry::Rollback
-                )
+        let stop_at = |entry: &QueueEntry| match entry {
+            QueueEntry::ResumeInfo(Some(position)) => {
+                checkpoint_requested || position.snapshot_last_file.is_some()
             }
-        } else {
-            &|_: &QueueEntry| false
+            QueueEntry::ResumeInfo(None) => false,
+            QueueEntry::Rollback => checkpoint_requested,
         };
 
-        let (total, _, resume_info) = self.queue.flush_with_aux_until(stop_at);
+        let (total, _, resume_info) = self.queue.flush_with_aux_until(&stop_at);
         let resume_status = match resume_info.last() {
             None => self.last_resume_status.lock().unwrap().clone(),
             Some((_ts, QueueEntry::ResumeInfo(resume_info))) => resume_info.clone(),
@@ -2774,11 +2775,27 @@ impl DeltaTableInputEndpointInner {
             .and_then(|status| status.snapshot_last_file.clone())
     }
 
+    /// The least total size, in bytes, of the data files in a group of the
+    /// snapshot: `snapshot_chunk_size`, or no limit if the snapshot reads into
+    /// a transaction that a restart cannot resume.
+    fn snapshot_group_bytes(&self) -> u64 {
+        if self.config.transaction_mode != DeltaTableTransactionMode::None
+            && !self.consumer.resumes_open_transactions()
+        {
+            return u64::MAX;
+        }
+        self.config
+            .snapshot_chunk_size
+            .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_SIZE)
+            .as_bytes()
+    }
+
     /// Returns the unread snapshot files and their groups, or `None` to read
     /// the snapshot in one query.
     ///
-    /// Groups help only without `distributed`, and with more than one group. A
-    /// resume between groups uses groups, even when one group is left.
+    /// Groups help only without `distributed`, and with more than one group
+    /// (see [`Self::snapshot_group_bytes`]). A resume between groups uses
+    /// groups, even when one group is left.
     async fn snapshot_groups(
         &self,
         table: &DeltaTable,
@@ -2788,12 +2805,12 @@ impl DeltaTableInputEndpointInner {
             return Ok(None);
         }
         let resuming = self.resume_last_file().is_some();
+        let chunk_bytes = self.snapshot_group_bytes();
+        // All the files are one group: one query, with no need to list them.
+        if !resuming && chunk_bytes == u64::MAX {
+            return Ok(None);
+        }
         let adds = self.unread_snapshot_files(table).await?;
-        let chunk_bytes = self
-            .config
-            .snapshot_chunk_size
-            .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_SIZE)
-            .as_bytes();
         let sizes = adds
             .iter()
             .map(|add| add.size.max(0) as u64)
@@ -8137,10 +8154,11 @@ pub mod distributed_snapshot_tests {
         resumed(DeltaResumeInfo::snapshot_pending(3)).unwrap();
     }
 
-    /// Groups apply only without `distributed`, in each transaction mode, and
-    /// with more than one group. A resume between groups uses groups, even
-    /// when one group is left. A resume from a file that is not in the table
-    /// fails.
+    /// Groups apply only without `distributed`, with more than one group, and,
+    /// in a transaction, only if a restart resumes the open transaction. A
+    /// resume between groups uses groups, even when one group is left, and
+    /// reads the rest in one group if a restart cannot resume the transaction.
+    /// A resume from a file that is not in the table fails.
     #[test]
     fn snapshot_groups_on_one_host() {
         run_async(async {
@@ -8149,7 +8167,12 @@ pub mod distributed_snapshot_tests {
             // is the least number of files in a group.
             let files = 2 * std::thread::available_parallelism().unwrap().get() as i64;
             let (table, uri) = write_table(dir.path(), files, files).await;
-            let groups = async |transaction_mode: &str, chunk_size: &str, resume_info| {
+            let groups = async |transaction_mode: &str,
+                                resumes_open_transactions: bool,
+                                chunk_size: &str,
+                                resume_info| {
+                let consumer = MockInputConsumer::new();
+                consumer.state().resumes_open_transactions = resumes_open_transactions;
                 let endpoint = resumed_endpoint(
                     json!({
                         "uri": uri,
@@ -8159,7 +8182,7 @@ pub mod distributed_snapshot_tests {
                     }),
                     None,
                     None,
-                    MockInputConsumer::new(),
+                    consumer,
                     resume_info,
                 );
                 endpoint
@@ -8169,14 +8192,25 @@ pub mod distributed_snapshot_tests {
                     .map(|(adds, ranges)| (adds.len(), ranges.len()))
             };
 
-            for transaction_mode in ["none", "snapshot", "always", "catchup"] {
+            for (transaction_mode, resumes_open_transactions, expected) in [
+                ("none", false, Some(2)),
+                ("none", true, Some(2)),
+                ("snapshot", false, None),
+                ("always", false, None),
+                ("catchup", false, None),
+                ("snapshot", true, Some(2)),
+                ("always", true, Some(2)),
+                ("catchup", true, Some(2)),
+            ] {
                 assert_eq!(
-                    groups(transaction_mode, "1", None).await.map(|g| g.1),
-                    Some(2),
-                    "{transaction_mode}"
+                    groups(transaction_mode, resumes_open_transactions, "1", None)
+                        .await
+                        .map(|g| g.1),
+                    expected,
+                    "{transaction_mode}, resumes open transactions: {resumes_open_transactions}"
                 );
             }
-            assert_eq!(groups("none", "1Gi", None).await, None);
+            assert_eq!(groups("none", false, "1Gi", None).await, None);
 
             let paths = resumed_endpoint(
                 json!({"uri": uri, "mode": "snapshot"}),
@@ -8196,7 +8230,22 @@ pub mod distributed_snapshot_tests {
                 paths[paths.len() - 2].clone(),
                 None,
             );
-            assert_eq!(groups("none", "1Gi", Some(resume)).await, Some((1, 1)));
+            assert_eq!(
+                groups("none", false, "1Gi", Some(resume)).await,
+                Some((1, 1))
+            );
+
+            // In a transaction that a restart cannot resume, the files after
+            // the cursor are one group.
+            let resume = DeltaResumeInfo::snapshot_chunk(
+                table.version().unwrap() as i64,
+                paths[0].clone(),
+                None,
+            );
+            assert_eq!(
+                groups("snapshot", false, "1", Some(resume)).await,
+                Some((paths.len() - 1, 1))
+            );
 
             // A resume with no files left reads nothing.
             let resume = DeltaResumeInfo::snapshot_chunk(
@@ -8204,7 +8253,10 @@ pub mod distributed_snapshot_tests {
                 paths[paths.len() - 1].clone(),
                 None,
             );
-            assert_eq!(groups("none", "1Gi", Some(resume)).await, Some((0, 0)));
+            assert_eq!(
+                groups("none", false, "1Gi", Some(resume)).await,
+                Some((0, 0))
+            );
 
             // A cursor that names no file of the table fails the read.
             let error = resumed_endpoint(
@@ -8256,9 +8308,12 @@ pub mod distributed_snapshot_tests {
         })
     }
 
-    /// The groups of a snapshot read into one transaction, which the end of
-    /// the snapshot commits: the transaction is open at the position after
-    /// each group, the position names it, and the metric counts one start. With no transaction, the
+    /// A flush stops at the position after each group, also without a
+    /// checkpoint request. If a restart resumes open transactions, the groups
+    /// of a snapshot read into one transaction, which the end of the snapshot
+    /// commits: the transaction is open at each position, the position names
+    /// it, and the metric counts one start. Otherwise, a snapshot in a
+    /// transaction is one query, with no positions. With no transaction, the
     /// positions name none.
     #[engine_test]
     pub fn snapshot_groups_read_into_one_transaction(engine: &dyn ConnectorTestEngine) {
@@ -8270,8 +8325,15 @@ pub mod distributed_snapshot_tests {
             let table = Arc::new(table);
             // The test checks the transaction, not the rows that the stream parses.
             let relation = stream_relation();
-            for (mode, transaction) in [("snapshot", Some("snapshot-0")), ("none", None)] {
+            for (mode, resumes_open_transactions, positions_expected, starts) in [
+                ("snapshot", true, vec![(Some("snapshot-0"), true)], 1),
+                ("snapshot", false, vec![], 1),
+                ("none", false, vec![(None, false)], 0),
+            ] {
+                let case =
+                    format!("{mode}, resumes open transactions: {resumes_open_transactions}");
                 let consumer = MockInputConsumer::new();
+                consumer.state().resumes_open_transactions = resumes_open_transactions;
                 let endpoint = endpoint_with_consumer(
                     json!({"uri": uri, "mode": "snapshot", "transaction_mode": mode,
                            "snapshot_chunk_size": "1"}),
@@ -8280,6 +8342,8 @@ pub mod distributed_snapshot_tests {
                     consumer.clone(),
                 );
                 *endpoint.schema_table.lock().unwrap() = Some(table.clone());
+                // The table that a snapshot in one query reads.
+                endpoint.register_snapshot_table(&table).await.unwrap();
                 let collection = engine
                     .input_collection(&relation, &InputOptions::default())
                     .unwrap();
@@ -8293,38 +8357,36 @@ pub mod distributed_snapshot_tests {
                     .read_unordered_snapshot(&table, input_stream.as_mut(), &mut receiver)
                     .await
                     .unwrap();
-                assert_eq!(records, files as usize, "{mode}");
+                assert_eq!(records, files as usize, "{case}");
 
-                // Flush up to each position, to see whether the transaction is
-                // still open there.
+                // Flush as the controller does without a checkpoint request,
+                // and see whether the transaction is still open at each
+                // position that a flush reports.
                 let mut positions = Vec::new();
                 while !endpoint.queue.is_empty() {
-                    let flushed = endpoint.queue.flush_with_aux_until(&|entry| {
-                        matches!(entry, QueueEntry::ResumeInfo(Some(info)) if info.snapshot_last_file.is_some())
-                    });
-                    for (_, entry) in flushed.2 {
-                        if let QueueEntry::ResumeInfo(Some(info)) = entry
-                            && info.snapshot_last_file.is_some()
-                        {
-                            let open = consumer.state().transaction_in_progress;
-                            positions.push((info.snapshot_transaction, open));
-                        }
+                    endpoint.queue(false);
+                    let reported = endpoint.last_resume_status.lock().unwrap().clone();
+                    if let Some(position) = reported
+                        && position.snapshot_last_file.is_some()
+                    {
+                        let open = consumer.state().transaction_in_progress;
+                        positions.push((position.snapshot_transaction, open));
                     }
                 }
-                assert_eq!(
-                    positions,
-                    [(transaction.map(String::from), transaction.is_some())],
-                    "{mode}"
-                );
+                let positions_expected = positions_expected
+                    .into_iter()
+                    .map(|(label, open)| (label.map(String::from), open))
+                    .collect::<Vec<_>>();
+                assert_eq!(positions, positions_expected, "{case}");
                 assert_eq!(
                     endpoint
                         .metrics
                         .snapshot_transaction_starts
                         .load(std::sync::atomic::Ordering::Relaxed),
-                    u64::from(transaction.is_some()),
-                    "{mode}"
+                    starts,
+                    "{case}"
                 );
-                assert!(!consumer.state().transaction_in_progress, "{mode}");
+                assert!(!consumer.state().transaction_in_progress, "{case}");
             }
         })
     }

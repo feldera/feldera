@@ -1390,6 +1390,13 @@ pub trait InputConsumer: Send + Sync + DynClone {
         false
     }
 
+    /// Whether a restart of the pipeline can resume a transaction that was open when the
+    /// pipeline stopped, after the last position that the connector reported in it with
+    /// [`extended`](Self::extended). By default it cannot.
+    fn resumes_open_transactions(&self) -> bool {
+        false
+    }
+
     /// The connector is committing a transaction started by a previous `start_transaction` call.
     ///
     /// This function can be invoked in response to a `Queue` command after pushing all updates that

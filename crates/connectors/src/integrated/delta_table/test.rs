@@ -10843,8 +10843,9 @@ pub fn snapshot_chunks_filter_test(engine: &dyn PipelineTestEngine) {
     })
 }
 
-/// A snapshot read in groups of files inside a transaction reads each row
-/// once, in each transaction mode.
+/// A snapshot inside a transaction reads each row once, in each transaction
+/// mode: in groups of files on an engine that resumes open transactions, and
+/// in one query on another engine.
 #[engine_test]
 pub fn snapshot_chunks_transaction_test(engine: &dyn PipelineTestEngine) {
     run_async_on(2, async {

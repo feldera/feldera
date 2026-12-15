@@ -12564,6 +12564,10 @@ impl InputConsumer for InputProbe {
         self.transaction_in_progress.load(Ordering::Acquire)
     }
 
+    fn resumes_open_transactions(&self) -> bool {
+        self.controller.runtime.resumes_open_transactions()
+    }
+
     fn open_transaction(&self) -> Option<Option<TransactionId>> {
         self.controller.open_transaction_for_inputs()
     }
