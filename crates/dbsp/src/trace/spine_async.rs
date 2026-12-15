@@ -3847,7 +3847,7 @@ mod merge_threshold_test {
 mod runtime_pool_tests {
     use super::*;
     use crate::circuit::{CircuitConfig, CircuitStorageConfig, StorageConfig, StorageOptions};
-    use crate::{PoolConfig, RuntimePool};
+    use crate::{Error as DbspError, PoolConfig, RuntimeError, RuntimePool};
 
     #[test]
     fn merger_tasks_keep_circuit_context_across_yields() {
@@ -3859,7 +3859,7 @@ mod runtime_pool_tests {
         )
         .unwrap();
         let mut circuits = Vec::new();
-        let mut tasks = Vec::new();
+        let mut paths = Vec::new();
         for id in 0..2 {
             let path = directory.path().join(id.to_string());
             std::fs::create_dir(&path).unwrap();
@@ -3883,10 +3883,35 @@ mod runtime_pool_tests {
                 |_| Ok(()),
             )
             .unwrap();
+            circuits.push(circuit);
+            paths.push(path);
+        }
+
+        for thread_type in [ThreadType::Foreground, ThreadType::Background] {
+            assert!(Arc::ptr_eq(
+                &circuits[0].runtime().get_buffer_cache(0, thread_type),
+                &circuits[1].runtime().get_buffer_cache(0, thread_type)
+            ));
+            assert!(Arc::ptr_eq(
+                &circuits[0]
+                    .runtime()
+                    .get_fbuf_slab_allocator(0, thread_type),
+                &circuits[1]
+                    .runtime()
+                    .get_fbuf_slab_allocator(0, thread_type)
+            ));
+        }
+
+        // Synchronize both tasks on every iteration so they deterministically
+        // interleave on the single shared merger thread.
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = Vec::new();
+        for (id, (circuit, path)) in circuits.iter().zip(paths).enumerate() {
             let runtime = circuit.runtime().clone();
             let cache = runtime.get_buffer_cache(0, ThreadType::Background);
             let slabs = runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
             let executor = runtime.tokio_merger_runtime().unwrap();
+            let barrier = barrier.clone();
             tasks.push(executor.spawn(scope_tokio_merger_locals(
                 runtime,
                 0,
@@ -3894,6 +3919,7 @@ mod runtime_pool_tests {
                 slabs,
                 async move {
                     for _ in 0..20 {
+                        barrier.wait().await;
                         assert_eq!(Runtime::worker_index(), 0);
                         assert_eq!(Runtime::num_workers(), 1);
                         assert_eq!(
@@ -3905,24 +3931,8 @@ mod runtime_pool_tests {
                     }
                 },
             )));
-            circuits.push(circuit);
         }
-        assert!(Arc::ptr_eq(
-            &circuits[0]
-                .runtime()
-                .get_buffer_cache(0, ThreadType::Foreground),
-            &circuits[1]
-                .runtime()
-                .get_buffer_cache(0, ThreadType::Foreground)
-        ));
-        assert!(Arc::ptr_eq(
-            &circuits[0]
-                .runtime()
-                .get_fbuf_slab_allocator(0, ThreadType::Foreground),
-            &circuits[1]
-                .runtime()
-                .get_fbuf_slab_allocator(0, ThreadType::Foreground)
-        ));
+
         futures::executor::block_on(async {
             for task in tasks {
                 task.await.unwrap();
@@ -3935,12 +3945,17 @@ mod runtime_pool_tests {
     #[test]
     fn merger_panic_cancels_every_circuit() {
         let pool = RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
-        let (mut circuit, _) = Runtime::init_circuit(
+        let (mut circuit1, _) = Runtime::init_circuit(
             CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
             |_| Ok(()),
         )
         .unwrap();
-        let runtime = circuit.runtime().clone();
+        let (mut circuit2, _) = Runtime::init_circuit(
+            CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
+            |_| Ok(()),
+        )
+        .unwrap();
+        let runtime = circuit1.runtime().clone();
         let executor = runtime.tokio_merger_runtime().unwrap();
         let cache = runtime.get_buffer_cache(0, ThreadType::Background);
         let slabs = runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
@@ -3948,7 +3963,15 @@ mod runtime_pool_tests {
             panic!("injected merger panic");
         }));
         assert!(futures::executor::block_on(task).unwrap_err().is_panic());
-        assert!(futures::executor::block_on(circuit.transaction_async()).is_err());
+        for circuit in [&mut circuit1, &mut circuit2] {
+            let result = futures::executor::block_on(circuit.transaction_async());
+            assert!(
+                matches!(result, Err(DbspError::Runtime(RuntimeError::WorkerPanic { .. }))),
+                "expected WorkerPanic, got {result:?}"
+            );
+        }
+        drop(circuit1);
+        drop(circuit2);
         pool.shutdown().unwrap();
     }
 
@@ -4005,14 +4028,21 @@ mod runtime_pool_tests {
                 .expect("backpressure should be active")
                 .split();
 
+            let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
             let cancel_handle = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
+                trigger_rx.recv().unwrap();
                 drop(circuit);
             });
 
             rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::join!(merger.backpressure_wait(), split_wait);
+                    // `join!` polls both backpressure waiters into `select!`
+                    // before the trigger yields and signals teardown.
+                    let trigger = async move {
+                        tokio::task::yield_now().await;
+                        trigger_tx.send(()).unwrap();
+                    };
+                    tokio::join!(merger.backpressure_wait(), split_wait, trigger);
                 })
                 .await
                 .expect("backpressure waiters hung after runtime cancellation");
@@ -4042,9 +4072,10 @@ mod runtime_pool_tests {
                 .expect("backpressure should be active")
                 .split();
 
+            let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
             let panic_runtime = runtime.clone();
             let panic_handle = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
+                trigger_rx.recv().unwrap();
                 let executor = panic_runtime.tokio_merger_runtime().unwrap();
                 let cache = panic_runtime.get_buffer_cache(0, ThreadType::Background);
                 let slabs = panic_runtime.get_fbuf_slab_allocator(0, ThreadType::Background);
@@ -4062,7 +4093,11 @@ mod runtime_pool_tests {
 
             rt.block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::join!(merger.backpressure_wait(), split_wait);
+                    let trigger = async move {
+                        tokio::task::yield_now().await;
+                        trigger_tx.send(()).unwrap();
+                    };
+                    tokio::join!(merger.backpressure_wait(), split_wait, trigger);
                 })
                 .await
                 .expect("backpressure waiters hung after merger panic");
