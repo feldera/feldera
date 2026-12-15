@@ -15516,7 +15516,7 @@
       },
       "ProcessConfig": {
         "type": "object",
-        "description": "How an input connector runs in a process of its own: the `process` field of its\nconfiguration.",
+        "description": "How a connector runs in a process of its own: the `process` field of its\nconfiguration.",
         "properties": {
           "address": {
             "type": "string",
@@ -15525,7 +15525,7 @@
           },
           "commit_interval": {
             "type": "string",
-            "description": "The time between two commits of the process.  A shorter interval loses less work\nat a crash; a longer one makes fewer requests to the store.  When unset, the\nprocess chooses.",
+            "description": "The time between two commits of the process.  A shorter interval loses less work\nat a crash; a longer one makes fewer requests to the store.  When unset, the\nprocess chooses.\nAn output connector cannot set it.",
             "nullable": true
           }
         }
