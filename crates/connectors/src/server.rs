@@ -4188,7 +4188,7 @@ pub mod test_http_helpers {
         assert!(read_file_output(output_path).is_empty());
     }
 }
-#[cfg(any(test, feature = "testing"))]
+#[cfg(all(feature = "with-kafka", any(test, feature = "testing")))]
 pub mod test_with_kafka {
     use std::{thread::sleep, time::Duration};
 
@@ -4221,7 +4221,6 @@ pub mod test_with_kafka {
     /// A pipeline between Kafka topics, with HTTP ingress and egress on the side: paused and
     /// started inputs, invalid input, many short-lived egress connections, and input forced
     /// into a paused pipeline.
-    #[cfg(feature = "with-kafka")]
     #[engine_test(services(Kafka))]
     pub fn kafka_server(engine: &dyn PipelineTestEngine) {
         actix_web::rt::System::new().block_on(async {
