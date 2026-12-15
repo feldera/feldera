@@ -371,7 +371,14 @@ impl OutputEndpoint for HttpOutputEndpoint {
     /// `count`, so that a client that has received the chunk is guaranteed
     /// to have received the output of every step below `count`.  Under
     /// backpressure the chunk waits for the client like a standard payload.
+    ///
+    /// After a shutdown the endpoint sends no such chunk.  A shutdown ends the
+    /// waits for the client, so a later payload can find the channel full and
+    /// be dropped, and the guarantee does not hold (issue #8218).
     fn steps_processed(&mut self, count: Step) {
+        if self.inner.shutdown.is_cancelled() {
+            return;
+        }
         if let Err(e) = self
             .inner
             .push_buffer(None, Some(count), self.inner.backpressure)
@@ -461,5 +468,33 @@ mod tests {
             "abandoning the wait must not report an error: the chunk stays queued"
         );
         pusher.join().unwrap();
+    }
+
+    /// The chunk that ends a step tells the client that it has all the output
+    /// of the step.  After a shutdown the endpoint can drop payloads, so it
+    /// must not send that chunk (issue #8218).
+    #[test]
+    fn a_shutdown_sends_no_end_of_step() {
+        let shutdown = CancellationToken::new();
+        let mut endpoint = HttpOutputEndpoint::new(
+            "test_endpoint",
+            HttpOutputFormat::Json,
+            false,
+            shutdown.clone(),
+            Arc::default(),
+        );
+        let mut receiver = HttpOutputEndpoint::connect(&endpoint);
+
+        endpoint.steps_processed(3);
+        let (chunk, _ack) = receiver.try_recv().expect("the step has no end chunk");
+        let chunk: serde_json::Value = serde_json::from_slice(&chunk.data).unwrap();
+        assert_eq!(chunk["processed_steps"], 3);
+
+        shutdown.cancel();
+        endpoint.steps_processed(4);
+        assert!(
+            receiver.try_recv().is_err(),
+            "the endpoint ended a step after the shutdown"
+        );
     }
 }

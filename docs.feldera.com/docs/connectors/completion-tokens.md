@@ -103,6 +103,8 @@ connector drops chunks when the client falls behind, step chunks included, so
 a client that waits this way should open the stream with `backpressure=true`.
 A stream reports only the steps that end after it was opened, so a token that
 completed before that is covered by the first chunk of the next step.
+When the pipeline stops, the connector sends no more of these chunks, so a
+stream can end without the chunk of its last step.
 
 In the Python SDK, `OutputHandler.wait_for_token(token)` blocks until a
 listener from `Pipeline.listen()` has buffered every change for the token.
