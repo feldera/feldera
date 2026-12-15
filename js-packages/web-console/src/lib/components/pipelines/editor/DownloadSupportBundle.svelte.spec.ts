@@ -13,6 +13,7 @@ type AddToBundleHistory = typeof import('#lib/services/supportBundleHistory.ts')
 const {
   addToBundleHistory,
   cancelHandoff,
+  downloadPipelineSupportBundle,
   openRemoteBundleTab,
   openStoredBundleTab,
   openUploadBundleTab,
@@ -25,6 +26,10 @@ const {
   return {
     addToBundleHistory: vi.fn<AddToBundleHistory>(),
     cancelHandoff,
+    downloadPipelineSupportBundle: vi.fn(() => ({
+      dataPromise: Promise.resolve({}),
+      cancel: vi.fn()
+    })),
     openRemoteBundleTab: vi.fn(),
     openStoredBundleTab: vi.fn(),
     openUploadBundleTab: vi.fn(() => ({ send: sendBundle, cancel: cancelHandoff })),
@@ -54,15 +59,11 @@ vi.mock('#lib/services/supportBundleHistory.ts', async (importOriginal) => {
   return { ...actual, addToBundleHistory }
 })
 vi.mock('#lib/compositions/usePipelineManager.svelte.ts', () => ({
-  usePipelineManager: () => ({
-    downloadPipelineSupportBundle: vi.fn(() => ({
-      dataPromise: Promise.resolve({}),
-      cancel: vi.fn()
-    }))
-  })
+  usePipelineManager: () => ({ downloadPipelineSupportBundle })
 }))
 
 // These imports come after the vi.mock calls above, so that the mocks are in place.
+import GlobalModal from '#lib/components/dialogs/GlobalModal.svelte'
 import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
 import { clearBundleHistory, listBundleHistory } from '#lib/services/supportBundleHistory.ts'
 import { fakeHandle } from '#lib/services/testSupportBundleHelpers.ts'
@@ -138,6 +139,42 @@ describe('DownloadSupportBundle.svelte', () => {
 
     expect(useGlobalDialog().dialog).not.toBe(null)
     await expect.poll(() => find(container, 'box-support-bundle-menu')).toBe(null)
+  })
+
+  it('restores the log setting when the user clears No user data', async () => {
+    const container = renderControls()
+    await openDropdown(container)
+    click(find(container, 'btn-download-support-bundle'))
+
+    const modal = await render(GlobalModal, { dialog: useGlobalDialog().dialog })
+    try {
+      const checkbox = modal.getByRole('checkbox', {
+        name: 'No user data',
+        exact: true
+      })
+      await expect.element(checkbox).not.toBeChecked()
+      const logs = modal.getByRole('checkbox', { name: 'Logs', exact: true })
+      await expect.element(logs).toBeChecked()
+      await checkbox.click()
+      await expect.element(logs).toBeDisabled()
+      await expect.element(logs).not.toBeChecked()
+      await checkbox.click()
+      await expect.element(logs).toBeEnabled()
+      await expect.element(logs).toBeChecked()
+      await logs.click()
+      await checkbox.click()
+      await checkbox.click()
+      await expect.element(logs).not.toBeChecked()
+      await checkbox.click()
+      await modal.getByRole('button', { name: 'Download', exact: true }).click()
+      expect(downloadPipelineSupportBundle).toHaveBeenCalledWith(
+        PIPELINE,
+        expect.objectContaining({ no_user_data: true, logs: false }),
+        expect.any(Function)
+      )
+    } finally {
+      await modal.unmount()
+    }
   })
 
   it('remembers a bundle picked here and links the viewer to it', async () => {

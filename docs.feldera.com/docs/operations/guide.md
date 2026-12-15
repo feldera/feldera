@@ -66,6 +66,24 @@ therefore in the bundle. Use [secret references](/connectors/secret-references)
 for credentials, and check a bundle before you share it.
 :::
 
+Use `fda support-bundle --no-user-data` when connector errors can quote data
+records (rows that the pipeline reads or writes). In the Python SDK, set
+`no_user_data=True`. In the REST API, set `no_user_data=true`. In the Web
+Console, select `No user data`. The option is off by default. It applies to the
+data that this download collects and the data that the manager collected
+earlier. A Feldera instance that predates the option ignores it and does not
+send the `feldera-no-user-data: true` header. `fda` and the Python SDK then stop
+with an error and do not save the bundle.
+
+| File | Effect of `no_user_data` |
+| --- | --- |
+| `stats.json` | The manager replaces the whole message of each parse error and each encode error with `Message removed because no_user_data is true.` It does the same for a transport error, a fatal error, or a health description that quotes a record. A transport error can also quote the record in its `record` field. The manager removes the `record` field from each error whose message it replaces. Other transport errors, fatal errors, and health descriptions keep their text. They can contain values that an external system reports, such as a database error. The timestamp, index, tag, and counts stay. |
+| `logs.txt` | The manager leaves out the log. |
+| `metadata.json` and `metadata.txt` | The `messages_replaced` field gives the number of messages that the manager replaced. The manifests include this field only when the bundle contains a processed `stats.json`. If the manager cannot process `stats.json`, it leaves out the file and reports the failure in the manifests. The manifests keep only the HTTP status of a failed step. |
+| `pipeline_events.json` | Left unchanged. SQL runtime errors in this file can still contain data records. |
+| `pipeline_config.json` | Left unchanged. SQL runtime errors in this file can still contain data records. |
+| All other files | Left unchanged. |
+
 The support bundle has the following content:
 
 1. **Pipeline Logs**: for warnings and errors from the [logs](/api/#operation/get_pipeline_logs) endpoint.

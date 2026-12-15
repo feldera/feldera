@@ -25,6 +25,7 @@ use actix_web::{
 };
 use async_stream::try_stream;
 use chrono::{DateTime, Utc};
+use feldera_types::constants::NO_USER_DATA_HEADER;
 use futures_util::{Stream, TryStreamExt};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -423,6 +424,14 @@ fn render_metadata_text(meta: &BundleMetadata<'_>) -> String {
             collection.directory
         );
 
+        if collection.summary.no_user_data {
+            out.push_str("no_user_data = true, logs.txt omitted");
+            if let Some(count) = collection.summary.messages_replaced {
+                let _ = write!(&mut out, ", messages_replaced = {count}");
+            }
+            out.push('\n');
+        }
+
         if !collection.summary.collected.is_empty() {
             out.push_str("\nSuccessfully Collected:\n");
             for entry in &collection.summary.collected {
@@ -471,7 +480,8 @@ fn render_metadata_text(meta: &BundleMetadata<'_>) -> String {
         (status = OK
             , description = "Support bundle containing diagnostic information"
             , content_type = "application/zip"
-            , body = Vec<u8>),
+            , body = Vec<u8>
+            , headers(("feldera-no-user-data" = bool, description = "Present with the value `true` when the bundle was made with `no_user_data`."))),
         (status = BAD_REQUEST
             , description = "A query parameter was invalid (e.g., `limit=0`)"
             , body = ErrorResponse),
@@ -534,17 +544,33 @@ pub(crate) async fn get_pipeline_support_bundle(
     )
     .inspect_err(|e| error!("Support bundle stopped after its response started: {e}"));
 
+    Ok(support_bundle_response(
+        &filename,
+        support_bundle_params.no_user_data,
+        body,
+    ))
+}
+
+fn support_bundle_response(
+    filename: &str,
+    no_user_data: bool,
+    body: impl Stream<Item = Result<Bytes, ManagerError>> + 'static,
+) -> HttpResponse {
     // The response starts before the collection, so the client and any proxy
     // in between see bytes while it runs. A failure after this point cuts the
     // response short instead of setting an error status.
-    Ok(HttpResponse::Ok()
+    let mut response = HttpResponse::Ok();
+    if no_user_data {
+        response.insert_header((NO_USER_DATA_HEADER, "true"));
+    }
+    response
         .content_type("application/zip")
         .insert_header((
             "Content-Disposition",
             format!("attachment; filename=\"{filename}\""),
         ))
         .insert_header(actix_http::ContentEncoding::Identity)
-        .streaming(body))
+        .streaming(body)
 }
 
 #[cfg(test)]
@@ -1002,6 +1028,152 @@ mod tests {
             .iter()
             .map(|c| c["directory"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn support_bundle_confirms_no_user_data_only_on_request() {
+        for no_user_data in [false, true] {
+            let response =
+                support_bundle_response("bundle.zip", no_user_data, futures_util::stream::empty());
+            let header = response.headers().get("feldera-no-user-data");
+            assert_eq!(
+                header.map(|value| value.as_bytes()),
+                no_user_data.then_some(b"true".as_slice())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_user_data_reports_each_collection_in_the_zip() {
+        let mut stored = SupportBundleData::test_data();
+        stored.stats = Ok(
+            br#"{"inputs":[{"parse_errors":[{"message":"Invalid bytes: [42]"}]}],"outputs":[]}"#
+                .to_vec(),
+        );
+        let mut fresh = SupportBundleData::test_data();
+        fresh.stats = Ok(br#"{"inputs":[],"outputs":[]}"#.to_vec());
+        fresh.time = stored.time + chrono::Duration::days(1);
+        let fresh_dir = timestamp_dir(&fresh.time);
+        let params = SupportBundleParameters {
+            no_user_data: true,
+            ..Default::default()
+        };
+        let bundle = zip_of(stream_results(vec![stored], Some(async { Ok(fresh) }), params).await);
+        let mut archive = read_zip(&bundle);
+        let metadata: serde_json::Value =
+            serde_json::from_reader(archive.by_name("metadata.json").unwrap()).unwrap();
+        let mut text = String::new();
+        archive
+            .by_name("metadata.txt")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        let collections = metadata["collections"].as_array().unwrap();
+        assert_eq!(collections.len(), 2);
+        let sections: Vec<_> = text.split("\n## Collection ").skip(1).collect();
+        assert_eq!(sections.len(), collections.len());
+        for (collection, section) in collections.iter().zip(sections) {
+            let dir = collection["directory"].as_str().unwrap();
+            let count = usize::from(dir != fresh_dir);
+            assert_eq!(collection["no_user_data"], true);
+            assert_eq!(collection["messages_replaced"], count);
+            assert!(
+                section
+                    .lines()
+                    .any(|line| line == format!("Directory: {dir}/"))
+            );
+            assert!(section.lines().any(|line| line
+                == format!("no_user_data = true, logs.txt omitted, messages_replaced = {count}")));
+            assert!(archive.by_name(&format!("{dir}/logs.txt")).is_err());
+            let mut stats = String::new();
+            archive
+                .by_name(&format!("{dir}/stats.json"))
+                .unwrap()
+                .read_to_string(&mut stats)
+                .unwrap();
+            assert!(!stats.contains("Invalid bytes:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn no_user_data_omits_the_count_when_stats_are_off() {
+        let params = SupportBundleParameters {
+            stats: false,
+            no_user_data: true,
+            ..Default::default()
+        };
+        let bundle = SupportBundleZip::create(
+            &fake_pipeline("p"),
+            vec![SupportBundleData::test_data()],
+            &params,
+        )
+        .await
+        .unwrap();
+        let mut archive = read_zip(&bundle);
+        let meta: serde_json::Value =
+            serde_json::from_reader(archive.by_name("metadata.json").unwrap()).unwrap();
+        assert!(meta["collections"][0].get("messages_replaced").is_none());
+        let mut text = String::new();
+        archive
+            .by_name("metadata.txt")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line == "no_user_data = true, logs.txt omitted")
+        );
+        assert!(!text.contains("messages_replaced"));
+    }
+
+    #[tokio::test]
+    async fn no_user_data_limits_failure_reasons_in_both_manifests() {
+        let missing = "Missing from data source (field was added in newer version)";
+        let mut data = SupportBundleData::test_data();
+        data.stats = Err("HTTP 503 Service Unavailable: private-row-8267".into());
+        data.metrics = Err("unsupported Content-Encoding \"private-row-8267\"".into());
+        data.heap_profile = Err(missing.into());
+        let params = SupportBundleParameters {
+            no_user_data: true,
+            ..Default::default()
+        };
+        let bundle = SupportBundleZip::create(&fake_pipeline("p"), vec![data], &params)
+            .await
+            .unwrap();
+        let mut archive = read_zip(&bundle);
+        let meta: serde_json::Value =
+            serde_json::from_reader(archive.by_name("metadata.json").unwrap()).unwrap();
+        let summary = &meta["collections"][0];
+        let mut text = String::new();
+        archive
+            .by_name("metadata.txt")
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(!meta.to_string().contains("private-row-8267"));
+        assert!(!text.contains("private-row-8267"));
+        assert!(summary.get("messages_replaced").is_none());
+        assert!(!text.contains("messages_replaced"));
+        for (file, reason) in [
+            ("stats.json", "HTTP 503"),
+            (
+                "metrics.txt",
+                "Reason removed because no_user_data is true.",
+            ),
+            ("heap_profile.pb.gz", missing),
+        ] {
+            assert!(
+                summary["failed"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|failure| failure["file"] == file && failure["reason"] == reason)
+            );
+            assert!(
+                text.lines()
+                    .any(|line| line.trim() == format!("✗ {file}: {reason}"))
+            );
+        }
     }
 
     /// `limit` counts the new collection, which comes first.

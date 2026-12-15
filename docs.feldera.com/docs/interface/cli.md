@@ -344,6 +344,24 @@ Download the support bundle for `p1`:
 fda support-bundle p1
 ```
 
+Add `--no-user-data` when connector errors can quote data records (rows that
+the pipeline reads or writes). In `stats.json`, the manager replaces the
+whole message of each parse error and each encode error with
+`Message removed because no_user_data is true.` It does the same for a transport
+error, a fatal error, or a health description that quotes a record. It removes
+the `record` field from each error whose message it replaces. Other transport
+errors, fatal errors, and health descriptions keep their text. They can contain
+values that an external system reports, such as a database error.
+
+The manager leaves out `logs.txt`. The manifests keep only the HTTP status of a
+failed step. The option applies to the data that this download collects and the
+data that the manager collected earlier. Other files can still contain records.
+For example, SQL runtime errors in `pipeline_events.json` and
+`pipeline_config.json` can contain records.
+
+An older Feldera instance ignores the option. `fda` and the Python SDK then
+stop with an error and do not save the bundle.
+
 Shutdown and delete the pipeline `p1`:
 
 ```bash

@@ -2560,6 +2560,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
             no_stats,
             no_pipeline_config,
             no_source_code,
+            no_user_data,
             no_system_config,
             no_dataflow_graph,
             no_pipeline_events,
@@ -2594,6 +2595,9 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
             if no_source_code {
                 request = request.source_code(false);
             }
+            if no_user_data {
+                request = request.no_user_data(true);
+            }
             if no_system_config {
                 request = request.system_config(false);
             }
@@ -2613,6 +2617,18 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                     1,
                 ))
                 .unwrap();
+            if no_user_data
+                && response
+                    .headers()
+                    .get(feldera_types::constants::NO_USER_DATA_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    != Some("true")
+            {
+                eprintln!(
+                    "This Feldera instance does not support `--no-user-data`. fda did not save the bundle, because it can contain user data. Upgrade the instance, or download the bundle without `--no-user-data`."
+                );
+                std::process::exit(1);
+            }
             let mut byte_stream = response.into_inner();
             let mut buffer = Vec::new();
             while let Some(chunk) = byte_stream.next().await {

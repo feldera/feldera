@@ -31,6 +31,28 @@ Source edition can be found on github.
   that compares these columns with `datetime64[ns]` values needs the unit
   `us`.
 
+- Connectors: a parse error in the connector status now has a `record` field
+  with the input record that the error quotes.  `message` still contains the
+  same text.  The quoted record is now at most 4096 bytes long in the
+  status, in the log, and in the error response of HTTP ingress; before, most
+  formats quoted the whole record.  When a message is too long for the status,
+  the pipeline now shortens the text around the record and keeps the record
+  whole.
+
+- Use the new support bundle option `no_user_data` (`fda support-bundle --no-user-data`)
+  when connector errors can quote data records (rows that the pipeline reads or
+  writes). In `stats.json`, it replaces the whole message of each parse error
+  and each encode error with `Message removed because no_user_data is true.`
+  It does the same for a transport error, a fatal error, or a health description
+  that quotes a record. It removes the `record` field from each error whose
+  message it replaces. Other transport errors, fatal errors, and health
+  descriptions keep their text. They can contain values that an external system
+  reports, such as a database error. The option leaves out the log. The manifests
+  keep only the HTTP status of a failed step. The option applies to the data
+  that this download collects and the data that the manager collected earlier.
+  An older Feldera instance ignores the option. `fda` and the Python SDK then
+  stop with an error and do not save the bundle.
+
 ## v0.398.0
 
 - Behavior change (output connectors): when a pipeline with the
@@ -79,14 +101,6 @@ Source edition can be found on github.
   ([#8244](https://github.com/feldera/feldera/issues/8244)).  A host name in
   `FELDERA_AUTH_ISSUER` that does not resolve looks like a provider that does
   not answer, so the server now stops after about 20 seconds, not at once.
-
-- Connectors: a parse error in the connector status now has a `record` field
-  with the input record that the error quotes.  `message` still contains the
-  same text.  The quoted record is now at most 4096 bytes long in the
-  status, in the log, and in the error response of HTTP ingress; before, most
-  formats quoted the whole record.  When a message is too long for the status,
-  the pipeline now shortens the text around the record and keeps the record
-  whole.
 
 ## v0.397.0
 

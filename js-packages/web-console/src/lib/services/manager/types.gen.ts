@@ -10033,6 +10033,27 @@ export type GetPipelineSupportBundleData = {
      */
     source_code?: boolean
     /**
+     * Set this option to true to remove data records (rows that the pipeline
+     * reads or writes) from connector errors in `stats.json`. The manager
+     * replaces the whole message of each parse error and each encode error
+     * with `Message removed because no_user_data is true.` It does the same
+     * for a transport error, a fatal error, or a health description that
+     * quotes a record. It removes the `record` field from each error whose
+     * message it replaces. Other transport errors, fatal errors, and health
+     * descriptions keep their text. They can contain values that an external
+     * system reports, such as a database error.
+     *
+     * The manager leaves out `logs.txt`. The manifests keep only the HTTP
+     * status of a failed step. Other files can still contain records. The
+     * option applies to the data that this download collects and the data that
+     * the manager collected earlier. The default is false.
+     *
+     * The manager sends the header `feldera-no-user-data: true` when it
+     * applies the option. An older Feldera instance ignores the option. `fda`
+     * and the Python SDK then stop with an error and do not save the bundle.
+     */
+    no_user_data?: boolean
+    /**
      * Whether to collect system configuration data (default: true)
      */
     system_config?: boolean

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::catalog::StagedBuffers;
 use anyhow::Result as AnyResult;
 use erased_serde::Serialize as ErasedSerialize;
+use feldera_types::adapter_stats::{INVALID_BYTES_MARKER, INVALID_FRAGMENT_MARKER};
 use feldera_types::config::ConnectorConfig;
 use feldera_types::program_schema::Relation;
 use feldera_types::serde_with_context::FieldParseError;
@@ -1072,12 +1073,16 @@ impl ParseErrorInner {
         let mut after = String::new();
         let record = self.record();
         if self.invalid_bytes.is_some() {
-            before.push_str("\nInvalid bytes: ");
+            before.push('\n');
+            before.push_str(INVALID_BYTES_MARKER);
+            before.push(' ');
             if record.is_none() {
                 before.push_str("[]");
             }
         } else if self.invalid_text.is_some() {
-            before.push_str("\nInvalid fragment: '");
+            before.push('\n');
+            before.push_str(INVALID_FRAGMENT_MARKER);
+            before.push_str(" '");
             after.push('\'');
         }
         if let Some(suggestion) = &self.suggestion {

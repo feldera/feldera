@@ -19,6 +19,7 @@ from feldera.rest.config import ApiKey, Config  # noqa: F401 — re-exported
 from feldera.rest.errors import (
     TableReloadNotAllowedError,
     FelderaAPIError,
+    FelderaError,
     FelderaTimeoutError,
 )
 from feldera.rest.feldera_config import FelderaConfig
@@ -2510,6 +2511,17 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             stream=True,
             idempotent=retry,
         )
+
+        no_user_data = (params or {}).get("no_user_data")
+        if (no_user_data is True or no_user_data == "true") and resp.headers.get(
+            "feldera-no-user-data"
+        ) != "true":
+            resp.close()
+            raise FelderaError(
+                "The Feldera instance does not support `no_user_data`. "
+                "The SDK did not return the bundle, because it can contain user data. "
+                "Upgrade the instance, or get the bundle without `no_user_data`."
+            )
 
         buffer = bytearray()
         for chunk in resp.iter_content(chunk_size=1024):
