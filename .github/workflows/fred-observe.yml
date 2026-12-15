@@ -6,7 +6,8 @@ name: fred-observe
 # the triage job tells real test failures from queue rebuilds by looking at
 # the jobs instead.
 on:
-  workflow_run:
+  # the triage job below gates on a same-repo PR by an org member before any PR code runs
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["Merge Queue Tasks"]
     types: [completed]
 
