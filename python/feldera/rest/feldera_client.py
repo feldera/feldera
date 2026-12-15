@@ -1671,6 +1671,11 @@ Reason: The pipeline is in a STOPPED state due to the following error:
                 data: Mapping[str, Any] = data
                 _validate_no_none_keys_in_map(data.get("insert", {}))
                 _validate_no_none_keys_in_map(data.get("delete", {}))
+        elif update_format == "debezium":
+            for datum in data if array else [data]:
+                payload = datum.get("payload", {})
+                _validate_no_none_keys_in_map(payload.get("before") or {})
+                _validate_no_none_keys_in_map(payload.get("after") or {})
         else:
             _validate_no_none_keys_in_map(data)
 

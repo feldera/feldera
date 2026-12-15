@@ -41,3 +41,12 @@ def test_input_json_accepts_debezium(client: FelderaClient):
     data = {"payload": {"op": "c", "after": {"id": 1}}}
     pipeline.input_json("t", data, update_format="debezium", wait=False)
     assert client.http.post.call_args.kwargs["params"]["update_format"] == "debezium"
+
+
+def test_debezium_rejects_none_map_key(client: FelderaClient):
+    data = {"payload": {"op": "c", "before": None, "after": {"m": {None: 1}}}}
+    with pytest.raises(ValueError, match="NULL"):
+        client.push_to_pipeline(
+            "p", "t", "json", data, wait=False, update_format="debezium"
+        )
+    client.http.post.assert_not_called()
