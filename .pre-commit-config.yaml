@@ -39,6 +39,12 @@ repos:
         language: system
         files: '^js-packages/.*\.(ts|tsx|js|jsx|svelte|css|json|html)$'
         pass_filenames: false
+  # GitHub Actions security lint; online audits run when GITHUB_TOKEN is set
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8 # v1.33.1
+    hooks:
+      - id: zizmor
+        args: ["--min-severity", "high"]
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:
