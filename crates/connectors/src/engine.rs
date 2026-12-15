@@ -20,7 +20,7 @@ use crossbeam::sync::{Parker, Unparker};
 use feldera_adapterlib::bootstrap::{BootstrapInfo, ConcurrentRestoreOutcome};
 use feldera_adapterlib::catalog::{CircuitCatalog, SerBatchReader};
 use feldera_adapterlib::errors::journal::StepError;
-use feldera_adapterlib::transport::{OutputBatchType, Step};
+use feldera_adapterlib::transport::{OutputBatchType, OutputEndpointCallbacks, Step};
 use feldera_ir::LirCircuit;
 use feldera_mtls::PipelinePeerTls;
 use feldera_storage::fbuf::slab::FBufSlabsStats;
@@ -30,7 +30,9 @@ use feldera_types::checkpoint::{
     RemoteMultihostCheckpoint,
 };
 use feldera_types::circuit::Layout;
-use feldera_types::config::{DevTweaks, PipelineConfig, PipelineIdentity, SyncConfig};
+use feldera_types::config::{
+    ConnectorConfig, DevTweaks, PipelineConfig, PipelineIdentity, SyncConfig,
+};
 use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::transaction::CommitProgressSummary;
 use tokio_util::sync::CancellationToken;
@@ -714,6 +716,11 @@ pub trait EngineRuntime: Send + Sync {
     /// By default the engine supplies no source, and the controller queues the output of each
     /// step for the connector, from the handles of the connector's stream.
     ///
+    /// A connector that sets [`ConnectorConfig::process`] runs in a process of its own, which
+    /// the engine's source drives: the controller makes no transport for it, does not resolve
+    /// its secret references, and encodes nothing, so each batch of the source carries no
+    /// data. The controller refuses such a connector if the engine supplies no source.
+    ///
     /// An error, such as a failure to record the connector, makes the controller refuse the
     /// connector.
     fn output_source(
@@ -738,6 +745,17 @@ pub struct OutputConnector<'a> {
     /// Wakes the connector's thread. The engine calls it when a source that told the thread
     /// to wait has something for it.
     pub wake: Unparker,
+
+    /// The connector's configuration, with its secret references unresolved.
+    pub config: &'a ConnectorConfig,
+
+    /// Reports the connector's errors and health from any thread, as the transport of a
+    /// connector in the pipeline does.
+    ///
+    /// The controller adds the connector's endpoint only after
+    /// [`EngineRuntime::output_source`] returns, so what the engine reports before the first
+    /// call to [`OutputSource::next`] is lost.
+    pub callbacks: Arc<dyn OutputEndpointCallbacks>,
 }
 
 /// One batch that the thread of an output connector sends, and the progress that the connector

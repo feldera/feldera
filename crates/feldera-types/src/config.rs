@@ -3957,7 +3957,7 @@ where
     }
 }
 
-/// How an input connector runs in a process of its own: the `process` field of its
+/// How a connector runs in a process of its own: the `process` field of its
 /// configuration.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ProcessConfig {
@@ -3970,6 +3970,7 @@ pub struct ProcessConfig {
     /// The time between two commits of the process.  A shorter interval loses less work
     /// at a crash; a longer one makes fewer requests to the store.  When unset, the
     /// process chooses.
+    /// An output connector cannot set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>)]
     pub commit_interval: Option<ConfigDuration>,
@@ -4192,9 +4193,11 @@ pub struct ConnectorConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub distributed: bool,
 
-    /// Runs the input connector in a process of its own, which reads the source, parses it
-    /// in the connector's `format`, and commits the rows as batch files that the pipeline
-    /// takes.  When unset, the default, the connector runs in the pipeline.
+    /// Runs the connector in a process of its own.  The process of an input connector reads
+    /// the source, parses it in the connector's `format`, and commits the rows as batch files
+    /// that the pipeline takes.  The process of an output connector reads the changes of each
+    /// transaction from the pipeline's storage, encodes them in the connector's `format`, and
+    /// sends them.  When unset, the default, the connector runs in the pipeline.
     ///
     /// A pipeline refuses a connector that sets it unless its engine runs such connectors.
     #[serde(default, skip_serializing_if = "Option::is_none")]

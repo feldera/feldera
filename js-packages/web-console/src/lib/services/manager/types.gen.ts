@@ -5659,7 +5659,7 @@ export type PreprocessorConfig = {
 }
 
 /**
- * How an input connector runs in a process of its own: the `process` field of its
+ * How a connector runs in a process of its own: the `process` field of its
  * configuration.
  */
 export type ProcessConfig = {
@@ -5673,6 +5673,7 @@ export type ProcessConfig = {
    * The time between two commits of the process.  A shorter interval loses less work
    * at a crash; a longer one makes fewer requests to the store.  When unset, the
    * process chooses.
+   * An output connector cannot set it.
    */
   commit_interval?: string | null
 }

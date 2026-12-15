@@ -19536,6 +19536,107 @@ pub fn a_pipeline_refuses_an_input_connector_in_a_process(engine: &dyn PipelineT
     );
 }
 
+/// The configuration of an output connector of the view `test_output1` that runs in a
+/// process of its own, with the extra fields in `extra`. Its topic is a secret that no
+/// directory holds, so a pipeline that resolved the connector's secrets would fail on it.
+fn process_output_config(extra: serde_json::Value) -> serde_json::Value {
+    let mut config = json!({
+        "stream": "test_output1",
+        "transport": {"name": "kafka_output", "config": {
+            "topic": "${secret:kubernetes:absent/topic}",
+            "bootstrap.servers": "127.0.0.1:1"
+        }},
+        "format": {"name": "json"},
+        "process": {"address": "http://127.0.0.1:1"}
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    config
+}
+
+/// A pipeline on an engine that runs no output connector in a process of its own refuses to
+/// start with one, and the refusal comes before the connector's secrets are read.
+#[engine_test(requires(RefusesProcessOutput))]
+pub fn a_pipeline_refuses_an_output_connector_in_a_process(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "outputs": {"orders": process_output_config(json!({}))},
+    }))
+    .unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let Err(error) = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    ) else {
+        panic!("the pipeline started with an output connector in a process");
+    };
+    assert_eq!(
+        error.to_string(),
+        "invalid controller configuration: invalid transport configuration for endpoint \
+         'orders': 'process' is set, but this \
+         pipeline runs no output connector in a process of its own"
+    );
+}
+
+/// An output connector that runs in a process of its own cannot set what the pipeline does
+/// between the circuit and the transport, nor a commit interval, whatever the engine.
+#[engine_test]
+pub fn an_output_connector_in_a_process_refuses_what_runs_in_the_pipeline(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "outputs": {}})).unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let controller = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    let cases = [
+        (json!({"distributed": true}), "'distributed'"),
+        (json!({"index": "i"}), "'index'"),
+        (json!({"send_snapshot": true}), "'send_snapshot'"),
+        (
+            json!({"enable_output_buffer": true}),
+            "'enable_output_buffer'",
+        ),
+        (
+            json!({"postprocessor": [{"name": "p", "config": {}}]}),
+            "'postprocessor'",
+        ),
+        (
+            json!({"process": {"commit_interval": "1s"}}),
+            "'commit_interval' in 'process'",
+        ),
+    ];
+    for (extra, refused) in cases {
+        let endpoint_config: OutputEndpointConfig =
+            serde_json::from_value(process_output_config(extra)).unwrap();
+        let error = controller
+            .inner
+            .connect_output("orders", &endpoint_config, None)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid controller configuration: invalid transport configuration for \
+                 endpoint 'orders': an output connector \
+                 that sets 'process' cannot set {refused}"
+            )
+        );
+    }
+    controller.stop().unwrap();
+}
+
 /// An input connector that runs in a process of its own cannot set `soft_delete`,
 /// `distributed`, or a preprocessor, and its queue limits are checked, whatever the engine.
 #[engine_test]

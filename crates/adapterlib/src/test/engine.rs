@@ -70,11 +70,14 @@ pub enum Capability {
     /// The controller refuses an input connector that sets `process`, because the engine runs
     /// no input connector in a process of its own.
     RefusesProcessInput,
+    /// The controller refuses an output connector that sets `process`, because the engine
+    /// runs no output connector in a process of its own.
+    RefusesProcessOutput,
 }
 
 impl Capability {
     /// Every capability, in the order of declaration.
-    pub const ALL: [Capability; 20] = [
+    pub const ALL: [Capability; 21] = [
         Capability::Storage,
         Capability::Checkpoints,
         Capability::SuspendResume,
@@ -95,6 +98,7 @@ impl Capability {
         Capability::ChunkedCommit,
         Capability::DurableCommits,
         Capability::RefusesProcessInput,
+        Capability::RefusesProcessOutput,
     ];
 }
 
