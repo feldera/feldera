@@ -34,6 +34,17 @@ Source edition can be found on github.
   - The error now includes the cause that librdkafka reports, for example
     `SSL handshake failed`. Before, it said only `BrokerTransportFailure`.
 
+- Output connectors: a pipeline that stops while a checkpoint waits for an
+  output connector no longer completes that checkpoint if the stop cuts the
+  output short. Before, an output connector that gave up a write because of
+  the stop, for example after a fatal error, still counted the write as
+  done. The pipeline then completed the checkpoint, and did not send that
+  output again after the restart
+  ([#8218](https://github.com/feldera/feldera/issues/8218)). Now the
+  pipeline does not complete the checkpoint, so it starts again from the last
+  completed checkpoint, if there is one, and produces the output since then
+  again.
+
 - Connectors: the Pub/Sub input connector authenticates with `credentials`
   when they are set.  Before, it always used Application Default Credentials
   (ADC) instead, so it failed to start where ADC were not configured, and

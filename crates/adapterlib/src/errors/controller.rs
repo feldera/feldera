@@ -861,7 +861,7 @@ pub enum ControllerError {
     /// Panic inside the DBSP controller.
     ControllerPanic,
 
-    /// Controller terminated before command could be executed.
+    /// Controller terminated before the command completed.
     ControllerExit,
 
     /// Storage error.
@@ -1279,7 +1279,10 @@ impl Display for ControllerError {
                 write!(f, "Panic inside the DBSP controller")
             }
             Self::ControllerExit => {
-                write!(f, "Controller exited before command could be executed")
+                write!(
+                    f,
+                    "The pipeline stopped before the command completed. Start the pipeline and send the command again."
+                )
             }
             Self::EnterpriseFeature(feature) => {
                 write!(
