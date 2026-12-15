@@ -141,8 +141,8 @@ does not stall other circuits on the same worker.
 
 ### Registration
 
-1. The caller calls `Runtime::init_circuit` with a `CircuitConfig` that contains
-   the pool.
+1. The caller calls `pool.init_circuit(config, constructor)` with a single-worker
+   `CircuitConfig`.
 2. The pool makes sure that the configuration is valid. It rejects an
    unsupported configuration (refer to [Limits](#limits-of-the-first-version)).
 3. The pool selects the physical worker with the fewest circuits. It breaks ties
@@ -151,28 +151,25 @@ does not stall other circuits on the same worker.
    the selected physical worker.
 5. The pool sends a `Create` message to the worker. The worker builds the
    circuit graph on its own thread with the local Tokio runtime of the worker.
-6. The caller gets a `DBSPHandle` and the input handles.
+6. The caller gets an `AsyncDBSPHandle` and the input handles.
 
 ### Commands and transactions
 
-Synchronous callers use `Runtime::init_circuit(...)` to get a `DBSPHandle`
-backed by bounded command and status channels. Asynchronous callers use
-`Runtime::init_circuit_async(...)` to get an `AsyncDBSPHandle`, where each
-command carries a per-command oneshot reply channel. In both cases, the handle
-sends a command to the circuit and wakes the worker. The worker puts the circuit
-at the back of its ready queue. When the circuit gets to the front, the worker
-runs one turn.
+Pooled circuits are controlled through `AsyncDBSPHandle`, where each command
+carries a per-command oneshot reply channel. The handle sends the command to
+the circuit and wakes the worker. The worker puts the circuit at the back of
+its ready queue. When the circuit gets to the front, the worker runs one turn.
 
 In one turn, the worker runs one full step or one administrative command. For
 `Transaction`, the first turn starts the transaction, starts the commit, and
 runs the first step. If the transaction requires more steps, the worker puts
 the circuit at the back of the ready queue again. When the command finishes,
-the worker sends the reply on the command's reply channel.
+the worker sends the reply on the command's oneshot reply channel.
 
 Use `AsyncDBSPHandle` methods such as `transaction().await` and
-`retrieve_profile().await` to wait without a blocked thread, or `DBSPHandle`
-for synchronous calls. Use `accumulate_output()` to read the full delta of a
-transaction. One transaction can contain more than one step.
+`retrieve_profile().await` to wait without a blocked thread. Use
+`accumulate_output()` to read the full delta of a transaction. One transaction
+can contain more than one step.
 
 If the caller drops an `AsyncDBSPHandle` command future, the submitted work
 continues. When it finishes, the worker discards the reply on the closed
@@ -186,7 +183,7 @@ administrative commands, or background merger work.
 
 ### Removal
 
-1. The caller drops the `DBSPHandle` or calls `kill()`.
+1. The caller drops the `AsyncDBSPHandle` or calls `kill()`.
 2. The handle stops the circuit. Stopping the circuit raises its child kill
    signal, cancels its merger tasks, and wakes its auxiliary threads. Then the
    handle sends a `Remove` message to the worker.
@@ -251,7 +248,7 @@ The pool does not try to recover from a panic. Make a new pool after a panic.
 ## API and configuration
 
 ```rust
-use dbsp::{PoolConfig, Runtime, RuntimePool};
+use dbsp::{PoolConfig, RuntimePool};
 use dbsp::circuit::CircuitConfig;
 
 let pool = RuntimePool::start(
@@ -259,8 +256,8 @@ let pool = RuntimePool::start(
         .with_merger_threads(4)
         .with_cache_mib(256),
 )?;
-let config = CircuitConfig::with_workers(1).with_runtime_pool(pool.clone());
-let (mut query, input) = Runtime::init_circuit_async(config, |circuit| {
+let config = CircuitConfig::with_workers(1);
+let (mut query, input) = pool.init_circuit(config, |circuit| {
     let (stream, input) = circuit.add_input_zset::<u64>();
     stream.distinct().accumulate_output();
     Ok(input)

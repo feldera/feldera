@@ -1,11 +1,11 @@
 //! Pinned single-worker circuits sharing foreground and merger threads.
 
 use super::CircuitConfig;
-use super::async_dbsp_handle::{AsyncCommand, AsyncDBSPHandle};
-use super::dbsp_handle::{Command, Mode, Response};
+use super::async_dbsp_handle::{AsyncDBSPHandle, PoolCommand, PoolRequest, PoolResponse};
+use super::dbsp_handle::Mode;
 use super::runtime::{RuntimeHandle, WorkerPanicInfo};
 use crate::profile::{Profiler, RuntimeIdle};
-use crate::{DBSPHandle, Error, RootCircuit, Runtime, RuntimeError};
+use crate::{Error, RootCircuit, Runtime, RuntimeError};
 use crossbeam::channel::{Receiver, Select, Sender, bounded, unbounded};
 use feldera_buffer_cache::ThreadType;
 use feldera_types::config::dev_tweaks::{BufferCacheAllocationStrategy, BufferCacheStrategy};
@@ -217,7 +217,7 @@ impl std::fmt::Debug for RuntimePool {
 }
 
 impl RuntimePool {
-    /// Start the pool. Circuits attach through `CircuitConfig::with_runtime_pool`.
+    /// Start the pool. Attach single-worker circuits via [`Self::init_circuit`].
     pub fn start(config: PoolConfig) -> Result<Self, Error> {
         if config.threads == 0
             || config.merger_threads == 0
@@ -332,52 +332,18 @@ impl RuntimePool {
         self.0.runtime.panic_receiver()
     }
 
-    pub(super) fn init<F, T>(
+    /// Initialize a single-worker circuit hosted on this pool, returning an
+    /// [`AsyncDBSPHandle`] and the constructor's output handles.
+    pub fn init_circuit<F, T>(
         &self,
-        config: CircuitConfig,
-        constructor: F,
-    ) -> Result<(DBSPHandle, T), Error>
-    where
-        F: FnOnce(&mut RootCircuit) -> Result<T, anyhow::Error> + Clone + Send + 'static,
-        T: Send + 'static,
-    {
-        let (commands, receiver) = bounded(1);
-        let (status, responses) = bounded(1);
-        let channel = EntryChannel::Sync {
-            commands: receiver,
-            status,
-        };
-        let (handle, io, fingerprint) = self.init_entry(config, channel, constructor)?;
-        let dbsp = DBSPHandle::new(None, handle, vec![commands], vec![responses], fingerprint)?;
-        Ok((dbsp, io))
-    }
-
-    pub(super) fn init_async<F, T>(
-        &self,
-        config: CircuitConfig,
+        config: impl Into<CircuitConfig>,
         constructor: F,
     ) -> Result<(AsyncDBSPHandle, T), Error>
     where
         F: FnOnce(&mut RootCircuit) -> Result<T, anyhow::Error> + Clone + Send + 'static,
         T: Send + 'static,
     {
-        let (commands, receiver) = unbounded();
-        let channel = EntryChannel::Async { commands: receiver };
-        let (handle, io, fingerprint) = self.init_entry(config, channel, constructor)?;
-        let dbsp = AsyncDBSPHandle::new(handle, vec![commands], fingerprint);
-        Ok((dbsp, io))
-    }
-
-    fn init_entry<F, T>(
-        &self,
-        config: CircuitConfig,
-        channel: EntryChannel,
-        constructor: F,
-    ) -> Result<(RuntimeHandle, T, u64), Error>
-    where
-        F: FnOnce(&mut RootCircuit) -> Result<T, anyhow::Error> + Clone + Send + 'static,
-        T: Send + 'static,
-    {
+        let config = config.into();
         validate(&config)?;
         if Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.0.runtime)) {
             return Err(unsupported(
@@ -407,6 +373,7 @@ impl RuntimePool {
         };
         let runtime = Runtime::for_pool(config, self.0.runtime.clone(), worker)?;
         let id = self.0.next_id.fetch_add(1, Ordering::Relaxed);
+        let (commands, receiver) = unbounded();
         let (initialized, init_rx) = bounded(1);
         let execution_nanos = Arc::new(AtomicU64::new(0));
         let entry_execution_nanos = execution_nanos.clone();
@@ -438,8 +405,8 @@ impl RuntimePool {
                         runtime: context.clone(),
                         circuit: Some(circuit),
                         profiler,
-                        channel,
-                        transaction: ActiveTransaction::None,
+                        commands: receiver,
+                        transaction: None,
                         queued: None,
                         stepped: false,
                         record_execution: false,
@@ -509,7 +476,8 @@ impl RuntimePool {
             }
         };
         let handle = RuntimeHandle::pooled(runtime, registration);
-        Ok((handle, io, fingerprint))
+        let dbsp = AsyncDBSPHandle::new(handle, commands, fingerprint);
+        Ok((dbsp, io))
     }
 }
 
@@ -610,64 +578,13 @@ impl Drop for LoadLease {
     }
 }
 
-enum EntryChannel {
-    Sync {
-        commands: Receiver<Command>,
-        status: Sender<Result<Response, Error>>,
-    },
-    Async {
-        commands: Receiver<AsyncCommand>,
-    },
-}
-
-enum ActiveTransaction {
-    None,
-    Sync,
-    Async(oneshot::Sender<Result<Response, Error>>),
-}
-
-impl EntryChannel {
-    fn try_recv(&self) -> Option<(Command, Option<oneshot::Sender<Result<Response, Error>>>)> {
-        match self {
-            Self::Sync { commands, .. } => commands.try_recv().ok().map(|cmd| (cmd, None)),
-            Self::Async { commands } => commands
-                .try_recv()
-                .ok()
-                .map(|(cmd, reply)| (cmd, Some(reply))),
-        }
-    }
-
-    fn send(
-        &self,
-        reply: Option<oneshot::Sender<Result<Response, Error>>>,
-        result: Result<Response, Error>,
-    ) {
-        match (self, reply) {
-            (Self::Sync { status, .. }, None) => {
-                let _ = status.send(result);
-            }
-            (Self::Async { .. }, Some(reply)) => {
-                let _ = reply.send(result);
-            }
-            _ => unreachable!("mismatched EntryChannel and reply sender"),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Sync { commands, .. } => commands.is_empty(),
-            Self::Async { commands } => commands.is_empty(),
-        }
-    }
-}
-
 struct Entry {
     _load: LoadLease,
     runtime: Runtime,
     circuit: Option<super::CircuitHandle>,
     profiler: Profiler,
-    channel: EntryChannel,
-    transaction: ActiveTransaction,
+    commands: Receiver<PoolRequest>,
+    transaction: Option<oneshot::Sender<Result<PoolResponse, Error>>>,
     queued: Option<Instant>,
     stepped: bool,
     record_execution: bool,
@@ -704,7 +621,7 @@ enum TurnResult {
 
 impl Entry {
     fn next_turn(&self) -> TurnResult {
-        if self.channel.is_empty() {
+        if self.commands.is_empty() {
             TurnResult::Idle
         } else {
             TurnResult::Continue
@@ -715,43 +632,32 @@ impl Entry {
         self.stepped = false;
         self.record_execution = false;
         let circuit = self.circuit.as_mut().unwrap();
-        if !matches!(self.transaction, ActiveTransaction::None) {
+        if self.transaction.is_some() {
             self.record_execution = true;
             match circuit.step() {
                 Ok(()) => {
                     self.stepped = true;
                     if self.runtime.kill_requested() {
-                        self.transaction = ActiveTransaction::None;
+                        self.transaction = None;
                         return TurnResult::Remove;
                     }
                     if !circuit.is_commit_complete() {
                         return TurnResult::Continue;
                     }
-                    let reply = match std::mem::replace(&mut self.transaction, ActiveTransaction::None) {
-                        ActiveTransaction::Sync => None,
-                        ActiveTransaction::Async(reply) => Some(reply),
-                        ActiveTransaction::None => unreachable!(),
-                    };
-                    self.channel.send(reply, Ok(Response::Unit));
+                    let _ = self.transaction.take().unwrap().send(Ok(PoolResponse::Unit));
                     return self.next_turn();
                 }
                 Err(error) => {
-                    let reply = match std::mem::replace(&mut self.transaction, ActiveTransaction::None) {
-                        ActiveTransaction::Sync => None,
-                        ActiveTransaction::Async(reply) => Some(reply),
-                        ActiveTransaction::None => unreachable!(),
-                    };
-                    self.channel.send(reply, Err(error));
+                    let _ = self.transaction.take().unwrap().send(Err(error));
                     return TurnResult::Remove;
                 }
             }
         }
-        let Some((command, reply)) = self.channel.try_recv() else {
+        let Ok((command, reply)) = self.commands.try_recv() else {
             return TurnResult::Idle;
         };
-        let error_is_fatal = command.error_is_fatal();
         let result = match command {
-            Command::Transaction => {
+            PoolCommand::Transaction => {
                 self.record_execution = true;
                 circuit
                     .start_transaction()
@@ -767,96 +673,70 @@ impl Entry {
                         if !circuit.is_commit_complete() {
                             return None;
                         }
-                        Some(Response::Unit)
+                        Some(PoolResponse::Unit)
                     })
             }
-            Command::StartTransaction => {
+            PoolCommand::StartTransaction => {
                 self.record_execution = true;
-                circuit.start_transaction().map(|()| Some(Response::Unit))
+                circuit
+                    .start_transaction()
+                    .map(|()| Some(PoolResponse::Unit))
             }
-            Command::CommitTransaction => {
+            PoolCommand::CommitTransaction => {
                 self.record_execution = true;
                 circuit
                     .start_commit_transaction()
-                    .map(|()| Some(Response::Unit))
+                    .map(|()| Some(PoolResponse::Unit))
             }
-            Command::Step => {
+            PoolCommand::Step => {
                 self.record_execution = true;
                 circuit.step().map(|()| {
                     self.stepped = true;
-                    Some(Response::CommitComplete(circuit.is_commit_complete()))
+                    Some(PoolResponse::CommitComplete(circuit.is_commit_complete()))
                 })
             }
-            Command::CommitProgress => Ok(Some(Response::CommitProgress(circuit.commit_progress()))),
-            Command::EnableProfiler => {
-                self.profiler.enable_cpu_profiler(circuit.runtime_idle());
-                Ok(Some(Response::Unit))
+            PoolCommand::CommitProgress => {
+                Ok(Some(PoolResponse::CommitProgress(circuit.commit_progress())))
             }
-            Command::RetrieveGraph => Ok(Some(Response::Graph(self.profiler.dump_graph()))),
-            Command::RetrieveProfile { runtime_elapsed } => Ok(Some(Response::Profile(
+            PoolCommand::EnableProfiler => {
+                self.profiler.enable_cpu_profiler(circuit.runtime_idle());
+                Ok(Some(PoolResponse::Unit))
+            }
+            PoolCommand::RetrieveGraph => Ok(Some(PoolResponse::Graph(self.profiler.dump_graph()))),
+            PoolCommand::RetrieveProfile { runtime_elapsed } => Ok(Some(PoolResponse::Profile(
                 self.profiler.profile(runtime_elapsed),
             ))),
-            Command::GetLir => Ok(Some(Response::Lir(circuit.lir()))),
-            Command::SetAutoRebalance(enable) => {
-                circuit.set_auto_rebalance(enable).map(|()| Some(Response::Unit))
-            }
-            Command::SetBalancerHintsByGlobalId(hints) => Ok(Some(Response::SetBalancerHints(
-                hints
-                    .into_iter()
-                    .map(|(id, hint)| circuit.set_balancer_hint_by_global_id(&id, hint))
-                    .collect(),
-            ))),
-            Command::SetBalancerHints(hints) => Ok(Some(Response::SetBalancerHints(
-                hints
-                    .into_iter()
-                    .map(|(id, hint)| circuit.set_balancer_hint(&id, hint))
-                    .collect(),
-            ))),
-            Command::GetCurrentBalancerPolicies => Ok(Some(Response::CurrentBalancerPolicies(
-                circuit.get_current_balancer_policies(),
-            ))),
-            Command::GetCurrentBalancerPolicy(id) => Ok(Some(Response::CurrentBalancerPolicy(
-                circuit.get_current_balancer_policy(&id),
-            ))),
-            #[cfg(any(test, feature = "testing"))]
-            Command::InjectFatalError => {
-                Err(Error::IO(std::io::Error::other("injected fatal error")))
-            }
-            Command::Rebalance => {
+            PoolCommand::GetLir => Ok(Some(PoolResponse::Lir(circuit.lir()))),
+            PoolCommand::SetAutoRebalance(enable) => circuit
+                .set_auto_rebalance(enable)
+                .map(|()| Some(PoolResponse::Unit)),
+            PoolCommand::Rebalance => {
                 circuit.rebalance();
-                Ok(Some(Response::Unit))
+                Ok(Some(PoolResponse::Unit))
             }
-            Command::StartCompaction => {
+            PoolCommand::StartCompaction => {
                 circuit.start_compaction();
-                Ok(Some(Response::Unit))
+                Ok(Some(PoolResponse::Unit))
             }
-            Command::IsCompactionComplete => Ok(Some(Response::IsCompactionComplete(
+            PoolCommand::IsCompactionComplete => Ok(Some(PoolResponse::IsCompactionComplete(
                 circuit.is_compaction_complete(),
             ))),
-            _ => Err(unsupported("checkpoint restore and bootstrap")),
         };
         if self.runtime.kill_requested() {
             return TurnResult::Remove;
         }
         match result {
             Ok(None) => {
-                self.transaction = match reply {
-                    None => ActiveTransaction::Sync,
-                    Some(reply) => ActiveTransaction::Async(reply),
-                };
+                self.transaction = Some(reply);
                 TurnResult::Continue
             }
             Ok(Some(response)) => {
-                self.channel.send(reply, Ok(response));
+                let _ = reply.send(Ok(response));
                 self.next_turn()
             }
             Err(error) => {
-                self.channel.send(reply, Err(error));
-                if error_is_fatal {
-                    TurnResult::Remove
-                } else {
-                    self.next_turn()
-                }
+                let _ = reply.send(Err(error));
+                TurnResult::Remove
             }
         }
     }

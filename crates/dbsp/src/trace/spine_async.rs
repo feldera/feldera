@@ -3876,13 +3876,12 @@ mod runtime_pool_tests {
                 },
             )
             .unwrap();
-            let (circuit, _) = Runtime::init_circuit(
-                CircuitConfig::with_workers(1)
-                    .with_runtime_pool(pool.clone())
-                    .with_storage(Some(storage)),
-                |_| Ok(()),
-            )
-            .unwrap();
+            let (circuit, _) = pool
+                .init_circuit(
+                    CircuitConfig::with_workers(1).with_storage(Some(storage)),
+                    |_| Ok(()),
+                )
+                .unwrap();
             circuits.push(circuit);
             paths.push(path);
         }
@@ -3945,16 +3944,12 @@ mod runtime_pool_tests {
     #[test]
     fn merger_panic_cancels_every_circuit() {
         let pool = RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
-        let (mut circuit1, _) = Runtime::init_circuit_async(
-            CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
-            |_| Ok(()),
-        )
-        .unwrap();
-        let (mut circuit2, _) = Runtime::init_circuit_async(
-            CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
-            |_| Ok(()),
-        )
-        .unwrap();
+        let (mut circuit1, _) = pool
+            .init_circuit(CircuitConfig::with_workers(1), |_| Ok(()))
+            .unwrap();
+        let (mut circuit2, _) = pool
+            .init_circuit(CircuitConfig::with_workers(1), |_| Ok(()))
+            .unwrap();
         let runtime = circuit1.runtime().clone();
         let executor = runtime.tokio_merger_runtime().unwrap();
         let cache = runtime.get_buffer_cache(0, ThreadType::Background);
@@ -4015,11 +4010,9 @@ mod runtime_pool_tests {
         {
             let pool =
                 RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
-            let (circuit, _) = Runtime::init_circuit(
-                CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
-                |_| Ok(()),
-            )
-            .unwrap();
+            let (circuit, _) = pool
+                .init_circuit(CircuitConfig::with_workers(1), |_| Ok(()))
+                .unwrap();
             let runtime = circuit.runtime().clone();
             let merger = make_stalled_merger(runtime.clone());
 
@@ -4059,11 +4052,9 @@ mod runtime_pool_tests {
         {
             let pool =
                 RuntimePool::start(PoolConfig::with_threads(1).with_merger_threads(1)).unwrap();
-            let (circuit, _) = Runtime::init_circuit(
-                CircuitConfig::with_workers(1).with_runtime_pool(pool.clone()),
-                |_| Ok(()),
-            )
-            .unwrap();
+            let (circuit, _) = pool
+                .init_circuit(CircuitConfig::with_workers(1), |_| Ok(()))
+                .unwrap();
             let runtime = circuit.runtime().clone();
             let merger = make_stalled_merger(runtime.clone());
 

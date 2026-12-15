@@ -1210,13 +1210,7 @@ impl Runtime {
     where
         F: FnOnce(Parker) + Clone + Send + 'static,
     {
-        let config = config.into();
-        if config.runtime_pool.is_some() {
-            return Err(DbspError::Runtime(Error::UnsupportedPoolOperation(
-                "Runtime::run cannot host pooled circuits".into(),
-            )));
-        }
-        Self::run_inner(config, PoolInit::Standalone, circuit)
+        Self::run_inner(config.into(), PoolInit::Standalone, circuit)
     }
 
     pub(super) fn run_pool<F>(

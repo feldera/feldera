@@ -1,5 +1,3 @@
-use super::async_dbsp_handle::{AsyncCommand, AsyncDBSPHandle};
-use super::runtime_pool::{RuntimePool, unsupported};
 use crate::circuit::GlobalNodeId;
 use crate::circuit::checkpointer::{
     Checkpointer, CommitProgressLog, RestoredBatchVersions, take_restored_batch_versions,
@@ -18,9 +16,7 @@ use crate::{
     profile::Profiler,
 };
 use anyhow::Error as AnyError;
-use crossbeam::channel::{
-    Receiver, RecvTimeoutError, Select, Sender, TryRecvError, bounded, unbounded,
-};
+use crossbeam::channel::{Receiver, RecvTimeoutError, Select, Sender, TryRecvError, bounded};
 use feldera_buffer_cache::ThreadType;
 use feldera_ir::LirCircuit;
 use feldera_storage::metrics::WRITE_BLOCKS_BYTES;
@@ -34,11 +30,9 @@ use feldera_types::config::dev_tweaks::{
 pub use feldera_types::config::{StorageCacheConfig, StorageConfig, StorageOptions};
 use feldera_types::transaction::CommitProgressSummary;
 use itertools::Itertools as _;
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::num::NonZeroUsize;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -116,8 +110,6 @@ pub enum StepSize {
 /// run the circuit and where they store data, e.g., state typically not
 /// tunable/exposed by the user.
 pub struct CircuitConfig {
-    /// Attach this single-worker circuit to shared execution resources.
-    pub runtime_pool: Option<RuntimePool>,
     /// How the circuit is laid out across one or multiple machines.
     pub layout: Layout,
 
@@ -407,7 +399,6 @@ impl Default for CircuitConfig {
 impl CircuitConfig {
     pub fn with_workers(n: usize) -> Self {
         Self {
-            runtime_pool: None,
             layout: Layout::new_solo(n),
             max_rss_bytes: None,
             reserved_memory_bytes: 0,
@@ -421,12 +412,6 @@ impl CircuitConfig {
             exchange_tls: None,
             exchange_uuid: Uuid::nil(),
         }
-    }
-
-    /// Run this circuit on shared threads, pinned to one pool worker.
-    pub fn with_runtime_pool(mut self, pool: RuntimePool) -> Self {
-        self.runtime_pool = Some(pool);
-        self
     }
 
     pub fn with_max_rss_bytes(mut self, max_rss: Option<u64>) -> Self {
@@ -630,106 +615,7 @@ impl Runtime {
         F: FnOnce(&mut RootCircuit) -> Result<T, AnyError> + Clone + Send + 'static,
         T: Send + 'static,
     {
-        let mut config: CircuitConfig = config.into();
-        if let Some(pool) = config.runtime_pool.take() {
-            return pool.init(config, constructor);
-        }
-        let nworkers = config.layout.local_workers().len();
-        let storage = config.storage.clone();
-
-        // Channels used to send commands to workers and receive completion status.
-        let (command_senders, command_receivers): (Vec<_>, Vec<_>) =
-            (0..nworkers).map(|_| bounded(1)).unzip();
-        let (status_senders, status_receivers): (Vec<_>, Vec<_>) =
-            (0..nworkers).map(|_| bounded(1)).unzip();
-        let worker_channels = command_receivers
-            .into_iter()
-            .zip(status_senders)
-            .map(|(commands, status)| WorkerChannels::Sync { commands, status })
-            .collect();
-
-        let (runtime, ret, fingerprint) =
-            Self::init_circuit_workers(config, worker_channels, constructor)?;
-
-        let (backend, init_checkpoint, defer_restore) = match storage {
-            Some(storage) => (
-                Some(storage.backend.clone()),
-                storage.init_checkpoint,
-                storage.defer_restore,
-            ),
-            None => (None, None, false),
-        };
-        let mut dbsp = DBSPHandle::new(
-            backend,
-            runtime,
-            command_senders,
-            status_receivers,
-            fingerprint,
-        )?;
-        // When `defer_restore` is set the caller drives a concurrent bootstrap
-        // (`start_concurrent_bootstrap`) instead of the automatic stop-the-world
-        // restore; the circuit comes up un-restored and the caller supplies the
-        // checkpoint base itself.
-        if let Some(init_checkpoint) = init_checkpoint
-            && !defer_restore
-        {
-            dbsp.send_restore(init_checkpoint.to_string().into())?;
-        }
-
-        Ok((dbsp, ret))
-    }
-
-    /// Like [`Self::init_circuit`], but returns an [`AsyncDBSPHandle`] whose
-    /// command methods await worker completion without blocking the calling
-    /// thread.
-    ///
-    /// Works for both pooled (`CircuitConfig::with_runtime_pool`) and dedicated
-    /// ephemeral circuits.
-    pub fn init_circuit_async<F, T>(
-        config: impl Into<CircuitConfig>,
-        constructor: F,
-    ) -> Result<(AsyncDBSPHandle, T), DbspError>
-    where
-        F: FnOnce(&mut RootCircuit) -> Result<T, AnyError> + Clone + Send + 'static,
-        T: Send + 'static,
-    {
-        let mut config: CircuitConfig = config.into();
-        if let Some(pool) = config.runtime_pool.take() {
-            return pool.init_async(config, constructor);
-        }
-        if config.mode == Mode::Persistent
-            || config
-                .storage
-                .as_ref()
-                .is_some_and(|storage| storage.init_checkpoint.is_some() || storage.defer_restore)
-        {
-            return Err(unsupported(
-                "checkpoint restore and bootstrap on AsyncDBSPHandle",
-            ));
-        }
-        let nworkers = config.layout.local_workers().len();
-        let (command_senders, command_receivers): (Vec<_>, Vec<_>) =
-            (0..nworkers).map(|_| unbounded()).unzip();
-        let worker_channels = command_receivers
-            .into_iter()
-            .map(|commands| WorkerChannels::Async { commands })
-            .collect();
-
-        let (runtime, ret, fingerprint) =
-            Self::init_circuit_workers(config, worker_channels, constructor)?;
-        let dbsp = AsyncDBSPHandle::new(runtime, command_senders, fingerprint);
-        Ok((dbsp, ret))
-    }
-
-    fn init_circuit_workers<F, T>(
-        config: CircuitConfig,
-        worker_channels: Vec<WorkerChannels>,
-        constructor: F,
-    ) -> Result<(RuntimeHandle, T, u64), DbspError>
-    where
-        F: FnOnce(&mut RootCircuit) -> Result<T, AnyError> + Clone + Send + 'static,
-        T: Send + 'static,
-    {
+        let config: CircuitConfig = config.into();
         let nworkers = config.layout.local_workers().len();
 
         // When a worker finishes building the circuit, it sends completion status back
@@ -738,17 +624,24 @@ impl Runtime {
         let (init_senders, init_receivers): (Vec<_>, Vec<_>) =
             (0..nworkers).map(|_| bounded(0)).unzip();
 
+        // Channels used to send commands to workers.
+        let (command_senders, command_receivers): (Vec<_>, Vec<_>) =
+            (0..nworkers).map(|_| bounded(1)).unzip();
+
+        // Channels used to signal command completion to the client.
+        let (status_senders, status_receivers): (Vec<_>, Vec<_>) =
+            (0..nworkers).map(|_| bounded(1)).unzip();
+
+        let storage = config.storage.clone();
+
         let runtime = Self::run(config, move |parker| {
             let worker_index = Runtime::local_worker_offset();
 
             // Drop all but one channels.  This makes sure that if one of the worker panics
             // or exits, its channel will become disconnected.
             let init_sender = init_senders.into_iter().nth(worker_index).unwrap();
-            let (command_receiver, status_sender) = worker_channels
-                .into_iter()
-                .nth(worker_index)
-                .unwrap()
-                .into_parts();
+            let status_sender = status_senders.into_iter().nth(worker_index).unwrap();
+            let command_receiver = command_receivers.into_iter().nth(worker_index).unwrap();
 
             // Retain a copy of the constructor: `Command::CreateBootstrapCircuit`
             // re-runs it to build a structurally identical second circuit.
@@ -1152,92 +1045,32 @@ impl Runtime {
             Ok(result) => result,
         };
 
-        Ok((runtime, ret, fingerprint))
-    }
-}
-
-#[derive(Clone)]
-enum WorkerChannels {
-    Sync {
-        commands: Receiver<Command>,
-        status: Sender<Result<Response, DbspError>>,
-    },
-    Async {
-        commands: Receiver<AsyncCommand>,
-    },
-}
-
-type AsyncReplySlot = Rc<
-    Cell<
-        Option<(
-            tokio::sync::oneshot::Sender<Result<Response, DbspError>>,
-            bool,
-        )>,
-    >,
->;
-
-enum WorkerCommandReceiver {
-    Sync(Receiver<Command>),
-    Async {
-        commands: Receiver<AsyncCommand>,
-        reply: AsyncReplySlot,
-    },
-}
-
-enum WorkerStatusSender {
-    Sync(Sender<Result<Response, DbspError>>),
-    Async(AsyncReplySlot),
-}
-
-impl WorkerChannels {
-    fn into_parts(self) -> (WorkerCommandReceiver, WorkerStatusSender) {
-        match self {
-            Self::Sync { commands, status } => (
-                WorkerCommandReceiver::Sync(commands),
-                WorkerStatusSender::Sync(status),
+        let (backend, init_checkpoint, defer_restore) = match storage {
+            Some(storage) => (
+                Some(storage.backend.clone()),
+                storage.init_checkpoint,
+                storage.defer_restore,
             ),
-            Self::Async { commands } => {
-                let reply = Rc::new(Cell::new(None));
-                (
-                    WorkerCommandReceiver::Async {
-                        commands,
-                        reply: reply.clone(),
-                    },
-                    WorkerStatusSender::Async(reply),
-                )
-            }
+            None => (None, None, false),
+        };
+        let mut dbsp = DBSPHandle::new(
+            backend,
+            runtime,
+            command_senders,
+            status_receivers,
+            fingerprint,
+        )?;
+        // When `defer_restore` is set the caller drives a concurrent bootstrap
+        // (`start_concurrent_bootstrap`) instead of the automatic stop-the-world
+        // restore; the circuit comes up un-restored and the caller supplies the
+        // checkpoint base itself.
+        if let Some(init_checkpoint) = init_checkpoint
+            && !defer_restore
+        {
+            dbsp.send_restore(init_checkpoint.to_string().into())?;
         }
-    }
-}
 
-impl WorkerCommandReceiver {
-    fn try_recv(&self) -> Result<Command, TryRecvError> {
-        match self {
-            Self::Sync(commands) => commands.try_recv(),
-            Self::Async { commands, reply } => {
-                let (command, tx) = commands.try_recv()?;
-                reply.set(Some((tx, command.error_is_fatal())));
-                Ok(command)
-            }
-        }
-    }
-}
-
-impl WorkerStatusSender {
-    fn send(&self, result: Result<Response, DbspError>) -> Result<(), ()> {
-        match self {
-            Self::Sync(status) => status.send(result).map_err(|_| ()),
-            Self::Async(reply) => {
-                let (tx, error_is_fatal) = reply.take().unwrap();
-                let is_err = result.is_err();
-                // Dropping an async future drops the oneshot receiver; keep
-                // the worker alive unless the abandoned command failed fatally.
-                if tx.send(result).is_err() && is_err && error_is_fatal {
-                    return Err(());
-                }
-                Ok(())
-            }
-        }
+        Ok((dbsp, ret))
     }
 }
 
@@ -1280,7 +1113,7 @@ enum BootstrapCircuitState {
 }
 
 #[derive(Clone)]
-pub(super) enum Command {
+enum Command {
     StartTransaction,
     Step,
     CommitTransaction,
@@ -1337,7 +1170,7 @@ impl Command {
     ///
     /// Returns false only for commands that do not change circuit state, so
     /// that the circuit stays usable after an error.
-    pub(super) fn error_is_fatal(&self) -> bool {
+    fn error_is_fatal(&self) -> bool {
         match self {
             // Takes in-memory snapshots of operator state.  It writes no files
             // and does no exchange between workers.
@@ -1437,7 +1270,7 @@ impl Debug for Command {
 }
 
 #[derive(Debug)]
-pub(super) enum Response {
+enum Response {
     Unit,
     CommitComplete(bool),
     BootstrapComplete(bool),
@@ -1585,7 +1418,7 @@ fn summarize_batch_versions(
 }
 
 impl DBSPHandle {
-    pub(super) fn new(
+    fn new(
         backend: Option<Arc<dyn StorageBackend>>,
         runtime: RuntimeHandle,
         command_senders: Vec<Sender<Command>>,
@@ -1656,20 +1489,6 @@ impl DBSPHandle {
             .map(|runtime| runtime.collect_panic_info())
     }
 
-    fn channel_error(&self) -> DbspError {
-        let panic_info = self.collect_panic_info().unwrap_or_default();
-        if panic_info.is_empty()
-            && self
-                .runtime
-                .as_ref()
-                .is_some_and(|handle| handle.runtime().is_pooled())
-        {
-            DbspError::Runtime(RuntimeError::Terminated)
-        } else {
-            DbspError::Runtime(RuntimeError::WorkerPanic { panic_info })
-        }
-    }
-
     fn panicked(&self) -> bool {
         self.runtime
             .as_ref()
@@ -1680,7 +1499,6 @@ impl DBSPHandle {
     where
         F: FnMut(usize, Response),
     {
-        self.check_pool_command(&command)?;
         if self.runtime.is_none() {
             return Err(DbspError::Runtime(RuntimeError::Terminated));
         }
@@ -1688,12 +1506,12 @@ impl DBSPHandle {
         // Send command.
         for (worker, sender) in self.command_senders.iter().enumerate() {
             if sender.send(command.clone()).is_err() {
-                let error = self.channel_error();
+                let panic_info = self.collect_panic_info().unwrap_or_default();
 
                 // Worker thread panicked. Exit without waiting for all workers to exit
                 // to avoid deadlocks due to workers waiting for each other.
                 self.kill_async();
-                return Err(error);
+                return Err(DbspError::Runtime(RuntimeError::WorkerPanic { panic_info }));
             }
             self.runtime.as_ref().unwrap().unpark_worker(worker);
         }
@@ -1712,10 +1530,10 @@ impl DBSPHandle {
 
         fn handle_panic(this: &mut DBSPHandle) -> Result<(), DbspError> {
             // Retrieve panic info before killing the circuit.
-            let error = this.channel_error();
+            let panic_info = this.collect_panic_info().unwrap_or_default();
             this.kill_async();
 
-            Err(error)
+            Err(DbspError::Runtime(RuntimeError::WorkerPanic { panic_info }))
         }
 
         // Receive responses.  After a non-fatal error, keep receiving, so that
@@ -1750,7 +1568,6 @@ impl DBSPHandle {
     }
 
     fn unicast_command(&mut self, worker: usize, command: Command) -> Result<Response, DbspError> {
-        self.check_pool_command(&command)?;
         if self.runtime.is_none() {
             return Err(DbspError::Runtime(RuntimeError::Terminated));
         }
@@ -1758,12 +1575,12 @@ impl DBSPHandle {
         // Send command.
         let error_is_fatal = command.error_is_fatal();
         if self.command_senders[worker].send(command).is_err() {
-            let error = self.channel_error();
+            let panic_info = self.collect_panic_info().unwrap_or_default();
 
             // Worker thread panicked. Exit without waiting for all workers to exit
             // to avoid deadlocks due to workers waiting for each other.
             self.kill_async();
-            return Err(error);
+            return Err(DbspError::Runtime(RuntimeError::WorkerPanic { panic_info }));
         }
         self.runtime.as_ref().unwrap().unpark_worker(worker);
 
@@ -1791,10 +1608,10 @@ impl DBSPHandle {
         // Receive responses.
         fn handle_panic(this: &mut DBSPHandle) -> Result<Response, DbspError> {
             // Retrieve panic info before killing the circuit.
-            let error = this.channel_error();
+            let panic_info = this.collect_panic_info().unwrap_or_default();
             this.kill_async();
 
-            Err(error)
+            Err(DbspError::Runtime(RuntimeError::WorkerPanic { panic_info }))
         }
         if self.panicked() {
             return handle_panic(self);
@@ -1863,41 +1680,6 @@ impl DBSPHandle {
         self.check_bootstrap_complete()?;
 
         result
-    }
-
-    fn check_pool_command(&self, command: &Command) -> Result<(), DbspError> {
-        if let Some(handle) = &self.runtime
-            && handle.runtime().on_own_pool_thread()
-        {
-            return Err(unsupported(
-                "submitting commands from a worker of the same pool",
-            ));
-        }
-        if self
-            .runtime
-            .as_ref()
-            .is_some_and(|handle| handle.runtime().is_pooled())
-        {
-            match command {
-                Command::PrepareCheckpoint
-                | Command::Restore(_)
-                | Command::IsBootstrapComplete
-                | Command::CompleteBootstrap
-                | Command::CreateBootstrapCircuit(_)
-                | Command::StartBootstrapTransaction
-                | Command::CommitBootstrapTransaction
-                | Command::StepBootstrapCircuit
-                | Command::BootstrapCommitProgress
-                | Command::DestroyBootstrapCircuit
-                | Command::RestoreConcurrent(_)
-                | Command::SyncBootstrapCircuit
-                | Command::CutoverBootstrapCircuit => {
-                    return Err(unsupported("checkpoint restore and bootstrap"));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
     }
 
     /// Start a transaction.
@@ -2034,7 +1816,6 @@ impl DBSPHandle {
         expected: &[BootstrapCircuitState],
         operation: &str,
     ) -> Result<(), DbspError> {
-        self.check_pool_command(&Command::CreateBootstrapCircuit(None))?;
         if expected.contains(&self.bootstrap_circuit_state) {
             Ok(())
         } else {
@@ -2444,16 +2225,7 @@ impl DBSPHandle {
 
     /// Returns the time elapsed while the circuit is executing a step,
     /// multiplied by the number of foreground and background threads.
-    /// For a pooled circuit, returns its accumulated foreground execution time,
-    /// excluding time waiting in the pool queue and asynchronous merger work.
     pub fn runtime_elapsed(&self) -> Duration {
-        if let Some(elapsed) = self
-            .runtime
-            .as_ref()
-            .and_then(RuntimeHandle::pooled_execution_elapsed)
-        {
-            return elapsed;
-        }
         self.runtime_elapsed
     }
 
@@ -2506,7 +2278,6 @@ impl DBSPHandle {
     }
 
     fn checkpointer(&self) -> Result<&Arc<Mutex<Checkpointer>>, DbspError> {
-        self.check_pool_command(&Command::PrepareCheckpoint)?;
         self.checkpointer
             .as_ref()
             .ok_or(DbspError::Storage(StorageError::StorageDisabled))

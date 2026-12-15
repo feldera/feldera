@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 use dbsp::circuit::{CircuitConfig, CircuitStorageConfig, StorageConfig, StorageOptions};
 use dbsp::utils::Tup2;
-use dbsp::{OrdZSet, PoolConfig, Runtime, RuntimePool};
+use dbsp::{AsyncDBSPHandle, DBSPHandle, OrdZSet, PoolConfig, Runtime, RuntimePool};
 use futures::future::join_all;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -35,6 +35,11 @@ struct Args {
     /// Parent directory for a disposable evaluation directory.
     #[arg(long)]
     storage_dir: Option<std::path::PathBuf>,
+}
+
+enum Handle {
+    Pooled(AsyncDBSPHandle),
+    Dedicated(DBSPHandle),
 }
 
 fn rss() -> Option<usize> {
@@ -86,9 +91,6 @@ fn main() -> Result<()> {
         let keys = if heavy { 8u64 } else { 1u64 };
         let mut config = CircuitConfig::with_workers(1)
             .with_splitter_chunk_size_records(if heavy { 1 } else { 50_000 });
-        if let Some(pool) = &pool {
-            config = config.with_runtime_pool(pool.clone());
-        }
         if args.spill {
             let path = directory.path().join(id.to_string());
             std::fs::create_dir(&path)?;
@@ -109,7 +111,7 @@ fn main() -> Result<()> {
                 },
             )?));
         }
-        let (handle, (input, output)) = Runtime::init_circuit_async(config, move |c| {
+        let build = move |c: &mut dbsp::RootCircuit| {
             let (stream, input) = c.add_input_zset::<u64>();
             let output = if heavy {
                 let indexed = stream.map_index(|x| (0u64, *x));
@@ -121,7 +123,17 @@ fn main() -> Result<()> {
                 stream.distinct().accumulate_output()
             };
             Ok((input, output))
-        })?;
+        };
+        let (handle, (input, output)) = match &pool {
+            Some(pool) => {
+                let (h, io) = pool.init_circuit(config, build)?;
+                (Handle::Pooled(h), io)
+            }
+            None => {
+                let (h, io) = Runtime::init_circuit(config, build)?;
+                (Handle::Dedicated(h), io)
+            }
+        };
         queries.push((handle, input, output, keys, heavy));
     }
     let initialization = start.elapsed();
@@ -137,16 +149,30 @@ fn main() -> Result<()> {
         for (_, input, _, keys, _) in &mut queries {
             input.append(&mut (0..*keys).map(|key| Tup2(key, weight)).collect());
         }
-        // One submitting thread polls all completions; there is no per-query waiter thread.
-        let round_latencies = futures::executor::block_on(async {
-            join_all(queries.iter_mut().map(|(handle, _, _, _, _)| async move {
+        if pool.is_some() {
+            // One submitting thread polls all completions; there is no per-query waiter thread.
+            let round_latencies = futures::executor::block_on(async {
+                join_all(queries.iter_mut().map(|(handle, _, _, _, _)| async move {
+                    let Handle::Pooled(handle) = handle else {
+                        unreachable!();
+                    };
+                    let start = Instant::now();
+                    handle.transaction().await.map(|()| start.elapsed())
+                }))
+                .await
+            });
+            for result in round_latencies {
+                latencies.push(result?);
+            }
+        } else {
+            for (handle, _, _, _, _) in &mut queries {
+                let Handle::Dedicated(handle) = handle else {
+                    unreachable!();
+                };
                 let start = Instant::now();
-                handle.transaction().await.map(|()| start.elapsed())
-            }))
-            .await
-        });
-        for result in round_latencies {
-            latencies.push(result?);
+                handle.transaction()?;
+                latencies.push(start.elapsed());
+            }
         }
         for (_, _, output, keys, heavy) in &queries {
             let count = if *heavy { keys * keys } else { *keys };
@@ -163,14 +189,22 @@ fn main() -> Result<()> {
     let execution = execution.elapsed();
     if args.spill {
         for (handle, _, _, _, _) in &mut queries {
-            futures::executor::block_on(handle.start_compaction())?;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut sleep_ms = 1u64;
-            while !futures::executor::block_on(handle.is_compaction_complete())? {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                anyhow::ensure!(!remaining.is_zero(), "timed out waiting for compaction");
-                std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
-                sleep_ms = (sleep_ms * 2).min(1_000);
+            match handle {
+                Handle::Pooled(handle) => {
+                    futures::executor::block_on(handle.start_compaction())?;
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let mut sleep_ms = 1u64;
+                    while !futures::executor::block_on(handle.is_compaction_complete())? {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        anyhow::ensure!(!remaining.is_zero(), "timed out waiting for compaction");
+                        std::thread::sleep(Duration::from_millis(sleep_ms).min(remaining));
+                        sleep_ms = (sleep_ms * 2).min(1_000);
+                    }
+                }
+                Handle::Dedicated(handle) => {
+                    handle.start_compaction()?;
+                    handle.wait_for_compaction(Duration::from_secs(30))?;
+                }
             }
         }
     }
