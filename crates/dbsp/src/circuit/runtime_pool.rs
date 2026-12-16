@@ -308,7 +308,8 @@ impl RuntimePool {
     }
 
     /// Initialize a single-worker circuit hosted on this pool, returning a
-    /// [`DBSPAsyncHandle`] and the constructor's output handles.
+    /// [`DBSPAsyncHandle`] and the value `T` returned by `constructor`
+    /// (typically the circuit's input and output handles).
     pub fn init_circuit<F, T>(
         &self,
         config: impl Into<CircuitConfig>,
