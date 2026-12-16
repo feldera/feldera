@@ -1276,6 +1276,23 @@ impl DetailedError for DBError {
             Self::DeadlockDetected => Cow::from("DeadlockDetected"),
         }
     }
+
+    /// A stored JSON column that does not parse is printed in full by
+    /// [`Display`]. The `deployment_error` column holds the error of a pipeline,
+    /// which can quote values of the data, so the log does not get the column.
+    fn log_message(&self) -> String {
+        match self {
+            // The text of the JSON error can quote the column too.
+            DBError::InvalidJsonData { .. } => "String data is not valid JSON (the data and the \
+                 error text are not in the log: they can hold pipeline data)"
+                .to_string(),
+            DBError::InvalidErrorResponse { .. } => "JSON for 'deployment_error' field is not \
+                 valid (the field and the error text are not in the log: they can hold pipeline \
+                 data)"
+                .to_string(),
+            _ => self.to_string(),
+        }
+    }
 }
 
 impl StdError for DBError {}
@@ -1497,5 +1514,31 @@ mod test {
         ] {
             serde_json::to_string_pretty(&ManagerError::DBError { db_error }).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod log_message_test {
+    use super::DBError;
+    use feldera_types::error::DetailedError;
+
+    /// The stored error of a pipeline can quote values of the data. A stored
+    /// value that does not parse is not in the log text.
+    #[test]
+    fn a_stored_deployment_error_is_not_in_the_log() {
+        let error = DBError::InvalidErrorResponse {
+            value: serde_json::json!({"message": "Cannot convert 'record-2136' to INTEGER"}),
+            error: "missing field `error_code`".to_string(),
+        };
+        assert!(error.to_string().contains("record-2136"));
+        let text = error.log_message();
+        assert!(!text.contains("record-2136"), "{text}");
+        assert!(text.contains("deployment_error"), "{text}");
+
+        let error = DBError::InvalidJsonData {
+            data: "{\"k\": \"record-2136\"".to_string(),
+            error: "EOF while parsing".to_string(),
+        };
+        assert!(!error.log_message().contains("record-2136"));
     }
 }

@@ -226,6 +226,48 @@ impl DetailedError for RunnerError {
             RunnerError::OpenSSL { .. } => Cow::from("OpenSSL"),
         }
     }
+
+    /// A request to a pipeline can carry an ad hoc query in its query string
+    /// (`/query?sql=...`), with literals of the data. The log gets the request
+    /// without its query string.
+    fn log_message(&self) -> String {
+        match self {
+            Self::PipelineInteractionUnreachable {
+                pipeline_name,
+                request,
+                error,
+            }
+            | Self::PipelineInteractionConnectFailed {
+                pipeline_name,
+                request,
+                error,
+            } => format!(
+                "Error sending HTTP request to pipeline: {error} Failed request: {}{}",
+                without_query(request),
+                pipeline_suffix(pipeline_name)
+            ),
+            // The text can quote the body of the response, for example a fatal
+            // error of the pipeline that quotes a record.
+            Self::PipelineInteractionInvalidResponse { pipeline_name, .. } => format!(
+                "Encountered an unexpected invalid response when interacting with pipeline \
+                 (the text is in the log at the debug level){}",
+                pipeline_suffix(pipeline_name)
+            ),
+            _ => self.to_string(),
+        }
+    }
+}
+
+/// `request` without its query string, which can hold an ad hoc query.
+///
+/// ```text
+/// "GET http://10.0.0.5:8080/query?sql=SELECT+1"  =>  "GET http://10.0.0.5:8080/query?[query withheld]"
+/// ```
+pub(crate) fn without_query(request: &str) -> std::borrow::Cow<'_, str> {
+    match request.split_once('?') {
+        Some((before, _)) => std::borrow::Cow::Owned(format!("{before}?[query withheld]")),
+        None => std::borrow::Cow::Borrowed(request),
+    }
 }
 
 impl Display for RunnerError {
@@ -623,5 +665,76 @@ mod test {
             message.contains("GEN2_BINARY"),
             "should name the variable to set: {message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod log_message_test {
+    use super::{RunnerError, without_query};
+    use crate::error::ManagerError;
+    use feldera_types::error::DetailedError;
+
+    /// The query string of a request to a pipeline can hold an ad hoc query.
+    /// The log text of a failed request does not have it; the API does.
+    #[test]
+    fn a_failed_request_has_no_query_in_the_log() {
+        let request =
+            "GET http://10.0.0.5:8080/query?sql=SELECT+*+FROM+t+WHERE+k%3D%27record-2136%27";
+        let error = RunnerError::PipelineInteractionUnreachable {
+            pipeline_name: "p1".to_string(),
+            request: request.to_string(),
+            error: "connection refused".to_string(),
+        };
+        assert!(error.to_string().contains("record-2136"));
+        let text = error.log_message();
+        assert!(!text.contains("record-2136"), "{text}");
+        assert!(
+            text.contains("http://10.0.0.5:8080/query?[query withheld]"),
+            "{text}"
+        );
+        assert!(text.contains("connection refused"), "{text}");
+        // Through the manager error, as the HTTP error logger sees it.
+        let error = ManagerError::from(error);
+        assert!(!error.log_message().contains("record-2136"));
+
+        assert_eq!(without_query("GET http://h/stats"), "GET http://h/stats");
+        assert_eq!(
+            without_query("GET http://h/q?"),
+            "GET http://h/q?[query withheld]"
+        );
+        assert_eq!(
+            without_query("GET http://h/q?a=1?b=2"),
+            "GET http://h/q?[query withheld]"
+        );
+        assert_eq!(without_query(""), "");
+    }
+
+    /// As for a request that got no answer: a refused connection.
+    #[test]
+    fn a_refused_connection_has_no_query_in_the_log() {
+        let error = RunnerError::PipelineInteractionConnectFailed {
+            pipeline_name: "p1".to_string(),
+            request: "GET http://h/query?sql=SELECT+'record-2136'".to_string(),
+            error: "refused".to_string(),
+        };
+        assert!(error.to_string().contains("record-2136"));
+        let text = error.log_message();
+        assert!(!text.contains("record-2136"), "{text}");
+        assert!(text.contains("http://h/query?[query withheld]"), "{text}");
+    }
+
+    /// An invalid response can quote the body that the pipeline sent, for
+    /// example its fatal error with a record in it.
+    #[test]
+    fn an_invalid_response_has_no_body_in_the_log() {
+        let error = RunnerError::PipelineInteractionInvalidResponse {
+            pipeline_name: "p1".to_string(),
+            error: "Response was: {\"message\": \"cannot cast record-2136\"}".to_string(),
+        };
+        assert!(error.to_string().contains("record-2136"));
+        let text = error.log_message();
+        assert!(!text.contains("record-2136"), "{text}");
+        assert!(text.contains("invalid response"), "{text}");
+        assert!(text.contains("p1"), "{text}");
     }
 }

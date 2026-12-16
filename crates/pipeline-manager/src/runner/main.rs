@@ -148,8 +148,11 @@ async fn resume_position(
         // The logs thread dropped the follower, closing the channel.
         Ok(None) => ResumePosition::NoFollower,
         Ok(Some(FollowerMessage::Line(line))) => {
+            // The line is a line of the pipeline log: it is not printed again.
             error!(
-                "Logs thread sent a line ahead of a resuming follower's position, and it is dropped: {line}"
+                "Logs thread sent a line ahead of a resuming follower's position, and it is \
+                 dropped (line withheld, {} bytes)",
+                line.len()
             );
             ResumePosition::NoFollower
         }

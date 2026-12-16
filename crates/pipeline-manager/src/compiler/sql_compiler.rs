@@ -21,6 +21,7 @@ use crate::error::source_error;
 use crate::has_unstable_feature;
 use feldera_ir::Dataflow;
 use feldera_types::config::PipelineConfigProgramInfo;
+use feldera_types::error::DetailedError;
 use futures_util::StreamExt;
 use indoc::formatdoc;
 use serde::{Deserialize, Serialize};
@@ -126,7 +127,8 @@ pub async fn sql_compiler_task(
                 e => {
                     unexpected_error = true;
                     error!(
-                        "SQL worker {worker_id}: compilation canceled: unexpected database error occurred: {e}"
+                        "SQL worker {worker_id}: compilation canceled: unexpected database error occurred: {}",
+                        e.log_message()
                     );
                 }
             }
@@ -887,7 +889,8 @@ pub(crate) async fn perform_sql_compilation(
                                 error!(
                                     pipeline_id = %pipeline_id,
                                     pipeline = pipeline_name,
-                                    "SQL compilation outdated check failed due to database error: {e}"
+                                    "SQL compilation outdated check failed due to database error: {}",
+                                    e.log_message()
                                 )
                                 // As preemption check failing is not fatal, compilation will continue
                             }
