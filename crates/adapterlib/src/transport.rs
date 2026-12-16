@@ -1839,6 +1839,15 @@ pub fn take_resume_features(
     Ok(Some(resume_info))
 }
 
+/// What an output endpoint had put on the transport at a particular moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransmittedTotals {
+    /// The records.
+    pub records: u64,
+    /// The bytes.
+    pub bytes: u64,
+}
+
 /// The controller side of an output endpoint.
 ///
 /// [`OutputEndpoint::connect`] hands the endpoint one of these. The endpoint
@@ -1899,6 +1908,37 @@ pub trait OutputEndpointCallbacks: Send + Sync {
     /// already wrote uses it to tell whether a replay could write output
     /// twice.
     fn last_replay_transaction(&self) -> Option<u64> {
+        None
+    }
+
+    /// Reports output that reached the transport outside the controller's
+    /// encoder, as from a connector that runs in a process of its own.
+    ///
+    /// The controller counts what its encoder pushes to an endpoint by itself,
+    /// so an endpoint that the encoder feeds does not call this. The default
+    /// does nothing.
+    ///
+    /// # Arguments
+    ///
+    /// * `num_bytes` - The bytes that reached the transport.
+    /// * `num_records` - The records that reached the transport.
+    fn transmitted(&self, num_bytes: usize, num_records: usize) {
+        let _ = (num_bytes, num_records);
+    }
+
+    /// Returns what the endpoint has transmitted, as the controller's
+    /// statistics count it: what its encoder pushed, and what
+    /// [`Self::transmitted`] reported.
+    ///
+    /// An engine that keeps where a connector's output got to can keep these
+    /// totals with it, so that the statistics lose nothing after a restart.
+    /// The default returns `None`.
+    ///
+    /// # Returns
+    ///
+    /// The counts, or `None` if they are not known, as for an endpoint that
+    /// the controller has removed.
+    fn total_transmitted(&self) -> Option<TransmittedTotals> {
         None
     }
 }
