@@ -498,6 +498,9 @@ fn validate(config: &CircuitConfig) -> Result<(), Error> {
     Ok(())
 }
 
+/// Caller-side handle to one circuit hosted on a pool worker, whose state lives
+/// in that worker's [`Entry`]. Used to wake and tear down the circuit; it keeps
+/// the pool alive, and dropping it removes the circuit from its worker.
 #[derive(Debug)]
 pub(super) struct Registration {
     pool: RuntimePool,
@@ -505,6 +508,7 @@ pub(super) struct Registration {
     worker: usize,
     id: u64,
 }
+
 impl Registration {
     pub(super) fn runtime(&self) -> &Runtime {
         &self.runtime
@@ -544,6 +548,7 @@ impl Registration {
         self.runtime.finish_pooled_cleanup();
     }
 }
+
 impl Drop for Registration {
     fn drop(&mut self) {
         let _ = self.pool.0.senders[self.worker].send(Message::Remove(self.id, None));
