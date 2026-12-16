@@ -8518,11 +8518,24 @@ impl OutputBuffer {
         }
     }
 
-    /// Returns `true` when it is time to flush the buffer either because it's full or
-    /// because the max buffering timeout has expired.
-    fn flush_needed(&self, config: &OutputBufferConfig) -> bool {
+    /// Returns `true` when it is time to flush the buffer: it's full, the max
+    /// buffering timeout has expired, or it holds output from the step of a
+    /// checkpoint, `checkpoint_step`, or earlier.
+    ///
+    /// The last condition keeps the output of later steps out of the flush. A
+    /// restart from the checkpoint sends that output again, and the sink must
+    /// already have everything before it (issue #8375).  After the flush, the
+    /// buffer gets only later steps, so the condition is false until the next
+    /// checkpoint.  It does not need the entry of the checkpoint's step to be
+    /// in the buffer: an entry that goes past the buffer leaves
+    /// `buffered_step` below that step.
+    fn flush_needed(&self, config: &OutputBufferConfig, checkpoint_step: Step) -> bool {
         if let Some(buffer) = &self.buffer {
             let buffer = buffer.as_ref();
+            if self.buffered_step <= checkpoint_step && !buffer.is_empty() {
+                return true;
+            }
+
             if buffer.len() >= config.max_output_buffer_size_records {
                 return true;
             }
@@ -8584,6 +8597,11 @@ struct QueuedOutput {
     /// The changes that wait for the buffer's size or age condition.
     buffer: OutputBuffer,
 
+    /// An entry that the source took from `queue` but must send after a
+    /// flush of the buffer: it comes after a checkpoint that the buffer's
+    /// output comes before.  The next call takes it before the queue.
+    held: Option<BatchQueueEntry>,
+
     /// The batch that the endpoint is sending, from [`OutputSource::next`]
     /// to [`OutputSource::delivered`] or [`OutputSource::interrupted`].
     in_flight: Option<InFlight>,
@@ -8616,10 +8634,29 @@ impl QueuedOutput {
             buffer_config,
             queue,
             buffer,
+            held: None,
             in_flight: None,
             status,
             circuit_thread_unparker,
         }
+    }
+
+    /// Sends the contents of the buffer, which must hold changes.
+    fn flush(&mut self) -> NextOutput {
+        // There is no point in continue to merge batches in the output buffer at this point,
+        // so we convert the spine to a snapshot to avoid wasting CPU, I/O, and memory on
+        // background merging.
+        let processed_records = self.buffer.buffered_processed_records;
+        self.in_flight = Some(InFlight::Buffer {
+            flushed: true,
+            processed_records,
+        });
+        NextOutput::Batch(OutputBatch {
+            data: Some(self.buffer.take_buffer().unwrap().snapshot()),
+            batch_type: OutputBatchType::Delta,
+            transaction: self.buffer.buffered_transaction,
+            processed_records: Some(processed_records),
+        })
     }
 }
 
@@ -8636,34 +8673,17 @@ impl OutputSource for QueuedOutput {
             .is_output_endpoint_paused(&self.endpoint_id)
             .unwrap_or(false);
 
-        if self.buffer.flush_needed(&self.buffer_config) || (paused && !self.buffer.is_empty()) {
+        if self
+            .buffer
+            .flush_needed(&self.buffer_config, self.status.output_checkpoint_step())
+            || (paused && !self.buffer.is_empty())
+        {
             // One of the triggering conditions for flushing the output buffer is satisfied:
             // go ahead and flush the buffer; we will check for more messages at the next call.
-            // There is no point in continue to merge batches in the output buffer at this point,
-            // so we convert the spine to a snapshot to avoid wasting CPU, I/O, and memory on
-            // background merging.
-            let processed_records = self.buffer.buffered_processed_records;
-            self.in_flight = Some(InFlight::Buffer {
-                flushed: true,
-                processed_records,
-            });
-            return NextOutput::Batch(OutputBatch {
-                data: Some(self.buffer.take_buffer().unwrap().snapshot()),
-                batch_type: OutputBatchType::Delta,
-                transaction: self.buffer.buffered_transaction,
-                processed_records: Some(processed_records),
-            });
+            return self.flush();
         }
 
-        let Some(BatchQueueEntry {
-            step,
-            transaction,
-            batch_type,
-            data,
-            processed_records,
-            replayed,
-        }) = self.queue.pop()
-        else {
+        let Some(entry) = self.held.take().or_else(|| self.queue.pop()) else {
             trace!(
                 "Queue is empty -- wait for the circuit thread to wake us up when more data is available"
             );
@@ -8679,6 +8699,29 @@ impl OutputSource for QueuedOutput {
             let timeout = u64::try_from(timeout).unwrap_or(u64::MAX);
             return NextOutput::Wait(Some(Duration::from_millis(timeout)));
         };
+
+        // The `flush_needed` call at the start of this function can miss a
+        // checkpoint: the circuit thread can arm it, and queue the output of
+        // a later step, between that call and the pop.  The circuit thread
+        // arms the checkpoint before it queues that output, so the checkpoint
+        // step read here after the pop is current.  The buffer's output and
+        // the entry must not be in one flush (issue #8375).
+        let checkpoint_step = self.status.output_checkpoint_step();
+        if !self.buffer.is_empty()
+            && self.buffer.buffered_step <= checkpoint_step
+            && entry.step > checkpoint_step
+        {
+            self.held = Some(entry);
+            return self.flush();
+        }
+        let BatchQueueEntry {
+            step,
+            transaction,
+            batch_type,
+            data,
+            processed_records,
+            replayed,
+        } = entry;
 
         // The next queued batch. If output buffering is enabled, it goes into the
         // buffer; the next call checks if the buffer needs to be flushed.  If buffering
@@ -12992,7 +13035,10 @@ impl RunningCheckpoint {
         circuit
             .controller
             .status
-            .arm_output_checkpoint(processed_records);
+            .arm_output_checkpoint(processed_records, circuit.step);
+        // An output buffer flushes at the checkpoint's step.  Wake the output
+        // threads, so that a parked one does not wait for its buffer timeout.
+        circuit.controller.outputs.read().unwrap().unpark_all();
 
         let output_statistics = circuit.controller.checkpoint_output_statistics();
         let written_before = WRITE_BLOCKS_BYTES.sum();

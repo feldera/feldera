@@ -9282,23 +9282,8 @@ pub fn replayed_output_bypasses_output_buffer(engine: &dyn PipelineTestEngine) {
     let input = dir.path().join("input.json");
     let output = dir.path().join("output1.csv");
     let mut config = unflushed_buffer_config(dir.path(), &input);
-    config
-        .inputs
-        .get_mut("test_input1")
-        .unwrap()
-        .connector_config
-        .format = Some(
-        serde_json::from_value(json!({
-            "name": "json",
-            "config": { "update_format": "insert_delete" },
-        }))
-        .unwrap(),
-    );
-    let update = |op: &str| {
-        let row = json!({ "id": 0, "b": false, "i": null, "s": "" });
-        let mut file = File::options().append(true).open(&input).unwrap();
-        writeln!(file, "{}", json!({ op: row })).unwrap();
-    };
+    use_insert_delete_input(&mut config);
+    let update = |op: &str| append_update(&input, op, 0);
 
     let controller = start_output_pause_controller(engine, &config);
     let metrics = || output_endpoint_metrics(&controller, "test_output1");
@@ -9336,6 +9321,147 @@ pub fn replayed_output_bypasses_output_buffer(engine: &dyn PipelineTestEngine) {
     assert_eq!(metrics().buffered_records, 0);
     controller.stop().unwrap();
     assert_eq!(weights(), [1, -1]);
+}
+
+/// Makes `test_input1` of `config` read JSON in the `insert_delete` format,
+/// which [append_update] writes.
+fn use_insert_delete_input(config: &mut PipelineConfig) {
+    config
+        .inputs
+        .get_mut("test_input1")
+        .unwrap()
+        .connector_config
+        .format = Some(
+        serde_json::from_value(json!({
+            "name": "json",
+            "config": { "update_format": "insert_delete" },
+        }))
+        .unwrap(),
+    );
+}
+
+/// Appends to `input` an update of the row with `id`: `op` is `insert` or
+/// `delete`.
+fn append_update(input: &Path, op: &str, id: u32) {
+    let row = json!({ "id": id, "b": false, "i": null, "s": "" });
+    let mut file = File::options().append(true).open(input).unwrap();
+    writeln!(file, "{}", json!({ op: row })).unwrap();
+}
+
+/// With `at_least_once`, an output buffer flushes at a checkpoint, so that a
+/// restart does not send a delete whose insert the sink never got (issue
+/// #8375).
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn output_buffer_flushes_at_a_checkpoint(engine: &dyn PipelineTestEngine) {
+    test_output_buffer_flushes_at_a_checkpoint(engine, "at_least_once");
+}
+
+/// With `exactly_once`, a sink that is not fault tolerant keeps its output
+/// buffer, and a restart sends the output of the replayed steps again.  So
+/// the buffer must flush at a checkpoint for this model too (issue #8375).
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn output_buffer_flushes_at_an_exactly_once_checkpoint(engine: &dyn PipelineTestEngine) {
+    test_output_buffer_flushes_at_a_checkpoint(engine, "exactly_once");
+}
+
+/// Tests that an output buffer flushes at a checkpoint with fault tolerance
+/// `model`.
+///
+/// The checkpoint comes between an insert and a delete of one row.  If the
+/// buffer held both, they would cancel there, and the sink would get nothing.
+/// The restart from the checkpoint gets the delete again, so the sink would
+/// then get the delete with no insert before it.
+fn test_output_buffer_flushes_at_a_checkpoint(engine: &dyn PipelineTestEngine, model: &str) {
+    init_test_logger();
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.json");
+    let output = dir.path().join("output1.csv");
+    let mut config = unflushed_buffer_config(dir.path(), &input);
+    use_insert_delete_input(&mut config);
+    config.global.fault_tolerance = serde_json::from_value(json!({
+        "model": model,
+        "checkpoint_interval": null,
+    }))
+    .unwrap();
+    let weights = || {
+        let updates = read::csv_updates(&relation(), &std::fs::read(&output).unwrap()).unwrap();
+        updates.weights().to_vec()
+    };
+
+    let controller = start_output_pause_controller(engine, &config);
+    let metrics = || output_endpoint_metrics(&controller, "test_output1");
+    append_update(&input, "insert", 0);
+    wait(|| metrics().buffered_records == 1, OUTPUT_TIMEOUT_MS)
+        .expect("the endpoint did not buffer the insert");
+
+    std::thread::scope(|scope| {
+        let checkpoint = scope.spawn(|| controller.checkpoint());
+        // The circuit thread runs no step between the start of the checkpoint
+        // and the time that it arms the output endpoints, so the delete comes
+        // after the checkpoint.  The flush at the checkpoint lets it finish
+        // before this sees it in progress.
+        wait(
+            || controller.checkpoint_started().is_some() || checkpoint.is_finished(),
+            OUTPUT_TIMEOUT_MS,
+        )
+        .expect("the checkpoint did not start");
+        append_update(&input, "delete", 0);
+        // With or without a flush at the checkpoint, the endpoint has had
+        // two records once the delete is in the buffer.
+        wait(
+            || {
+                let metrics = metrics();
+                metrics.transmitted_records + metrics.buffered_records == 2
+            },
+            OUTPUT_TIMEOUT_MS,
+        )
+        .expect("the endpoint did not buffer the delete");
+        // A pause flushes the buffer.
+        controller.pause_output_endpoint("test_output1").unwrap();
+        // A buffer whose insert and delete cancelled is empty, so the pause
+        // does not flush it, and its progress moves only with the next
+        // entry.  The paused endpoint drops the output of this row, and its
+        // entry moves the progress, so that the checkpoint completes.
+        append_update(&input, "insert", 1);
+        checkpoint.join().unwrap().expect("the checkpoint failed");
+    });
+    wait(|| metrics().buffered_records == 0, OUTPUT_TIMEOUT_MS)
+        .expect("the endpoint did not flush the delete");
+    controller.stop().unwrap();
+    assert_eq!(
+        weights(),
+        [1, -1],
+        "the checkpoint did not flush the insert"
+    );
+
+    // The file sink starts a new file.  The restart gets the delete of row 0
+    // again, which is a second delete of row 0 after its insert.
+    let controller = start_output_pause_controller(engine, &config);
+    let metrics = || output_endpoint_metrics(&controller, "test_output1");
+    if model == "exactly_once" {
+        // The replay sent the output of the steps after the checkpoint past
+        // the buffer, before `start_output_pause_controller` returned.  It
+        // also replayed the pause, so the endpoint dropped the insert of row 1
+        // again.
+        assert_eq!(metrics().buffered_records, 0);
+        controller.stop().unwrap();
+        assert_eq!(weights(), [-1]);
+        return;
+    }
+
+    // The restart reads the delete of row 0 and the insert of row 1 again.
+    // The count of transmitted records starts from the checkpoint's.
+    let transmitted = metrics().transmitted_records;
+    wait(|| metrics().buffered_records == 2, OUTPUT_TIMEOUT_MS)
+        .expect("the endpoint did not buffer the updates again");
+    controller.pause_output_endpoint("test_output1").unwrap();
+    wait(
+        || metrics().transmitted_records == transmitted + 2,
+        OUTPUT_TIMEOUT_MS,
+    )
+    .expect("the endpoint did not flush the updates");
+    controller.stop().unwrap();
+    assert_eq!(weights(), [-1, 1]);
 }
 
 /// Returns [output_pause_config] with `test_output1` only, which writes
@@ -16290,7 +16416,7 @@ fn test_output_endpoint_reports_totals_at_the_checkpoint() {
     // every record it has ingested.
     status.enqueue_batch(0, FIRST_BATCH);
     status.enqueue_batch(0, SECOND_BATCH);
-    status.arm_output_checkpoint(TOTAL);
+    status.arm_output_checkpoint(TOTAL, 0);
 
     // The endpoint writes the first batch to the transport. That write does not
     // take the batch off the queue; the endpoint thread does that once it is
@@ -16357,7 +16483,7 @@ fn test_idle_output_endpoint_reports_at_once() {
         &unparker,
     );
 
-    status.arm_output_checkpoint(RECORDS as u64);
+    status.arm_output_checkpoint(RECORDS as u64, 0);
     assert_eq!(
         status
             .take_output_checkpoint_totals()
@@ -16379,7 +16505,7 @@ fn test_removed_output_endpoint_reports_nothing() {
 
     // The endpoint is still holding the batch when the checkpoint starts.
     status.enqueue_batch(0, RECORDS);
-    status.arm_output_checkpoint(RECORDS as u64);
+    status.arm_output_checkpoint(RECORDS as u64, 0);
 
     status.remove_output(&0);
     assert!(status.take_output_checkpoint_totals().is_empty());
@@ -16462,7 +16588,7 @@ fn test_output_endpoint_reports_totals_under_concurrency() {
         }
         let threshold = {
             let ingested = ingested.lock().unwrap();
-            status.arm_output_checkpoint(*ingested);
+            status.arm_output_checkpoint(*ingested, 0);
             *ingested
         };
 
@@ -18390,6 +18516,121 @@ mod queued_output_tests {
         let batch = fixture.batch();
         assert_eq!(rows_of(&batch), Some(2));
         assert_eq!(progress_of(&batch), Some(10));
+    }
+
+    /// The buffer flushes at the step of a checkpoint, so that the output of
+    /// a later step is not in the same flush.  A restart from the checkpoint
+    /// sends that output again, and the sink must not get a delete whose
+    /// insert a flush cancelled (issue #8375).
+    #[test]
+    fn the_buffer_flushes_at_the_step_of_a_checkpoint() {
+        let mut fixture = Fixture::new(buffer(1_000, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+
+        // The checkpoint covers step 7.  Step 8 comes after it.
+        fixture.status.arm_output_checkpoint(10, 7);
+        fixture.queue(OutputBatchType::Delta, 8, Some(1), Some(20));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2), "the flush holds step 7 only");
+        assert_eq!(batch.transaction, 7);
+        assert_eq!(progress_of(&batch), Some(10));
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (1, 0, 10));
+
+        // Step 8 waits for the buffer's size, as usual.
+        assert!(fixture.again());
+        assert!(
+            matches!(fixture.source.next(), NextOutput::Wait(Some(_))),
+            "the buffer flushes once for the checkpoint"
+        );
+    }
+
+    /// The buffer also flushes when the check before the pop misses the
+    /// checkpoint: the circuit thread can arm it, and queue a later step,
+    /// between that check and the pop.  The source then holds the entry back
+    /// until the flush is out (issue #8375).
+    ///
+    /// The test cannot stop the source between the check and the pop, so it
+    /// gets the same state another way: the buffer's last step is before the
+    /// checkpoint's, so the check before the pop does not flush.
+    #[test]
+    fn the_buffer_flushes_before_a_popped_step_after_a_checkpoint() {
+        let mut fixture = Fixture::new(buffer(1_000, None));
+        fixture.queue(OutputBatchType::Delta, 6, Some(2), Some(10));
+        assert!(fixture.again());
+
+        fixture.status.arm_output_checkpoint(10, 7);
+        fixture.queue(OutputBatchType::Delta, 8, Some(1), Some(20));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2), "the flush holds step 6 only");
+        assert_eq!(batch.transaction, 6);
+        assert_eq!(progress_of(&batch), Some(10));
+        fixture.source.delivered();
+        assert_eq!(fixture.counts(), (1, 0, 10));
+
+        // The held entry goes into the buffer, and waits for its size.
+        assert!(fixture.again());
+        assert_eq!(fixture.counts(), (0, 1, 10));
+        assert!(matches!(fixture.source.next(), NextOutput::Wait(Some(_))));
+    }
+
+    /// With the queue empty, a buffer that holds the checkpoint's step flushes
+    /// at once, without a wait for its time or for the next step.
+    #[test]
+    fn the_buffer_flushes_at_a_checkpoint_with_an_empty_queue() {
+        let mut fixture = Fixture::new(buffer(1_000, Some(Duration::from_secs(3_600))));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+        assert!(matches!(fixture.source.next(), NextOutput::Wait(Some(_))));
+
+        fixture.status.arm_output_checkpoint(10, 7);
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2));
+        fixture.source.delivered();
+        assert!(matches!(fixture.source.next(), NextOutput::Wait(None)));
+    }
+
+    /// A buffer whose last step is before the checkpoint's also flushes at
+    /// once: the entry of the checkpoint's step need not be in the buffer.
+    #[test]
+    fn the_buffer_flushes_when_its_last_step_is_before_the_checkpoint() {
+        let mut fixture = Fixture::new(buffer(1_000, Some(Duration::from_secs(3_600))));
+        fixture.queue(OutputBatchType::Delta, 6, Some(2), Some(10));
+        assert!(fixture.again());
+
+        fixture.status.arm_output_checkpoint(10, 7);
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2));
+        assert_eq!(progress_of(&batch), Some(10));
+    }
+
+    /// A second checkpoint splits the buffer again, and the steps between
+    /// the two checkpoints go out in one flush.
+    #[test]
+    fn a_second_checkpoint_splits_the_buffer_again() {
+        let mut fixture = Fixture::new(buffer(1_000, None));
+        fixture.queue(OutputBatchType::Delta, 7, Some(2), Some(10));
+        assert!(fixture.again());
+        fixture.status.arm_output_checkpoint(10, 7);
+        assert_eq!(rows_of(&fixture.batch()), Some(2));
+        fixture.source.delivered();
+
+        fixture.queue(OutputBatchType::Delta, 8, Some(1), Some(20));
+        fixture.queue(OutputBatchType::Delta, 9, Some(1), Some(30));
+        assert!(fixture.again());
+        assert!(fixture.again());
+        fixture.status.arm_output_checkpoint(30, 9);
+        fixture.queue(OutputBatchType::Delta, 10, Some(5), Some(40));
+
+        let batch = fixture.batch();
+        assert_eq!(rows_of(&batch), Some(2), "steps 8 and 9 only");
+        assert_eq!(progress_of(&batch), Some(30));
+        fixture.source.delivered();
+        assert!(fixture.again());
+        assert_eq!(fixture.counts(), (0, 5, 30));
     }
 
     /// A buffer that is not due tells the thread to wait no longer than the
