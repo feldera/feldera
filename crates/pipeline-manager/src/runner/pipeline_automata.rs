@@ -28,7 +28,8 @@ use crate::runner::pipeline_logs::{
 use chrono::{DateTime, Utc};
 use feldera_types::config::LegacySpelling;
 use feldera_types::config::{DynamicConfig, DynamicResources, PipelineConfig};
-use feldera_types::error::ErrorResponse;
+use feldera_types::error::DetailedError;
+use feldera_types::error::{ErrorResponse, debug_detail};
 use feldera_types::runtime_status::{
     ExtendedRuntimeStatus, RuntimeDesiredStatus, RuntimeStatus, RuntimeStatusDetails,
     StorageStatusDetails,
@@ -428,10 +429,11 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                             error!(
                                 pipeline_id = %pipeline_id,
                                 pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                                "Automaton encountered a database error after {:.1}s, retrying in {} seconds (retry no. {})... Error was: {e}",
+                                "Automaton encountered a database error after {:.1}s, retrying in {} seconds (retry no. {})... Error was: {}",
                                 cycle_start.elapsed().as_secs_f64(),
                                 backoff_timeout.as_secs(),
-                                self.database_error_counter
+                                self.database_error_counter,
+                                e.log_message()
                             );
                             poll_timeout = backoff_timeout;
                         }
@@ -1369,8 +1371,9 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                                 warn!(message)
                             }
                             Err(e) => error!(
-                                "Failed to set program status to Pending for pipeline {}: {e}",
-                                self.pipeline_id
+                                "Failed to set program status to Pending for pipeline {}: {}",
+                                self.pipeline_id,
+                                e.log_message()
                             ),
                         }
 
@@ -1820,11 +1823,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                                     storage_status_details: None,
                                 }),
                                 _ => {
-                                    warn!(
-                                        pipeline_id = %pipeline_id,
-                                        pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                                        "Pipeline status is unavailable because the endpoint responded with 503 Service Unavailable: {error_response:?}"
-                                    );
+                                    log_unavailable_status(pipeline_id, self.pipeline_name.as_deref(), &error_response);
                                     Ok(ExtendedRuntimeStatus {
                                         runtime_status: RuntimeStatus::Unavailable,
                                         runtime_status_details: RuntimeStatusDetails::new_only_reason(&format!("Pipeline status response (503 Service Unavailable) is an error:\n{error_response:?}")).serialize_guaranteed(),
@@ -1850,10 +1849,10 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                             error: format!("Error response cannot be deserialized due to: {e}. Response was:\n{body:#}"),
                         })
                     });
-                    error!(
-                        pipeline_id = %pipeline_id,
-                        pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                        "Pipeline has fatal runtime error and will be stopped. Error: {error_response:?}"
+                    log_fatal_runtime_error(
+                        pipeline_id,
+                        self.pipeline_name.as_deref(),
+                        &error_response,
                     );
                     Err(error_response)
                 }
@@ -2118,6 +2117,88 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
         } else {
             Action::StorageTransitionToCleared
         }
+    }
+}
+
+/// Logs a 503 answer of the pipeline to a status request. The message and the
+/// details can quote a value of the data, so only the `debug` level has them:
+/// the pipeline status has them in full.
+fn log_unavailable_status(
+    pipeline_id: PipelineId,
+    pipeline_name: Option<&str>,
+    error_response: &ErrorResponse,
+) {
+    warn!(
+        pipeline_id = %pipeline_id,
+        pipeline = pipeline_name.unwrap_or("N/A"),
+        "Pipeline status is unavailable because the endpoint responded with 503 Service Unavailable. Error code: {} (message withheld, see the debug level)",
+        error_response.error_code
+    );
+    debug!(
+        pipeline_id = %pipeline_id,
+        "503 Service Unavailable from the pipeline: {}",
+        debug_detail(&format!("{error_response:?}"))
+    );
+}
+
+/// Logs the fatal error of the pipeline. Its message can quote a value of the
+/// data, so only the `debug` level has it: the pipeline status has it in full.
+fn log_fatal_runtime_error(
+    pipeline_id: PipelineId,
+    pipeline_name: Option<&str>,
+    error_response: &ErrorResponse,
+) {
+    error!(
+        pipeline_id = %pipeline_id,
+        pipeline = pipeline_name.unwrap_or("N/A"),
+        "Pipeline has fatal runtime error and will be stopped. Error code: {}. \
+         The pipeline status has the message",
+        error_response.error_code
+    );
+    debug!(
+        pipeline_id = %pipeline_id,
+        "Fatal runtime error of the pipeline: {}",
+        debug_detail(&error_response.message)
+    );
+}
+
+/// The log of an error answer of the pipeline has its error code at the
+/// `info` level and above, and the start of its text at `debug`.
+#[cfg(test)]
+mod log_test {
+    use super::{log_fatal_runtime_error, log_unavailable_status};
+    use crate::db::types::pipeline::PipelineId;
+    use crate::test_log_capture::Capture;
+    use feldera_types::error::ErrorResponse;
+    use uuid::Uuid;
+
+    fn error_response() -> ErrorResponse {
+        ErrorResponse {
+            message: "cannot cast 'record-2136' to INTEGER".to_string(),
+            error_code: "RuntimeError".into(),
+            details: serde_json::json!({ "row": "detail-2136" }),
+        }
+    }
+
+    #[test]
+    fn an_unavailable_status_is_logged_by_its_code() {
+        let log = Capture::start();
+        log_unavailable_status(PipelineId(Uuid::nil()), Some("p1"), &error_response());
+        let other = log.info_and_above();
+        assert!(other.contains("Error code: RuntimeError"), "{other}");
+        assert!(other.contains("message withheld"), "{other}");
+        assert!(!other.contains("2136"), "{other}");
+        assert!(log.debug().contains("record-2136"), "{}", log.debug());
+    }
+
+    #[test]
+    fn a_fatal_runtime_error_is_logged_by_its_code() {
+        let log = Capture::start();
+        log_fatal_runtime_error(PipelineId(Uuid::nil()), Some("p1"), &error_response());
+        let other = log.info_and_above();
+        assert!(other.contains("Error code: RuntimeError"), "{other}");
+        assert!(!other.contains("2136"), "{other}");
+        assert!(log.debug().contains("record-2136"), "{}", log.debug());
     }
 }
 

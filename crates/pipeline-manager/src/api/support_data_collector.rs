@@ -24,7 +24,7 @@ use actix_web::rt::time::timeout;
 use awc::Client;
 use chrono::{DateTime, Utc};
 use feldera_types::adapter_stats::{INVALID_BYTES_MARKER, INVALID_FRAGMENT_MARKER};
-use feldera_types::error::ErrorResponse;
+use feldera_types::error::{DetailedError, ErrorResponse, debug_detail};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
@@ -1506,7 +1506,12 @@ impl SupportDataCollector {
             }
 
             if let Err(e) = self.run_iteration().await {
-                error!("Support data collector iteration failed: {}", e);
+                // The error can hold a stored deployment error, which can quote a record.
+                error!("Support data collector iteration failed: {}", log_text(&*e));
+                debug!(
+                    "Support data collector iteration failed: {}",
+                    debug_detail(&e.to_string())
+                );
                 // Sleep for a short time before retrying, but exit early on shutdown
                 if self.sleep_or_shutdown(backoff_duration).await {
                     info!("Support data collector shutting down (post-error)");
@@ -1655,7 +1660,8 @@ impl SupportDataCollector {
                     error!(
                         pipeline_id = %entry.pipeline_id,
                         pipeline = "N/A",
-                        "Failed to collect support data: {e}"
+                        "Failed to collect support data: {}",
+                        log_text(e.as_ref())
                     );
 
                     // Try again in a minute.
@@ -1701,7 +1707,8 @@ impl SupportDataCollector {
                 error!(
                     pipeline_id = %entry.pipeline_id,
                     pipeline = "N/A",
-                    "Failed to get pipeline: {e}"
+                    "Failed to get pipeline: {}",
+                    e.log_message()
                 );
                 return Err(e.into());
             }
@@ -1732,7 +1739,8 @@ impl SupportDataCollector {
             error!(
                 pipeline_id = %pipeline.id,
                 pipeline = %pipeline.name,
-                "Failed to cleanup old support data collections: {err}"
+                "Failed to cleanup old support data collections: {}",
+                log_text(err.as_ref())
             );
         }
 
@@ -1800,6 +1808,44 @@ impl SupportDataCollector {
             );
         }
         Ok(())
+    }
+}
+
+/// The text of an error for a log at the `info` level and above: the log text
+/// of a database or manager error, which leaves out stored values that can
+/// hold pipeline data.
+fn log_text(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
+    if let Some(error) = error.downcast_ref::<crate::db::error::DBError>() {
+        error.log_message()
+    } else if let Some(error) = error.downcast_ref::<crate::error::ManagerError>() {
+        error.log_message()
+    } else {
+        error.to_string()
+    }
+}
+
+#[cfg(test)]
+mod log_text_test {
+    use super::log_text;
+    use crate::db::error::DBError;
+    use crate::error::ManagerError;
+
+    /// A boxed database or manager error gives its log text, which leaves out
+    /// the stored value. Another error gives its own text.
+    #[test]
+    fn a_boxed_error_gives_its_log_text() {
+        type Boxed = Box<dyn std::error::Error + Send + Sync>;
+        let db = || DBError::InvalidJsonData {
+            data: "{\"k\": \"record-2136\"".to_string(),
+            error: "EOF".to_string(),
+        };
+        assert!(db().to_string().contains("record-2136"));
+        let boxed: Boxed = Box::new(db());
+        assert!(!log_text(boxed.as_ref()).contains("record-2136"));
+        let boxed: Boxed = Box::new(ManagerError::from(db()));
+        assert!(!log_text(boxed.as_ref()).contains("record-2136"));
+        let boxed: Boxed = "plain".into();
+        assert_eq!(log_text(boxed.as_ref()), "plain");
     }
 }
 

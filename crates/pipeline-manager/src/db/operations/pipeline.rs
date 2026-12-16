@@ -34,12 +34,13 @@ use deadpool_postgres::Transaction;
 use feldera_types::config::FtConfig;
 use feldera_types::config::ResourceConfig;
 use feldera_types::error::ErrorResponse;
+use feldera_types::error::{DetailedError, debug_detail};
 use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
 use feldera_types::size::ConfigSize;
 use rmp_serde::{from_slice, to_vec};
 use serde_json::json;
 use tokio_postgres::Row;
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// Reports whether a storage size of `resources` differs between two runtime
@@ -2702,10 +2703,17 @@ pub(crate) async fn get_support_bundle_data(
         match bundle {
             Ok(bundle) => bundles.push(bundle),
             Err(e) => {
+                // A decode error can quote a field of the bundle, such as its logs.
                 warn!(
                     pipeline_id = %pipeline_id,
                     pipeline = "N/A",
-                    "Skipped support bundle data: {e}"
+                    "Skipped support bundle data: {}",
+                    e.log_message()
+                );
+                debug!(
+                    pipeline_id = %pipeline_id,
+                    "Skipped support bundle data: {}",
+                    debug_detail(&e.to_string())
                 );
             }
         }

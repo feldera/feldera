@@ -28,6 +28,7 @@ use crate::has_unstable_feature;
 use aws_lc_rs::digest;
 use chrono::{DateTime, Utc};
 use feldera_types::config::PipelineConfigProgramInfo;
+use feldera_types::error::DetailedError;
 use futures_util::stream;
 use indoc::formatdoc;
 use std::collections::{BTreeMap, HashSet};
@@ -167,7 +168,8 @@ pub async fn rust_compiler_task(
                 e => {
                     unexpected_error = true;
                     error!(
-                        "Rust worker {worker_id}: compilation canceled: unexpected database error occurred: {e}"
+                        "Rust worker {worker_id}: compilation canceled: unexpected database error occurred: {}",
+                        e.log_message()
                     );
                 }
             }
@@ -2060,7 +2062,8 @@ pub(super) async fn run_cargo_build(
                                 error!(
                                     pipeline_id = %pipeline_id,
                                     pipeline = pipeline_name_for_log,
-                                    "Rust compilation outdated check failed due to database error: {e}"
+                                    "Rust compilation outdated check failed due to database error: {}",
+                                    e.log_message()
                                 )
                                 // As preemption check failing is not fatal, compilation will continue
                             }

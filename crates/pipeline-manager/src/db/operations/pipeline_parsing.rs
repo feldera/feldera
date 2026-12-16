@@ -20,10 +20,10 @@ use crate::diagnostic_redaction::{
     redact_connection_credentials, redact_connection_credentials_in_json,
 };
 use chrono::{DateTime, Utc};
-use feldera_types::error::ErrorResponse;
+use feldera_types::error::{ErrorResponse, debug_detail};
 use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
 use tokio_postgres::Row;
-use tracing::error;
+use tracing::{debug, error};
 use uuid::Uuid;
 
 /// Every pipeline table column, in the order expected when parsing a row into a
@@ -588,7 +588,15 @@ fn deserialize_program_error(s: &str) -> Result<ProgramError, DBError> {
 /// TODO: can be removed once no longer needed as fallback
 fn deserialize_program_error_with_default(s: &str) -> ProgramError {
     deserialize_program_error(s).unwrap_or_else(|e| {
-        error!("Backward incompatibility detected: the following string:\n{s}\n\n... is not a valid program error due to: {e}");
+        // The compiler messages can quote the SQL program: debug level only.
+        error!(
+            "Backward incompatibility detected: a stored program error is not valid \
+             (the text and the error are in the log at the debug level)"
+        );
+        debug!(
+            "The stored program error is not valid: {}",
+            debug_detail(&format!("{e}; text: {s}"))
+        );
         ProgramError {
             sql_compilation: None,
             rust_compilation: None,
