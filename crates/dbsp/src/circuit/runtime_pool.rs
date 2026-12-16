@@ -297,13 +297,13 @@ impl RuntimePool {
         self.0.runtime.set_memory_limit(max_rss, container_limit);
     }
 
-    pub(super) fn panic_info(&self) -> Vec<(usize, ThreadType, WorkerPanicInfo)> {
+    fn panic_info(&self) -> Vec<(usize, ThreadType, WorkerPanicInfo)> {
         self.0.runtime.collect_panic_info()
     }
-    pub(super) fn panicked(&self) -> bool {
+    fn panicked(&self) -> bool {
         self.0.runtime.panicked()
     }
-    pub(super) fn panic_receiver(&self) -> Receiver<()> {
+    fn panic_receiver(&self) -> Receiver<()> {
         self.0.runtime.panic_receiver()
     }
 
@@ -399,6 +399,7 @@ impl RuntimePool {
         }
         let registration = Registration {
             pool: self.clone(),
+            runtime,
             worker,
             id,
         };
@@ -441,8 +442,7 @@ impl RuntimePool {
                 });
             }
         };
-        let handle = RuntimeHandle::pooled(runtime, registration);
-        let dbsp = DBSPAsyncHandle::new(handle, commands, fingerprint, execution_nanos);
+        let dbsp = DBSPAsyncHandle::new(registration, commands, fingerprint, execution_nanos);
         Ok((dbsp, io))
     }
 }
@@ -499,18 +499,40 @@ fn validate(config: &CircuitConfig) -> Result<(), Error> {
 
 #[derive(Debug)]
 pub(super) struct Registration {
-    pub(super) pool: RuntimePool,
+    pool: RuntimePool,
+    runtime: Runtime,
     worker: usize,
     id: u64,
 }
 impl Registration {
+    pub(super) fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
     pub(super) fn wake(&self) {
         let _ = self.pool.0.senders[self.worker].send(Message::Wake(self.id));
     }
     pub(super) fn on_pool_thread(&self) -> bool {
         self.pool.0.on_pool_thread()
     }
-    pub(super) fn remove(&self) {
+    pub(super) fn collect_panic_info(&self) -> Vec<(usize, ThreadType, WorkerPanicInfo)> {
+        self.pool.panic_info()
+    }
+    pub(super) fn panicked(&self) -> bool {
+        self.pool.panicked()
+    }
+    pub(super) fn kill_async(self) {
+        self.runtime.stop();
+        self.runtime.unpark_aux_threads();
+        self.wake();
+    }
+    pub(super) fn kill(self) {
+        assert!(
+            !self.on_pool_thread(),
+            "cannot kill or drop a pooled circuit from its own pool worker"
+        );
+        self.runtime.set_caller_waits_cleanup();
+        self.runtime.stop();
+        self.runtime.unpark_aux_threads();
         let (sender, receiver) = bounded(1);
         if self.pool.0.senders[self.worker]
             .send(Message::Remove(self.id, Some(sender)))
@@ -518,6 +540,7 @@ impl Registration {
         {
             let _ = receiver.recv();
         }
+        self.runtime.finish_pooled_cleanup();
     }
 }
 impl Drop for Registration {
@@ -559,7 +582,7 @@ impl Drop for Entry {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(self.circuit.take())));
         // Never block a foreground pool worker on background merger or aux
         // thread teardown. Callers outside the pool wait synchronously in
-        // `RuntimeHandle::join`; error and shutdown teardowns finish cleanup
+        // `Registration::kill`; error and shutdown teardowns finish cleanup
         // off the worker thread.
         if !self.runtime.caller_waits_cleanup() {
             self.runtime.finish_pooled_cleanup_async();

@@ -1424,12 +1424,6 @@ impl Runtime {
                 .is_some_and(|pooled| Arc::ptr_eq(&pooled.parent.0, &pool.0))
     }
 
-    pub(super) fn on_own_pool_thread(&self) -> bool {
-        self.inner().pooled().is_some_and(|pooled| {
-            Runtime::runtime().is_some_and(|current| current.belongs_to_pool(&pooled.parent))
-        })
-    }
-
     pub(super) fn is_pooled(&self) -> bool {
         self.inner().pooled().is_some()
     }
@@ -2590,29 +2584,13 @@ impl Drop for MergerTaskGuard {
 /// Handle returned by `Runtime::run`.
 #[derive(Debug)]
 pub struct RuntimeHandle {
-    registration: Option<super::runtime_pool::Registration>,
     runtime: Runtime,
     workers: Vec<(JoinHandle<()>, Unparker)>,
 }
 
 impl RuntimeHandle {
     fn new(runtime: Runtime, workers: Vec<(JoinHandle<()>, Unparker)>) -> Self {
-        Self {
-            runtime,
-            workers,
-            registration: None,
-        }
-    }
-
-    pub(super) fn pooled(
-        runtime: Runtime,
-        registration: super::runtime_pool::Registration,
-    ) -> Self {
-        Self {
-            runtime,
-            registration: Some(registration),
-            workers: Vec::new(),
-        }
+        Self { runtime, workers }
     }
 
     /// Unpark worker thread.
@@ -2621,11 +2599,7 @@ impl RuntimeHandle {
     /// This method unparks a thread after sending a command to it or
     /// when killing a circuit.
     pub(super) fn unpark_worker(&self, worker: usize) {
-        if let Some(registration) = &self.registration {
-            registration.wake();
-        } else {
-            self.workers[worker].1.unpark();
-        }
+        self.workers[worker].1.unpark();
     }
 
     /// Returns reference to the runtime.
@@ -2641,9 +2615,6 @@ impl RuntimeHandle {
     /// even if the circuit has not been fully evaluated for the current
     /// clock cycle.
     pub fn kill(self) -> ThreadResult<()> {
-        if self.registration.is_some() {
-            return self.join();
-        }
         self.kill_async();
         self.join()
     }
@@ -2651,12 +2622,6 @@ impl RuntimeHandle {
     // Signals all worker threads to exit, and returns immediately without
     // waiting for them to exit.
     pub fn kill_async(&self) {
-        if let Some(registration) = &self.registration {
-            self.runtime.stop();
-            self.runtime.inner().unpark_aux_threads();
-            registration.wake();
-            return;
-        }
         self.runtime.inner().kill_signal.raise();
         for (_worker, unparker) in self.workers.iter() {
             unparker.unpark();
@@ -2670,18 +2635,6 @@ impl RuntimeHandle {
     /// then until every aux thread registered with [Runtime::spawn_aux_thread]
     /// has terminated too.
     pub fn join(self) -> ThreadResult<()> {
-        if let Some(registration) = self.registration {
-            assert!(
-                !registration.on_pool_thread(),
-                "cannot kill or drop a pooled circuit from its own pool worker"
-            );
-            self.runtime.set_caller_waits_cleanup();
-            self.runtime.stop();
-            self.runtime.inner().unpark_aux_threads();
-            registration.remove();
-            self.runtime.finish_pooled_cleanup();
-            return Ok(());
-        }
         // Insist on joining all threads even if some of them fail.
         #[allow(clippy::needless_collect)]
         let results: Vec<ThreadResult<()>> = self
@@ -2738,9 +2691,6 @@ impl RuntimeHandle {
     pub fn collect_panic_info(&self) -> Vec<(usize, ThreadType, WorkerPanicInfo)> {
         let mut result = Vec::new();
 
-        if let Some(registration) = &self.registration {
-            return registration.pool.panic_info();
-        }
         for worker in 0..self.workers.len() {
             for thread_type in [ThreadType::Foreground, ThreadType::Background] {
                 if let Some(panic_info) = self.worker_panic_info(worker, thread_type) {
@@ -2753,22 +2703,12 @@ impl RuntimeHandle {
 
     /// Returns true if any worker has panicked.
     pub fn panicked(&self) -> bool {
-        if let Some(registration) = &self.registration {
-            return registration.pool.panicked();
-        }
         self.runtime.inner().panic_signal.is_raised()
     }
 
     /// Returns a receiver that becomes ready, as disconnected, once any
     /// runtime thread has panicked.
-    ///
-    /// For a pooled circuit, this is the pool's receiver: a panic in any
-    /// circuit of the pool, this one included, fails the whole pool and
-    /// raises the pool's signal.
     pub(crate) fn panic_receiver(&self) -> Receiver<()> {
-        if let Some(registration) = &self.registration {
-            return registration.pool.panic_receiver();
-        }
         self.runtime.panic_receiver()
     }
 }

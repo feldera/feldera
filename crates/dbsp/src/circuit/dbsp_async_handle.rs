@@ -1,8 +1,8 @@
 //! Asynchronous handle to control a pooled single-worker DBSP circuit.
 
 use super::dbsp_handle::WorkersCommitProgress;
-use super::runtime::{RuntimeHandle, WorkerPanicInfo};
-use super::runtime_pool::unsupported;
+use super::runtime::WorkerPanicInfo;
+use super::runtime_pool::{Registration, unsupported};
 use crate::circuit::metrics::{DBSP_STEP, DBSP_STEP_LATENCY_MICROSECONDS};
 use crate::circuit::schedule::CommitProgress;
 use crate::profile::{DbspProfile, HostProfile, WorkerProfile};
@@ -67,7 +67,7 @@ pub(super) type PoolRequest = (
 /// discarded cleanly.
 #[derive(Debug)]
 pub struct DBSPAsyncHandle {
-    runtime: Option<RuntimeHandle>,
+    registration: Option<Registration>,
     command_sender: Option<Sender<PoolRequest>>,
     fingerprint: u64,
     main_transaction_start: Option<Instant>,
@@ -79,13 +79,13 @@ pub struct DBSPAsyncHandle {
 
 impl DBSPAsyncHandle {
     pub(super) fn new(
-        runtime: RuntimeHandle,
+        registration: Registration,
         command_sender: Sender<PoolRequest>,
         fingerprint: u64,
         execution_nanos: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            runtime: Some(runtime),
+            registration: Some(registration),
             command_sender: Some(command_sender),
             fingerprint,
             main_transaction_start: None,
@@ -94,7 +94,7 @@ impl DBSPAsyncHandle {
     }
 
     pub fn runtime(&self) -> &Runtime {
-        self.runtime.as_ref().unwrap().runtime()
+        self.registration.as_ref().unwrap().runtime()
     }
 
     pub fn fingerprint(&self) -> u64 {
@@ -119,20 +119,21 @@ impl DBSPAsyncHandle {
 
     fn kill_inner(&mut self) -> ThreadResult<()> {
         self.command_sender = None;
-        self.runtime.take().unwrap().kill()
+        self.registration.take().unwrap().kill();
+        Ok(())
     }
 
     fn kill_async(&mut self) {
         self.command_sender = None;
-        if let Some(runtime) = self.runtime.take() {
-            runtime.kill_async();
+        if let Some(registration) = self.registration.take() {
+            registration.kill_async();
         }
     }
 
     fn collect_panic_info(&self) -> Option<Vec<(usize, ThreadType, WorkerPanicInfo)>> {
-        self.runtime
+        self.registration
             .as_ref()
-            .map(|runtime| runtime.collect_panic_info())
+            .map(|registration| registration.collect_panic_info())
     }
 
     fn channel_error(&self) -> DbspError {
@@ -145,16 +146,16 @@ impl DBSPAsyncHandle {
     }
 
     fn panicked(&self) -> bool {
-        self.runtime
+        self.registration
             .as_ref()
-            .is_some_and(|runtime| runtime.panicked())
+            .is_some_and(|registration| registration.panicked())
     }
 
     async fn send_command(&mut self, command: PoolCommand) -> Result<PoolResponse, DbspError> {
-        let Some(handle) = &self.runtime else {
+        let Some(registration) = &self.registration else {
             return Err(DbspError::Runtime(RuntimeError::Terminated));
         };
-        if handle.runtime().on_own_pool_thread() {
+        if registration.on_pool_thread() {
             return Err(unsupported(
                 "submitting commands from a worker of the same pool",
             ));
@@ -171,11 +172,11 @@ impl DBSPAsyncHandle {
             self.kill_async();
             return Err(error);
         }
-        handle.unpark_worker(0);
+        registration.wake();
 
         // A worker blocked on another circuit or a panicked merger thread may
         // never reply, so race the oneshot against panic and cancellation.
-        let runtime = handle.runtime();
+        let runtime = registration.runtime();
         let cancellation = runtime.cancellation_token();
         let panic = runtime.panic_token();
 
@@ -333,7 +334,7 @@ impl DBSPAsyncHandle {
 
     /// Terminate the circuit and wait for its teardown to complete.
     pub fn kill(mut self) -> ThreadResult<()> {
-        if self.runtime.is_some() {
+        if self.registration.is_some() {
             self.kill_inner()
         } else {
             Ok(())
@@ -343,7 +344,7 @@ impl DBSPAsyncHandle {
 
 impl Drop for DBSPAsyncHandle {
     fn drop(&mut self) {
-        if self.runtime.is_some() {
+        if self.registration.is_some() {
             let _ = self.kill_inner();
         }
     }
