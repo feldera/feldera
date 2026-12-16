@@ -1,4 +1,5 @@
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_types::error::debug_detail;
 use feldera_types::secret_redaction::SecretRedactor;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -431,9 +432,15 @@ impl DynamoDBWorker {
                             Some("dynamodb_uniqueness_violation"),
                         );
                     } else {
+                        // The error quotes the key and its records.
                         warn!(
                             endpoint = %self.endpoint_name,
-                            "dynamodb: skipping non-unique output key: {}", self.redactor.redact(&format!("{e:#}"))
+                            "dynamodb: skipping a non-unique output key; the key and its records are in the log at the debug level"
+                        );
+                        debug!(
+                            endpoint = %self.endpoint_name,
+                            "dynamodb: skipping non-unique output key: {}",
+                            debug_detail(&self.redactor.redact(&format!("{e:#}")))
                         );
                     }
                     None
@@ -570,7 +577,12 @@ impl DynamoDBWorker {
                         // These chunks gave up, so their items are lost.
                         warn!(
                             endpoint = %self.endpoint_name,
-                            "dynamodb: write error(s) on shutdown (data may be lost): {}", self.redactor.redact(&format!("{error:#}"))
+                            "dynamodb: write error(s) on shutdown (data may be lost); the error text is in the log at the debug level"
+                        );
+                        debug!(
+                            endpoint = %self.endpoint_name,
+                            "dynamodb: write error(s) on shutdown: {}",
+                            debug_detail(&self.redactor.redact(&format!("{error:#}")))
                         );
                         if let Some(controller) = self.controller.upgrade() {
                             controller.output_transport_error(

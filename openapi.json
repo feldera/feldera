@@ -10916,7 +10916,7 @@
           "verbose": {
             "type": "integer",
             "format": "int32",
-            "description": "Enable verbose logging.\n\nWhen enabled, the connector will log detailed information at INFO level.\n\nSupported values:\n* 0 - no verbose logging\n* 1 - log all Delta log entries in the log-following modes.\n* >1 - reserved for future use",
+            "description": "Enable verbose logging.\n\nSupported values:\n* 0 - no verbose logging\n* 1 - log all Delta log entries in the log-following modes: the table\nversion and the number of actions at INFO level, and the start of\neach action at DEBUG level. An action names a data file and holds\nits statistics, which are data of the table.\n* >1 - reserved for future use",
             "minimum": 0
           },
           "version": {

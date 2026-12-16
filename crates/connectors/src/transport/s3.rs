@@ -17,6 +17,7 @@ use feldera_adapterlib::{
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
+use feldera_types::error::debug_detail;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::s3::S3InputConfig;
 use feldera_types::{config::FtModel, program_schema::Relation};
@@ -90,6 +91,22 @@ fn listing_error_message(error: &AnyError) -> String {
         }
     }
     format!("{error:#}")
+}
+
+/// The part of [`listing_error_message`] that is safe for the log at `info`
+/// and above: the HTTP status and the error code. The message of the store can
+/// quote a key or a prefix, which can hold partition values.
+fn listing_error_summary(error: &AnyError) -> String {
+    if let Some(SdkError::ServiceError(context)) =
+        error.downcast_ref::<SdkError<ListObjectsV2Error>>()
+    {
+        let status = context.raw().status().as_u16();
+        return match context.err().code() {
+            Some(code) => format!("HTTP {status} {code}"),
+            None => format!("HTTP {status}"),
+        };
+    }
+    "the store did not answer".to_string()
 }
 
 /// Number of object paths in the queue.
@@ -564,7 +581,14 @@ impl S3InputReader {
                             let message = list_redactor
                                 .redact(&listing_error_message(&e))
                                 .into_owned();
-                            error!("Could not fetch object keys: {message}");
+                            error!(
+                                "Could not fetch object keys: {}; the error text is in the log at the debug level",
+                                listing_error_summary(&e)
+                            );
+                            tracing::debug!(
+                                "Could not fetch object keys: {}",
+                                debug_detail(&message)
+                            );
                             if listing_error_is_transient(&e) && retries < config_clone.max_retries
                             {
                                 // Resume after the last key listed, not with the
@@ -697,8 +721,16 @@ impl S3InputReader {
                                         Err(e) => {
                                             if retry_counter < max_retries {
                                                 let backoff_duration = retry_backoff(retry_counter);
+                                                // The key can hold partition values, and the
+                                                // error can quote the key.
                                                 tracing::warn!(
-                                                    "could not fetch object '{key}': {e:?}; retrying ({retry_counter}/{max_retries}) in {backoff_duration:?}",
+                                                    "could not fetch an object from bucket '{bucket_name}'; retrying ({retry_counter}/{max_retries}) in {backoff_duration:?}; the object key and the error text are in the log at the debug level",
+                                                );
+                                                tracing::debug!(
+                                                    "{}",
+                                                    debug_detail(&format!(
+                                                        "could not fetch object '{key}': {e:?}"
+                                                    ))
                                                 );
                                                 tokio::time::sleep(backoff_duration).await;
                                                 retry_counter += 1;
@@ -782,11 +814,14 @@ impl S3InputReader {
                                             let error_offset =
                                                 latest_start_offset + latest_buf.len() as u64;
                                             tracing::warn!(
+                                                "error reading an object at offset '{error_offset}'; retrying: ({reading_errors}/{max_retries}); the object key and the error text are in the log at the debug level",
+                                            );
+                                            tracing::debug!(
                                                 "{}",
-                                                redactor.redact(&format!(
-                                                    "error reading object '{}' at offset '{error_offset}': {e:?}; retrying: ({reading_errors}/{max_retries})",
+                                                debug_detail(&redactor.redact(&format!(
+                                                    "error reading object '{}' at offset '{error_offset}': {e:?}",
                                                     partially_processed_key.key
-                                                ))
+                                                )))
                                             );
 
                                             if reading_errors > max_retries {
@@ -1626,6 +1661,22 @@ pub mod test {
     /// A listing error with only an error code, as S3 reports most of them.
     fn coded(code: &str) -> ListObjectsV2Error {
         ListObjectsV2Error::generic(ErrorMetadata::builder().code(code).build())
+    }
+
+    #[test]
+    fn the_listing_error_summary_has_no_message() {
+        use crate::transport::s3::listing_error_summary;
+
+        let message = ListObjectsV2Error::generic(
+            ErrorMetadata::builder()
+                .code("AccessDenied")
+                .message("denied for prefix customer=2136/")
+                .build(),
+        );
+        let summary = listing_error_summary(&service_error(403, message));
+        assert_eq!(summary, "HTTP 403 AccessDenied");
+        let summary = listing_error_summary(&anyhow!("no route to customer=2136/"));
+        assert!(!summary.contains("2136"), "{summary}");
     }
 
     #[test]

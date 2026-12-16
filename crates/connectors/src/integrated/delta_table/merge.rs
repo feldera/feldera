@@ -29,11 +29,12 @@ use deltalake::protocol::DeltaOperation;
 use deltalake::table::config::TablePropertiesExt;
 use deltalake::{DeltaTable, DeltaTableError};
 use feldera_adapterlib::utils::backoff::calculate_backoff_delay;
+use feldera_types::error::debug_detail;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
 use tokio::time::sleep;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// How many times one object-store request is attempted before the flush gives up on it.
 ///
@@ -73,7 +74,17 @@ where
             }
             Err(e) => {
                 let backoff = calculate_backoff_delay(attempt - 1);
-                warn!("error {description} (attempt {attempt}, retrying in {backoff:?}): {e}");
+                // `description` names a data file, and a data file path can hold partition
+                // values; the error text can quote it too.  Both go to `debug`.
+                warn!(
+                    "error in an object-store request (attempt {attempt}, retrying in \
+                     {backoff:?}); the request and the error text are in the log at the debug \
+                     level"
+                );
+                debug!(
+                    "{}",
+                    debug_detail(&format!("error {description} (attempt {attempt}): {e}"))
+                );
                 sleep(backoff).await;
             }
         }
@@ -203,19 +214,31 @@ pub(crate) async fn commit_actions(
                     }
                     Err(e) => {
                         let checkpoint_due = checkpoint_due(table, version);
+                        // The error texts can quote a data file path, so they go to `debug`.
                         warn!(
                             "committed Delta table version {version}, but its post-commit hook \
-                             failed{}: {e:?}",
+                             failed{}; the error text is in the log at the debug level",
                             if checkpoint_due {
                                 " (checkpoint not written)"
                             } else {
                                 " (no checkpoint was due: reloading or cleaning up the log failed)"
                             }
                         );
+                        debug!(
+                            "post-commit hook error at Delta table version {version}: {}",
+                            debug_detail(&format!("{e:?}"))
+                        );
                         // Best effort.  An error here must not fail the commit either, so the
                         // caller reloads the table before its next lookup.
                         if let Err(e) = table.update_incremental(Some(version)).await {
-                            warn!("error reloading the Delta table at version {version}: {e:?}");
+                            warn!(
+                                "error reloading the Delta table at version {version}; the error \
+                                 text is in the log at the debug level"
+                            );
+                            debug!(
+                                "error reloading the Delta table at version {version}: {}",
+                                debug_detail(&format!("{e:?}"))
+                            );
                         }
                         PostCommitHook::Failed {
                             version,
@@ -360,5 +383,28 @@ mod retry_test {
             "{result:?}"
         );
         assert_eq!(calls, IO_ATTEMPTS);
+    }
+
+    /// A data file path can hold partition values, so it goes to `debug` only.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_logs_the_data_file_at_debug_only() {
+        let log = crate::test::log_capture::Log::default();
+        let _guard = log.set_default();
+        let path = "year=2026/customer=42/part-0.parquet";
+        let mut calls = 0;
+        retry_io(&format!("probing Delta data file '{path}'"), || {
+            calls += 1;
+            let outcome = match calls {
+                1 => Err(transient(format!("object not found: {path}"))),
+                _ => Ok(()),
+            };
+            async move { outcome }
+        })
+        .await
+        .unwrap();
+        let (info, debug) = (log.info_and_above(), log.debug());
+        assert!(info.contains("attempt 1"), "{info}");
+        assert!(!info.contains("customer=42"), "{info}");
+        assert!(debug.contains("customer=42"), "{debug}");
     }
 }

@@ -32,6 +32,7 @@ use feldera_adapterlib::transport::{
 };
 use feldera_types::{
     adapter_stats::ConnectorHealth,
+    error::debug_detail,
     format::json::JsonFlavor,
     library_error::LibraryError,
     program_schema::{Relation, SqlIdentifier},
@@ -258,6 +259,20 @@ enum Reconnect {
     GaveUp(Option<anyhow::Error>),
 }
 
+/// The SQLSTATE of the postgres error in `error`, or `none` when the error has
+/// none. A log line at `info` and above can hold the code, but not the text of
+/// the error, which can quote a row.
+// Reads the raw driver error behind the wrapper, for its code only.
+#[allow(clippy::disallowed_types)]
+fn sqlstate(error: &BackoffError) -> String {
+    let (BackoffError::Temporary(error) | BackoffError::Permanent(error)) = error;
+    error
+        .downcast_ref::<LibraryError>()
+        .and_then(|e| e.downcast_ref::<postgres::Error>())
+        .and_then(postgres::Error::code)
+        .map_or_else(|| "none".to_owned(), |code| code.code().to_owned())
+}
+
 /// A failure of [`PostgresWorker::retry_connecting`].
 struct ReconnectError {
     error: BackoffError,
@@ -339,11 +354,14 @@ fn connect(
     phase: ConnectionPhase,
     health: &WorkerHealth,
 ) -> Result<Client, BackoffError> {
-    let pgcnf = postgres::Config::from_str(&config.uri)
+    let mut pgcnf = postgres::Config::from_str(&config.uri)
         .map_err(LibraryError::wrap)
         .map_err(|e| {
             BackoffError::Permanent(anyhow!("error parsing postgres connection string: {e}"))
         })?;
+    // The driver logs the text of a notice at `info`; it can hold record values.
+    let name = endpoint_name.to_string();
+    pgcnf.notice_callback(move |notice| super::notice::log_notice(&name, &notice));
 
     let tls = make_tls_connector(&config.tls, endpoint_name).map_err(|error| match phase {
         ConnectionPhase::Start => BackoffError::Permanent(error),
@@ -466,10 +484,17 @@ impl PostgresWorker {
         // then, the connector is unhealthy.  If `write_batch` gives up, then
         // `batch_end` reports the dropped batch as an error.
         if e.should_retry() {
+            let code = sqlstate(&e);
             let error = e.inner();
             tracing::warn!(
-                "postgres: worker-thread-{} could not run a statement, so it writes the batch again: {error:#}",
+                "postgres: worker-thread-{} could not run a statement (SQLSTATE {code}), so it \
+                 writes the batch again; the error text is in the log at the debug level",
                 self.health.worker
+            );
+            tracing::debug!(
+                "postgres: worker-thread-{} could not run a statement: {}",
+                self.health.worker,
+                debug_detail(&format!("{error:#}"))
             );
             self.report_unhealthy(&error);
             return;
@@ -742,10 +767,18 @@ These statements were successfully prepared before reconnecting. Does the table 
                     // unable to reach postgres.
                     let retry = e.error.should_retry();
                     let server_answered = e.prepare && e.error.session_stays_open();
+                    let code = sqlstate(&e.error);
                     let error = e.error.inner();
                     tracing::warn!(
-                        "postgres: worker-thread-{} could not connect again: {error:#}",
+                        "postgres: worker-thread-{} could not connect again (attempt \
+                         {n_retries}, SQLSTATE {code}); the error text is in the log at the \
+                         debug level",
                         self.health.worker
+                    );
+                    tracing::debug!(
+                        "postgres: worker-thread-{} could not connect again: {}",
+                        self.health.worker,
+                        debug_detail(&format!("{error:#}"))
                     );
                     if !retry {
                         // `batch_end` reports the dropped batch as an error.
@@ -867,9 +900,15 @@ These statements were successfully prepared before reconnecting. Does the table 
         // `write_batch` reports the connector as unhealthy and writes the
         // batch again.
         tracing::warn!(
-            "postgres: worker-thread-{} could not start a transaction, so it writes the batch again: {:#}",
+            "postgres: worker-thread-{} could not start a transaction (SQLSTATE {}), so it \
+             writes the batch again; the error text is in the log at the debug level",
             self.health.worker,
-            error.inner()
+            sqlstate(&error)
+        );
+        tracing::debug!(
+            "postgres: worker-thread-{} could not start a transaction: {}",
+            self.health.worker,
+            debug_detail(&format!("{:#}", error.inner()))
         );
     }
 
@@ -1077,10 +1116,17 @@ These statements were successfully prepared before reconnecting. Does the table 
                 match self.batch_start_inner() {
                     Ok(()) => failed_starts = 0,
                     Err(e) if e.should_retry() => {
+                        let code = sqlstate(&e);
                         let error = e.inner();
                         tracing::error!(
-                            "postgres: worker-thread-{} could not start a batch again: {error}",
+                            "postgres: worker-thread-{} could not start a batch again (SQLSTATE \
+                             {code}); the error text is in the log at the debug level",
                             self.health.worker,
+                        );
+                        tracing::debug!(
+                            "postgres: worker-thread-{} could not start a batch again: {}",
+                            self.health.worker,
+                            debug_detail(&format!("{error:#}"))
                         );
                         self.report_unhealthy(&error);
                         last_error = Some(error);
@@ -1095,12 +1141,18 @@ These statements were successfully prepared before reconnecting. Does the table 
             match self.batch_end_inner() {
                 Ok(totals) => return Ok(totals),
                 Err(e) if e.should_retry() => {
+                    let code = sqlstate(&e);
                     let error = e.inner();
                     tracing::error!(
                         "postgres: worker-thread-{} lost its transaction while writing a batch \
-                         ({}): {error}",
+                         ({}, SQLSTATE {code}); the error text is in the log at the debug level",
                         self.health.worker,
                         self.attempt_label(attempt),
+                    );
+                    tracing::debug!(
+                        "postgres: worker-thread-{} lost its transaction while writing a batch: {}",
+                        self.health.worker,
+                        debug_detail(&format!("{error:#}"))
                     );
                     self.report_unhealthy(&error);
                     last_error = Some(error);
@@ -1870,6 +1922,21 @@ impl OutputEndpoint for PostgresOutputEndpoint {
 
     fn batch_end(&mut self) -> AnyResult<()> {
         todo!()
+    }
+}
+
+#[cfg(test)]
+mod sqlstate_test {
+    use super::{BackoffError, sqlstate};
+    use anyhow::anyhow;
+
+    /// An error that is not from the server has no SQLSTATE: the log line says
+    /// `none`, and does not fall back to the error text.
+    #[test]
+    fn an_error_without_a_code_gives_none() {
+        let text = "cannot insert the row 'record-2136'";
+        assert_eq!(sqlstate(&BackoffError::Temporary(anyhow!(text))), "none");
+        assert_eq!(sqlstate(&BackoffError::Permanent(anyhow!(text))), "none");
     }
 }
 

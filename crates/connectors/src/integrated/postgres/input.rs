@@ -8,6 +8,7 @@ use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::ParseError;
 use feldera_storage::tokio::TOKIO;
 use feldera_types::config::FtModel;
+use feldera_types::error::debug_detail;
 use feldera_types::format::json::JsonFlavor;
 use feldera_types::library_error::LibraryError;
 use feldera_types::program_schema::Relation;
@@ -405,7 +406,7 @@ impl PostgresInputEndpointInner {
                 last_event_number += 1;
             }
             let value = json!(dynamic_values).to_string();
-            debug!("postgres about to insert {value}");
+            debug!("postgres about to insert {}", debug_detail(&value));
             let ret = input_stream.insert(value.as_ref(), &None);
             if let Err(ret) = ret {
                 errors.push(ParseError::text_event_error(
@@ -492,15 +493,13 @@ async fn connect(
         diagnostic.library(&e, redactor)
     };
 
-    fn spawn_pg_connection_monitor<E>(
-        name: String,
-        conn: impl Future<Output = Result<(), E>> + Send + 'static,
-    ) where
-        E: std::error::Error + Send + Sync + 'static,
+    fn spawn_pg_connection_monitor<S, T>(name: String, conn: tokio_postgres::Connection<S, T>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                let e = LibraryError::wrap(e);
+            if let Err(e) = super::notice::drive_connection(&name, conn).await {
                 error!("postgres {name}: connection error: {e}");
             }
         });

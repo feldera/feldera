@@ -252,7 +252,7 @@ fn basic(id: usize) -> Value {
 ///
 /// Keep the callers under ~200k: the nested columns cost the Python writer
 /// 1.4 GiB there, and three of these tests run at once.
-pub(super) fn data(n_records: usize) -> Vec<Value> {
+pub(crate) fn data(n_records: usize) -> Vec<Value> {
     let mut result = Vec::with_capacity(n_records);
 
     let mut time =

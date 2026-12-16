@@ -1610,6 +1610,12 @@ fn error_handler(
 }
 
 /// Get the log filtering configuration.
+/// The log filter when neither `RUST_LOG` nor the pipeline sets one. The transaction module of
+/// delta-rs logs the error of a failed table maintenance at `warn`, and that error can quote a
+/// data file path, so its warnings stay out of the default log.
+pub(crate) const DEFAULT_LOG_FILTER: &str =
+    "object_store=warn,buoyant_kernel=warn,deltalake_core::kernel::transaction=error,info";
+
 fn get_env_filter(config: &PipelineConfig, deferred_logging: &mut DeferredLogging) -> EnvFilter {
     // The `RUST_LOG` environment variable takes precedence.  It isn't usually
     // set.
@@ -1631,7 +1637,7 @@ fn get_env_filter(config: &PipelineConfig, deferred_logging: &mut DeferredLoggin
     }
 
     // Otherwise, fall back to `INFO`
-    EnvFilter::try_new("object_store=warn,buoyant_kernel=warn,info").unwrap()
+    EnvFilter::try_new(DEFAULT_LOG_FILTER).unwrap()
 }
 
 fn do_bootstrap(
@@ -12213,5 +12219,32 @@ mod test_coordination_pull {
         let capabilities = coordination_capabilities(None);
         assert!(!capabilities.pull_resolved_checkpoint);
         assert!(capabilities.synchronized_inputs);
+    }
+}
+
+#[cfg(test)]
+mod default_log_filter_test {
+    use super::DEFAULT_LOG_FILTER;
+    use crate::test::log_capture::Log;
+    use tracing_subscriber::EnvFilter;
+
+    /// The default filter drops the warnings of the delta-rs transaction module, which can quote
+    /// a data file path, and keeps the warnings of other modules.
+    #[test]
+    fn the_default_filter_drops_delta_rs_transaction_warnings() {
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter(EnvFilter::try_new(DEFAULT_LOG_FILTER).unwrap())
+            .with_writer(log.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "deltalake_core::kernel::transaction", "path-2136");
+            tracing::warn!(target: "dbsp_adapters::server", "kept-2136");
+        });
+        let text = log.info_and_above();
+        assert!(!text.contains("path-2136"), "{text}");
+        assert!(text.contains("kept-2136"), "{text}");
     }
 }
