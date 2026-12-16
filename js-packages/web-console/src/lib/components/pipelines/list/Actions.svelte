@@ -872,7 +872,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
             <span class="fd fd-undo-2 text-[16px]"></span>
             Revert to last run
           </button>
-          <Tooltip placement="top">Discard your changes to the code that ran last</Tooltip>
+          <Tooltip placement="top">Discard your changes</Tooltip>
         {/if}
       </div>
     {/snippet}

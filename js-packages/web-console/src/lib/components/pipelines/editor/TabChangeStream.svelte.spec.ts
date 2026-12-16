@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import { usePipelineActionCallbacks } from '#lib/compositions/pipelines/usePipelineActionCallbacks.svelte.ts'
-import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
 import { ServerDate } from '#lib/compositions/serverTime.ts'
+import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
 
 // The egress streams stay open, and the tests push changes into the latest one
 const egress = vi.hoisted(() => ({

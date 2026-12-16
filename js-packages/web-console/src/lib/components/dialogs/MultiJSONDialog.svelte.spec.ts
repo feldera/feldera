@@ -3,10 +3,11 @@
  * Without `onSave`, it shows a Close button and read-only editors. The pipeline
  * configurations popup omits `onSave` for a caller without `write:pipeline_config`.
  */
+
+import { editor } from 'monaco-editor'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
-import { editor } from 'monaco-editor'
 import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
 import MultiJSONDialog from './MultiJSONDialog.svelte'
 
