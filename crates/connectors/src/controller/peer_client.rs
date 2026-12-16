@@ -27,7 +27,7 @@ pub struct PeerClient {
     host_urls: Vec<Url>,
 
     /// How long [Self::report_output] waits before its first retry.
-    first_retry_delay: Duration,
+    pub(super) first_retry_delay: Duration,
 }
 
 impl PeerClient {
