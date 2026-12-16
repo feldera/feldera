@@ -389,7 +389,7 @@ fn remove_fields(value: Option<&mut serde_json::Value>, fields: &[&str]) {
 /// IR, the copy of the dataflow graph that older collections hold, and the
 /// code excerpts in the compiler messages.
 fn strip_source_code(config: &[u8]) -> BundleResult<Vec<u8>> {
-    let mut config: serde_json::Value = serde_json::from_slice(config)
+    let mut config: serde_json::Value = feldera_types::deep_json::from_slice(config)
         .map_err(|e| format!("Failed to parse the configuration to remove the source code: {e}"))?;
     if !config.is_object() {
         return Err(
@@ -1418,8 +1418,8 @@ fn undecodable(what: &str, error: impl std::fmt::Display) -> String {
 /// gzip-compressed JSON, and returns it compressed again.
 fn redact_pipeline_record(content: &[u8]) -> BundleResult<Vec<u8>> {
     let json = gz_decompress(content).map_err(|e| undecodable("pipeline configuration", e))?;
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&json).map_err(|e| undecodable("pipeline configuration", e))?;
+    let mut record: serde_json::Value = feldera_types::deep_json::from_slice(&json)
+        .map_err(|e| undecodable("pipeline configuration", e))?;
     if let Some(fields) = record.as_object_mut() {
         for name in PIPELINE_RECORD_DIAGNOSTIC_FIELDS {
             if let Some(field) = fields.get_mut(name) {
@@ -2544,6 +2544,29 @@ mod tests {
                 .iter()
                 .any(|failure| failure.file == "pipeline_config.json")
         );
+    }
+
+    /// A pipeline configuration whose circuit IR nests past the default JSON limit is
+    /// stripped of its source code, and redacted, like any other.
+    #[test]
+    fn a_deeply_nested_circuit_ir_is_stripped_and_redacted() {
+        let mut circuit_ir = json!("SOURCE_CODE");
+        for _ in 0..200 {
+            circuit_ir = json!([circuit_ir]);
+        }
+        let config = json!({ "name": "p", "program_info": { "circuit_ir": circuit_ir } });
+        let config_bytes = serde_json::to_vec(&config).unwrap();
+
+        let stripped = strip_source_code(&config_bytes).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stripped).unwrap(),
+            json!({ "name": "p", "program_info": {} })
+        );
+
+        let redacted = redact_pipeline_record(&gz_compress(config_bytes).unwrap()).unwrap();
+        let redacted: serde_json::Value =
+            feldera_types::deep_json::from_slice(&gz_decompress(&redacted).unwrap()).unwrap();
+        assert_eq!(redacted, config);
     }
 
     #[tokio::test]

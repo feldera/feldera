@@ -528,11 +528,13 @@ fn deserialize_diagnostic_json(s: &str) -> Result<serde_json::Value, DBError> {
     Ok(value)
 }
 
-/// Parses string as a JSON value.
+/// Parses string as a JSON value of any nesting depth: the program info holds the circuit IR.
 fn deserialize_json_value(s: &str) -> Result<serde_json::Value, DBError> {
-    serde_json::from_str::<serde_json::Value>(s).map_err(|e| DBError::InvalidJsonData {
-        data: s.to_string(),
-        error: format!("unable to deserialize data string as JSON due to: {e}"),
+    feldera_types::deep_json::from_str::<serde_json::Value>(s).map_err(|e| {
+        DBError::InvalidJsonData {
+            data: s.to_string(),
+            error: format!("unable to deserialize data string as JSON due to: {e}"),
+        }
     })
 }
 
