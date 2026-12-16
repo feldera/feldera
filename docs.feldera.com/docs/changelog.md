@@ -19,7 +19,8 @@ Source edition can be found on github.
   ([#8218](https://github.com/feldera/feldera/issues/8218)). Now the
   pipeline does not complete the checkpoint, so it starts again from the last
   completed checkpoint, if there is one, and produces the output since then
-  again.
+  again. This also applies to a distributed Delta Lake output connector in a
+  multihost pipeline when the host of its leader stops first.
 
 - Bug fix (Python SDK): `listen(...).to_pandas()` and `foreach_chunk` failed with
   `OutOfBoundsDatetime` for a `DATE` or `TIMESTAMP` value before 1677 or after

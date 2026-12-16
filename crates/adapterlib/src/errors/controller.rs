@@ -1281,7 +1281,7 @@ impl Display for ControllerError {
             Self::ControllerExit => {
                 write!(
                     f,
-                    "The pipeline stopped before the command completed. Start the pipeline and send the command again."
+                    "The pipeline stopped before the command completed. If the command is still necessary after the pipeline starts again, send it again."
                 )
             }
             Self::EnterpriseFeature(feature) => {

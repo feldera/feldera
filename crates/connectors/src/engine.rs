@@ -769,15 +769,14 @@ pub trait OutputSource: Send {
     fn delivered(&mut self);
 
     /// Records that the pipeline stopped while the connector sent the batch that [`Self::next`]
-    /// returned last, so the stop may have cut the send short; the thread exits next. By default
-    /// the batch counts as sent ([`Self::delivered`]). A source that keeps a cursor for the
-    /// connector can keep the cursor before the batch instead, so that the connector sends the
-    /// batch again after a restart. The controller's own source does not count the batch, so
-    /// that a checkpoint that waits for the batch is not published. An error of the encoder
-    /// or of the endpoint does not hold a batch back.
-    fn interrupted(&mut self) {
-        self.delivered();
-    }
+    /// returned last, so the stop may have cut the send short; the thread exits next. The batch
+    /// does not count as sent: a source keeps its cursor for the connector before the batch, so
+    /// that the connector sends the batch again after a restart, and a checkpoint that waits for
+    /// the batch is not published. An error of the encoder or of the endpoint does not hold a
+    /// batch back.
+    ///
+    /// By default it does nothing.
+    fn interrupted(&mut self) {}
 
     /// Records that the controller removed the connector, or refused or failed to add it, so
     /// that the source can let go of what it keeps for the connector. It is the last call to
