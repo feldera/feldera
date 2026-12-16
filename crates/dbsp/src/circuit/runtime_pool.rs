@@ -132,13 +132,44 @@ enum Message {
     Shutdown,
 }
 
+#[derive(Clone)]
+struct ShutdownSignal {
+    tx: Arc<Mutex<Option<Sender<()>>>>,
+    rx: Receiver<()>,
+    senders: Vec<Sender<Message>>,
+}
+
+impl ShutdownSignal {
+    fn new(senders: Vec<Sender<Message>>) -> Self {
+        let (tx, rx) = bounded(0);
+        Self {
+            tx: Arc::new(Mutex::new(Some(tx))),
+            rx,
+            senders,
+        }
+    }
+
+    fn receiver(&self) -> &Receiver<()> {
+        &self.rx
+    }
+
+    fn notify(&self) {
+        let tx = self.tx.lock().unwrap().take();
+        if tx.is_some() {
+            drop(tx);
+            for sender in &self.senders {
+                let _ = sender.send(Message::Shutdown);
+            }
+        }
+    }
+}
+
 struct PoolInner {
     config: PoolConfig,
     handle: Mutex<Option<RuntimeHandle>>,
     runtime: Runtime,
     senders: Vec<Sender<Message>>,
-    shutdown_tx: Arc<Mutex<Option<Sender<()>>>>,
-    shutdown_rx: Receiver<()>,
+    shutdown: ShutdownSignal,
     loads: Arc<Mutex<Vec<usize>>>,
     next_id: AtomicU64,
     counters: Arc<Counters>,
@@ -161,10 +192,7 @@ impl PoolInner {
             return Ok(());
         };
         handle.kill_async();
-        self.shutdown_tx.lock().unwrap().take();
-        for sender in &self.senders {
-            let _ = sender.send(Message::Shutdown);
-        }
+        self.shutdown.notify();
         // Tokio disallows dropping a runtime from an asynchronous executor.
         let joined = if tokio::runtime::Handle::try_current().is_ok() {
             std::thread::spawn(move || handle.join())
@@ -243,20 +271,15 @@ impl RuntimePool {
             worker_loop(receiver, &worker_counters);
         })?;
         let runtime = handle.runtime().clone();
-        let (shutdown_tx, shutdown_rx) = bounded(0);
-        let shutdown_tx = Arc::new(Mutex::new(Some(shutdown_tx)));
+        let shutdown = ShutdownSignal::new(senders.clone());
         // Wake idle foreground workers and queued initializers immediately if
         // the pool stops due to a panic or shutdown, avoiding periodic polling.
         if let Some(merger_rt) = runtime.tokio_merger_runtime() {
-            let shutdown_senders = senders.clone();
-            let shutdown_tx = shutdown_tx.clone();
+            let shutdown = shutdown.clone();
             let cancellation = runtime.cancellation_token();
             merger_rt.spawn(async move {
                 cancellation.cancelled().await;
-                shutdown_tx.lock().unwrap().take();
-                for sender in shutdown_senders {
-                    let _ = sender.send(Message::Shutdown);
-                }
+                shutdown.notify();
             });
         }
         Ok(Self(Arc::new(PoolInner {
@@ -264,8 +287,7 @@ impl RuntimePool {
             handle: Mutex::new(Some(handle)),
             runtime,
             senders,
-            shutdown_tx,
-            shutdown_rx,
+            shutdown,
             loads,
             next_id: AtomicU64::new(0),
             counters,
@@ -405,10 +427,11 @@ impl RuntimePool {
             id,
         };
         let panic_rx = self.panic_receiver();
+        let shutdown_rx = self.0.shutdown.receiver();
         let mut select = Select::new();
         let init_index = select.recv(&init_rx);
         let panic_index = select.recv(&panic_rx);
-        let shutdown_index = select.recv(&self.0.shutdown_rx);
+        let shutdown_index = select.recv(shutdown_rx);
         let ready = select.select();
         let init_result = match ready.index() {
             idx if idx == init_index => ready.recv(&init_rx).ok(),
@@ -417,7 +440,7 @@ impl RuntimePool {
                 None
             }
             idx if idx == shutdown_index => {
-                let _ = ready.recv(&self.0.shutdown_rx);
+                let _ = ready.recv(shutdown_rx);
                 None
             }
             _ => unreachable!(),
