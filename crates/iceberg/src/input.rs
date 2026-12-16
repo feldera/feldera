@@ -38,6 +38,7 @@ use feldera_adapterlib::{
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::coordination::InputFloor;
+use feldera_types::error::debug_detail;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::{
     config::{FtModel, PipelineConfig},
@@ -1191,10 +1192,19 @@ impl IcebergInputReader {
                         snapshot_id: Some(snapshot_id),
                         snapshot_timestamp: Some(ts),
                         ..
-                    } => info!(
-                        "iceberg {}: resuming the initial snapshot {snapshot_id} from timestamp {ts}",
-                        endpoint.endpoint_name
-                    ),
+                    } => {
+                        // The timestamp is a value of the timestamp column, so it goes to
+                        // `debug`.
+                        info!(
+                            "iceberg {}: resuming the initial snapshot {snapshot_id} from a saved timestamp (timestamp withheld, see the debug level)",
+                            endpoint.endpoint_name
+                        );
+                        debug!(
+                            "iceberg {}: the saved snapshot timestamp is {}",
+                            endpoint.endpoint_name,
+                            debug_detail(ts)
+                        );
+                    }
                     IcebergResumeInfo {
                         snapshot_id: Some(snapshot_id),
                         ..
@@ -1755,9 +1765,20 @@ impl IcebergInputEndpointInner {
         }
 
         // Execute the snapshot query; push snapshot data to the circuit.
+        // The filter can hold SQL literals with values of the data: `debug` only.
         info!(
-            "iceberg {}: reading initial snapshot: {snapshot_query}",
+            "iceberg {}: reading the initial snapshot{}",
             self.endpoint_name,
+            if self.config.snapshot_filter.is_some() {
+                " with the snapshot filter (filter withheld, see the debug level)"
+            } else {
+                ""
+            },
+        );
+        debug!(
+            "iceberg {}: snapshot query: {}",
+            self.endpoint_name,
+            debug_detail(&snapshot_query),
         );
 
         self.execute_snapshot_query(&snapshot_query, "initial snapshot", input_stream, receiver)
@@ -1824,10 +1845,10 @@ impl IcebergInputEndpointInner {
             info!(
                 "iceberg {}: initial snapshot is empty; the Iceberg table contains no records{}",
                 self.endpoint_name,
-                if let Some(filter) = &self.config.snapshot_filter {
-                    format!(" that satisfy the filter condition '{filter}'")
+                if self.config.snapshot_filter.is_some() {
+                    " that satisfy the snapshot filter (filter withheld)"
                 } else {
-                    String::new()
+                    ""
                 }
             );
             return Ok(());
@@ -1867,14 +1888,22 @@ impl IcebergInputEndpointInner {
             )
         })?;
 
+        let resumed = if resume_timestamp.is_some() {
+            " (resumed from a checkpoint)"
+        } else {
+            ""
+        };
+        // The bounds are values of the timestamp column, so they go to `debug`.
         info!(
-            "iceberg {}: reading table snapshot in the range '{min_raw} <= {timestamp_column} <= {max_raw}'{}",
+            "iceberg {}: reading table snapshot in ranges of '{timestamp_column}' (bounds withheld, see the debug level){resumed}",
             self.endpoint_name,
-            if resume_timestamp.is_some() {
-                " (resumed from a checkpoint)"
-            } else {
-                ""
-            },
+        );
+        debug!(
+            "iceberg {}: {}",
+            self.endpoint_name,
+            debug_detail(&format!(
+                "the snapshot range is '{min_raw} <= {timestamp_column} <= {max_raw}'"
+            ))
         );
 
         let max = timestamp_to_sql_expression(&timestamp_field.columntype, &max_raw);
@@ -2333,10 +2362,15 @@ impl IcebergInputEndpointInner {
                 return Err(anyhow!(message));
             }
             let backoff_delay = calculate_backoff_delay(retry_count - 1);
-            let message = self.redactor.redact(&message);
+            // The error text can quote a data file path, so it goes to `debug`.
             warn!(
-                "iceberg {}: {message}; retrying in {backoff_delay:?}",
+                "iceberg {}: error reading the table (attempt {retry_count}); retrying in {backoff_delay:?}. The error text is in the log at the debug level",
                 self.endpoint_name
+            );
+            debug!(
+                "iceberg {}: {}",
+                self.endpoint_name,
+                debug_detail(&self.redactor.redact(&message))
             );
             sleep(backoff_delay).await;
         }
@@ -2648,10 +2682,16 @@ impl IcebergInputEndpointInner {
                         return Err(anyhow!(message));
                     }
                     let backoff_delay = calculate_backoff_delay(retry_count - 1);
-                    let message = self.redactor.redact(&message);
+                    // The error text can quote a value or a data file path, so it goes to
+                    // `debug`.
                     warn!(
-                        "iceberg {}: {message}; retrying in {backoff_delay:?}",
+                        "iceberg {}: error reading {descr} after {retry_count} attempt(s); retrying in {backoff_delay:?}. The error text is in the log at the debug level",
                         self.endpoint_name
+                    );
+                    debug!(
+                        "iceberg {}: {}",
+                        self.endpoint_name,
+                        debug_detail(&self.redactor.redact(&message))
                     );
                     sleep(backoff_delay).await;
                 }
@@ -3023,9 +3063,15 @@ impl IcebergInputEndpointInner {
                 Err(e) => {
                     let backoff_delay = calculate_backoff_delay(retry_count);
                     retry_count += 1;
+                    // The catalog can name the object it failed to read: `debug` only.
                     warn!(
-                        "iceberg {}: error opening table: '{}'; retrying in {backoff_delay:?} (attempt {retry_count})",
-                        self.endpoint_name, self.redactor.redact(&e.to_string())
+                        "iceberg {}: error opening the table; retrying in {backoff_delay:?} (attempt {retry_count}). The error text is in the log at the debug level",
+                        self.endpoint_name
+                    );
+                    debug!(
+                        "iceberg {}: error opening the table: {}",
+                        self.endpoint_name,
+                        debug_detail(&self.redactor.redact(&e.to_string()))
                     );
                     sleep(backoff_delay).await;
                 }
@@ -3316,8 +3362,11 @@ impl IcebergInputEndpointInner {
     ) {
         let descr = format!("{descr} query '{query}'");
         debug!(
-            "iceberg {}: retrieving data from the Iceberg table snapshot using {descr}",
+            "iceberg {}: {}",
             self.endpoint_name,
+            debug_detail(&format!(
+                "retrieving data from the Iceberg table snapshot using {descr}"
+            )),
         );
 
         let options: SQLOptions = SQLOptions::new()
@@ -3443,8 +3492,17 @@ impl IcebergInputEndpointInner {
                     );
                     self.consumer
                         .update_connector_health(ConnectorHealth::unhealthy(&message));
-                    let message = self.redactor.redact(&message);
-                    warn!("iceberg {}: {message}", self.endpoint_name);
+                    // `descr` holds a query with timestamp bounds, and the error text can quote
+                    // a value or a data file path, so both go to `debug`.
+                    warn!(
+                        "iceberg {}: error reading the table snapshot after {retry_count} attempt(s); retrying in {backoff_delay:?}. The query and the error text are in the log at the debug level",
+                        self.endpoint_name
+                    );
+                    debug!(
+                        "iceberg {}: {}",
+                        self.endpoint_name,
+                        debug_detail(&self.redactor.redact(&message))
+                    );
                     sleep(backoff_delay).await;
                 }
             }

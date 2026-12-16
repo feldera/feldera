@@ -28,6 +28,7 @@ use feldera_adapterlib::transport::{Resume, Step, Watermark};
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::FtModel;
 use feldera_types::coordination::Completion;
+use feldera_types::error::debug_detail;
 use feldera_types::format::json::JsonFlavor;
 use feldera_types::library_error::LibraryError;
 use feldera_types::transport::postgres::{
@@ -1070,8 +1071,15 @@ impl PostgresCdcInputInner {
         if let Err(e) = pipeline_result {
             if report_error && *receiver.borrow() != PipelineState::Terminated {
                 error!(
-                    "postgres_cdc {}: etl pipeline error: {e}",
-                    &self.endpoint_name
+                    "postgres_cdc {}: the etl pipeline failed ({:?}); the error text is in the \
+                     log at the debug level",
+                    &self.endpoint_name,
+                    e.kind()
+                );
+                debug!(
+                    "postgres_cdc {}: etl pipeline error: {}",
+                    &self.endpoint_name,
+                    debug_detail(&e.to_string())
                 );
                 self.consumer.error(
                     true,
@@ -1393,7 +1401,18 @@ impl TableErrorMonitor {
                             TABLE_STALL_REPORT.as_secs(),
                             state,
                         );
-                        warn!("postgres_cdc {}: {description}", &self.endpoint_name);
+                        // The state can hold the text of an error, so the
+                        // log has only its kind.
+                        warn!(
+                            "postgres_cdc {}: etl has been working on source table '{}' for {} \
+                             seconds without handing over rows; its replication state is {:?}. \
+                             etl is most likely waiting for PostgreSQL to create the copy slot: \
+                             check pg_stat_activity on the source for long-running transactions",
+                            &self.endpoint_name,
+                            self.source_table,
+                            TABLE_STALL_REPORT.as_secs(),
+                            state.map(TableState::as_type),
+                        );
                         stall = Some(description);
                         progress_seen_at = Instant::now();
                     }
@@ -1475,7 +1494,16 @@ impl TableErrorMonitor {
             anyhow!("postgres replication error on {table}: {detail}"),
             self.run_source_migrations,
         );
-        error!("postgres_cdc {}: {error}", &self.endpoint_name);
+        error!(
+            "postgres_cdc {}: replication stopped on {table} because of an error; the error \
+             text is in the log at the debug level",
+            &self.endpoint_name
+        );
+        debug!(
+            "postgres_cdc {}: {}",
+            &self.endpoint_name,
+            debug_detail(&format!("{error:#}"))
+        );
         self.consumer.error(true, error, None);
         true
     }
@@ -1533,7 +1561,28 @@ impl TableErrorMonitor {
                 TABLE_STALL_REPORT.as_secs(),
             ),
         };
-        error!("postgres_cdc {}: {error}", &self.endpoint_name);
+        // The states and the errors of the other tables can hold the text of
+        // an error, so the log has only their kinds and counts.
+        let target_state = target
+            .and_then(|table_id| states.get(&table_id))
+            .map(TableState::as_type);
+        error!(
+            "postgres_cdc {}: etl has not moved source table '{}' (etl table {:?}, replication \
+             state {:?}) forward in {} seconds; etl reports errors on {} other tables of \
+             publication '{}'; the error text is in the log at the debug level",
+            &self.endpoint_name,
+            self.source_table,
+            target,
+            target_state,
+            TABLE_STALL_REPORT.as_secs(),
+            other_errors.len(),
+            self.publication,
+        );
+        debug!(
+            "postgres_cdc {}: {}",
+            &self.endpoint_name,
+            debug_detail(&format!("{error:#}"))
+        );
         self.consumer.error(true, error, None);
     }
 }
@@ -2210,12 +2259,14 @@ async fn connect_pg(
                 .connect(connector)
                 .await
                 .map_err(LibraryError::wrap)?;
-            tokio::spawn(connection);
+            let name = endpoint_name.to_string();
+            tokio::spawn(async move { super::notice::drive_connection(&name, connection).await });
             client
         }
         None => {
             let (client, connection) = config.connect(NoTls).await.map_err(LibraryError::wrap)?;
-            tokio::spawn(connection);
+            let name = endpoint_name.to_string();
+            tokio::spawn(async move { super::notice::drive_connection(&name, connection).await });
             client
         }
     })
@@ -2465,19 +2516,34 @@ async fn roll_back_stop_error(
     state: &TableState,
     endpoint_name: &str,
 ) -> EtlResult<Option<TableState>> {
-    let rolled_back = format!("{state:?}");
+    // A state can hold the text of an error, so the log has only its kind.
+    let rolled_back = state.as_type();
     match store.rollback_table_state(table_id).await {
         Ok(previous) => {
             info!(
-                "postgres_cdc {endpoint_name}: rolled back {rolled_back} for table {table_id}; \
-                 resuming from state {previous:?}"
+                "postgres_cdc {endpoint_name}: rolled back state {rolled_back:?} for table \
+                 {table_id}; resuming from state {:?} (the full state is in the log at the \
+                 debug level)",
+                previous.as_type()
+            );
+            debug!(
+                "postgres_cdc {endpoint_name}: rolled back {} for table {table_id}",
+                debug_detail(&format!("{state:?}"))
             );
             Ok(Some(previous))
         }
         Err(e) => {
             warn!(
-                "postgres_cdc {endpoint_name}: cannot roll back {rolled_back} for table \
-                 {table_id} ({e}); reading the table again"
+                "postgres_cdc {endpoint_name}: cannot roll back state {rolled_back:?} for table \
+                 {table_id} ({:?}); reading the table again; the error text is in the log at \
+                 the debug level",
+                e.kind()
+            );
+            debug!(
+                "postgres_cdc {endpoint_name}: {}",
+                debug_detail(&format!(
+                    "cannot roll back {state:?} for table {table_id}: {e}"
+                ))
             );
             store.update_table_state(table_id, TableState::Init).await?;
             Ok(None)

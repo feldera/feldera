@@ -2,11 +2,13 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result as AnyResult, anyhow, bail};
+use anyhow::{Context, Result as AnyResult, anyhow};
+use feldera_adapterlib::errors::controller::QuotesData;
 use feldera_mtls::PipelinePeerTls;
 use feldera_types::coordination::OutputPartReport;
+use feldera_types::error::debug_detail;
 use reqwest::{Client, StatusCode, Url};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// How long [PeerClient::report_output] waits before its first retry.  Each later retry waits
 /// twice as long as the one before, up to [MAX_REPORT_RETRY_DELAY].
@@ -74,7 +76,9 @@ impl PeerClient {
         let mut delay = self.first_retry_delay;
         let mut attempts = 0u64;
         loop {
-            let error = match self
+            // What failed, for the log, and the response body of the leader, which can quote
+            // its fatal error.
+            let (error, body) = match self
                 .client
                 .post(url.clone())
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -85,10 +89,11 @@ impl PeerClient {
                 Ok(response) if response.status() == StatusCode::OK => return Ok(()),
                 Ok(response) if response.status() == StatusCode::CONFLICT => {
                     let body = response.text().await.unwrap_or_default();
-                    bail!(
+                    // The answer of the leader can quote data: the status keeps it, the log does not.
+                    return Err(QuotesData::wrap(anyhow!(
                         "the leader on host {host} failed to commit step {}: {body}",
                         report.step
-                    );
+                    )));
                 }
                 // The leader would refuse the same report again, for example as too large.
                 Ok(response)
@@ -100,24 +105,40 @@ impl PeerClient {
                 {
                     let status = response.status();
                     let body = response.text().await.unwrap_or_default();
-                    bail!(
+                    return Err(QuotesData::wrap(anyhow!(
                         "the leader on host {host} refused the report of step {}: {status}: {body}",
                         report.step
-                    );
+                    )));
                 }
                 Ok(response) => {
                     let status = response.status();
+                    // The body can be the fatal error of the leader, which can quote a
+                    // value of the data: the warning has the status only.
                     let body = response.text().await.unwrap_or_default();
-                    anyhow!("{status}: {body}")
+                    (status.to_string(), body)
                 }
-                Err(error) => anyhow!(error),
+                // A transport error, such as a refused connection.
+                Err(error) => (format!("{:#}", anyhow!(error)), String::new()),
             };
             attempts += 1;
             if attempts.is_power_of_two() {
+                // The body can quote data: the warning says where it is.
+                let see_debug = if body.is_empty() {
+                    ""
+                } else {
+                    " (answer body withheld, see the debug level)"
+                };
                 warn!(
-                    "reporting step {} of output connector {:?} to its leader on host {host} failed {attempts} times, most recently with: {error:#}",
+                    "reporting step {} of output connector {:?} to its leader on host {host} failed {attempts} times, most recently with: {error}{see_debug}",
                     report.step, report.endpoint
                 );
+                if !body.is_empty() {
+                    debug!(
+                        "the leader on host {host} answered the report of step {} with: {}",
+                        report.step,
+                        debug_detail(&body)
+                    );
+                }
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(MAX_REPORT_RETRY_DELAY);
@@ -136,6 +157,14 @@ pub(crate) mod tests {
     /// 200 OK after them, and returns its URL and the number of requests it
     /// got.
     pub(crate) async fn status_server(statuses: Vec<u16>) -> (String, Arc<Mutex<usize>>) {
+        status_server_with_body(statuses, "").await
+    }
+
+    /// Like [status_server], with `body` as the body of each answer.
+    async fn status_server_with_body(
+        statuses: Vec<u16>,
+        body: &'static str,
+    ) -> (String, Arc<Mutex<usize>>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -168,10 +197,11 @@ pub(crate) mod tests {
                         *requests += 1;
                         statuses.get(*requests - 1).copied().unwrap_or(200)
                     };
-                    let header = format!(
-                        "HTTP/1.1 {status} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    let answer = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
                     );
-                    stream.write_all(header.as_bytes()).await.unwrap();
+                    stream.write_all(answer.as_bytes()).await.unwrap();
                     stream.shutdown().await.unwrap();
                 }
             }
@@ -212,13 +242,30 @@ pub(crate) mod tests {
         assert_eq!(*requests.lock().unwrap(), 1);
     }
 
+    /// The warning of a failed answer has the status at `warn`, and the
+    /// body (which can be the fatal error of the leader) at `debug` only.
+    #[tokio::test]
+    async fn the_warning_of_a_failed_answer_logs_the_body_at_debug_only() {
+        let log = crate::test::log_capture::Log::default();
+        let _guard = log.set_default();
+        let (url, _requests) = status_server_with_body(vec![503], "record 42").await;
+        report(&url).await.unwrap();
+        let (warning, body) = (log.info_and_above(), log.debug());
+        assert!(warning.contains("503"), "{warning}");
+        assert!(warning.contains("answer body withheld"), "{warning}");
+        assert!(!warning.contains("record 42"), "{warning}");
+        assert!(body.contains("record 42"), "{body}");
+    }
+
     /// A part does not retry a report that the leader refuses as malformed or too large, because
     /// the same report would be refused again.  It still retries a leader that is busy.
     #[tokio::test]
     async fn report_refused_by_the_leader_is_not_retried() {
         for status in [400, 404, 413] {
             let (url, requests) = status_server(vec![status]).await;
-            assert!(report(&url).await.is_err(), "{status}");
+            let error = report(&url).await.unwrap_err();
+            // The answer of the leader can quote data: it stays out of the log.
+            assert!(super::QuotesData::is_in(&error), "{status}");
             assert_eq!(*requests.lock().unwrap(), 1, "{status}");
         }
         let (url, requests) = status_server(vec![429, 408]).await;

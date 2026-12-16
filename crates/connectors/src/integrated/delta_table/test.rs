@@ -139,6 +139,122 @@ pub fn delta_table_input_redacts_snapshot_filter(engine: &dyn ConnectorTestEngin
     assert!(text.contains(reference) && !text.contains(filter), "{text}");
 }
 
+/// The values of a table (a bound of the timestamp column, a literal of the snapshot
+/// filter, a partition value in a data file path, the statistics of a log entry) do not
+/// reach a log line at the `info` level and above, from any thread and any crate. The
+/// `debug` level of the connector has them.
+///
+/// The case runs again in a process of its own, with the default log filter of a pipeline
+/// and the connector at `debug`, so that the log of each thread is in the check.
+#[engine_test]
+pub fn no_table_value_in_the_log(engine: &dyn PipelineTestEngine) {
+    // Each value of the `bigint` column starts with the marker.
+    const MARKER: &str = "2136001";
+    const CHILD: &str = "FELDERA_DELTA_LOG_CHILD";
+
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(
+                "FELDERA_ENGINE_TEST_CASE",
+                "integrated::delta_table::test::no_table_value_in_the_log",
+            )
+            .env(CHILD, "1")
+            .env_remove("RUST_LOG")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}\n{log}");
+
+        // A line without a level continues the line before it.
+        let mut level = "";
+        let mut debug_markers = 0;
+        for line in log.lines() {
+            if let Some(first) = line.split_whitespace().next()
+                && ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&first)
+            {
+                level = first;
+            }
+            if line.contains(MARKER) {
+                assert!(
+                    level == "DEBUG",
+                    "a value of the table is in a log line at {level}: {line}"
+                );
+                debug_markers += 1;
+            }
+        }
+        for expected in [
+            "reading table snapshot in ranges of 'bigint' (bounds withheld, see the debug level)",
+            "log entry for table version 2: 1 data change action(s)",
+        ] {
+            assert!(log.contains(expected), "no '{expected}' in: {log}");
+        }
+        // The snapshot query, the range and the log entry.
+        assert!(debug_markers >= 3, "the debug level has no detail: {log}");
+        assert!(!stderr.contains(MARKER), "{stderr}");
+        return;
+    }
+
+    // The child: a global log writer for all threads.
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(std::io::stdout),
+        )
+        .with(
+            EnvFilter::try_new(format!(
+                "{},dbsp_connectors=debug",
+                crate::server::DEFAULT_LOG_FILTER
+            ))
+            .unwrap(),
+        )
+        .init();
+
+    run_async(async {
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let output_file = NamedTempFile::new().unwrap();
+        let relation = relation();
+        let arrow_schema = arrow_schema_of(&relation.fields);
+        let records: Vec<Value> = (0..3).map(|i| delta_test_record(21360010 + i)).collect();
+        // The partition value is in the path of each data file.
+        let table = create_table_from_arrow(&table_uri, &arrow_schema, &["bigint"]).await;
+        let table = write_data_to_table(table, &relation, &records).await;
+        let snapshot_version = table.version().unwrap() as i64;
+
+        let config = HashMap::from([
+            ("mode".to_string(), json!("snapshot_and_follow")),
+            ("timestamp_column".to_string(), json!("bigint")),
+            ("snapshot_filter".to_string(), json!("bigint >= 21360010")),
+            ("verbose".to_string(), json!(1)),
+        ]);
+        let pipeline = delta_table_input_pipeline(
+            engine,
+            &table_uri,
+            &lateness_relation(),
+            &config,
+            &output_file.path().display().to_string(),
+        );
+        pipeline.start();
+        let ingested = |version: i64| {
+            wait(
+                || delta_last_ingested_version(&pipeline) == Some(version),
+                default_timeout_ms(),
+            )
+            .unwrap()
+        };
+        ingested(snapshot_version);
+        append_table_version(table, &relation, &delta_test_record(21360013)).await;
+        ingested(snapshot_version + 1);
+        tokio::task::spawn_blocking(move || pipeline.stop().unwrap())
+            .await
+            .unwrap();
+    });
+}
+
 /// Returns the rows that a file output connector wrote to `file` in the `insert_delete`
 /// format, as a Z-set of rows of `relation`.
 pub(super) fn file_zset(relation: &Relation, file: &NamedTempFile) -> ZSet {

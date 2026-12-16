@@ -6,7 +6,8 @@ use crossbeam::sync::ShardedLock;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::{OutputBatchType, Step};
 use feldera_storage::tokio::TOKIO;
-use feldera_types::secret_redaction::SecretRedactor;
+use feldera_types::error::debug_detail;
+use feldera_types::secret_redaction::{SecretRedactor, secret_redactor};
 use serde::{Deserialize, Serializer, ser::SerializeStruct};
 use serde_json::value::RawValue;
 use std::{
@@ -185,7 +186,21 @@ impl HttpOutputEndpointInner {
                     })?;
                     let json_value =
                         serde_json::from_str::<Box<RawValue>>(data_str).map_err(|e| {
-                            error!("Invalid JSON: {data_str}");
+                            // The buffer holds output records.
+                            error!(
+                                "HTTP output endpoint '{}': the encoder produced invalid JSON \
+                                 ({:?} error at line {}, column {}); the start of the output is \
+                                 in the log at the debug level",
+                                self.name,
+                                e.classify(),
+                                e.line(),
+                                e.column()
+                            );
+                            // Redact before the cut: a cut secret no longer matches.
+                            debug!(
+                                "Invalid JSON: {}",
+                                debug_detail(&secret_redactor().redact(data_str))
+                            );
                             anyhow!("received an invalid JSON string from encoder: {e}")
                         })?;
                     struct_serializer
@@ -461,5 +476,24 @@ mod tests {
             "abandoning the wait must not report an error: the chunk stays queued"
         );
         pusher.join().unwrap();
+    }
+
+    /// Output that is not JSON stays out of the log lines at `info` and above.
+    #[test]
+    fn invalid_json_is_logged_at_debug_only() {
+        let mut endpoint = HttpOutputEndpoint::new(
+            "test_endpoint",
+            HttpOutputFormat::Json,
+            false,
+            CancellationToken::new(),
+            Arc::default(),
+        );
+        let log = crate::test::log_capture::Log::default();
+        let _guard = log.set_default();
+        assert!(endpoint.push_buffer(b"[{\"secret\": 42").is_err());
+        let (info, debug) = (log.info_and_above(), log.debug());
+        assert!(info.contains("invalid JSON"), "{info}");
+        assert!(!info.contains("secret"), "{info}");
+        assert!(debug.contains("secret"), "{debug}");
     }
 }

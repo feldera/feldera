@@ -888,7 +888,14 @@ impl Zone {
             return Zone::Offset(offset);
         }
 
-        tracing::warn!("failed to parse timezone '{}'", s);
+        // The time zone can come from a column.
+        tracing::warn!(
+            "failed to parse a time zone; the time zone is in the log at the debug level"
+        );
+        tracing::debug!(
+            "failed to parse timezone '{}'",
+            feldera_types::error::debug_detail(s)
+        );
         Zone::Invalid(s.to_string())
     }
 
@@ -967,6 +974,32 @@ impl Zone {
 mod tests {
     use super::*;
     use chrono::FixedOffset;
+
+    /// A time zone from a column stays out of the log lines at `info` and above.
+    #[test]
+    fn invalid_time_zone_is_logged_at_debug_only() {
+        let events = crate::string::tests::capture_events(|| {
+            assert!(matches!(Zone::parse("Secret/Zone42"), Zone::Invalid(_)));
+        });
+        let info_and_above: Vec<_> = events
+            .iter()
+            .filter(|(level, _)| *level <= tracing::Level::INFO)
+            .collect();
+        assert_eq!(info_and_above.len(), 1, "{events:?}");
+        assert!(
+            info_and_above
+                .iter()
+                .all(|(_, text)| !text.contains("Secret")),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(level, message)| *level == tracing::Level::DEBUG
+                    && message.contains("Secret")),
+            "{events:?}"
+        );
+    }
 
     #[test]
     fn test_parse_tstz() {

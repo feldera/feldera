@@ -34,6 +34,8 @@ pub mod delta;
 mod harness;
 #[cfg(feature = "with-kafka")]
 pub mod kafka;
+#[cfg(test)]
+pub(crate) mod log_capture;
 pub mod pipeline;
 pub mod read;
 pub mod relations;

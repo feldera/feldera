@@ -19,6 +19,7 @@ use deltalake::operations::get_num_idx_cols_and_stats_columns;
 use deltalake::operations::write::writer::DeltaWriter;
 use deltalake::protocol::DeltaOperation;
 use deltalake::{DeltaTable, Path};
+use feldera_types::error::debug_detail;
 use futures::StreamExt;
 use std::sync::Arc;
 use tracing::debug;
@@ -144,7 +145,9 @@ pub async fn reclaim_superseded_rows(
 
         debug!(
             "delta merge mode: rewriting '{}', {} of {} rows superseded",
-            candidate.path, candidate.superseded_rows, candidate.physical_rows
+            debug_detail(&candidate.path),
+            candidate.superseded_rows,
+            candidate.physical_rows
         );
         let bytes = match rewrite_files(table, std::slice::from_ref(&candidate), &ctx).await {
             Ok((bytes, _)) => bytes,

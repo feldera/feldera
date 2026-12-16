@@ -21,10 +21,11 @@ use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use aws_smithy_types::retry::ProvideErrorKind;
 use aws_types::region::Region;
 use feldera_storage::tokio::TOKIO;
+use feldera_types::error::debug_detail;
 use feldera_types::transport::dynamodb::DynamoDBWriterConfig;
 use rand::Rng;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::health::{ChunkGuard, RetryHealth};
@@ -367,7 +368,17 @@ impl<'a> ChunkRetries<'a> {
                 self.retries,
                 self.operation,
             );
-            warn!("{error:#}");
+            // The cause can quote an item, so it goes to the debug level only.
+            warn!(
+                "dynamodb output connector '{}' dropped {outstanding} item(s) after {} {} \
+                 retries; the error text is in the log at the debug level",
+                self.endpoint_name, self.retries, self.operation,
+            );
+            debug!(
+                "dynamodb output connector '{}': {}",
+                self.endpoint_name,
+                debug_detail(cause)
+            );
             return Err(error);
         }
         self.retries += 1;
@@ -379,8 +390,17 @@ impl<'a> ChunkRetries<'a> {
             self.policy.budget()
         );
         warn!(
-            "dynamodb output connector '{}' {description}",
-            self.endpoint_name
+            "dynamodb output connector '{}' retrying {} for {outstanding} item(s) (retry {}{}); \
+             the error text is in the log at the debug level",
+            self.endpoint_name,
+            self.operation,
+            self.retries,
+            self.policy.budget()
+        );
+        debug!(
+            "dynamodb output connector '{}': {}",
+            self.endpoint_name,
+            debug_detail(cause)
         );
         self.guard.retrying();
         let delay = (self.policy.delay)(self.retries);
@@ -417,7 +437,16 @@ impl<'a> ChunkRetries<'a> {
             self.endpoint_name,
             self.operation,
         );
-        warn!("{error:#}");
+        warn!(
+            "dynamodb output connector '{}' dropped {outstanding} item(s): {} failed with an \
+             error that a retry cannot fix; the error text is in the log at the debug level",
+            self.endpoint_name, self.operation,
+        );
+        debug!(
+            "dynamodb output connector '{}': {}",
+            self.endpoint_name,
+            debug_detail(cause)
+        );
         error
     }
 
@@ -1392,6 +1421,38 @@ mod tests {
              unsupported type.; item 3: ItemCollectionSizeLimitExceeded: Collection size \
              exceeded.) (request id req-cancelled)"
         );
+    }
+
+    /// The cause of a retry or of a dropped chunk can quote an item: the error
+    /// of the connector has it, and the log only at `debug`.
+    #[tokio::test]
+    async fn the_cause_of_a_retry_or_a_drop_is_logged_at_debug_only() {
+        use crate::integrated::dynamodb::health::NoHealthPublisher;
+
+        let log = crate::test::log_capture::Log::default();
+        let _guard = log.set_default();
+        let metrics = Arc::new(DynamoDBOutputMetrics::default());
+        let health = RetryHealth::new(Box::new(NoHealthPublisher), metrics.clone());
+        let policy = RetryPolicy::with_delay(Some(1), Arc::new(|_| Box::pin(async {})));
+        let mut retries = ChunkRetries::new(&policy, &metrics, &health, "BatchWriteItem", "out");
+        let cause = "rejected the item {\"k\": \"record-2136\"}";
+
+        retries.retry_or_give_up(3, cause).await.unwrap();
+        let exhausted = retries.retry_or_give_up(3, cause).await.unwrap_err();
+        assert!(exhausted.to_string().contains("record-2136"));
+        let permanent = retries.give_up_now(3, cause);
+        assert!(permanent.to_string().contains("record-2136"));
+
+        let (info, debug) = (log.info_and_above(), log.debug());
+        for expected in [
+            "retrying BatchWriteItem for 3 item(s)",
+            "dropped 3 item(s) after 1 BatchWriteItem retries",
+            "an error that a retry cannot fix",
+        ] {
+            assert!(info.contains(expected), "no '{expected}' in: {info}");
+        }
+        assert!(!info.contains("2136"), "{info}");
+        assert_eq!(debug.matches("record-2136").count(), 3, "{debug}");
     }
 
     #[test]

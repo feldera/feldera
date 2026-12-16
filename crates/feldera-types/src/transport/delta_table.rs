@@ -771,11 +771,12 @@ pub struct DeltaTableReaderConfig {
 
     /// Enable verbose logging.
     ///
-    /// When enabled, the connector will log detailed information at INFO level.
-    ///
     /// Supported values:
     /// * 0 - no verbose logging
-    /// * 1 - log all Delta log entries in the log-following modes.
+    /// * 1 - log all Delta log entries in the log-following modes: the table
+    ///   version and the number of actions at INFO level, and the start of
+    ///   each action at DEBUG level. An action names a data file and holds
+    ///   its statistics, which are data of the table.
     /// * >1 - reserved for future use
     #[serde(default)]
     pub verbose: u32,
