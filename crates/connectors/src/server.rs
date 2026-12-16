@@ -77,6 +77,7 @@ use feldera_types::coordination::{
     CoordinationCapabilities, CoordinationStatus, CoordinationStatusQuery, DistributableOutput,
     InputChoices, Labels, OutputPartReport, RestartArgs, Step, StepRequest,
 };
+use feldera_types::error::{DetailedError, debug_detail, log_debug_detail};
 use feldera_types::format::json::JsonEncoderConfig;
 use feldera_types::pipeline_diff::PipelineDiff;
 use feldera_types::query_params::{
@@ -840,10 +841,8 @@ pub fn server_main<E: Engine>(engine: E) -> Result<(), ControllerError> {
     let make_factory: MakeCircuitFactory =
         Box::new(move |config| engine.circuit_factory(config, &engine_args));
 
-    run_server(args.server, make_factory, open_storage, program_loader).map_err(|e| {
-        error!("{e}");
-        e
-    })
+    run_server(args.server, make_factory, open_storage, program_loader)
+        .inspect_err(log_controller_error)
 }
 
 /// The time limit for the server to receive the first request from a new client.
@@ -883,7 +882,7 @@ impl Drop for DeferredLogging {
 }
 
 /// Shows a resolved secret value in a log line as its reference.
-struct SecretLineRedactor;
+pub(crate) struct SecretLineRedactor;
 
 impl LineRedactor for SecretLineRedactor {
     fn redact<'a>(&self, line: &'a [u8]) -> Cow<'a, [u8]> {
@@ -957,6 +956,7 @@ pub fn run_server(
         // This happens in unit tests when another test has initialized logging.
         deferred_logging.push(Level::WARN, format!("Failed to initialize logging: {e}."));
     });
+    crate::panic::note_log_level();
     drop(deferred_logging);
     if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
         observability::fips::log_rustls_provider_fips_status(
@@ -1378,7 +1378,10 @@ async fn checkpoint_on_sigterm(
         Ok(false) => info!(
             "pipeline has no circuit, no fault tolerance, or more than one host, exiting without a checkpoint"
         ),
-        Err(error) => error!("checkpoint failed ({error}), exiting"),
+        Err(error) => {
+            error!("checkpoint failed ({}), exiting", error.log_message());
+            log_debug_detail(&*error);
+        }
     }
     // Does not return: if raising SIGTERM fails, it aborts.
     let _ = emulate_default_handler(SIGTERM);
@@ -1518,7 +1521,8 @@ fn bootstrap(
     do_bootstrap(builder, circuit_factory, &state).unwrap_or_else(|e| {
         // Store error in `state.phase`, so that it can be
         // reported by the server.
-        error!("Error initializing the pipeline: {e}.");
+        error!("Error initializing the pipeline: {}.", e.log_message());
+        log_debug_detail(&e);
         state.set_phase(PipelinePhase::InitializationError(Arc::new(e)));
     })
 }
@@ -1531,6 +1535,19 @@ fn is_fatal_controller_error(error: &ControllerError) -> bool {
             | ControllerError::DbspPanic
             | ControllerError::ControllerPanic
     )
+}
+
+/// Logs an error of the controller: the text without pipeline data at the
+/// `error` level, and the full text at the `debug` level if it has more.
+pub(crate) fn log_controller_error(error: &ControllerError) {
+    let log_message = error.log_message();
+    error!("{log_message}");
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let full = error.to_string();
+        if full != log_message {
+            debug!("{}", debug_detail(&full));
+        }
+    }
 }
 
 /// Handle errors from the controller.
@@ -1547,7 +1564,7 @@ fn error_handler(
         None => {
             // if we fail to upgrade state,
             // log the error anyways without checking for rate limiter
-            error!("{error}");
+            log_controller_error(&error);
             return;
         }
         Some(state) => state,
@@ -1555,7 +1572,11 @@ fn error_handler(
     // Keeps a replaced program's errors out of the log; `fail` makes the
     // decision that counts, under the lock a program load also holds.
     if state.program_generation() != generation {
-        info!("Ignoring an error from a replaced program: {error}");
+        info!(
+            "Ignoring an error from a replaced program: {}",
+            error.log_message()
+        );
+        log_debug_detail(&*error);
         return;
     }
 
@@ -1578,7 +1599,7 @@ fn error_handler(
     });
 
     if should_log {
-        error!("{error}");
+        log_controller_error(&error);
     }
 
     if is_fatal_controller_error(&error)
@@ -4910,7 +4931,8 @@ async fn suspend(state: WebData<ServerState>) -> Result<impl Responder, Pipeline
                 loop {
                     if let Ok(controller) = state.controller() {
                         if let Err(error) = controller.async_suspend().await {
-                            error!("controller suspend failed ({error})");
+                            error!("controller suspend failed ({})", error.log_message());
+                            log_debug_detail(&*error);
                             suspend_error = Some(error);
                         }
                         break;
@@ -4934,7 +4956,8 @@ async fn suspend(state: WebData<ServerState>) -> Result<impl Responder, Pipeline
                 if let Some(controller) = state.suspended(suspend_error)
                     && let Err(error) = controller.async_stop().await
                 {
-                    error!("stopping controller failed ({error})");
+                    error!("stopping controller failed ({})", error.log_message());
+                    log_debug_detail(&error);
                 }
             }
 
@@ -5013,7 +5036,11 @@ async fn load_program(
     if let Some(controller) = state.reset_for_program_load()?
         && let Err(error) = controller.async_stop().await
     {
-        warn!("Stopping the replaced program failed ({error})");
+        warn!(
+            "Stopping the replaced program failed ({})",
+            error.log_message()
+        );
+        log_debug_detail(&error);
     }
     let generation = state.program_generation();
     info!(
@@ -5956,7 +5983,11 @@ async fn coordination_checkpoint_pull(
                 CheckpointPullStatus::Ok
             }
             Err(e) => {
-                error!("coordination checkpoint pull failed: {e:?}");
+                error!("coordination checkpoint pull failed: {}", e.log_message());
+                debug!(
+                    "coordination checkpoint pull: {}",
+                    debug_detail(&e.to_string())
+                );
                 CheckpointPullStatus::Error {
                     error: e.to_string(),
                 }
@@ -6229,8 +6260,9 @@ async fn coordination_adhoc_scan(
             Err(error) => {
                 error!(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): failed to \
-                     create the Arrow stream writer: {error}"
+                     create the Arrow stream writer; the error text is in the log at the debug level"
                 );
+                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
                 yield Err(error.into());
                 return;
             }
@@ -6244,8 +6276,9 @@ async fn coordination_adhoc_scan(
                         "ad-hoc scan of {table} (step {step}, worker {worker}): error \
                          producing a record batch after streaming had already begun; the \
                          response will be truncated and the coordinator will report an \
-                         incomplete Arrow stream: {error}"
+                         incomplete Arrow stream; the error text is in the log at the debug level"
                     );
+                    debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
                     yield Err(error.into());
                     return;
                 }
@@ -6253,8 +6286,9 @@ async fn coordination_adhoc_scan(
             if let Err(error) = writer.write(&batch) {
                 error!(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): error encoding \
-                     a record batch into the Arrow stream: {error}"
+                     a record batch into the Arrow stream; the error text is in the log at the debug level"
                 );
+                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
                 yield Err(error.into());
                 return;
             }
@@ -6266,8 +6300,9 @@ async fn coordination_adhoc_scan(
             Err(error) => {
                 error!(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): error \
-                     finalizing the Arrow stream: {error}"
+                     finalizing the Arrow stream; the error text is in the log at the debug level"
                 );
+                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
                 yield Err(error.into());
             }
         }

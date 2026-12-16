@@ -47,7 +47,8 @@ use actix_web::{
 use anyhow::Error as AnyError;
 use arrow::error::ArrowError;
 use datafusion::error::DataFusionError;
-use feldera_types::error::DetailedError;
+use feldera_adapterlib::format::DATA_WITHHELD;
+use feldera_types::error::{DetailedError, debug_detail};
 use feldera_types::runtime_status::RuntimeDesiredStatus;
 use feldera_types::secret_redaction::secret_redactor;
 use parquet::errors::ParquetError;
@@ -59,7 +60,7 @@ use std::{
     fmt::{Display, Error as FmtError, Formatter},
     sync::Arc,
 };
-use tracing::{Level, error, warn};
+use tracing::{Level, debug, error, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -110,11 +111,21 @@ impl ErrorResponse {
     {
         let result = Self::from_error_nolog(error);
 
+        // The log gets the text without pipeline data. The response has the
+        // full text.
+        let log_message = secret_redactor().redact(&error.log_message()).into_owned();
+        if log_message != result.message {
+            debug!(
+                "[HTTP error response] {}: {}",
+                result.error_code,
+                debug_detail(&result.message)
+            );
+        }
         dyn_event!(
             error.log_level(),
             "[HTTP error response] {}: {}",
             result.error_code,
-            result.message
+            log_message
         );
         // Uncomment this when all pipeline manager errors implement `ResponseError`
         // if error.status_code() == StatusCode::INTERNAL_SERVER_ERROR {
@@ -343,6 +354,48 @@ impl DetailedError for PipelineError {
             Self::Terminating => Level::INFO,
             Self::ControllerError { error } => error.log_level(),
             _ => Level::ERROR,
+        }
+    }
+
+    /// The text for a log at the `info` level and above. Each variant is listed:
+    /// a new variant needs a decision.
+    ///
+    /// | Error | Text for the log |
+    /// |---|---|
+    /// | Controller error | What the controller error gives |
+    /// | Parse errors of `/ingress` | Their number. Each one can quote its record |
+    /// | Ad hoc query error | No query engine text: it can quote the query and values of rows |
+    /// | Invalid parameter | No text: a parameter can be a value of the data, such as `/ingress` metadata |
+    /// | Other errors | The full text |
+    fn log_message(&self) -> String {
+        match self {
+            Self::InitializationError { error } => format!(
+                "Operation failed because the pipeline failed to initialize. Error details: {}.",
+                error.log_message()
+            ),
+            Self::ControllerError { error } => error.log_message(),
+            Self::ParseErrors { num_errors, .. } => format!(
+                "Errors parsing input data ({num_errors} errors): {DATA_WITHHELD}. \
+                 The response has the full text"
+            ),
+            Self::AdHocQueryError { .. } => format!(
+                "Error during query processing: {DATA_WITHHELD}. The response has the full text"
+            ),
+            Self::InvalidParam { .. } => {
+                format!("Invalid parameter: {DATA_WITHHELD}. The response has the full text")
+            }
+            Self::Initializing
+            | Self::AwaitingApproval
+            | Self::Terminating
+            | Self::PrometheusError { .. }
+            | Self::MissingUrlEncodedParam { .. }
+            | Self::ApiConnectionLimit
+            | Self::HeapProfilerError { .. }
+            | Self::Suspended
+            | Self::InvalidActivateStatus(_)
+            | Self::InvalidTransition(..)
+            | Self::IncarnationUuidMismatch { .. }
+            | Self::NoCoordinator => self.to_string(),
         }
     }
 }
@@ -640,5 +693,201 @@ mod tests {
             ErrorResponse::from_anyerror(&error).message,
             "connect ${secret:kubernetes:pg/uri} failed"
         );
+    }
+}
+
+#[cfg(test)]
+mod log_message_tests {
+    use super::{ErrorResponse, PipelineError};
+    use crate::{ControllerError, ParseError};
+    use anyhow::anyhow;
+    use feldera_types::error::DetailedError;
+    use std::sync::{Arc, Mutex};
+    use tracing::Level;
+
+    /// A value that stands for the content of a record.
+    const RECORD: &str = "record-value-2136";
+
+    #[derive(Clone, Default)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl tracing_subscriber::fmt::MakeWriter<'_> for Buffer {
+        type Writer = Self;
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    /// What `f` logs at `level` and above.
+    fn log_of(level: Level, f: impl FnOnce()) -> String {
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(level)
+            .with_writer(buffer.clone())
+            .finish();
+        // `tracing` keeps a global maximum level and a cache of which events each subscriber
+        // wants; tests on other threads can leave `debug` off. A subscriber that wants `debug`
+        // and lives for the whole test binary, and a cache rebuild, keep the `debug` events.
+        static KEEP: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_writer(std::io::sink)
+                    .finish(),
+            )
+        });
+        std::sync::LazyLock::force(&KEEP);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+        let bytes = buffer.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn parse_error() -> ParseError {
+        ParseError::new(
+            format!("invalid type: string \"{RECORD}\", expected i64"),
+            Some(3),
+            Some("price".to_string()),
+            Some(&format!("{{\"price\": \"{RECORD}\"}}")),
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// The errors that can quote a record, each with a text that is in its log line.
+    fn errors_with_a_record() -> Vec<(PipelineError, &'static str)> {
+        let parse = ControllerError::parse_error("orders.kafka", parse_error());
+        let encode =
+            ControllerError::encode_error("totals.http", anyhow!("cannot encode {RECORD}"));
+        vec![
+            (PipelineError::from(parse), "orders.kafka"),
+            (PipelineError::from(encode), "totals.http"),
+            (
+                PipelineError::ParseErrors {
+                    num_errors: 7,
+                    errors: vec![parse_error()],
+                },
+                "7 errors",
+            ),
+            (
+                PipelineError::AdHocQueryError {
+                    error: format!("Cannot cast string '{RECORD}' to value of Int64 type"),
+                    df: None,
+                },
+                "Error during query processing",
+            ),
+        ]
+    }
+
+    /// The response of an error has the full text. The log line of the
+    /// response has no content of a record at the `info` level and above, and
+    /// has it at the `debug` level.
+    #[test]
+    fn the_log_of_an_error_response_has_no_record() {
+        for (error, in_log) in errors_with_a_record() {
+            let mut response = None;
+            let log = log_of(Level::INFO, || {
+                response = Some(ErrorResponse::from_error(&error));
+            });
+            let response = response.unwrap();
+            assert!(response.message.contains(RECORD), "{}", response.message);
+            assert!(!log.contains(RECORD), "{log}");
+            assert!(log.contains("[HTTP error response]"), "{log}");
+            assert!(log.contains(in_log), "{log}");
+            assert!(log.contains(&*error.error_code()), "{log}");
+
+            let log = log_of(Level::DEBUG, || {
+                ErrorResponse::from_error(&error);
+            });
+            assert!(log.contains(RECORD), "{log}");
+        }
+    }
+
+    /// The `debug` level has the start of the full text only: one request
+    /// with many bad records does not put all of them in the log.
+    #[test]
+    fn the_debug_log_of_many_parse_errors_is_bounded() {
+        let errors: Vec<ParseError> = (0..1000)
+            .map(|i| {
+                ParseError::new(
+                    format!("invalid value record-{i}-2136"),
+                    Some(i),
+                    None,
+                    Some(&format!("{{\"price\": \"record-{i}-2136\"}}")),
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let error = PipelineError::ParseErrors {
+            num_errors: 1000,
+            errors,
+        };
+        let log = log_of(Level::DEBUG, || {
+            ErrorResponse::from_error(&error);
+        });
+        assert!(log.contains("record-0-2136"), "{log}");
+        assert!(!log.contains("record-999-2136"), "{log}");
+        assert!(log.contains("more bytes)"), "{log}");
+        assert!(
+            log.len() < 2 * feldera_types::error::MAX_DEBUG_DETAIL_BYTES,
+            "{}",
+            log.len()
+        );
+    }
+
+    /// An error without pipeline data keeps its full text in the log, in one line.
+    #[test]
+    fn the_log_of_an_error_without_a_record_is_complete() {
+        let error = PipelineError::MissingUrlEncodedParam { param: "format" };
+        let log = log_of(Level::DEBUG, || {
+            ErrorResponse::from_error(&error);
+        });
+        assert!(
+            log.contains("Missing URL-encoded parameter 'format'."),
+            "{log}"
+        );
+        assert_eq!(log.matches("[HTTP error response]").count(), 1, "{log}");
+    }
+
+    /// The error callback of the controller logs each connector error and
+    /// each error of the circuit.
+    #[test]
+    fn the_log_of_a_controller_error_has_no_record() {
+        let parse = ControllerError::parse_error("orders.kafka", parse_error());
+        let log = log_of(Level::INFO, || super::super::log_controller_error(&parse));
+        assert!(!log.contains(RECORD), "{log}");
+        assert!(log.contains("ERROR"), "{log}");
+        assert!(log.contains("orders.kafka"), "{log}");
+        assert!(log.contains("event #3"), "{log}");
+
+        let log = log_of(Level::DEBUG, || super::super::log_controller_error(&parse));
+        assert!(log.contains(RECORD), "{log}");
+
+        // One line, at `error`, for an error of a transport whose errors can
+        // go to the log.
+        let transport =
+            ControllerError::input_transport_error("orders.kafka", true, anyhow!("unreachable"))
+                .with_text_in_log(true);
+        let log = log_of(Level::DEBUG, || {
+            super::super::log_controller_error(&transport)
+        });
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert!(lines[0].contains("ERROR"), "{log}");
+        assert!(lines[0].contains("unreachable"), "{log}");
     }
 }

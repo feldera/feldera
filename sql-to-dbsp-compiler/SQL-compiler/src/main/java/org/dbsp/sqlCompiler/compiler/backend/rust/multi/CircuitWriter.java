@@ -257,7 +257,8 @@ public final class CircuitWriter extends BaseRustCodeGenerator {
                                 .map_err(|e| static_connectors::ControllerError::dbsp_error(e))
                         })
                         .unwrap_or_else(|e| {
-                            eprintln!("{e}");
+                            // The log text: the full text of an error can quote pipeline data.
+                            eprintln!("{}", feldera_types::error::DetailedError::log_message(&e));
                             std::process::exit(1);
                         });
                     }

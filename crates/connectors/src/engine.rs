@@ -5,6 +5,7 @@
 //! implements [`Engine`], and only the server's entry point,
 //! [`server_main`](crate::server::server_main), is generic over it.
 
+use feldera_types::error::DetailedError;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt::Debug;
@@ -136,7 +137,10 @@ impl FailureReporter {
 /// The reporter of a circuit that no controller runs: it logs each error.
 impl Default for FailureReporter {
     fn default() -> Self {
-        Self::new(|error| error!("{error}"))
+        Self::new(|error| {
+            error!("{}", error.log_message());
+            feldera_types::error::log_debug_detail(&error);
+        })
     }
 }
 

@@ -12,7 +12,7 @@ use std::{
 };
 
 pub use feldera_types::error::DetailedError;
-use feldera_types::error::EngineError;
+use feldera_types::error::{DATA_WITHHELD, EngineError};
 
 #[derive(Debug)]
 pub enum Error {
@@ -35,11 +35,30 @@ impl DetailedError for Error {
             Self::Balancer(_) => Cow::from("BalancerError"),
         }
     }
+
+    /// | Error | Text for the log |
+    /// |---|---|
+    /// | Runtime | What [`RuntimeError`] gives: a panic without its message |
+    /// | Constructor | The error code: building a circuit can run user code, whose error can quote anything |
+    /// | Storage | What [`StorageError::log_message`] gives |
+    /// | Scheduler, I/O, balancer | The full text: names, sizes and I/O conditions |
+    fn log_message(&self) -> String {
+        match self {
+            Self::Runtime(error) => format!("runtime error: {}", error.log_message()),
+            Self::Constructor(_) => format!("circuit construction error: {DATA_WITHHELD}"),
+            Self::Storage(error) => format!("storage error: {}", error.log_message()),
+            Self::Scheduler(_) | Self::IO(_) | Self::Balancer(_) => self.to_string(),
+        }
+    }
 }
 
 impl EngineError for Error {
     fn error_code(&self) -> Cow<'static, str> {
         DetailedError::error_code(self)
+    }
+
+    fn log_message(&self) -> String {
+        DetailedError::log_message(self)
     }
 
     fn io_error_kind(&self) -> Option<std::io::ErrorKind> {

@@ -1,5 +1,5 @@
+use feldera_types::error::DetailedError;
 use std::borrow::Cow;
-use std::fmt::Display;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -344,7 +344,9 @@ pub(crate) fn run_on_thread_pool<I, T, E>(name: &str, num_threads: usize, tasks:
 where
     I: IntoIterator<Item = (String, Box<dyn FnOnce() -> Result<T, E> + Send>)>,
     T: Send + 'static,
-    E: Send + Display + 'static,
+    // The log gets `DetailedError::log_message`: the text of an error of a
+    // connector can quote a record.
+    E: Send + DetailedError + 'static,
 {
     let thread_pool = threadpool::Builder::new()
         .num_threads(num_threads)
@@ -375,7 +377,8 @@ where
     while !names.is_empty() {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok((Err(error), name)) => {
-                warn!("{name}: task failed: {error}");
+                warn!("{name}: task failed: {}", error.log_message());
+                feldera_types::error::log_debug_detail(&error);
                 return Err(error);
             }
             Ok((Ok(_), name)) => {

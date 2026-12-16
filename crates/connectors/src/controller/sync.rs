@@ -120,7 +120,8 @@ fn pull_and_gc(
         .map_err(|e| ControllerError::checkpoint_fetch_error(format!("{e:?}")))
     {
         Err(err) => {
-            tracing::error!("{:?}", err.to_string());
+            tracing::error!("{}", feldera_types::error::DetailedError::log_message(&err));
+            tracing::debug!("{}", feldera_types::error::debug_detail(&err.to_string()));
             CHECKPOINT_SYNC_PULL_FAILURES.fetch_add(1, Ordering::Relaxed);
             Err(err)
         }
