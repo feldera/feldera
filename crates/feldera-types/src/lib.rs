@@ -8,6 +8,7 @@ pub mod config_diagnostics;
 pub mod constants;
 pub mod coordination;
 pub mod credential_scrub;
+pub mod deep_json;
 pub mod deployment;
 pub mod display_url;
 pub mod duration;

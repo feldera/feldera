@@ -1008,15 +1008,16 @@ pub(crate) async fn perform_sql_compilation(
         // `--jit`.
         let circuit_ir = if runtime_selector.is_gen2() {
             let jit_str = read_file_content(&output_jit_file_path).await?;
-            let jit: serde_json::Value = serde_json::from_str(&jit_str).map_err(|e| {
-                SqlCompilationError::SystemError(
-                    CommonError::json_deserialization_error(
-                        "jit.json from SQL compiler".to_string(),
-                        e,
+            let jit: serde_json::Value =
+                feldera_types::deep_json::from_str(&jit_str).map_err(|e| {
+                    SqlCompilationError::SystemError(
+                        CommonError::json_deserialization_error(
+                            "jit.json from SQL compiler".to_string(),
+                            e,
+                        )
+                        .to_string(),
                     )
-                    .to_string(),
-                )
-            })?;
+                })?;
             Some(jit)
         } else {
             None

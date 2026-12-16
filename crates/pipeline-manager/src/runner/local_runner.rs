@@ -897,8 +897,8 @@ impl LocalRunner {
                         e,
                     ))
                 })?;
-        let program_info: PipelineConfigProgramInfo = serde_json::from_str(&program_info_contents)
-            .map_err(|e| {
+        let program_info: PipelineConfigProgramInfo =
+            feldera_types::deep_json::from_str(&program_info_contents).map_err(|e| {
                 ManagerError::from(RunnerError::RunnerProvisionError {
                     error: format!(
                         "failed to parse program info file '{}': {e}",
@@ -1261,8 +1261,8 @@ impl PipelineExecutor for LocalRunner {
                     ))
                 })?;
 
-        let program_info: PipelineConfigProgramInfo = serde_json::from_str(&program_info_contents)
-            .map_err(|e| {
+        let program_info: PipelineConfigProgramInfo =
+            feldera_types::deep_json::from_str(&program_info_contents).map_err(|e| {
                 ManagerError::from(RunnerError::RunnerProvisionError {
                     error: format!(
                         "failed to parse program info file '{}': {e}",

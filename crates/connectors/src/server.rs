@@ -1452,7 +1452,7 @@ fn parse_config_with_deferred_logging(
     let string = read_config_file_as_string(path, deferred_logging)?;
     // The rejected token can be a credential: keep the category and the
     // position, not the value.
-    let mut config: PipelineConfig = serde_json::from_str(&string).map_err(|e| {
+    let mut config: PipelineConfig = feldera_types::deep_json::from_str(&string).map_err(|e| {
         ControllerError::pipeline_config_parse_error(&format!(
             "configuration file '{}' must be JSON: {} (line {}, column {})",
             path.display(),
@@ -1462,7 +1462,7 @@ fn parse_config_with_deferred_logging(
         ))
     })?;
 
-    if let Ok(value) = serde_json::from_str(&string) {
+    if let Ok(value) = feldera_types::deep_json::from_str(&string) {
         for setting in ignored_settings::<PipelineConfig>(&value) {
             deferred_logging.push(
                 Level::WARN,

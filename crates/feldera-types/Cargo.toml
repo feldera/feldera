@@ -18,7 +18,8 @@ testing = ["proptest", "proptest-derive", "feldera-ir/testing"]
 [dependencies]
 arrow-schema = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive", "rc"] }
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true, features = ["raw_value", "unbounded_depth"] }
+serde_stacker = { workspace = true }
 ryu = { workspace = true }
 anyhow = { workspace = true, features = ["backtrace"] }
 libc = { workspace = true }
