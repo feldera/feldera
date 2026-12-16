@@ -180,4 +180,47 @@ mod test {
         assert_eq!(error.summary(), Some("NULL result produced"));
         assert_eq!(error.to_string(), "NULL result produced");
     }
+
+    /// Each failed cast keeps the value in its message and not in its summary.
+    /// This also finds a call of `with_summary` with its two arguments swapped.
+    #[test]
+    fn a_summary_never_quotes_the_value() {
+        use crate::SqlDecimal;
+        use crate::casts::*;
+
+        const SECRET: &str = "zz-secret-2136";
+        let s = || SqlString::from_ref(SECRET);
+        let cases = vec![
+            (cast_to_b_s(s()).unwrap_err(), SECRET.to_string()),
+            (cast_to_Date_s(s()).unwrap_err(), SECRET.to_string()),
+            (cast_to_Time_s(s()).unwrap_err(), SECRET.to_string()),
+            (cast_to_Timestamp_s(s()).unwrap_err(), SECRET.to_string()),
+            (cast_to_d_s(s()).unwrap_err(), SECRET.to_string()),
+            (cast_to_i8_s(s()).unwrap_err(), SECRET.to_string()),
+            (cast_to_i32_s(s()).unwrap_err(), SECRET.to_string()),
+            (cast_to_u64_s(s()).unwrap_err(), SECRET.to_string()),
+            (
+                cast_to_SqlDecimal_s::<10, 2>(s()).unwrap_err(),
+                SECRET.to_string(),
+            ),
+            (cast_to_Uuid_s(s()).unwrap_err(), SECRET.to_string()),
+            (
+                cast_to_ShortInterval_DAYS_i64(i64::MAX).unwrap_err(),
+                i64::MAX.to_string(),
+            ),
+            (
+                cast_to_SqlDecimal_SqlDecimal::<3, 0, 38, 0>(
+                    SqlDecimal::<38, 0>::try_from(123456i64).unwrap(),
+                )
+                .unwrap_err(),
+                "123456".to_string(),
+            ),
+        ];
+        for (error, value) in cases {
+            let message = error.to_string();
+            let summary = error.summary().unwrap();
+            assert!(message.contains(&value), "{message}");
+            assert!(!summary.contains(&value), "{summary}");
+        }
+    }
 }
