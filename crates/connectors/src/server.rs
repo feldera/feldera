@@ -63,7 +63,7 @@ use feldera_types::adapter_stats::{
 use feldera_types::checkpoint::{
     CheckpointFailure, CheckpointPullStatus, CheckpointResponse, CheckpointStatus,
     CheckpointStatusQuery, CheckpointSyncFailure, CheckpointSyncResponse, CheckpointSyncStatus,
-    HostInfo,
+    HostInfo, RemoteMultihostCheckpoint,
 };
 use feldera_types::circuit::Layout;
 use feldera_types::completion_token::{
@@ -5748,7 +5748,7 @@ async fn coordination_status(
             Some(CoordinationStatus {
                 incarnation_uuid: state.incarnation_uuid,
                 status: status.clone(),
-                capabilities: CoordinationCapabilities::current(),
+                capabilities: coordination_capabilities(state.storage.as_deref()),
                 // Unset means that this host does not know, not that it can
                 // distribute nothing.
                 distributable_outputs: state.distributable_outputs.get().cloned(),
@@ -5853,11 +5853,29 @@ async fn coordination_checkpoint_complete(
     Ok(HttpResponse::Ok().finish())
 }
 
+/// The capabilities that this host reports to the coordinator.  It can pull a
+/// resolved multihost checkpoint only if `storage` has a checkpoint
+/// synchronizer that can.
+fn coordination_capabilities(storage: Option<&dyn PipelineStorage>) -> CoordinationCapabilities {
+    CoordinationCapabilities {
+        pull_resolved_checkpoint: storage
+            .and_then(|storage| storage.sync())
+            .is_some_and(|sync| sync.can_pull_multihost()),
+        ..CoordinationCapabilities::current()
+    }
+}
+
 /// Request body for `POST /coordination/checkpoint/pull`.
 #[derive(Deserialize)]
 struct CoordinationPullBody {
     #[serde(default)]
     standby: bool,
+
+    /// The multihost checkpoint to pull, which the coordinator resolved for
+    /// every host.  If it is not set, this host resolves the latest checkpoint
+    /// by itself.
+    #[serde(default)]
+    checkpoint: Option<RemoteMultihostCheckpoint>,
 }
 
 /// Pulls the latest checkpoint from object storage into local storage.
@@ -5897,7 +5915,10 @@ async fn coordination_checkpoint_pull(
         })?;
 
     let host_info = state.host_info;
-    let standby = body.into_inner().standby;
+    let CoordinationPullBody {
+        standby,
+        checkpoint: target,
+    } = body.into_inner();
 
     let pipeline =
         state
@@ -5916,11 +5937,15 @@ async fn coordination_checkpoint_pull(
         }
         *pull_state = CheckpointPullStatus::InProgress;
     }
-    info!("coordination checkpoint pull: host_info={host_info:?} standby={standby}");
+    info!(
+        "coordination checkpoint pull: host_info={host_info:?} standby={standby} checkpoint={target:?}"
+    );
 
     spawn(async move {
         let result = spawn_blocking(move || {
-            crate::controller::sync::pull_once(&*storage, &sync, host_info, standby, &pipeline)
+            crate::controller::sync::pull_once(
+                &*storage, &sync, host_info, standby, target, &pipeline,
+            )
         })
         .await
         .unwrap();
@@ -12069,5 +12094,35 @@ pub mod test_http {
             assert!(stats.global_metrics.pipeline_complete);
             assert_eq!(stats.global_metrics.total_completed_records, input_records,);
         })
+    }
+}
+
+#[cfg(test)]
+mod test_coordination_pull {
+    use super::{CoordinationPullBody, coordination_capabilities};
+
+    /// An older coordinator sends no `checkpoint`, so the host resolves it.
+    #[test]
+    fn checkpoint_is_optional() {
+        let body: CoordinationPullBody = serde_json::from_str(r#"{"standby":true}"#).unwrap();
+        assert!(body.standby);
+        assert!(body.checkpoint.is_none());
+
+        let body: CoordinationPullBody = serde_json::from_str(
+            r#"{"checkpoint":{"key":{"multihost_uuid":null,"steps":5,"fingerprint":7}}}"#,
+        )
+        .unwrap();
+        assert!(!body.standby);
+        let checkpoint = body.checkpoint.unwrap();
+        assert_eq!(checkpoint.key.steps, 5);
+        assert!(!checkpoint.read_bucket);
+    }
+
+    /// A host without storage cannot pull a resolved checkpoint, and says so.
+    #[test]
+    fn no_storage_cannot_pull_a_resolved_checkpoint() {
+        let capabilities = coordination_capabilities(None);
+        assert!(!capabilities.pull_resolved_checkpoint);
+        assert!(capabilities.synchronized_inputs);
     }
 }

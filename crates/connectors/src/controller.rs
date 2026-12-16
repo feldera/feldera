@@ -395,7 +395,7 @@ impl ControllerBuilder {
                     "cannot pull checkpoint from object store",
                 ))
             })?;
-            return sync::pull_once(&**storage, _sync, None, false, &pipeline);
+            return sync::pull_once(&**storage, _sync, None, false, None, &pipeline);
         };
 
         Ok(())

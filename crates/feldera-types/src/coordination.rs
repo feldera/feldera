@@ -314,6 +314,17 @@ pub struct CoordinationCapabilities {
     /// connector without regard for the other hosts.
     #[serde(default)]
     pub synchronized_inputs: bool,
+
+    /// The pipeline obeys the `checkpoint` in the body of
+    /// `/coordination/checkpoint/pull`, which names a multihost checkpoint that
+    /// the coordinator resolved for every host.  A pipeline reports this only
+    /// if its checkpoint synchronizer can pull such a checkpoint.
+    ///
+    /// A pipeline without this capability resolves the latest checkpoint in
+    /// object storage by itself, so two hosts can restore different
+    /// checkpoints if a push runs between their reads.
+    #[serde(default)]
+    pub pull_resolved_checkpoint: bool,
 }
 
 impl CoordinationCapabilities {
@@ -327,6 +338,9 @@ impl CoordinationCapabilities {
             accepts_paused_step_inputs: true,
             status_heartbeat: true,
             synchronized_inputs: true,
+            // The pipeline clears this if its checkpoint synchronizer cannot
+            // pull a resolved checkpoint.
+            pull_resolved_checkpoint: true,
         }
     }
 }
@@ -1191,6 +1205,7 @@ mod tests {
 
         let capabilities: CoordinationCapabilities = serde_json::from_value(json!({})).unwrap();
         assert!(!capabilities.synchronized_inputs);
+        assert!(!capabilities.pull_resolved_checkpoint);
     }
 
     #[test]

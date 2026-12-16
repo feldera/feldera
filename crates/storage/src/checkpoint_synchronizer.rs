@@ -1,7 +1,10 @@
 use std::sync::{Arc, LazyLock};
 
 use feldera_types::{
-    checkpoint::{CheckpointMetadata, CheckpointSyncMetrics, HostInfo, RemoteCheckpoint},
+    checkpoint::{
+        CheckpointMetadata, CheckpointSyncMetrics, HostInfo, RemoteCheckpoint,
+        RemoteMultihostCheckpoint,
+    },
     config::{PipelineIdentity, SyncConfig},
 };
 
@@ -91,6 +94,62 @@ pub trait CheckpointSynchronizer: Sync {
 
     /// List checkpoints available in remote object storage.
     fn list_remote(&self, remote_config: SyncConfig) -> anyhow::Result<Vec<RemoteCheckpoint>>;
+
+    /// Whether [Self::pull_multihost] works.
+    ///
+    /// Each host of a multihost pipeline reports this to the coordinator, which
+    /// asks the hosts to pull one resolved checkpoint only if all of them can.
+    /// The default is `false`, for a synchronizer that predates
+    /// [Self::pull_multihost] and so keeps its default implementation, which
+    /// fails.
+    fn can_pull_multihost(&self) -> bool {
+        false
+    }
+
+    /// Pulls this host's part of multihost checkpoint `checkpoint` from remote
+    /// object storage.
+    ///
+    /// The coordinator of a multihost pipeline resolves the latest checkpoint
+    /// once for every host: it reads the catalog of each host's directory in
+    /// the bucket, `host{N}/`, and takes the newest checkpoint that every
+    /// catalog names.  Each host then pulls its own part of that checkpoint
+    /// with this method, finding it in its own catalog by `checkpoint.key`.
+    /// If each host resolved the latest checkpoint by itself, a push between
+    /// the reads of two hosts could make them restore different checkpoints.
+    ///
+    /// Unless `standby` is set, a checkpoint in local storage takes priority,
+    /// as in [Self::pull]: `checkpoint` replaces only the choice of the latest
+    /// checkpoint in object storage.
+    ///
+    /// The default implementation fails.  It keeps this method optional, so
+    /// that a synchronizer that predates it still compiles, as for
+    /// [Self::take_ownership].
+    ///
+    /// # Arguments
+    /// - `storage`: local storage to pull into.
+    /// - `remote_config`: sync settings.
+    /// - `host_info`: this host.
+    /// - `standby`: ignore local storage.
+    /// - `checkpoint`: the checkpoint to pull.
+    /// - `pipeline`: identity of the pipeline, as in [Self::pull].
+    ///
+    /// # Returns
+    /// The checkpoint's metadata, and the metrics of the pull if it read
+    /// object storage.  An error if this host's part of `checkpoint` is not in
+    /// object storage, because then the hosts cannot restore it.
+    fn pull_multihost(
+        &self,
+        _storage: Arc<dyn StorageBackend>,
+        _remote_config: SyncConfig,
+        _host_info: HostInfo,
+        _standby: bool,
+        _checkpoint: RemoteMultihostCheckpoint,
+        _pipeline: PipelineIdentity,
+    ) -> anyhow::Result<(CheckpointMetadata, Option<CheckpointSyncMetrics>)> {
+        anyhow::bail!(
+            "this build's checkpoint synchronizer cannot pull a resolved multihost checkpoint"
+        )
+    }
 }
 
 inventory::collect!(&'static dyn CheckpointSynchronizer);
@@ -105,3 +164,55 @@ pub static SYNCHRONIZER: LazyLock<&'static dyn CheckpointSynchronizer> = LazyLoc
         .next()
         .expect("no checkpoint synchronizer found; are enterprise features enabled?")
 });
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use feldera_types::checkpoint::{
+        CheckpointMetadata, CheckpointSyncMetrics, HostInfo, RemoteCheckpoint,
+    };
+    use feldera_types::config::{PipelineIdentity, SyncConfig};
+
+    use super::CheckpointSynchronizer;
+    use crate::StorageBackend;
+
+    /// A synchronizer that implements only the required methods, as one from
+    /// before `pull_multihost` does.
+    struct OldSynchronizer;
+
+    impl CheckpointSynchronizer for OldSynchronizer {
+        fn push(
+            &self,
+            _checkpoint: uuid::Uuid,
+            _storage: Arc<dyn StorageBackend>,
+            _remote_config: SyncConfig,
+            _host_info: Option<HostInfo>,
+            _pipeline: PipelineIdentity,
+        ) -> anyhow::Result<Option<CheckpointSyncMetrics>> {
+            unreachable!()
+        }
+
+        fn pull(
+            &self,
+            _storage: Arc<dyn StorageBackend>,
+            _remote_config: SyncConfig,
+            _host_info: Option<HostInfo>,
+            _standby: bool,
+            _pipeline: PipelineIdentity,
+        ) -> anyhow::Result<(CheckpointMetadata, Option<CheckpointSyncMetrics>)> {
+            unreachable!()
+        }
+
+        fn list_remote(&self, _remote_config: SyncConfig) -> anyhow::Result<Vec<RemoteCheckpoint>> {
+            unreachable!()
+        }
+    }
+
+    /// A synchronizer that keeps the default `pull_multihost`, which fails,
+    /// says that it cannot pull a resolved checkpoint.
+    #[test]
+    fn default_cannot_pull_multihost() {
+        assert!(!OldSynchronizer.can_pull_multihost());
+    }
+}

@@ -10,6 +10,8 @@ repository = { workspace = true }
 license = { workspace = true }
 authors = { workspace = true }
 rust-version = { workspace = true }
+# Only to pass metadata to dependents' build scripts (see build.rs).
+links = "feldera_storage"
 
 [dependencies]
 anyhow = { workspace = true }

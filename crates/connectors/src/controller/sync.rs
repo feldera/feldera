@@ -11,13 +11,12 @@ use std::sync::atomic::Ordering;
 use crate::engine::{CheckpointSync, PipelineStorage};
 use feldera_adapterlib::errors::journal::ControllerError;
 use feldera_storage::histogram::ExponentialHistogram;
+#[cfg(any(test, feature = "feldera-enterprise"))]
+use feldera_types::checkpoint::{CheckpointMetadata, CheckpointSyncMetrics};
 #[cfg(feature = "feldera-enterprise")]
+use feldera_types::config::{FileBackendConfig, StorageBackendConfig, StorageOptions};
 use feldera_types::{
-    checkpoint::CheckpointMetadata,
-    config::{FileBackendConfig, StorageBackendConfig, StorageOptions},
-};
-use feldera_types::{
-    checkpoint::HostInfo,
+    checkpoint::{HostInfo, RemoteMultihostCheckpoint},
     config::{PipelineIdentity, SyncConfig},
 };
 
@@ -66,8 +65,37 @@ pub(crate) fn checkpoint_sync(
     })
 }
 
-/// Pulls the checkpoint specified by the sync config and garbage collects all
-/// older checkpoints.
+/// Pulls `checkpoint` with [CheckpointSync::pull_multihost] if it is set, and
+/// otherwise the checkpoint that `sync` names with [CheckpointSync::pull].
+///
+/// Only a host of a multihost pipeline, with `host_info`, can pull
+/// `checkpoint`.
+#[cfg(any(test, feature = "feldera-enterprise"))]
+fn pull_target(
+    checkpoint_sync: &dyn CheckpointSync,
+    sync: &SyncConfig,
+    host_info: Option<HostInfo>,
+    standby: bool,
+    checkpoint: Option<RemoteMultihostCheckpoint>,
+    pipeline: &PipelineIdentity,
+) -> anyhow::Result<(CheckpointMetadata, Option<CheckpointSyncMetrics>)> {
+    match (checkpoint, host_info) {
+        (None, _) => checkpoint_sync.pull(sync.to_owned(), host_info, standby, pipeline.clone()),
+        (Some(checkpoint), Some(host_info)) => checkpoint_sync.pull_multihost(
+            sync.to_owned(),
+            host_info,
+            standby,
+            checkpoint,
+            pipeline.clone(),
+        ),
+        (Some(_), None) => Err(anyhow!(
+            "only a host of a multihost pipeline can pull a multihost checkpoint"
+        )),
+    }
+}
+
+/// Pulls the checkpoint specified by the sync config, or `checkpoint` if it is
+/// set, and garbage collects all older checkpoints.
 #[cfg(feature = "feldera-enterprise")]
 fn pull_and_gc(
     storage: &dyn PipelineStorage,
@@ -75,11 +103,19 @@ fn pull_and_gc(
     prev: &mut uuid::Uuid,
     host_info: Option<HostInfo>,
     standby: bool,
+    checkpoint: Option<RemoteMultihostCheckpoint>,
     pipeline: &PipelineIdentity,
 ) -> Result<CheckpointMetadata, ControllerError> {
     match checkpoint_sync(storage)
         .and_then(|checkpoint_sync| {
-            checkpoint_sync.pull(sync.to_owned(), host_info, standby, pipeline.clone())
+            pull_target(
+                checkpoint_sync,
+                sync,
+                host_info,
+                standby,
+                checkpoint,
+                pipeline,
+            )
         })
         .map_err(|e| ControllerError::checkpoint_fetch_error(format!("{e:?}")))
     {
@@ -125,7 +161,8 @@ pub fn is_pull_necessary(options: &StorageOptions) -> Option<&SyncConfig> {
     Some(sync)
 }
 
-/// Pulls the latest checkpoint from object storage into `storage`, once.
+/// Pulls the latest checkpoint from object storage into `storage`, once, or
+/// `checkpoint` if it is set (see [CheckpointSync::pull_multihost]).
 ///
 /// Used as a pipeline starts, and by the multihost coordinator's pull endpoint.
 #[cfg(feature = "feldera-enterprise")]
@@ -134,6 +171,7 @@ pub fn pull_once(
     sync: &SyncConfig,
     host_info: Option<HostInfo>,
     standby: bool,
+    checkpoint: Option<RemoteMultihostCheckpoint>,
     pipeline: &PipelineIdentity,
 ) -> Result<(), ControllerError> {
     pull_and_gc(
@@ -142,6 +180,7 @@ pub fn pull_once(
         &mut uuid::Uuid::nil(),
         host_info,
         standby,
+        checkpoint,
         pipeline,
     )?;
     Ok(())
@@ -185,6 +224,7 @@ pub fn pull_once(
     _sync: &SyncConfig,
     _host_info: Option<HostInfo>,
     _standby: bool,
+    _checkpoint: Option<RemoteMultihostCheckpoint>,
     _pipeline: &PipelineIdentity,
 ) -> Result<(), ControllerError> {
     Err(ControllerError::EnterpriseFeature("checkpoint pull"))
@@ -266,7 +306,7 @@ where
     // Also, if we receive an activation signal, we run one more iteration to
     // ensure that we have the latest checkpoint before activating.
     loop {
-        match pull_and_gc(storage, sync, &mut prev, host_info, true, pipeline) {
+        match pull_and_gc(storage, sync, &mut prev, host_info, true, None, pipeline) {
             Err(err) => {
                 // On our final attempt to pull the checkpoint after activation, if we fail, we should error out and not activate with a potentially stale or missing checkpoint.
                 if pull_once_again_after_activation {
@@ -305,4 +345,176 @@ where
     tracing::info!("pipeline activated");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use anyhow::Result as AnyResult;
+    use feldera_types::checkpoint::{
+        CheckpointMetadata, CheckpointSyncMetrics, HostInfo, MultihostCheckpointKey,
+        RemoteCheckpoint, RemoteMultihostCheckpoint,
+    };
+    use feldera_types::config::{PipelineIdentity, SyncConfig};
+    use uuid::Uuid;
+
+    use super::pull_target;
+    use crate::engine::CheckpointSync;
+
+    /// A [CheckpointSync] that records the pulls it gets.
+    #[derive(Default)]
+    struct RecordingSync {
+        pulls: Mutex<Vec<String>>,
+    }
+
+    impl RecordingSync {
+        fn pulls(&self) -> Vec<String> {
+            self.pulls.lock().unwrap().clone()
+        }
+    }
+
+    impl CheckpointSync for RecordingSync {
+        fn push(
+            &self,
+            _checkpoint: Uuid,
+            _sync: SyncConfig,
+            _host_info: Option<HostInfo>,
+            _pipeline: PipelineIdentity,
+        ) -> AnyResult<Option<CheckpointSyncMetrics>> {
+            unreachable!()
+        }
+
+        fn pull(
+            &self,
+            _sync: SyncConfig,
+            host_info: Option<HostInfo>,
+            standby: bool,
+            _pipeline: PipelineIdentity,
+        ) -> AnyResult<(CheckpointMetadata, Option<CheckpointSyncMetrics>)> {
+            self.pulls
+                .lock()
+                .unwrap()
+                .push(format!("pull {host_info:?} standby={standby}"));
+            Ok((CheckpointMetadata::default(), None))
+        }
+
+        fn take_ownership(&self, _sync: SyncConfig, _pipeline: PipelineIdentity) -> AnyResult<()> {
+            unreachable!()
+        }
+
+        fn list_remote(&self, _sync: SyncConfig) -> AnyResult<Vec<RemoteCheckpoint>> {
+            unreachable!()
+        }
+
+        fn can_pull_multihost(&self) -> bool {
+            true
+        }
+
+        fn pull_multihost(
+            &self,
+            _sync: SyncConfig,
+            host_info: HostInfo,
+            standby: bool,
+            checkpoint: RemoteMultihostCheckpoint,
+            _pipeline: PipelineIdentity,
+        ) -> AnyResult<(CheckpointMetadata, Option<CheckpointSyncMetrics>)> {
+            self.pulls.lock().unwrap().push(format!(
+                "pull_multihost {} of {} standby={standby} steps={}",
+                host_info.host_idx, host_info.n_hosts, checkpoint.key.steps
+            ));
+            Ok((CheckpointMetadata::default(), None))
+        }
+
+        fn read_activation(&self) -> Option<Option<CheckpointMetadata>> {
+            unreachable!()
+        }
+
+        fn write_activation(&self, _checkpoint: &Option<CheckpointMetadata>) -> AnyResult<()> {
+            unreachable!()
+        }
+    }
+
+    fn sync_config() -> SyncConfig {
+        serde_json::from_value(serde_json::json!({"bucket": "b"})).unwrap()
+    }
+
+    fn pipeline() -> PipelineIdentity {
+        PipelineIdentity {
+            name: "pipeline-test".into(),
+            given_name: None,
+        }
+    }
+
+    fn host(host_idx: usize) -> Option<HostInfo> {
+        Some(HostInfo {
+            host_idx,
+            n_hosts: 2,
+        })
+    }
+
+    fn checkpoint() -> Option<RemoteMultihostCheckpoint> {
+        Some(RemoteMultihostCheckpoint {
+            key: MultihostCheckpointKey {
+                multihost_uuid: Some(Uuid::now_v7()),
+                steps: 5,
+                fingerprint: 7,
+            },
+            read_bucket: false,
+        })
+    }
+
+    /// A resolved checkpoint goes to `pull_multihost`, with this host.
+    #[test]
+    fn a_checkpoint_pulls_with_pull_multihost() {
+        let sync = RecordingSync::default();
+        pull_target(
+            &sync,
+            &sync_config(),
+            host(1),
+            true,
+            checkpoint(),
+            &pipeline(),
+        )
+        .unwrap();
+        assert_eq!(sync.pulls(), ["pull_multihost 1 of 2 standby=true steps=5"]);
+    }
+
+    /// Without a resolved checkpoint, the host pulls as the sync config says,
+    /// as an older coordinator expects.
+    #[test]
+    fn no_checkpoint_pulls_as_the_config_says() {
+        let sync = RecordingSync::default();
+        pull_target(&sync, &sync_config(), host(0), false, None, &pipeline()).unwrap();
+        pull_target(&sync, &sync_config(), None, true, None, &pipeline()).unwrap();
+        assert_eq!(
+            sync.pulls(),
+            [
+                "pull Some(HostInfo { host_idx: 0, n_hosts: 2 }) standby=false",
+                "pull None standby=true",
+            ]
+        );
+    }
+
+    /// A single-host pipeline cannot pull a multihost checkpoint.
+    #[test]
+    fn a_checkpoint_without_host_info_fails() {
+        let sync = RecordingSync::default();
+        let error = pull_target(
+            &sync,
+            &sync_config(),
+            None,
+            false,
+            checkpoint(),
+            &pipeline(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("only a host of a multihost pipeline"),
+            "{error:#}"
+        );
+        assert!(sync.pulls().is_empty());
+    }
 }
