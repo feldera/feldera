@@ -3104,6 +3104,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// A worker that panics with a summary (a SQL runtime error) gives the
+    /// error of the circuit the full message and the summary.
+    #[test]
+    fn a_worker_panic_keeps_the_summary_of_its_message() {
+        let (mut handle, _) = Runtime::init_circuit(2, |circuit| {
+            circuit.add_source(Generator::new(|| {
+                if Runtime::worker_index() == 0 {
+                    feldera_types::panic_summary::panic_with_summary(
+                        "line 3 column 12: Cannot convert 'abc-2136' to INTEGER".to_string(),
+                        "line 3 column 12: Cannot convert <value> to INTEGER".to_string(),
+                    )
+                } else {
+                    5usize
+                }
+            }));
+            Ok(())
+        })
+        .unwrap();
+
+        let Err(DbspError::Runtime(RuntimeError::WorkerPanic { panic_info })) =
+            handle.transaction()
+        else {
+            panic!("expected a worker panic");
+        };
+        let (_, _, info) = panic_info
+            .iter()
+            .find(|(worker, _, _)| *worker == 0)
+            .expect("worker 0 panicked");
+        assert_eq!(
+            info.summary(),
+            Some("line 3 column 12: Cannot convert <value> to INTEGER")
+        );
+        // The API keeps the message, and not the summary.
+        assert!(info.to_string().contains("'abc-2136'"));
+        let json = serde_json::to_string(info).unwrap();
+        assert!(json.contains("'abc-2136'"), "{json}");
+        assert!(!json.contains("<value>"), "{json}");
+    }
+
     #[test]
     fn test_panic_no_deadlock() {
         let (mut handle, _) = Runtime::init_circuit(4, |circuit| {

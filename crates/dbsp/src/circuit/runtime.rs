@@ -41,6 +41,7 @@ use feldera_types::memory_pressure::{
     CRITICAL_MEMORY_PRESSURE_THRESHOLD, HIGH_MEMORY_PRESSURE_THRESHOLD,
     MODERATE_MEMORY_PRESSURE_THRESHOLD, MemoryPressure,
 };
+use feldera_types::panic_summary::summary_of;
 use feldera_types::size::ConfigSize;
 use indexmap::IndexSet;
 use once_cell::sync::Lazy;
@@ -257,6 +258,11 @@ impl PanicLocation {
 pub struct WorkerPanicInfo {
     // Panic message, if any.
     message: Option<String>,
+    // The message without values of the data, if the code that panicked gave
+    // one (see `feldera_types::panic_summary`). Not in the API, which has the
+    // message.
+    #[serde(skip)]
+    summary: Option<String>,
     // Panic location.
     location: Option<PanicLocation>,
     // Backtrace.
@@ -290,6 +296,8 @@ impl WorkerPanicInfo {
         } else {
             None
         };
+        // This runs in the panic hook, on the thread that panicked.
+        let summary = message.as_deref().and_then(summary_of);
         let backtrace = Backtrace::force_capture().to_string();
         let location = panic_info
             .location()
@@ -297,9 +305,17 @@ impl WorkerPanicInfo {
 
         Self {
             message,
+            summary,
             location,
             backtrace,
         }
+    }
+
+    /// The panic message without values of the data, if the code that
+    /// panicked gave one: for a SQL runtime error, the SQL position and the
+    /// error with `<value>` in the place of each value.
+    pub fn summary(&self) -> Option<&str> {
+        self.summary.as_deref()
     }
 
     /// Describes the panic of a task outside the runtime's threads (see
@@ -318,6 +334,9 @@ impl WorkerPanicInfo {
             .unwrap_or("(none)");
         Self {
             message: Some(format!("{task}: {message}")),
+            // The panic of a task is reported after its unwind, maybe on
+            // another thread: its summary is not known here.
+            summary: None,
             location: None,
             backtrace: String::from("unavailable"),
         }

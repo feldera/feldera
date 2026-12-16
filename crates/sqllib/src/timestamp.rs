@@ -833,26 +833,35 @@ pub fn parse_timestamp_tz(st: &str) -> SqlResult<TimestampTz> {
     }
 
     if !has_exactly_two_spaces(st) {
-        return Err(SqlRuntimeError::from_string(format!(
-            "Failed to parse '{st}' as a TIMESTAMP WITH TIME ZONE: Expected format is '%Y-%m-%d %H:%M:%S%.f tz' (Timezone must be separated by a space)"
-        )));
+        return Err(SqlRuntimeError::with_summary(
+            "Failed to parse [value withheld] as a TIMESTAMP WITH TIME ZONE: Expected format is '%Y-%m-%d %H:%M:%S%.f tz' (Timezone must be separated by a space)",
+            format!(
+                "Failed to parse '{st}' as a TIMESTAMP WITH TIME ZONE: Expected format is '%Y-%m-%d %H:%M:%S%.f tz' (Timezone must be separated by a space)"
+            ),
+        ));
     }
     let (ts, tz) = st.rsplit_once(' ').unwrap();
 
     // This does not produce errors; errors are produced later when calling local_to_utc
     let zone = Zone::parse(tz);
     let dt = NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S%.f").map_err(|e| {
-        SqlRuntimeError::from_string(format!(
+        SqlRuntimeError::with_summary(
+    "Failed to parse [value withheld] as a TIMESTAMP WITH TIME ZONE; Error while parsing TIMESTAMP component",
+    format!(
             "Failed to parse '{st}' as a TIMESTAMP WITH TIME ZONE; Error while parsing TIMESTAMP component: {}",
             e
-        ))
+        ),
+)
     })?;
 
     let result = zone.local_to_utc(without_leap_second(dt))?;
     TimestampTz::legal_from_microseconds(result.timestamp_micros()).ok_or_else(|| {
-        SqlRuntimeError::from_string(format!(
+        SqlRuntimeError::with_summary(
+    format!("Failed to parse [value withheld] as a TIMESTAMP WITH TIME ZONE: the result is {TIMESTAMP_RANGE}"),
+    format!(
             "Failed to parse '{st}' as a TIMESTAMP WITH TIME ZONE: the result is {TIMESTAMP_RANGE}"
-        ))
+        ),
+)
     })
 }
 
@@ -917,25 +926,26 @@ impl Zone {
         match self {
             Zone::Iana(tz) => {
                 let dt = tz.from_local_datetime(&ts).single().ok_or_else(|| {
-                    SqlRuntimeError::from_string(format!(
-                        "Cannot represent timestamp {} in timezone {:?}",
-                        ts, self
-                    ))
+                    SqlRuntimeError::with_summary(
+                        "Cannot represent timestamp [value withheld] in timezone [value withheld]",
+                        format!("Cannot represent timestamp {} in timezone {:?}", ts, self),
+                    )
                 })?;
                 Ok(dt.with_timezone(&Utc))
             }
             Zone::Offset(off) => {
                 let dt = off.from_local_datetime(&ts).single().ok_or_else(|| {
-                    SqlRuntimeError::from_string(format!(
-                        "Cannot represent timestamp {} in timezone {:?}",
-                        ts, self
-                    ))
+                    SqlRuntimeError::with_summary(
+                        "Cannot represent timestamp [value withheld] in timezone [value withheld]",
+                        format!("Cannot represent timestamp {} in timezone {:?}", ts, self),
+                    )
                 })?;
                 Ok(dt.with_timezone(&Utc))
             }
-            Zone::Invalid(tz) => Err(SqlRuntimeError::from_string(format!(
-                "Cannot parse timezone {tz}"
-            ))),
+            Zone::Invalid(tz) => Err(SqlRuntimeError::with_summary(
+                "Cannot parse timezone [value withheld]",
+                format!("Cannot parse timezone {tz}"),
+            )),
         }
     }
 
@@ -945,9 +955,10 @@ impl Zone {
         match self {
             Zone::Iana(tz) => Ok(utc.with_timezone(tz).naive_local()),
             Zone::Offset(off) => Ok(utc.with_timezone(off).naive_local()),
-            Zone::Invalid(tz) => Err(SqlRuntimeError::from_string(format!(
-                "Cannot parse timezone {tz}"
-            ))),
+            Zone::Invalid(tz) => Err(SqlRuntimeError::with_summary(
+                "Cannot parse timezone [value withheld]",
+                format!("Cannot parse timezone {tz}"),
+            )),
         }
     }
 }

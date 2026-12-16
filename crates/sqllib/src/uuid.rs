@@ -185,9 +185,10 @@ impl Uuid {
         match Self::parse(value) {
             Some(value) => Ok(Self { value }),
             // Quoted, so that leading and trailing blanks are visible
-            None => Err(SqlRuntimeError::from_string(format!(
-                "Invalid UUID string '{value}'"
-            ))),
+            None => Err(SqlRuntimeError::with_summary(
+                "Invalid UUID string [value withheld]",
+                format!("Invalid UUID string '{value}'"),
+            )),
         }
     }
 

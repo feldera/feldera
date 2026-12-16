@@ -6,7 +6,7 @@ use crate::{
     DynamicDecimal, SqlDecimal, SqlString, Weight,
     binary::{ByteArray, to_hex_},
     byte_index,
-    error::{SqlResult, SqlRuntimeError, r2o},
+    error::{SUMMARY_UNKNOWN, SqlResult, SqlRuntimeError, r2o},
     geopoint::*,
     interval::*,
     source::SourceMap,
@@ -16,6 +16,7 @@ use crate::{
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use dbsp::algebra::{F32, F64, HasOne, HasZero};
+use feldera_types::panic_summary::panic_with_summary;
 use num::{One, Zero};
 use num_traits::{CheckedDiv, CheckedMul, cast::NumCast};
 use regex::{Captures, Regex};
@@ -94,7 +95,7 @@ macro_rules! cn {
 #[doc(hidden)]
 pub fn handle_error<T>(value: SqlResult<T>) -> T {
     match value {
-        Err(ce) => panic!("{}", *ce),
+        Err(ce) => panic_with_sql_error(None, &ce),
         Ok(v) => v,
     }
 }
@@ -108,12 +109,30 @@ pub fn handle_error_with_position<T>(
     value: SqlResult<T>,
 ) -> T {
     match value {
-        Err(ce) => match map.getPosition(operator_hash, id) {
-            None => panic!("{}", *ce),
-            Some(position) => panic!("{}: {}", position, *ce),
-        },
+        Err(ce) => panic_with_sql_error(map.getPosition(operator_hash, id).as_deref(), &ce),
         Ok(v) => v,
     }
+}
+
+/// Panics with the message of `error`, after its SQL source position if it
+/// is known. The summary of the panic has the position and the summary of
+/// the error, without any value of the data:
+///
+/// ```text
+/// message  line 3 column 12: Cannot convert 'abc' to INTEGER
+/// summary  line 3 column 12: Cannot convert [value withheld] to INTEGER
+/// ```
+#[track_caller]
+fn panic_with_sql_error(position: Option<&str>, error: &SqlRuntimeError) -> ! {
+    let summary = error.summary().unwrap_or(SUMMARY_UNKNOWN);
+    let (message, summary) = match position {
+        None => (error.to_string(), summary.to_string()),
+        Some(position) => (
+            format!("{position}: {error}"),
+            format!("{position}: {summary}"),
+        ),
+    };
+    panic_with_summary(message, summary)
 }
 
 /// Safe cast implementation: if the result is Error, return null (None).
@@ -124,7 +143,7 @@ pub fn handle_error_safe<T>(value: SqlResult<Option<T>>) -> Option<T> {
 }
 
 pub(crate) fn cast_null(t: &str) -> Box<SqlRuntimeError> {
-    SqlRuntimeError::from_string(format!("cast of NULL value to non-null type {}", t))
+    SqlRuntimeError::without_values(format!("cast of NULL value to non-null type {}", t))
 }
 
 /// Removes the leading and trailing characters with code points up to
@@ -265,9 +284,10 @@ pub fn cast_to_b_s(value: SqlString) -> SqlResult<bool> {
     match java_trim(&value.str().to_lowercase()) {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => Err(SqlRuntimeError::from_string(format!(
-            "Cannot convert string '{value}' to BOOLEAN",
-        ))),
+        _ => Err(SqlRuntimeError::with_summary(
+            "Cannot convert string [value withheld] to BOOLEAN",
+            format!("Cannot convert string '{value}' to BOOLEAN",),
+        )),
     }
 }
 
@@ -318,15 +338,19 @@ pub fn cast_to_bN_bN(value: Option<bool>) -> SqlResult<Option<bool>> {
 pub fn cast_to_Date_s(value: SqlString) -> SqlResult<Date> {
     match NaiveDate::parse_from_str(java_trim(value.str()), "%Y-%m-%d") {
         Ok(date) => Date::legal_from_date(date).ok_or_else(|| {
-            SqlRuntimeError::from_string(format!(
-                "Converting '{value}' to DATE produces a value outside the range \
+            SqlRuntimeError::with_summary(
+                "Converting [value withheld] to DATE produces a value outside the range \
+                 0001-01-01 to 9999-12-31",
+                format!(
+                    "Converting '{value}' to DATE produces a value outside the range \
                  0001-01-01 to 9999-12-31"
-            ))
+                ),
+            )
         }),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to DATE: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to DATE",
+            format!("Error converting {value} to DATE: {}", e),
+        )),
     }
 }
 
@@ -365,10 +389,10 @@ cast_function!(Date, Date, Date, Date);
 #[doc(hidden)]
 pub fn cast_to_Time_s(value: SqlString) -> SqlResult<Time> {
     match NaiveTime::parse_from_str(java_trim(value.str()), "%H:%M:%S%.f") {
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to TIME: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to TIME",
+            format!("Error converting {value} to TIME: {}", e),
+        )),
         Ok(value) => Ok(Time::from_time(value)),
     }
 }
@@ -437,9 +461,14 @@ pub fn cast_to_SqlDecimal_SqlDecimal<
 ) -> SqlResult<SqlDecimal<P0, S0>> {
     let result = value.convert();
     match result {
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Cannot represent {value} as DECIMAL({P0}, {S0}): precision of DECIMAL type too small to represent value"
-        ))),
+        None => Err(SqlRuntimeError::with_summary(
+            format!(
+                "Cannot represent [value withheld] as DECIMAL({P0}, {S0}): precision of DECIMAL type too small to represent value"
+            ),
+            format!(
+                "Cannot represent {value} as DECIMAL({P0}, {S0}): precision of DECIMAL type too small to represent value"
+            ),
+        )),
         Some(value) => Ok(value),
     }
 }
@@ -465,10 +494,10 @@ pub fn cast_to_SqlDecimal_d<const P: usize, const S: usize>(
 ) -> SqlResult<SqlDecimal<P, S>> {
     match SqlDecimal::<P, S>::try_from(value.into_inner()) {
         Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to DECIMAL({P}, {S}): {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            format!("Error converting [value withheld] to DECIMAL({P}, {S})"),
+            format!("Error converting {value} to DECIMAL({P}, {S}): {}", e),
+        )),
     }
 }
 
@@ -488,10 +517,10 @@ pub fn cast_to_SqlDecimal_f<const P: usize, const S: usize>(
 ) -> SqlResult<SqlDecimal<P, S>> {
     match SqlDecimal::<P, S>::try_from(value.into_inner() as f64) {
         Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to DECIMAL({P}, {S}): {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            format!("Error converting [value withheld] to DECIMAL({P}, {S})"),
+            format!("Error converting {value} to DECIMAL({P}, {S}): {}", e),
+        )),
     }
 }
 
@@ -510,9 +539,10 @@ pub fn cast_to_SqlDecimal_s<const P: usize, const S: usize>(
     value: SqlString,
 ) -> SqlResult<SqlDecimal<P, S>> {
     match java_trim(value.str()).parse::<SqlDecimal<P, S>>() {
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting '{value}' to DECIMAL({P}, {S}): {e}"
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            format!("Error converting [value withheld] to DECIMAL({P}, {S})"),
+            format!("Error converting '{value}' to DECIMAL({P}, {S}): {e}"),
+        )),
         Ok(result) => Ok(result),
     }
 }
@@ -534,9 +564,10 @@ macro_rules! cast_to_sqldecimal {
             pub fn [<cast_to_SqlDecimal_ $type_name> ]<const P: usize, const S: usize>( value: $arg_type ) -> SqlResult<SqlDecimal<P, S>> {
                 match SqlDecimal::<P, S>::try_from(value) {
                     Ok(value) => Ok(value),
-                    Err(e) => Err(SqlRuntimeError::from_string(
-                        format!("Error converting {value} to DECIMAL({P}, {S}): {}", e.to_string())
-                    )),
+                    Err(e) => Err(SqlRuntimeError::with_summary(
+    format!("Error converting [value withheld] to DECIMAL({P}, {S})"),
+    format!("Error converting {value} to DECIMAL({P}, {S}): {}", e.to_string()),
+)),
                 }
             }
 
@@ -692,7 +723,10 @@ macro_rules! cast_to_fp {
             pub fn [<cast_to_ $result_type_name _ $type_name >]( value: $arg_type ) -> SqlResult<$result_type> {
                 let result: Option<$result_base_type> = NumCast::from(value);
                 match result {
-                    None => Err(SqlRuntimeError::from_string(format!("Cannot convert {value} to {}", tn!($result_type)))),
+                    None => Err(SqlRuntimeError::with_summary(
+    format!("Cannot convert [value withheld] to {}", tn!($result_type)),
+    format!("Cannot convert {value} to {}", tn!($result_type)),
+)),
                     Some(value) => Ok($result_type::from(value)),
                 }
             }
@@ -704,7 +738,10 @@ macro_rules! cast_to_fp {
                     Some(value) => {
                         let result: Option<$result_base_type> = NumCast::from(value);
                         match result {
-                            None => Err(SqlRuntimeError::from_string(format!("Cannot convert {value} to {}", tn!($result_type)))),
+                            None => Err(SqlRuntimeError::with_summary(
+    format!("Cannot convert [value withheld] to {}", tn!($result_type)),
+    format!("Cannot convert {value} to {}", tn!($result_type)),
+)),
                             Some(value) => Ok($result_type::from(value)),
                         }
                     }
@@ -776,10 +813,13 @@ cast_function!(d, F64, f, F32);
 #[doc(hidden)]
 pub fn cast_to_d_s(value: SqlString) -> SqlResult<F64> {
     match java_trim(value.str()).parse::<f64>() {
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Parse error during conversion of '{value}' to DOUBLE: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Parse error during conversion of [value withheld] to DOUBLE",
+            format!(
+                "Parse error during conversion of '{value}' to DOUBLE: {}",
+                e
+            ),
+        )),
         Ok(x) => Ok(F64::from(x)),
     }
 }
@@ -850,10 +890,10 @@ cast_function!(f, F32, f, F32);
 #[doc(hidden)]
 pub fn cast_to_f_s(value: SqlString) -> SqlResult<F32> {
     match java_trim(value.str()).parse::<f32>() {
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Parse error during conversion of '{value}' to REAL: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Parse error during conversion of [value withheld] to REAL",
+            format!("Parse error during conversion of '{value}' to REAL: {}", e),
+        )),
         Ok(x) => Ok(F32::from(x)),
     }
 }
@@ -1427,9 +1467,10 @@ macro_rules! cast_to_i_i {
             pub fn [<cast_to_ $result_type _ $arg_type_name>]( value: $arg_type ) -> SqlResult<$result_type> {
                 match $result_type::try_from(value) {
                     Ok(value) => Ok(value),
-                    Err(e) => Err(SqlRuntimeError::from_string(
-                        format!("Error converting {value} to {}: {}", tn!($result_type), e)
-                    )),
+                    Err(e) => Err(SqlRuntimeError::with_summary(
+    format!("Error converting [value withheld] to {}", tn!($result_type)),
+    format!("Error converting {value} to {}: {}", tn!($result_type), e),
+)),
                 }
             }
 
@@ -1466,9 +1507,7 @@ macro_rules! cast_to_i {
             #[doc(hidden)]
             #[inline]
             pub fn [< cast_to_ $result_type _nullN >](_value: Option<()>) -> SqlResult<$result_type> {
-                Err(SqlRuntimeError::from_string(
-                    format!("Casting NULL value to {}", tn!($result_type))
-                ))
+                Err(SqlRuntimeError::without_values(format!("Casting NULL value to {}", tn!($result_type))))
             }
 
             #[doc(hidden)]
@@ -1493,10 +1532,13 @@ macro_rules! cast_to_i {
             pub fn [< cast_to_ $result_type _SqlDecimal >]<const P: usize, const S: usize>(value: SqlDecimal<P, S>) -> SqlResult<$result_type> {
                 match value.try_into() {
                     Ok(value) => Ok(value),
-                    Err(e) => Err(SqlRuntimeError::from_string(format!(
+                    Err(e) => Err(SqlRuntimeError::with_summary(
+    format!("Error converting DECIMAL({P},{S}) [value withheld] to {}", tn!($result_type)),
+    format!(
                         "Error converting DECIMAL({P},{S}) {value} to {}: {}",
                         tn!($result_type), e
-                    ))),
+                    ),
+)),
                 }
             }
 
@@ -1509,9 +1551,10 @@ macro_rules! cast_to_i {
                 let value = value.into_inner().trunc();
                 match <$result_type as NumCast>::from(value) {
                     Some(value) => Ok(value),
-                    None => Err(SqlRuntimeError::from_string(
-                        format!("Cannot convert {value} to {}", tn!($result_type))
-                    )),
+                    None => Err(SqlRuntimeError::with_summary(
+    format!("Cannot convert [value withheld] to {}", tn!($result_type)),
+    format!("Cannot convert {value} to {}", tn!($result_type)),
+)),
                 }
             }
 
@@ -1524,9 +1567,10 @@ macro_rules! cast_to_i {
                 let value = value.into_inner().trunc();
                 match <$result_type as NumCast>::from(value) {
                     Some(value) => Ok(value),
-                    None => Err(SqlRuntimeError::from_string(
-                        format!("Cannot convert {value} to {}", tn!($result_type))
-                    )),
+                    None => Err(SqlRuntimeError::with_summary(
+    format!("Cannot convert [value withheld] to {}", tn!($result_type)),
+    format!("Cannot convert {value} to {}", tn!($result_type)),
+)),
                 }
             }
 
@@ -1538,9 +1582,10 @@ macro_rules! cast_to_i {
             pub fn [< cast_to_ $result_type _s >](value: SqlString) -> SqlResult<$result_type> {
                 match java_trim(value.str()).parse::<$result_type>() {
                     Ok(value) => Ok(value),
-                    Err(e) => Err(SqlRuntimeError::from_string(
-                        format!("Error converting '{value}' to {}: {}", tn!($result_type), e)
-                    )),
+                    Err(e) => Err(SqlRuntimeError::with_summary(
+    format!("Error converting [value withheld] to {}", tn!($result_type)),
+    format!("Error converting '{value}' to {}: {}", tn!($result_type), e),
+)),
                 }
             }
 
@@ -1810,16 +1855,17 @@ fn convert_to_SqlDecimal_ShortInterval<const P: usize, const S: usize>(
     let v = DynamicDecimal::from(value.microseconds());
     let num = DynamicDecimal::from(divider);
     let div = match v.checked_div(&num) {
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to DECIMAL",
-        )))?,
+        None => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to DECIMAL",
+            format!("Error converting {value} to DECIMAL",),
+        ))?,
         Some(result) => result,
     };
     feldera_fxp::Fixed::<P, S>::try_from(div).map_err(|e| {
-        SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to DECIMAL: {}",
-            e
-        ))
+        SqlRuntimeError::with_summary(
+            "Overflow during conversion of [value withheld] to DECIMAL",
+            format!("Overflow during conversion of {value} to DECIMAL: {}", e),
+        )
     })
 }
 
@@ -1900,9 +1946,10 @@ pub fn cast_to_ShortInterval_DAYS_i32(value: i32) -> SqlResult<ShortInterval> {
 pub fn cast_to_ShortInterval_DAYS_i64(value: i64) -> SqlResult<ShortInterval> {
     let val = value.checked_mul(86400 * 1000 * 1000);
     match val {
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL DAYS"
-        ))),
+        None => Err(SqlRuntimeError::with_summary(
+            "Overflow during conversion of [value withheld] to INTERVAL DAYS",
+            format!("Overflow during conversion of {value} to INTERVAL DAYS"),
+        )),
         Some(value) => Ok(ShortInterval::from_microseconds(value)),
     }
 }
@@ -1925,9 +1972,10 @@ fn convert_to_ShortInterval_SqlDecimal<const P: usize, const S: usize>(
         .and_then(|val| i64::try_from(val).ok())
         .map(ShortInterval::from_microseconds)
         .ok_or_else(|| {
-            SqlRuntimeError::from_string(format!(
-                "Overflow during conversion of {value} to INTERVAL {kind}"
-            ))
+            SqlRuntimeError::with_summary(
+                format!("Overflow during conversion of [value withheld] to INTERVAL {kind}"),
+                format!("Overflow during conversion of {value} to INTERVAL {kind}"),
+            )
         })
 }
 
@@ -1960,9 +2008,10 @@ pub fn cast_to_ShortInterval_HOURS_i32(value: i32) -> SqlResult<ShortInterval> {
 pub fn cast_to_ShortInterval_HOURS_i64(value: i64) -> SqlResult<ShortInterval> {
     let val = value.checked_mul(3600 * 1000 * 1000);
     match val {
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL HOURS"
-        ))),
+        None => Err(SqlRuntimeError::with_summary(
+            "Overflow during conversion of [value withheld] to INTERVAL HOURS",
+            format!("Overflow during conversion of {value} to INTERVAL HOURS"),
+        )),
         Some(value) => Ok(ShortInterval::from_microseconds(value)),
     }
 }
@@ -1996,9 +2045,10 @@ pub fn cast_to_ShortInterval_MINUTES_i32(value: i32) -> SqlResult<ShortInterval>
 pub fn cast_to_ShortInterval_MINUTES_i64(value: i64) -> SqlResult<ShortInterval> {
     let val = value.checked_mul(60 * 1000 * 1000);
     match val {
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL MINUTES"
-        ))),
+        None => Err(SqlRuntimeError::with_summary(
+            "Overflow during conversion of [value withheld] to INTERVAL MINUTES",
+            format!("Overflow during conversion of {value} to INTERVAL MINUTES"),
+        )),
         Some(value) => Ok(ShortInterval::from_microseconds(value)),
     }
 }
@@ -2032,9 +2082,10 @@ pub fn cast_to_ShortInterval_SECONDS_i32(value: i32) -> SqlResult<ShortInterval>
 pub fn cast_to_ShortInterval_SECONDS_i64(value: i64) -> SqlResult<ShortInterval> {
     let val = value.checked_mul(1000 * 1000);
     match val {
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL SECONDS"
-        ))),
+        None => Err(SqlRuntimeError::with_summary(
+            "Overflow during conversion of [value withheld] to INTERVAL SECONDS",
+            format!("Overflow during conversion of {value} to INTERVAL SECONDS"),
+        )),
         Some(value) => Ok(ShortInterval::from_microseconds(value)),
     }
 }
@@ -2069,9 +2120,10 @@ pub fn cast_to_ShortInterval_DAYS_u64(value: u64) -> SqlResult<ShortInterval> {
     let value = match <i64 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL DAYS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL DAYS",
+                format!("Cannot convert {value} to INTERVAL DAYS"),
+            ));
         }
     };
     cast_to_ShortInterval_DAYS_i64(value)
@@ -2100,9 +2152,10 @@ pub fn cast_to_ShortInterval_HOURS_u64(value: u64) -> SqlResult<ShortInterval> {
     let value = match <i64 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL HOURS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL HOURS",
+                format!("Cannot convert {value} to INTERVAL HOURS"),
+            ));
         }
     };
     cast_to_ShortInterval_HOURS_i64(value)
@@ -2131,9 +2184,10 @@ pub fn cast_to_ShortInterval_MINUTES_u64(value: u64) -> SqlResult<ShortInterval>
     let value = match <i64 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL MINUTES"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL MINUTES",
+                format!("Cannot convert {value} to INTERVAL MINUTES"),
+            ));
         }
     };
     cast_to_ShortInterval_MINUTES_i64(value)
@@ -2162,9 +2216,10 @@ pub fn cast_to_ShortInterval_SECONDS_u64(value: u64) -> SqlResult<ShortInterval>
     let value = match <i64 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL SECONDS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL SECONDS",
+                format!("Cannot convert {value} to INTERVAL SECONDS"),
+            ));
         }
     };
     cast_to_ShortInterval_SECONDS_i64(value)
@@ -2237,9 +2292,10 @@ pub fn cast_to_LongInterval_YEARS_i32(value: i32) -> SqlResult<LongInterval> {
     let val = value.checked_mul(12);
     match val {
         Some(value) => Ok(LongInterval::from_months(value)),
-        None => Err(SqlRuntimeError::from_string(format!(
-            "Overflow during conversion of {value} to INTERVAL YEARS"
-        ))),
+        None => Err(SqlRuntimeError::with_summary(
+            "Overflow during conversion of [value withheld] to INTERVAL YEARS",
+            format!("Overflow during conversion of {value} to INTERVAL YEARS"),
+        )),
     }
 }
 
@@ -2248,9 +2304,10 @@ pub fn cast_to_LongInterval_YEARS_i64(value: i64) -> SqlResult<LongInterval> {
     let value = match <i32 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL YEARS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL YEARS",
+                format!("Cannot convert {value} to INTERVAL YEARS"),
+            ));
         }
     };
     cast_to_LongInterval_YEARS_i32(value)
@@ -2287,9 +2344,10 @@ pub fn cast_to_LongInterval_MONTHS_i64(value: i64) -> SqlResult<LongInterval> {
     let value = match <i32 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL MONTHS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL MONTHS",
+                format!("Cannot convert {value} to INTERVAL MONTHS"),
+            ));
         }
     };
     cast_to_LongInterval_MONTHS_i32(value)
@@ -2320,9 +2378,10 @@ pub fn cast_to_LongInterval_YEARS_u32(value: u32) -> SqlResult<LongInterval> {
     let value = match <i32 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL YEARS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL YEARS",
+                format!("Cannot convert {value} to INTERVAL YEARS"),
+            ));
         }
     };
     cast_to_LongInterval_YEARS_i32(value)
@@ -2333,9 +2392,10 @@ pub fn cast_to_LongInterval_YEARS_u64(value: u64) -> SqlResult<LongInterval> {
     let value = match <i32 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL YEARS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL YEARS",
+                format!("Cannot convert {value} to INTERVAL YEARS"),
+            ));
         }
     };
     cast_to_LongInterval_YEARS_i32(value)
@@ -2358,9 +2418,10 @@ pub fn cast_to_LongInterval_MONTHS_u32(value: u32) -> SqlResult<LongInterval> {
     let value = match <i32 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL MONTHS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL MONTHS",
+                format!("Cannot convert {value} to INTERVAL MONTHS"),
+            ));
         }
     };
     Ok(LongInterval::from_months(value))
@@ -2371,9 +2432,10 @@ pub fn cast_to_LongInterval_MONTHS_u64(value: u64) -> SqlResult<LongInterval> {
     let value = match <i32 as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL MONTHS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL MONTHS",
+                format!("Cannot convert {value} to INTERVAL MONTHS"),
+            ));
         }
     };
     cast_to_LongInterval_MONTHS_i32(value)
@@ -2402,10 +2464,10 @@ cast_function!(LongInterval_MONTHS <const P: usize, const S: usize>, LongInterva
 #[doc(hidden)]
 pub fn cast_to_LongInterval_YEARS_s(value: SqlString) -> SqlResult<LongInterval> {
     match value.str().parse::<i32>() {
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting '{value}' to INTERVAL YEARS: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to INTERVAL YEARS",
+            format!("Error converting '{value}' to INTERVAL YEARS: {}", e),
+        )),
         Ok(years) => cast_to_LongInterval_YEARS_i32(years),
     }
 }
@@ -2420,10 +2482,13 @@ pub fn cast_to_LongInterval_YEARS_TO_MONTHS_s(value: SqlString) -> SqlResult<Lon
         let yearcap = captures.get(2).unwrap().as_str();
         let mut years = match yearcap.parse::<i32>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Error converting '{value}' to INTERVAL YEARS TO MONTHS: {}",
-                    e
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Error converting [value withheld] to INTERVAL YEARS TO MONTHS",
+                    format!(
+                        "Error converting '{value}' to INTERVAL YEARS TO MONTHS: {}",
+                        e
+                    ),
+                ));
             }
             Ok(years) => years,
         };
@@ -2438,10 +2503,13 @@ pub fn cast_to_LongInterval_YEARS_TO_MONTHS_s(value: SqlString) -> SqlResult<Lon
                 months = match monthcap.parse() {
                     Ok(months) => months,
                     Err(e) => {
-                        return Err(SqlRuntimeError::from_string(format!(
-                            "Error converting '{value}' to INTERVAL YEARS TO MONTHS: {}",
-                            e
-                        )));
+                        return Err(SqlRuntimeError::with_summary(
+                            "Error converting [value withheld] to INTERVAL YEARS TO MONTHS",
+                            format!(
+                                "Error converting '{value}' to INTERVAL YEARS TO MONTHS: {}",
+                                e
+                            ),
+                        ));
                     }
                 };
                 validate_unit(months as i64, "month", 12)?;
@@ -2451,16 +2519,18 @@ pub fn cast_to_LongInterval_YEARS_TO_MONTHS_s(value: SqlString) -> SqlResult<Lon
             .checked_mul(12)
             .and_then(|year_months| year_months.checked_add(months))
         else {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Interval '{value}' is out of range for INTERVAL YEAR TO MONTH"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Interval [value withheld] is out of range for INTERVAL YEAR TO MONTH",
+                format!("Interval '{value}' is out of range for INTERVAL YEAR TO MONTH"),
+            ));
         };
         let months = if negative { -months } else { months };
         Ok(LongInterval::from_months(months))
     } else {
-        Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' does not have format 'years-months'",
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Interval [value withheld] does not have format 'years-months'",
+            format!("Interval '{value}' does not have format 'years-months'",),
+        ))
     }
 }
 
@@ -2468,10 +2538,10 @@ pub fn cast_to_LongInterval_YEARS_TO_MONTHS_s(value: SqlString) -> SqlResult<Lon
 pub fn cast_to_LongInterval_MONTHS_s(value: SqlString) -> SqlResult<LongInterval> {
     match value.str().parse::<i32>() {
         Ok(months) => cast_to_LongInterval_MONTHS_i32(months),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting '{value}' to INTERVAL MONTHS: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to INTERVAL MONTHS",
+            format!("Error converting '{value}' to INTERVAL MONTHS: {}", e),
+        )),
     }
 }
 
@@ -2627,10 +2697,10 @@ static SECONDS: LazyLock<Regex> =
 
 fn validate_unit(value: i64, name: &str, max: i64) -> SqlResult<()> {
     if num::abs(value) >= max {
-        return Err(SqlRuntimeError::from_string(format!(
-            "{name} '{value}' must be between 0 and {}",
-            max - 1
-        )));
+        return Err(SqlRuntimeError::with_summary(
+            format!("{name} [value withheld] must be between 0 and {}", max - 1),
+            format!("{name} '{value}' must be between 0 and {}", max - 1),
+        ));
     }
     Ok(())
 }
@@ -2667,9 +2737,10 @@ fn short_interval_from_fields(
     fields: [i64; 5],
 ) -> SqlResult<ShortInterval> {
     let Some(microseconds) = total_microseconds(fields) else {
-        return Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' is out of range for {type_name}"
-        )));
+        return Err(SqlRuntimeError::with_summary(
+            format!("Interval [value withheld] is out of range for {type_name}"),
+            format!("Interval '{value}' is out of range for {type_name}"),
+        ));
     };
     let microseconds = if negative {
         -microseconds
@@ -2683,10 +2754,10 @@ fn short_interval_from_fields(
 pub fn cast_to_ShortInterval_DAYS_s(value: SqlString) -> SqlResult<ShortInterval> {
     match value.str().parse::<i64>() {
         Ok(value) => cast_to_ShortInterval_DAYS_i64(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting '{value}' to INTERVAL DAYS: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to INTERVAL DAYS",
+            format!("Error converting '{value}' to INTERVAL DAYS: {}", e),
+        )),
     }
 }
 
@@ -2694,10 +2765,10 @@ pub fn cast_to_ShortInterval_DAYS_s(value: SqlString) -> SqlResult<ShortInterval
 pub fn cast_to_ShortInterval_HOURS_s(value: SqlString) -> SqlResult<ShortInterval> {
     match value.str().parse::<i64>() {
         Ok(value) => cast_to_ShortInterval_HOURS_i64(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting '{value}' to INTERVAL HOURS: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to INTERVAL HOURS",
+            format!("Error converting '{value}' to INTERVAL HOURS: {}", e),
+        )),
     }
 }
 
@@ -2713,20 +2784,26 @@ pub fn cast_to_ShortInterval_DAYS_TO_HOURS_s(value: SqlString) -> SqlResult<Shor
         let daycap = captures.get(2).unwrap().as_str();
         let days = match daycap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Error converting '{value}' to INTERVAL DAYS TO HOURS: {}",
-                    e
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Error converting [value withheld] to INTERVAL DAYS TO HOURS",
+                    format!(
+                        "Error converting '{value}' to INTERVAL DAYS TO HOURS: {}",
+                        e
+                    ),
+                ));
             }
             Ok(days) => days,
         };
         let hourcap = captures.get(3).unwrap().as_str().trim();
         let hours = match hourcap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Error converting '{value}' to INTERVAL DAYS TO HOURS: {}",
-                    e
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Error converting [value withheld] to INTERVAL DAYS TO HOURS",
+                    format!(
+                        "Error converting '{value}' to INTERVAL DAYS TO HOURS: {}",
+                        e
+                    ),
+                ));
             }
             Ok(hours) => hours,
         };
@@ -2738,9 +2815,10 @@ pub fn cast_to_ShortInterval_DAYS_TO_HOURS_s(value: SqlString) -> SqlResult<Shor
             [days, hours, 0, 0, 0],
         )
     } else {
-        Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' does not have format 'days hours'",
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Interval [value withheld] does not have format 'days hours'",
+            format!("Interval '{value}' does not have format 'days hours'",),
+        ))
     }
 }
 
@@ -2748,10 +2826,10 @@ pub fn cast_to_ShortInterval_DAYS_TO_HOURS_s(value: SqlString) -> SqlResult<Shor
 pub fn cast_to_ShortInterval_MINUTES_s(value: SqlString) -> SqlResult<ShortInterval> {
     match value.str().parse::<i64>() {
         Ok(value) => cast_to_ShortInterval_MINUTES_i64(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting '{value}' to INTERVAL MINUTES: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to INTERVAL MINUTES",
+            format!("Error converting '{value}' to INTERVAL MINUTES: {}", e),
+        )),
     }
 }
 
@@ -2762,20 +2840,20 @@ pub fn cast_to_ShortInterval_DAYS_TO_MINUTES_s(value: SqlString) -> SqlResult<Sh
         let daycap = captures.get(2).unwrap().as_str();
         let days = match daycap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse DAYS: {}; {}",
-                    daycap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse DAYS: [value withheld]",
+                    format!("Could not parse DAYS: {}; {}", daycap, e,),
+                ));
             }
             Ok(days) => days,
         };
         let hourcap = captures.get(3).unwrap().as_str().trim();
         let hours = match hourcap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse HOURS: {}; {}",
-                    hourcap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse HOURS: [value withheld]",
+                    format!("Could not parse HOURS: {}; {}", hourcap, e,),
+                ));
             }
             Ok(hours) => hours,
         };
@@ -2783,10 +2861,10 @@ pub fn cast_to_ShortInterval_DAYS_TO_MINUTES_s(value: SqlString) -> SqlResult<Sh
         let mincap = captures.get(4).unwrap().as_str().trim();
         let minutes = match mincap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse MINUTES: {}; {}",
-                    mincap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse MINUTES: [value withheld]",
+                    format!("Could not parse MINUTES: {}; {}", mincap, e,),
+                ));
             }
             Ok(minutes) => minutes,
         };
@@ -2798,17 +2876,19 @@ pub fn cast_to_ShortInterval_DAYS_TO_MINUTES_s(value: SqlString) -> SqlResult<Sh
             [days, hours, minutes, 0, 0],
         )
     } else {
-        Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' does not have format 'days hours:minutes'",
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Interval [value withheld] does not have format 'days hours:minutes'",
+            format!("Interval '{value}' does not have format 'days hours:minutes'",),
+        ))
     }
 }
 
 #[doc(hidden)]
 pub fn cast_to_geopoint_s(value: SqlString) -> SqlResult<GeoPoint> {
-    Err(SqlRuntimeError::from_string(format!(
-        "String '{value}' cannot be cast to ST_POINT"
-    )))
+    Err(SqlRuntimeError::with_summary(
+        "String [value withheld] cannot be cast to ST_POINT",
+        format!("String '{value}' cannot be cast to ST_POINT"),
+    ))
 }
 
 cast_function!(geopoint, GeoPoint, s, SqlString);
@@ -2820,20 +2900,20 @@ pub fn cast_to_ShortInterval_HOURS_TO_MINUTES_s(value: SqlString) -> SqlResult<S
         let hourcap = captures.get(2).unwrap().as_str();
         let hours = match hourcap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse HOURS: {}; {}",
-                    hourcap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse HOURS: [value withheld]",
+                    format!("Could not parse HOURS: {}; {}", hourcap, e,),
+                ));
             }
             Ok(hours) => hours,
         };
         let mincap = captures.get(3).unwrap().as_str().trim();
         let minutes = match mincap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse MINUTES: {}; {}",
-                    mincap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse MINUTES: [value withheld]",
+                    format!("Could not parse MINUTES: {}; {}", mincap, e,),
+                ));
             }
             Ok(minutes) => minutes,
         };
@@ -2845,9 +2925,10 @@ pub fn cast_to_ShortInterval_HOURS_TO_MINUTES_s(value: SqlString) -> SqlResult<S
             [0, hours, minutes, 0, 0],
         )
     } else {
-        Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' does not have format 'hours:minutes'",
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Interval [value withheld] does not have format 'hours:minutes'",
+            format!("Interval '{value}' does not have format 'hours:minutes'",),
+        ))
     }
 }
 
@@ -2858,10 +2939,10 @@ pub fn cast_to_ShortInterval_SECONDS_s(value: SqlString) -> SqlResult<ShortInter
         let seccap = captures.get(2).unwrap().as_str().trim();
         let seconds = match seccap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse SECONDS: {}; {}",
-                    seccap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse SECONDS: [value withheld]",
+                    format!("Could not parse SECONDS: {}; {}", seccap, e,),
+                ));
             }
             Ok(seconds) => seconds,
         };
@@ -2874,19 +2955,23 @@ pub fn cast_to_ShortInterval_SECONDS_s(value: SqlString) -> SqlResult<ShortInter
         };
         let ms = match ms {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse MILLISECONDS: {}; {}",
-                    captures.get(4).unwrap().as_str(),
-                    e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse MILLISECONDS: [value withheld]",
+                    format!(
+                        "Could not parse MILLISECONDS: {}; {}",
+                        captures.get(4).unwrap().as_str(),
+                        e,
+                    ),
+                ));
             }
             Ok(ms) => ms,
         };
         short_interval_from_fields(&value, "INTERVAL SECOND", negative, [0, 0, 0, seconds, ms])
     } else {
-        Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' does not have format 'seconds.fractions'",
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Interval [value withheld] does not have format 'seconds.fractions'",
+            format!("Interval '{value}' does not have format 'seconds.fractions'",),
+        ))
     }
 }
 
@@ -2897,20 +2982,20 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
         let daycap = captures.get(2).unwrap().as_str();
         let days = match daycap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse DAYS: {}; {}",
-                    daycap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse DAYS: [value withheld]",
+                    format!("Could not parse DAYS: {}; {}", daycap, e,),
+                ));
             }
             Ok(days) => days,
         };
         let hourcap = captures.get(3).unwrap().as_str().trim();
         let hours = match hourcap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse HOURS: {}; {}",
-                    hourcap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse HOURS: [value withheld]",
+                    format!("Could not parse HOURS: {}; {}", hourcap, e,),
+                ));
             }
             Ok(hours) => hours,
         };
@@ -2918,10 +3003,10 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
         let mincap = captures.get(4).unwrap().as_str().trim();
         let minutes = match mincap.parse::<i64>() {
             Err(_) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "MINUTES is not a number: {}",
-                    mincap
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "MINUTES is not a number: [value withheld]",
+                    format!("MINUTES is not a number: {}", mincap),
+                ));
             }
             Ok(minutes) => minutes,
         };
@@ -2929,10 +3014,10 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
         let seccap = captures.get(5).unwrap().as_str().trim();
         let seconds = match seccap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse SECONDS: {}; {}",
-                    seccap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse SECONDS: [value withheld]",
+                    format!("Could not parse SECONDS: {}; {}", seccap, e,),
+                ));
             }
             Ok(seconds) => seconds,
         };
@@ -2946,11 +3031,14 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
         };
         let ms = match ms {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse MILLISECONDS: {}; {}",
-                    captures.get(7).unwrap().as_str(),
-                    e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse MILLISECONDS: [value withheld]",
+                    format!(
+                        "Could not parse MILLISECONDS: {}; {}",
+                        captures.get(7).unwrap().as_str(),
+                        e,
+                    ),
+                ));
             }
             Ok(ms) => ms,
         };
@@ -2961,9 +3049,10 @@ pub fn cast_to_ShortInterval_DAYS_TO_SECONDS_s(value: SqlString) -> SqlResult<Sh
             [days, hours, minutes, seconds, ms],
         )
     } else {
-        Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' does not have format 'days hours:minutes:seconds'"
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Interval [value withheld] does not have format 'days hours:minutes:seconds'",
+            format!("Interval '{value}' does not have format 'days hours:minutes:seconds'"),
+        ))
     }
 }
 
@@ -2974,20 +3063,20 @@ pub fn cast_to_ShortInterval_HOURS_TO_SECONDS_s(value: SqlString) -> SqlResult<S
         let hourcap = captures.get(2).unwrap().as_str().trim();
         let hours = match hourcap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse HOURS: {}; {}",
-                    hourcap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse HOURS: [value withheld]",
+                    format!("Could not parse HOURS: {}; {}", hourcap, e,),
+                ));
             }
             Ok(hours) => hours,
         };
         let mincap = captures.get(3).unwrap().as_str().trim();
         let minutes = match mincap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse MINUTES: {}; {}",
-                    mincap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse MINUTES: [value withheld]",
+                    format!("Could not parse MINUTES: {}; {}", mincap, e,),
+                ));
             }
             Ok(minutes) => minutes,
         };
@@ -2995,10 +3084,10 @@ pub fn cast_to_ShortInterval_HOURS_TO_SECONDS_s(value: SqlString) -> SqlResult<S
         let seccap = captures.get(4).unwrap().as_str().trim();
         let seconds = match seccap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse SECONDS: {}; {}",
-                    seccap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse SECONDS: [value withheld]",
+                    format!("Could not parse SECONDS: {}; {}", seccap, e,),
+                ));
             }
             Ok(seconds) => seconds,
         };
@@ -3012,11 +3101,14 @@ pub fn cast_to_ShortInterval_HOURS_TO_SECONDS_s(value: SqlString) -> SqlResult<S
         };
         let ms = match ms {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse MILLISECONDS: {}; {}",
-                    captures.get(6).unwrap().as_str(),
-                    e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse MILLISECONDS: [value withheld]",
+                    format!(
+                        "Could not parse MILLISECONDS: {}; {}",
+                        captures.get(6).unwrap().as_str(),
+                        e,
+                    ),
+                ));
             }
             Ok(ms) => ms,
         };
@@ -3027,9 +3119,10 @@ pub fn cast_to_ShortInterval_HOURS_TO_SECONDS_s(value: SqlString) -> SqlResult<S
             [0, hours, minutes, seconds, ms],
         )
     } else {
-        Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' does not have format 'hours:minutes:seconds.fractions'"
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Interval [value withheld] does not have format 'hours:minutes:seconds.fractions'",
+            format!("Interval '{value}' does not have format 'hours:minutes:seconds.fractions'"),
+        ))
     }
 }
 
@@ -3040,20 +3133,20 @@ pub fn cast_to_ShortInterval_MINUTES_TO_SECONDS_s(value: SqlString) -> SqlResult
         let mincap = captures.get(2).unwrap().as_str().trim();
         let minutes = match mincap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse MINUTES: {}; {}",
-                    mincap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse MINUTES: [value withheld]",
+                    format!("Could not parse MINUTES: {}; {}", mincap, e,),
+                ));
             }
             Ok(minutes) => minutes,
         };
         let seccap = captures.get(3).unwrap().as_str().trim();
         let seconds = match seccap.parse::<i64>() {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse SECONDS: {}; {}",
-                    seccap, e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse SECONDS: [value withheld]",
+                    format!("Could not parse SECONDS: {}; {}", seccap, e,),
+                ));
             }
             Ok(seconds) => seconds,
         };
@@ -3067,11 +3160,14 @@ pub fn cast_to_ShortInterval_MINUTES_TO_SECONDS_s(value: SqlString) -> SqlResult
         };
         let ms = match ms {
             Err(e) => {
-                return Err(SqlRuntimeError::from_string(format!(
-                    "Could not parse MILLISECONDS: {}; {}",
-                    captures.get(5).unwrap().as_str(),
-                    e,
-                )));
+                return Err(SqlRuntimeError::with_summary(
+                    "Could not parse MILLISECONDS: [value withheld]",
+                    format!(
+                        "Could not parse MILLISECONDS: {}; {}",
+                        captures.get(5).unwrap().as_str(),
+                        e,
+                    ),
+                ));
             }
             Ok(ms) => ms,
         };
@@ -3082,9 +3178,10 @@ pub fn cast_to_ShortInterval_MINUTES_TO_SECONDS_s(value: SqlString) -> SqlResult
             [0, 0, minutes, seconds, ms],
         )
     } else {
-        Err(SqlRuntimeError::from_string(format!(
-            "Interval '{value}' does not have format 'minutes:seconds.fractions'"
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Interval [value withheld] does not have format 'minutes:seconds.fractions'",
+            format!("Interval '{value}' does not have format 'minutes:seconds.fractions'"),
+        ))
     }
 }
 
@@ -3126,9 +3223,10 @@ pub fn cast_to_Timestamp_s(value: SqlString) -> SqlResult<Timestamp> {
             .ok_or_else(|| timestamp_out_of_range(&value, "TIMESTAMP"));
     }
 
-    Err(SqlRuntimeError::from_string(format!(
-        "Failed to parse '{value}' as a TIMESTAMP"
-    )))
+    Err(SqlRuntimeError::with_summary(
+        "Failed to parse [value withheld] as a TIMESTAMP",
+        format!("Failed to parse '{value}' as a TIMESTAMP"),
+    ))
 }
 
 cast_function!(Timestamp, Timestamp, s, SqlString);
@@ -3181,10 +3279,16 @@ pub fn cast_to_Timestamp_i64(value: i64) -> SqlResult<Timestamp> {
 
 /// The error for a value whose conversion to `type_name` is not a legal timestamp.
 fn timestamp_out_of_range(value: &dyn Display, type_name: &str) -> Box<SqlRuntimeError> {
-    SqlRuntimeError::from_string(format!(
-        "Converting '{value}' to {type_name} produces a value outside the range \
+    SqlRuntimeError::with_summary(
+        format!(
+            "Converting [value withheld] to {type_name} produces a value outside the range \
          0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999"
-    ))
+        ),
+        format!(
+            "Converting '{value}' to {type_name} produces a value outside the range \
+         0001-01-01 00:00:00 to 9999-12-31 23:59:59.999999"
+        ),
+    )
 }
 
 cast_function!(Timestamp, Timestamp, i64, i64);
@@ -3237,10 +3341,10 @@ cast_function!(Timestamp <const P: usize, const S: usize>, Timestamp, SqlDecimal
 pub fn cast_to_Timestamp_u64(value: u64) -> SqlResult<Timestamp> {
     let result: Result<i64, _> = value.try_into();
     match result {
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to TIMESTAMP: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to TIMESTAMP",
+            format!("Error converting {value} to TIMESTAMP: {}", e),
+        )),
         Ok(result) => cast_to_Timestamp_i64(result),
     }
 }
@@ -3309,10 +3413,10 @@ cast_function!(i64, i64, Timestamp, Timestamp);
 pub fn cast_to_u64_Timestamp(value: Timestamp) -> SqlResult<u64> {
     let ms = value.milliseconds();
     if ms < 0 {
-        Err(SqlRuntimeError::from_string(format!(
-            "Negative value converted to unsigned {}",
-            value
-        )))
+        Err(SqlRuntimeError::with_summary(
+            "Negative value converted to unsigned [value withheld]",
+            format!("Negative value converted to unsigned {}", value),
+        ))
     } else {
         Ok(ms as u64)
     }
@@ -3326,9 +3430,12 @@ pub fn cast_to_SqlDecimal_Timestamp<const P: usize, const S: usize>(
 ) -> SqlResult<SqlDecimal<P, S>> {
     // The number of milliseconds, rounded toward zero to the scale of the result
     SqlDecimal::<P, S>::new(value.microseconds() as i128, 3).ok_or_else(|| {
-        SqlRuntimeError::from_string(format!(
+        SqlRuntimeError::with_summary(
+    format!("Cannot represent [value withheld] as DECIMAL({P}, {S}): precision of DECIMAL type too small to represent value"),
+    format!(
             "Cannot represent {value} as DECIMAL({P}, {S}): precision of DECIMAL type too small to represent value"
-        ))
+        ),
+)
     })
 }
 
@@ -3374,10 +3481,13 @@ macro_rules! cast_ts {
                         pub fn [<cast_to_Timestamp_ $type_name>](value: $arg_type) -> SqlResult<Timestamp> {
                 match [< cast_to_i64_ $type_name >](value) {
                     Ok(value) => cast_to_Timestamp_i64(value),
-                    Err(e) => Err(SqlRuntimeError::from_string(format!(
+                    Err(e) => Err(SqlRuntimeError::with_summary(
+    "Error converting [value withheld] to TIMESTAMP",
+    format!(
                         "Error converting {value} to TIMESTAMP: {}",
                         e
-                    ))),
+                    ),
+)),
                 }
             }
 
@@ -3405,10 +3515,13 @@ macro_rules! cast_from_ts {
                         pub fn [<cast_to_ $type_name _Timestamp>](value: Timestamp) -> SqlResult<$arg_type> {
                 match cast_to_i64_Timestamp(value) {
                     Ok(value) => [< cast_to_ $type_name _i64 >] (value),
-                    Err(e) => Err(SqlRuntimeError::from_string(format!(
+                    Err(e) => Err(SqlRuntimeError::with_summary(
+    "Error converting [value withheld] to TIMESTAMP",
+    format!(
                         "Error converting {value} to TIMESTAMP: {}",
                         e
-                    ))),
+                    ),
+)),
                 }
             }
 
@@ -3603,10 +3716,10 @@ pub fn cast_to_TimestampTz_SqlDecimal_saturating<const P: usize, const S: usize>
 pub fn cast_to_u_i32(value: i32) -> SqlResult<usize> {
     match value.try_into() {
         Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to unsigned: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to unsigned",
+            format!("Error converting {value} to unsigned: {}", e),
+        )),
     }
 }
 
@@ -3616,10 +3729,10 @@ cast_function!(u, usize, i32, i32);
 pub fn cast_to_u_i64(value: i64) -> SqlResult<usize> {
     match value.try_into() {
         Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to usize: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to usize",
+            format!("Error converting {value} to usize: {}", e),
+        )),
     }
 }
 
@@ -3638,9 +3751,10 @@ pub fn cast_to_i_i64(value: i64) -> SqlResult<isize> {
     let value = match <isize as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to isize"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to isize",
+                format!("Cannot convert {value} to isize"),
+            ));
         }
     };
     Ok(value)
@@ -3652,10 +3766,10 @@ cast_function!(i, isize, i64, i64);
 pub fn cast_to_u_u32(value: u32) -> SqlResult<usize> {
     match value.try_into() {
         Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to usize: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to usize",
+            format!("Error converting {value} to usize: {}", e),
+        )),
     }
 }
 
@@ -3665,10 +3779,10 @@ cast_function!(u, usize, u32, u32);
 pub fn cast_to_u_u64(value: u64) -> SqlResult<usize> {
     match value.try_into() {
         Ok(value) => Ok(value),
-        Err(e) => Err(SqlRuntimeError::from_string(format!(
-            "Error converting {value} to usize: {}",
-            e
-        ))),
+        Err(e) => Err(SqlRuntimeError::with_summary(
+            "Error converting [value withheld] to usize",
+            format!("Error converting {value} to usize: {}", e),
+        )),
     }
 }
 
@@ -3687,9 +3801,10 @@ pub fn cast_to_i_u64(value: u64) -> SqlResult<isize> {
     let value = match <isize as NumCast>::from(value) {
         Some(value) => value,
         None => {
-            return Err(SqlRuntimeError::from_string(format!(
-                "Cannot convert {value} to INTERVAL MONTHS"
-            )));
+            return Err(SqlRuntimeError::with_summary(
+                "Cannot convert [value withheld] to INTERVAL MONTHS",
+                format!("Cannot convert {value} to INTERVAL MONTHS"),
+            ));
         }
     };
     Ok(value)
@@ -3884,7 +3999,7 @@ cast_function!(Uuid, Uuid, s, SqlString);
 pub fn cast_to_Uuid_bytes(value: ByteArray) -> SqlResult<Uuid> {
     match <[u8; 16]>::try_from(value.as_slice()) {
         Ok(bytes) => Ok(Uuid::from_bytes(bytes)),
-        Err(_) => Err(SqlRuntimeError::from_strng(
+        Err(_) => Err(SqlRuntimeError::fixed(
             "Need exactly 16 bytes in BINARY value to create an UUID",
         )),
     }
@@ -3895,7 +4010,7 @@ cast_function!(Uuid, Uuid, bytes, ByteArray);
 #[doc(hidden)]
 pub fn unwrap_value<T>(value: Option<T>, message: &'static str) -> SqlResult<T> {
     match value {
-        None => Err(SqlRuntimeError::from_strng(message)),
+        None => Err(SqlRuntimeError::fixed(message)),
         Some(value) => Ok(value),
     }
 }
