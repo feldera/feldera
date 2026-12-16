@@ -6131,6 +6131,11 @@ async fn coordination_output_commit(
             .await
         {
             Ok(()) => HttpResponse::Ok().finish(),
+            // The part retries a 503 until its own pipeline stops, so that it does not count a
+            // step that the leader gave up because its pipeline stopped (issue #8218).
+            Err(error) if leader.stopped() => HttpResponse::ServiceUnavailable().body(format!(
+                "the pipeline on this host stopped, so the leader did not commit the step: {error}"
+            )),
             Err(error) => HttpResponse::Conflict().body(error),
         },
     )
@@ -8981,6 +8986,51 @@ pub mod test_http {
             })
             .await
             .expect("the other parts should report their failed commits");
+        });
+    }
+
+    /// A leader whose pipeline stopped answers a failed report with 503, which the part
+    /// retries until its own pipeline stops, instead of 409, after which the part would count
+    /// a step that the leader did not commit (issue #8218).
+    #[cfg(feature = "with-deltalake")]
+    #[engine_test(requires(Multihost))]
+    pub fn multihost_distributed_delta_stopped_leader_answers_503(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+            let dir = tempfile::tempdir().unwrap();
+            let config = distributed_delta_config(&dir.path().join("table"), json!({}), json!({}));
+            let pipeline =
+                MultihostTestPipeline::start(engine, 2, 2, &config, &[("test_output1", 1)]).await;
+
+            // A closed leader fails at once the report of a step that it did not finish.
+            let leader = pipeline.states[1].controller().unwrap();
+            let leader_part = leader
+                .status()
+                .output_status()
+                .iter()
+                .find(|(_, status)| status.endpoint_name == "spread")
+                .map(|(id, _)| *id)
+                .unwrap();
+            leader.disconnect_output(&leader_part);
+
+            let report = feldera_types::coordination::OutputPartReport {
+                endpoint: "spread".into(),
+                host: 0,
+                step: 1_000_000,
+                payload: json!([]),
+                error: None,
+            };
+            let status = || async {
+                pipeline.servers[1]
+                    .post("/coordination/output/commit")
+                    .send_json(&report)
+                    .await
+                    .unwrap()
+                    .status()
+            };
+            assert_eq!(status().await, StatusCode::CONFLICT);
+            leader.shutdown_token().cancel();
+            assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE);
         });
     }
 

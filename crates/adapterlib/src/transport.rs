@@ -2059,7 +2059,8 @@ pub trait OutputEndpoint: Send {
 
     /// Notifies the output endpoint that it has received the output of the
     /// first `count` steps of the pipeline, which the output thread reports
-    /// before it counts those steps as processed.
+    /// before it counts those steps as processed.  The output thread does not
+    /// call it if the pipeline stopped while the endpoint sent that output.
     fn steps_processed(&mut self, _count: Step) {}
 
     /// Whether this endpoint is [fault tolerant](crate#fault-tolerance).

@@ -10809,7 +10809,10 @@ impl ControllerInner {
             .copied()
             .unwrap_or_default();
         let role = if host == leader_host {
-            let leader = Arc::new(CommitLeader::new(self.layout.n_hosts(), leader_host));
+            let leader = Arc::new(
+                CommitLeader::new(self.layout.n_hosts(), leader_host)
+                    .with_shutdown(self.shutdown_token().clone()),
+            );
             self.output_leaders
                 .lock()
                 .unwrap()
@@ -11444,18 +11447,22 @@ impl ControllerInner {
             }
             // After the output and before the count that completes tokens
             // moves.  The steps of an open transaction carry no count; they
-            // are reported with the commit, after its output.
-            if let Some(processed) = &batch.processed_records {
+            // are reported with the commit, after its output.  A stop may
+            // have cut the send short, and then the endpoint must not hear
+            // that the steps are complete (issue #8218).
+            if let Some(processed) = &batch.processed_records
+                && !controller.shutdown_token().is_cancelled()
+            {
                 encoder
                     .consumer()
                     .steps_processed(processed.total_processed_steps);
             }
 
             // A stop may have cut the send short, or the commit that a
-            // distributed endpoint does in `steps_processed` (issue #8218).
-            // The token is never reset, so one read after both calls covers
-            // both.  An error of the encoder or of the endpoint does not hold
-            // the batch back.
+            // distributed endpoint does in `steps_processed`.  The token is
+            // never reset, so one read after both calls covers both.  An
+            // error of the encoder or of the endpoint does not hold the
+            // batch back.
             if controller.shutdown_token().is_cancelled() {
                 source.interrupted();
             } else {

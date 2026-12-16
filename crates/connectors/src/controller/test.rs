@@ -422,6 +422,40 @@ impl OutputEndpoint for BlockedOutputEndpoint {
     }
 }
 
+/// An output endpoint that keeps every buffer that it gets.
+struct RecordingOutputEndpoint(Arc<Mutex<Vec<u8>>>);
+
+impl OutputEndpoint for RecordingOutputEndpoint {
+    fn connect(
+        &mut self,
+        _callbacks: Arc<dyn OutputEndpointCallbacks>,
+    ) -> Result<(), anyhow::Error> {
+        Ok(())
+    }
+
+    fn max_buffer_size_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    fn push_buffer(&mut self, buffer: &[u8]) -> Result<(), anyhow::Error> {
+        self.0.lock().unwrap().extend_from_slice(buffer);
+        Ok(())
+    }
+
+    fn push_key(
+        &mut self,
+        _key: Option<&[u8]>,
+        _val: Option<&[u8]>,
+        _headers: &[(&str, Option<&[u8]>)],
+    ) -> Result<(), anyhow::Error> {
+        unreachable!("the test uses a format that pushes buffers, not keys")
+    }
+
+    fn is_fault_tolerant(&self) -> bool {
+        false
+    }
+}
+
 /// Random rows, written as CSV to a file that a secret names, reach the output file that
 /// another secret names, whatever the batch sizes and buffering of the pipeline.
 #[engine_test]
@@ -1443,6 +1477,9 @@ struct OutputScript {
     /// Whether the endpoint waits in the end of a batch.
     waits_to_end: Arc<AtomicBool>,
 
+    /// The counts that the endpoint got in `steps_processed`, in order.
+    steps_processed: Arc<Mutex<Vec<Step>>>,
+
     /// The token of a stop of the pipeline: if set, the endpoint returns from
     /// `steps_processed` only once the pipeline stops, as a part of a
     /// distributed connector that waits for its leader's commit.
@@ -1551,7 +1588,8 @@ impl OutputEndpoint for OutputScript {
         Ok(())
     }
 
-    fn steps_processed(&mut self, _count: Step) {
+    fn steps_processed(&mut self, count: Step) {
+        self.steps_processed.lock().unwrap().push(count);
         let stop = self.commits_at_stop.lock().unwrap().clone();
         if let Some(stop) = stop {
             self.waits_to_commit.store(true, Ordering::Release);
@@ -1898,6 +1936,50 @@ pub fn a_batch_that_a_stop_cuts_short_is_not_sent(engine: &dyn PipelineTestEngin
     // The stop joins the endpoint's thread, so the thread is done with the
     // source when it returns.
     pipeline.controller.stop().unwrap();
+    assert_eq!(
+        *script.events.lock().unwrap(),
+        [
+            OutputEvent::Start(7, OutputBatchType::Delta),
+            OutputEvent::End,
+            OutputEvent::Interrupted,
+        ]
+    );
+}
+
+/// After a stop that cuts the send of a batch short, the endpoint does not
+/// hear that the batch's steps are complete (issue #8218): an endpoint such
+/// as HTTP output would tell its client that it has all the output of the
+/// steps.
+#[engine_test]
+pub fn a_stop_during_a_send_does_not_complete_the_steps(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let pipeline = ScriptedPipeline::new(engine);
+    let script = pipeline.script.clone();
+    *script.ends_at_stop.lock().unwrap() = Some(pipeline.controller.shutdown_token().clone());
+    pipeline.controller.start();
+    let rows = for_ids(10..12);
+    let data = engine
+        .output_batch(&relation(), rows.rows(), rows.weights())
+        .unwrap();
+    script.hand_out(OutputBatch {
+        data: Some(data),
+        batch_type: OutputBatchType::Delta,
+        transaction: 7,
+        processed_records: Some(pipeline.controller.status().committed()),
+    });
+    wait(
+        || script.waits_to_end.load(Ordering::Acquire),
+        default_timeout_ms(),
+    )
+    .expect("the endpoint never ended the batch");
+
+    // The stop joins the endpoint's thread, so the thread is done with the
+    // endpoint when it returns.
+    pipeline.controller.stop().unwrap();
+    assert!(
+        script.steps_processed.lock().unwrap().is_empty(),
+        "the endpoint heard that steps were complete after the stop cut their output short"
+    );
     assert_eq!(
         *script.events.lock().unwrap(),
         [
@@ -10938,7 +11020,7 @@ pub fn suspend_requested_while_a_checkpoint_runs_holds_the_later_records(
 }
 
 /// A stop that cuts short the output that a checkpoint waits for cancels the
-/// checkpoint (issue #8218).
+/// checkpoint, and a restart produces that output again (issue #8218).
 ///
 /// A sink gives up its write when the pipeline stops.  The destination then
 /// does not have the batch, so the endpoint must not count the batch, and the
@@ -10976,6 +11058,51 @@ pub fn stop_cancels_a_checkpoint_that_waits_for_output(engine: &dyn PipelineTest
     assert!(
         published_checkpoints(engine, &held.config).is_empty(),
         "the checkpoint was published without the output that the stop cut short"
+    );
+
+    // The restart produces every record again, including the ones that the
+    // stop cut short.  Had the checkpoint been published, the restart would
+    // resume after its records, and the output would not have them.
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let controller = engine
+        .controller(
+            &identity(&[Some("output")]),
+            &held.config,
+            Box::new(|e, _| panic!("error: {e}")),
+        )
+        .unwrap();
+    let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_output1",
+        "transport": { "name": "null_output" },
+        "format": { "name": "csv", "config": {} },
+    }))
+    .unwrap();
+    controller
+        .add_output_endpoint(
+            "test_output1",
+            &endpoint_config,
+            Box::new(RecordingOutputEndpoint(output.clone())),
+            None,
+        )
+        .unwrap();
+    controller.start();
+    let status = controller.inner.status.clone();
+    wait(
+        || status.num_total_completed_records() >= 2 * HELD_RECORDS as u64,
+        default_timeout_ms(),
+    )
+    .expect("the restarted pipeline did not complete the output");
+    controller.stop().unwrap();
+    let lines = output
+        .lock()
+        .unwrap()
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+        .count();
+    assert_eq!(
+        lines,
+        2 * HELD_RECORDS,
+        "the restart did not produce the output that the stop cut short"
     );
 }
 
@@ -18321,6 +18448,24 @@ mod queued_output_tests {
         assert_eq!(rows_of(&batch), Some(4));
         assert_eq!(batch.transaction, 8);
         assert_eq!(progress_of(&batch), Some(10));
+    }
+
+    /// By default, a source does not count a batch that a stop interrupted,
+    /// so that a source that keeps a cursor keeps it before the batch.
+    #[test]
+    fn an_interrupted_batch_does_not_count_by_default() {
+        struct CountingSource(usize);
+        impl OutputSource for CountingSource {
+            fn next(&mut self) -> NextOutput {
+                NextOutput::Wait(None)
+            }
+            fn delivered(&mut self) {
+                self.0 += 1;
+            }
+        }
+        let mut source = CountingSource(0);
+        source.interrupted();
+        assert_eq!(source.0, 0);
     }
 
     /// A batch that a stop interrupted leaves the endpoint's progress where

@@ -154,6 +154,9 @@ pub struct CommitLeader {
 
     /// How long [Self::gather] waits between reports of a long wait.
     wait_warning: Duration,
+
+    /// Cancelled when the pipeline on the leader's host stops (see [Self::stopped]).
+    shutdown: CancellationToken,
 }
 
 #[derive(Default)]
@@ -188,7 +191,21 @@ impl CommitLeader {
             reported: Condvar::new(),
             finished: tokio::sync::watch::Sender::new(0),
             wait_warning: WAIT_WARNING,
+            shutdown: CancellationToken::new(),
         }
+    }
+
+    /// Sets the token that is cancelled when the pipeline on the leader's host stops.
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Returns true if the pipeline on the leader's host stopped.  A report that fails then
+    /// can fail because of the stop, so the part must not count the step: the part retries
+    /// until its own pipeline stops, and then its output thread does not count the step either.
+    pub fn stopped(&self) -> bool {
+        self.shutdown.is_cancelled()
     }
 
     /// Reports a long wait every `wait_warning`, instead of every [WAIT_WARNING].
@@ -687,5 +704,15 @@ mod tests {
         let shutdown = CancellationToken::new();
         shutdown.cancel();
         assert!(leader.gather(1, &shutdown, &mut |_, _| {}).is_err());
+    }
+
+    /// The leader is stopped once the token that it was given is cancelled.
+    #[test]
+    fn stopped_follows_the_shutdown_token() {
+        let shutdown = CancellationToken::new();
+        let leader = CommitLeader::new(2, 0).with_shutdown(shutdown.clone());
+        assert!(!leader.stopped());
+        shutdown.cancel();
+        assert!(leader.stopped());
     }
 }
