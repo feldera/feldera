@@ -10,6 +10,28 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Output connectors: a pipeline that stops while a checkpoint waits for an
+  output connector no longer completes that checkpoint if the stop cuts the
+  output short. Before, an output connector that gave up a write because of
+  the stop, for example after a fatal error, still counted the write as
+  done. The pipeline then completed the checkpoint, and did not send that
+  output again after the restart
+  ([#8218](https://github.com/feldera/feldera/issues/8218)). Now the
+  pipeline does not complete the checkpoint, so it starts again from the last
+  completed checkpoint, if there is one, and produces the output since then
+  again.
+
+- Bug fix (Python SDK): `listen(...).to_pandas()` and `foreach_chunk` failed with
+  `OutOfBoundsDatetime` for a `DATE` or `TIMESTAMP` value before 1677 or after
+  2262, such as `9999-12-31 23:59:59`, and lost the whole chunk.  The
+  DataFrame columns for `DATE` and `TIMESTAMP` now have the type
+  `datetime64[us]`, not `datetime64[ns]`, so all values from year 1 to 9999
+  convert ([#8371](https://github.com/feldera/feldera/issues/8371)).  Code
+  that compares these columns with `datetime64[ns]` values needs the unit
+  `us`.
+
+## v0.398.0
+
 - Behavior change (output connectors): when a pipeline with the
   `exactly_once` fault tolerance model starts again and replays its journal,
   output connectors now send the replayed output without the
@@ -34,17 +56,6 @@ Source edition can be found on github.
   - The error now includes the cause that librdkafka reports, for example
     `SSL handshake failed`. Before, it said only `BrokerTransportFailure`.
 
-- Output connectors: a pipeline that stops while a checkpoint waits for an
-  output connector no longer completes that checkpoint if the stop cuts the
-  output short. Before, an output connector that gave up a write because of
-  the stop, for example after a fatal error, still counted the write as
-  done. The pipeline then completed the checkpoint, and did not send that
-  output again after the restart
-  ([#8218](https://github.com/feldera/feldera/issues/8218)). Now the
-  pipeline does not complete the checkpoint, so it starts again from the last
-  completed checkpoint, if there is one, and produces the output since then
-  again.
-
 - Connectors: the Pub/Sub input connector authenticates with `credentials`
   when they are set.  Before, it always used Application Default Credentials
   (ADC) instead, so it failed to start where ADC were not configured, and
@@ -67,15 +78,6 @@ Source edition can be found on github.
   ([#8244](https://github.com/feldera/feldera/issues/8244)).  A host name in
   `FELDERA_AUTH_ISSUER` that does not resolve looks like a provider that does
   not answer, so the server now stops after about 20 seconds, not at once.
-
-- Bug fix (Python SDK): `listen(...).to_pandas()` and `foreach_chunk` failed with
-  `OutOfBoundsDatetime` for a `DATE` or `TIMESTAMP` value before 1677 or after
-  2262, such as `9999-12-31 23:59:59`, and lost the whole chunk.  The
-  DataFrame columns for `DATE` and `TIMESTAMP` now have the type
-  `datetime64[us]`, not `datetime64[ns]`, so all values from year 1 to 9999
-  convert ([#8371](https://github.com/feldera/feldera/issues/8371)).  Code
-  that compares these columns with `datetime64[ns]` values needs the unit
-  `us`.
 
 ## v0.397.0
 
