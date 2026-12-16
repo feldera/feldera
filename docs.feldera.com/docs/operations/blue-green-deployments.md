@@ -54,7 +54,9 @@ you restart blue.
 ```
 
 Each pipeline writes checkpoints only to its own `bucket`. Green reads blue's
-checkpoints through `read_bucket` and never writes to blue's bucket.
+checkpoints through `read_bucket` and never writes to blue's bucket. When green
+pulls, it logs a warning that another pipeline owns the location. This is
+expected, and the pull does not fail.
 
 When green starts, it looks for a checkpoint in this order: local storage, its
 own `bucket`, then `read_bucket` (see
@@ -84,6 +86,7 @@ Tip: name pipelines and bucket locations by version (`orders-v1`,
 | All tables materialized | Bootstrapping computes views from table state. | [Limitation 1](/pipelines/modifying#limitation-1-tables-must-be-materialized) |
 | No `LATENESS` in the program | A program with `LATENESS` cannot bootstrap. | [Limitation 2](/pipelines/modifying#limitation-2-bootstrapping-does-not-work-with-lateness) |
 | Input connectors that resume from a checkpointed position | Green continues from the input position in blue's checkpoint. | [Fault-tolerant connectors](/pipelines/fault-tolerance#fault-tolerant-connectors) |
+| Sources that keep all input from checkpoint C until cutover | Green reads this input again at cutover. If the source deleted it, for example because of Kafka retention or compaction, green fails or skips the missing input, depending on the connector. | [Kafka: missing data on resume](/connectors/sources/kafka#tolerating-missing-data-on-resume) |
 | Same `workers` and `hosts` on blue and green | Green takes both values from blue's checkpoint. A different host count fails. | [Multihost pipelines](/pipelines/checkpoint-sync#multihost-pipelines) |
 | Green can read blue's bucket (`ListBucket`, `GetObject`) | Green reads blue's checkpoints. | [S3 permissions](/pipelines/checkpoint-sync#s3-permissions) |
 | Capacity for two pipelines | Blue and green run at the same time. | |
@@ -300,8 +303,12 @@ green = PipelineBuilder(
 </TabItem>
 </Tabs>
 
-If the program has UDFs, also copy `udf_rust` and `udf_toml`. Green's local
-storage must be empty. A new pipeline has empty storage.
+If the program has UDFs, also copy `udf_rust` and `udf_toml`. Green does not
+detect a change to the body of a UDF whose name and signature stay the same
+([Limitation 4](/pipelines/modifying#limitation-4-the-pipeline-does-not-detect-changes-to-udfs)).
+To make green bootstrap the views that use a changed UDF, rename the UDF.
+
+Green's local storage must be empty. A new pipeline has empty storage.
 
 Wait until green compiles before you go to step 3. The compile can take
 minutes, and green must process all input that arrives after the checkpoint.
@@ -412,6 +419,9 @@ A paused pipeline answers [ad-hoc queries](/sql/ad-hoc). Compare green's
 views with blue's. Green does not include input that arrived after C, so
 recent values can be different. Also examine green's logs and
 [statistics](/api/#operation/get_pipeline_stats).
+
+The time that steps 4 and 5 take adds to the input that green processes again
+at cutover. The source must keep all of that input.
 
 <Tabs groupId="client">
 <TabItem value="rest" label="REST API">
@@ -560,7 +570,8 @@ you also create or update blue.
 | Green fails at start with no checkpoint found | `read_bucket` is wrong, or blue has not pushed a checkpoint | Check blue's `sync_status` and green's `read_bucket`. |
 | Green starts with old green state | Green's local storage or `bucket` has a checkpoint | Clear green's storage and use a new `bucket` location. |
 | Green fails to start from the checkpoint, or rejects the bootstrap | The program uses `LATENESS`, or a table is not materialized | See [Caveats and limitations](/pipelines/modifying#caveats-and-limitations). |
-| Green logs a warning that the pulled location has a different owner | `read_bucket` belongs to blue | Expected. The pull does not fail. |
-| Green's pushes fail | Green's `bucket` is blue's location, which blue owns | Give green its own `bucket`. See [Bucket ownership](/pipelines/checkpoint-sync#bucket-ownership). |
-| Blue's pushes fail after green starts | Green uses blue's location as its `bucket` and sets `take_bucket_ownership` | Give green its own `bucket`. Start blue with `take_bucket_ownership` to take the location back. See [Taking over a checkpoint location](/pipelines/checkpoint-sync#taking-over-a-checkpoint-location). |
+| Green's pushes fail | Green uses the blue pipeline's bucket, which blue owns | Give green its own `bucket`. See [Bucket ownership](/pipelines/checkpoint-sync#bucket-ownership). |
+| Blue's pushes fail after green starts | Green uses the blue pipeline's bucket and sets `take_bucket_ownership` | Give green its own `bucket`. Start blue with `take_bucket_ownership` to take the location back. See [Taking over a checkpoint location](/pipelines/checkpoint-sync#taking-over-a-checkpoint-location). |
+| After cutover, views that use a changed UDF show old values | Green does not detect a change to a UDF body when the UDF's name and signature stay the same | Rename the UDF and deploy green again. See [Limitation 4](/pipelines/modifying#limitation-4-the-pipeline-does-not-detect-changes-to-udfs). |
+| Green fails, or skips input that arrived after C | The source deleted that input before green read it | Keep source retention longer than the time from step 3 to cutover. See [Requirements](#requirements). |
 | `PATCH` of blue's configuration fails with `EditRestrictedToClearedStorage` | The change includes `fault_tolerance`, `workers`, or `hosts` | Change only the `storage` settings. The other settings need cleared storage. |
