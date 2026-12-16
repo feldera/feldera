@@ -706,6 +706,50 @@ mod tests {
         assert!(leader.gather(1, &shutdown, &mut |_, _| {}).is_err());
     }
 
+    /// A follower whose leader answers that its pipeline stopped (503) retries
+    /// until the follower's own pipeline stops, and then fails the step, so
+    /// that its output thread does not count the step (issue #8218).
+    #[test]
+    fn a_follower_retries_a_stopped_leader_until_its_own_stop() {
+        use super::super::peer_client::{PeerClient, tests::status_server};
+        use feldera_storage::tokio::TOKIO;
+
+        let (url, requests) = TOKIO.block_on(status_server(vec![503; 10_000]));
+        let mut client = PeerClient::new(&[url], None, None).unwrap();
+        client.first_retry_delay = Duration::from_millis(1);
+        let part = OutputPart {
+            endpoint: "spread".into(),
+            host: 1,
+            leader_host: 0,
+            role: OutputPartRole::Follower(client),
+        };
+        let shutdown = CancellationToken::new();
+
+        // The follower's pipeline stops once the follower has retried.
+        let stopper = std::thread::spawn({
+            let shutdown = shutdown.clone();
+            let requests = requests.clone();
+            move || {
+                let start = std::time::Instant::now();
+                while *requests.lock().unwrap() < 3 && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                shutdown.cancel();
+            }
+        });
+        let result = part.commit(4, Ok(json!([])), &shutdown, &mut |_, _| {}, |_| {
+            unreachable!("only the leader commits")
+        });
+        stopper.join().unwrap();
+
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("the pipeline stopped before the leader committed"),
+            "{error}"
+        );
+        assert!(*requests.lock().unwrap() >= 3, "the follower did not retry");
+    }
+
     /// The leader is stopped once the token that it was given is cancelled.
     #[test]
     fn stopped_follows_the_shutdown_token() {
