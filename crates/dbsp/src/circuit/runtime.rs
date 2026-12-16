@@ -2671,16 +2671,15 @@ impl RuntimeHandle {
     /// has terminated too.
     pub fn join(self) -> ThreadResult<()> {
         if let Some(registration) = self.registration {
-            let deferred = registration.on_pool_thread();
-            if !deferred {
-                self.runtime.set_caller_waits_cleanup();
-            }
+            assert!(
+                !registration.on_pool_thread(),
+                "cannot kill or drop a pooled circuit from its own pool worker"
+            );
+            self.runtime.set_caller_waits_cleanup();
             self.runtime.stop();
             self.runtime.inner().unpark_aux_threads();
             registration.remove();
-            if !deferred {
-                self.runtime.finish_pooled_cleanup();
-            }
+            self.runtime.finish_pooled_cleanup();
             return Ok(());
         }
         // Insist on joining all threads even if some of them fail.

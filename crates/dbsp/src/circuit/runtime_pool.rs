@@ -145,8 +145,12 @@ struct PoolInner {
 }
 
 impl PoolInner {
+    fn on_pool_thread(&self) -> bool {
+        Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.runtime))
+    }
+
     fn shutdown(&self) -> Result<(), Error> {
-        if Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.runtime)) {
+        if self.on_pool_thread() {
             return Err(unsupported(
                 "cannot synchronously shut down a pool from its own worker",
             ));
@@ -180,21 +184,11 @@ impl PoolInner {
 
 impl Drop for PoolInner {
     fn drop(&mut self) {
-        if Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.runtime)) {
-            if let Some(handle) = self.handle.get_mut().unwrap().take() {
-                handle.kill_async();
-                self.shutdown_tx.lock().unwrap().take();
-                for sender in &self.senders {
-                    let _ = sender.send(Message::Shutdown);
-                }
-                // A constructor/operator may release the last owner on a pool thread.
-                std::thread::spawn(move || {
-                    let _ = handle.join();
-                });
-            }
-        } else {
-            let _ = self.shutdown();
-        }
+        assert!(
+            !self.on_pool_thread(),
+            "cannot drop RuntimePool from its own worker"
+        );
+        let _ = self.shutdown();
     }
 }
 
@@ -326,7 +320,7 @@ impl RuntimePool {
     {
         let config = config.into();
         validate(&config)?;
-        if Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.0.runtime)) {
+        if self.0.on_pool_thread() {
             return Err(unsupported(
                 "registering a circuit from a worker of the same pool",
             ));
@@ -514,13 +508,9 @@ impl Registration {
         let _ = self.pool.0.senders[self.worker].send(Message::Wake(self.id));
     }
     pub(super) fn on_pool_thread(&self) -> bool {
-        Runtime::runtime().is_some_and(|runtime| runtime.belongs_to_pool(&self.pool.0.runtime))
+        self.pool.0.on_pool_thread()
     }
     pub(super) fn remove(&self) {
-        if self.on_pool_thread() {
-            let _ = self.pool.0.senders[self.worker].send(Message::Remove(self.id, None));
-            return;
-        }
         let (sender, receiver) = bounded(1);
         if self.pool.0.senders[self.worker]
             .send(Message::Remove(self.id, Some(sender)))
@@ -569,8 +559,8 @@ impl Drop for Entry {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(self.circuit.take())));
         // Never block a foreground pool worker on background merger or aux
         // thread teardown. Callers outside the pool wait synchronously in
-        // `RuntimeHandle::join`; deferred drops and error teardowns finish
-        // cleanup off the worker thread.
+        // `RuntimeHandle::join`; error and shutdown teardowns finish cleanup
+        // off the worker thread.
         if !self.runtime.caller_waits_cleanup() {
             self.runtime.finish_pooled_cleanup_async();
         }

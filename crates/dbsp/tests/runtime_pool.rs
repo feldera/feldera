@@ -519,7 +519,7 @@ fn shutdown_releases_queued_registrations() {
 }
 
 #[test]
-fn dropping_a_peer_from_a_pool_worker_defers_cleanup() {
+fn dropping_a_peer_from_a_pool_worker_panics() {
     let pool = pool(1);
     let (mut peer, (input, _)) = pooled_circuit(&pool, CircuitConfig::with_workers(1));
     input.push(1, 1);
@@ -534,9 +534,11 @@ fn dropping_a_peer_from_a_pool_worker_defers_cleanup() {
             Ok(input)
         })
         .unwrap();
-    futures::executor::block_on(owner.transaction()).unwrap();
-    futures::executor::block_on(owner.commit_progress()).unwrap();
-    assert_eq!(pool.stats().registered_circuits, 1);
+    let err = futures::executor::block_on(owner.transaction()).unwrap_err();
+    assert!(matches!(
+        err,
+        dbsp::Error::Runtime(dbsp::RuntimeError::WorkerPanic { .. })
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]
