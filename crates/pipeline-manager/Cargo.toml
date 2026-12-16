@@ -154,6 +154,8 @@ vergen-gitcl = { workspace = true, features = ["build", "cargo", "rustc", "si"] 
 rsa = { workspace = true }
 rand = { workspace = true }
 proptest = { workspace = true }
+# A test writes a Zstd entry, which the support bundle check must reject.
+zip = { workspace = true, features = ["zstd"] }
 proptest-derive = { workspace = true }
 pg-client-config = { workspace = true }
 base64 = { workspace = true }
