@@ -140,7 +140,6 @@ struct PoolInner {
     shutdown_tx: Arc<Mutex<Option<Sender<()>>>>,
     shutdown_rx: Receiver<()>,
     loads: Arc<Vec<AtomicUsize>>,
-    worker_exec_nanos: Arc<Vec<AtomicU64>>,
     placement: Mutex<()>,
     next_id: AtomicU64,
     counters: Arc<Counters>,
@@ -234,11 +233,6 @@ impl RuntimePool {
                 .map(|_| AtomicUsize::new(0))
                 .collect::<Vec<_>>(),
         );
-        let worker_exec_nanos = Arc::new(
-            (0..config.threads)
-                .map(|_| AtomicU64::new(0))
-                .collect::<Vec<_>>(),
-        );
         let counters = Arc::new(Counters::default());
         let mut circuit_config = CircuitConfig::with_workers(config.threads)
             .with_max_rss_bytes(config.max_rss_bytes)
@@ -254,11 +248,10 @@ impl RuntimePool {
             circuit_config.dev_tweaks.adaptive_bloom_filter = Some(true);
         }
         let worker_counters = counters.clone();
-        let exec_nanos = worker_exec_nanos.clone();
         let handle = Runtime::run_pool(circuit_config, config.cache_mib, move |_| {
             let worker = Runtime::worker_index();
             let receiver = receivers.into_iter().nth(worker).unwrap();
-            worker_loop(receiver, &worker_counters, &exec_nanos[worker]);
+            worker_loop(receiver, &worker_counters);
         })?;
         let runtime = handle.runtime().clone();
         let (shutdown_tx, shutdown_rx) = bounded(0);
@@ -285,7 +278,6 @@ impl RuntimePool {
             shutdown_tx,
             shutdown_rx,
             loads,
-            worker_exec_nanos,
             placement: Mutex::new(()),
             next_id: AtomicU64::new(0),
             counters,
@@ -356,13 +348,7 @@ impl RuntimePool {
         let worker = {
             let _placement = self.0.placement.lock().unwrap();
             let worker = (0..self.0.loads.len())
-                .min_by_key(|&i| {
-                    (
-                        self.0.loads[i].load(Ordering::Relaxed),
-                        self.0.worker_exec_nanos[i].load(Ordering::Relaxed),
-                        i,
-                    )
-                })
+                .min_by_key(|&i| (self.0.loads[i].load(Ordering::Relaxed), i))
                 .unwrap();
             self.0.loads[worker].fetch_add(1, Ordering::Relaxed);
             worker
@@ -736,7 +722,7 @@ impl Entry {
     }
 }
 
-fn worker_loop(receiver: Receiver<Message>, counters: &Counters, worker_exec_nanos: &AtomicU64) {
+fn worker_loop(receiver: Receiver<Message>, counters: &Counters) {
     let local_tokio = RootCircuit::new_shared_local_tokio_runtime()
         .expect("failed to create local Tokio runtime for pool worker");
     let mut entries: HashMap<u64, Entry> = HashMap::new();
@@ -816,7 +802,6 @@ fn worker_loop(receiver: Receiver<Message>, counters: &Counters, worker_exec_nan
                     .execution_nanos
                     .fetch_add(elapsed_nanos, Ordering::Relaxed);
             }
-            worker_exec_nanos.fetch_add(elapsed_nanos, Ordering::Relaxed);
             counters
                 .execution_nanos
                 .fetch_add(elapsed_nanos, Ordering::Relaxed);

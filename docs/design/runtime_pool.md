@@ -54,8 +54,7 @@ Tokio runtime.
 ### Placement
 
 Registration selects the worker with the fewest registered circuits. If two
-workers have the same count, registration selects the worker with the lower
-total run time. If two workers still tie, registration selects the lower index.
+workers have the same count, registration selects the lower index.
 The circuit stays on that worker until removal. For each circuit, the logical
 worker index is always 0 and the worker count is always 1. These values do not
 change with the physical pool size.
@@ -145,8 +144,8 @@ does not stall other circuits on the same worker.
    `CircuitConfig`.
 2. The pool makes sure that the configuration is valid. It rejects an
    unsupported configuration (refer to [Limits](#limits-of-the-first-version)).
-3. The pool selects the physical worker with the fewest circuits. It breaks ties
-   by lower total run time, and then by lower index.
+3. The pool selects the physical worker with the fewest circuits, breaking ties
+   by lower index.
 4. The pool makes a circuit `Runtime` attached to the pool's root `Runtime` and
    the selected physical worker.
 5. The pool sends a `Create` message to the worker. The worker builds the
