@@ -26,6 +26,7 @@ use feldera_storage::fbuf::slab::FBufSlabsStats;
 use feldera_storage::histogram::ExponentialHistogramSnapshot;
 use feldera_types::checkpoint::{
     CheckpointMetadata, CheckpointSyncMetrics, HostInfo, RemoteCheckpoint,
+    RemoteMultihostCheckpoint,
 };
 use feldera_types::circuit::Layout;
 use feldera_types::config::{DevTweaks, PipelineConfig, PipelineIdentity, SyncConfig};
@@ -618,6 +619,21 @@ pub trait CheckpointSync: Send + Sync {
 
     /// The checkpoints in the object storage that `sync` names.
     fn list_remote(&self, sync: SyncConfig) -> AnyResult<Vec<RemoteCheckpoint>>;
+
+    /// Whether [Self::pull_multihost] works.
+    fn can_pull_multihost(&self) -> bool;
+
+    /// Pulls this host's part of multihost checkpoint `checkpoint`, which the coordinator
+    /// resolved for every host, into the pipeline's storage. Unless `standby` is set, a checkpoint in the pipeline's
+    /// storage takes priority.
+    fn pull_multihost(
+        &self,
+        sync: SyncConfig,
+        host_info: HostInfo,
+        standby: bool,
+        checkpoint: RemoteMultihostCheckpoint,
+        pipeline: PipelineIdentity,
+    ) -> AnyResult<(CheckpointMetadata, Option<CheckpointSyncMetrics>)>;
 
     /// `Some` if a standby pipeline was activated before, with the checkpoint it was activated
     /// from, if any.

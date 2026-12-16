@@ -218,7 +218,7 @@ impl CheckpointMetadata {
 /// downgrade, so a restore of the latest checkpoint can take an older one.
 /// A fallback to the step count for keys with and without a `multihost_uuid`
 /// is not possible, because the order would not be transitive.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MultihostCheckpointKey {
     // The order of the fields sets the order of the keys.
     /// See [CheckpointMetadata::multihost_uuid].
@@ -348,6 +348,20 @@ pub struct CheckpointSyncMetrics {
     pub bytes: u64,
 }
 
+/// A multihost checkpoint that every host of a pipeline published to object
+/// storage, as the coordinator found by reading the catalogs of all hosts in
+/// the bucket.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteMultihostCheckpoint {
+    /// The checkpoint.  Each host finds its own part by this key.
+    pub key: MultihostCheckpointKey,
+
+    /// The checkpoint is in the sync config's `read_bucket`, because `bucket`
+    /// has no checkpoint that every host published.
+    #[serde(default)]
+    pub read_bucket: bool,
+}
+
 /// Status of a `POST /coordination/checkpoint/pull` operation.
 ///
 /// Returned by `GET /coordination/checkpoint/pull_status`.
@@ -368,6 +382,32 @@ pub enum CheckpointPullStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The coordinator and the hosts agree on the form of a resolved
+    /// checkpoint, and `read_bucket` may be left out.
+    #[test]
+    fn remote_multihost_checkpoint_wire_format() {
+        let multihost_uuid = Uuid::now_v7();
+        let checkpoint = RemoteMultihostCheckpoint {
+            key: MultihostCheckpointKey {
+                multihost_uuid: Some(multihost_uuid),
+                steps: 5,
+                fingerprint: 7,
+            },
+            read_bucket: false,
+        };
+        let mut json = serde_json::json!({
+            "key": {"multihost_uuid": multihost_uuid, "steps": 5, "fingerprint": 7},
+            "read_bucket": false,
+        });
+        assert_eq!(serde_json::to_value(checkpoint).unwrap(), json);
+
+        json.as_object_mut().unwrap().remove("read_bucket");
+        assert_eq!(
+            serde_json::from_value::<RemoteMultihostCheckpoint>(json).unwrap(),
+            checkpoint
+        );
+    }
 
     /// A newer client's `CheckpointResponse`/`CheckpointSyncResponse` must
     /// still parse a response from an older pipeline that predates the

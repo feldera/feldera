@@ -605,6 +605,32 @@ triggering a sync, the coordinator selects the same logical step across all
 host pods, ensuring their remote catalogs always represent a consistent
 snapshot. Each pod then syncs its own subdirectory independently.
 
+### How restore works
+
+Before a multihost pipeline starts, the coordinator reads the catalogs of all
+hosts and finds the newest checkpoint that all hosts published.  Then each host
+pulls its own part of that checkpoint.  Thus all hosts restore the same
+checkpoint, even if the hosts push a newer checkpoint during the pull, for
+example when a standby pipeline is activated while the primary pipeline still
+runs.  A host that has a checkpoint in local storage keeps it, as described in
+[Checkpoint resolution priority](#checkpoint-resolution-priority).
+
+If the hosts have no checkpoint in common in local storage, for example because
+one host lost its storage, each host pulls from the bucket:
+
+- If the bucket has a checkpoint that all hosts published, every host restores
+  it.
+- If it does not, the pipeline starts from scratch, or fails to start if
+  `fail_if_no_checkpoint` is `true`.
+- If the bucket cannot be read, the pipeline fails to start, and does not
+  discard its state.
+
+This behavior needs a pipeline runtime in which every host can pull a
+checkpoint that the coordinator resolved.  With an older runtime, each host
+finds the latest checkpoint in the bucket by itself, so the hosts can restore
+different checkpoints.  Also, a pipeline that cannot read the bucket then
+starts from scratch, unless `fail_if_no_checkpoint` is `true`.
+
 :::important
 The remote bucket must contain checkpoints written by a pipeline with the
 **same number of hosts**. Restoring into a pipeline with a different host count

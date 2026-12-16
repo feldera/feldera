@@ -25,6 +25,7 @@ use feldera_storage::fbuf::FBuf;
 use feldera_storage::{StorageBackend, StoragePath};
 use feldera_types::checkpoint::{
     CheckpointMetadata, CheckpointSyncMetrics, HostInfo, RemoteCheckpoint,
+    RemoteMultihostCheckpoint,
 };
 use feldera_types::config::{PipelineConfig, PipelineIdentity, SyncConfig};
 use feldera_types::constants::{
@@ -480,6 +481,33 @@ impl CheckpointSync for StaticCheckpointSync {
         SYNCHRONIZER.list_remote(sync)
     }
 
+    fn can_pull_multihost(&self) -> bool {
+        // Not through `SYNCHRONIZER`, which panics in a build without a
+        // synchronizer, because every host reports this.
+        inventory::iter::<&dyn CheckpointSynchronizer>
+            .into_iter()
+            .next()
+            .is_some_and(|synchronizer| synchronizer.can_pull_multihost())
+    }
+
+    fn pull_multihost(
+        &self,
+        sync: SyncConfig,
+        host_info: HostInfo,
+        standby: bool,
+        checkpoint: RemoteMultihostCheckpoint,
+        pipeline: PipelineIdentity,
+    ) -> AnyResult<(CheckpointMetadata, Option<CheckpointSyncMetrics>)> {
+        SYNCHRONIZER.pull_multihost(
+            self.backend.clone(),
+            sync,
+            host_info,
+            standby,
+            checkpoint,
+            pipeline,
+        )
+    }
+
     fn read_activation(&self) -> Option<Option<CheckpointMetadata>> {
         let activation_file = StoragePath::from(ACTIVATION_MARKER_FILE);
         if !self.backend.exists(&activation_file).unwrap_or(false) {
@@ -538,6 +566,15 @@ mod tests {
         }))
         .unwrap();
         StaticStorage::open(&config).unwrap().unwrap()
+    }
+
+    /// No checkpoint synchronizer is linked into this test, so the storage
+    /// cannot pull a resolved multihost checkpoint, and asking does not panic.
+    #[test]
+    fn storage_without_synchronizer_cannot_pull_multihost() {
+        let dir = TempDir::new().unwrap();
+        let storage = storage_in(dir.path());
+        assert!(!storage.sync().unwrap().can_pull_multihost());
     }
 
     /// Opening the storage sets the runtime version that layer files record.
