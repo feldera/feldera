@@ -190,6 +190,15 @@ jobs:
             exit 1
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$digest" > "$RUNNER_TEMP/docker-image-digest.txt"
+
+      # the release tags this digest, so it ships the image that was tested
+      - name: Upload image digest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: docker-image-digest
+          path: ${{ runner.temp }}/docker-image-digest.txt
+          retention-days: 90
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
