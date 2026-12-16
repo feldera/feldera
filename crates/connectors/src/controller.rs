@@ -74,7 +74,7 @@ use feldera_adapterlib::preprocess::PreprocessorWatchdog;
 use feldera_adapterlib::soft_delete::SoftDeleteHandle;
 use feldera_adapterlib::transport::{
     CommandHandler, InputEndpoint, InputReader, OutputBatchType, OutputEndpointCallbacks, Resume,
-    Watermark, take_resume_features,
+    TransmittedTotals, Watermark, take_resume_features,
 };
 use feldera_adapterlib::utils::datafusion::{create_runtime_env, create_session_context};
 use feldera_ir::LirCircuit;
@@ -13036,6 +13036,20 @@ impl OutputEndpointCallbacks for OutputCallbacks {
             .upgrade()
             .and_then(|controller| controller.last_replay_transaction_id())
             .map(|tid| tid as u64)
+    }
+
+    fn transmitted(&self, num_bytes: usize, num_records: usize) {
+        if let Some(controller) = self.controller.upgrade() {
+            controller
+                .status
+                .output_buffer(self.endpoint_id, num_bytes, num_records);
+        }
+    }
+
+    fn total_transmitted(&self) -> Option<TransmittedTotals> {
+        let controller = self.controller.upgrade()?;
+        let outputs = controller.status.output_status();
+        Some(outputs.get(&self.endpoint_id)?.transmitted_totals())
     }
 }
 

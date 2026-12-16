@@ -55,7 +55,7 @@ use feldera_adapterlib::{
         Preprocessor, PreprocessorCreateError, PreprocessorFactory, PreprocessorRegistry,
     },
     test::{Updates, default_timeout_ms, wait},
-    transport::{OutputBatchType, Resume, Step, require_resume_features},
+    transport::{OutputBatchType, Resume, Step, TransmittedTotals, require_resume_features},
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::memory_pressure::MemoryPressure;
@@ -19632,6 +19632,55 @@ pub fn an_output_connector_in_a_process_refuses_what_runs_in_the_pipeline(
             )
         );
     }
+    controller.stop().unwrap();
+}
+
+/// What an engine reports through an output endpoint's callbacks counts as transmitted, and
+/// the callbacks read the endpoint's totals back; an endpoint that the controller does not
+/// hold has none.
+#[engine_test]
+pub fn output_callbacks_count_and_read_what_an_endpoint_transmitted(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let dir = TempDir::new().unwrap();
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "outputs": {}})).unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let controller = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_output1",
+        "transport": {"name": "file_output", "config": {"path": dir.path().join("out.csv")}},
+        "format": {"name": "csv"},
+    }))
+    .unwrap();
+    let endpoint_id = controller
+        .inner
+        .connect_output("out", &endpoint_config, None)
+        .unwrap();
+    let callbacks = |endpoint_id| super::OutputCallbacks {
+        controller: Arc::downgrade(&controller.inner),
+        endpoint_id,
+        endpoint_name: "out".to_string(),
+    };
+
+    let before = callbacks(endpoint_id).total_transmitted().unwrap();
+    callbacks(endpoint_id).transmitted(30, 3);
+    callbacks(endpoint_id).transmitted(12, 1);
+    assert_eq!(
+        callbacks(endpoint_id).total_transmitted(),
+        Some(TransmittedTotals {
+            records: before.records + 4,
+            bytes: before.bytes + 42,
+        })
+    );
+    assert_eq!(callbacks(endpoint_id + 1000).total_transmitted(), None);
     controller.stop().unwrap();
 }
 
