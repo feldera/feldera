@@ -13,7 +13,7 @@ use feldera_types::size::ConfigSize;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -139,8 +139,7 @@ struct PoolInner {
     senders: Vec<Sender<Message>>,
     shutdown_tx: Arc<Mutex<Option<Sender<()>>>>,
     shutdown_rx: Receiver<()>,
-    loads: Arc<Vec<AtomicUsize>>,
-    placement: Mutex<()>,
+    loads: Arc<Mutex<Vec<usize>>>,
     next_id: AtomicU64,
     counters: Arc<Counters>,
 }
@@ -228,11 +227,7 @@ impl RuntimePool {
         }
         let (senders, receivers): (Vec<_>, Vec<_>) =
             (0..config.threads).map(|_| unbounded()).unzip();
-        let loads = Arc::new(
-            (0..config.threads)
-                .map(|_| AtomicUsize::new(0))
-                .collect::<Vec<_>>(),
-        );
+        let loads = Arc::new(Mutex::new(vec![0; config.threads]));
         let counters = Arc::new(Counters::default());
         let mut circuit_config = CircuitConfig::with_workers(config.threads)
             .with_max_rss_bytes(config.max_rss_bytes)
@@ -278,7 +273,6 @@ impl RuntimePool {
             shutdown_tx,
             shutdown_rx,
             loads,
-            placement: Mutex::new(()),
             next_id: AtomicU64::new(0),
             counters,
         })))
@@ -293,12 +287,7 @@ impl RuntimePool {
     /// Read aggregate scheduling counters without stopping workers.
     pub fn stats(&self) -> PoolStats {
         PoolStats {
-            registered_circuits: self
-                .0
-                .loads
-                .iter()
-                .map(|load| load.load(Ordering::Relaxed))
-                .sum(),
+            registered_circuits: self.0.loads.lock().unwrap().iter().sum(),
             foreground_threads: self.0.config.threads,
             merger_threads: self.0.config.merger_threads,
             completed_steps: self.0.counters.steps.load(Ordering::Relaxed),
@@ -346,11 +335,9 @@ impl RuntimePool {
             return Err(terminated());
         }
         let worker = {
-            let _placement = self.0.placement.lock().unwrap();
-            let worker = (0..self.0.loads.len())
-                .min_by_key(|&i| (self.0.loads[i].load(Ordering::Relaxed), i))
-                .unwrap();
-            self.0.loads[worker].fetch_add(1, Ordering::Relaxed);
+            let mut loads = self.0.loads.lock().unwrap();
+            let worker = (0..loads.len()).min_by_key(|&i| (loads[i], i)).unwrap();
+            loads[worker] += 1;
             worker
         };
         let load = LoadLease {
@@ -550,12 +537,12 @@ impl Drop for Registration {
 }
 
 struct LoadLease {
-    loads: Arc<Vec<AtomicUsize>>,
+    loads: Arc<Mutex<Vec<usize>>>,
     worker: usize,
 }
 impl Drop for LoadLease {
     fn drop(&mut self) {
-        self.loads[self.worker].fetch_sub(1, Ordering::Relaxed);
+        self.loads.lock().unwrap()[self.worker] -= 1;
     }
 }
 
