@@ -16,6 +16,7 @@ pub mod format;
 pub mod json_strings;
 pub mod library_error;
 pub mod memory_pressure;
+pub mod panic_summary;
 pub mod pipeline_diff;
 pub mod postprocess;
 pub mod preprocess;

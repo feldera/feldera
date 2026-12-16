@@ -89,7 +89,8 @@ impl TryFrom<&FlatVariant> for VariantValue {
     /// );
     /// ```
     fn try_from(value: &FlatVariant) -> Result<Self, Self::Error> {
-        flat_variant_value(value.as_bytes(), 1).map_err(SqlRuntimeError::from_string)
+        flat_variant_value(value.as_bytes(), 1)
+            .map_err(|e| SqlRuntimeError::with_summary("Error decoding a VARIANT value", e))
     }
 }
 
