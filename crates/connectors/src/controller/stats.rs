@@ -2016,6 +2016,9 @@ impl ControllerStatus {
         F: FnOnce() -> Result<Box<dyn InputReader>, AnyError>,
     {
         let endpoint_name = endpoint.endpoint_name.clone();
+        let text_in_log = crate::transport::transport_error_text_in_log(
+            &endpoint.config.connector_config.transport,
+        );
 
         // Register the endpoint, so that if the the `open` call below signals
         // `eoi` to the controller, the eoi status is recorded and not dropped
@@ -2050,11 +2053,10 @@ impl ControllerStatus {
             }
             Err(e) => {
                 self.inputs.write().remove(&endpoint_id);
-                Err(ControllerError::input_transport_error(
-                    &endpoint_name,
-                    true,
-                    e,
-                ))
+                Err(
+                    ControllerError::input_transport_error(&endpoint_name, true, e)
+                        .with_text_in_log(text_in_log),
+                )
             }
         }
     }

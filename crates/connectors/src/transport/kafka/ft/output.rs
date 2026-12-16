@@ -7,6 +7,7 @@ use crate::util::MemoryUseReporter;
 use crate::{OutputEndpoint, OutputEndpointCallbacks, transport::kafka::DeferredLogging};
 use anyhow::{Context, Error as AnyError, Result as AnyResult, anyhow, bail};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_adapterlib::errors::controller::QuotesData;
 use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
 use feldera_adapterlib::transport::OutputBatchType;
 use feldera_types::adapter_stats::ConnectorHealth;
@@ -307,13 +308,17 @@ impl OutputPosition {
         // Keyed messages carry the position in a header; keyless messages
         // (and messages written before keyed output was supported) carry it
         // as the message key.
+        //
+        // A message that another producer wrote can have any key. The text of
+        // a JSON error quotes the key: `QuotesData` keeps it out of the log.
+        let quotes_data = |error: serde_json::Error| QuotesData::wrap(error);
         if let Some(header) = msg
             .headers()
             .and_then(|headers| headers.iter().find(|header| header.key == POSITION_HEADER))
         {
-            return Ok(serde_json::from_slice(header.value.unwrap_or(&[]))?);
+            return serde_json::from_slice(header.value.unwrap_or(&[])).map_err(quotes_data);
         }
-        Ok(serde_json::from_slice(msg.key().unwrap_or(&[]))?)
+        serde_json::from_slice(msg.key().unwrap_or(&[])).map_err(quotes_data)
     }
 }
 

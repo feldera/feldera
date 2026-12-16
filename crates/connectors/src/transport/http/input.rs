@@ -13,6 +13,7 @@ use atomic::Atomic;
 use chrono::{DateTime, Utc};
 use circular_queue::CircularQueue;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
+use feldera_adapterlib::errors::controller::QuotesData;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{Resume, Watermark};
 use feldera_adapterlib::{ConnectorMetadata, JsonMetadataError};
@@ -190,13 +191,15 @@ impl HttpInputEndpointInner {
                             // A journal that an older version wrote can hold metadata that
                             // this version refuses, such as a number with more digits than a
                             // VARIANT decimal holds.
+                            // Its error text can quote a metadata value, which is data:
+                            // `QuotesData` keeps it out of the log.
                             Err(error) => {
-                                details.consumer.report_diagnostic(
+                                details.consumer.error(
                                     true,
-                                    ConnectorDiagnostic::from_anyhow(
+                                    QuotesData::wrap(ConnectorDiagnostic::from_anyhow(
                                         anyhow!("Cannot replay a journaled request: {error}"),
                                         &self.redactor,
-                                    ),
+                                    )),
                                     Some("http-input"),
                                 );
                                 return ControlFlow::Break(());

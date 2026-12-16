@@ -134,11 +134,13 @@ pub fn redact_controller_error(error: AnyError, redactor: &SecretRedactor) -> An
             endpoint_name,
             fatal,
             error,
+            text_in_log,
         }) => ControllerError::input_transport_error(
             &endpoint_name,
             fatal,
             AnyError::new(diagnostic(error)),
         )
+        .with_text_in_log(text_in_log)
         .into(),
         Ok(ControllerError::Config { mut config_error }) => {
             if let ConfigError::InvalidTransportConfig { error, .. } = &mut *config_error {

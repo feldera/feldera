@@ -1,7 +1,7 @@
 use crate::secret_redaction::secret_redactor;
 use actix_web::ResponseError;
 use actix_web::http::StatusCode;
-use log::{error, info};
+use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{borrow::Cow, error::Error as StdError};
@@ -37,6 +37,88 @@ pub trait DetailedError: StdError + Serialize {
     fn log_level(&self) -> Level {
         Level::ERROR
     }
+
+    /// The text of the error for a log line at the `info` level or above.
+    ///
+    /// A log at these levels must not hold pipeline data: the content of a
+    /// record, a value of a column, the text of a query. An error whose text
+    /// can quote pipeline data gives a text without it here, and its full
+    /// text only to the API and to the `debug` level. The default is the full
+    /// text, for an error that holds no pipeline data.
+    fn log_message(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// How many bytes of an error text [`debug_detail`] keeps. The log line is
+/// longer: it also has what the caller writes before the text, and a note
+/// that says how many bytes were cut.
+pub const MAX_DEBUG_DETAIL_BYTES: usize = 512;
+
+/// The full text of an error for a log line at the `debug` level: with the
+/// registered secrets replaced, then cut to [`MAX_DEBUG_DETAIL_BYTES`]. The
+/// full text can quote pipeline data, and the `debug` level must have only
+/// the minimum: for example the start of the first of many parse errors, and
+/// not all of them. The redaction comes first: the log formatter cannot find
+/// a secret that the cut has split.
+///
+/// ```
+/// use feldera_types::error::debug_detail;
+/// assert_eq!(debug_detail("short"), "short");
+/// let long = "x".repeat(600);
+/// assert!(debug_detail(&long).ends_with("... (88 more bytes)"));
+/// ```
+pub fn debug_detail(text: &str) -> Cow<'_, str> {
+    match secret_redactor().redact(text) {
+        Cow::Borrowed(text) => cut_debug_detail(text),
+        Cow::Owned(text) => Cow::Owned(cut_debug_detail(&text).into_owned()),
+    }
+}
+
+/// As [`debug_detail`], for the hook of a panic: it does not wait for the
+/// secret registry, which the thread that panics can hold. If the registry is
+/// held, the text is left out.
+pub fn debug_detail_of_panic(text: &str) -> String {
+    cut_debug_detail(&secret_redactor().redact_for_panic(text)).into_owned()
+}
+
+/// What a log line at the `info` level or above has in the place of a text
+/// that can hold pipeline data. Use it only where a line at the `debug` level
+/// has the text: [`log_debug_detail`] writes that line.
+pub const DATA_WITHHELD: &str =
+    "the error text can hold pipeline data, so the log has it only at the debug level";
+
+/// What a log line at the `info` level or above has in the place of a panic
+/// message.
+pub const PANIC_MESSAGE_WITHHELD: &str =
+    "the panic message can hold pipeline data, so the log has it only at the debug level";
+
+/// Writes the full text of `error` at the `debug` level, with
+/// [`debug_detail`], when it is not its log text. Call it after a log line
+/// at a higher level that has [`DetailedError::log_message`], so that the
+/// line can say that the `debug` level has the error text.
+pub fn log_debug_detail<E: DetailedError + ?Sized>(error: &E) {
+    if log::log_enabled!(log::Level::Debug) {
+        let full = error.to_string();
+        if full != error.log_message() {
+            debug!("{}", debug_detail(&full));
+        }
+    }
+}
+
+fn cut_debug_detail(text: &str) -> Cow<'_, str> {
+    if text.len() <= MAX_DEBUG_DETAIL_BYTES {
+        return Cow::Borrowed(text);
+    }
+    let mut end = MAX_DEBUG_DETAIL_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!(
+        "{}... ({} more bytes)",
+        &text[..end],
+        text.len() - end
+    ))
 }
 
 /// An error from the engine that runs a pipeline's circuit, where the engine's own error type
@@ -49,6 +131,13 @@ pub trait EngineError: StdError + erased_serde::Serialize + Send + Sync + 'stati
     /// The kind of the I/O error that caused this error, if an I/O error did.
     fn io_error_kind(&self) -> Option<std::io::ErrorKind> {
         None
+    }
+
+    /// The text of the error for a log line at the `info` level or above, as
+    /// [`DetailedError::log_message`] gives it. The default is the error code:
+    /// an engine lists the errors whose text has no pipeline data.
+    fn log_message(&self) -> String {
+        format!("{}: {DATA_WITHHELD}", self.error_code())
     }
 }
 
@@ -75,6 +164,17 @@ impl ErrorResponse {
     {
         // Transform the error into a response
         let response = Self::from_error_nolog(error);
+        // The log gets the text without pipeline data. The response has the
+        // full text. A resolved secret value shows as its reference in both.
+        let log_message = secret_redactor().redact(&error.log_message()).into_owned();
+        if log_message != response.message {
+            debug!(
+                "[HTTP error] {} {}: {}",
+                error.status_code(),
+                response.error_code,
+                debug_detail(&response.message)
+            );
+        }
 
         // Log based on the status code
         if error.status_code().is_success() {
@@ -83,7 +183,7 @@ impl ErrorResponse {
                 "[HTTP error (caused by implementation)] expected error but got success status code {} {}: {}",
                 error.status_code(),
                 response.error_code,
-                response.message
+                log_message
             );
         } else if error.status_code().is_client_error() {
             // Client-caused error responses
@@ -91,14 +191,14 @@ impl ErrorResponse {
                 "[HTTP error (caused by client)] {} {}: {}",
                 error.status_code(),
                 response.error_code,
-                response.message
+                log_message
             );
         } else if error.status_code() == StatusCode::SERVICE_UNAVAILABLE {
             info!(
                 "[HTTP error] {} {}: {}",
                 error.status_code(),
                 response.error_code,
-                response.message
+                log_message
             );
         } else {
             // All other status responses should not occur in the implementation,
@@ -108,7 +208,7 @@ impl ErrorResponse {
                 "[HTTP error (caused by implementation)] {} {}: {}",
                 error.status_code(),
                 response.error_code,
-                response.message
+                log_message
             );
         }
 
@@ -150,10 +250,119 @@ impl ErrorResponse {
 mod tests {
     use super::{DetailedError, ErrorResponse};
     use crate::secret_redaction::secret_redactor;
+    use actix_web::ResponseError;
+    use actix_web::http::StatusCode;
     use serde::Serialize;
     use serde_json::json;
     use std::borrow::Cow;
+    use std::sync::{Mutex, Once};
     use thiserror::Error as ThisError;
+
+    /// Keeps each line that the `log` macros of this process write.
+    struct Capture(Mutex<Vec<String>>);
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            let line = format!("{} {}", record.level(), record.args());
+            self.0.lock().unwrap().push(line);
+        }
+        fn flush(&self) {}
+    }
+
+    static CAPTURE: Capture = Capture(Mutex::new(Vec::new()));
+
+    /// The captured log lines that hold `marker`.
+    fn log_lines_with(marker: &str, f: impl FnOnce()) -> Vec<String> {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            log::set_logger(&CAPTURE).unwrap();
+            log::set_max_level(log::LevelFilter::Debug);
+        });
+        f();
+        let lines = CAPTURE.0.lock().unwrap();
+        lines
+            .iter()
+            .filter(|l| l.contains(marker))
+            .cloned()
+            .collect()
+    }
+
+    /// An error of the server (500), with a text for the log that leaves out `record`.
+    #[derive(Debug, Serialize, ThisError)]
+    #[error("{code}: cannot store {record} at {uri}")]
+    struct StoreError {
+        code: &'static str,
+        record: String,
+        uri: String,
+    }
+
+    impl DetailedError for StoreError {
+        fn error_code(&self) -> Cow<'static, str> {
+            Cow::from(self.code)
+        }
+        fn log_message(&self) -> String {
+            format!("{}: cannot store a record at {}", self.code, self.uri)
+        }
+    }
+
+    impl ResponseError for StoreError {
+        fn status_code(&self) -> StatusCode {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+
+    /// The log line of an error response has the text for the log: no
+    /// pipeline data at the `error` level, and no resolved secret at any
+    /// level. The response has the full text.
+    #[test]
+    fn the_log_of_a_response_has_no_record_and_no_secret() {
+        let uri = "postgres://feldera:log-line-test-secret@db:5432/app";
+        secret_redactor().register("${secret:kubernetes:log/uri}", uri);
+        let error = StoreError {
+            code: "StoreErrorLogTest",
+            record: "record-value-2136".to_string(),
+            uri: uri.to_string(),
+        };
+        let mut response = None;
+        let lines = log_lines_with("StoreErrorLogTest", || {
+            response = Some(ErrorResponse::from_error(&error));
+        });
+        let response = response.unwrap();
+        assert!(response.message.contains("record-value-2136"));
+        assert!(!response.message.contains("log-line-test-secret"));
+
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(!line.contains("log-line-test-secret"), "{line}");
+            assert!(line.contains("${secret:kubernetes:log/uri}"), "{line}");
+        }
+        let (debug, others): (Vec<_>, Vec<_>) =
+            lines.iter().partition(|line| line.starts_with("DEBUG"));
+        assert_eq!(others.len(), 1, "{lines:?}");
+        assert!(others[0].starts_with("ERROR"), "{lines:?}");
+        assert!(!others[0].contains("record-value-2136"), "{lines:?}");
+        assert_eq!(debug.len(), 1, "{lines:?}");
+        assert!(debug[0].contains("record-value-2136"), "{lines:?}");
+    }
+
+    /// `log_debug_detail` writes the full text at `debug`, only when it is not
+    /// the log text.
+    #[test]
+    fn the_debug_detail_of_an_error_is_written_once() {
+        use super::log_debug_detail;
+        let error = StoreError {
+            code: "StoreErrorDebugDetail",
+            record: "record-value-4242".to_string(),
+            uri: "db".to_string(),
+        };
+        let lines = log_lines_with("StoreErrorDebugDetail", || log_debug_detail(&error));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("DEBUG"), "{lines:?}");
+        assert!(lines[0].contains("record-value-4242"), "{lines:?}");
+    }
 
     #[derive(Debug, Serialize, ThisError)]
     #[error("connection to {uri} refused")]
@@ -186,5 +395,17 @@ mod tests {
             response.details,
             json!({"uri": "${secret:kubernetes:pg/uri}"})
         );
+    }
+
+    /// A secret that crosses the cut is replaced before the cut, so no part
+    /// of it is in the detail.
+    #[test]
+    fn the_debug_detail_redacts_before_it_cuts() {
+        use super::{MAX_DEBUG_DETAIL_BYTES, debug_detail};
+        let secret = "cut-secret-2136-abcdefghijklmnopqrstuvwxyz";
+        secret_redactor().register("${secret:kubernetes:cut/secret}", secret);
+        let text = format!("{} {secret} tail", "x".repeat(MAX_DEBUG_DETAIL_BYTES - 10));
+        let detail = debug_detail(&text);
+        assert!(!detail.contains("cut-sec"), "{detail}");
     }
 }

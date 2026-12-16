@@ -22,6 +22,25 @@ Source edition can be found on github.
   again. This also applies to a distributed Delta Lake output connector in a
   multihost pipeline when the host of its leader stops first.
 
+- Behavior change (logs): the log of a pipeline no longer holds the content
+  of records at the `info` level and above.
+
+  | Log line | Before | Now |
+  |---|---|---|
+  | Parse error of an input connector | The text of the parser, the field and the invalid input | The connector and the event number |
+  | Encode error of an output connector | The text of the encoder | The connector |
+  | Error of a file, URL, Redis, S3, Delta Lake, Iceberg, Postgres or DynamoDB connector, of an output postprocessor, or of an ad hoc query | The error text | The connector, what failed and the kind of an I/O error. The error texts of Kafka, NATS, S2, Pub/Sub, HTTP, clock, datagen and Nexmark connectors stay |
+  | Error of checkpoint storage or of an object store | The error text | The kind of the error |
+  | Panic, for example a SQL runtime error | The panic message, which can quote a value | The location in the Rust code. For a SQL runtime error, also the SQL position and the error without its values, for example `line 3 column 12: Cannot convert [value withheld] to INTEGER` |
+  | Error response of `/ingress`, of an ad hoc query, of a connector command, or for an invalid parameter | The full text | The number of parse errors, or the kind of the error |
+  | Resume from a checkpoint | The recent error texts and the stored position of each connector | The numbers of the errors, and the names of the connectors with a position |
+
+  The API does not change. The status of a connector has its most recent
+  errors, and the response of a request has its error. At the `debug` level
+  (for example `"logging": "debug"` in the runtime configuration), the log
+  also has the start of each of these texts, cut to 512 bytes. Set this level
+  only where the log can hold pipeline data.
+
 - Bug fix (Python SDK): `listen(...).to_pandas()` and `foreach_chunk` failed with
   `OutOfBoundsDatetime` for a `DATE` or `TIMESTAMP` value before 1677 or after
   2262, such as `9999-12-31 23:59:59`, and lost the whole chunk.  The
