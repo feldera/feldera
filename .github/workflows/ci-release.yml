@@ -99,7 +99,7 @@ jobs:
           workflow: ci.yml
           workflow_conclusion: success
           commit: ${{ env.SHA_TO_RELEASE }}
-          name: feldera-sql-compiler-*|fda-*|pipeline-manager-*|feldera-docs|feldera-sbom
+          name: feldera-sql-compiler-*|fda-*|pipeline-manager-*|feldera-docs|feldera-sbom|docker-image-digest
           name_is_regexp: true
           skip_unpack: true
           if_no_artifact_found: fail
@@ -115,6 +115,43 @@ jobs:
           unzip feldera-sbom.zip
           mv feldera-sbom-source-${{ env.SHA_TO_RELEASE }}.spdx.json feldera-sbom-source.spdx.json
           mv feldera-sbom-image-${{ env.SHA_TO_RELEASE }}.spdx.json feldera-sbom-image.spdx.json
+
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          version: latest
+          # a release must not reuse a buildx binary from the shared actions cache
+          cache-binary: false
+
+      # Release the digest that CI tested, not whatever the sha- tag points to now.
+      - name: Resolve the tested image digest
+        env:
+          IMAGE_NAME: ${{ vars.FELDERA_IMAGE_NAME }}
+        run: |
+          tag_digest=$(docker buildx imagetools inspect "$IMAGE_NAME:sha-$SHA_TO_RELEASE" --format '{{json .Manifest}}' | jq -r .digest)
+          if [ -f docker-image-digest.zip ]; then
+            digest=$(unzip -p docker-image-digest.zip docker-image-digest.txt | tr -d '[:space:]')
+            if [ "$digest" != "$tag_digest" ]; then
+              echo "::error::sha-$SHA_TO_RELEASE points to $tag_digest, but CI tested $digest"
+              exit 1
+            fi
+          else
+            # builds from before the digest artifact existed
+            echo "::warning::No docker-image-digest artifact for $SHA_TO_RELEASE; using the sha- tag"
+            digest=$tag_digest
+          fi
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Could not read the image digest, got: $digest"
+            exit 1
+          fi
+          echo "IMAGE_DIGEST=$digest" >> "$GITHUB_ENV"
 
       - name: Generate Release token
         id: release-token
@@ -181,28 +218,18 @@ jobs:
           commit-message: Update docs for v${{ env.CURRENT_VERSION }}
 
       # Publish Docker images
-      - name: Login to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-        with:
-          version: latest
-          # a release must not reuse a buildx binary from the shared actions cache
-          cache-binary: false
-
       - name: Tag docker image with version
         if: ${{ vars.RELEASE_DRY_RUN == 'false' }}
+        env:
+          IMAGE_NAME: ${{ vars.FELDERA_IMAGE_NAME }}
         run: |
-          docker buildx imagetools create -t ${{ vars.FELDERA_IMAGE_NAME }}:${{ env.CURRENT_VERSION }} ${{ vars.FELDERA_IMAGE_NAME }}:sha-${{ env.SHA_TO_RELEASE }}
+          docker buildx imagetools create -t "$IMAGE_NAME:$CURRENT_VERSION" "$IMAGE_NAME@$IMAGE_DIGEST"
 
       - name: Tag docker image as latest
         # is_newest: moving :latest to a backport would downgrade every user
         # who pulls the floating tag.
         if: ${{ vars.RELEASE_DRY_RUN == 'false' && steps.newest.outputs.is_newest == 'true' }}
+        env:
+          IMAGE_NAME: ${{ vars.FELDERA_IMAGE_NAME }}
         run: |
-          docker buildx imagetools create -t ${{ vars.FELDERA_IMAGE_NAME }}:latest ${{ vars.FELDERA_IMAGE_NAME }}:sha-${{ env.SHA_TO_RELEASE }}
+          docker buildx imagetools create -t "$IMAGE_NAME:latest" "$IMAGE_NAME@$IMAGE_DIGEST"
