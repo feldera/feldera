@@ -53,7 +53,7 @@ vi.mock('#lib/compositions/pipelines/usePipelineList.svelte.ts', () => ({
   })
 }))
 vi.mock('#lib/compositions/usePipelineAction.svelte.ts', () => ({ usePipelineAction: vi.fn() }))
-// The layout mounts the restart watcher; nothing here exercises a staged program restart.
+// The layout mounts the restart watcher, and no test here restarts a pipeline with a staged program
 vi.mock('#lib/compositions/pipelines/useStagedProgramRestart.svelte.ts', () => ({
   useStagedProgramRestartWatcher: vi.fn()
 }))
