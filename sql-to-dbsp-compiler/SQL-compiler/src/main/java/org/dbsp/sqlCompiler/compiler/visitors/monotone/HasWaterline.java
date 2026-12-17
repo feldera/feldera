@@ -5,9 +5,9 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 
 import javax.annotation.Nullable;
 
-/** A type which is completely monotone (all fields are monotone) */
-public class MonotoneType extends ScalarMonotoneType {
-    public MonotoneType(DBSPType type) {
+/** A scalar type whose value has a waterline */
+public class HasWaterline extends ScalarMaybeHasWaterline {
+    public HasWaterline(DBSPType type) {
         super(type);
     }
 
@@ -17,13 +17,13 @@ public class MonotoneType extends ScalarMonotoneType {
     }
 
     @Override
-    public boolean mayBeMonotone() {
+    public boolean mayHaveWaterline() {
         return true;
     }
 
     @Override
-    public IMaybeMonotoneType copyMonotonicity(DBSPType type) {
-        return new MonotoneType(type);
+    public IMaybeHasWaterline copyWaterline(DBSPType type) {
+        return new HasWaterline(type);
     }
 
     @Override
@@ -32,17 +32,17 @@ public class MonotoneType extends ScalarMonotoneType {
     }
 
     @Override
-    public IMaybeMonotoneType withMaybeNull(boolean maybeNull) {
-        return new MonotoneType(this.type.withMayBeNull(maybeNull));
+    public IMaybeHasWaterline withMaybeNull(boolean maybeNull) {
+        return new HasWaterline(this.type.withMayBeNull(maybeNull));
     }
 
     @Override
-    public IMaybeMonotoneType union(IMaybeMonotoneType other) {
+    public IMaybeHasWaterline union(IMaybeHasWaterline other) {
         return this;
     }
 
     @Override
-    public IMaybeMonotoneType intersection(IMaybeMonotoneType other) {
+    public IMaybeHasWaterline intersection(IMaybeHasWaterline other) {
         return other;
     }
 

@@ -17,30 +17,30 @@ import org.dbsp.util.Linq;
 
 import javax.annotation.Nullable;
 
-/** A type which has no monotone fields. */
-public class NonMonotoneType extends ScalarMonotoneType {
-    public NonMonotoneType(DBSPType type) {
+/** A scalar type whose value has no waterline. */
+public class NoWaterline extends ScalarMaybeHasWaterline {
+    public NoWaterline(DBSPType type) {
         super(type);
     }
 
-    static PartiallyMonotoneTuple nonMonotoneTuple(DBSPTypeTupleBase tuple) {
-        return new PartiallyMonotoneTuple(
-                Linq.map(Linq.list(tuple.tupFields), NonMonotoneType::nonMonotone), tuple.isRaw(), tuple.mayBeNull);
+    static TupleMaybeHasWaterline noWaterlineTuple(DBSPTypeTupleBase tuple) {
+        return new TupleMaybeHasWaterline(
+                Linq.map(Linq.list(tuple.tupFields), NoWaterline::noWaterline), tuple.isRaw(), tuple.mayBeNull);
     }
 
-    /** Create a non-monotone version of the specified type */
-    public static IMaybeMonotoneType nonMonotone(DBSPType type) {
+    /** Create a version of the specified type where no part has a waterline */
+    public static IMaybeHasWaterline noWaterline(DBSPType type) {
         if (type.is(DBSPTypeBaseType.class) || type.is(DBSPTypeArray.class) ||
                 type.is(DBSPTypeMap.class) || type.is(DBSPTypeAny.class) ||
                 type.is(DBSPComparatorType.class) || type.is(DBSPTypeFunction.class) ||
                 type.is(DBSPTypeUser.class)) {
-            return new NonMonotoneType(type);
+            return new NoWaterline(type);
         } else if (type.is(DBSPTypeTupleBase.class)) {
-            return nonMonotoneTuple(type.to(DBSPTypeTupleBase.class));
+            return noWaterlineTuple(type.to(DBSPTypeTupleBase.class));
         } else if (type.is(DBSPTypeRef.class)) {
-            return new MonotoneRefType(nonMonotone(type.to(DBSPTypeRef.class).type));
+            return new RefMaybeHasWaterline(noWaterline(type.to(DBSPTypeRef.class).type));
         }
-        throw new UnsupportedException("Creating a non-monotoneo type from " + type, type.getNode());
+        throw new UnsupportedException("Creating a non-waterline type from " + type, type.getNode());
     }
 
     @Override
@@ -50,32 +50,32 @@ public class NonMonotoneType extends ScalarMonotoneType {
     }
 
     @Override
-    public boolean mayBeMonotone() {
+    public boolean mayHaveWaterline() {
         return false;
     }
 
     @Override
-    public IMaybeMonotoneType copyMonotonicity(DBSPType type) {
-        return new NonMonotoneType(type);
+    public IMaybeHasWaterline copyWaterline(DBSPType type) {
+        return new NoWaterline(type);
     }
 
     @Override
     public DBSPExpression projectExpression(DBSPExpression source) {
-        throw new InternalCompilerError("Projecting a non-monotone type " + this);
+        throw new InternalCompilerError("Projecting a non-waterline type " + this);
     }
 
     @Override
-    public IMaybeMonotoneType withMaybeNull(boolean maybeNull) {
-        return new NonMonotoneType(this.type.withMayBeNull(maybeNull));
+    public IMaybeHasWaterline withMaybeNull(boolean maybeNull) {
+        return new NoWaterline(this.type.withMayBeNull(maybeNull));
     }
 
     @Override
-    public IMaybeMonotoneType union(IMaybeMonotoneType other) {
+    public IMaybeHasWaterline union(IMaybeHasWaterline other) {
         return other;
     }
 
     @Override
-    public IMaybeMonotoneType intersection(IMaybeMonotoneType other) {
+    public IMaybeHasWaterline intersection(IMaybeHasWaterline other) {
         return this;
     }
 

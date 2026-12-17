@@ -4,13 +4,14 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.util.Utilities;
 
-public abstract class ScalarMonotoneType
-        extends BaseMonotoneType {
+/** Base class of the scalar types with waterline information */
+public abstract class ScalarMaybeHasWaterline
+        extends BaseMaybeHasWaterline {
     final DBSPType type;
 
     // "Scalar" types include Vec and Map.
 
-    protected ScalarMonotoneType(DBSPType type) {
+    protected ScalarMaybeHasWaterline(DBSPType type) {
         super();
         Utilities.enforce(!type.is(DBSPTypeTupleBase.class), () -> "Type should have been scalar " + type);
         this.type = type;
@@ -21,6 +22,6 @@ public abstract class ScalarMonotoneType
         return this.type;
     }
 
-    /** Copy the monotonicity of the current type */
-    public abstract IMaybeMonotoneType copyMonotonicity(DBSPType type);
+    /** Copy the waterline information of the current type */
+    public abstract IMaybeHasWaterline copyWaterline(DBSPType type);
 }

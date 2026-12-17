@@ -2,10 +2,10 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.temporal;
 
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneExpression;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneTransferFunctions;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.NonMonotoneType;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineExpression;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineTransferFunctions;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.NoWaterline;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBinaryExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
@@ -31,7 +31,7 @@ class FindComparisons {
      * List of Boolean expressions; a NonTemporalComparison may appear in the last position only
      */
     final List<BooleanExpression> comparisons;
-    final MonotoneTransferFunctions mono;
+    final WaterlineTransferFunctions mono;
     /** True for an expression that reads the clock */
     final Predicate<DBSPExpression> readsClock;
     final Set<DBSPOpcode> compOpcodes;
@@ -40,9 +40,9 @@ class FindComparisons {
      * @param parameter  Parameter of the predicate that holds the data row.
      * @param predicate  Predicate to decompose; a tree.
      * @param readsClock True for an expression that reads the clock.
-     * @param mono       Monotonicity of the subexpressions of {@code predicate}. */
+     * @param mono       The waterline analysis of the subexpressions of {@code predicate}. */
     FindComparisons(DBSPParameter parameter, DBSPExpression predicate,
-                    Predicate<DBSPExpression> readsClock, MonotoneTransferFunctions mono) {
+                    Predicate<DBSPExpression> readsClock, WaterlineTransferFunctions mono) {
         this.parameter = parameter;
         this.mono = mono;
         this.comparisons = new ArrayList<>();
@@ -67,9 +67,9 @@ class FindComparisons {
             DBSPCompiler compiler, DBSPFilterOperator operator, DBSPClosureExpression function) {
         Utilities.enforce(function.parameters.length == 1);
         DBSPParameter param = function.parameters[0];
-        IMaybeMonotoneType nonMonotone = NonMonotoneType.nonMonotone(param.getType().deref());
-        MonotoneTransferFunctions mono = new MonotoneTransferFunctions(
-                compiler, operator, MonotoneTransferFunctions.ArgumentKind.ZSet, nonMonotone);
+        IMaybeHasWaterline noWaterline = NoWaterline.noWaterline(param.getType().deref());
+        WaterlineTransferFunctions mono = new WaterlineTransferFunctions(
+                compiler, operator, WaterlineTransferFunctions.ArgumentKind.ZSet, noWaterline);
         mono.apply(function);
 
         FindComparisons analyzer = new FindComparisons(
@@ -144,8 +144,8 @@ class FindComparisons {
         DBSPExpression withoutNow = leftHasNow ? binary.right : binary.left;
 
         // The expression that reads the clock must be monotone
-        MonotoneExpression me = this.mono.maybeGet(withNow);
-        if (me == null || !me.mayBeMonotone())
+        WaterlineExpression me = this.mono.maybeGet(withNow);
+        if (me == null || !me.mayHaveWaterline())
             return false;
 
         DBSPOpcode opcode = leftHasNow ? RewriteNow.swappedOpcode(binary.opcode) : binary.opcode;

@@ -103,7 +103,7 @@ public class RangeAggregates extends WindowAggregates {
         }
 
         // we ignore nullability because window bounds are constants and cannot be null
-        // BEWARE: this function name structure is hardwired in the monotonicity analysis
+        // BEWARE: this function name structure is hardwired in the waterline analysis
         // NOTE: This function requires the arguments to be positive
         return "to_bound_" +
                 deltaType.withMayBeNull(false).to(DBSPTypeBaseType.class).shortName() + "_" +

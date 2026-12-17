@@ -9,7 +9,7 @@ import org.dbsp.sqlCompiler.compiler.backend.dot.ToDotEdgesVisitor;
 import org.dbsp.sqlCompiler.compiler.backend.dot.ToDot;
 import org.dbsp.sqlCompiler.compiler.backend.dot.ToDotNodesVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.IRTransform;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneExpression;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineExpression;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitGraph;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitRewriter;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitTransform;
@@ -27,7 +27,7 @@ import java.util.LinkedList;
 import java.util.Set;
 import java.util.function.Function;
 
-/** Implements a dataflow analysis for detecting values that change monotonically,
+/** Implements a dataflow analysis that finds the values that have a waterline,
  * and inserts nodes that prune the internal circuit state where possible.
  * It also hooks up all operators that produce lateness errors to the error view.
  *
@@ -48,37 +48,37 @@ import java.util.function.Function;
  * </ul>
  * In the final circuit a GC operator thus removes a row only when no integrator of its stream
  * reads the row again. */
-public class MonotoneAnalyzer implements CircuitTransform, IWritesLogs {
+public class WaterlineAnalyzer implements CircuitTransform, IWritesLogs {
     final DBSPCompiler compiler;
 
     @Override
     public String getName() {
-        return "MonotoneAnalyzer";
+        return "WaterlineAnalyzer";
     }
 
-    /** Extension of ToDot which shows monotone types.
+    /** Extension of ToDot which shows the types that have a waterline.
      * They are shown as M(type) on the edges. */
-    static class MonotoneDot extends ToDotEdgesVisitor {
-        final Monotonicity.MonotonicityInformation info;
+    static class WaterlineDot extends ToDotEdgesVisitor {
+        final WaterlineAnalysis.WaterlineInformation info;
 
-        public MonotoneDot(DBSPCompiler compiler, IndentStream stream, int details,
-                           Monotonicity.MonotonicityInformation info) {
+        public WaterlineDot(DBSPCompiler compiler, IndentStream stream, int details,
+                           WaterlineAnalysis.WaterlineInformation info) {
             super(compiler, stream, details);
             this.info = info;
         }
 
         @Override
         public String getEdgeLabel(OutputPort source) {
-            MonotoneExpression expr = this.info.get(source);
+            WaterlineExpression expr = this.info.get(source);
             if (expr != null) {
-                return source.node().id + " " + Monotonicity.getBodyType(expr);
+                return source.node().id + " " + WaterlineAnalysis.getBodyType(expr);
             } else {
                 return super.getEdgeLabel(source);
             }
         }
     }
 
-    public MonotoneAnalyzer(DBSPCompiler compiler) {
+    public WaterlineAnalyzer(DBSPCompiler compiler) {
         this.compiler = compiler;
     }
 
@@ -157,15 +157,15 @@ public class MonotoneAnalyzer implements CircuitTransform, IWritesLogs {
         DBSPCircuit expanded = expander.apply(circuit);
         // ToDot.dump(this.compiler, "expanded-before.png", details, "png", expanded);
 
-        Monotonicity monotonicity = new Monotonicity(this.compiler);
-        expanded = monotonicity.apply(expanded);
+        WaterlineAnalysis waterlines = new WaterlineAnalysis(this.compiler);
+        expanded = waterlines.apply(expanded);
         if (debug)
             ToDot.customDump("expanded.png", "png", expanded,
                     stream -> new ToDotNodesVisitor(compiler, stream, details),
-                    stream -> new MonotoneDot(compiler, stream, details, monotonicity.info));
+                    stream -> new WaterlineDot(compiler, stream, details, waterlines.info));
 
         InsertLimiters limiters = new InsertLimiters(
-                this.compiler, expanded, monotonicity.info, expander.expansion, reachableFromError);
+                this.compiler, expanded, waterlines.info, expander.expansion, reachableFromError);
 
         // Notice that we apply the limiters to the original circuit, not to the expanded circuit!
         DBSPCircuit result = limiters.apply(circuit);
@@ -182,6 +182,6 @@ public class MonotoneAnalyzer implements CircuitTransform, IWritesLogs {
 
     @Override
     public String toString() {
-        return "MonotoneAnalyzer";
+        return "WaterlineAnalyzer";
     }
 }

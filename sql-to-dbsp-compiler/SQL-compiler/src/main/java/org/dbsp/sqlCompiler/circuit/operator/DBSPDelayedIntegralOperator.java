@@ -16,7 +16,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 
 /** This operator is like an integral followed by a delay.  It exists only in the expansion
- * circuit that the monotonicity analysis (DeltaExpandOperators) builds. */
+ * circuit that the waterline analysis (DeltaExpandOperators) builds. */
 @NonCoreIR
 public final class DBSPDelayedIntegralOperator extends DBSPUnaryOperator implements IContainsIntegrator {
     public DBSPDelayedIntegralOperator(CalciteRelNode node, OutputPort source) {

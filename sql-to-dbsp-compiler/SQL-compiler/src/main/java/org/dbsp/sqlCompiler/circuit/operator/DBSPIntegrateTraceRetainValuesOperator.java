@@ -6,8 +6,8 @@ import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.PartiallyMonotoneTuple;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.TupleMaybeHasWaterline;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
@@ -44,7 +44,7 @@ public final class DBSPIntegrateTraceRetainValuesOperator
     }
 
     public static DBSPIntegrateTraceRetainValuesOperator create(
-            CalciteRelNode node, OutputPort data, IMaybeMonotoneType dataProjection, OutputPort control) {
+            CalciteRelNode node, OutputPort data, IMaybeHasWaterline dataProjection, OutputPort control) {
         DBSPType controlType = control.outputType();
         DBSPVariablePath controlArg = controlType.ref().var();
         Utilities.enforce(data.outputType().is(DBSPTypeIndexedZSet.class),
@@ -53,7 +53,7 @@ public final class DBSPIntegrateTraceRetainValuesOperator
         DBSPVariablePath dataArg = valueType.ref().var();
         DBSPParameter param = new DBSPParameter(dataArg.variable, dataArg.getType());
         DBSPExpression project = dataProjection
-                .to(PartiallyMonotoneTuple.class)
+                .to(TupleMaybeHasWaterline.class)
                 .getFieldType(1)
                 .projectExpression(dataArg.deref());
         DBSPExpression compare = DBSPControlledKeyFilterOperator.generateTupleCompare(

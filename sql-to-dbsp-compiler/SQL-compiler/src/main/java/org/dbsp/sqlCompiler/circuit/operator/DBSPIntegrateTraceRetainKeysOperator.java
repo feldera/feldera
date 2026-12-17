@@ -6,8 +6,8 @@ import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.PartiallyMonotoneTuple;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.TupleMaybeHasWaterline;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
@@ -51,14 +51,14 @@ public final class DBSPIntegrateTraceRetainKeysOperator
     /** Create an operator to retain keys and returns it.  May return null if the keys contain no fields. */
     @Nullable
     public static DBSPIntegrateTraceRetainKeysOperator create(
-            CalciteRelNode node, OutputPort data, IMaybeMonotoneType dataProjection, OutputPort control) {
+            CalciteRelNode node, OutputPort data, IMaybeHasWaterline dataProjection, OutputPort control) {
         return create(node, data, dataProjection, control, true);
     }
 
     /** Create an operator to retain keys and returns it.  May return null if the keys contain no fields. */
     @Nullable
     public static DBSPIntegrateTraceRetainKeysOperator create(
-            CalciteRelNode node, OutputPort data, IMaybeMonotoneType dataProjection, OutputPort control,
+            CalciteRelNode node, OutputPort data, IMaybeHasWaterline dataProjection, OutputPort control,
             boolean accumulate) {
         DBSPType controlType = control.outputType();
         DBSPType leftSliceType = Objects.requireNonNull(dataProjection.getProjectedType());
@@ -74,10 +74,10 @@ public final class DBSPIntegrateTraceRetainKeysOperator
                 return null;
             DBSPVariablePath dataArg = keyType.ref().var();
             param = new DBSPParameter(dataArg.variable, dataArg.getType());
-            IMaybeMonotoneType dataField0 = dataProjection
-                    .to(PartiallyMonotoneTuple.class)
+            IMaybeHasWaterline dataField0 = dataProjection
+                    .to(TupleMaybeHasWaterline.class)
                     .getFieldType(0);
-            if (!dataField0.mayBeMonotone())
+            if (!dataField0.mayHaveWaterline())
                 return null;
             DBSPExpression project = dataField0
                     .projectExpression(dataArg.deref());
@@ -87,7 +87,7 @@ public final class DBSPIntegrateTraceRetainKeysOperator
             DBSPType keyType = data.getOutputZSetElementType();
             DBSPVariablePath dataArg = keyType.ref().var();
             param = new DBSPParameter(dataArg.variable, dataArg.getType());
-            if (!dataProjection.mayBeMonotone())
+            if (!dataProjection.mayHaveWaterline())
                 return null;
             DBSPExpression project = dataProjection.projectExpression(dataArg.deref());
             compare = DBSPControlledKeyFilterOperator.generateTupleCompare(

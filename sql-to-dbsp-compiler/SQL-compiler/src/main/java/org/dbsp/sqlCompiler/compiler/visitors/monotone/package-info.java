@@ -1,6 +1,6 @@
 /**
- * Discover monotone expressions starting from LATENESS annotations
- * and optimize the circuit by inserting garbage-collection operators.
+ * Discover the expressions that have a waterline, starting from LATENESS annotations, and
+ * optimize the circuit by inserting garbage-collection operators.
  */
 
 @ParametersAreNonnullByDefault
