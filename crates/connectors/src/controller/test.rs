@@ -6118,6 +6118,56 @@ pub fn reused_input_name_before_stop_replays(engine: &dyn PipelineTestEngine) {
     controller.stop().unwrap();
 }
 
+/// A step that finds the pipeline terminated, but not by `stop`, must journal
+/// its endpoint changes against the live endpoints.
+///
+/// Only `stop` moves the endpoints to the stopped list.  If the step used that
+/// list whenever the pipeline is terminated, it would find it empty and record
+/// the removal of every live endpoint.  Replay would then remove them, or fail
+/// to feed the input that the same step logs for them.
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn terminated_without_stop_keeps_endpoints(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let tempdir = TempDir::new().unwrap();
+    let controller = start_exactly_once_controller(engine, &tempdir);
+    let config = controller.inner.status.pipeline_config.clone();
+
+    // Journal an endpoint.
+    add_file_input(&controller, &tempdir, "source", "source.csv");
+    let steps = controller.status().global_metrics.total_completed_steps();
+    controller.request_step();
+    wait(
+        || controller.status().global_metrics.total_completed_steps() > steps,
+        10_000,
+    )
+    .expect("no step journaled the endpoint");
+
+    // Terminate the pipeline, without a stop, during a later step.
+    let held = Arc::new(AtomicBool::new(false));
+    *controller.inner.collect_input_hook.lock().unwrap() = Some(Box::new({
+        let held = held.clone();
+        move |inner, names| {
+            if !names.contains(&"source") {
+                return false;
+            }
+            inner.set_terminated();
+            held.store(true, Ordering::Release);
+            true
+        }
+    }));
+    controller.request_step();
+    wait(|| held.load(Ordering::Acquire), 10_000).expect("no step polled the endpoint");
+    controller.stop().unwrap();
+
+    let controller = restart_from_journal(engine, &config);
+    assert!(
+        controller.input_endpoint_id_by_name("source").is_ok(),
+        "replay removed the endpoint that was live when the pipeline terminated"
+    );
+    controller.stop().unwrap();
+}
+
 /// A stop must finish even if an input endpoint never answers the step in
 /// progress.  The step gives up after `STOP_INPUT_TIMEOUT` and journals
 /// nothing, and the pipeline can restart from its journal.

@@ -5623,7 +5623,7 @@ impl CircuitThread {
                     // Only `stop` removes an endpoint while a step runs.  It
                     // keeps the endpoint, which still answers our `Queue`
                     // before its `Disconnect`, so collect the input as usual.
-                    let Some(status) = stopped.get(&endpoint_id) else {
+                    let Some(status) = stopped.as_ref().and_then(|s| s.get(&endpoint_id)) else {
                         return false;
                     };
                     if let Some(results) = status.progress.lock().unwrap().take() {
@@ -6493,13 +6493,12 @@ impl FtState {
 
                 // `stop` removes every endpoint, which must not go into the
                 // journal: replay would remove endpoints that were live.  It
-                // keeps them in the stopped list and terminates the pipeline
-                // with `live_inputs` write-locked, so if we see the pipeline
-                // terminated, the stopped list holds the endpoints as they
-                // were at the stop.  Compute the diff against that.
-                let stopped_inputs = (self.controller.state() == PipelineState::Terminated)
-                    .then(|| self.controller.status.stopped_input_status());
-                let inputs = stopped_inputs.as_deref().unwrap_or(&live_inputs);
+                // moves them to the stopped list with `live_inputs`
+                // write-locked, so if there is a stopped list, it holds the
+                // endpoints as they were at the stop.  Compute the diff
+                // against that.
+                let stopped_inputs = self.controller.status.stopped_input_status();
+                let inputs = stopped_inputs.as_ref().unwrap_or(&live_inputs);
 
                 // Replay feeds each endpoint its logged input after it applies
                 // the entry's endpoint additions and removals, so every
