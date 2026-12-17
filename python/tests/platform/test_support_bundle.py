@@ -100,34 +100,77 @@ pub fn slow(x: i64) -> i64 {{
 
 @gen_pipeline_name
 def test_support_bundle_no_user_data(pipeline_name):
-    sql = "CREATE TABLE t (x INT); CREATE MATERIALIZED VIEW v AS SELECT * FROM t;"
-    pipeline = PipelineBuilder(TEST_CLIENT, pipeline_name, sql).create_or_replace()
+    # The bundle removes the log lines that have this text.
+    target = "feldera_user_data"
+    sql = f"""
+        CREATE TABLE t (x INT);
+        CREATE TABLE {target} (x INT);
+        CREATE MATERIALIZED VIEW v AS SELECT * FROM t;
+    """
+    # The pipeline log has the text of a parse error only at the debug level.
+    pipeline = PipelineBuilder(
+        TEST_CLIENT,
+        pipeline_name,
+        sql,
+        runtime_config=RuntimeConfig(logging="debug"),
+    ).create_or_replace()
     pipeline.start()
     try:
         bad_value = "support_bundle_invalid_integer"
-        with pytest.raises(FelderaAPIError) as error:
-            TEST_CLIENT.push_to_pipeline(
-                pipeline_name,
-                "t",
-                "json",
-                [{"x": bad_value}],
-                array=True,
-                update_format="raw",
-            )
-        assert error.value.status_code == HTTPStatus.BAD_REQUEST
+        for table in ("t", target):
+            with pytest.raises(FelderaAPIError) as error:
+                TEST_CLIENT.push_to_pipeline(
+                    pipeline_name,
+                    table,
+                    "json",
+                    [{"x": bad_value}],
+                    array=True,
+                    update_format="raw",
+                )
+            assert error.value.status_code == HTTPStatus.BAD_REQUEST
         wait_for_condition(
-            "the input connector reports the parse error",
+            "the input connectors report the parse errors",
             lambda: (
-                sum(e.metrics.num_parse_errors for e in pipeline.stats().inputs) == 1
+                sum(e.metrics.num_parse_errors for e in pipeline.stats().inputs) == 2
             ),
             timeout_s=60.0,
             poll_interval_s=1.0,
         )
 
+        # A manager with `RUST_LOG` gives it to the pipeline, and `logging` then has no
+        # effect: the log can have no debug line. The name of the endpoint is in the
+        # parse error line at each level, so the second table gives a line to remove.
+        kept_line = "parse error on input endpoint 't.api-ingress"
+        removed_line = f"parse error on input endpoint '{target}.api-ingress"
+        wait_for_condition(
+            "the pipeline log has the two parse error lines",
+            lambda: (
+                {kept_line, removed_line}
+                <= {
+                    text
+                    for line in pipeline.logs(follow=False)
+                    for text in (kept_line, removed_line)
+                    if text in line
+                }
+            ),
+            timeout_s=60.0,
+            poll_interval_s=1.0,
+        )
+        with zipfile.ZipFile(io.BytesIO(pipeline.support_bundle(limit=1))) as archive:
+            (logs_path,) = [
+                name for name in archive.namelist() if name.endswith("/logs.txt")
+            ]
+            logs = archive.read(logs_path)
+            assert kept_line.encode() in logs
+            assert removed_line.encode() in logs
+
         bundle = pipeline.support_bundle(no_user_data=True, limit=1)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
             names = archive.namelist()
-            assert not any(name.endswith("/logs.txt") for name in names)
+            (logs_path,) = [name for name in names if name.endswith("/logs.txt")]
+            logs = archive.read(logs_path)
+            assert kept_line.encode() in logs
+            assert target.encode() not in logs
             (stats_path,) = [name for name in names if name.endswith("/stats.json")]
             stats_bytes = archive.read(stats_path)
             for name in names:
@@ -136,12 +179,14 @@ def test_support_bundle_no_user_data(pipeline_name):
                     content = gzip.decompress(content)
                 assert bad_value.encode() not in content, name
         stats = json.loads(stats_bytes)
-        (entry,) = [
+        entries = [
             entry
             for connector in stats["inputs"]
             for entry in connector.get("parse_errors") or []
         ]
-        assert "record" not in entry
-        assert entry["message"] == "Message removed because no_user_data is true."
+        assert len(entries) == 2
+        for entry in entries:
+            assert "record" not in entry
+            assert entry["message"] == "Message removed because no_user_data is true."
     finally:
         pipeline.stop(force=True)

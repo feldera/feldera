@@ -198,6 +198,7 @@ impl HttpOutputEndpointInner {
                             );
                             // Redact before the cut: a cut secret no longer matches.
                             debug!(
+                                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                                 "Invalid JSON: {}",
                                 debug_detail(&secret_redactor().redact(data_str))
                             );

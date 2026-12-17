@@ -82,6 +82,7 @@ where
                      level"
                 );
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "{}",
                     debug_detail(&format!("error {description} (attempt {attempt}): {e}"))
                 );
@@ -225,6 +226,7 @@ pub(crate) async fn commit_actions(
                             }
                         );
                         debug!(
+                            target: feldera_types::constants::USER_DATA_LOG_TARGET,
                             "post-commit hook error at Delta table version {version}: {}",
                             debug_detail(&format!("{e:?}"))
                         );
@@ -236,6 +238,7 @@ pub(crate) async fn commit_actions(
                                  text is in the log at the debug level"
                             );
                             debug!(
+                                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                                 "error reloading the Delta table at version {version}: {}",
                                 debug_detail(&format!("{e:?}"))
                             );

@@ -950,6 +950,7 @@ impl DeltaTableInputReader {
                         "delta_table {endpoint_name}: resuming to ingest the initial snapshot from table version {version} at a saved timestamp (timestamp withheld, see the debug level)"
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "delta_table {endpoint_name}: the saved snapshot timestamp is {}",
                         debug_detail(&snapshot_timestamp.to_string())
                     );
@@ -964,6 +965,7 @@ impl DeltaTableInputReader {
                         "delta_table {endpoint_name}: resuming to ingest the initial snapshot from table version {version} after a saved data file (path withheld, see the debug level)"
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "delta_table {endpoint_name}: the saved data file is {}",
                         debug_detail(&format!("'{last_file}'"))
                     );
@@ -2768,6 +2770,7 @@ impl DeltaTableInputEndpointInner {
                 },
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "delta_table {}: snapshot query: {}",
                 &self.endpoint_name,
                 debug_detail(&snapshot_query),
@@ -2896,6 +2899,7 @@ impl DeltaTableInputEndpointInner {
                 &self.endpoint_name,
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "delta_table {}: {}",
                 &self.endpoint_name,
                 debug_detail(&self.redactor.redact(&e.to_string())),
@@ -3012,6 +3016,7 @@ impl DeltaTableInputEndpointInner {
             ranges.len(),
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "delta_table {}: snapshot query: {}",
             &self.endpoint_name,
             debug_detail(query),
@@ -3142,6 +3147,7 @@ impl DeltaTableInputEndpointInner {
                     &self.endpoint_name
                 );
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "delta_table {}: {}",
                     &self.endpoint_name,
                     debug_detail(&self.redactor.redact(&e.to_string()))
@@ -3218,6 +3224,7 @@ impl DeltaTableInputEndpointInner {
             &self.endpoint_name,
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "delta_table {}: {}",
             &self.endpoint_name,
             debug_detail(&format!(
@@ -3981,6 +3988,7 @@ impl DeltaTableInputEndpointInner {
                                 self.config.display_uri(),
                             );
                             debug!(
+                                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                                 "delta_table {}: {}",
                                 &self.endpoint_name,
                                 debug_detail(&self.redactor.redact(&table_error_text(
@@ -4276,6 +4284,7 @@ impl DeltaTableInputEndpointInner {
                 &self.endpoint_name,
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "delta_table {}: {}",
                 &self.endpoint_name,
                 debug_detail(&format!(
@@ -4568,6 +4577,7 @@ impl DeltaTableInputEndpointInner {
     ) -> Result<usize, AnyError> {
         let descr = format!("{descr} query '{query}'");
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "delta_table {}: {}",
             &self.endpoint_name,
             debug_detail(&format!(
@@ -4601,6 +4611,7 @@ impl DeltaTableInputEndpointInner {
             match df.clone().create_physical_plan().await {
                 Ok(plan) => {
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "delta_table {}: {}",
                         &self.endpoint_name,
                         debug_detail(&format!("physical plan for {descr}:"))
@@ -4609,6 +4620,7 @@ impl DeltaTableInputEndpointInner {
                     // a long list of data files does not.
                     for line in displayable(plan.as_ref()).indent(true).to_string().lines() {
                         debug!(
+                            target: feldera_types::constants::USER_DATA_LOG_TARGET,
                             "delta_table {}: {}",
                             &self.endpoint_name,
                             debug_detail(line)
@@ -4621,6 +4633,7 @@ impl DeltaTableInputEndpointInner {
                         &self.endpoint_name,
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "delta_table {}: {}",
                         &self.endpoint_name,
                         debug_detail(
@@ -4742,6 +4755,7 @@ impl DeltaTableInputEndpointInner {
                         version_suffix(version)
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "delta_table {}: {}",
                         &self.endpoint_name,
                         debug_detail(&message)
@@ -5053,6 +5067,7 @@ impl DeltaTableInputEndpointInner {
             );
             for action in &data_change_actions {
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "delta_table {}: {}",
                     &self.endpoint_name,
                     debug_detail(&format!(
@@ -6431,7 +6446,11 @@ fn log_retry(
     warn!(
         "delta_table {endpoint_name}: {log_description} after {retry_count} attempts; retrying in {backoff_delay:?}. The error text is in the log at the debug level"
     );
-    debug!("delta_table {endpoint_name}: {}", debug_detail(message));
+    debug!(
+        target: feldera_types::constants::USER_DATA_LOG_TARGET,
+        "delta_table {endpoint_name}: {}",
+        debug_detail(message)
+    );
 }
 
 #[cfg(test)]
