@@ -204,5 +204,6 @@ statistics, with the last error. It shows as healthy again when Redis answers
 again.
 
 When the retries are used up, or the error is one that a retry cannot fix,
-such as a wrong password, the connector reports an error and the batch is
-lost. The connector is not fault tolerant.
+such as a wrong password or a TLS certificate that is not trusted, the
+connector reports an error and the batch is lost. At startup, such an error
+stops the pipeline at once. The connector is not fault tolerant.
