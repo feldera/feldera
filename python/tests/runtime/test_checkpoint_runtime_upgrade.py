@@ -28,15 +28,16 @@ The test runs in two phases:
 
 Caching:
 
-* The Delta source is generated once per ``DELTA_SOURCE_CACHE_KEY`` and
-  reused across runs. Locally that means a fixed ``/tmp`` directory; in
-  CI it means a fixed prefix in the test MinIO bucket. Bump the key
-  whenever the schema or generator changes.
-* The synced checkpoint is reused across runs as well, keyed by
-  ``CHECKPOINT_CACHE_KEY``. When ``checkpoints.feldera`` already exists
-  under that prefix, phase 1 is skipped and only phase 2 runs (it
-  compares the restored view hashes against ``EXPECTED_VIEW_HASHES``).
-  Bump the key when the SQL changes.
+* Phase 1 output (the Delta source and the synced checkpoint) is a
+  "build" that later runs reuse: they skip phase 1 and only run phase 2,
+  which compares the restored view hashes against
+  ``EXPECTED_VIEW_HASHES``. A build has its own directories, one for the
+  Delta source and one for the checkpoint, and is never changed. A
+  pointer file, written last, names the current build; see
+  ``_cached_build``.
+* A build is used for at most ``FIXTURE_MAX_AGE_S`` (5 days), because the
+  CI bucket deletes objects 7 days after creation.
+* Bump ``CACHE_KEY`` when the SQL, the schema or the generator changes.
 
 Requirements:
 
@@ -69,21 +70,20 @@ from feldera.testutils import (
 from tests import TEST_CLIENT, enterprise_only
 from tests.platform.helper import gen_pipeline_name, wait_until_compiled
 from tests.platform.test_checkpoint_sync import checkpoint_sync_bucket, storage_cfg
-from tests.utils import DeltaTestLocation, wait_for_condition
+from tests.utils import (
+    DeltaTestLocation,
+    read_build_pointer,
+    wait_for_condition,
+    write_build_pointer,
+)
 
 # Number of rows in the Delta source table.
 TABLE_ROWS = 1000
 
-# Stable cache keys. The pipeline name itself rotates per CI run via
-# ``gen_pipeline_name``, but the Delta source and the synced checkpoint
-# both live at fixed paths so they persist across runs:
-#
-# * The Delta source is regenerated only when its row count drifts.
-# * The synced checkpoint lets phase 1 be skipped on cache hits; an
-#   older legacy-version checkpoint is expected to remain compatible
-#   with newer current-version pipelines.
-DELTA_SOURCE_CACHE_KEY = "checkpoint_runtime_upgrade_delta_v1"
-CHECKPOINT_CACHE_KEY = "checkpoint_runtime_upgrade_checkpoint_v2"
+# Directory name of the cached phase 1 builds. A build made by an older
+# legacy runtime must stay readable by newer runtimes, so it is reused until
+# it is FIXTURE_MAX_AGE_S old.
+CACHE_KEY = "checkpoint_runtime_upgrade_v3"
 
 # Per-view hashes after ingesting the cached Delta source, as the current
 # runtime computes them. Phase 2 compares against these fixed values rather
@@ -255,26 +255,18 @@ def _row(idx: int) -> dict:
     }
 
 
-def _ensure_delta_source(source: DeltaTestLocation) -> None:
-    """Generate the Delta source if the cache is missing or wrong-sized.
+def _delta_source(build: str) -> DeltaTestLocation:
+    """Location of the Delta source of ``build``."""
 
-    Needs no build lock: one atomic Delta commit of deterministic content, so a
-    racing writer rewrites the same rows rather than mixing two builds.
-    """
-
-    cached = source.row_count(missing_ok=True)
-    if cached == TABLE_ROWS:
-        print(
-            f"reusing cached Delta source ({TABLE_ROWS} rows) at {source.uri}",
-            file=sys.stderr,
-        )
-        return
-
-    print(
-        f"populating Delta source at {source.uri} "
-        f"(cached={cached}, expected={TABLE_ROWS})",
-        file=sys.stderr,
+    return DeltaTestLocation.create(
+        CACHE_KEY, mode="snapshot", stable_subpath=f"{CACHE_KEY}/{build}"
     )
+
+
+def _write_delta_source(source: DeltaTestLocation) -> None:
+    """Write the ``TABLE_ROWS`` deterministic rows to a new Delta table."""
+
+    print(f"populating Delta source at {source.uri}", file=sys.stderr)
 
     import pyarrow as pa
     from deltalake import write_deltalake
@@ -298,7 +290,7 @@ def _cache_fs():
 
 
 def _remote_checkpoint_exists(cache_name: str) -> bool:
-    """Return True when a complete checkpoint is cached in the bucket.
+    """Return True when a complete checkpoint is synced under ``cache_name``.
 
     The bucket layout matches what ``storage_cfg`` produces:
     ``{checkpoint_sync_bucket(cache_name)}/checkpoints.feldera``.
@@ -316,30 +308,22 @@ def _remote_checkpoint_exists(cache_name: str) -> bool:
     return info.type == pafs.FileType.File
 
 
-def _clear_stale_checkpoint_cache(cache_name: str) -> None:
-    """Remove cache leftovers of a run that died mid-sync.
+def _cached_build() -> str | None:
+    """Return the build phase 2 can reuse, or None when phase 1 must run.
 
-    An interrupted phase 1 leaves ``owner.json`` (pinned to a pipeline
-    that no longer exists) without ``checkpoints.feldera``; the sync
-    push then refuses ownership for every later pipeline. Wiping the
-    prefix lets the next phase 1 claim it fresh.
+    A pointer younger than ``FIXTURE_MAX_AGE_S`` names a build the bucket
+    has not yet deleted. The two extra probes catch a build removed by
+    hand, and a local run whose ``/tmp`` copy of the Delta source is gone.
     """
 
-    s3 = _cache_fs()
-    prefix = checkpoint_sync_bucket(cache_name)
-    try:
-        s3.delete_dir_contents(prefix, missing_dir_ok=True)
-        print(
-            f"cleared stale checkpoint cache under '{prefix}'",
-            file=sys.stderr,
-        )
-    except Exception as e:
-        # Best effort: a failed wipe surfaces later as the ownership
-        # error this cleanup exists to prevent.
-        print(
-            f"could not clear stale checkpoint cache '{prefix}': {e}",
-            file=sys.stderr,
-        )
+    build = read_build_pointer(_cache_fs(), checkpoint_sync_bucket(CACHE_KEY))
+    if build is None:
+        return None
+    if _delta_source(build).row_count(missing_ok=True) != TABLE_ROWS:
+        return None
+    if not _remote_checkpoint_exists(f"{CACHE_KEY}/{build}"):
+        return None
+    return build
 
 
 def _connector_json_for(source: DeltaTestLocation) -> str:
@@ -513,16 +497,20 @@ CREATE MATERIALIZED VIEW closure AS
 def test_runtime_upgrade_round_trip(pipeline_name: str) -> None:
     """Round-trip a checkpoint across a runtime upgrade.
 
-    Phase 1 is skipped when a synced checkpoint already exists at
-    ``CHECKPOINT_CACHE_KEY``; checkpoints synced under any older legacy
-    runtime are expected to remain readable by the current runtime. To
-    rebuild from scratch, bump ``CHECKPOINT_CACHE_KEY``.
+    Phase 1 is skipped when ``_cached_build`` finds a build to reuse;
+    checkpoints synced under any older legacy runtime are expected to
+    remain readable by the current runtime. To rebuild from scratch, bump
+    ``CACHE_KEY``.
     """
 
-    source = DeltaTestLocation.create(
-        DELTA_SOURCE_CACHE_KEY, mode="snapshot", stable_subpath="delta_source"
-    )
-    _ensure_delta_source(source)
+    build = _cached_build()
+    reuse = build is not None
+    if build is None:
+        # A new directory: no other run reads it, and no owner.json of an
+        # interrupted sync blocks this pipeline's push.
+        build = _uuid.uuid4().hex
+    source = _delta_source(build)
+    cache_name = f"{CACHE_KEY}/{build}"
 
     sql = _build_sql(_connector_json_for(source))
     legacy_version = _legacy_runtime_version()
@@ -533,21 +521,13 @@ def test_runtime_upgrade_round_trip(pipeline_name: str) -> None:
     # ignoring it via ``other_options`` in ``DevTweaks``.
     dev_tweaks = {"adaptive_joins": True}
 
-    # The MinIO bucket subpath stays stable across runs so a previously
-    # synced checkpoint can be reused. The test pipeline name itself
-    # rotates per CI run via ``gen_pipeline_name`` to avoid concurrent
-    # collisions on pipeline definitions.
-    cache_name = CHECKPOINT_CACHE_KEY
-
-    if _remote_checkpoint_exists(cache_name):
+    if reuse:
         print(
-            f"phase 1: skipped (checkpoint already cached under '{cache_name}')",
+            f"phase 1: skipped (reusing build cached under '{cache_name}')",
             file=sys.stderr,
         )
     else:
-        # A cancelled earlier run may have left a partial sync whose
-        # owner.json blocks this pipeline's push.
-        _clear_stale_checkpoint_cache(cache_name)
+        _write_delta_source(source)
         # Phase 1: legacy runtime, ingest, checkpoint, sync to S3.
         # ``PipelineBuilder.__init__`` lets ``FELDERA_RUNTIME_VERSION``
         # win over the constructor argument, but for phase 1 we always
@@ -585,7 +565,7 @@ def test_runtime_upgrade_round_trip(pipeline_name: str) -> None:
             legacy_pipeline.checkpoint(wait=True)
             synced_uuid = legacy_pipeline.sync_checkpoint(wait=True)
             print(
-                f"phase 1: synced checkpoint {synced_uuid} to MinIO",
+                f"phase 1: synced checkpoint {synced_uuid} to the object store",
                 file=sys.stderr,
             )
         finally:
@@ -594,6 +574,9 @@ def test_runtime_upgrade_round_trip(pipeline_name: str) -> None:
         # Drop local pipeline storage so the only place to recover the
         # state from is the synced S3 checkpoint.
         legacy_pipeline.clear_storage()
+
+        # Last, so that the pointer only ever names a complete build.
+        write_build_pointer(_cache_fs(), checkpoint_sync_bucket(CACHE_KEY), build)
 
     # Phase 2: current runtime, restore from the synced checkpoint.
     current_pipeline = PipelineBuilder(

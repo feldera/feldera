@@ -47,6 +47,36 @@ LOCAL_FIXTURE_ROOT = pathlib.Path("/tmp/feldera_fixtures")
 # The CI bucket deletes objects 7 days after creation; rebuild fixtures well before.
 FIXTURE_MAX_AGE_S = 5 * 24 * 3600
 DELTA_SPARK_SPEC = "delta-spark>=4.2,<5"
+# File under a cache root that names its current build; written last.
+BUILD_POINTER = "CURRENT"
+
+
+def read_build_pointer(fs, root: str) -> str | None:
+    """Name of the build ``<root>/BUILD_POINTER`` names, or None when the
+    pointer is missing, damaged, or older than ``FIXTURE_MAX_AGE_S``.
+
+    :param fs: pyarrow filesystem holding ``root``.
+    """
+    try:
+        with fs.open_input_file(f"{root}/{BUILD_POINTER}") as handle:
+            pointer = json.loads(handle.readall())
+        build = pointer["build"]
+        age_s = time.time() - pointer["created_s"]
+    except FileNotFoundError:
+        return None
+    except (json.JSONDecodeError, KeyError, TypeError):
+        # E.g. an old pointer format: rebuild instead of failing every test.
+        logging.warning("damaged fixture pointer at %s; rebuilding", root)
+        return None
+    return build if age_s <= FIXTURE_MAX_AGE_S else None
+
+
+def write_build_pointer(fs, root: str, build: str) -> None:
+    """Point readers of ``root`` at ``build``. Call only once the build is
+    complete: a reader trusts every build the pointer names."""
+    pointer = {"build": build, "created_s": time.time()}
+    with fs.open_output_stream(f"{root}/{BUILD_POINTER}") as out:
+        out.write(json.dumps(pointer).encode())
 
 
 def fixture_suite_dir() -> str:
@@ -284,8 +314,6 @@ class DeltaTestLocation:
     # Local fixtures only. Written last by ``_place_tree``: a builder killed
     # mid-copy leaves a tree that already satisfies ``delta_log_exists``.
     READY_MARKER = "_fixture_ready"
-    # Remote fixtures only. Names the current build; written last by ``_place_build``.
-    BUILD_POINTER = "CURRENT"
 
     @classmethod
     def create(
@@ -605,21 +633,7 @@ class DeltaTestLocation:
     def _current_build(self) -> str | None:
         """Name of the remote build ``BUILD_POINTER`` names, or None when the
         pointer is missing, damaged, or older than ``FIXTURE_MAX_AGE_S``."""
-        try:
-            with self._filesystem().open_input_file(
-                f"{self.root_path}/{self.BUILD_POINTER}"
-            ) as handle:
-                pointer = json.loads(handle.readall())
-            created_s, build = pointer["created_s"], pointer["build"]
-        except FileNotFoundError:
-            return None
-        except (json.JSONDecodeError, KeyError, TypeError):
-            # E.g. an old pointer format: rebuild instead of failing every test.
-            logging.warning("damaged fixture pointer at %s; rebuilding", self.root_path)
-            return None
-        if time.time() - created_s > FIXTURE_MAX_AGE_S:
-            return None
-        return build
+        return read_build_pointer(self._filesystem(), self.root_path)
 
     def _place_build(self, staging: pathlib.Path) -> str:
         """Upload ``staging`` as a new remote build and point readers at it.
@@ -635,9 +649,7 @@ class DeltaTestLocation:
                 rel = path.relative_to(staging).as_posix()
                 with fs.open_output_stream(f"{self.root_path}/{build}/{rel}") as out:
                     out.write(path.read_bytes())
-        pointer = {"build": build, "created_s": time.time()}
-        with fs.open_output_stream(f"{self.root_path}/{self.BUILD_POINTER}") as out:
-            out.write(json.dumps(pointer).encode())
+        write_build_pointer(fs, self.root_path, build)
         return build
 
     def fetch_tree(self, dest: pathlib.Path) -> pathlib.Path:
