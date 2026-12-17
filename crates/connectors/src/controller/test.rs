@@ -19537,6 +19537,57 @@ pub fn a_pipeline_refuses_an_input_connector_in_a_process(engine: &dyn PipelineT
     );
 }
 
+/// An input connector in a process of its own that the coordinator distributes is refused,
+/// whether or not it sets `distributed`, whatever the engine.
+#[engine_test]
+pub fn a_distributed_input_connector_in_a_process_is_refused(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "inputs": {}})).unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let controller = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    let activation = super::distribution::ActivationInput {
+        distribution: feldera_types::coordination::InputDistribution { home: 0 },
+        choice: None,
+        synchronized: false,
+    };
+    let refusal = |reason: &str| {
+        format!(
+            "invalid controller configuration: invalid transport configuration for \
+             endpoint 'orders': {reason}"
+        )
+    };
+    let cases = [
+        (
+            json!({}),
+            refusal(
+                "the coordinator distributed a connector that does not set the 'distributed' \
+                 property",
+            ),
+        ),
+        (
+            json!({"distributed": true}),
+            refusal("an input connector that sets 'process' cannot set 'distributed'"),
+        ),
+    ];
+    for (extra, expected) in cases {
+        let endpoint_config: InputEndpointConfig =
+            serde_json::from_value(process_input_config(extra)).unwrap();
+        let error = controller
+            .inner
+            .connect_input("orders", &endpoint_config, None, Some(&activation))
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+    controller.stop().unwrap();
+}
+
 /// The configuration of an output connector of the view `test_output1` that runs in a
 /// process of its own, with the extra fields in `extra`. Its topic is a secret that no
 /// directory holds, so a pipeline that resolved the connector's secrets would fail on it.
@@ -19562,28 +19613,31 @@ fn process_output_config(extra: serde_json::Value) -> serde_json::Value {
 #[engine_test(requires(RefusesProcessOutput))]
 pub fn a_pipeline_refuses_an_output_connector_in_a_process(engine: &dyn PipelineTestEngine) {
     init_test_logger();
-    let config: PipelineConfig = serde_json::from_value(json!({
-        "name": "test",
-        "workers": 1,
-        "outputs": {"orders": process_output_config(json!({}))},
-    }))
-    .unwrap();
-    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
-    let Err(error) = Controller::with_test_config(
-        factory,
-        &engine.open_storage(),
-        &config,
-        Box::new(|e, _| panic!("error: {e}")),
-    ) else {
-        panic!("the pipeline started with an output connector in a process");
-    };
-    assert_eq!(
-        error.to_string(),
-        "invalid controller configuration: invalid transport configuration for endpoint \
-         'orders': 'process' is set, but this \
-         pipeline runs no output connector in a process of its own; remove 'process' from the \
-         connector's configuration to run the connector in the pipeline"
-    );
+    // With an address, and with none: an empty `process` is valid, so it reaches the refusal.
+    for process in [json!({}), json!({"process": {}})] {
+        let config: PipelineConfig = serde_json::from_value(json!({
+            "name": "test",
+            "workers": 1,
+            "outputs": {"orders": process_output_config(process)},
+        }))
+        .unwrap();
+        let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+        let Err(error) = Controller::with_test_config(
+            factory,
+            &engine.open_storage(),
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        ) else {
+            panic!("the pipeline started with an output connector in a process");
+        };
+        assert_eq!(
+            error.to_string(),
+            "invalid controller configuration: invalid transport configuration for endpoint \
+             'orders': 'process' is set, but this \
+             pipeline runs no output connector in a process of its own; remove 'process' from \
+             the connector's configuration to run the connector in the pipeline"
+        );
+    }
 }
 
 /// An output connector that runs in a process of its own cannot set what the pipeline does
@@ -19685,6 +19739,12 @@ pub fn output_callbacks_count_and_read_what_an_endpoint_transmitted(
         })
     );
     assert_eq!(callbacks(endpoint_id + 1000).total_transmitted(), None);
+
+    // Output that an engine reports for an endpoint that the controller has removed is
+    // dropped: it neither panics nor counts toward another endpoint.
+    controller.disconnect_output(&endpoint_id);
+    callbacks(endpoint_id).transmitted(30, 3);
+    assert_eq!(callbacks(endpoint_id).total_transmitted(), None);
     controller.stop().unwrap();
 }
 
