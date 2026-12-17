@@ -108,3 +108,4 @@ class CallbackRunner(Thread):
 
         except BaseException as e:
             self.exception_callback(e)
+            self.event.set()
