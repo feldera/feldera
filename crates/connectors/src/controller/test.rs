@@ -5791,7 +5791,7 @@ pub fn adhoc_insert_before_stop_replays(engine: &dyn PipelineTestEngine) {
     *controller.inner.collect_input_hook.lock().unwrap() = Some(Box::new({
         let held = held.clone();
         move |inner, names| {
-            if !names.iter().any(|name| name.starts_with("adhoc-ingress-")) {
+            if !takes_adhoc_rows(inner, names) {
                 return false;
             }
             let stopped = wait(
@@ -5812,12 +5812,40 @@ pub fn adhoc_insert_before_stop_replays(engine: &dyn PipelineTestEngine) {
         "the stop did not come before the step collected the INSERT's input"
     );
 
-    // Restart from the journal.
+    let controller = restart_from_journal(engine, &config);
+    let _ = wait(|| count_rows(&controller, "test_input1") >= 1, 10_000);
+    assert_eq!(
+        count_rows(&controller, "test_input1"),
+        1,
+        "the restart lost the INSERT's row"
+    );
+    controller.stop().unwrap();
+}
+
+/// True if the step that polled the endpoints named `names` takes the rows of
+/// an ad hoc INSERT.  The INSERT's endpoint exists before the INSERT queues its
+/// rows, so a step can poll it and take nothing.
+fn takes_adhoc_rows(inner: &ControllerInner, names: &[&str]) -> bool {
+    names.iter().any(|name| name.starts_with("adhoc-ingress-"))
+        && inner.status.input_status().values().any(|status| {
+            status.endpoint_name.starts_with("adhoc-ingress-")
+                && status
+                    .progress
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|results| results.amt.records > 0)
+        })
+}
+
+/// Restarts the pipeline with `config` from its journal, and waits until the
+/// replay is complete.  Panics if the restart or the replay fails.
+fn restart_from_journal(engine: &dyn PipelineTestEngine, config: &PipelineConfig) -> Controller {
     let errors = Arc::new(Mutex::new(Vec::new()));
     let controller = engine
         .controller(
             &identity(&[None]),
-            &config,
+            config,
             Box::new({
                 let errors = errors.clone();
                 move |e, _| errors.lock().unwrap().push(e.to_string())
@@ -5832,13 +5860,254 @@ pub fn adhoc_insert_before_stop_replays(engine: &dyn PipelineTestEngine) {
     let errors = errors.lock().unwrap().clone();
     assert!(errors.is_empty(), "replay failed: {errors:?}");
     replayed.expect("replay never finished");
-    let _ = wait(|| count_rows(&controller, "test_input1") >= 1, 10_000);
+    controller
+}
+
+/// Adds a `file_input` endpoint named `name` that follows the file `file_name`
+/// in `tempdir` and feeds `test_input1`, creating the file if necessary.
+/// Returns the endpoint's ID and the file's path.
+fn add_file_input(
+    controller: &Controller,
+    tempdir: &TempDir,
+    name: &str,
+    file_name: &str,
+) -> (EndpointId, PathBuf) {
+    let path = tempdir.path().join(file_name);
+    File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let endpoint_config: InputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_input1",
+        "transport": {"name": "file_input", "config": {"path": path, "follow": true}},
+        "format": {"name": "csv"}
+    }))
+    .unwrap();
+    let endpoint = input_transport_config_to_endpoint(
+        &endpoint_config.connector_config.transport,
+        name,
+        tempdir.path(),
+        None,
+        &Arc::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let id = controller
+        .add_input_endpoint(name, endpoint_config, endpoint, None)
+        .unwrap();
+    (id, path)
+}
+
+/// An input reader that can hold back the `Queue` commands that the
+/// controller sends to the reader that it wraps, and every command after one,
+/// so that the reader answers a step only when the test says so.
+struct HeldQueueReader {
+    inner: Arc<dyn InputReader>,
+    /// Hold back `Queue` commands.
+    holding: AtomicBool,
+    /// The commands held back, in order.
+    held: Mutex<Vec<InputReaderCommand>>,
+}
+
+impl HeldQueueReader {
+    /// Wraps the reader of input endpoint `endpoint_id`, at first without
+    /// holding anything back.
+    fn wrap(controller: &Controller, endpoint_id: EndpointId) -> Arc<Self> {
+        let mut statuses = controller.status().inputs.write();
+        let status = statuses.get_mut(&endpoint_id).unwrap();
+        let reader = Arc::new(Self {
+            inner: status.reader.clone().unwrap(),
+            holding: AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
+        });
+        status.reader = Some(reader.clone());
+        reader
+    }
+
+    /// Sends the commands held back to the wrapped reader, in order.
+    fn forward_held(&self) {
+        let mut held = self.held.lock().unwrap();
+        for command in held.drain(..) {
+            self.inner.request(command);
+        }
+    }
+}
+
+impl InputReader for HeldQueueReader {
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+
+    fn request(&self, command: InputReaderCommand) {
+        let mut held = self.held.lock().unwrap();
+        let queue = matches!(command, InputReaderCommand::Queue { .. });
+        if (queue && self.holding.load(Ordering::Acquire)) || !held.is_empty() {
+            held.push(command);
+        } else {
+            self.inner.request(command);
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+}
+
+/// An ad hoc INSERT whose step also waits for a slower input endpoint must
+/// still have its input journaled if a stop comes first, and so must the
+/// input that the slower endpoint reports after the stop.
+///
+/// The step collects the INSERT's reply and waits for the slower endpoint.  A
+/// stop that ended the step there would leave the INSERT's rows out of the
+/// journal.  The slower endpoint hands its records to the circuit before it
+/// reports them, so the step must also wait for that report and journal it.
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn adhoc_insert_with_slow_input_before_stop_replays(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let tempdir = TempDir::new().unwrap();
+    let controller = start_exactly_once_controller(engine, &tempdir);
+    let config = controller.inner.status.pipeline_config.clone();
+    let (slow_id, slow_path) = add_file_input(&controller, &tempdir, "slow", "slow.csv");
+    let slow = HeldQueueReader::wrap(&controller, slow_id);
+
+    // Let `slow` answer every step but the one that takes the INSERT's rows.
+    let insert_step = Arc::new(AtomicBool::new(false));
+    *controller.inner.collect_input_hook.lock().unwrap() = Some(Box::new({
+        let slow = slow.clone();
+        let insert_step = insert_step.clone();
+        move |inner, names| {
+            if takes_adhoc_rows(inner, names) {
+                insert_step.store(true, Ordering::Release);
+                true
+            } else {
+                slow.forward_held();
+                false
+            }
+        }
+    }));
+    slow.holding.store(true, Ordering::Release);
+
+    // Record the endpoints that the last journaled step logs.
+    let journaled = Arc::new(Mutex::new(Vec::new()));
+    *controller.inner.journal_step_hook.lock().unwrap() = Some(Box::new({
+        let journaled = journaled.clone();
+        move |_inner, names| {
+            *journaled.lock().unwrap() = names.iter().map(|name| name.to_string()).collect();
+            false
+        }
+    }));
+
+    insert_row(&controller, 1).unwrap();
+    wait(|| insert_step.load(Ordering::Acquire), 10_000).expect("no step took the INSERT's rows");
+
+    // Give `slow` a record to report, and wait until the step has collected
+    // the INSERT's reply, so that it waits for `slow` alone.
+    writeln!(
+        File::options().append(true).open(&slow_path).unwrap(),
+        "2,true,,slow"
+    )
+    .unwrap();
+    wait(
+        || {
+            let statuses = controller.status().input_status();
+            statuses[&slow_id]
+                .metrics
+                .buffered_records
+                .load(Ordering::Acquire)
+                > 0
+                && statuses.values().all(|status| {
+                    !status.endpoint_name.starts_with("adhoc-ingress-")
+                        || status.progress.lock().unwrap().is_none()
+                })
+        },
+        10_000,
+    )
+    .expect("the step did not collect the INSERT's input");
+
+    // `slow` answers only after the stop removed it.
+    controller.initiate_stop();
+    slow.forward_held();
+    controller.stop().unwrap();
+    let journaled = journaled.lock().unwrap().clone();
+    assert!(
+        journaled
+            .iter()
+            .any(|name| name.starts_with("adhoc-ingress-"))
+            && journaled.iter().any(|name| name == "slow"),
+        "the last step journaled only {journaled:?}"
+    );
+
+    let controller = restart_from_journal(engine, &config);
+    let _ = wait(|| count_rows(&controller, "test_input1") >= 2, 10_000);
     assert_eq!(
         count_rows(&controller, "test_input1"),
-        1,
-        "the restart lost the INSERT's row"
+        2,
+        "the restart lost rows"
     );
     controller.stop().unwrap();
+}
+
+/// A stop must not keep a step from journaling the removal of an input
+/// endpoint whose name a new endpoint took.
+///
+/// The circuit thread removes a disconnected endpoint between steps, and the
+/// next step journals the removal.  If that step also logs the input of a new
+/// endpoint with the same name, and a stop comes first, the journal must still
+/// record the removal, or replay finds the name taken when it adds the new
+/// endpoint.
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn reused_input_name_before_stop_replays(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let tempdir = TempDir::new().unwrap();
+    let controller = start_exactly_once_controller(engine, &tempdir);
+    let config = controller.inner.status.pipeline_config.clone();
+
+    // Journal an endpoint named `source`, then remove it.
+    let (old_id, _) = add_file_input(&controller, &tempdir, "source", "old.csv");
+    let steps = controller.status().global_metrics.total_completed_steps();
+    controller.request_step();
+    wait(
+        || controller.status().global_metrics.total_completed_steps() > steps,
+        10_000,
+    )
+    .expect("no step journaled the first endpoint");
+    controller.disconnect_input(&old_id);
+    wait(
+        || controller.input_endpoint_id_by_name("source").is_err(),
+        10_000,
+    )
+    .expect("the first endpoint was never removed");
+
+    // Hold the step that polls the new `source` until the stop has removed the
+    // endpoints.
+    let held = Arc::new(AtomicBool::new(false));
+    *controller.inner.collect_input_hook.lock().unwrap() = Some(Box::new({
+        let held = held.clone();
+        move |inner, names| {
+            if !names.contains(&"source") {
+                return false;
+            }
+            held.store(true, Ordering::Release);
+            wait(
+                || {
+                    inner.state() == super::PipelineState::Terminated
+                        && inner.status.input_status().is_empty()
+                },
+                10_000,
+            )
+            .expect("the stop never came");
+            true
+        }
+    }));
+    add_file_input(&controller, &tempdir, "source", "new.csv");
+    controller.request_step();
+    wait(|| held.load(Ordering::Acquire), 10_000).expect("no step polled the new endpoint");
+    controller.stop().unwrap();
+
+    restart_from_journal(engine, &config).stop().unwrap();
 }
 
 /// An input endpoint disconnected after a step collected its input, but before

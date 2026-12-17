@@ -654,8 +654,8 @@ pub struct ControllerStatus {
     /// an endpoint that keeps to the `InputReader` contract never reports
     /// after its removal. Only `stop`, which removes every endpoint during a
     /// step, or a reader that breaks the contract, reports to an endpoint that
-    /// is gone. (Input that an endpoint reported before `stop` removed it goes
-    /// to [`Self::stopped_input`] instead.) The records are in the circuit
+    /// is gone. (An endpoint that `stop` removed keeps its status entry in
+    /// [`Self::stopped_inputs`] instead.) The records are in the circuit
     /// either way, so their size is stashed here instead and credited by the
     /// next step. Otherwise
     /// `total_processed_records` would stay permanently below
@@ -663,14 +663,17 @@ pub struct ControllerStatus {
     /// with an ad hoc write would wait forever.
     orphaned_input: Mutex<BufferSize>,
 
-    /// Input that endpoints handed to the circuit before `stop` removed them,
-    /// and that the circuit thread had not yet collected, with the name of
-    /// each endpoint.
+    /// The input endpoints that `stop` removed, as they were at the stop.
     ///
-    /// The step in progress takes it as if the endpoints were still there, so
-    /// that it journals the input.  Otherwise a restart from the journal would
-    /// lose input, such as the rows of an ad hoc INSERT that already returned.
-    stopped_input: Mutex<HashMap<EndpointId, (String, StepResults)>>,
+    /// The step in progress collects their input from here as if they were
+    /// still in [`Self::inputs`], including input that they report after the
+    /// stop, so that it journals all the input that it processes.  Otherwise a
+    /// restart from the journal would lose input, such as the rows of an ad
+    /// hoc INSERT that already returned.  The step also journals the endpoint
+    /// changes against this list.
+    ///
+    /// The circuit thread clears it when it finishes, which drops the readers.
+    stopped_inputs: InputsStatus,
 
     /// Notified when an input endpoint finishes (see
     /// [InputEndpointStatus::finished]), so that the labels that
@@ -721,7 +724,7 @@ impl ControllerStatus {
             inputs: RwLock::new(BTreeMap::new()),
             outputs: RwLock::new(BTreeMap::new()),
             orphaned_input: Mutex::new(BufferSize::empty()),
-            stopped_input: Mutex::new(HashMap::new()),
+            stopped_inputs: RwLock::new(BTreeMap::new()),
             input_completion_notify: Arc::new(Notify::new()),
         }
     }
@@ -995,30 +998,40 @@ impl ControllerStatus {
         *self.orphaned_input.lock().unwrap() += amt;
     }
 
-    /// Removes every input endpoint, keeping the input that they reported and
-    /// that the circuit thread has not collected in [`Self::stopped_input`].
+    /// Calls `terminate`, then moves every input endpoint to
+    /// [`Self::stopped_inputs`], all with [`Self::inputs`] write-locked.
     /// Returns the readers of the endpoints, for the caller to disconnect.
-    pub(super) fn remove_all_inputs(&self) -> Vec<Arc<dyn InputReader>> {
-        let inputs = std::mem::take(&mut *self.inputs.write());
-        let mut stopped_input = self.stopped_input.lock().unwrap();
-        inputs
-            .into_iter()
-            .filter_map(|(endpoint_id, status)| {
-                if let Some(results) = status.progress.lock().unwrap().take() {
-                    stopped_input.insert(endpoint_id, (status.endpoint_name.clone(), results));
-                }
-                status.reader
-            })
-            .collect()
+    ///
+    /// A thread that holds [`Self::input_status`] and sees the pipeline
+    /// terminated therefore finds every endpoint, and the input that it
+    /// reported, in [`Self::stopped_input_status`].
+    pub(super) fn remove_all_inputs(&self, terminate: impl FnOnce()) -> Vec<Arc<dyn InputReader>> {
+        let mut inputs = self.inputs.write();
+        terminate();
+        let removed = std::mem::take(&mut *inputs);
+        let readers = removed
+            .values()
+            .filter_map(|status| status.reader.clone())
+            .collect();
+        self.stopped_inputs.write().extend(removed);
+        readers
     }
 
-    /// Takes the input that endpoint `endpoint_id` reported before `stop`
-    /// removed it; see [`Self::stopped_input`].
-    pub(super) fn take_stopped_input(
+    /// The input endpoints that `stop` removed; see [`Self::stopped_inputs`].
+    ///
+    /// To hold this and [`Self::input_status`] together, take
+    /// [`Self::input_status`] first.
+    pub(super) fn stopped_input_status(
         &self,
-        endpoint_id: &EndpointId,
-    ) -> Option<(String, StepResults)> {
-        self.stopped_input.lock().unwrap().remove(endpoint_id)
+    ) -> RwLockReadGuard<'_, BTreeMap<EndpointId, InputEndpointStatus>> {
+        self.stopped_inputs.read_recursive()
+    }
+
+    /// Drops the endpoints that `stop` removed, and with them the references
+    /// that their readers hold to the controller.
+    pub(super) fn clear_stopped_inputs(&self) {
+        let stopped = std::mem::take(&mut *self.stopped_inputs.write());
+        drop(stopped);
     }
 
     /// Takes the input stashed by [`Self::orphan_input`], for the caller to
@@ -1568,6 +1581,7 @@ impl ControllerStatus {
 
         let mut finished = false;
 
+        let stopped = self.stopped_input_status();
         if let Some(endpoint_stats) = inputs.get(&endpoint_id) {
             endpoint_stats.extended(
                 step_results,
@@ -1581,6 +1595,17 @@ impl ControllerStatus {
                 // Collect this input, so that the endpoint can be removed.
                 self.request_step(circuit_thread_unparker);
             }
+        } else if let Some(endpoint_stats) = stopped.get(&endpoint_id) {
+            // `stop` removed the endpoint.  If the step in progress waits for
+            // this input, it collects it from here, so that it journals it.
+            endpoint_stats.extended(
+                step_results,
+                watermarks,
+                self.num_total_circuit_input_records(),
+                self.global_metrics.total_initiated_steps(),
+                self.global_metrics.total_completed_steps(),
+            );
+            circuit_thread_unparker.unpark();
         } else {
             // The endpoint was removed before it reported this input. Outside
             // `stop`, that means its reader broke the `InputReader` contract.
@@ -1593,6 +1618,7 @@ impl ControllerStatus {
             self.orphan_input(amt, circuit_thread_unparker);
         }
 
+        drop(stopped);
         drop(inputs);
 
         // Check if we can start any paused endpoints waiting for this endpoint to finish.

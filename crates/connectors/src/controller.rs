@@ -257,6 +257,12 @@ static COMMIT_DISPLAY_INTERVAL: Duration = Duration::from_secs(10);
 /// commands again. An engine may ignore the bound.
 const STEP_MAX_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a step that `stop` interrupts waits for the input that its endpoints
+/// still owe it.  An endpoint answers a `Queue` before it acts on the
+/// `Disconnect` that `stop` sends, so this limit applies only to an endpoint
+/// that breaks that contract.
+const STOP_INPUT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Creates a [Controller].
 pub struct ControllerBuilder {
     pub config: PipelineConfig,
@@ -1809,6 +1815,8 @@ impl Controller {
                 let _ = completion.await;
             }
         });
+        // In case the circuit thread did not get to clear them.
+        self.inner.status.clear_stopped_inputs();
         circuit_result
     }
 
@@ -4360,6 +4368,8 @@ impl CircuitThread {
     fn finish(mut self) -> Result<(), ControllerError> {
         self.controller.set_terminated();
         self.flush_commands_and_requests();
+        // No step runs from now on, so the stopped endpoints can go.
+        self.controller.status.clear_stopped_inputs();
         self.circuit.kill()
     }
 
@@ -5601,22 +5611,30 @@ impl CircuitThread {
         let mut total_consumed = BufferSize::empty();
 
         let mut long_op_warning = LongOperationWarning::new(Duration::from_secs(10));
+        let mut stop_deadline = None;
         loop {
             // Process input and check for failed input adapters.
             let statuses = self.controller.status.input_status();
+            let stopped = self.controller.status.stopped_input_status();
             let mut failed = Vec::new();
             let mut failed_replay = None;
             waiting.retain(|&endpoint_id, _| {
                 let Some(status) = statuses.get(&endpoint_id) else {
                     // Only `stop` removes an endpoint while a step runs.  It
-                    // keeps the input that the endpoint already reported.
-                    if let Some((endpoint_name, results)) =
-                        self.controller.status.take_stopped_input(&endpoint_id)
-                    {
+                    // keeps the endpoint, which still answers our `Queue`
+                    // before its `Disconnect`, so collect the input as usual.
+                    let Some(status) = stopped.get(&endpoint_id) else {
+                        return false;
+                    };
+                    if let Some(results) = status.progress.lock().unwrap().take() {
                         total_consumed += results.amt;
-                        step_metadata.insert(endpoint_id, (endpoint_name, results));
+                        step_metadata.insert(endpoint_id, (status.endpoint_name.clone(), results));
+                        return false;
                     }
-                    return false;
+                    return status
+                        .reader
+                        .as_ref()
+                        .is_some_and(|reader| !reader.is_closed());
                 };
                 let Some(results) = mem::take(&mut *status.progress.lock().unwrap()) else {
                     // Check for failure.
@@ -5678,6 +5696,7 @@ impl CircuitThread {
                 step_metadata.insert(endpoint_id, (status.endpoint_name.clone(), results));
                 false
             });
+            drop(stopped);
             drop(statuses);
             if let Some(error) = failed_replay {
                 return Err(error);
@@ -5707,7 +5726,21 @@ impl CircuitThread {
             // Wait for something to change.
             self.parker.park_timeout(Duration::from_secs(1));
             if self.controller.state() == PipelineState::Terminated {
-                return Ok(None);
+                // Finish the step with the input that the stopped endpoints
+                // still owe, so that it journals all the input that it
+                // processes.  Replay, which journals nothing, can stop at once.
+                let deadline =
+                    *stop_deadline.get_or_insert_with(|| Instant::now() + STOP_INPUT_TIMEOUT);
+                if self.replaying() || Instant::now() >= deadline {
+                    if !self.replaying() {
+                        warn!(
+                            "stopping without the input of {:?}, which did not answer within {} seconds",
+                            waiting.values().collect::<Vec<_>>(),
+                            STOP_INPUT_TIMEOUT.as_secs()
+                        );
+                    }
+                    return Ok(None);
+                }
             }
         }
 
@@ -6456,49 +6489,52 @@ impl FtState {
                 let mut remove_inputs = HashSet::new();
                 let mut add_inputs = HashMap::new();
                 let mut changed_inputs = HashMap::new();
-                let inputs = self.controller.status.input_status();
+                let live_inputs = self.controller.status.input_status();
+
+                // `stop` removes every endpoint, which must not go into the
+                // journal: replay would remove endpoints that were live.  It
+                // keeps them in the stopped list and terminates the pipeline
+                // with `live_inputs` write-locked, so if we see the pipeline
+                // terminated, the stopped list holds the endpoints as they
+                // were at the stop.  Compute the diff against that.
+                let stopped_inputs = (self.controller.state() == PipelineState::Terminated)
+                    .then(|| self.controller.status.stopped_input_status());
+                let inputs = stopped_inputs.as_deref().unwrap_or(&live_inputs);
 
                 // Replay feeds each endpoint its logged input after it applies
                 // the entry's endpoint additions and removals, so every
                 // endpoint whose input this entry logs must exist then.  The
                 // circuit thread removes endpoints only between steps, so
-                // they are all still in `inputs`, unless we are stopping.
+                // they are all still in `inputs`.
                 let logged = step_metadata.keys().copied().collect::<HashSet<_>>();
 
                 // Compute the endpoint lifecycle diff (added/removed/paused since
-                // the previous step) that this step's journal entry records, but
-                // skip it while the controller is shutting down: `stop`
-                // concurrently disconnects endpoints, so the diff would spuriously
-                // record still-live endpoints as removed and replay them away.
-                //
-                // We must still journal this step's already-computed input, or a
-                // clean stop would silently drop the last step and a subsequent
-                // restart would resume from before it.
-                if self.controller.state() != PipelineState::Terminated {
-                    self.input_endpoints
-                        .retain(|endpoint_id, (endpoint_name, paused)| {
-                            if let Some(endpoint) = inputs.get(endpoint_id) {
-                                let now_paused = endpoint.is_paused_by_user();
-                                if *paused != now_paused {
-                                    changed_inputs.insert(endpoint_name.clone(), now_paused);
-                                    *paused = now_paused;
-                                }
-                                true
-                            } else {
-                                remove_inputs.insert(endpoint_name.clone());
-                                false
+                // the previous step) that this step's journal entry records.
+                self.input_endpoints
+                    .retain(|endpoint_id, (endpoint_name, paused)| {
+                        if let Some(endpoint) = inputs.get(endpoint_id) {
+                            let now_paused = endpoint.is_paused_by_user();
+                            if *paused != now_paused {
+                                changed_inputs.insert(endpoint_name.clone(), now_paused);
+                                *paused = now_paused;
                             }
-                        });
-                    for (endpoint_id, status) in inputs.iter() {
-                        self.input_endpoints.entry(*endpoint_id).or_insert_with(|| {
-                            add_inputs.insert(status.endpoint_name.clone(), status.config.clone());
-                            (status.endpoint_name.clone(), status.is_paused_by_user())
-                        });
-                    }
+                            true
+                        } else {
+                            remove_inputs.insert(endpoint_name.clone());
+                            false
+                        }
+                    });
+                for (endpoint_id, status) in inputs.iter() {
+                    self.input_endpoints.entry(*endpoint_id).or_insert_with(|| {
+                        add_inputs.insert(status.endpoint_name.clone(), status.config.clone());
+                        (status.endpoint_name.clone(), status.is_paused_by_user())
+                    });
                 }
-                drop(inputs);
+                drop(stopped_inputs);
+                drop(live_inputs);
 
-                // An endpoint added while stopping is not in the diff above.
+                // Each endpoint whose input this entry logs is in the diff
+                // above.  Make sure, as replay cannot apply the entry without it.
                 for (endpoint_id, (endpoint_name, config, paused)) in new_inputs {
                     if logged.contains(&endpoint_id) {
                         self.input_endpoints.entry(endpoint_id).or_insert_with(|| {
@@ -6549,8 +6585,8 @@ impl FtState {
     fn changed_outputs(&mut self, paused_outputs: &HashSet<EndpointId>) -> HashMap<String, bool> {
         let mut changed_outputs = HashMap::new();
 
-        // Skip while the controller is shutting down, for the same reason the
-        // input diff above does.
+        // Skip while the controller is shutting down: the diff would record
+        // what the shutdown does to the endpoints, which replay must not do.
         if self.controller.state() == PipelineState::Terminated {
             return changed_outputs;
         }
@@ -11492,13 +11528,11 @@ impl ControllerInner {
         // otherwise circular referenced between endpoints and the controller will leave
         // a cycle of garbage.
 
-        // Mark pipeline as terminated before removing endpoints, so endpoint removal doesn't
-        // end up getting recorded in the journal.
-        self.set_terminated();
-
-        // A step in progress still journals the input that the endpoints
-        // reported before their removal.
-        for reader in self.status.remove_all_inputs() {
+        // Mark pipeline as terminated as the endpoints move to the stopped
+        // list, in one step, so that the endpoint removal doesn't end up
+        // getting recorded in the journal, and so that a step in progress
+        // still collects and journals the input that the endpoints report.
+        for reader in self.status.remove_all_inputs(|| self.set_terminated()) {
             reader.disconnect();
         }
 
