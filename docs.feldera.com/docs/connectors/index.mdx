@@ -12,7 +12,7 @@ on a growing library of **[input](sources)** and **[output](sinks)** connectors.
 
 | System | Input | Output | Common integrations |
 |--------|-------|--------|---------------------|
-| Amazon S3 | [S3 input](/connectors/sources/s3) | Through [Delta Lake output](/connectors/sinks/delta) or [Iceberg output](/connectors/sinks/iceberg) (preview) | |
+| Amazon S3 | [S3 input](/connectors/sources/s3)<br/>Through [Delta Lake input](/connectors/sources/delta) or [Iceberg input](/connectors/sources/iceberg) (preview) | Through [Delta Lake output](/connectors/sinks/delta) or [Iceberg output](/connectors/sinks/iceberg) (preview) | |
 | Apache Iceberg | [Iceberg input](/connectors/sources/iceberg) (preview) | [Iceberg output](/connectors/sinks/iceberg) (preview) | Databricks Unity Catalog |
 | Azure Blob Storage | Through [Delta Lake input](/connectors/sources/delta) | Through [Delta Lake output](/connectors/sinks/delta) | |
 | Confluent JDBC | N/A | [Confluent JDBC output](/connectors/sinks/confluent-jdbc) | |
@@ -57,9 +57,8 @@ generally available.
 
 ### How do I backfill historical data, then stream new changes?
 
-There's nothing special about a backfill in Feldera. Your history is just one big batch of changes,
-and the same SQL handles the history and every change after it. How you set it up depends on where your new
-changes come from.
+Your history is one big batch of changes, and the same SQL handles the history and every change
+after it. How you set it up depends on where your new changes come from.
 
 - If your new changes are written to the same Delta Lake or Iceberg table, set `mode` to
   `snapshot_and_follow` in the [Delta Lake input](/connectors/sources/delta) or the
@@ -67,7 +66,8 @@ changes come from.
   each new change.
 - If your new changes come from a stream such as Kafka, use two connectors. Give the connector that
   reads the table a label, for example a Delta Lake input in `snapshot` mode. On the
-  [Kafka input](/connectors/sources/kafka), set `start_after` to that label. Kafka starts as soon as the table is fully read. See
+  [Kafka input](/connectors/sources/kafka), set `start_after` to that label. The Kafka input
+  starts after the connector with that label reads the whole table. See
   [connector orchestration](/connectors/orchestration#configuring-the-order-of-connector-activation-using-start_after).
 
 ### Can Feldera read change data capture (CDC) from my database?
