@@ -91,6 +91,7 @@ pub enum RunnerError {
     RunnerInteractionLogFollowRequestChannelFull,
     RunnerInteractionLogFollowRequestChannelClosed,
     RunnerInteractionLogPositionTimeout,
+    RunnerInteractionLogFilterUnsupported,
 
     // Interaction with the pipeline
     PipelineInteractionNotDeployed {
@@ -203,6 +204,9 @@ impl DetailedError for RunnerError {
             }
             RunnerError::RunnerInteractionLogFollowRequestChannelClosed => {
                 Cow::from("RunnerInteractionLogFollowRequestChannelClosed")
+            }
+            RunnerError::RunnerInteractionLogFilterUnsupported => {
+                Cow::from("RunnerInteractionLogFilterUnsupported")
             }
             RunnerError::RunnerInteractionLogPositionTimeout => {
                 Cow::from("RunnerInteractionLogPositionTimeout")
@@ -416,6 +420,9 @@ impl Display for RunnerError {
                     "Log follow request channel is closed -- this indicates that the runner crashed unexpectedly"
                 )
             }
+            Self::RunnerInteractionLogFilterUnsupported => f.write_str(
+                "The runner did not confirm the log filter. Upgrade the runner and try again.",
+            ),
             Self::RunnerInteractionLogPositionTimeout => {
                 write!(
                     f,
@@ -540,7 +547,8 @@ impl ResponseError for RunnerError {
             Self::RunnerInteractionLogFollowRequestChannelClosed { .. } => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
-            Self::RunnerInteractionLogPositionTimeout => StatusCode::SERVICE_UNAVAILABLE,
+            Self::RunnerInteractionLogPositionTimeout
+            | Self::RunnerInteractionLogFilterUnsupported => StatusCode::SERVICE_UNAVAILABLE,
             Self::PipelineInteractionNotDeployed { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::PipelineUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
             Self::PipelineMissingDeploymentLocation { .. } => StatusCode::INTERNAL_SERVER_ERROR,

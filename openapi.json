@@ -4910,11 +4910,29 @@
               "type": "boolean",
               "nullable": true
             }
+          },
+          {
+            "name": "no_user_data",
+            "in": "query",
+            "description": "Set to true to remove the pipeline log lines with the target `feldera_user_data`. Use `follow=false` for this snapshot. For a runtime without known support, the snapshot contains only manager lines. The default is false.",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "nullable": true
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Pipeline logs retrieved successfully",
+            "headers": {
+              "feldera-no-user-data": {
+                "schema": {
+                  "type": "boolean"
+                },
+                "description": "The runner sends true when it filters the snapshot."
+              }
+            },
             "content": {
               "text/plain": {
                 "schema": {
@@ -4925,7 +4943,7 @@
             }
           },
           "400": {
-            "description": "Cursor is malformed, or is combined with `follow=false`",
+            "description": "Invalid log query. Check the cursor and snapshot options.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6762,7 +6780,7 @@
           {
             "name": "no_user_data",
             "in": "query",
-            "description": "Set this option to true to remove data records (rows that the pipeline\nreads or writes) from connector errors in `stats.json`. The manager\nreplaces the whole message of each parse error and each encode error\nwith `Message removed because no_user_data is true.` It does the same\nfor a transport error, a fatal error, or a health description that\nquotes a record. It removes the `record` field from each error whose\nmessage it replaces. Other transport errors, fatal errors, and health\ndescriptions keep their text. They can contain values that an external\nsystem reports, such as a database error.\n\nThe manager leaves out `logs.txt`. The manifests keep only the HTTP\nstatus of a failed step. Other files can still contain records. The\noption applies to the data that this download collects and the data that\nthe manager collected earlier. The default is false.\n\nThe manager sends the header `feldera-no-user-data: true` when it\napplies the option. An older Feldera instance ignores the option. `fda`\nand the Python SDK then stop with an error and do not save the bundle.",
+            "description": "Set this option to true to remove data records (rows that the pipeline\nreads or writes) from connector errors in `stats.json`. The manager\nreplaces the whole message of each parse error and each encode error\nwith `Message removed because no_user_data is true.` It does the same\nfor a transport error, a fatal error, or a health description that\nquotes a record. It removes the `record` field from each error whose\nmessage it replaces. Other transport errors, fatal errors, and health\ndescriptions keep their text. They can contain values that an external\nsystem reports, such as a database error.\n\nThe manager removes the pipeline log lines that have the target\n`feldera_user_data`. The pipeline gives this target to the debug lines\nthat give the text of an error or of a panic message, which can quote\npipeline data. For a runtime older than 0.399.0 or a runtime without\nknown support, the manager removes all pipeline lines and keeps the\nmanager lines. The pipeline does not mark output of user-defined\nfunctions, other debug log lines that quote rows, or messages from\nthird-party libraries. These lines can still contain data records.\n\nThe manifests keep only the HTTP status of a failed step.\nOther files can still contain records. The\noption applies to the data that this download collects and the data that\nthe manager collected earlier. The default is false.\n\nThe manager sends the header `feldera-no-user-data: true` when it\napplies the option. An older Feldera instance ignores the option. `fda`\nand the Python SDK then stop with an error and do not save the bundle.",
             "required": false,
             "schema": {
               "type": "boolean"

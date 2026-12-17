@@ -1,7 +1,8 @@
+use crate::constants::USER_DATA_LOG_TARGET;
 use crate::secret_redaction::secret_redactor;
 use actix_web::ResponseError;
 use actix_web::http::StatusCode;
-use log::{debug, error, info};
+use log::{error, info};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{borrow::Cow, error::Error as StdError};
@@ -50,9 +51,9 @@ pub trait DetailedError: StdError + Serialize {
     }
 }
 
-/// How many bytes of an error text [`debug_detail`] keeps. The log line is
-/// longer: it also has what the caller writes before the text, and a note
-/// that says how many bytes were cut.
+/// How many bytes of a text [`debug_detail`] keeps. The log line can be
+/// longer: it also has a note that says how many bytes were cut, and the
+/// escapes of the line breaks.
 pub const MAX_DEBUG_DETAIL_BYTES: usize = 512;
 
 /// The full text of an error for a log line at the `debug` level: with the
@@ -62,6 +63,10 @@ pub const MAX_DEBUG_DETAIL_BYTES: usize = 512;
 /// not all of them. The redaction comes first: the log formatter cannot find
 /// a secret that the cut has split.
 ///
+/// The last step escapes backslashes and line breaks, so that the text is
+/// one log line. Write it with [`crate::log_debug_data!`], which gives the
+/// line its target.
+///
 /// ```
 /// use feldera_types::error::debug_detail;
 /// assert_eq!(debug_detail("short"), "short");
@@ -69,17 +74,31 @@ pub const MAX_DEBUG_DETAIL_BYTES: usize = 512;
 /// assert!(debug_detail(&long).ends_with("... (88 more bytes)"));
 /// ```
 pub fn debug_detail(text: &str) -> Cow<'_, str> {
-    match secret_redactor().redact(text) {
-        Cow::Borrowed(text) => cut_debug_detail(text),
-        Cow::Owned(text) => Cow::Owned(cut_debug_detail(&text).into_owned()),
-    }
+    one_line_detail(secret_redactor().redact(text))
 }
 
 /// As [`debug_detail`], for the hook of a panic: it does not wait for the
 /// secret registry, which the thread that panics can hold. If the registry is
 /// held, the text is left out.
 pub fn debug_detail_of_panic(text: &str) -> String {
-    cut_debug_detail(&secret_redactor().redact_for_panic(text)).into_owned()
+    one_line_detail(secret_redactor().redact_for_panic(text)).into_owned()
+}
+
+/// Writes one line at the `debug` level that can hold pipeline data. The text
+/// goes through [`debug_detail`], and the line has the target
+/// [`USER_DATA_LOG_TARGET`]:
+/// the runner removes such a line from a log that a client requests with
+/// `no_user_data`. The first argument is the logging crate of the caller,
+/// `log` or `tracing`.
+#[macro_export]
+macro_rules! log_debug_data {
+    ($logger:ident, $($arg:tt)+) => {
+        $logger::debug!(
+            target: $crate::constants::USER_DATA_LOG_TARGET,
+            "{}",
+            $crate::error::debug_detail(&format!($($arg)+))
+        )
+    };
 }
 
 /// What a log line at the `info` level or above has in the place of a text
@@ -94,31 +113,35 @@ pub const PANIC_MESSAGE_WITHHELD: &str =
     "the panic message can hold pipeline data, so the log has it only at the debug level";
 
 /// Writes the full text of `error` at the `debug` level, with
-/// [`debug_detail`], when it is not its log text. Call it after a log line
-/// at a higher level that has [`DetailedError::log_message`], so that the
-/// line can say that the `debug` level has the error text.
+/// [`crate::log_debug_data!`], when it is not its log text. Call it after a
+/// log line at a higher level that has [`DetailedError::log_message`], so
+/// that the line can say that the `debug` level has the error text.
 pub fn log_debug_detail<E: DetailedError + ?Sized>(error: &E) {
-    if log::log_enabled!(log::Level::Debug) {
+    if log::log_enabled!(target: USER_DATA_LOG_TARGET, log::Level::Debug) {
         let full = error.to_string();
         if full != error.log_message() {
-            debug!("{}", debug_detail(&full));
+            crate::log_debug_data!(log, "{full}");
         }
     }
 }
 
-fn cut_debug_detail(text: &str) -> Cow<'_, str> {
-    if text.len() <= MAX_DEBUG_DETAIL_BYTES {
-        return Cow::Borrowed(text);
+fn one_line_detail(mut text: Cow<'_, str>) -> Cow<'_, str> {
+    if text.len() > MAX_DEBUG_DETAIL_BYTES {
+        let end = text.floor_char_boundary(MAX_DEBUG_DETAIL_BYTES);
+        text = Cow::Owned(format!(
+            "{}... ({} more bytes)",
+            &text[..end],
+            text.len() - end
+        ));
     }
-    let mut end = MAX_DEBUG_DETAIL_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    if text.contains(['\\', '\n', '\r']) {
+        text = Cow::Owned(
+            text.replace('\\', "\\\\")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r"),
+        );
     }
-    Cow::Owned(format!(
-        "{}... ({} more bytes)",
-        &text[..end],
-        text.len() - end
-    ))
+    text
 }
 
 /// An error from the engine that runs a pipeline's circuit, where the engine's own error type
@@ -168,11 +191,12 @@ impl ErrorResponse {
         // full text. A resolved secret value shows as its reference in both.
         let log_message = secret_redactor().redact(&error.log_message()).into_owned();
         if log_message != response.message {
-            debug!(
+            crate::log_debug_data!(
+                log,
                 "[HTTP error] {} {}: {}",
                 error.status_code(),
                 response.error_code,
-                debug_detail(&response.message)
+                response.message
             );
         }
 
@@ -266,7 +290,7 @@ mod tests {
             true
         }
         fn log(&self, record: &log::Record) {
-            let line = format!("{} {}", record.level(), record.args());
+            let line = format!("{} {}: {}", record.level(), record.target(), record.args());
             self.0.lock().unwrap().push(line);
         }
         fn flush(&self) {}
@@ -362,6 +386,24 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("DEBUG"), "{lines:?}");
         assert!(lines[0].contains("record-value-4242"), "{lines:?}");
+    }
+
+    #[test]
+    fn debug_detail_is_one_marked_line() {
+        let secret = "line-detail-secret-8267";
+        let reference = "${secret:kubernetes:detail/key}";
+        secret_redactor().register(reference, secret);
+        let prefix = format!("line-detail-8267\n\r\\{reference} ");
+        let fill = "x".repeat(super::MAX_DEBUG_DETAIL_BYTES - prefix.len());
+        let lines = log_lines_with("line-detail-8267", || {
+            crate::log_debug_data!(log, "line-detail-8267\n\r\\{secret} {fill}tail");
+        });
+        assert_eq!(
+            lines,
+            [format!(
+                r"DEBUG feldera_user_data: line-detail-8267\n\r\\{reference} {fill}... (4 more bytes)"
+            )]
+        );
     }
 
     #[derive(Debug, Serialize, ThisError)]

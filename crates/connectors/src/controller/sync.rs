@@ -121,7 +121,7 @@ fn pull_and_gc(
     {
         Err(err) => {
             tracing::error!("{}", feldera_types::error::DetailedError::log_message(&err));
-            tracing::debug!("{}", feldera_types::error::debug_detail(&err.to_string()));
+            feldera_types::log_debug_data!(tracing, "{err}");
             CHECKPOINT_SYNC_PULL_FAILURES.fetch_add(1, Ordering::Relaxed);
             Err(err)
         }

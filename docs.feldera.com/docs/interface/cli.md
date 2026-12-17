@@ -353,7 +353,16 @@ the `record` field from each error whose message it replaces. Other transport
 errors, fatal errors, and health descriptions keep their text. They can contain
 values that an external system reports, such as a database error.
 
-The manager leaves out `logs.txt`. The manifests keep only the HTTP status of a
+The manager removes the pipeline log lines that have the target
+`feldera_user_data`. The pipeline gives this target to the debug lines that
+give the text of an error or of a panic message, which can quote pipeline
+data. For a runtime older than 0.399.0 or a runtime without known support, the
+manager removes all pipeline lines and keeps the manager lines. The pipeline
+does not mark output of user-defined functions, other debug log lines that
+quote rows, or messages from third-party libraries. These lines can still
+contain data records.
+
+The manifests keep only the HTTP status of a
 failed step. The option applies to the data that this download collects and the
 data that the manager collected earlier. Other files can still contain records.
 For example, SQL runtime errors in `pipeline_events.json` and

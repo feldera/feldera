@@ -169,6 +169,21 @@ fn pinned_runtime_predates(program_config: &serde_json::Value, rename: Version) 
         .unwrap_or(false)
 }
 
+const USER_DATA_LOG_VERSION: Version = Version::new(0, 399, 0);
+
+fn runtime_marks_user_data(program_config: &serde_json::Value, platform_version: &str) -> bool {
+    !platform_version_predates(platform_version, USER_DATA_LOG_VERSION)
+        && validate_program_config(program_config, false).is_ok_and(|config| {
+            match config.runtime_version {
+                None | Some(RuntimeSelector::Platform(_)) => true,
+                Some(RuntimeSelector::Version(tag)) => {
+                    !platform_version_predates(tag.trim_start_matches('v'), USER_DATA_LOG_VERSION)
+                }
+                Some(RuntimeSelector::Sha(_) | RuntimeSelector::Gen2(_)) => false,
+            }
+        })
+}
+
 /// Which settings the runtime of a pipeline reads only in their older
 /// spelling: those of each rename that the runtime, whether pinned by the
 /// program configuration or the one the pipeline was compiled with, predates.
@@ -219,6 +234,9 @@ where
 
     /// HTTP client which is reused.
     client: reqwest::Client,
+
+    /// Deployment whose log setting the automaton sent to the log thread.
+    log_deployment_id: Option<Uuid>,
 
     /// Set when the pipeline executor `provision()` is called in the `Provisioning` stage.
     /// Content is the provisioning timeout.
@@ -347,6 +365,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
             db,
             notifier,
             client,
+            log_deployment_id: None,
             provision_called: None,
             default_provisioning_timeout,
             provisioned_grace_period_start: None,
@@ -474,6 +493,16 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
             .await?;
         let pipeline = &pipeline_monitoring_or_complete.only_monitoring();
         let read_time = cycle_start.elapsed();
+
+        // Set the log filter before the executor starts or reconnects to a deployment.
+        if self.log_deployment_id != pipeline.deployment_id {
+            let marks = pipeline.deployment_id.is_some()
+                && runtime_marks_user_data(&pipeline.program_config, &pipeline.platform_version);
+            self.logs_sender
+                .send(LogMessage::RuntimeMarksUserData(marks))
+                .await;
+            self.log_deployment_id = pipeline.deployment_id;
+        }
 
         // Determine transition
         let transition: Action = match (
@@ -2158,6 +2187,35 @@ mod test {
     use uuid::Uuid;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate, http};
+
+    #[test]
+    fn only_known_runtimes_mark_user_data() {
+        use super::runtime_marks_user_data;
+        let platform = "0.399.0";
+        let sha = "0123456789012345678901234567890123456789";
+        assert!(runtime_marks_user_data(&json!({}), platform));
+        assert!(runtime_marks_user_data(
+            &json!({"runtime_version":"v0.400.0"}),
+            platform
+        ));
+        for (config, version) in [
+            (json!({}), "0.398.0"),
+            (json!({}), "0.399.0-alpha"),
+            (json!({}), "unknown"),
+            (json!({"runtime_version":"v0.398.0"}), platform),
+            (json!({"runtime_version":"v0.400.0"}), "0.398.0"),
+            (json!({"runtime_version":sha}), platform),
+            (json!({"runtime_version":"gen2"}), platform),
+            (json!({"runtime_version":format!("gen2:{sha}")}), platform),
+            (json!({"runtime_version":"unknown"}), platform),
+            (json!(null), platform),
+        ] {
+            assert!(
+                !runtime_marks_user_data(&config, version),
+                "{config} {version}"
+            );
+        }
+    }
 
     /// A pipeline compiled by a platform before the duration rename runs a
     /// binary that reads only the older spelling, however it is pinned. One

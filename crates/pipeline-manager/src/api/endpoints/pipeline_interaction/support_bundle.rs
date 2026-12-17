@@ -425,7 +425,7 @@ fn render_metadata_text(meta: &BundleMetadata<'_>) -> String {
         );
 
         if collection.summary.no_user_data {
-            out.push_str("no_user_data = true, logs.txt omitted");
+            out.push_str("no_user_data = true");
             if let Some(count) = collection.summary.messages_replaced {
                 let _ = write!(&mut out, ", messages_replaced = {count}");
             }
@@ -1083,8 +1083,14 @@ mod tests {
                     .any(|line| line == format!("Directory: {dir}/"))
             );
             assert!(section.lines().any(|line| line
-                == format!("no_user_data = true, logs.txt omitted, messages_replaced = {count}")));
-            assert!(archive.by_name(&format!("{dir}/logs.txt")).is_err());
+                == format!("no_user_data = true, messages_replaced = {count}")));
+            let mut logs = String::new();
+            archive
+                .by_name(&format!("{dir}/logs.txt"))
+                .unwrap()
+                .read_to_string(&mut logs)
+                .unwrap();
+            assert_eq!(logs, "filtered logs");
             let mut stats = String::new();
             archive
                 .by_name(&format!("{dir}/stats.json"))
@@ -1119,10 +1125,7 @@ mod tests {
             .unwrap()
             .read_to_string(&mut text)
             .unwrap();
-        assert!(
-            text.lines()
-                .any(|line| line == "no_user_data = true, logs.txt omitted")
-        );
+        assert!(text.lines().any(|line| line == "no_user_data = true"));
         assert!(!text.contains("messages_replaced"));
     }
 
@@ -1133,6 +1136,7 @@ mod tests {
         data.stats = Err("HTTP 503 Service Unavailable: private-row-8267".into());
         data.metrics = Err("unsupported Content-Encoding \"private-row-8267\"".into());
         data.heap_profile = Err(missing.into());
+        data.logs_no_user_data = Err("HTTP 502 Bad Gateway: private-row-8267".into());
         let params = SupportBundleParameters {
             no_user_data: true,
             ..Default::default()
@@ -1156,6 +1160,7 @@ mod tests {
         assert!(!text.contains("messages_replaced"));
         for (file, reason) in [
             ("stats.json", "HTTP 503"),
+            ("logs.txt", "HTTP 502"),
             (
                 "metrics.txt",
                 "Reason removed because no_user_data is true.",

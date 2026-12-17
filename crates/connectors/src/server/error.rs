@@ -48,7 +48,8 @@ use anyhow::Error as AnyError;
 use arrow::error::ArrowError;
 use datafusion::error::DataFusionError;
 use feldera_adapterlib::format::DATA_WITHHELD;
-use feldera_types::error::{DetailedError, debug_detail};
+use feldera_types::error::DetailedError;
+use feldera_types::log_debug_data;
 use feldera_types::runtime_status::RuntimeDesiredStatus;
 use feldera_types::secret_redaction::secret_redactor;
 use parquet::errors::ParquetError;
@@ -60,7 +61,7 @@ use std::{
     fmt::{Display, Error as FmtError, Formatter},
     sync::Arc,
 };
-use tracing::{Level, debug, error, warn};
+use tracing::{Level, error, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -115,10 +116,11 @@ impl ErrorResponse {
         // full text.
         let log_message = secret_redactor().redact(&error.log_message()).into_owned();
         if log_message != result.message {
-            debug!(
+            log_debug_data!(
+                tracing,
                 "[HTTP error response] {}: {}",
                 result.error_code,
-                debug_detail(&result.message)
+                result.message
             );
         }
         dyn_event!(
@@ -493,7 +495,7 @@ mod tests {
                             pipeline_name: None,
                             pipeline_id: None,
                         })
-                        .with_redaction(SecretLineRedactor),
+                        .with_redaction(SecretLineRedactor(secret_redactor())),
                     )
                     .with_writer(buffer.clone()),
             );
@@ -559,14 +561,17 @@ mod tests {
                             pipeline_name: None,
                             pipeline_id: None,
                         })
-                        .with_redaction(SecretLineRedactor),
+                        .with_redaction(SecretLineRedactor(secret_redactor())),
                     )
                     .with_writer(buffer.clone())
             });
             let text_layer = (!json_logs).then(|| {
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
-                    .with_writer(RedactingMakeWriter::new(SecretLineRedactor, buffer.clone()))
+                    .with_writer(RedactingMakeWriter::new(
+                        SecretLineRedactor(secret_redactor()),
+                        buffer.clone(),
+                    ))
             });
             let subscriber = tracing_subscriber::registry()
                 .with(json_layer)

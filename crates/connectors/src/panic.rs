@@ -1,3 +1,4 @@
+use feldera_types::constants::USER_DATA_LOG_TARGET;
 use feldera_types::error::{PANIC_MESSAGE_WITHHELD, debug_detail_of_panic};
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
@@ -77,7 +78,7 @@ fn panic_location(info: &PanicHookInfo<'_>) -> String {
     let message = match message {
         Some(message) if MESSAGE_AT_DEBUG.load(Ordering::Relaxed) => {
             format!(
-                "panic message (debug level): {}",
+                "{USER_DATA_LOG_TARGET}: panic message (debug level): {}",
                 debug_detail_of_panic(message)
             )
         }
@@ -200,6 +201,15 @@ mod tests {
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert!(stderr.contains("panicked at "), "{stderr}");
             assert!(stderr.contains("head-2136"), "{stderr}");
+            let message = stderr
+                .lines()
+                .find(|line| line.contains("head-2136"))
+                .unwrap();
+            assert!(message.starts_with(super::USER_DATA_LOG_TARGET), "{stderr}");
+            assert!(
+                message.contains(r"head-2136\n\r\\ ${secret:kubernetes:panic/key}"),
+                "{stderr}"
+            );
             assert!(!stderr.contains("hook-secret-value-2136"), "{stderr}");
             assert!(!stderr.contains("tail-2136"), "{stderr}");
             assert!(!stderr.contains("only at the debug level"), "{stderr}");
@@ -213,7 +223,7 @@ mod tests {
         note_log_level();
         secret_redactor().register("${secret:kubernetes:panic/key}", "hook-secret-value-2136");
         let message = format!(
-            "head-2136 hook-secret-value-2136 {} tail-2136",
+            "head-2136\n\r\\ hook-secret-value-2136 {} tail-2136",
             "x".repeat(600)
         );
         let result = std::thread::spawn(move || panic!("{message}")).join();

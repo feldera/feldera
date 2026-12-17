@@ -31,8 +31,8 @@ use feldera_types::config::{PipelineConfig, PipelineIdentity, SyncConfig};
 use feldera_types::constants::{
     ACTIVATION_MARKER_FILE, CHECKPOINT_FILE_NAME, STATE_FILE, STATUS_FILE, STEPS_FILE,
 };
-use feldera_types::error::debug_detail;
-use tracing::{debug, info, warn};
+use feldera_types::log_debug_data;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::ControllerError;
@@ -105,7 +105,7 @@ impl PipelineStorage for StaticStorage {
                     "{STATUS_FILE}: failed to read from storage ({})",
                     e.log_message()
                 );
-                debug!("{STATUS_FILE}: {}", debug_detail(&e.to_string()));
+                log_debug_data!(tracing, "{STATUS_FILE}: {e}");
                 None
             }
         }
@@ -121,7 +121,7 @@ impl PipelineStorage for StaticStorage {
                 "{STATUS_FILE}: failed to write to storage ({})",
                 e.log_message()
             );
-            debug!("{STATUS_FILE}: {}", debug_detail(&e.to_string()));
+            log_debug_data!(tracing, "{STATUS_FILE}: {e}");
         }
     }
 

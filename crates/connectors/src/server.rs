@@ -72,13 +72,15 @@ use feldera_types::completion_token::{
 use feldera_types::config::{
     DynamicConfig, PipelineIdentity, SyncConfig, ignored::ignored_settings,
 };
+use feldera_types::constants::USER_DATA_LOG_TARGET;
 use feldera_types::coordination::{
     AdHocScan, CheckpointOutputAssignment, CheckpointOutputAssignmentQuery, CoordinationActivate,
     CoordinationCapabilities, CoordinationStatus, CoordinationStatusQuery, DistributableOutput,
     InputChoices, Labels, OutputPartReport, RestartArgs, Step, StepRequest,
 };
-use feldera_types::error::{DetailedError, debug_detail, log_debug_detail};
+use feldera_types::error::{DetailedError, log_debug_detail};
 use feldera_types::format::json::JsonEncoderConfig;
+use feldera_types::log_debug_data;
 use feldera_types::pipeline_diff::PipelineDiff;
 use feldera_types::query_params::{
     ActivateParams, ApproveParameters, CommitTransactionParams, MetricsFormat, MetricsParameters,
@@ -89,7 +91,7 @@ use feldera_types::runtime_status::{
     ExtendedRuntimeStatusError, RuntimeDesiredStatus, RuntimeStatus, RuntimeStatusDetails,
     StorageStatusDetails,
 };
-use feldera_types::secret_redaction::secret_redactor;
+use feldera_types::secret_redaction::{SecretRedactor, secret_redactor};
 use feldera_types::size::ConfigSize;
 use feldera_types::suspend::{SuspendError, SuspendableResponse};
 use feldera_types::time_series::TimeSeries;
@@ -882,16 +884,53 @@ impl Drop for DeferredLogging {
 }
 
 /// Shows a resolved secret value in a log line as its reference.
-pub(crate) struct SecretLineRedactor;
+pub(crate) struct SecretLineRedactor(pub(crate) &'static SecretRedactor);
 
 impl LineRedactor for SecretLineRedactor {
     fn redact<'a>(&self, line: &'a [u8]) -> Cow<'a, [u8]> {
-        secret_redactor().redact_bytes(line)
+        let redacted = self.0.redact_bytes(line);
+        // Keep the public marker if a secret matches the log target.
+        if let Cow::Owned(bytes) = &redacted
+            && String::from_utf8_lossy(line).contains(USER_DATA_LOG_TARGET)
+            && !String::from_utf8_lossy(bytes).contains(USER_DATA_LOG_TARGET)
+        {
+            return Cow::Owned([USER_DATA_LOG_TARGET.as_bytes(), b" ", bytes].concat());
+        }
+        redacted
     }
 
-    /// The registry does nothing when no secret is registered.
+    /// Keep the public target when the registry redacts the JSON fields.
     fn redact_json(&self, value: &mut serde_json::Value) {
-        secret_redactor().redact_json(value)
+        // The log bridge stores the original target in a field.
+        let marked = value["target"] == USER_DATA_LOG_TARGET
+            || (value["target"] == "log" && value["fields"]["log.target"] == USER_DATA_LOG_TARGET);
+        self.0.redact_json(value);
+        if marked {
+            value["target"] = USER_DATA_LOG_TARGET.into();
+        }
+    }
+}
+
+#[cfg(test)]
+mod secret_line_redactor_tests {
+    use super::*;
+
+    /// A secret equal to the target name does not remove the user-data marker.
+    #[test]
+    fn keeps_marker_when_a_secret_matches_the_target() {
+        // Use a separate registry so other tests can run at the same time.
+        let registry: &'static SecretRedactor = Box::leak(Box::new(SecretRedactor::new()));
+        registry.register("secret-ref", USER_DATA_LOG_TARGET);
+        let redactor = SecretLineRedactor(registry);
+
+        let line = format!("DEBUG {USER_DATA_LOG_TARGET}: parse error: CUSTOMER-42");
+        let redacted = String::from_utf8(redactor.redact(line.as_bytes()).into_owned()).unwrap();
+        assert!(redacted.starts_with(USER_DATA_LOG_TARGET), "{redacted}");
+        assert!(redacted.contains("secret-ref"), "{redacted}");
+
+        let mut event = serde_json::json!({"target": USER_DATA_LOG_TARGET, "fields": {}});
+        redactor.redact_json(&mut event);
+        assert_eq!(event["target"], USER_DATA_LOG_TARGET);
     }
 }
 
@@ -950,7 +989,7 @@ pub fn run_server(
         pipeline_name,
         pipeline_id,
         get_env_filter(&config, &mut deferred_logging),
-        SecretLineRedactor,
+        SecretLineRedactor(secret_redactor()),
     )
     .unwrap_or_else(|e| {
         // This happens in unit tests when another test has initialized logging.
@@ -1542,10 +1581,10 @@ fn is_fatal_controller_error(error: &ControllerError) -> bool {
 pub(crate) fn log_controller_error(error: &ControllerError) {
     let log_message = error.log_message();
     error!("{log_message}");
-    if tracing::enabled!(tracing::Level::DEBUG) {
+    if tracing::enabled!(target: USER_DATA_LOG_TARGET, tracing::Level::DEBUG) {
         let full = error.to_string();
         if full != log_message {
-            debug!("{}", debug_detail(&full));
+            log_debug_data!(tracing, "{full}");
         }
     }
 }
@@ -5984,10 +6023,7 @@ async fn coordination_checkpoint_pull(
             }
             Err(e) => {
                 error!("coordination checkpoint pull failed: {}", e.log_message());
-                debug!(
-                    "coordination checkpoint pull: {}",
-                    debug_detail(&e.to_string())
-                );
+                log_debug_data!(tracing, "coordination checkpoint pull: {e}");
                 CheckpointPullStatus::Error {
                     error: e.to_string(),
                 }
@@ -6262,7 +6298,7 @@ async fn coordination_adhoc_scan(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): failed to \
                      create the Arrow stream writer; the error text is in the log at the debug level"
                 );
-                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
+                log_debug_data!(tracing, "ad-hoc scan of {table}: {error}");
                 yield Err(error.into());
                 return;
             }
@@ -6278,7 +6314,7 @@ async fn coordination_adhoc_scan(
                          response will be truncated and the coordinator will report an \
                          incomplete Arrow stream; the error text is in the log at the debug level"
                     );
-                    debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
+                    log_debug_data!(tracing, "ad-hoc scan of {table}: {error}");
                     yield Err(error.into());
                     return;
                 }
@@ -6288,7 +6324,7 @@ async fn coordination_adhoc_scan(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): error encoding \
                      a record batch into the Arrow stream; the error text is in the log at the debug level"
                 );
-                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
+                log_debug_data!(tracing, "ad-hoc scan of {table}: {error}");
                 yield Err(error.into());
                 return;
             }
@@ -6302,7 +6338,7 @@ async fn coordination_adhoc_scan(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): error \
                      finalizing the Arrow stream; the error text is in the log at the debug level"
                 );
-                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
+                log_debug_data!(tracing, "ad-hoc scan of {table}: {error}");
                 yield Err(error.into());
             }
         }
