@@ -86,7 +86,12 @@ class GlobalPipelineMetrics:
         metrics.state = PipelineStatus.from_str(d["state"])
         metrics.incarnation_uuid = uuid.UUID(d["incarnation_uuid"])
         metrics.start_time = datetime.fromtimestamp(d["start_time"])
-        metrics.initial_start_time = datetime.fromtimestamp(d["start_time"])
+        initial_start_time = d.get("initial_start_time")
+        metrics.initial_start_time = (
+            datetime.fromtimestamp(initial_start_time)
+            if initial_start_time is not None
+            else None
+        )
         metrics.transaction_status = TransactionStatus.from_str(d["transaction_status"])
         commit_progress = d.get("commit_progress")
         metrics.commit_progress = (
