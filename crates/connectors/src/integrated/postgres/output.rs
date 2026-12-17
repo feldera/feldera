@@ -32,6 +32,7 @@ use feldera_adapterlib::transport::{
 };
 use feldera_types::{
     adapter_stats::ConnectorHealth,
+    duration::ConfigDuration,
     format::json::JsonFlavor,
     library_error::LibraryError,
     program_schema::{Relation, SqlIdentifier},
@@ -331,6 +332,25 @@ impl Drop for PostgresWorker {
     fn drop(&mut self) {
         self.discard_transaction();
     }
+}
+
+/// The largest timeout that PostgreSQL accepts, in milliseconds.
+const MAX_SERVER_TIMEOUT_MS: u128 = i32::MAX as u128;
+
+/// A timeout as the milliseconds of a PostgreSQL timeout setting. `0` disables the timeout.
+/// A value longer than the server accepts, about 24.8 days, is capped at the longest.
+fn server_timeout_ms(timeout: ConfigDuration) -> u128 {
+    timeout.as_millis().min(MAX_SERVER_TIMEOUT_MS)
+}
+
+/// The statements that set the timeouts of one batch transaction, to run right after `BEGIN`.
+/// They go out in one round trip.
+fn transaction_settings_sql(config: &PostgresWriterConfig) -> String {
+    format!(
+        "SET LOCAL lock_timeout = {}; SET LOCAL idle_in_transaction_session_timeout = {}",
+        server_timeout_ms(config.lock_timeout()),
+        server_timeout_ms(config.idle_in_transaction_timeout()),
+    )
 }
 
 fn connect(
@@ -894,10 +914,19 @@ These statements were successfully prepared before reconnecting. Does the table 
                  one again after an earlier failure"
             ))
         })?;
-        let txn = {
+        let mut txn = {
             let _call = self.health.call("BEGIN");
             client.transaction()?
         };
+        {
+            // These two settings keep a lock held by a dead session from blocking the
+            // batch for as long as the server takes to notice the session is gone.
+            // `SET LOCAL` ends with the transaction, so it works through PgBouncer in
+            // transaction mode, and it replaces any value from the server, a role, the
+            // database or the URI.
+            let _call = self.health.call("SET LOCAL");
+            txn.batch_execute(&transaction_settings_sql(&self.config))?;
+        }
 
         // SAFETY: The transaction borrows `self.client`. Both live on this
         // worker's dedicated thread and never move. The borrow ends before the
@@ -2049,6 +2078,8 @@ pub mod tests {
             max_buffer_size: ConfigSize::from_mib(1),
             on_conflict_do_nothing: false,
             max_retries: None,
+            lock_timeout: None,
+            idle_in_transaction_timeout: None,
             mode: PostgresWriteMode::Materialized,
             cdc_op_column: "__feldera_op".to_owned(),
             cdc_ts_column: "__feldera_ts".to_owned(),
@@ -2225,6 +2256,7 @@ pub mod tests {
             transport::{OutputBatchType, OutputEndpoint},
         };
         use feldera_types::{
+            duration::ConfigDuration,
             size::ConfigSize,
             transport::postgres::{PostgresTlsConfig, PostgresWriteMode, PostgresWriterConfig},
         };
@@ -2293,6 +2325,8 @@ pub mod tests {
                 max_buffer_size: ConfigSize::from_mib(1),
                 on_conflict_do_nothing: false,
                 max_retries: None,
+                lock_timeout: None,
+                idle_in_transaction_timeout: None,
                 mode: PostgresWriteMode::Materialized,
                 cdc_op_column: "__feldera_op".to_owned(),
                 cdc_ts_column: "__feldera_ts".to_owned(),
@@ -2431,6 +2465,53 @@ pub mod tests {
             assert_eq!(waits.iter().sum::<u64>(), 36);
             // With no limit on the attempts, the wait stops growing.
             assert_eq!(PostgresWorker::write_attempt_wait(u64::MAX).as_secs(), 60);
+        }
+
+        /// Without settings, a batch transaction gets the defaults: a 30 s lock timeout and
+        /// a 5 min idle limit, in milliseconds, sent in one statement string.
+        #[test]
+        fn transaction_settings_use_the_defaults() {
+            use crate::integrated::postgres::output::transaction_settings_sql;
+
+            let config: PostgresWriterConfig =
+                serde_json::from_value(json!({"uri": "postgres://h", "table": "t"})).unwrap();
+            assert_eq!(
+                transaction_settings_sql(&config),
+                "SET LOCAL lock_timeout = 30000; \
+                 SET LOCAL idle_in_transaction_session_timeout = 300000"
+            );
+        }
+
+        /// A configured value replaces the default, `0s` turns the limit off, and a value
+        /// longer than the server accepts is capped at the longest one.
+        #[test]
+        fn transaction_settings_follow_the_configuration() {
+            use crate::integrated::postgres::output::transaction_settings_sql;
+
+            let config: PostgresWriterConfig = serde_json::from_value(json!({
+                "uri": "postgres://h",
+                "table": "t",
+                "lock_timeout": "1500ms",
+                "idle_in_transaction_timeout": "0s",
+            }))
+            .unwrap();
+            assert_eq!(
+                transaction_settings_sql(&config),
+                "SET LOCAL lock_timeout = 1500; \
+                 SET LOCAL idle_in_transaction_session_timeout = 0"
+            );
+
+            let config: PostgresWriterConfig = serde_json::from_value(json!({
+                "uri": "postgres://h",
+                "table": "t",
+                "lock_timeout": "365d",
+            }))
+            .unwrap();
+            assert_eq!(
+                transaction_settings_sql(&config),
+                "SET LOCAL lock_timeout = 2147483647; \
+                 SET LOCAL idle_in_transaction_session_timeout = 300000"
+            );
         }
 
         /// `max_retries` counts the attempts after the first one, and its
@@ -2980,10 +3061,7 @@ pub mod tests {
                 );
                 let mut config = make_config_with_extra_columns(1, Vec::new());
                 config.max_records_in_buffer = Some(1);
-                let mut uri = url::Url::parse(&config.uri).unwrap();
-                uri.query_pairs_mut()
-                    .append_pair("options", "-clock_timeout=250ms");
-                config.uri = uri.into();
+                config.lock_timeout = Some(ConfigDuration::from_millis(250));
                 let mut endpoint = make_endpoint_from_config(&config, controller.weak_inner());
                 let mut lock = client.transaction().unwrap();
                 lock.batch_execute(&format!("LOCK TABLE {TEST_TABLE} IN SHARE MODE NOWAIT"))
@@ -3852,6 +3930,74 @@ pub mod tests {
             ));
             drop(outputs);
             assert_eq!(query_all(&mut client), rows);
+            controller.stop().unwrap();
+        }
+
+        /// A pipeline pod that dies in the middle of a batch leaves a session that is idle
+        /// in a transaction and still holds its row locks, because the server does not see
+        /// the connection close. The restarted writer, which sends the same keys, must not
+        /// wait for those locks until the server notices on its own. The connector asks the
+        /// server to end an idle transaction after `idle_in_transaction_timeout`, so the
+        /// locks go away soon after that.
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn restarted_writer_does_not_wait_for_a_dead_sessions_row_locks(
+            engine: &dyn ConnectorTestEngine,
+        ) {
+            let mut client = pg_client();
+            setup_table(&mut client);
+            let records = make_records(3);
+
+            // The writer that dies: it writes its rows, then never ends the batch. Its
+            // session stays idle in the transaction, as one with a lost connection does.
+            let mut dead_config = make_config_with_extra_columns(1, Vec::new());
+            dead_config.max_records_in_buffer = Some(1);
+            dead_config.idle_in_transaction_timeout = Some(ConfigDuration::from_secs(2));
+            let mut dead = make_endpoint_from_config(&dead_config, Weak::new());
+            dead.consumer().batch_start(0, OutputBatchType::Delta);
+            dead.encode(build_insert_batch(engine, &records)).unwrap();
+            let mut held_locks = || -> i64 {
+                client
+                    .query_one(
+                        &format!(
+                            "SELECT count(*) FROM pg_locks AS l
+                             JOIN pg_stat_activity AS a ON a.pid = l.pid
+                             WHERE a.state = 'idle in transaction'
+                               AND l.relation = '\"{TEST_TABLE}\"'::regclass
+                               AND l.mode = 'RowExclusiveLock'"
+                        ),
+                        &[],
+                    )
+                    .unwrap()
+                    .get(0)
+            };
+            wait(|| held_locks() > 0, 10_000).expect(
+                "the first writer did not leave a session idle in a transaction with row locks",
+            );
+
+            // The restarted writer sends the same keys, with the default timeouts.
+            let (controller, errors) = crate::integrated::postgres::test::pg::test_circuit(
+                engine,
+                serde_json::from_value(json!({"workers": 1})).unwrap(),
+            );
+            let mut restarted = make_endpoint_from_config(
+                &make_config_with_extra_columns(1, Vec::new()),
+                controller.weak_inner(),
+            );
+            let batch = build_insert_batch(engine, &records);
+            let (done_tx, done) = crossbeam::channel::bounded(1);
+            std::thread::spawn(move || {
+                encode_batch(&mut restarted, &batch);
+                let _ = done_tx.send(());
+            });
+            done.recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the restarted writer is still waiting for the dead session's row locks");
+
+            assert!(
+                errors.try_recv().is_err(),
+                "the restarted writer reported an error"
+            );
+            assert_eq!(query_all(&mut client), records);
+            drop(dead);
             controller.stop().unwrap();
         }
 

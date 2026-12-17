@@ -33,6 +33,8 @@ in the PostgreSQL table.
 | `on_conflict_do_nothing`         | bool    | `false`        | Specifies how the connector handles conflicts when executing an `INSERT` into a table with a primary key. By default, an existing row with the same key is overwritten. Setting this flag to `true` preserves the existing row and ignores the new insert. <p> This setting does not affect `UPDATE` statements, which always replace the value associated with the key.</p><p>**This setting has no effect when `mode = "cdc"`, since all operations are performed as append-only `INSERT`s into the target table. Any conflict in CDC mode will result in an error.**</p> |
 | `threads`                        | integer | `1`            | Number of parallel worker threads used to write to PostgreSQL. Each worker opens its own connection and handles a disjoint partition of the data. Increasing this value can improve throughput for large batches. Must be at least 1.                                                                                                                                                                                                                                                                                                                                       |
 | `max_retries`                    | integer | no limit       | The number of times a worker thread writes a batch again after a failure that can go away, such as a lost connection or a read-only server. When not set, the connector writes the batch again until it succeeds. When `0`, it drops the batch at the first failure. See [connection loss and connection poolers](#connection-loss-and-connection-poolers).                                                                                                                                                                                                                 |
+| `lock_timeout`                   | string  | `"30s"`        | How long a statement of a batch waits for a lock that another session holds, such as `"30s"`. The connector sets it with `SET LOCAL lock_timeout` after it begins the transaction of each batch, which replaces any value from the server, a role, the database, or the `options` of the URI. When the wait ends, the connector writes the batch again. `"0s"` waits without a limit. See [a pipeline that stops with a transaction open](#a-pipeline-that-stops-with-a-transaction-open). |
+| `idle_in_transaction_timeout`    | string  | `"5m"`         | How long the server lets the connection of a worker thread stay idle inside an open transaction before it ends the session, such as `"5m"`. The connector sets it with `SET LOCAL idle_in_transaction_session_timeout` after it begins the transaction of each batch. `"0s"` sets no limit. See [a pipeline that stops with a transaction open](#a-pipeline-that-stops-with-a-transaction-open). |
 | `extra_columns`                  | array of strings |        | The list of PostgreSQL columns that the Feldera view does not write. The connector writes the value last set by the `set_extra_columns` command into each of them; see [Extra columns](#extra-columns).                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 [*]: Required fields
@@ -202,6 +204,39 @@ other outputs stop too. While the connector cannot write, no checkpoint
 completes and a request to suspend the pipeline waits. A checkpoint needs all
 output from before it to reach the sink. Set `max_retries` to limit the write
 attempts and drop the batch when it reaches the limit.
+
+#### A pipeline that stops with a transaction open
+
+If a pipeline pod dies during a network partition, PostgreSQL does not see the
+connection close. The session of the dead pod stays `idle in transaction` and
+keeps its row locks until the server notices that the client is gone, which
+can take 15 minutes or more. A restarted pipeline that writes the same keys
+waits for those locks.
+
+The connector limits this with two settings that it sends after `BEGIN` in
+each batch transaction, in one extra round trip:
+
+- `idle_in_transaction_timeout` (default `5m`) sets
+  `idle_in_transaction_session_timeout`. The server ends the session of a dead
+  pod after this time, and its locks go with it.
+- `lock_timeout` (default `30s`) sets `lock_timeout`. A statement that waits
+  for a lock longer than this fails with SQLSTATE `55P03`, and the connector
+  writes the batch again, so the wait appears in the connector status.
+
+Both use `SET LOCAL`, so they end with the transaction and work through
+PgBouncer in transaction mode. Both replace values from `ALTER ROLE`,
+`ALTER DATABASE`, the server configuration, and the `options` of the URI.
+Set a value to `"0s"` for no limit.
+
+The idle limit must be longer than the time a worker thread takes to encode
+rows between two flushes. A thread that exceeds it loses its transaction, and
+the connector writes the batch again, which costs a retry and loses no rows.
+The server accepts at most about 24.8 days, and the connector caps longer
+values at that.
+
+The server has similar settings that apply to every client: the server
+setting `idle_in_transaction_session_timeout`, the `tcp_keepalives_*` settings,
+and `idle_transaction_timeout` in PgBouncer.
 
 The teardown of the pipeline (after a suspend, or after a fatal error) does
 not wait for a server or a pooler that does not answer. A writer thread that

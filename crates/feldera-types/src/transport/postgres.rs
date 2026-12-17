@@ -1,3 +1,4 @@
+use crate::duration::ConfigDuration;
 use crate::secret::Secret;
 use crate::size::{ConfigSize, LegacySizeUnit};
 use serde::{Deserialize, Serialize};
@@ -439,12 +440,53 @@ pub struct PostgresWriterConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
 
+    /// How long a statement of a batch waits for a lock that another session holds,
+    /// for example `30s`. Unset selects the default, `30s`. `0s` waits without a limit.
+    ///
+    /// The connector sets this with `SET LOCAL lock_timeout` after it begins the
+    /// transaction of each batch. The value replaces any `lock_timeout` from the
+    /// server, from `ALTER ROLE` or `ALTER DATABASE`, or from the `options` of the URI,
+    /// for that transaction. When the wait ends, the connector writes the batch again,
+    /// as for any failure that can go away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, default = default_lock_timeout)]
+    pub lock_timeout: Option<ConfigDuration>,
+
+    /// How long the server lets the connection of a worker thread stay idle inside an
+    /// open transaction before it ends the session, for example `5m`. Unset selects
+    /// the default, `5m`. `0s` sets no limit.
+    ///
+    /// The connector sets this with `SET LOCAL idle_in_transaction_session_timeout` after
+    /// it begins the transaction of each batch. If a pipeline pod dies without closing its
+    /// connection, the server ends the session of the dead pod after this time and
+    /// releases its row locks, so a restarted pipeline does not wait for them.
+    /// A worker thread that encodes for longer than this between two flushes loses its
+    /// transaction, and the connector writes the batch again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, default = default_idle_in_transaction_timeout)]
+    pub idle_in_transaction_timeout: Option<ConfigDuration>,
+
     /// The names of the extra columns in the Postgres table that are not part of the view schema.
     ///
     /// These connector can write user-defined values, configured using the `set_extra_columns` connector command,
     /// to these columns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_columns: Vec<String>,
+}
+
+/// The `lock_timeout` of a batch transaction when the connector configuration does not set one.
+pub const DEFAULT_LOCK_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(30);
+
+/// The `idle_in_transaction_session_timeout` of a batch transaction when the connector
+/// configuration does not set one.
+pub const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(5 * 60);
+
+fn default_lock_timeout() -> String {
+    DEFAULT_LOCK_TIMEOUT.to_string()
+}
+
+fn default_idle_in_transaction_timeout() -> String {
+    DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT.to_string()
 }
 
 fn default_max_buffer_size() -> ConfigSize {
@@ -477,6 +519,18 @@ impl PostgresWriterConfig {
     pub fn max_write_attempts(&self) -> u64 {
         self.max_retries
             .map_or(u64::MAX, |retries| u64::from(retries) + 1)
+    }
+
+    /// The `lock_timeout` to set for each batch transaction, from [`Self::lock_timeout`].
+    pub fn lock_timeout(&self) -> ConfigDuration {
+        self.lock_timeout.unwrap_or(DEFAULT_LOCK_TIMEOUT)
+    }
+
+    /// The `idle_in_transaction_session_timeout` to set for each batch transaction, from
+    /// [`Self::idle_in_transaction_timeout`].
+    pub fn idle_in_transaction_timeout(&self) -> ConfigDuration {
+        self.idle_in_transaction_timeout
+            .unwrap_or(DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT)
     }
 
     pub fn validate(&self) -> Result<(), String> {

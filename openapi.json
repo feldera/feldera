@@ -15263,6 +15263,18 @@
                 },
                 "description": "The names of the extra columns in the Postgres table that are not part of the view schema.\n\nThese connector can write user-defined values, configured using the `set_extra_columns` connector command,\nto these columns."
               },
+              "idle_in_transaction_timeout": {
+                "type": "string",
+                "description": "How long the server lets the connection of a worker thread stay idle inside an\nopen transaction before it ends the session, for example `5m`. Unset selects\nthe default, `5m`. `0s` sets no limit.\n\nThe connector sets this with `SET LOCAL idle_in_transaction_session_timeout` after\nit begins the transaction of each batch. If a pipeline pod dies without closing its\nconnection, the server ends the session of the dead pod after this time and\nreleases its row locks, so a restarted pipeline does not wait for them.\nA worker thread that encodes for longer than this between two flushes loses its\ntransaction, and the connector writes the batch again.",
+                "default": "5m",
+                "nullable": true
+              },
+              "lock_timeout": {
+                "type": "string",
+                "description": "How long a statement of a batch waits for a lock that another session holds,\nfor example `30s`. Unset selects the default, `30s`. `0s` waits without a limit.\n\nThe connector sets this with `SET LOCAL lock_timeout` after it begins the\ntransaction of each batch. The value replaces any `lock_timeout` from the\nserver, from `ALTER ROLE` or `ALTER DATABASE`, or from the `options` of the URI,\nfor that transaction. When the wait ends, the connector writes the batch again,\nas for any failure that can go away.",
+                "default": "30s",
+                "nullable": true
+              },
               "max_buffer_size": {
                 "type": "string",
                 "description": "The maximum buffer size for a single operation, such as `\"1Mi\"`.\nNote that the buffers of `INSERT`, `UPDATE` and `DELETE` queries are\nseparate.\nDefault: `\"1Mi\"`.\n\nBefore release 0.367.0 this setting was `max_buffer_size_bytes`, a\nnumber of bytes. That name is deprecated but still read.",
