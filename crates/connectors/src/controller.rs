@@ -10808,7 +10808,9 @@ impl ControllerInner {
                         .ok_or_else(|| {
                             ControllerError::invalid_transport_configuration(
                                 endpoint_name,
-                                "'process' is set, but this pipeline runs no input connector in a process of its own",
+                                "'process' is set, but this pipeline runs no input connector in a process of its own; \
+                                 remove 'process' from the connector's configuration to run the connector in the \
+                                 pipeline",
                             )
                         })?
                         .map_err(|e| ControllerError::input_transport_error(endpoint_name, true, e))?
@@ -11173,7 +11175,9 @@ impl ControllerInner {
         if in_process && engine_source.0.is_none() {
             return Err(ControllerError::invalid_transport_configuration(
                 endpoint_name,
-                "'process' is set, but this pipeline runs no output connector in a process of its own",
+                "'process' is set, but this pipeline runs no output connector in a process of its own; \
+                 remove 'process' from the connector's configuration to run the connector in the \
+                 pipeline",
             ));
         }
 
