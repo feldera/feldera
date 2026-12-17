@@ -143,6 +143,21 @@ describe('useStagedProgramRestart: restart', () => {
     expect(api.postPipelineStartStaged).toHaveBeenCalledWith('p', 2, initial, 'allow')
   })
 
+  it('a restart that the user did not review waits for the approval', async () => {
+    mountWatcher()
+    poll(pipeline('Running', staged('Success')))
+    const done = restarts.restart(pipeline('Running', staged('Success')), 2, { isReviewed: false })
+    await settle()
+    poll(pipeline('Stopped', staged('Success')))
+    await done
+    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith(
+      'p',
+      2,
+      'running',
+      'await_approval'
+    )
+  })
+
   it('ends after the pipeline initializes with the staged program, not on an older poll', async () => {
     mountWatcher()
     poll(pipeline('Stopped', staged('Success')))
@@ -245,6 +260,20 @@ describe('useStagedProgramRestart: scheduled restart', () => {
     poll(pipeline('Stopped', staged('CompilingRust')))
     restarts.schedule(pipeline('Stopped'), 2, reviewed)
     poll(pipeline('Stopped', staged('Success')))
+    await settle()
+    expect(action.postPipelineAction).not.toHaveBeenCalled()
+    expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running', 'allow')
+  })
+
+  it('stays a restart when the pipeline stops before the staged program compiles', async () => {
+    mountWatcher()
+    poll(pipeline('Running', staged('CompilingRust')))
+    restarts.schedule(pipeline('Running'), 2, reviewed)
+    // Another client stops the pipeline
+    poll(pipeline('Stopped', staged('CompilingRust')))
+    poll(pipeline('Stopped', staged('Success')))
+    // The banner shows "Restarting", as the user asked for a restart
+    expect(entry()).toEqual({ phase: 'restarting', version: 2, isStart: false, isStarted: false })
     await settle()
     expect(action.postPipelineAction).not.toHaveBeenCalled()
     expect(api.postPipelineStartStaged).toHaveBeenCalledExactlyOnceWith('p', 2, 'running', 'allow')

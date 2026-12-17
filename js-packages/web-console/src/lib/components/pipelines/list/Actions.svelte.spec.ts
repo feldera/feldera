@@ -150,6 +150,17 @@ describe('Actions.svelte: Start of a stopped pipeline with a staged program', ()
     }
   )
 
+  it('starts the active program when the save before the start discards the staged program', async () => {
+    // The save restores the active program, so the manager discards the staged program
+    renderActions(pipeline('Stopped', staged('Success')), { latest: pipeline('Stopped') })
+    await startButton().click()
+    await expect
+      .poll(() => action.postPipelineAction)
+      .toHaveBeenCalledWith('p', 'start', expect.anything())
+    expect(stagedRestart.restart).not.toHaveBeenCalled()
+    expect(stagedRestart.schedule).not.toHaveBeenCalled()
+  })
+
   it('schedules the start of the version that the save before the start staged', async () => {
     // The open pipeline shows version 2, which compiled, but the save staged version 3
     const latest = pipeline('Stopped', staged('Pending', 3))

@@ -20,8 +20,8 @@ export type StagedProgramStartOptions = {
 
 /**
  * A restart with the staged program that this browser asked for. The manager does not know
- * about it, so it is lost on a page reload. `isStart` is set if the pipeline was stopped when
- * the user asked, so that the restart is only a start.
+ * about this restart, so a page reload loses it. `isStart` is set if the pipeline was stopped
+ * when the user asked, so that the restart is only a start.
  * - `scheduled`: restart when the staged program with `version` compiles.
  * - `restarting`: the pipeline stops, then starts with the staged program. `isStarted` is set
  *   after the start request, and the entry stays until the pipeline leaves `Initializing`.
