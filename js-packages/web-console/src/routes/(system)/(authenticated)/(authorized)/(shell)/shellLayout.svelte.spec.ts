@@ -32,7 +32,7 @@ vi.mock('#lib/compositions/health/useClusterHealth.svelte.ts', () => ({
   useClusterHealth: () => ({ current: undefined })
 }))
 vi.mock('#lib/compositions/usePipelineAction.svelte.ts', () => ({ usePipelineAction: () => {} }))
-// The layout mounts the restart watcher; nothing here exercises a staged program restart.
+// The layout mounts the restart watcher, and no test here restarts a pipeline with a staged program
 vi.mock('#lib/compositions/pipelines/useStagedProgramRestart.svelte.ts', () => ({
   useStagedProgramRestartWatcher: () => {}
 }))
