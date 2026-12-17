@@ -24,7 +24,11 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
-from tests.utils import LOCAL_FIXTURE_ROOT, DeltaTestLocation  # noqa: E402
+from tests.utils import (  # noqa: E402
+    BUILD_POINTER,
+    LOCAL_FIXTURE_ROOT,
+    DeltaTestLocation,
+)
 
 # Any existing file: the builder run is stubbed, only its bytes are hashed.
 _STUB_BUILDER = __file__
@@ -404,9 +408,7 @@ def remote_fixture(monkeypatch, tmp_path):
 
 def _age_pointer(root: pathlib.Path, loc, days: float) -> None:
     """Make the pointer next to ``loc``'s build look ``days`` old."""
-    pointer = (
-        root / pathlib.Path(loc.root_path).parent / DeltaTestLocation.BUILD_POINTER
-    )
+    pointer = root / pathlib.Path(loc.root_path).parent / BUILD_POINTER
     content = json.loads(pointer.read_text())
     content["created_s"] -= days * 24 * 3600
     pointer.write_text(json.dumps(content))
@@ -440,9 +442,7 @@ def test_damaged_pointer_is_rebuilt(remote, content):
     """A damaged pointer must not fail every test until someone deletes it."""
     ensure, builds, root = remote
     first = ensure()
-    pointer = (
-        root / pathlib.Path(first.root_path).parent / DeltaTestLocation.BUILD_POINTER
-    )
+    pointer = root / pathlib.Path(first.root_path).parent / BUILD_POINTER
     pointer.write_text(content)
     second = ensure()
 
