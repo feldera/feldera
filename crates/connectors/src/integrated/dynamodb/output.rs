@@ -427,7 +427,7 @@ impl DynamoDBWorker {
                             self.endpoint_id,
                             &self.endpoint_name,
                             false,
-                            anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &self.redactor)),
+                            crate::util::redact_non_unique_key_error(e, &self.redactor),
                             Some("dynamodb_uniqueness_violation"),
                         );
                     } else {

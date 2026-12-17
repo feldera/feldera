@@ -11766,7 +11766,7 @@ impl ControllerInner {
 
         command_handler
             .command(command)
-            .map_err(|e| ControllerError::command_error(endpoint_name, e.to_string().as_str()))
+            .map_err(|e| ControllerError::command_error(endpoint_name, &format!("{e:#}")))
     }
 
     fn send_command(&self, command: Command) {

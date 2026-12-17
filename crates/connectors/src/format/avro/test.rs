@@ -1752,6 +1752,13 @@ pub fn non_unique_keys(engine: &dyn ConnectorTestEngine) {
             .unwrap();
         encoder.consumer().batch_start(0, OutputBatchType::Delta);
         let error = encoder.encode(batch).unwrap_err();
+        let record = crate::format::find_first_error_with_user_data(&error)
+            .unwrap()
+            .user_data();
+        assert!(
+            record.contains(r#""id":1"#) && record.contains("foo"),
+            "{record}"
+        );
         assert!(
             error.to_string().contains(expected_error),
             "expected '{expected_error}' in '{error}'"

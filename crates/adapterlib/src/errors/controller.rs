@@ -25,7 +25,7 @@ use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use super::journal::StepError;
 use crate::{
-    format::{DATA_WITHHELD, ParseError},
+    format::{DATA_WITHHELD, ParseError, find_first_error_with_user_data},
     transport::Step,
 };
 pub use feldera_types::display_url::REDACTED;
@@ -1822,8 +1822,9 @@ impl ControllerError {
     /// Allows the text of a transport error in a log at the `info` level and
     /// above, if `allowed`. Give `true` only for a transport whose errors never
     /// hold pipeline data. Other errors keep their setting.
-    /// An error that holds a [`QuotesData`] keeps its text out of the log in
-    /// all cases.
+    /// An error that holds a [`QuotesData`] or an
+    /// [`ErrorWithUserData`](crate::format::ErrorWithUserData) keeps its text
+    /// out of the log in all cases.
     pub fn with_text_in_log(mut self, allowed: bool) -> Self {
         if let Self::InputTransportError {
             text_in_log, error, ..
@@ -1832,7 +1833,9 @@ impl ControllerError {
             text_in_log, error, ..
         } = &mut self
         {
-            *text_in_log = allowed && !QuotesData::is_in(error);
+            *text_in_log = allowed
+                && !QuotesData::is_in(error)
+                && find_first_error_with_user_data(error).is_none();
         }
         self
     }
@@ -2187,7 +2190,7 @@ mod field_error_tests {
 #[cfg(test)]
 mod log_message_test {
     use super::{ControllerError, QuotesData};
-    use crate::format::ParseError;
+    use crate::format::{ErrorWithUserData, ParseError};
     use anyhow::anyhow;
     use feldera_types::error::DetailedError;
 
@@ -2343,6 +2346,28 @@ mod log_message_test {
         let log = error.log_message();
         assert!(!log.contains(RECORD), "{log}");
         assert!(log.contains("kafka_in"), "{log}");
+    }
+
+    #[test]
+    fn output_record_stays_out_of_the_log_on_an_allowed_transport() {
+        let description = "cannot write key 'customer-42'";
+        let inner = ErrorWithUserData::new(description, RECORD, None);
+        let error = ControllerError::output_transport_error(
+            "orders_out",
+            false,
+            anyhow::Error::new(inner).context("writing a batch"),
+        )
+        .with_text_in_log(true);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "error on output endpoint 'orders_out': {description}\nInvalid fragment: '{RECORD}'"
+            )
+        );
+        let log = error.log_message();
+        assert!(log.contains("orders_out"), "{log}");
+        assert!(!log.contains("customer-42"), "{log}");
+        assert!(!log.contains(RECORD), "{log}");
     }
 
     /// The log text of a withheld transport error keeps the kind of an I/O

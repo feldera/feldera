@@ -93,20 +93,14 @@ impl BackoffError {
     /// captured, which runs to kilobytes whenever `RUST_BACKTRACE` is set and
     /// leaves no room under the cap the endpoint status applies.
     pub fn inner(self) -> anyhow::Error {
-        match self {
-            BackoffError::Permanent(error) | BackoffError::Temporary(error) => {
-                anyhow!("{error:#}")
-            }
-        }
+        let source = self.into_source();
+        anyhow!("{source:#}")
     }
 
-    /// Byte length of the formatted error chain, so a caller embedding a
-    /// payload in its context can size it to what [`Self::inner`] leaves over.
-    pub fn message_len(&self) -> usize {
+    /// Keep the classified driver error as the source of a statement error.
+    pub fn into_source(self) -> anyhow::Error {
         match self {
-            BackoffError::Permanent(error) | BackoffError::Temporary(error) => {
-                format!("{error:?}").len()
-            }
+            Self::Permanent(error) | Self::Temporary(error) => error,
         }
     }
 

@@ -178,11 +178,11 @@ trait BytesSerializer: Send {
     #[cfg(feature = "with-avro")]
     fn serialize_avro(
         &mut self,
-        _val: &dyn ErasedSerialize,
+        _val: &impl Serialize,
         _schema: &AvroSchema,
         _refs: &NamesRef<'_>,
         _strict: bool,
-    ) -> Result<AvroValue, AvroSerializerError> {
+    ) -> AnyResult<AvroValue> {
         unimplemented!()
     }
 }
@@ -247,12 +247,26 @@ impl BytesSerializer for AvroSerializer {
 
     fn serialize_avro(
         &mut self,
-        val: &dyn ErasedSerialize,
+        val: &impl Serialize,
         schema: &AvroSchema,
         refs: &NamesRef<'_>,
         strict: bool,
-    ) -> Result<AvroValue, AvroSerializerError> {
+    ) -> AnyResult<AvroValue> {
+        use feldera_adapterlib::format::ErrorWithUserData;
+
         val.serialize(AvroSchemaSerializer::new(schema, refs, strict))
+            .map_err(|error| match error {
+                AvroSerializerError::OutOfBounds { value, typ, schema } => ErrorWithUserData::new(
+                    format!("Value of type '{typ}' exceeds the range of Avro type {schema:?}."),
+                    &value,
+                    None,
+                )
+                .into(),
+                AvroSerializerError::MapKeyNotAString { key: Some(key) } => {
+                    ErrorWithUserData::new("Avro requires string map keys.", &key, None).into()
+                }
+                other => other.into(),
+            })
     }
 }
 
@@ -1167,6 +1181,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "with-avro")]
+    #[test]
+    fn avro_conversion_quotes_value_or_map_key() {
+        fn check(value: &impl Serialize, schema: &AvroSchema, expected: &str) {
+            let error = AvroSerializer
+                .serialize_avro(value, schema, &Default::default(), true)
+                .unwrap_err();
+            let quoted = feldera_adapterlib::format::find_first_error_with_user_data(&error)
+                .unwrap_or_else(|| panic!("{error:#}"));
+            assert_eq!(quoted.user_data(), expected);
+        }
+        check(&u32::MAX, &AvroSchema::Int, "4294967295");
+        let map = std::collections::BTreeMap::from([(27i32, true)]);
+        let map_schema = AvroSchema::parse_str(r#"{"type":"map","values":"boolean"}"#).unwrap();
+        check(&map, &map_schema, "Int(27)");
+    }
 
     #[test]
     fn json_output_keeps_float_text() {
