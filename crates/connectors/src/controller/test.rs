@@ -6067,6 +6067,8 @@ pub fn reused_input_name_before_stop_replays(engine: &dyn PipelineTestEngine) {
 
     // Journal an endpoint named `source`, then remove it.
     let (old_id, _) = add_file_input(&controller, &tempdir, "source", "old.csv");
+    // An endpoint that stays live up to the stop, which replay must keep.
+    add_file_input(&controller, &tempdir, "other", "other.csv");
     let steps = controller.status().global_metrics.total_completed_steps();
     controller.request_step();
     wait(
@@ -6106,6 +6108,57 @@ pub fn reused_input_name_before_stop_replays(engine: &dyn PipelineTestEngine) {
     controller.request_step();
     wait(|| held.load(Ordering::Acquire), 10_000).expect("no step polled the new endpoint");
     controller.stop().unwrap();
+
+    let controller = restart_from_journal(engine, &config);
+    assert!(
+        controller.input_endpoint_id_by_name("source").is_ok()
+            && controller.input_endpoint_id_by_name("other").is_ok(),
+        "replay removed the endpoint that was live at the stop"
+    );
+    controller.stop().unwrap();
+}
+
+/// A stop must finish even if an input endpoint never answers the step in
+/// progress.  The step gives up after `STOP_INPUT_TIMEOUT` and journals
+/// nothing, and the pipeline can restart from its journal.
+#[engine_test(requires(Storage, FaultTolerance))]
+pub fn silent_input_at_stop_times_out(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+
+    let tempdir = TempDir::new().unwrap();
+    let controller = start_exactly_once_controller(engine, &tempdir);
+    let config = controller.inner.status.pipeline_config.clone();
+    let (silent_id, _) = add_file_input(&controller, &tempdir, "silent", "silent.csv");
+    let silent = HeldQueueReader::wrap(&controller, silent_id);
+    silent.holding.store(true, Ordering::Release);
+
+    // Wait for a step that `silent` does not answer.
+    let polled = Arc::new(AtomicBool::new(false));
+    *controller.inner.collect_input_hook.lock().unwrap() = Some(Box::new({
+        let polled = polled.clone();
+        move |_inner, names| {
+            let silent = names.contains(&"silent");
+            polled.store(silent, Ordering::Release);
+            silent
+        }
+    }));
+    controller.request_step();
+    wait(|| polled.load(Ordering::Acquire), 10_000).expect("no step polled the endpoint");
+
+    // Stop in a thread, so that a stop that never finishes fails the test.
+    let start = std::time::Instant::now();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(controller.stop()).unwrap());
+    receiver
+        .recv_timeout(super::STOP_INPUT_TIMEOUT * 6)
+        .expect("the stop never finished")
+        .unwrap();
+    assert!(
+        start.elapsed() >= super::STOP_INPUT_TIMEOUT,
+        "the step did not wait for the endpoint before it gave up"
+    );
+    // Let the file reader see its `Disconnect`, so that its thread ends.
+    silent.forward_held();
 
     restart_from_journal(engine, &config).stop().unwrap();
 }
