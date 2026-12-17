@@ -4,6 +4,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperatorBase;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIncrementalConstantOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPInputMapWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
@@ -64,12 +65,14 @@ public class ToDotNodesVisitor extends CircuitVisitor {
         lastCircuit = this.currentCircuit;
     }
 
+    /** Fill of the nodes of input tables. */
+    static final String SOURCE_COLOR = " style=filled fillcolor=lightgrey";
+
     @Override
     public VisitDecision preorder(DBSPSourceBaseOperator node) {
         String name = (this.details > 0 ? (node.tableName + " ") : "") + node.operation;
-        String color = " style=filled fillcolor=lightgrey";
         this.stream.append(node.getNodeName(false))
-                .append(" [ shape=box " + color + " label=\"")
+                .append(" [ shape=box " + SOURCE_COLOR + " label=\"")
                 .append(node.getIdString())
                 .append(annotations(node))
                 .append(" ")
@@ -228,11 +231,11 @@ public class ToDotNodesVisitor extends CircuitVisitor {
         }
         switch (operator.operation) {
             case "waterline": return " style=filled fillcolor=lightgreen";
-            case "controlled_filter": return " style=filled fillcolor=cyan";
             case "apply", "apply2", "apply_n": return " style=filled fillcolor=yellow";
             default: break;
         }
-        if (operator.is(IStateful.class)) {
+        // An incremental constant only records that it has produced its value
+        if (operator.is(IStateful.class) && !operator.is(DBSPIncrementalConstantOperator.class)) {
             // There are more of these every day
             return STATEFUL_COLOR;
         }
@@ -319,10 +322,13 @@ public class ToDotNodesVisitor extends CircuitVisitor {
 
     /** Draws an operator with several outputs as a record: a cell with the id, the operation,
      * the annotations and {@code functions}, then one cell for each output, with its label.
+     * @param color      Graphviz attributes that fill the node; can be empty.
      * @param functions  The functions of the operator as text; can be empty. */
-    VisitDecision multiOutput(DBSPOperator node, String operation, String functions, String... outputs) {
+    VisitDecision multiOutput(DBSPOperator node, String color, String operation, String functions,
+                              String... outputs) {
         this.stream.append(node.getNodeName(false))
                 .append(" [ shape=record")
+                .append(color)
                 .append(" label=\"<pN>")
                 .append(node.getIdString())
                 .append(" ")
@@ -342,7 +348,8 @@ public class ToDotNodesVisitor extends CircuitVisitor {
     /** Port 0 is the data; port 1, E, is the error stream; port 2, W, is the waterline. */
     @Override
     public VisitDecision preorder(DBSPInputMapWithWaterlineOperator node) {
-        return this.multiOutput(node, node.operation + " " + node.tableName, "", "out", "E", "W");
+        return this.multiOutput(
+                node, SOURCE_COLOR, node.operation + " " + node.tableName, "", "out", "E", "W");
     }
 
     /** Port 0 is the data; port 1, E, is the error stream. */
@@ -353,21 +360,22 @@ public class ToDotNodesVisitor extends CircuitVisitor {
             // additional quoting needed in operators with ports
             functions = "(" + quoteSymbols(this.convertFunction(node.function)) + ", " +
                     quoteSymbols(this.convertFunction(node.error)) + ")\\l";
-        return this.multiOutput(node, shorten(node.operation), functions, "out", "E");
+        return this.multiOutput(node, "", shorten(node.operation), functions, "out", "E");
     }
 
     /** Port 0, spine, holds the changes of the step folded into one spine; port 1, changes, is a
      * snapshot of that spine. */
     @Override
     public VisitDecision preorder(DBSPAccumulatorOperator node) {
-        return this.multiOutput(node, DBSPAccumulatorOperator.OPERATION, "", "spine", "changes");
+        return this.multiOutput(node, "", DBSPAccumulatorOperator.OPERATION, "", "spine", "changes");
     }
 
     /** Port 0, sums, holds the changes of the sums of each group; port 1, changes, holds the
      * changes of the aggregate. */
     @Override
     public VisitDecision preorder(DBSPLinearAggregateKernelOperator node) {
-        return this.multiOutput(node, DBSPLinearAggregateKernelOperator.OPERATION, "", "sums", "changes");
+        return this.multiOutput(
+                node, "", DBSPLinearAggregateKernelOperator.OPERATION, "", "sums", "changes");
     }
 
     @Override
