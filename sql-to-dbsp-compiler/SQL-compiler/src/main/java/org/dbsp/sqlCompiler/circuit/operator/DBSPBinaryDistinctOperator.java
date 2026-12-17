@@ -16,7 +16,7 @@ import org.dbsp.sqlCompiler.compiler.backend.JsonDecoder;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 
-/** This operator does not exist in DBSP, it is purely used while computing monotonicity */
+/** This operator does not exist in DBSP, it is purely used while computing waterlines */
 @NonCoreIR
 public final class DBSPBinaryDistinctOperator extends DBSPBinaryOperator
         implements IContainsIntegrator, IIncremental {
