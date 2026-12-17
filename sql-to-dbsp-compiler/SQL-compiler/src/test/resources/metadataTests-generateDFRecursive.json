@@ -500,5 +500,19 @@
     "    on prev.n = curr.n - 1",
     "    where curr.n < 10 and prev.n < 10",
     ");"
-  ]
+  ],
+  "lineage": {
+    "relations": [
+      {"name": "input", "kind": "table", "columns": ["x"]},
+      {"name": "fibonacci", "kind": "view", "columns": ["n", "value"]}
+    ],
+    "columns": [
+      [[]],
+      [[[1,0,"D:T"]], [[1,1,"D:T"]]]
+    ],
+    "rows": [
+      [],
+      [[1,0,"I:F"],[1,0,"I:J"]]
+    ]
+  }
 }

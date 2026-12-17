@@ -1246,6 +1246,7 @@ export type Dataflow = {
   calcite_plan: {
     [key: string]: CalcitePlan
   }
+  lineage?: Lineage | null
   mir: {
     [key: string]: MirNode
   }
@@ -3940,6 +3941,49 @@ export type LicenseValidity =
        */
       DoesNotExistOrNotConfirmed: string
     }
+
+/**
+ * Lineage of all relations (tables and views) of a program.
+ */
+export type Lineage = {
+  /**
+   * Parallel to `relations`, and inside each item parallel to `LineageRelation::columns`:
+   * the upstream columns that flow into the value of each column.
+   */
+  columns: Array<Array<Array<LineageEdge>>>
+  /**
+   * Every table and view of the program, in declaration order.
+   */
+  relations: Array<LineageRelation>
+  /**
+   * Parallel to `relations`: the upstream columns that decide which rows a relation
+   * contains, but do not flow into a column value (filter and join conditions,
+   * grouping and window keys).
+   */
+  rows: Array<Array<LineageEdge>>
+}
+
+/**
+ * An upstream column: `[relation index, column index, kind]`.
+ */
+export type LineageEdge = [number | LineageKind, number | LineageKind, number | LineageKind]
+
+/**
+ * How an upstream column contributes, after the OpenLineage transformation subtypes.
+ * `D:` kinds flow into a column value, `I:` kinds decide which rows exist.
+ */
+export type LineageKind = 'D:I' | 'D:T' | 'D:A' | 'I:F' | 'I:J' | 'I:G' | 'I:S' | 'I:W' | 'I:C'
+
+/**
+ * A table or view.
+ */
+export type LineageRelation = {
+  columns: Array<string>
+  kind: LineageRelationKind
+  name: string
+}
+
+export type LineageRelationKind = 'table' | 'view' | 'local_view'
 
 /**
  * A role assignable to a tenant member: `read`, `write`, or `admin`. `owner`

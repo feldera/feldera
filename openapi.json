@@ -10464,6 +10464,14 @@
               "$ref": "#/components/schemas/CalcitePlan"
             }
           },
+          "lineage": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Lineage"
+              }
+            ],
+            "nullable": true
+          },
           "mir": {
             "type": "object",
             "additionalProperties": {
@@ -13087,6 +13095,110 @@
               }
             }
           }
+        ]
+      },
+      "Lineage": {
+        "type": "object",
+        "description": "Lineage of all relations (tables and views) of a program.",
+        "required": [
+          "relations",
+          "columns",
+          "rows"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/LineageEdge"
+                }
+              }
+            },
+            "description": "Parallel to `relations`, and inside each item parallel to `LineageRelation::columns`:\nthe upstream columns that flow into the value of each column."
+          },
+          "relations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LineageRelation"
+            },
+            "description": "Every table and view of the program, in declaration order."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/LineageEdge"
+              }
+            },
+            "description": "Parallel to `relations`: the upstream columns that decide which rows a relation\ncontains, but do not flow into a column value (filter and join conditions,\ngrouping and window keys)."
+          }
+        }
+      },
+      "LineageEdge": {
+        "type": "array",
+        "items": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "$ref": "#/components/schemas/LineageKind"
+            }
+          ]
+        },
+        "description": "An upstream column: `[relation index, column index, kind]`.",
+        "maxItems": 3,
+        "minItems": 3
+      },
+      "LineageKind": {
+        "type": "string",
+        "description": "How an upstream column contributes, after the OpenLineage transformation subtypes.\n`D:` kinds flow into a column value, `I:` kinds decide which rows exist.",
+        "enum": [
+          "D:I",
+          "D:T",
+          "D:A",
+          "I:F",
+          "I:J",
+          "I:G",
+          "I:S",
+          "I:W",
+          "I:C"
+        ]
+      },
+      "LineageRelation": {
+        "type": "object",
+        "description": "A table or view.",
+        "required": [
+          "name",
+          "kind",
+          "columns"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LineageRelationKind"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "LineageRelationKind": {
+        "type": "string",
+        "enum": [
+          "table",
+          "view",
+          "local_view"
         ]
       },
       "MemberRole": {

@@ -181,5 +181,19 @@
   "sources": [
     "CREATE TABLE T (COL1 INT NOT NULL, COL2 DOUBLE NOT NULL);",
     "CREATE VIEW V AS SELECT SUM(COL1) FROM T;"
-  ]
+  ],
+  "lineage": {
+    "relations": [
+      {"name": "t", "kind": "table", "columns": ["col1", "col2"]},
+      {"name": "v", "kind": "view", "columns": ["EXPR$0"]}
+    ],
+    "columns": [
+      [[], []],
+      [[[0,0,"D:A"]]]
+    ],
+    "rows": [
+      [],
+      []
+    ]
+  }
 }

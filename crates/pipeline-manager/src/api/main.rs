@@ -360,6 +360,11 @@ It contains the following fields:
         feldera_ir::Operand,
         feldera_ir::Op,
         feldera_ir::Condition,
+        feldera_ir::Lineage,
+        feldera_ir::LineageEdge,
+        feldera_ir::LineageKind,
+        feldera_ir::LineageRelation,
+        feldera_ir::LineageRelationKind,
         feldera_types::config::ProgramIr,
         feldera_types::config::UdfLibrary,
 

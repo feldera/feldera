@@ -5,10 +5,12 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 mod hir;
+mod lineage;
 mod lir;
 mod mir;
 
 pub use hir::{CalciteId, CalcitePlan, Condition, Op, Operand, Rel};
+pub use lineage::{Lineage, LineageEdge, LineageKind, LineageRelation, LineageRelationKind};
 pub use lir::{LirCircuit, LirEdge, LirNode, LirNodeId, LirStreamId};
 pub use mir::{MirInput, MirNode, MirNodeId};
 use utoipa::ToSchema;
@@ -36,6 +38,10 @@ pub enum Changes {
 pub struct Dataflow {
     pub calcite_plan: HashMap<String, CalcitePlan>,
     pub mir: HashMap<MirNodeId, MirNode>,
+
+    /// Absent for programs compiled before the compiler computed lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<Lineage>,
 }
 
 impl Dataflow {
@@ -43,7 +49,11 @@ impl Dataflow {
         calcite_plan: HashMap<String, CalcitePlan>,
         mir: HashMap<MirNodeId, MirNode>,
     ) -> Self {
-        Self { calcite_plan, mir }
+        Self {
+            calcite_plan,
+            mir,
+            lineage: None,
+        }
     }
 
     /// Reports the changes to relations (views and tables) of a dataflow graph when

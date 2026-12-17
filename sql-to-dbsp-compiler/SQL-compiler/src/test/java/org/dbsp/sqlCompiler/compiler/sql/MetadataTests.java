@@ -221,6 +221,35 @@ public class MetadataTests extends BaseSQLTests {
     }
 
     @Test
+    public void dataflowLineage() throws IOException {
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE t(id INT NOT NULL PRIMARY KEY, a INT, b VARCHAR);
+                CREATE TABLE u(id INT NOT NULL, c INT);
+                CREATE LOCAL VIEW lv AS SELECT t.id, a + c AS s, b FROM t JOIN u ON t.id = u.id WHERE c > 0;
+                CREATE MATERIALIZED VIEW v AS SELECT b, SUM(s) AS total, COUNT(*) AS n FROM lv GROUP BY b;""");
+        DBSPCircuit circuit = compiler.getFinalCircuit(true);
+        Assert.assertNotNull(circuit);
+        StringBuilder builder = new StringBuilder();
+        compiler.getDataflow(builder, circuit);
+        ObjectMapper mapper = Utilities.deterministicObjectMapper();
+        JsonNode lineage = mapper.readTree(builder.toString()).get("lineage");
+        JsonNode expected = mapper.readTree("""
+                {"relations": [
+                  {"name": "t", "kind": "table", "columns": ["id", "a", "b"]},
+                  {"name": "u", "kind": "table", "columns": ["id", "c"]},
+                  {"name": "lv", "kind": "local_view", "columns": ["id", "s", "b"]},
+                  {"name": "v", "kind": "view", "columns": ["b", "total", "n"]}],
+                 "columns": [
+                  [[], [], []],
+                  [[], []],
+                  [[[0,0,"D:I"]], [[0,1,"D:T"],[1,1,"D:T"]], [[0,2,"D:I"]]],
+                  [[[2,2,"D:I"]], [[2,1,"D:A"]], []]],
+                 "rows": [[], [], [[0,0,"I:J"],[1,0,"I:J"],[1,1,"I:F"]], [[2,2,"I:G"]]]}""");
+        Assert.assertEquals(expected, lineage);
+    }
+
+    @Test
     public void issue3341() {
         String sql = """
                 CREATE FUNCTION F(x INTEGER NOT NULL) RETURNS INTEGER;
