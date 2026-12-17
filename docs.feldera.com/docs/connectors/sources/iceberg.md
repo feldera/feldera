@@ -30,6 +30,7 @@ The Iceberg input connector supports [fault tolerance](/pipelines/fault-toleranc
 | `transaction_mode`          | enum   | Determines how the connector breaks up its input into transactions. Supported values are `none` (default), `snapshot`, `catchup`, and `always`. See [below](#transactions) for details. |
 | `timestamp_column`          | string | Table column that serves as an event timestamp. When this option is specified, table rows are ingested in the timestamp order, respecting the [`LATENESS`](/sql/streaming#lateness-expressions) property of the column: each ingested row has a timestamp no more than `LATENESS` time units earlier than the most recent timestamp of any previously ingested row. See details [below](#ingesting-time-series-data-from-iceberg). |
 | `snapshot_filter`           | string | <p>Optional row filter.  When specified, only rows that satisfy the filter condition are included in the snapshot.  The condition must be a valid SQL Boolean expression that can be used in the `where` clause of the `select * from snapshot where ..` query.</p><p> This option can be used to specify the range of event times to include in the snapshot, e.g.: `ts BETWEEN TIMESTAMP '2005-01-01 00:00:00' AND TIMESTAMP '2010-12-31 23:59:59'`.</p>
+| `snapshot_chunk_size`       | string | <p>Minimum size of a group of data files, such as `"1Gi"`. Default: `"10Gi"`.</p><p>The connector reads the initial snapshot in groups and adds a resume point after each group. After a restart, it continues after the last group that it read. This applies only on one host without `timestamp_column`. If `transaction_mode` is not `none`, the pipeline must also resume open transactions. A group has at least as many data files as `io_workers` (default: `workers`). A size larger than the snapshot, such as `"1Pi"`, reads it in one group without resume points.</p>|
 | `snapshot_id`               | integer| <p>Optional table snapshot id.  When this option is set, the connector reads the specified snapshot of the table.</p><p>Note: at most one of `version` and `datetime` options can be specified.  When neither of the two options is specified, the latest snapshot of the table is used.</p>
 | `datetime`                  | string | <p>Optional timestamp for the snapshot in the ISO-8601/RFC-3339 format, e.g., "2024-12-09T16:09:53+00:00". When this option is set, the connector reads the version of the table as of the specified point in time (based on the server time recorded in the transaction log, not the event time encoded in the data). </p><p> Note: at most one of `version` and `datetime` options can be specified.  When neither of the two options is specified, the latest committed version of the table is used.</p>|
 | `end_snapshot_id`           | integer| <p>Optional final snapshot id. Valid only in `follow` and `snapshot_and_follow` modes. When set, the connector stops after fully ingesting the snapshot with this id, then signals end-of-input.</p><p>Iceberg snapshot ids are not ordered, so this bound is an exact match: the id must name a snapshot committed after the starting snapshot and already present in the table's current history. The connector rejects any other value at startup (including a not-yet-committed id) rather than follow forever.</p>|
@@ -247,16 +248,19 @@ How much a restart re-reads depends on `timestamp_column`:
 | Configuration | Checkpoint granularity | Re-read on restart |
 |---|---|---|
 | `timestamp_column` set (ordered read) | one [lateness](#ingesting-time-series-data-from-iceberg) range | at most the range in flight |
-| `timestamp_column` unset (unordered read) | the whole snapshot | the whole snapshot |
+| `timestamp_column` unset (unordered read), one host | one group of data files (see `snapshot_chunk_size`) | at most the group in flight |
+| `timestamp_column` unset (unordered read), distributed | the whole snapshot | the whole snapshot |
 
-An unordered read has no seekable interior boundary, so a checkpoint taken while it is in
-progress resumes by re-reading the whole snapshot. Set `timestamp_column` to get incremental,
-bounded-re-read checkpointing on large tables. Once the snapshot has been fully ingested, a
+If an unordered read does not use groups (see `snapshot_chunk_size`), a restart reads
+the whole snapshot again. Once the snapshot has been fully ingested, a
 restart resumes directly into the completed state and reads nothing further, regardless of
 `timestamp_column`.  In `snapshot_and_follow` mode, such a restart continues to follow the
 table after the last snapshot that the connector ingested, without reading the initial
 snapshot again.  If the table had no snapshot when the connector started, a restart follows
 the table from its first snapshot.
+
+After a fatal read error, the connector does not report end of input, so the pipeline does
+not complete. A checkpoint keeps the unread part of the snapshot, and a restart reads it.
 
 ## Distributed connectors
 

@@ -8,6 +8,8 @@
   merge-on-read DELETE and UPDATE.
 * `v3_variant`: a V3 table with a shredded VARIANT column, and merge-on-read
   DELETE and UPDATE. Iceberg 1.12 writes its manifests with variant bounds.
+* `v2_groups`, `v3_groups`: a V2 or V3 table of 12 data files, with
+  merge-on-read DELETE and UPDATE, for reads in groups of files.
 * `leftover_old`, then `leftover_new`: one V3 table. Iceberg 1.9 leaves a
   deletion vector in the table when a copy-on-write DELETE removes its data
   file. Iceberg 1.10 then drops that vector in a later commit.
@@ -244,6 +246,25 @@ def build_v2(spark, table: str) -> dict:
     return {"table": table, "start_snapshot_id": start}
 
 
+def build_groups(spark, table: str, format_version: int) -> dict:
+    create_table(spark, table, format_version)
+    insert(spark, table, 0, 120, files=12)
+    start = current_snapshot_id(spark, table)
+    # One delete or deletion vector for each data file.
+    spark.sql(f"DELETE FROM {table} WHERE id % 10 = 3")
+    spark.sql(f"UPDATE {table} SET name = concat('u', id) WHERE id % 10 = 7")
+    files = spark.sql(f"SELECT count(*) AS n FROM {table}.data_files").collect()[0]["n"]
+    assert files >= 12, f"the table has {files} data files"
+    return {
+        "table": table,
+        "start_snapshot_id": start,
+        "rows": [
+            [row["id"], row["name"]]
+            for row in spark.sql(f"SELECT id, name FROM {table} ORDER BY id").collect()
+        ],
+    }
+
+
 def live_leftover_vectors(spark, table: str) -> int:
     """Live deletion vectors whose data file is no longer in the table."""
     return spark.sql(f"""
@@ -401,6 +422,8 @@ BUILDERS = {
     "types": ("v3_types", build_types),
     "variant": ("v3_variant", build_variant),
     "v2": ("v2_mor", build_v2),
+    "v2_groups": ("v2_groups", lambda spark, table: build_groups(spark, table, 2)),
+    "v3_groups": ("v3_groups", lambda spark, table: build_groups(spark, table, 3)),
     "leftover_old": ("leftover", build_leftover_old),
     "leftover_new": ("leftover", build_leftover_new),
 }

@@ -758,6 +758,349 @@ pub fn localfs_input_test_resume_completed_snapshot(engine: &dyn PipelineTestEng
     pipeline.stop().unwrap();
 }
 
+const GROUP_TEST_ROWS_PER_FILE: usize = 20;
+
+/// With 4 workers and `snapshot_chunk_size: "1"`, 24 files make 6 groups of 4.
+const GROUP_TEST_FILES: usize = 24;
+
+/// Writes `data` with one file per [`GROUP_TEST_ROWS_PER_FILE`] rows. Returns the metadata path and the sorted files.
+fn create_localfs_table_of_files(data: &[Value]) -> (String, Vec<std::path::PathBuf>) {
+    let appends = data.len().div_ceil(GROUP_TEST_ROWS_PER_FILE).to_string();
+    let metadata_path = create_localfs_table(data, &["--appends", &appends]);
+    let table_dir = Path::new(&metadata_path)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let mut files = Vec::new();
+    let mut dirs = vec![table_dir.join("data")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "parquet")
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    assert_eq!(files.len(), appends.parse::<usize>().unwrap());
+    (metadata_path, files)
+}
+
+/// Groups return the same rows as one query, with and without a filter.
+#[engine_test(cfg(feature = "iceberg-tests-fs"))]
+pub fn localfs_input_test_snapshot_groups(engine: &dyn PipelineTestEngine) {
+    let data = data(GROUP_TEST_FILES * GROUP_TEST_ROWS_PER_FILE);
+    let (metadata_path, _files) = create_localfs_table_of_files(&data);
+    for (filter, keep) in [
+        (None, &(|_: &Value| true) as &dyn Fn(&Value) -> bool),
+        (Some("snapshot.i >= 100 and b"), &|row: &Value| {
+            row["i"].as_i64().unwrap() >= 100 && row["b"].as_bool().unwrap()
+        }),
+    ] {
+        let mut config = json!({
+            "metadata_location": metadata_path,
+            "snapshot_chunk_size": "1",
+        });
+        if let Some(filter) = filter {
+            config["snapshot_filter"] = json!(filter);
+        }
+        let (json_file, metrics) =
+            iceberg_snapshot_to_json(engine, &lateness_relation(), &[], config);
+        let expected: Vec<Value> = data.iter().filter(|row| keep(row)).cloned().collect();
+        assert_eq!(
+            output_zset(&lateness_relation(), json_file.path()),
+            expected_zset(&lateness_relation(), &expected),
+            "filter: {filter:?}"
+        );
+        assert_eq!(
+            metrics.get("input_connector_iceberg_phase").copied(),
+            Some(2.0)
+        );
+    }
+}
+
+/// A filter that does not compile stops the read without retries.
+#[engine_test(cfg(feature = "iceberg-tests-fs"))]
+pub fn localfs_input_test_snapshot_groups_bad_filter(engine: &dyn PipelineTestEngine) {
+    let data = data(GROUP_TEST_FILES * GROUP_TEST_ROWS_PER_FILE);
+    let (metadata_path, _files) = create_localfs_table_of_files(&data);
+    let config = json!({
+        "metadata_location": metadata_path,
+        "mode": "snapshot",
+        "snapshot_chunk_size": "1",
+        "snapshot_filter": "no_such_column > 5",
+    });
+    let out = NamedTempFile::new().unwrap();
+    let (pipeline, errors) = iceberg_input_pipeline_with_storage(
+        engine,
+        &lateness_relation(),
+        &[],
+        config,
+        &out.path().display().to_string(),
+        None,
+        false,
+    );
+    pipeline.start();
+    let fatal = std::iter::from_fn(|| errors.recv_timeout(std::time::Duration::from_secs(60)).ok())
+        .find(|error| error.contains("FATAL"))
+        .expect("no fatal error within 60 s");
+    assert!(fatal.contains("error compiling query"), "{fatal}");
+    pipeline.stop().unwrap();
+}
+
+/// `snapshot_last_task` of the completed frontier, if any.
+fn snapshot_group_position(pipeline: &Controller) -> Option<Value> {
+    pipeline
+        .status()
+        .input_status()
+        .values()
+        .next()
+        .and_then(|status| status.watermarks.completed_watermark())
+        .map(|watermark| watermark.metadata["snapshot_last_task"].clone())
+        .filter(|position| !position.is_null())
+}
+
+/// Calls `f` on each `snapshot_last_task` in the checkpoints under `storage_dir`. Returns the count.
+fn visit_checkpointed_snapshot_groups(
+    storage_dir: &Path,
+    f: &mut dyn FnMut(&serde_json::Map<String, Value>),
+) -> usize {
+    fn visit(value: &Value, f: &mut dyn FnMut(&serde_json::Map<String, Value>)) -> usize {
+        match value {
+            Value::Object(map) if map.contains_key("snapshot_last_task") => {
+                f(map);
+                1
+            }
+            Value::Object(map) => map.values().map(|value| visit(value, f)).sum(),
+            Value::Array(values) => values.iter().map(|value| visit(value, f)).sum(),
+            _ => 0,
+        }
+    }
+
+    let mut found = 0;
+    let mut dirs = vec![storage_dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.file_name() == Some(std::ffi::OsStr::new("state.json")) {
+                let state: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                found += visit(&state, f);
+            }
+        }
+    }
+    found
+}
+
+/// A restart reads only the groups after the checkpoint and loses no row.
+#[engine_test(
+    cfg(feature = "iceberg-tests-fs"),
+    requires(Storage, Checkpoints, SuspendResume)
+)]
+pub fn localfs_input_test_snapshot_group_resume(engine: &dyn PipelineTestEngine) {
+    snapshot_group_resume_test(engine, false);
+}
+
+/// After a fatal error, the checkpoint keeps the unread groups.
+#[engine_test(
+    cfg(feature = "iceberg-tests-fs"),
+    requires(Storage, Checkpoints, SuspendResume)
+)]
+pub fn localfs_input_test_snapshot_group_fatal_error(engine: &dyn PipelineTestEngine) {
+    snapshot_group_resume_test(engine, true);
+}
+
+/// After a fatal error, an ordered read keeps the unread snapshot in the checkpoint.
+#[engine_test(
+    cfg(feature = "iceberg-tests-fs"),
+    requires(Storage, Checkpoints, SuspendResume)
+)]
+pub fn localfs_input_test_ordered_fatal_error_keeps_unread(engine: &dyn PipelineTestEngine) {
+    // A broken file fails the query for the timestamp bounds. A broken `s`
+    // column fails only the read of the range.
+    for whole_file in [true, false] {
+        ordered_fatal_error_test(engine, whole_file);
+    }
+}
+
+/// Overwrites the data of column `s` in the Parquet file `path`, and keeps its footer.
+fn break_column_s(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
+        .parse_and_finish(&bytes::Bytes::from(bytes.clone()))
+        .unwrap();
+    for row_group in metadata.row_groups() {
+        let column = row_group
+            .columns()
+            .iter()
+            .find(|column| column.column_path().string() == "s")
+            .unwrap();
+        let (start, length) = column.byte_range();
+        bytes[start as usize..(start + length) as usize].fill(0xff);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn ordered_fatal_error_test(engine: &dyn PipelineTestEngine, whole_file: bool) {
+    let data = data(GROUP_TEST_ROWS_PER_FILE);
+    let (metadata_path, files) = create_localfs_table_of_files(&data);
+    let storage_dir = tempfile::TempDir::new().unwrap();
+    let config = json!({
+        "metadata_location": metadata_path,
+        "mode": "snapshot",
+        "timestamp_column": "ts",
+        "max_retries": 0,
+    });
+    let run = |out: &NamedTempFile| {
+        iceberg_input_pipeline_with_storage(
+            engine,
+            &lateness_relation(),
+            &[],
+            config.clone(),
+            &out.path().display().to_string(),
+            Some(storage_dir.path()),
+            false,
+        )
+    };
+    let contents = std::fs::read(&files[0]).unwrap();
+    if whole_file {
+        std::fs::write(&files[0], b"not a parquet file").unwrap();
+    } else {
+        break_column_s(&files[0]);
+    }
+    let first_out = NamedTempFile::new().unwrap();
+    let (pipeline, errors) = run(&first_out);
+    pipeline.start();
+    wait(|| !errors.is_empty(), 60_000).expect("no fatal error");
+    suspend_and_stop(pipeline);
+    std::fs::write(&files[0], contents).unwrap();
+
+    let second_out = NamedTempFile::new().unwrap();
+    let (pipeline, _errors) = run(&second_out);
+    pipeline.start();
+    wait(|| pipeline.pipeline_complete(), 60_000).expect("timed out resuming the snapshot");
+    pipeline.stop().unwrap();
+    assert_eq!(
+        output_zset(&lateness_relation(), second_out.path()),
+        expected_zset(&lateness_relation(), &data),
+        "the restart must read the rows that the failed run did not read (whole_file: {whole_file})"
+    );
+}
+
+fn row_ids(zset: &ZSet) -> std::collections::BTreeSet<i32> {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int32Type;
+    let (batch, _weights) = zset.to_batch().unwrap();
+    batch
+        .column_by_name("i")
+        .unwrap()
+        .as_primitive::<Int32Type>()
+        .values()
+        .iter()
+        .copied()
+        .collect()
+}
+
+fn snapshot_group_resume_test(engine: &dyn PipelineTestEngine, fatal: bool) {
+    let data = data(GROUP_TEST_FILES * GROUP_TEST_ROWS_PER_FILE);
+    let (metadata_path, files) = create_localfs_table_of_files(&data);
+    let storage_dir = tempfile::TempDir::new().unwrap();
+    // A changed config makes the second run read from the start.
+    let mut config = json!({
+        "metadata_location": metadata_path,
+        "mode": "snapshot",
+        "snapshot_chunk_size": "1",
+    });
+    if fatal {
+        config["max_retries"] = json!(0);
+    }
+    let run = |out: &NamedTempFile| {
+        iceberg_input_pipeline_with_storage(
+            engine,
+            &lateness_relation(),
+            &[],
+            config.clone(),
+            &out.path().display().to_string(),
+            Some(storage_dir.path()),
+            false,
+        )
+    };
+
+    let unreadable = &files[9];
+    let contents = std::fs::read(unreadable).unwrap();
+    // The first run cannot read file 9, so it stops before group 8..12.
+    std::fs::write(unreadable, b"not a parquet file").unwrap();
+    let first_out = NamedTempFile::new().unwrap();
+    let (pipeline, errors) = run(&first_out);
+    pipeline.start();
+    let last_read = files[7].display().to_string();
+    wait(
+        || {
+            (!fatal || !errors.is_empty())
+                && snapshot_group_position(&pipeline).is_some_and(|position| {
+                    position["path"].as_str().unwrap().ends_with(&last_read)
+                })
+        },
+        60_000,
+    )
+    .expect("timed out waiting for the groups before the unreadable file");
+    suspend_and_stop(pipeline);
+    std::fs::write(unreadable, contents).unwrap();
+
+    let found = visit_checkpointed_snapshot_groups(storage_dir.path(), &mut |resume_info| {
+        assert_eq!(
+            resume_info["required_features"],
+            json!(["iceberg_snapshot_groups"]),
+            "an older version must refuse a checkpoint taken between groups"
+        );
+        assert!(
+            resume_info["snapshot_last_task"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with(&last_read),
+            "the checkpoint must point after the last file read: {resume_info:?}"
+        );
+    });
+    assert!(found > 0, "no checkpoint between groups");
+
+    let second_out = NamedTempFile::new().unwrap();
+    let (pipeline, _errors) = run(&second_out);
+    pipeline.start();
+    wait(|| pipeline.pipeline_complete(), 60_000).expect("timed out resuming the snapshot");
+    let resumed = iceberg_connector_metrics(&pipeline)
+        .get("input_connector_iceberg_snapshot_records_total")
+        .copied();
+    pipeline.stop().unwrap();
+    let unread = (GROUP_TEST_FILES - 8) * GROUP_TEST_ROWS_PER_FILE;
+    assert_eq!(
+        resumed,
+        Some(unread as f64),
+        "the resumed run must read only the files after the checkpoint"
+    );
+    let second = output_zset(&lateness_relation(), second_out.path());
+    assert_eq!(second.len(), unread);
+
+    // Only rows that the second run read can repeat.
+    let mut extra = output_zset(&lateness_relation(), first_out.path());
+    extra.add(&second).unwrap();
+    extra
+        .add(&expected_zset(&lateness_relation(), &data).negate())
+        .unwrap();
+    let (_rows, weights) = extra.to_batch().unwrap();
+    assert!(
+        weights.iter().all(|weight| *weight > 0),
+        "the two runs missed a row"
+    );
+    assert!(row_ids(&extra).is_subset(&row_ids(&second)));
+}
+
 #[engine_test(cfg(feature = "iceberg-tests-glue"))]
 pub fn glue_s3_input_test(engine: &dyn PipelineTestEngine) {
     // Read delta table unordered.
@@ -1189,6 +1532,93 @@ pub fn rest_follow_resume_does_not_reread_snapshot(engine: &dyn PipelineTestEngi
     let zset = follow_output_zset(second_out.path());
     assert_eq!(zset.len(), 5, "the snapshot was read again");
     assert_eq!(zset, follow_expected_zset(&all[5..]));
+}
+
+/// `snapshot_and_follow`: a connector that resumes between two groups of the
+/// snapshot reads the rest of the snapshot, then follows the table.
+#[engine_test(
+    cfg(feature = "iceberg-tests-follow"),
+    requires(Storage, Checkpoints, SuspendResume),
+    services(S3)
+)]
+pub fn rest_follow_resume_between_snapshot_groups(engine: &dyn PipelineTestEngine) {
+    const FILES: usize = 12;
+    let all = data(FILES + 3);
+    let ns = env_or("FELDERA_ICEBERG_NAMESPACE", "follow_ns");
+    let table = &format!("{ns}.resume_snapshot_groups");
+    let storage_dir = tempfile::TempDir::new().unwrap();
+    let mut config = rest_follow_config(table, "snapshot_and_follow");
+    config["snapshot_chunk_size"] = json!("1");
+    let run = |out: &NamedTempFile| {
+        iceberg_input_pipeline_with_storage(
+            engine,
+            &lateness_relation(),
+            &[],
+            config.clone(),
+            &out.path().display().to_string(),
+            Some(storage_dir.path()),
+            false,
+        )
+    };
+
+    follow_table_create_empty(table);
+    // File `k` in manifest order holds row `k`.
+    let manifest_files = follow_table_append_files(table, &all[..FILES]);
+    assert_eq!(
+        manifest_files.len(),
+        FILES,
+        "expected one data file per row"
+    );
+    // The connector reads the files in path order.
+    let mut files = manifest_files.clone();
+    files.sort();
+
+    // The first run cannot read file 9, so it stops before group 8..12.
+    follow_table_file_op("break-file", table, &files[9]);
+    let first_out = NamedTempFile::new().unwrap();
+    let (pipeline, _errors) = run(&first_out);
+    pipeline.start();
+    wait(
+        || {
+            snapshot_group_position(&pipeline)
+                .is_some_and(|position| position["path"].as_str().unwrap() == files[7].as_str())
+        },
+        120_000,
+    )
+    .expect("timed out waiting for the groups before the broken file");
+    suspend_and_stop(pipeline);
+    follow_table_file_op("restore-file", table, &files[9]);
+
+    // Resume after another snapshot.  The rest of the first snapshot and the
+    // new rows are new.
+    follow_table_op("append", table, &all[FILES..]);
+    let second_out = NamedTempFile::new().unwrap();
+    let (pipeline, _errors) = run(&second_out);
+    pipeline.start();
+    let unread: Vec<Value> = manifest_files
+        .iter()
+        .zip(&all)
+        .filter(|(file, _)| files[8..].contains(file))
+        .map(|(_, row)| row.clone())
+        .chain(all[FILES..].iter().cloned())
+        .collect();
+    let expected = follow_expected_zset(&unread);
+    wait(
+        || output_record_count(second_out.path()) >= expected.len(),
+        120_000,
+    )
+    .expect("timed out following the table");
+    // The connector reads the snapshot before it follows the table.
+    let snapshot_records = iceberg_connector_metrics(&pipeline)
+        .get("input_connector_iceberg_snapshot_records_total")
+        .copied();
+    pipeline.stop().unwrap();
+    assert_eq!(
+        snapshot_records,
+        Some((FILES - 8) as f64),
+        "the resumed run must read only the files after the checkpoint"
+    );
+    assert_eq!(follow_output_zset(second_out.path()), expected);
 }
 
 /// `snapshot_and_follow` on a table with no snapshot, read by a distributed
@@ -1839,6 +2269,17 @@ pub fn rest_follow_v3_reads_every_type(engine: &dyn PipelineTestEngine) {
     let expected = output_zset(&relation, snapshot_file.path());
     assert_eq!(expected.len(), types.row_count);
     assert_eq!(output_zset(&relation, json_file.path()), expected);
+
+    // The group reader reads every type, too.
+    let mut grouped = rest_follow_config_with(
+        &types.table,
+        "snapshot",
+        "snapshot_id",
+        json!(types.end_snapshot_id),
+    );
+    grouped["snapshot_chunk_size"] = json!("1");
+    let (grouped_file, _metrics) = iceberg_snapshot_to_json(engine, &relation, &[], grouped);
+    assert_eq!(output_zset(&relation, grouped_file.path()), expected);
 }
 
 /// The columns of `create_v3_tables.py --table=variant` that Feldera reads:
@@ -1977,6 +2418,37 @@ pub fn rest_follow_rejects_v2_delete_files(engine: &dyn PipelineTestEngine) {
         10.0
     );
     pipeline.stop().unwrap();
+}
+
+/// A snapshot read in groups of files applies each file's deletes.
+#[engine_test(cfg(feature = "iceberg-tests-follow"), services(S3))]
+pub fn rest_snapshot_groups_apply_deletes(engine: &dyn PipelineTestEngine) {
+    for name in ["v2_groups", "v3_groups"] {
+        let table = &spark_table(name);
+        let mut config = rest_follow_config(&table.table, "snapshot");
+        config["snapshot_chunk_size"] = json!("1");
+        let json_file = NamedTempFile::new().unwrap();
+        let (pipeline, err_receiver) = iceberg_input_pipeline(
+            engine,
+            &s3tables_relation(),
+            &[],
+            config,
+            &json_file.path().display().to_string(),
+        );
+        pipeline.start();
+        wait(
+            || pipeline.status().pipeline_complete() || !err_receiver.is_empty(),
+            120_000,
+        )
+        .expect("timed out reading the snapshot");
+        assert!(err_receiver.is_empty(), "{:?}", err_receiver.try_recv());
+        assert_eq!(
+            output_zset(&s3tables_relation(), json_file.path()),
+            spark_table_zset(table),
+            "{name}"
+        );
+        pipeline.stop().unwrap();
+    }
 }
 
 /// Output connector config for REST-catalog table `table` on the test store.

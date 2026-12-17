@@ -1,4 +1,5 @@
 use crate::catalog::{apply_fileio_defaults, storage_factory, CatalogConfig};
+use crate::groups::{chunk_ranges, SnapshotGroups, SnapshotGroupsProvider, SnapshotPosition};
 use crate::iceberg_input_serde_config;
 use crate::share::{IcebergShareTableProvider, ShareReporter};
 use anyhow::{anyhow, bail, Error as AnyError, Result as AnyResult};
@@ -19,9 +20,9 @@ use feldera_adapterlib::{
     format::{InputBuffer, ParseError, StagedInputBuffer},
     metrics::{ConnectorMetrics, ValueType},
     transport::{
-        parse_resume_info, DistributedInput, InputConsumer, InputEndpoint, InputQueue,
-        InputQueueEntry, InputReader, InputReaderCommand, IntegratedInputEndpoint, Resume,
-        Watermark,
+        parse_resume_info, require_resume_features, DistributedInput, InputConsumer, InputEndpoint,
+        InputQueue, InputQueueEntry, InputReader, InputReaderCommand, IntegratedInputEndpoint,
+        Resume, Watermark,
     },
     utils::arrow_layout::order_columns,
     utils::arrow_timestamps::{check_timestamp_columns, timestamps_to_micros},
@@ -42,6 +43,7 @@ use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::{
     config::{FtModel, PipelineConfig},
     program_schema::{Field, Relation},
+    size::ConfigSize,
     transport::iceberg::{
         IcebergCatalogType, IcebergIngestMode, IcebergReaderConfig, IcebergTransactionMode,
     },
@@ -72,6 +74,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
     sync::Arc,
     thread,
 };
@@ -468,6 +471,14 @@ struct IcebergResumeInfo {
     /// its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     snapshot_started: bool,
+
+    /// Last task that an unordered snapshot on one host read. A resume reads the tasks after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_last_task: Option<SnapshotPosition>,
+
+    /// Label of the snapshot transaction still open at `snapshot_last_task`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_transaction: Option<String>,
 }
 
 impl IcebergResumeInfo {
@@ -479,6 +490,8 @@ impl IcebergResumeInfo {
             eoi: false,
             following: false,
             snapshot_started: false,
+            snapshot_last_task: None,
+            snapshot_transaction: None,
         }
     }
 
@@ -490,6 +503,8 @@ impl IcebergResumeInfo {
             eoi: true,
             following: false,
             snapshot_started: false,
+            snapshot_last_task: None,
+            snapshot_transaction: None,
         }
     }
 
@@ -503,6 +518,8 @@ impl IcebergResumeInfo {
             eoi: false,
             following: false,
             snapshot_started: false,
+            snapshot_last_task: None,
+            snapshot_transaction: None,
         }
     }
 
@@ -515,6 +532,8 @@ impl IcebergResumeInfo {
             eoi: false,
             following: true,
             snapshot_started: false,
+            snapshot_last_task: None,
+            snapshot_transaction: None,
         }
     }
 
@@ -527,15 +546,43 @@ impl IcebergResumeInfo {
             eoi: false,
             following: true,
             snapshot_started: false,
+            snapshot_last_task: None,
+            snapshot_transaction: None,
+        }
+    }
+
+    /// Resume point after a snapshot group that ends at `last_task`.
+    fn snapshot_group(
+        snapshot_id: i64,
+        last_task: SnapshotPosition,
+        transaction: Option<String>,
+    ) -> Self {
+        Self {
+            snapshot_id: Some(snapshot_id),
+            snapshot_timestamp: None,
+            eoi: false,
+            following: false,
+            snapshot_started: false,
+            snapshot_last_task: Some(last_task),
+            snapshot_transaction: transaction,
         }
     }
 
     fn to_resume(&self) -> Resume {
-        Resume::Seek {
-            seek: serde_json::to_value(self).unwrap(),
+        let mut seek = serde_json::to_value(self).unwrap();
+        // An older runtime ignores the position and reads the whole snapshot again.
+        if self.snapshot_last_task.is_some() {
+            require_resume_features(&mut seek, &[SNAPSHOT_GROUPS_FEATURE]);
         }
+        Resume::Seek { seek }
     }
 }
+
+const SNAPSHOT_GROUPS_FEATURE: &str = "iceberg_snapshot_groups";
+
+const SNAPSHOT_GROUP_TABLE: &str = "snapshot_group";
+
+const DEFAULT_SNAPSHOT_CHUNK_SIZE: ConfigSize = ConfigSize::from_gib(10);
 
 /// Auxiliary data attached to input-queue entries so the connector can align
 /// checkpoints with snapshot read boundaries.
@@ -1075,6 +1122,10 @@ impl InputEndpoint for IcebergInputEndpoint {
         // Records are never deduplicated, hence at-least-once, not exactly-once.
         Some(FtModel::AtLeastOnce)
     }
+
+    fn resume_features(&self) -> &'static [&'static str] {
+        &[SNAPSHOT_GROUPS_FEATURE]
+    }
 }
 
 impl IntegratedInputEndpoint for IcebergInputEndpoint {
@@ -1197,6 +1248,14 @@ impl IcebergInputReader {
                     ),
                     IcebergResumeInfo {
                         snapshot_id: Some(snapshot_id),
+                        snapshot_last_task: Some(last),
+                        ..
+                    } => info!(
+                        "iceberg {}: resuming the initial snapshot {snapshot_id} after the task at byte {} of '{}'",
+                        endpoint.endpoint_name, last.start, last.path
+                    ),
+                    IcebergResumeInfo {
+                        snapshot_id: Some(snapshot_id),
                         ..
                     } => info!(
                         "iceberg {}: resuming with pinned snapshot {snapshot_id}",
@@ -1221,14 +1280,19 @@ impl IcebergInputReader {
         if let Some(resume_info) = &resume_info {
             *endpoint.last_resume_status.lock().unwrap() = Some(resume_info.clone());
             *endpoint.last_checkpointable_status.lock().unwrap() = resume_info.clone();
+            if let Some(label) = &resume_info.snapshot_transaction {
+                endpoint.continue_snapshot_transaction(label);
+            }
 
             // Seed the queue so the connector's completed frontier is
             // initialized from the resumed position. (The completion timestamp
-            // is approximate; the frontier is not itself checkpointed.)
+            // is approximate; the frontier is not itself checkpointed.) Use
+            // the status, because it names no transaction that this run did not continue.
+            let status = endpoint.last_resume_status.lock().unwrap().clone();
             endpoint.queue.push_with_aux(
                 (None, Vec::new()),
                 Utc::now(),
-                QueueEntry::ResumeInfo(Some(resume_info.clone())),
+                QueueEntry::ResumeInfo(status),
             );
         }
 
@@ -1373,6 +1437,9 @@ struct IcebergInputEndpointInner {
     /// [`Self::start_distributed_snapshot_transaction`] requested, until the
     /// snapshot query takes it.
     started_snapshot_transaction: Mutex<Option<Option<Option<String>>>>,
+
+    /// Transaction label that `snapshot_transaction_starts` already counts. Groups count a label once.
+    counted_snapshot_transaction: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -1445,6 +1512,7 @@ impl IcebergInputEndpointInner {
             redactor,
             startup_choice: Mutex::new(None),
             started_snapshot_transaction: Mutex::new(None),
+            counted_snapshot_transaction: Mutex::new(None),
         }
     }
 
@@ -1502,22 +1570,20 @@ impl IcebergInputEndpointInner {
             })
     }
 
-    /// Flush queued records to the circuit and, when a checkpoint is requested,
-    /// stop at a snapshot read boundary so the reported resume point is
-    /// consistent with the data flushed.
+    /// Flushes queued records to the circuit.
+    ///
+    /// Stops at each snapshot group position, so the pipeline sees each one.
+    /// With `checkpoint_requested`, it also stops at any position or rollback.
     fn queue(&self, checkpoint_requested: bool) {
-        let stop_at: &dyn Fn(&QueueEntry) -> bool = if checkpoint_requested {
-            &|entry: &QueueEntry| {
-                matches!(
-                    entry,
-                    QueueEntry::ResumeInfo(Some(_)) | QueueEntry::Rollback
-                )
+        let stop_at = |entry: &QueueEntry| match entry {
+            QueueEntry::ResumeInfo(Some(position)) => {
+                checkpoint_requested || position.snapshot_last_task.is_some()
             }
-        } else {
-            &|_: &QueueEntry| false
+            QueueEntry::ResumeInfo(None) => false,
+            QueueEntry::Rollback => checkpoint_requested,
         };
 
-        let (total, _, consumed_aux) = self.queue.flush_with_aux_until(stop_at);
+        let (total, _, consumed_aux) = self.queue.flush_with_aux_until(&stop_at);
 
         // The resume point is that of the last checkpointable boundary consumed;
         // if none was consumed, keep the previously reported status.
@@ -1578,6 +1644,7 @@ impl IcebergInputEndpointInner {
                     && !status.eoi
                     && !status.snapshot_started
                     && status.snapshot_timestamp.is_none()
+                    && status.snapshot_last_task.is_none()
             })
     }
 
@@ -1634,6 +1701,43 @@ impl IcebergInputEndpointInner {
             Vec::new(),
         );
         *self.started_snapshot_transaction.lock().unwrap() = Some(Some(label));
+    }
+
+    /// Continues the snapshot transaction `label` if the engine resumed it.
+    /// If not, the rest of the snapshot uses a new transaction.
+    fn continue_snapshot_transaction(&self, label: &str) {
+        let continues = self.config.transaction_mode != IcebergTransactionMode::None
+            && self.distributed.is_none()
+            && self.queue.resume_transaction(Some(label));
+        if !continues {
+            info!(
+                "iceberg {}: the engine did not resume snapshot transaction '{label}'. The rest of the snapshot uses a new transaction.",
+                self.endpoint_name
+            );
+            self.last_checkpointable_status
+                .lock()
+                .unwrap()
+                .snapshot_transaction = None;
+            if let Some(status) = self.last_resume_status.lock().unwrap().as_mut() {
+                status.snapshot_transaction = None;
+            }
+            return;
+        }
+        info!(
+            "iceberg {}: continuing the snapshot transaction '{label}'",
+            self.endpoint_name
+        );
+        // Keep new labels distinct from `label`.
+        if let Some(index) = label
+            .rsplit_once('-')
+            .and_then(|(_, index)| index.parse::<usize>().ok())
+        {
+            self.transaction_index
+                .fetch_max(index + 1, Ordering::AcqRel);
+        }
+        *self.started_snapshot_transaction.lock().unwrap() = Some(Some(Some(label.to_string())));
+        // The run that started it counted it.
+        *self.counted_snapshot_transaction.lock().unwrap() = Some(label.to_string());
     }
 
     /// Returns the label of the transaction for a snapshot query: the one that
@@ -1739,35 +1843,249 @@ impl IcebergInputEndpointInner {
         }
     }
 
-    /// Load the entire table snapshot as a single
-    /// `select <used_columns> where <filter>` query.
+    /// Reads the snapshot with `select <used_columns> where <filter>`, in one
+    /// query or in groups (see [`Self::snapshot_groups`]).
     async fn read_unordered_snapshot(
         &self,
+        table: &IcebergTable,
+        snapshot_id: Option<i64>,
         used_columns: &[String],
         input_stream: &mut dyn ArrowStream,
         receiver: &mut Receiver<PipelineState>,
-    ) {
+    ) -> bool {
         let column_names = used_column_list(used_columns);
+        let query = |table: &str| {
+            let query = format!("select {column_names} from {table}");
+            match &self.config.snapshot_filter {
+                Some(filter) => format!("{query} where {filter}"),
+                None => query,
+            }
+        };
 
-        let mut snapshot_query = format!("select {column_names} from snapshot");
-        if let Some(filter) = &self.config.snapshot_filter {
-            snapshot_query = format!("{snapshot_query} where {filter}");
+        // The alias keeps `snapshot.`-qualified filters valid.
+        let group_query = query(&format!("{SNAPSHOT_GROUP_TABLE} as snapshot"));
+        let groups = match self
+            .snapshot_groups(table, snapshot_id, &group_query, receiver)
+            .await
+        {
+            Ok(groups) => groups,
+            Err(e) => {
+                let _ = self.datafusion.deregister_table(SNAPSHOT_GROUP_TABLE);
+                let message = format!("error reading the initial snapshot: {e}");
+                self.consumer
+                    .update_connector_health(ConnectorHealth::unhealthy(&message));
+                self.consumer.report_diagnostic(
+                    true,
+                    ConnectorDiagnostic::from_anyhow(anyhow!(message), &self.redactor),
+                    Some("iceberg-read"),
+                );
+                return false;
+            }
+        };
+        if let Some((groups, ranges)) = groups {
+            let read = self
+                .read_snapshot_groups(
+                    snapshot_id.unwrap(),
+                    &groups,
+                    ranges,
+                    &group_query,
+                    input_stream,
+                    receiver,
+                )
+                .await;
+            // Release the planned tasks.
+            let _ = self.datafusion.deregister_table(SNAPSHOT_GROUP_TABLE);
+            return read;
         }
 
-        // Execute the snapshot query; push snapshot data to the circuit.
+        let snapshot_query = query("snapshot");
         info!(
             "iceberg {}: reading initial snapshot: {snapshot_query}",
             self.endpoint_name,
         );
-
-        self.execute_snapshot_query(&snapshot_query, "initial snapshot", input_stream, receiver)
+        let read = self
+            .execute_snapshot_query(
+                &snapshot_query,
+                "initial snapshot",
+                self.snapshot_transaction_label(),
+                input_stream,
+                receiver,
+            )
             .await;
+        if read {
+            info!(
+                "iceberg {}: finished reading initial snapshot",
+                self.endpoint_name,
+            );
+        }
+        read
+    }
 
-        //let _ = self.datafusion.deregister_table("snapshot");
+    fn resume_last_task(&self) -> Option<SnapshotPosition> {
+        self.last_resume_status
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|status| status.snapshot_last_task.clone())
+    }
+
+    /// Fails on a group position, because the hosts did not read the snapshot in groups.
+    fn check_share_resume(&self) -> AnyResult<()> {
+        if let Some(after) = self.resume_last_task() {
+            bail!(
+                "a distributed connector cannot resume the initial snapshot from a position that one host wrote (after '{}'). Run the pipeline on one host to resume from it.",
+                after.path
+            );
+        }
+        Ok(())
+    }
+
+    /// Minimum group size in bytes. It is `u64::MAX` in a transaction that the
+    /// engine cannot resume, because a restart cannot use a group position there.
+    fn snapshot_group_bytes(&self) -> u64 {
+        if self.config.transaction_mode != IcebergTransactionMode::None
+            && !self.consumer.resumes_open_transactions()
+        {
+            return u64::MAX;
+        }
+        self.config
+            .snapshot_chunk_size
+            .unwrap_or(DEFAULT_SNAPSHOT_CHUNK_SIZE)
+            .as_bytes()
+    }
+
+    /// Plans the unread tasks as [`SNAPSHOT_GROUP_TABLE`] and returns their groups,
+    /// or `None` to read the snapshot in one query.
+    async fn snapshot_groups(
+        &self,
+        table: &IcebergTable,
+        snapshot_id: Option<i64>,
+        group_query: &str,
+        receiver: &mut Receiver<PipelineState>,
+    ) -> AnyResult<Option<(Arc<SnapshotGroups>, Vec<Range<usize>>)>> {
+        let after = self.resume_last_task();
+        if self.distributed.is_some() {
+            self.check_share_resume()?;
+            return Ok(None);
+        }
+        let Some(snapshot_id) = snapshot_id else {
+            return Ok(None);
+        };
+        let group_bytes = self.snapshot_group_bytes();
+        if after.is_none() {
+            // Skip planning when the snapshot summary shows it fits one group.
+            let total_bytes = table
+                .metadata()
+                .snapshot_by_id(snapshot_id)
+                .and_then(|snapshot| {
+                    snapshot
+                        .summary()
+                        .additional_properties
+                        .get("total-files-size")?
+                        .parse::<u64>()
+                        .ok()
+                });
+            if group_bytes == u64::MAX || total_bytes.is_some_and(|total| total < group_bytes) {
+                return Ok(None);
+            }
+        }
+
+        let schema = self.datafusion.table_provider("snapshot").await?.schema();
+        let groups = Arc::new(SnapshotGroups::new(
+            table.clone(),
+            snapshot_id,
+            schema,
+            after.clone(),
+        ));
+        self.datafusion.deregister_table(SNAPSHOT_GROUP_TABLE)?;
+        self.datafusion.register_table(
+            SNAPSHOT_GROUP_TABLE,
+            Arc::new(SnapshotGroupsProvider(groups.clone())),
+        )?;
+
+        let options = SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false);
+        let df = self
+            .datafusion
+            .sql_with_options(group_query, options)
+            .await
+            .map_err(|e| anyhow!("error compiling query '{group_query}': {e}"))?;
+        // Planning reads all manifests. A paused pipeline must not read them.
+        wait_running(receiver).await;
+        // Physical planning calls `scan`, which plans the tasks but reads no data.
+        self.retry(|| async {
+            df.clone().create_physical_plan().await?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow!("error planning the Iceberg snapshot files: {e}"))?;
+
+        let sizes = groups.task_sizes().unwrap_or_default();
+        // At least one task per scan partition.
+        let min_tasks = self.datafusion.copied_config().target_partitions();
+        // Use this plan even for one group, so the files are planned only once.
+        Ok(Some((groups, chunk_ranges(&sizes, group_bytes, min_tasks))))
+    }
+
+    /// Reads the groups in order. Queues a position after each group except the last.
+    async fn read_snapshot_groups(
+        &self,
+        snapshot_id: i64,
+        groups: &SnapshotGroups,
+        ranges: Vec<Range<usize>>,
+        group_query: &str,
+        input_stream: &mut dyn ArrowStream,
+        receiver: &mut Receiver<PipelineState>,
+    ) -> bool {
+        let n_tasks = ranges.last().map_or(0, |range| range.end);
+        info!(
+            "iceberg {}: reading {n_tasks} data file tasks of the initial snapshot in {} groups: {group_query}",
+            self.endpoint_name,
+            ranges.len(),
+        );
+
+        let transaction = self.snapshot_transaction_label();
+        for range in ranges {
+            groups.set_group(range.clone());
+            let read = self
+                .execute_snapshot_query(
+                    group_query,
+                    &format!(
+                        "initial snapshot (tasks {} to {} of {n_tasks})",
+                        range.start + 1,
+                        range.end
+                    ),
+                    transaction.clone(),
+                    input_stream,
+                    receiver,
+                )
+                .await;
+            if !read {
+                return false;
+            }
+
+            // The caller queues end of input after the last group.
+            if range.end < n_tasks {
+                let last_task = groups.last_position(&range).unwrap();
+                self.queue.push_entry(
+                    InputQueueEntry::new_with_aux(
+                        Utc::now(),
+                        QueueEntry::ResumeInfo(Some(IcebergResumeInfo::snapshot_group(
+                            snapshot_id,
+                            last_task,
+                            transaction.clone().flatten(),
+                        ))),
+                    ),
+                    Vec::new(),
+                );
+            }
+        }
         info!(
             "iceberg {}: finished reading initial snapshot",
             self.endpoint_name,
         );
+        true
     }
 
     async fn read_ordered_snapshot(
@@ -1777,7 +2095,7 @@ impl IcebergInputEndpointInner {
         input_stream: &mut dyn ArrowStream,
         schema: &Relation,
         receiver: &mut Receiver<PipelineState>,
-    ) {
+    ) -> bool {
         self.read_ordered_snapshot_inner(used_columns, snapshot_id, input_stream, schema, receiver)
             .await
             .unwrap_or_else(|e| {
@@ -1785,8 +2103,9 @@ impl IcebergInputEndpointInner {
                     true,
                     ConnectorDiagnostic::from_anyhow(e, &self.redactor),
                     None,
-                )
-            });
+                );
+                false
+            })
     }
 
     async fn read_ordered_snapshot_inner(
@@ -1796,7 +2115,7 @@ impl IcebergInputEndpointInner {
         input_stream: &mut dyn ArrowStream,
         schema: &Relation,
         receiver: &mut Receiver<PipelineState>,
-    ) -> Result<(), AnyError> {
+    ) -> Result<bool, AnyError> {
         let timestamp_column = self.config.timestamp_column.as_ref().unwrap();
 
         let timestamp_field = schema.field(timestamp_column).unwrap();
@@ -1805,13 +2124,14 @@ impl IcebergInputEndpointInner {
         let lateness = timestamp_field.lateness.as_ref().unwrap();
 
         // Query the table for min and max values of the timestamp column that satisfy the filter.
-        let bounds_query =
-            format!("select * from (select cast(min({timestamp_column}) as string) as start_ts, cast(max({timestamp_column}) as string) as end_ts from snapshot {}) where start_ts is not null",
+        let bounds_query = format!(
+            "select * from (select cast(min({timestamp_column}) as string) as start_ts, cast(max({timestamp_column}) as string) as end_ts from snapshot {}) where start_ts is not null",
             if let Some(filter) = &self.config.snapshot_filter {
                 format!("where {filter}")
             } else {
                 String::new()
-            });
+            }
+        );
 
         let bounds = execute_query_collect(&self.datafusion, &bounds_query).await?;
 
@@ -1830,15 +2150,15 @@ impl IcebergInputEndpointInner {
                     String::new()
                 }
             );
-            return Ok(());
+            return Ok(true);
         }
 
         if bounds[0].num_columns() != 2 {
             // Should never happen.
             return Err(anyhow!(
-                    "internal error: query '{bounds_query}' returned a result with {} columns; expected 2 columns",
-                    bounds[0].num_columns()
-                ));
+                "internal error: query '{bounds_query}' returned a result with {} columns; expected 2 columns",
+                bounds[0].num_columns()
+            ));
         }
 
         // When resuming a partially ingested snapshot, start from the
@@ -1896,8 +2216,9 @@ impl IcebergInputEndpointInner {
             let end = timestamp_to_sql_expression(&timestamp_field.columntype, &end_raw);
 
             // Query the table for the range.
-            let mut range_query =
-                format!("select {column_names} from snapshot where {timestamp_column} >= {start} and {timestamp_column} < {end}");
+            let mut range_query = format!(
+                "select {column_names} from snapshot where {timestamp_column} >= {start} and {timestamp_column} < {end}"
+            );
             if let Some(filter) = &self.config.snapshot_filter {
                 range_query = format!("{range_query} and {filter}");
             }
@@ -1914,8 +2235,18 @@ impl IcebergInputEndpointInner {
             // range is no wider than the column's `LATENESS`, as the
             // synchronization requires.
             let read = async {
-                self.execute_snapshot_query(&range_query, "range", input_stream, receiver)
+                let read = self
+                    .execute_snapshot_query(
+                        &range_query,
+                        "range",
+                        self.snapshot_transaction_label(),
+                        input_stream,
+                        receiver,
+                    )
                     .await;
+                if !read {
+                    return false;
+                }
                 // Commit the range's transaction and record a checkpointable
                 // resume point: every record with timestamp < `end_raw` has been
                 // ingested, so a resumed read starts from `end_raw`. Recording
@@ -1925,12 +2256,16 @@ impl IcebergInputEndpointInner {
                 // Queue it as part of the range, so that a synchronized
                 // connector admits it with the range's records.
                 self.push_snapshot_boundary(snapshot_id, &end_raw);
+                true
             };
-            if self.queue.input_floor().is_some() {
+            let read = if self.queue.input_floor().is_some() {
                 let lower = timestamp_order_key(timestamp_field, &start_raw)?;
-                self.queue.read_synchronized_range(lower, read).await;
+                self.queue.read_synchronized_range(lower, read).await
             } else {
-                read.await;
+                read.await
+            };
+            if !read {
+                return Ok(false);
             }
 
             start = end.clone();
@@ -1941,7 +2276,7 @@ impl IcebergInputEndpointInner {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Push an aux-only queue entry that commits the current snapshot
@@ -2844,20 +3179,13 @@ impl IcebergInputEndpointInner {
             Ok(snapshot_id) => snapshot_id,
         };
         if let Some(snapshot_id) = snapshot_id {
+            // Keep a resumed group or range position.
             let mut status = self.last_resume_status.lock().unwrap();
-            let snapshot_timestamp = status
-                .as_ref()
-                .and_then(|status| status.snapshot_timestamp.clone());
-            let snapshot_started = status
-                .as_ref()
-                .is_some_and(|status| status.snapshot_started);
-            *status = Some(IcebergResumeInfo {
-                snapshot_id: Some(snapshot_id),
-                snapshot_timestamp,
-                eoi: false,
-                following,
-                snapshot_started,
-            });
+            let mut pinned = status.take().unwrap_or_else(IcebergResumeInfo::initial);
+            pinned.snapshot_id = Some(snapshot_id);
+            pinned.eoi = false;
+            pinned.following = following;
+            *status = Some(pinned);
         }
 
         if self
@@ -2895,13 +3223,15 @@ impl IcebergInputEndpointInner {
         // A connector that resumes while it follows the table already read its
         // snapshot.
         let reads_snapshot = self.config.snapshot() && !following;
-        if reads_snapshot && self.config.timestamp_column.is_none() {
-            // Unordered read: the whole snapshot is one query with no seekable
-            // interior boundary, so a checkpoint taken mid-read resumes by
-            // re-reading the whole snapshot. Set `timestamp_column` for
-            // incremental, bounded-re-read checkpointing on large tables.
-            self.read_unordered_snapshot(&used_columns, input_stream.as_mut(), &mut receiver)
-                .await;
+        let read = if reads_snapshot && self.config.timestamp_column.is_none() {
+            self.read_unordered_snapshot(
+                &table,
+                snapshot_id,
+                &used_columns,
+                input_stream.as_mut(),
+                &mut receiver,
+            )
+            .await
         } else if reads_snapshot {
             // Ordered read: one lateness range per Feldera transaction, each a
             // checkpointable resume point.
@@ -2912,12 +3242,19 @@ impl IcebergInputEndpointInner {
                 &schema,
                 &mut receiver,
             )
-            .await;
+            .await
+        } else {
+            true
         };
 
         // A synchronized connector orders only its snapshot, so after the
         // snapshot it holds back none of the other hosts.
         self.queue.set_reading_floor(InputFloor::Done);
+
+        // End of input here lets a checkpoint skip the unread part of the snapshot.
+        if !read {
+            return;
+        }
 
         if reads_snapshot {
             self.metrics
@@ -3025,7 +3362,8 @@ impl IcebergInputEndpointInner {
                     retry_count += 1;
                     warn!(
                         "iceberg {}: error opening table: '{}'; retrying in {backoff_delay:?} (attempt {retry_count})",
-                        self.endpoint_name, self.redactor.redact(&e.to_string())
+                        self.endpoint_name,
+                        self.redactor.redact(&e.to_string())
                     );
                     sleep(backoff_delay).await;
                 }
@@ -3256,7 +3594,9 @@ impl IcebergInputEndpointInner {
                     None => Err(ControllerError::input_transport_error(
                         &self.endpoint_name,
                         true,
-                        anyhow!("Iceberg connector configuration specifies timestamp {ts}; however Iceberg table does not contain a snapshot with the same or earlier timestamp"),
+                        anyhow!(
+                            "Iceberg connector configuration specifies timestamp {ts}; however Iceberg table does not contain a snapshot with the same or earlier timestamp"
+                        ),
                     )),
                 }
             }
@@ -3307,13 +3647,15 @@ impl IcebergInputEndpointInner {
     }
 
     /// Execute a SQL query to load a complete or partial snapshot of the table.
+    /// Returns false after a reported error.
     async fn execute_snapshot_query(
         &self,
         query: &str,
         descr: &str,
+        transaction: Option<Option<String>>,
         input_stream: &mut dyn ArrowStream,
         receiver: &mut Receiver<PipelineState>,
-    ) {
+    ) -> bool {
         let descr = format!("{descr} query '{query}'");
         debug!(
             "iceberg {}: retrieving data from the Iceberg table snapshot using {descr}",
@@ -3335,20 +3677,15 @@ impl IcebergInputEndpointInner {
                     ),
                     None,
                 );
-                return;
+                return false;
             }
         };
 
-        // Each snapshot chunk is its own Feldera transaction (or none, depending on
-        // `transaction_mode`): the whole snapshot for an unordered read, one range
-        // for an ordered read.
-        let transaction = self.snapshot_transaction_label();
-
         // On terminal failure `execute_df` has already reported the error to the
         // consumer, which stops ingestion; nothing more to do here.
-        let _ = self
-            .execute_df(df, true, &descr, transaction, input_stream, receiver)
-            .await;
+        self.execute_df(df, true, &descr, transaction, input_stream, receiver)
+            .await
+            .is_ok()
     }
 
     /// Execute a prepared dataframe and push data from it to the circuit,
@@ -3415,6 +3752,10 @@ impl IcebergInputEndpointInner {
                     // before rows that this host reads again.  So it stays
                     // open, and the retry reads into it again.
                     let commit = self.distributed.is_none() || transaction.is_none();
+                    if commit {
+                        // The retry opens a new transaction to count.
+                        *self.counted_snapshot_transaction.lock().unwrap() = None;
+                    }
                     self.queue.push_entry(
                         InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Rollback)
                             .with_commit_transaction(commit),
@@ -3466,10 +3807,14 @@ impl IcebergInputEndpointInner {
     ) -> Result<usize, AnyError> {
         wait_running(receiver).await;
 
-        if transaction.is_some() {
-            self.metrics
-                .snapshot_transaction_starts
-                .fetch_add(1, Ordering::Relaxed);
+        if let Some(label) = &transaction {
+            let mut counted = self.counted_snapshot_transaction.lock().unwrap();
+            if label.is_none() || *counted != *label {
+                self.metrics
+                    .snapshot_transaction_starts
+                    .fetch_add(1, Ordering::Relaxed);
+                counted.clone_from(label);
+            }
         }
 
         let stream = dataframe
@@ -5284,6 +5629,10 @@ mod distributed_tests {
         /// Act like a multihost pipeline with no transaction open, so that a
         /// connector that requests a transaction waits for it.
         multihost: bool,
+
+        resumes_open_transactions: bool,
+
+        resumes: Arc<Mutex<Vec<Option<Resume>>>>,
     }
 
     impl InputConsumer for Consumer {
@@ -5296,7 +5645,14 @@ mod distributed_tests {
         fn parse_errors(&self, _errors: Vec<ParseError>) {}
         fn buffered(&self, _amt: BufferSize) {}
         fn replayed(&self, _amt: BufferSize, _hash: u64) {}
-        fn extended(&self, _amt: BufferSize, _resume: Option<Resume>, _watermarks: Vec<Watermark>) {
+        fn extended(&self, _amt: BufferSize, resume: Option<Resume>, _watermarks: Vec<Watermark>) {
+            self.resumes.lock().unwrap().push(resume);
+        }
+        fn resume_transaction(&self, _label: Option<&str>) -> bool {
+            self.resumes_open_transactions
+        }
+        fn resumes_open_transactions(&self) -> bool {
+            self.resumes_open_transactions
         }
         fn eoi(&self) {}
         fn request_step(&self) {}
@@ -5572,6 +5928,569 @@ mod distributed_tests {
                     .unwrap()
                     .snapshot_started
             );
+        }
+    }
+
+    /// Groups are unlimited in a transaction the engine cannot resume.
+    #[test]
+    fn snapshot_group_bytes_follow_the_transaction_mode() {
+        for (transaction_mode, resumes_open_transactions, expected) in [
+            ("none", false, 10 << 30),
+            ("none", true, 10 << 30),
+            ("snapshot", false, u64::MAX),
+            ("snapshot", true, 10 << 30),
+            ("catchup", false, u64::MAX),
+            ("always", true, 10 << 30),
+        ] {
+            let consumer = Consumer {
+                resumes_open_transactions,
+                ..Consumer::default()
+            };
+            let endpoint = endpoint(
+                json!({"mode": "snapshot", "transaction_mode": transaction_mode}),
+                None,
+                None,
+                consumer,
+            );
+            assert_eq!(
+                endpoint.snapshot_group_bytes(),
+                expected,
+                "{transaction_mode}, resumes open transactions: {resumes_open_transactions}"
+            );
+        }
+        let endpoint = endpoint(
+            json!({"mode": "snapshot", "snapshot_chunk_size": "1Ki"}),
+            None,
+            None,
+            Consumer::default(),
+        );
+        assert_eq!(endpoint.snapshot_group_bytes(), 1024);
+    }
+
+    fn group_position(last_file: &str, transaction: Option<&str>) -> super::IcebergResumeInfo {
+        super::IcebergResumeInfo::snapshot_group(
+            7,
+            super::SnapshotPosition {
+                path: last_file.to_string(),
+                start: 4,
+            },
+            transaction.map(str::to_string),
+        )
+    }
+
+    /// A flush without a checkpoint request stops at a group position.
+    #[test]
+    fn flush_stops_after_a_snapshot_group() {
+        let consumer = Consumer::default();
+        let endpoint = endpoint(json!({"mode": "snapshot"}), None, None, consumer.clone());
+        let data = || InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None));
+        endpoint.queue.push_entry(data(), Vec::new());
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(
+                Utc::now(),
+                QueueEntry::ResumeInfo(Some(group_position("f1", None))),
+            ),
+            Vec::new(),
+        );
+        endpoint.queue.push_entry(data(), Vec::new());
+
+        endpoint.queue(false);
+        assert_eq!(
+            endpoint.queue.len(),
+            1,
+            "the flush must stop after the position"
+        );
+        let resumes = consumer.resumes.lock().unwrap();
+        let Some(Some(Resume::Seek { seek })) = resumes.last() else {
+            panic!("expected a position, got {resumes:?}");
+        };
+        assert_eq!(
+            seek["snapshot_last_task"],
+            json!({"path": "f1", "start": 4})
+        );
+        assert_eq!(
+            seek["required_features"],
+            json!(["iceberg_snapshot_groups"])
+        );
+    }
+
+    /// A checkpoint at a retry inside a group resumes after the last group.
+    #[test]
+    fn checkpoint_at_a_retry_keeps_the_group_position() {
+        let consumer = Consumer::default();
+        let endpoint = endpoint(
+            json!({"mode": "snapshot", "transaction_mode": "snapshot"}),
+            None,
+            None,
+            consumer.clone(),
+        );
+        let data = || InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None));
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(
+                Utc::now(),
+                QueueEntry::ResumeInfo(Some(group_position("f1", Some("snapshot-0")))),
+            ),
+            Vec::new(),
+        );
+        endpoint.queue.push_entry(data(), Vec::new());
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Rollback)
+                .with_commit_transaction(true),
+            Vec::new(),
+        );
+        endpoint.queue.push_entry(data(), Vec::new());
+
+        endpoint.queue(false);
+        endpoint.queue(true);
+        assert_eq!(endpoint.queue.len(), 1, "the flush must stop at the retry");
+        let resumes = consumer.resumes.lock().unwrap();
+        let Some(Some(Resume::Seek { seek })) = resumes.last() else {
+            panic!("expected a position, got {resumes:?}");
+        };
+        assert_eq!(
+            seek["snapshot_last_task"],
+            json!({"path": "f1", "start": 4})
+        );
+    }
+
+    /// A group position continues its transaction only if the engine resumed it.
+    #[test]
+    fn a_position_between_groups_continues_the_transaction() {
+        for resumes_open_transactions in [false, true] {
+            let consumer = Consumer {
+                resumes_open_transactions,
+                ..Consumer::default()
+            };
+            let endpoint = endpoint(
+                json!({"mode": "snapshot", "transaction_mode": "snapshot"}),
+                None,
+                None,
+                consumer,
+            );
+            let position = group_position("f1", Some("snapshot-3"));
+            *endpoint.last_resume_status.lock().unwrap() = Some(position.clone());
+            *endpoint.last_checkpointable_status.lock().unwrap() = position;
+            endpoint.continue_snapshot_transaction("snapshot-3");
+
+            let status = endpoint.last_resume_status.lock().unwrap().clone().unwrap();
+            let label = endpoint.snapshot_transaction_label();
+            if resumes_open_transactions {
+                assert_eq!(status.snapshot_transaction.as_deref(), Some("snapshot-3"));
+                assert_eq!(label, Some(Some("snapshot-3".to_string())));
+                assert_eq!(
+                    endpoint.allocate_snapshot_transaction(),
+                    Some(Some("snapshot-4".to_string()))
+                );
+            } else {
+                assert_eq!(status.snapshot_transaction, None);
+                assert_eq!(
+                    endpoint
+                        .last_checkpointable_status
+                        .lock()
+                        .unwrap()
+                        .snapshot_transaction,
+                    None
+                );
+                assert_eq!(label, Some(Some("snapshot-0".to_string())));
+            }
+        }
+    }
+
+    /// A distributed connector refuses a group position.
+    #[test]
+    fn share_refuses_group_resume() {
+        let endpoint = endpoint(
+            json!({"mode": "snapshot"}),
+            Some(shard(0)),
+            Some(json!(7)),
+            Consumer::default(),
+        );
+        assert!(endpoint.check_share_resume().is_ok());
+        *endpoint.last_resume_status.lock().unwrap() = Some(group_position("f1", None));
+        let error = endpoint.check_share_resume().unwrap_err().to_string();
+        assert!(error.contains("'f1'"), "{error}");
+    }
+
+    /// An Iceberg table of `files` data files with one `id` row each.
+    async fn table_of_files(files: i64) -> iceberg::table::Table {
+        use datafusion::parquet::arrow::ArrowWriter;
+        use iceberg::spec::{
+            DataContentType, DataFileBuilder, DataFileFormat, NestedField, PrimitiveType,
+            Schema as IcebergSchema, Struct, Type,
+        };
+        use iceberg::transaction::{ApplyTransactionAction, Transaction};
+        use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
+
+        let catalog = iceberg::memory::MemoryCatalogBuilder::default()
+            .load(
+                "memory",
+                [(
+                    iceberg::memory::MEMORY_CATALOG_WAREHOUSE.to_string(),
+                    "memory:///warehouse".to_string(),
+                )]
+                .into(),
+            )
+            .await
+            .unwrap();
+        let namespace = NamespaceIdent::new("ns".to_string());
+        catalog
+            .create_namespace(&namespace, Default::default())
+            .await
+            .unwrap();
+        let schema = IcebergSchema::builder()
+            .with_fields(vec![NestedField::required(
+                1,
+                "id",
+                Type::Primitive(PrimitiveType::Long),
+            )
+            .into()])
+            .build()
+            .unwrap();
+        let table = catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name("t".to_string())
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let arrow_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)
+            .with_metadata(std::collections::HashMap::from([(
+                "PARQUET:field_id".to_string(),
+                "1".to_string(),
+            )]))]));
+        let mut data_files = Vec::new();
+        for file in 0..files {
+            let batch = RecordBatch::try_new(
+                arrow_schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![file]))],
+            )
+            .unwrap();
+            let mut bytes = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut bytes, arrow_schema.clone(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let path = format!("{}/data/{file:04}.parquet", table.metadata().location());
+            let size = bytes.len() as u64;
+            table
+                .file_io()
+                .new_output(&path)
+                .unwrap()
+                .write(bytes.into())
+                .await
+                .unwrap();
+            data_files.push(
+                DataFileBuilder::default()
+                    .partition_spec_id(0)
+                    .content(DataContentType::Data)
+                    .file_path(path)
+                    .file_format(DataFileFormat::Parquet)
+                    .file_size_in_bytes(size)
+                    .record_count(1)
+                    .partition(Struct::empty())
+                    .build()
+                    .unwrap(),
+            );
+        }
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .fast_append()
+            .add_data_files(data_files)
+            .apply(tx)
+            .unwrap();
+        tx.commit(&catalog).await.unwrap()
+    }
+
+    /// Groups in a transaction share one label, open at each position and started once.
+    #[test]
+    fn snapshot_groups_read_into_one_transaction() {
+        use feldera_types::program_schema::{ColumnType, Field as SqlField, SqlIdentifier};
+        use iceberg_datafusion::IcebergTableProvider;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (mode, resumes_open_transactions, positions_expected, starts) in [
+                ("snapshot", true, vec![(Some("snapshot-0"), true)], 1),
+                ("snapshot", false, vec![], 1),
+                ("none", false, vec![(None, false)], 0),
+            ] {
+                let case = format!("{mode}, resumes open transactions: {resumes_open_transactions}");
+                let consumer = Consumer {
+                    resumes_open_transactions,
+                    ..Consumer::default()
+                };
+                let endpoint = endpoint(
+                    json!({"mode": "snapshot", "transaction_mode": mode, "snapshot_chunk_size": "1"}),
+                    None,
+                    None,
+                    consumer.clone(),
+                );
+                // Two groups of at least `target_partitions` files.
+                let files = 2 * endpoint.datafusion.copied_config().target_partitions() as i64;
+                let table = table_of_files(files).await;
+                let snapshot_id = table.metadata().current_snapshot_id();
+                endpoint
+                    .datafusion
+                    .register_table(
+                        "snapshot",
+                        Arc::new(IcebergTableProvider::from_table(table.clone(), None).unwrap()),
+                    )
+                    .unwrap();
+                endpoint
+                    .sql_fields
+                    .set(Arc::new(vec![SqlField::new(
+                        SqlIdentifier::new("id", false),
+                        ColumnType::bigint(false),
+                    )]))
+                    .unwrap();
+                let (_sender, mut receiver) = channel(PipelineState::Running);
+                let read = endpoint
+                    .read_unordered_snapshot(
+                        &table,
+                        snapshot_id,
+                        &["id".to_string()],
+                        &mut CountRecords(0),
+                        &mut receiver,
+                    )
+                    .await;
+                assert!(read, "{case}");
+
+                // Flush like the controller and record if the transaction is open at each position.
+                let open = || consumer.started.lock().unwrap().len() > *consumer.committed.lock().unwrap();
+                let mut positions = Vec::new();
+                while !endpoint.queue.is_empty() {
+                    endpoint.queue(false);
+                    let reported = endpoint.last_resume_status.lock().unwrap().clone();
+                    if let Some(position) = reported.filter(|r| r.snapshot_last_task.is_some()) {
+                        positions.push((position.snapshot_transaction, open()));
+                    }
+                }
+                let positions_expected = positions_expected
+                    .into_iter()
+                    .map(|(label, open)| (label.map(String::from), open))
+                    .collect::<Vec<_>>();
+                assert_eq!(positions, positions_expected, "{case}");
+                assert_eq!(
+                    endpoint
+                        .metrics
+                        .snapshot_transaction_starts
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    starts,
+                    "{case}"
+                );
+                assert_eq!(consumer.started.lock().unwrap().len() as u64, starts, "{case}");
+            }
+        })
+    }
+
+    /// A paused pipeline does not plan the snapshot files.
+    #[test]
+    fn snapshot_groups_plan_only_when_running() {
+        use iceberg_datafusion::IcebergTableProvider;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let endpoint = endpoint(
+                json!({"mode": "snapshot", "snapshot_chunk_size": "1"}),
+                None,
+                None,
+                Consumer::default(),
+            );
+            let files = 2 * endpoint.datafusion.copied_config().target_partitions() as i64;
+            let table = table_of_files(files).await;
+            endpoint
+                .datafusion
+                .register_table(
+                    "snapshot",
+                    Arc::new(IcebergTableProvider::from_table(table.clone(), None).unwrap()),
+                )
+                .unwrap();
+            let (sender, mut receiver) = channel(PipelineState::Paused);
+            let plan = endpoint.snapshot_groups(
+                &table,
+                table.metadata().current_snapshot_id(),
+                "select id from snapshot_group as snapshot",
+                &mut receiver,
+            );
+            tokio::pin!(plan);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut plan)
+                    .await
+                    .is_err(),
+                "planned while paused"
+            );
+            sender.send(PipelineState::Running).unwrap();
+            let (_groups, ranges) = plan.await.unwrap().unwrap();
+            assert_eq!(ranges.len(), 2);
+        })
+    }
+
+    /// A snapshot smaller than one group is read in one query, without planning.
+    #[test]
+    fn snapshot_groups_skip_a_small_snapshot() {
+        use iceberg_datafusion::IcebergTableProvider;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let table = table_of_files(8).await;
+            for (size, plans) in [("1Pi", false), ("1", true)] {
+                let endpoint = endpoint(
+                    json!({"mode": "snapshot", "snapshot_chunk_size": size}),
+                    None,
+                    None,
+                    Consumer::default(),
+                );
+                endpoint
+                    .datafusion
+                    .register_table(
+                        "snapshot",
+                        Arc::new(IcebergTableProvider::from_table(table.clone(), None).unwrap()),
+                    )
+                    .unwrap();
+                let (_sender, mut receiver) = channel(PipelineState::Running);
+                let groups = endpoint
+                    .snapshot_groups(
+                        &table,
+                        table.metadata().current_snapshot_id(),
+                        "select id from snapshot_group as snapshot",
+                        &mut receiver,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(groups.is_some(), plans, "snapshot_chunk_size {size}");
+            }
+        })
+    }
+
+    /// A resume skips the tasks up to the position. If no task starts at the
+    /// position, it reads that file again.
+    #[test]
+    fn snapshot_groups_resume_skips_read_tasks() {
+        use iceberg_datafusion::IcebergTableProvider;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let table = table_of_files(6).await;
+            let path = |i: usize| format!("{}/data/{i:04}.parquet", table.metadata().location());
+            for (after, expected) in [
+                ((path(1), 0), vec![2, 3, 4, 5]),
+                ((path(5), 0), vec![]),
+                // No task starts at byte 7, so file 1 is read again.
+                ((path(1), 7), vec![1, 2, 3, 4, 5]),
+            ] {
+                let endpoint = endpoint(
+                    json!({"mode": "snapshot", "snapshot_chunk_size": "1", "max_retries": 0}),
+                    None,
+                    None,
+                    Consumer::default(),
+                );
+                endpoint
+                    .datafusion
+                    .register_table(
+                        "snapshot",
+                        Arc::new(IcebergTableProvider::from_table(table.clone(), None).unwrap()),
+                    )
+                    .unwrap();
+                *endpoint.last_resume_status.lock().unwrap() =
+                    Some(super::IcebergResumeInfo::snapshot_group(
+                        table.metadata().current_snapshot_id().unwrap(),
+                        super::SnapshotPosition {
+                            path: after.0.clone(),
+                            start: after.1,
+                        },
+                        None,
+                    ));
+                let (_sender, mut receiver) = channel(PipelineState::Running);
+                let result = endpoint
+                    .snapshot_groups(
+                        &table,
+                        table.metadata().current_snapshot_id(),
+                        "select id from snapshot_group as snapshot",
+                        &mut receiver,
+                    )
+                    .await;
+                let (groups, ranges) = result.unwrap().unwrap();
+                let n = ranges.last().map_or(0, |r| r.end);
+                let read: Vec<usize> = (0..n)
+                    .map(|i| groups.last_position(&(i..i + 1)).unwrap().path)
+                    .map(|p| p[p.len() - 12..p.len() - 8].parse().unwrap())
+                    .collect();
+                assert_eq!(read, expected, "{after:?}");
+            }
+        })
+    }
+
+    struct CountRecords(usize);
+
+    impl InputBuffer for CountRecords {
+        fn flush(&mut self) -> AnyResult<()> {
+            Ok(())
+        }
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: self.0,
+                bytes: 0,
+            }
+        }
+        fn hash(&self, _hasher: &mut dyn std::hash::Hasher) {}
+        fn take_some(&mut self, n: usize) -> Option<Box<dyn InputBuffer>> {
+            let taken = n.min(self.0);
+            self.0 -= taken;
+            (taken > 0).then(|| Box::new(CountRecords(taken)) as Box<dyn InputBuffer>)
+        }
+    }
+
+    impl StagedBuffers for CountRecords {
+        fn flush(&mut self) -> AnyResult<()> {
+            Ok(())
+        }
+    }
+
+    impl ArrowStream for CountRecords {
+        fn insert(
+            &mut self,
+            data: &RecordBatch,
+            _metadata: &Option<ConnectorMetadata>,
+        ) -> AnyResult<()> {
+            self.0 += data.num_rows();
+            Ok(())
+        }
+        fn delete(
+            &mut self,
+            _data: &RecordBatch,
+            _metadata: &Option<ConnectorMetadata>,
+        ) -> AnyResult<()> {
+            unreachable!()
+        }
+        fn insert_with_polarities(
+            &mut self,
+            _data: &RecordBatch,
+            _polarities: &[bool],
+            _metadata: &Option<ConnectorMetadata>,
+        ) -> AnyResult<()> {
+            unreachable!()
+        }
+        fn fork(&self) -> Box<dyn ArrowStream> {
+            Box::new(CountRecords(0))
+        }
+        fn stage(&self, buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            Box::new(CountRecords(
+                buffers.iter().map(|buffer| buffer.len().records).sum(),
+            ))
         }
     }
 
