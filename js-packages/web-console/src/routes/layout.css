@@ -377,8 +377,8 @@ input:focus {
 }
 
 /* The gutter of the code editor marks the lines that differ from the code that runs: a green
-   bar for added and changed lines, and a red triangle where lines are
-   deleted. `CodeEditor.svelte` sets the classes on Monaco's line decorations. */
+   bar for added and changed lines, and a red triangle where lines are deleted.
+   `CodeEditor.svelte` sets the classes on Monaco's line decorations. */
 :root {
   --line-change-added: #2f8a3e;
   --line-change-deleted: #c4302b;

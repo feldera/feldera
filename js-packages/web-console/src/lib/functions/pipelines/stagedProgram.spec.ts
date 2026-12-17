@@ -7,6 +7,7 @@ import type { StagedProgramRestart } from '#lib/compositions/pipelines/useStaged
 import type { PipelineStatus, StagedProgramStatus } from '#lib/services/pipelineManager.ts'
 import {
   stagedDiffSubject,
+  stagedProgramApproval,
   stagedProgramBannerState,
   stagedReviewDescription,
   stagedReviewSqlStatus
@@ -151,6 +152,46 @@ describe('stagedReviewDescription', () => {
     expect(stagedReviewDescription('restart')).toBe('The pipeline restarts with your changes.')
     expect(stagedReviewDescription('schedule')).toBe(
       'The pipeline restarts with your changes when they compile.'
+    )
+  })
+})
+
+describe('stagedProgramApproval', () => {
+  const restart = { action: 'restart', label: 'Restart', isDisabled: false } as const
+  const schedule = { action: 'schedule', label: 'Restart', isDisabled: false } as const
+
+  it.each([restart, schedule])(
+    'a $action of the reviewed version allows the bootstrap',
+    (apply) => {
+      expect(stagedProgramApproval({ apply, version: 2, reviewedVersion: 2 })).toEqual({
+        action: apply.action,
+        version: 2,
+        options: { isReviewed: true }
+      })
+    }
+  )
+
+  it.each([restart, schedule])(
+    'a $action of a version staged after the review applies it, and waits for the approval',
+    (apply) => {
+      expect(stagedProgramApproval({ apply, version: 3, reviewedVersion: 2 })).toEqual({
+        action: apply.action,
+        version: 3,
+        options: { isReviewed: false }
+      })
+    }
+  )
+
+  it('does nothing without a staged program, without an apply button, or for a cancel', () => {
+    expect(stagedProgramApproval({ apply: restart, version: undefined, reviewedVersion: 2 })).toBe(
+      undefined
+    )
+    expect(stagedProgramApproval({ apply: undefined, version: 2, reviewedVersion: 2 })).toBe(
+      undefined
+    )
+    const unschedule = { action: 'unschedule', label: 'Cancel restart', isDisabled: false } as const
+    expect(stagedProgramApproval({ apply: unschedule, version: 2, reviewedVersion: 2 })).toBe(
+      undefined
     )
   })
 })

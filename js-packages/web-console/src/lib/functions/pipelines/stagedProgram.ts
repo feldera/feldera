@@ -47,6 +47,27 @@ export const stagedReviewSqlStatus = (status: StagedProgramStatus['status'] | un
 export const stagedReviewDescription = (action: 'restart' | 'schedule') =>
   `The pipeline restarts with your changes${action === 'schedule' ? ' when they compile' : ''}.`
 
+/**
+ * What the approval in the review does: restart with the staged program `version` now, or
+ * schedule the restart. `undefined` if there is nothing to apply. The start allows the bootstrap
+ * only for the version that the user reviewed. A program that changed after the review waits for
+ * the approval, as on a normal start.
+ */
+export const stagedProgramApproval = ({
+  apply,
+  version,
+  reviewedVersion
+}: {
+  apply: StagedProgramApply | undefined
+  version: number | undefined
+  reviewedVersion: number
+}) => {
+  if (version === undefined || !apply || apply.action === 'unschedule') {
+    return undefined
+  }
+  return { action: apply.action, version, options: { isReviewed: version === reviewedVersion } }
+}
+
 export type StagedProgramBannerState = {
   isRestarting: boolean
   /** Whether the changes compile, so that the banner shows a spinner */

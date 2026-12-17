@@ -52,6 +52,7 @@
   import { usePipelineManager } from '#lib/compositions/usePipelineManager.svelte.ts'
   import {
     stagedDiffSubject,
+    stagedProgramApproval,
     stagedProgramBannerState,
     stagedReviewSqlStatus,
     stagedReviewDescription,
@@ -435,17 +436,15 @@ example = "1.0"`,
     contextDrawer.show(reviewStagedChanges, { width: 'w-[100vw] sm:w-[26rem]' })
   }
   const approveStagedProgram = async (reviewedVersion: number) => {
-    const version = pipeline.current.stagedProgramStatus?.version
-    const action = stagedBanner?.apply?.action
-    if (version === undefined) {
-      return
-    }
-    // A program that changed after the review waits for the approval, as on a normal start
-    const options = { isReviewed: version === reviewedVersion }
-    if (action === 'schedule') {
-      stagedRestart.schedule(pipeline.current, version, options)
-    } else if (action === 'restart') {
-      void stagedRestart.restart(pipeline.current, version, options)
+    const approval = stagedProgramApproval({
+      apply: stagedBanner?.apply,
+      version: pipeline.current.stagedProgramStatus?.version,
+      reviewedVersion
+    })
+    if (approval?.action === 'schedule') {
+      stagedRestart.schedule(pipeline.current, approval.version, approval.options)
+    } else if (approval?.action === 'restart') {
+      void stagedRestart.restart(pipeline.current, approval.version, approval.options)
     }
   }
   const closeStagedReview = () => {
