@@ -586,6 +586,7 @@ impl S3InputReader {
                                 listing_error_summary(&e)
                             );
                             tracing::debug!(
+                                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                                 "Could not fetch object keys: {}",
                                 debug_detail(&message)
                             );
@@ -727,6 +728,7 @@ impl S3InputReader {
                                                     "could not fetch an object from bucket '{bucket_name}'; retrying ({retry_counter}/{max_retries}) in {backoff_duration:?}; the object key and the error text are in the log at the debug level",
                                                 );
                                                 tracing::debug!(
+                                                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                                                     "{}",
                                                     debug_detail(&format!(
                                                         "could not fetch object '{key}': {e:?}"
@@ -817,6 +819,7 @@ impl S3InputReader {
                                                 "error reading an object at offset '{error_offset}'; retrying: ({reading_errors}/{max_retries}); the object key and the error text are in the log at the debug level",
                                             );
                                             tracing::debug!(
+                                                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                                                 "{}",
                                                 debug_detail(&redactor.redact(&format!(
                                                     "error reading object '{}' at offset '{error_offset}': {e:?}",

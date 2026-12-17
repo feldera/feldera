@@ -375,6 +375,7 @@ impl<'a> ChunkRetries<'a> {
                 self.endpoint_name, self.retries, self.operation,
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "dynamodb output connector '{}': {}",
                 self.endpoint_name,
                 debug_detail(cause)
@@ -398,6 +399,7 @@ impl<'a> ChunkRetries<'a> {
             self.policy.budget()
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "dynamodb output connector '{}': {}",
             self.endpoint_name,
             debug_detail(cause)
@@ -443,6 +445,7 @@ impl<'a> ChunkRetries<'a> {
             self.endpoint_name, self.operation,
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "dynamodb output connector '{}': {}",
             self.endpoint_name,
             debug_detail(cause)

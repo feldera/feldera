@@ -28,6 +28,7 @@ fn log_notice_parts(endpoint_name: &str, severity: &str, code: &str, message: &s
          its text is in the log at the debug level"
     );
     debug!(
+        target: feldera_types::constants::USER_DATA_LOG_TARGET,
         "postgres {endpoint_name}: notice: {}",
         debug_detail(&secret_redactor().redact(message))
     );

@@ -677,6 +677,7 @@ macro_rules! retry {
                             description = $description
                         );
                         debug!(
+                            target: feldera_types::constants::USER_DATA_LOG_TARGET,
                             "delta_table {}: {}",
                             &$self.inner.endpoint_name,
                             debug_detail(&$self.inner.redactor.redact(&message))
@@ -872,6 +873,7 @@ impl WriterTask {
             &inner.endpoint_name,
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "delta_table {}: table URI '{}'",
             &inner.endpoint_name,
             debug_detail(&url_without_credentials(&inner.config.uri)),
@@ -1110,6 +1112,7 @@ impl WriterTask {
                     )
                 );
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "delta_table {}: post-commit hook error at table version {version}: {}",
                     &self.inner.endpoint_name,
                     debug_detail(&self.inner.redactor.redact(&cause))
@@ -1124,6 +1127,7 @@ impl WriterTask {
                     &self.inner.endpoint_name,
                 );
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "delta_table {}: post-commit hook error at table version {version}: {}",
                     &self.inner.endpoint_name,
                     debug_detail(&self.inner.redactor.redact(&format!("{e:?}")))
@@ -1156,6 +1160,7 @@ impl WriterTask {
                     self.current_version(),
                 );
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "delta_table {}: owed checkpoint error: {}",
                     &self.inner.endpoint_name,
                     debug_detail(&self.inner.redactor.redact(&format!("{e:?}")))
@@ -1287,6 +1292,7 @@ where
                 "delta_table {endpoint_name}: error creating or opening the delta table after {retry_count} attempts (retrying in {backoff:?}); the table URI and the error text are in the log at the debug level",
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "delta_table {endpoint_name}: {}",
                 debug_detail(&table_error_text(
                     "error creating or opening delta table",
@@ -1367,6 +1373,7 @@ async fn encode_and_write_range(
                         inner.endpoint_name
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "delta_table {}: {}",
                         inner.endpoint_name,
                         debug_detail(&inner.redactor.redact(&message))
@@ -1695,6 +1702,7 @@ impl OutputConsumer for DeltaTableWriter {
                     &self.inner.endpoint_name,
                 );
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "delta_table {}: {}",
                     &self.inner.endpoint_name,
                     debug_detail(&self.inner.redactor.redact(&e.to_string()))
@@ -1805,6 +1813,7 @@ impl OutputConsumer for DeltaTableWriter {
                     &self.inner.endpoint_name,
                 );
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "delta_table {}: {}",
                     &self.inner.endpoint_name,
                     debug_detail(&self.inner.redactor.redact(&format!("{e:#}")))
@@ -2145,6 +2154,7 @@ impl DeltaTableWriter {
                         inner.endpoint_name
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "delta_table {}: {}",
                         inner.endpoint_name,
                         debug_detail(&inner.redactor.redact(&message))

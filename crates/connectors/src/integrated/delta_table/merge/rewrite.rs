@@ -144,6 +144,7 @@ pub async fn reclaim_superseded_rows(
         }
 
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "delta merge mode: rewriting '{}', {} of {} rows superseded",
             debug_detail(&candidate.path),
             candidate.superseded_rows,

@@ -141,7 +141,7 @@ describe('DownloadSupportBundle.svelte', () => {
     await expect.poll(() => find(container, 'box-support-bundle-menu')).toBe(null)
   })
 
-  it('restores the log setting when the user clears No user data', async () => {
+  it('keeps Logs selected when the user selects No user data', async () => {
     const container = renderControls()
     await openDropdown(container)
     click(find(container, 'btn-download-support-bundle'))
@@ -156,20 +156,12 @@ describe('DownloadSupportBundle.svelte', () => {
       const logs = modal.getByRole('checkbox', { name: 'Logs', exact: true })
       await expect.element(logs).toBeChecked()
       await checkbox.click()
-      await expect.element(logs).toBeDisabled()
-      await expect.element(logs).not.toBeChecked()
-      await checkbox.click()
       await expect.element(logs).toBeEnabled()
       await expect.element(logs).toBeChecked()
-      await logs.click()
-      await checkbox.click()
-      await checkbox.click()
-      await expect.element(logs).not.toBeChecked()
-      await checkbox.click()
       await modal.getByRole('button', { name: 'Download', exact: true }).click()
       expect(downloadPipelineSupportBundle).toHaveBeenCalledWith(
         PIPELINE,
-        expect.objectContaining({ no_user_data: true, logs: false }),
+        expect.objectContaining({ no_user_data: true, logs: true }),
         expect.any(Function)
       )
     } finally {

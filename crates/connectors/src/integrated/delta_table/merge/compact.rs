@@ -243,6 +243,7 @@ impl Report {
             FAILURE_BACKOFF.as_secs() / 60,
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "delta_table {}: {}",
             self.endpoint_name,
             debug_detail(&format!("{what} on table '{}': {detail}", self.uri))

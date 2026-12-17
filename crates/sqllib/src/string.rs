@@ -844,6 +844,7 @@ pub fn make_regex_(re: SqlString) -> ParsedRegex {
                 "failed to parse a regular expression: {kind}; the expression is in the log at the debug level"
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "{}",
                 debug_detail(&format!(
                     "failed to parse '{}' as a regular expression: {e}",

@@ -39,6 +39,17 @@ Source edition can be found on github.
   window functions. `FIRST_VALUE`, `LAST_VALUE`, and aggregates over a whole
   partition ignored the clause. `EXCLUDE NO OTHERS`, the default, is accepted.
 
+- A support bundle with `no_user_data` now has `logs.txt`. Before, the option
+  left out the log. The pipeline log lines at the debug level that give the
+  text of an error, a panic message, or a value that a connector keeps out of
+  the other levels now have the target `feldera_user_data`. This text can quote
+  pipeline data. The option removes these lines. For a pipeline whose runtime
+  is older than v0.402.0, it removes all lines of the pipeline and keeps the
+  lines of the manager. The logs endpoint has the same filter for a snapshot
+  (`follow=false&no_user_data=true`). A `logging` filter for one module, such
+  as `dbsp_connectors=debug`, no longer selects the lines with the new target:
+  use `debug`, or add `feldera_user_data=debug`.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

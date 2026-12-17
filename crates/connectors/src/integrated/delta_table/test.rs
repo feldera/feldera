@@ -151,6 +151,7 @@ pub fn no_table_value_in_the_log(engine: &dyn PipelineTestEngine) {
     // Each value of the `bigint` column starts with the marker.
     const MARKER: &str = "2136001";
     const CHILD: &str = "FELDERA_DELTA_LOG_CHILD";
+    use feldera_types::constants::USER_DATA_LOG_TARGET;
 
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -181,6 +182,12 @@ pub fn no_table_value_in_the_log(engine: &dyn PipelineTestEngine) {
                     level == "DEBUG",
                     "a value of the table is in a log line at {level}: {line}"
                 );
+                // A support bundle with `no_user_data` leaves out the lines with this target.
+                // The connector configuration has the snapshot filter; the bundle keeps it.
+                assert!(
+                    line.contains(USER_DATA_LOG_TARGET) || line.contains("Adding input endpoint"),
+                    "a value of the table is in a log line without the target: {line}"
+                );
                 debug_markers += 1;
             }
         }
@@ -206,7 +213,7 @@ pub fn no_table_value_in_the_log(engine: &dyn PipelineTestEngine) {
         )
         .with(
             EnvFilter::try_new(format!(
-                "{},dbsp_connectors=debug",
+                "{},dbsp_connectors=debug,{USER_DATA_LOG_TARGET}=debug",
                 crate::server::DEFAULT_LOG_FILTER
             ))
             .unwrap(),

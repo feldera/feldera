@@ -239,6 +239,7 @@ async fn open(
                         config.table_name
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "iceberg {endpoint_name}: {}",
                         debug_detail(&format!("{e:#}"))
                     );
@@ -331,6 +332,7 @@ impl Inner {
                         self.endpoint_name
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "iceberg {}: {}",
                         self.endpoint_name,
                         debug_detail(&self.redactor.redact(&message))
@@ -413,6 +415,7 @@ impl Inner {
                         self.endpoint_name,
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "iceberg {}: {}",
                         self.endpoint_name,
                         debug_detail(&self.redactor.redact(&format!("{e:#}")))
@@ -775,6 +778,7 @@ pub mod tests {
         // Each value of the `ts` column starts with the marker.
         const MARKER: &str = "2136-01-01";
         const CHILD: &str = "FELDERA_ICEBERG_LOG_CHILD";
+        use feldera_types::constants::USER_DATA_LOG_TARGET;
 
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -804,6 +808,11 @@ pub mod tests {
                     assert!(
                         level == "DEBUG",
                         "a value of the table is in a log line at {level}: {line}"
+                    );
+                    // A support bundle with `no_user_data` leaves out the lines with this target.
+                    assert!(
+                        line.contains(USER_DATA_LOG_TARGET),
+                        "a value of the table is in a log line without the target: {line}"
                     );
                     debug_markers += 1;
                 }
@@ -840,7 +849,7 @@ pub mod tests {
             )
             .with(
                 EnvFilter::try_new(format!(
-                    "{},dbsp_connectors=debug,feldera_iceberg=debug",
+                    "{},dbsp_connectors=debug,feldera_iceberg=debug,{USER_DATA_LOG_TARGET}=debug",
                     crate::server::DEFAULT_LOG_FILTER
                 ))
                 .unwrap(),
