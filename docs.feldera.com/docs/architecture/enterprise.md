@@ -20,16 +20,16 @@ Feldera Enterprise runs Feldera in your own Kubernetes clusters, in the cloud or
   One Feldera Enterprise installation serves many teams. Each team works in its own [tenant](/get-started/enterprise/authentication/#tenant-assignment-strategies), and users see and manage only the pipelines in the tenants they are members of. Each membership has a [role](/get-started/enterprise/authentication/roles) that sets what the user can do in that tenant. Together with [pipeline isolation](#pipeline-isolation) and [per-pipeline resource limits](#fine-grained-resource-management), this lets many teams share one cluster safely.
 
 ### Pipeline isolation
-  Each pipeline runs in its own Kubernetes pod, compute- and fault-isolated from other pipelines and from the control plane. Each pipeline can use a **Persistent Volume** or an **S3 bucket** for its storage.
+  Each pipeline runs in its own Kubernetes pod, compute- and fault-isolated from other pipelines and from the control plane. Each pipeline uses a **Persistent Volume** for storage.
 
 ### Fine-grained resource management
-  You can set [resource reservations and limits](/pipelines/configuration#resource-limits) for CPU, memory and storage, for the control plane and for each pipeline. When a pipeline uses a Persistent Volume, it can also specify the storage class. These controls help you enforce SLAs and isolate noisy neighbors in shared clusters.
+  You can set [resource reservations and limits](/pipelines/configuration#resource-limits) for CPU, memory and storage, for the control plane and for each pipeline. Each pipeline can also specify the storage class of its Persistent Volume. These controls help you enforce SLAs and isolate noisy neighbors in shared clusters.
 
 ### Fault tolerance
-  Pipelines [checkpoint](/pipelines/fault-tolerance) their connector and operator state to a Persistent Volume or to S3. If a node fails or Kubernetes evicts a pipeline pod, Feldera restarts the pipeline automatically, and the pipeline resumes from where it stopped. The control plane also recovers automatically from cluster failures.
+  Pipelines [checkpoint](/pipelines/fault-tolerance) their connector and operator state to their Persistent Volume and optionally sync to object storage. If a node fails or Kubernetes evicts a pipeline pod, Feldera restarts the pipeline automatically, and the pipeline resumes from where it stopped. The control plane also recovers automatically from cluster failures.
 
-### S3-backed persistence and backfill
-  [Checkpoint sync](/pipelines/checkpoint-sync) copies pipeline state to S3, Google Cloud Storage or Azure Blob Storage. A new pipeline can start from this state on a different node or cluster, and a standby pipeline can take over from it.
+### Checkpoint sync and backfill
+  [Checkpoint sync](/pipelines/checkpoint-sync) copies pipeline checkpoints from the Persistent Volume to S3, Google Cloud Storage or Azure Blob Storage. A new pipeline can start from this state on a different node or cluster, and a standby pipeline can take over from it.
 
   When you change a pipeline's SQL, Feldera [bootstraps](/pipelines/modifying#bootstrapping) only the views that changed, and keeps the state of all other views. [Concurrent bootstrapping](/pipelines/modifying#concurrent-bootstrapping) ([preview](/feature-maturity)) lets the pipeline continue to update its existing views while the new and modified views backfill.
 
