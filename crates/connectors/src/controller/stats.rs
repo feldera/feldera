@@ -664,17 +664,21 @@ pub struct ControllerStatus {
     /// with an ad hoc write would wait forever.
     orphaned_input: Mutex<BufferSize>,
 
-    /// The input endpoints that `stop` removed, as they were at the stop.
+    /// The input endpoints that `stop` removed, as they were at the stop, or
+    /// `None` if no stop removed them.
     ///
     /// The step in progress collects their input from here as if they were
     /// still in [`Self::inputs`], including input that they report after the
     /// stop, so that it journals all the input that it processes.  Otherwise a
     /// restart from the journal would lose input, such as the rows of an ad
     /// hoc INSERT that already returned.  The step also journals the endpoint
-    /// changes against this list.
+    /// changes against this list if there is one.  The list itself, not the
+    /// pipeline state, says whether `stop` removed the endpoints, so that
+    /// terminating the pipeline any other way cannot make that step record
+    /// the removal of every live endpoint.
     ///
-    /// The circuit thread clears it when it finishes, which drops the readers.
-    stopped_inputs: InputsStatus,
+    /// The circuit thread empties it when it finishes, which drops the readers.
+    stopped_inputs: RwLock<Option<BTreeMap<EndpointId, InputEndpointStatus>>>,
 
     /// Notified when an input endpoint finishes (see
     /// [InputEndpointStatus::finished]), so that the labels that
@@ -725,7 +729,7 @@ impl ControllerStatus {
             inputs: RwLock::new(BTreeMap::new()),
             outputs: RwLock::new(BTreeMap::new()),
             orphaned_input: Mutex::new(BufferSize::empty()),
-            stopped_inputs: RwLock::new(BTreeMap::new()),
+            stopped_inputs: RwLock::new(None),
             input_completion_notify: Arc::new(Notify::new()),
         }
     }
@@ -1003,9 +1007,9 @@ impl ControllerStatus {
     /// [`Self::stopped_inputs`], all with [`Self::inputs`] write-locked.
     /// Returns the readers of the endpoints, for the caller to disconnect.
     ///
-    /// A thread that holds [`Self::input_status`] and sees the pipeline
-    /// terminated therefore finds every endpoint, and the input that it
-    /// reported, in [`Self::stopped_input_status`].
+    /// A thread that holds [`Self::input_status`] therefore finds every
+    /// endpoint either there or, with the input that it reported, in
+    /// [`Self::stopped_input_status`].
     pub(super) fn remove_all_inputs(&self, terminate: impl FnOnce()) -> Vec<Arc<dyn InputReader>> {
         let mut inputs = self.inputs.write();
         terminate();
@@ -1014,24 +1018,29 @@ impl ControllerStatus {
             .values()
             .filter_map(|status| status.reader.clone())
             .collect();
-        self.stopped_inputs.write().extend(removed);
+        self.stopped_inputs
+            .write()
+            .get_or_insert_default()
+            .extend(removed);
         readers
     }
 
-    /// The input endpoints that `stop` removed; see [`Self::stopped_inputs`].
+    /// The input endpoints that `stop` removed, or `None` if no stop removed
+    /// them; see [`Self::stopped_inputs`].
     ///
     /// To hold this and [`Self::input_status`] together, take
     /// [`Self::input_status`] first.
     pub(super) fn stopped_input_status(
         &self,
-    ) -> RwLockReadGuard<'_, BTreeMap<EndpointId, InputEndpointStatus>> {
+    ) -> RwLockReadGuard<'_, Option<BTreeMap<EndpointId, InputEndpointStatus>>> {
         self.stopped_inputs.read_recursive()
     }
 
     /// Drops the endpoints that `stop` removed, and with them the references
-    /// that their readers hold to the controller.
+    /// that their readers hold to the controller.  The list stays, empty, to
+    /// show that a stop removed the endpoints.
     pub(super) fn clear_stopped_inputs(&self) {
-        let stopped = std::mem::take(&mut *self.stopped_inputs.write());
+        let stopped = self.stopped_inputs.write().as_mut().map(std::mem::take);
         drop(stopped);
     }
 
@@ -1596,7 +1605,7 @@ impl ControllerStatus {
                 // Collect this input, so that the endpoint can be removed.
                 self.request_step(circuit_thread_unparker);
             }
-        } else if let Some(endpoint_stats) = stopped.get(&endpoint_id) {
+        } else if let Some(endpoint_stats) = stopped.as_ref().and_then(|s| s.get(&endpoint_id)) {
             // `stop` removed the endpoint.  If the step in progress waits for
             // this input, it collects it from here, so that it journals it.
             endpoint_stats.extended(
