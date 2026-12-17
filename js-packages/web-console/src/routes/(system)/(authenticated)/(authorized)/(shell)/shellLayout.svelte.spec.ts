@@ -32,6 +32,9 @@ vi.mock('#lib/compositions/health/useClusterHealth.svelte.ts', () => ({
   useClusterHealth: () => ({ current: undefined })
 }))
 vi.mock('#lib/compositions/usePipelineAction.svelte.ts', () => ({ usePipelineAction: () => {} }))
+vi.mock('#lib/compositions/pipelines/useStagedProgramRestart.svelte.ts', () => ({
+  useStagedProgramRestartWatcher: () => {}
+}))
 vi.mock('#lib/compositions/configCache.ts', () => ({ fetchConfigs: async () => ({}) }))
 vi.mock('$app/navigation', () => ({
   refreshAll: vi.fn(),
