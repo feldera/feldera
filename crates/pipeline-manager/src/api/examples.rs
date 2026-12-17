@@ -142,6 +142,7 @@ fn extended_pipeline_2() -> ExtendedPipelineDescr {
             http_workers: None,
             env: BTreeMap::new(),
             dev_tweaks: DevTweaks::default(),
+            fail_on_output_error: false,
             logging: None,
             pipeline_template_configmap: None,
         })

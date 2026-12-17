@@ -11549,6 +11549,462 @@ pub fn stop_cancels_a_checkpoint_that_waits_for_output(engine: &dyn PipelineTest
     );
 }
 
+/// An output endpoint whose first `push_buffer` blocks until the test releases
+/// it, and then fails.  Later writes succeed.
+struct FailingOutputEndpoint {
+    /// Set once the endpoint is blocked inside its first `push_buffer`.
+    blocked: Arc<AtomicBool>,
+
+    /// Cleared by the test to let the first write fail.
+    hold: Arc<AtomicBool>,
+
+    /// True after the first write.
+    failed: bool,
+
+    /// If true, the first write reports its error through the callbacks and
+    /// returns `Ok`, as a sink that writes in the background does.
+    report_through_callbacks: bool,
+
+    /// Whether an error reported through the callbacks is fatal.
+    fatal: bool,
+
+    callbacks: Option<Arc<dyn OutputEndpointCallbacks>>,
+}
+
+impl FailingOutputEndpoint {
+    fn new(blocked: &Arc<AtomicBool>, hold: &Arc<AtomicBool>) -> Self {
+        Self {
+            blocked: blocked.clone(),
+            hold: hold.clone(),
+            failed: false,
+            report_through_callbacks: false,
+            fatal: false,
+            callbacks: None,
+        }
+    }
+}
+
+impl OutputEndpoint for FailingOutputEndpoint {
+    fn connect(
+        &mut self,
+        callbacks: Arc<dyn OutputEndpointCallbacks>,
+    ) -> Result<(), anyhow::Error> {
+        self.callbacks = Some(callbacks);
+        Ok(())
+    }
+
+    fn max_buffer_size_bytes(&self) -> usize {
+        usize::MAX
+    }
+
+    fn push_buffer(&mut self, _buffer: &[u8]) -> Result<(), anyhow::Error> {
+        if self.failed {
+            return Ok(());
+        }
+        self.failed = true;
+        self.blocked.store(true, Ordering::Release);
+        while self.hold.load(Ordering::Acquire) {
+            sleep(Duration::from_millis(10));
+        }
+        let error = anyhow::anyhow!("the destination refused the write");
+        if self.report_through_callbacks {
+            self.callbacks
+                .as_ref()
+                .unwrap()
+                .error(self.fatal, error, None);
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+
+    fn push_key(
+        &mut self,
+        _key: Option<&[u8]>,
+        _val: Option<&[u8]>,
+        _headers: &[(&str, Option<&[u8]>)],
+    ) -> Result<(), anyhow::Error> {
+        unreachable!("the test uses a format that pushes buffers, not keys")
+    }
+
+    fn is_fault_tolerant(&self) -> bool {
+        false
+    }
+}
+
+/// An output error while a checkpoint waits for the output, with the
+/// pipeline's `fail_on_output_error` set to `pipeline` and the connector's
+/// `fail_pipeline_on_error` set to `connector`.  If `fatal`, the endpoint
+/// reports a fatal error through its callbacks; otherwise, its write fails.
+///
+/// If the error fails the pipeline, the controller reports
+/// `OutputEndpointFailure`, and it publishes neither that checkpoint nor a
+/// later one, because they would cover the lost output (issue #8310).
+/// Otherwise, it reports the transport error and publishes the checkpoint.
+fn check_output_error_during_checkpoint(
+    engine: &dyn PipelineTestEngine,
+    pipeline: bool,
+    connector: Option<bool>,
+    fails: bool,
+    fatal: bool,
+) {
+    init_test_logger();
+    let tempdir = TempDir::new().unwrap();
+    let storage_dir = tempdir.path().join("storage");
+    create_dir(&storage_dir).unwrap();
+    let input_path = tempdir.path().join("input.csv");
+    File::create_new(&input_path).unwrap();
+
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "storage_config": { "path": storage_dir },
+        "storage": true,
+        "clock_resolution_usecs": null,
+        "fail_on_output_error": pipeline,
+        "inputs": {
+            "test_input1": {
+                "stream": "test_input1",
+                "transport": {
+                    "name": "file_input",
+                    "config": { "path": input_path.display().to_string(), "follow": true },
+                },
+                "format": { "name": "csv" },
+            },
+        },
+        "outputs": {},
+    }))
+    .unwrap();
+
+    append_input(&input_path, 0..HELD_RECORDS);
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let controller = engine
+        .controller(
+            &identity(&[Some("output")]),
+            &config,
+            Box::new({
+                let errors = errors.clone();
+                move |e, _| errors.lock().unwrap().push(e)
+            }),
+        )
+        .unwrap();
+
+    let blocked = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(true));
+    let mut endpoint_config = json!({
+        "stream": "test_output1",
+        "transport": { "name": "null_output" },
+        "format": { "name": "csv", "config": {} },
+    });
+    if let Some(connector) = connector {
+        endpoint_config["fail_pipeline_on_error"] = json!(connector);
+    }
+    let endpoint_config: OutputEndpointConfig = serde_json::from_value(endpoint_config).unwrap();
+    controller
+        .add_output_endpoint(
+            "test_output1",
+            &endpoint_config,
+            Box::new(FailingOutputEndpoint {
+                report_through_callbacks: fatal,
+                fatal,
+                ..FailingOutputEndpoint::new(&blocked, &hold)
+            }),
+            None,
+        )
+        .unwrap();
+    controller.start();
+
+    // The checkpoint starts while the write that fails is in progress, so it
+    // covers the output that the write loses.
+    wait(|| blocked.load(Ordering::Acquire), default_timeout_ms()).unwrap();
+    wait_for_processed_records(&controller, HELD_RECORDS);
+    let (sender, receiver) = oneshot::channel();
+    controller.start_checkpoint(Box::new(move |result| sender.send(result).unwrap()));
+    wait(|| checkpoint_dir_exists(&storage_dir), default_timeout_ms()).unwrap();
+    hold.store(false, Ordering::Release);
+    let result = receiver.blocking_recv().unwrap();
+
+    let is_failure = |e: &ControllerError| matches!(e, ControllerError::OutputEndpointFailure { endpoint_name, .. } if endpoint_name == "test_output1");
+    let reported = errors.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert_eq!(reported.len(), 1, "unexpected errors: {reported:?}");
+    if fails {
+        let error = result.expect_err("the checkpoint covers lost output but was published");
+        assert!(is_failure(&error), "unexpected checkpoint error: {error}");
+        assert!(
+            is_failure(&reported[0]),
+            "unexpected error: {}",
+            reported[0]
+        );
+
+        // A later checkpoint, such as one on the way down, also covers the
+        // lost output.
+        let error = controller
+            .checkpoint()
+            .expect_err("a checkpoint after the error was published");
+        assert!(is_failure(&error), "unexpected checkpoint error: {error}");
+        assert!(published_checkpoints(engine, &config).is_empty());
+    } else {
+        assert_eq!(result.unwrap().processed_records, HELD_RECORDS as u64);
+        assert!(
+            matches!(
+                &*reported[0],
+                ControllerError::OutputTransportError { fatal: f, .. } if *f == fatal
+            ),
+            "unexpected error: {}",
+            reported[0]
+        );
+        assert_eq!(published_checkpoints(engine, &config).len(), 1);
+    }
+    controller.stop().unwrap();
+}
+
+/// By default, an output error does not fail the pipeline.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn output_error_does_not_fail_pipeline_by_default(engine: &dyn PipelineTestEngine) {
+    check_output_error_during_checkpoint(engine, false, None, false, false);
+}
+
+/// `fail_on_output_error` makes an output error fail the pipeline.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn fail_on_output_error_fails_pipeline(engine: &dyn PipelineTestEngine) {
+    check_output_error_during_checkpoint(engine, true, None, true, false);
+}
+
+/// A connector's `fail_pipeline_on_error` makes its error fail the pipeline.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn fail_pipeline_on_error_fails_pipeline(engine: &dyn PipelineTestEngine) {
+    check_output_error_during_checkpoint(engine, false, Some(true), true, false);
+}
+
+/// A connector's `fail_pipeline_on_error: false` overrides the pipeline's
+/// `fail_on_output_error`.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn fail_pipeline_on_error_overrides_pipeline(engine: &dyn PipelineTestEngine) {
+    check_output_error_during_checkpoint(engine, true, Some(false), false, false);
+}
+
+/// A fatal output error fails the pipeline too.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn fatal_output_error_fails_pipeline(engine: &dyn PipelineTestEngine) {
+    check_output_error_during_checkpoint(engine, true, None, true, true);
+}
+
+/// A fatal output error does not fail the pipeline by default.
+#[engine_test(requires(Storage, Checkpoints, StaticStorageLayout))]
+pub fn fatal_output_error_does_not_fail_pipeline_by_default(engine: &dyn PipelineTestEngine) {
+    check_output_error_during_checkpoint(engine, false, None, false, true);
+}
+
+/// A change to an output connector's `fail_pipeline_on_error` takes effect
+/// when the pipeline resumes from a checkpoint, and the connector does not
+/// count as modified, so it resumes in the state it had: here, paused
+/// (issue #8310).
+#[engine_test(requires(Storage, Checkpoints, FaultTolerance))]
+pub fn fail_pipeline_on_error_change_takes_effect_on_resume(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let tempdir = TempDir::new().unwrap();
+    let storage_dir = tempdir.path().join("storage");
+    create_dir(&storage_dir).unwrap();
+    let input_path = tempdir.path().join("input.csv");
+    File::create_new(&input_path).unwrap();
+    let mut config = output_pause_config(
+        &input_path,
+        &tempdir.path().join("output1.csv"),
+        &tempdir.path().join("output2.csv"),
+        &storage_dir,
+        false,
+    );
+    // Without a program IR, the restart cannot compare the programs, and it
+    // treats every connector as modified.
+    config.program_ir = Some(feldera_types::config::ProgramIr {
+        mir: Default::default(),
+        program_schema: json!({ "inputs": [], "outputs": [] }),
+        circuit_ir: None,
+        udf_library: None,
+    });
+
+    append_input(&input_path, 0..100);
+    let controller = start_output_pause_controller(engine, &config);
+    wait_for_records(&controller, &[100, 100]);
+    controller.pause_output_endpoint("test_output1").unwrap();
+    controller.checkpoint().unwrap();
+    controller.stop().unwrap();
+
+    config
+        .outputs
+        .get_mut("test_output1")
+        .unwrap()
+        .connector_config
+        .fail_pipeline_on_error = Some(true);
+    let controller = start_output_pause_controller(engine, &config);
+    assert!(
+        controller
+            .is_output_endpoint_paused("test_output1")
+            .unwrap(),
+        "the change modified the connector, so it did not resume paused"
+    );
+    let status = controller.inner.status.clone();
+    let endpoint_id = status
+        .output_status()
+        .iter()
+        .find(|(_, endpoint)| endpoint.endpoint_name == "test_output1")
+        .map(|(id, _)| *id)
+        .unwrap();
+    assert!(
+        status.output_error_fails_pipeline(endpoint_id),
+        "the new value did not take effect"
+    );
+    controller.stop().unwrap();
+}
+
+/// An output error during a stop does not fail the pipeline, because the
+/// user asked for the stop, but it still blocks checkpoints (issue #8310).
+#[engine_test]
+pub fn output_error_during_stop_does_not_fail_pipeline(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let tempdir = TempDir::new().unwrap();
+    let input_path = tempdir.path().join("input.csv");
+    File::create_new(&input_path).unwrap();
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "clock_resolution_usecs": null,
+        "fail_on_output_error": true,
+        "inputs": {
+            "test_input1": {
+                "stream": "test_input1",
+                "transport": {
+                    "name": "file_input",
+                    "config": { "path": input_path.display().to_string(), "follow": true },
+                },
+                "format": { "name": "csv" },
+            },
+        },
+        "outputs": {},
+    }))
+    .unwrap();
+    append_input(&input_path, 0..HELD_RECORDS);
+
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let controller = engine
+        .controller(
+            &identity(&[Some("output")]),
+            &config,
+            Box::new({
+                let errors = errors.clone();
+                move |e, _| errors.lock().unwrap().push(e)
+            }),
+        )
+        .unwrap();
+    let blocked = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(true));
+    let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_output1",
+        "transport": { "name": "null_output" },
+        "format": { "name": "csv", "config": {} },
+    }))
+    .unwrap();
+    controller
+        .add_output_endpoint(
+            "test_output1",
+            &endpoint_config,
+            Box::new(FailingOutputEndpoint {
+                report_through_callbacks: true,
+                ..FailingOutputEndpoint::new(&blocked, &hold)
+            }),
+            None,
+        )
+        .unwrap();
+    controller.start();
+    wait(|| blocked.load(Ordering::Acquire), default_timeout_ms()).unwrap();
+
+    // The write fails after the stop has begun.
+    let status = controller.inner.status.clone();
+    controller.initiate_stop();
+    hold.store(false, Ordering::Release);
+    controller.stop().unwrap();
+
+    let reported = errors.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert_eq!(reported.len(), 1, "unexpected errors: {reported:?}");
+    assert!(
+        matches!(
+            &*reported[0],
+            ControllerError::OutputTransportError { fatal: false, .. }
+        ),
+        "an error during a stop failed the pipeline: {}",
+        reported[0]
+    );
+    assert!(
+        status.output_failure().is_some(),
+        "an error during a stop did not block checkpoints"
+    );
+}
+
+/// After an output error that fails the pipeline, a driver that stores the
+/// controller's state with each transaction commits no more transactions,
+/// and a checkpoint request fails instead of answering with the last commit
+/// (issue #8310).
+#[engine_test]
+pub fn output_failure_stops_commits_with_state(engine: &dyn PipelineTestEngine) {
+    let (controller, manual, calls) = start_commit_state_test(
+        engine,
+        CommitStateTest::new(),
+        Box::new(|e, _| panic!("error: {e}")),
+    );
+    manual.push("1,true,,foo\n");
+    wait(
+        || !commit_states(&calls).is_empty(),
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the driver committed no transaction");
+    controller
+        .checkpoint()
+        .expect("the last commit is a checkpoint");
+
+    let failure = ControllerError::output_transport_error(
+        "test_output1",
+        false,
+        anyhow::anyhow!("the destination refused the write"),
+    );
+    controller
+        .inner
+        .status
+        .set_output_failure("test_output1", &failure);
+    let commits = commit_states(&calls).len();
+
+    // The record cannot count as processed, because that needs a commit.
+    // The transaction instead stays in its commit phase.
+    manual.push("2,true,,bar\n");
+    wait(
+        || {
+            matches!(
+                controller.inner.get_transaction_state(),
+                TransactionState::Committing { .. }
+            )
+        },
+        API_TRANSACTION_TIMEOUT_MS,
+    )
+    .expect("the transaction did not reach its commit phase");
+    // Give a commit time to happen, if it were going to.
+    for _ in 0..10 {
+        controller.inner.request_step();
+        sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        commit_states(&calls).len(),
+        commits,
+        "a transaction committed its state after the failure"
+    );
+    let error = controller
+        .checkpoint()
+        .expect_err("a commit before the failure answered a checkpoint request");
+    assert!(
+        matches!(&*error, ControllerError::OutputEndpointFailure { .. }),
+        "unexpected checkpoint error: {error}"
+    );
+    controller.stop().unwrap();
+}
+
 /// The `CheckpointMetadata` that the state stored with checkpoint `uuid` names.
 fn checkpoint_state_circuit(
     engine: &dyn PipelineTestEngine,

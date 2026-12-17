@@ -1123,6 +1123,7 @@ mod tests {
             labels: vec![],
             start_after: None,
             distributed: false,
+            fail_pipeline_on_error: None,
         };
 
         // Reuse property value as it is only used in the errors

@@ -1600,6 +1600,25 @@ pub struct RuntimeConfig {
     /// Optional settings for tweaking Feldera internals.
     pub dev_tweaks: DevTweaks,
 
+    /// Fail the pipeline when an output connector reports an error.
+    ///
+    /// An output connector that reports an error, fatal or not, has lost
+    /// output, so its destination no longer matches its view.  When this is
+    /// `true`, such an error stops the pipeline in the failed state, with the
+    /// connector's error as the reason.  When it is `false`, the pipeline
+    /// continues to run.
+    ///
+    /// With fault tolerance, the pipeline does not save a checkpoint after the
+    /// error, so that a restart writes the lost output again.  Correct the
+    /// cause of the error before the restart: if the connector reports an
+    /// error again, the pipeline fails again.
+    ///
+    /// The `fail_pipeline_on_error` setting of an output connector overrides
+    /// this setting for that connector.  Input connectors ignore it.
+    ///
+    /// The default is `false`.
+    pub fail_on_output_error: bool,
+
     /// Log filtering directives.
     ///
     /// If set to a valid [tracing-subscriber] filter, this controls the log
@@ -1750,6 +1769,7 @@ const RUNTIME_CONFIG_SUMMARY_FIELDS: &[&str] = &[
     "http_workers",
     "io_workers",
     "dev_tweaks",
+    "fail_on_output_error",
     "logging",
 ];
 
@@ -1814,6 +1834,7 @@ impl Default for RuntimeConfig {
             http_workers: None,
             env: BTreeMap::default(),
             dev_tweaks: DevTweaks::default(),
+            fail_on_output_error: false,
             logging: None,
             pipeline_template_configmap: None,
         }
@@ -3299,18 +3320,44 @@ mod test {
         let changed = connector(serde_json::json!({"registry_timeout": "11s"}));
         let unset = connector(serde_json::json!({}));
 
-        assert!(stored.equal_modulo_paused(&current));
+        assert!(stored.equal_for_output_checkpoint_replay(&current));
         assert!(stored.equal_for_input_checkpoint_replay(&current));
-        assert!(current.equal_modulo_paused(&spelled_out));
-        assert!(!stored.equal_modulo_paused(&changed));
-        assert!(!stored.equal_modulo_paused(&unset));
+        assert!(current.equal_for_output_checkpoint_replay(&spelled_out));
+        assert!(!stored.equal_for_output_checkpoint_replay(&changed));
+        assert!(!stored.equal_for_output_checkpoint_replay(&unset));
         // The other formats carry no duration and are left alone.
         let json: ConnectorConfig = serde_json::from_value(serde_json::json!({
             "transport": {"name": "url_input", "config": {"path": "http://example.com/x"}},
             "format": {"name": "json", "config": {"registry_timeout_secs": 10}},
         }))
         .unwrap();
-        assert!(!json.equal_modulo_paused(&stored));
+        assert!(!json.equal_for_output_checkpoint_replay(&stored));
+    }
+
+    /// A change to `fail_pipeline_on_error` does not modify an output
+    /// connector, and the new value takes effect on resume (issue #8310).
+    #[test]
+    fn fail_pipeline_on_error_does_not_modify_output_connector() {
+        let connector = |extra: serde_json::Value| -> ConnectorConfig {
+            let mut config = serde_json::json!({
+                "transport": {"name": "file_output", "config": {"path": "out.csv"}},
+                "format": {"name": "csv"},
+            });
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(config).unwrap()
+        };
+        let unset = connector(serde_json::json!({}));
+        let on = connector(serde_json::json!({"fail_pipeline_on_error": true}));
+        let off = connector(serde_json::json!({"fail_pipeline_on_error": false}));
+        assert!(unset.equal_for_output_checkpoint_replay(&on));
+        assert!(on.equal_for_output_checkpoint_replay(&off));
+
+        let mut checkpointed = on.clone();
+        checkpointed.apply_output_checkpoint_replay_config_from(&off);
+        assert_eq!(checkpointed, off);
     }
 
     /// The defaults an older release wrote out still load.
@@ -4146,6 +4193,15 @@ pub struct ConnectorConfig {
     /// Versions of Feldera that predate this option ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub distributed: bool,
+
+    /// Fail the pipeline when this connector reports an error.  Valid for
+    /// output connectors only.
+    ///
+    /// When set, this overrides the pipeline's `fail_on_output_error` setting
+    /// for this connector.  When it is not set, the pipeline's setting
+    /// applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_pipeline_on_error: Option<bool>,
 }
 
 impl ConnectorConfig {
@@ -4209,6 +4265,7 @@ impl ConnectorConfig {
             labels: Vec::new(),
             start_after: None,
             distributed: false,
+            fail_pipeline_on_error: None,
         }
     }
 
@@ -4236,18 +4293,30 @@ impl ConnectorConfig {
         Ok(())
     }
 
-    /// Compare two configs modulo the `paused` field and how their duration
-    /// settings are spelled.
+    /// Compare two output connector configs modulo how their duration
+    /// settings are spelled and the fields that do not change what the
+    /// connector writes: `paused` and `fail_pipeline_on_error`.
     ///
     /// Used to compare checkpointed and current connector configs.
-    pub fn equal_modulo_paused(&self, other: &Self) -> bool {
+    pub fn equal_for_output_checkpoint_replay(&self, other: &Self) -> bool {
         let mut a = self.clone();
         let mut b = other.clone();
-        a.paused = false;
-        b.paused = false;
-        a.normalize_durations();
-        b.normalize_durations();
+        a.normalize_for_output_checkpoint_replay();
+        b.normalize_for_output_checkpoint_replay();
         a == b
+    }
+
+    fn normalize_for_output_checkpoint_replay(&mut self) {
+        self.paused = false;
+        self.fail_pipeline_on_error = None;
+        self.normalize_durations();
+    }
+
+    /// Adopt output connector settings that take effect when the pipeline
+    /// resumes from a checkpoint.  `paused` is not one of them: a connector
+    /// resumes in the state that it had.
+    pub fn apply_output_checkpoint_replay_config_from(&mut self, other: &Self) {
+        self.fail_pipeline_on_error = other.fail_pipeline_on_error;
     }
 
     /// Writes each duration setting out as the value in effect.

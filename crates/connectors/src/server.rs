@@ -1530,6 +1530,7 @@ fn is_fatal_controller_error(error: &ControllerError) -> bool {
         ControllerError::DbspError { .. }
             | ControllerError::DbspPanic
             | ControllerError::ControllerPanic
+            | ControllerError::OutputEndpointFailure { .. }
     )
 }
 
@@ -5473,6 +5474,9 @@ async fn output_endpoint(
         )
         .with_max_queued_records(HttpOutputTransport::default_max_buffered_records());
         connector_config.send_snapshot = args.send_snapshot;
+        // An HTTP client that reads a view is not a sink of the pipeline, so
+        // `fail_on_output_error` does not apply to it.
+        connector_config.fail_pipeline_on_error = Some(false);
         connector_config
     };
     let config = OutputEndpointConfig::new(table_name, connector_config);
