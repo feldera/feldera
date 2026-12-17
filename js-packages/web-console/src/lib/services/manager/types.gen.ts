@@ -5920,8 +5920,7 @@ export type RedisOutputConfig = {
    * first connection is lost, and the connector retries the batch (see
    * `max_retries`).
    *
-   * A pipeline stop can wait up to this long for a connect or a send that
-   * is in progress. Defaults to `10s`.
+   * A pipeline stop ends every wait at once. Defaults to `10s`.
    */
   timeout?: string | null
 }
