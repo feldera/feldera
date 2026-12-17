@@ -34,6 +34,7 @@ fn sink(
 /// partition, then deletes all of its records, as retention does. Returns the
 /// offset where the topic now starts and ends.
 fn write_then_delete(resources: &KafkaResources, topic: &str, transactions: Range<u64>) -> i64 {
+    let n_transactions = transactions.clone().count();
     let (mut endpoint, _) = sink(topic, None, false);
     for transaction in transactions {
         endpoint
@@ -45,6 +46,10 @@ fn write_then_delete(resources: &KafkaResources, topic: &str, transactions: Rang
         endpoint.batch_end().unwrap();
     }
     drop(endpoint);
+    // A commit can return before the broker writes its commit marker, and
+    // until then the high watermark stops before the last transaction.
+    wait(|| committed(topic).len() == n_transactions, 30_000)
+        .unwrap_or_else(|_| panic!("{topic} does not have {n_transactions} committed records"));
     let (_, high) = resources.watermarks(topic, 1)[0].as_ref().copied().unwrap();
     resources.delete_records(topic, 0, high);
     high
