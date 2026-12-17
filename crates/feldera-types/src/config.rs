@@ -3931,13 +3931,18 @@ where
     }
 }
 
-/// How a connector runs in a process of its own: the `process` field of its
-/// configuration.
+/// Settings for a connector that runs in a process of its own, apart from the pipeline: the
+/// `process` field of its configuration.  The process reads or writes the connector's data and
+/// resolves the connector's secret references, so the pipeline never holds the connector's
+/// secrets.  Every field is optional, so `{}` is a valid value.
+///
+/// Not every pipeline supports this setting.  A pipeline that does not support it refuses the
+/// connector with an error.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ProcessConfig {
-    /// The address of the process's HTTP server, through which the pipeline activates the
-    /// process and follows its status, such as `https://orders-kafka-0:8443`.  When unset,
-    /// the pipeline runs the process itself, on its own host, and restarts it when it exits.
+    /// The address of the process's HTTP server, such as `https://orders-kafka-0:8443`.
+    /// When unset, the pipeline starts the process on its own host, and restarts it when it
+    /// exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
 
@@ -4167,13 +4172,13 @@ pub struct ConnectorConfig {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub distributed: bool,
 
-    /// Runs the connector in a process of its own.  The process of an input connector reads
-    /// the source, parses it in the connector's `format`, and commits the rows as batch files
-    /// that the pipeline takes.  The process of an output connector reads the changes of each
-    /// transaction from the pipeline's storage, encodes them in the connector's `format`, and
-    /// sends them.  When unset, the default, the connector runs in the pipeline.
+    /// Runs the connector in a process of its own, apart from the pipeline.  The process
+    /// reads or writes the connector's data and resolves the connector's secret references,
+    /// so the pipeline never holds the connector's secrets.  When unset, the default, the
+    /// connector runs in the pipeline.
     ///
-    /// A pipeline refuses a connector that sets it unless its engine runs such connectors.
+    /// Not every pipeline supports this setting.  A pipeline that does not support it
+    /// refuses the connector with an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessConfig>,
 }
