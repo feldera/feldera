@@ -1,12 +1,12 @@
 use crate::catalog::SerBatchReader;
 use crate::format::json::schema::{build_key_schema, build_value_schema};
-use crate::format::{MAX_DUPLICATES, MAX_RECORD_LEN_IN_ERRMSG};
+use crate::format::{ErrorWithUserData, MAX_DUPLICATES};
 use crate::{
     ControllerError, Encoder, OutputConsumer, OutputFormat,
     catalog::{CursorWithPolarity, RecordFormat, SerCursor},
-    util::{IndexedOperationType, indexed_operation_type, truncate_ellipse},
+    util::{IndexedOperationType, indexed_operation_type},
 };
-use anyhow::{Result as AnyResult, anyhow, bail};
+use anyhow::{Result as AnyResult, bail};
 use erased_serde::Serialize as ErasedSerialize;
 use feldera_adapterlib::catalog::SerCursorFlattened;
 use feldera_types::config::{ConnectorConfig, TransportConfig};
@@ -207,16 +207,11 @@ fn validate(
 /// The error for the encoded `record`, which needs `required` bytes and does not fit in a
 /// buffer of `max_buffer_size` bytes. `required` includes the key of a keyed message.
 fn record_too_long(max_buffer_size: usize, required: usize, record: &[u8]) -> anyhow::Error {
-    anyhow!(
-        "JSON record exceeds maximum buffer size supported by the output transport. Max supported buffer size is {} bytes, but the following record requires {} bytes: '{}'.",
-        max_buffer_size,
-        required,
-        truncate_ellipse(
-            std::str::from_utf8(record).unwrap_or_default(),
-            MAX_RECORD_LEN_IN_ERRMSG,
-            "..."
-        )
-    )
+    ErrorWithUserData::new(
+        format!("JSON record exceeds maximum buffer size. The transport supports {max_buffer_size} bytes. The record requires {required} bytes."),
+        std::str::from_utf8(record).unwrap_or_default(),
+        None,
+    ).into()
 }
 
 pub(crate) struct JsonEncoder {
@@ -507,12 +502,15 @@ impl Encoder for JsonEncoder {
             let mut w = cursor.weight();
 
             if !(-MAX_DUPLICATES..=MAX_DUPLICATES).contains(&w) {
-                let mut key_str = String::new();
-                let _ = cursor.serialize_key(unsafe { key_str.as_mut_vec() });
-                bail!(
-                    "Unable to output record '{}' with very large weight {w}. Consider adjusting your SQL queries to avoid duplicate output records, e.g., using 'SELECT DISTINCT'.",
-                    key_str
-                );
+                let mut key = Vec::new();
+                let _ = cursor.serialize_key(&mut key);
+                bail!(ErrorWithUserData::new(
+                    format!(
+                        "Unable to output record with very large weight {w}. Consider adjusting your SQL queries to avoid duplicate output records, e.g., using 'SELECT DISTINCT'."
+                    ),
+                    std::str::from_utf8(&key).unwrap_or_default(),
+                    None,
+                ));
             }
 
             while w != 0 {
@@ -1075,7 +1073,37 @@ pub mod test {
         let error = encoder.encode(batch(engine, &batches()[0])).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "JSON record exceeds maximum buffer size supported by the output transport. Max supported buffer size is 32 bytes, but the following record requires 47 bytes: '{\"delete\":{\"id\":1,\"b\":false,\"i\":10,\"s\":\"bar\"}}'."
+            "JSON record exceeds maximum buffer size. The transport supports 32 bytes. The record requires 47 bytes.\nInvalid fragment: '{\"delete\":{\"id\":1,\"b\":false,\"i\":10,\"s\":\"bar\"}}'"
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<super::ErrorWithUserData>()
+                .unwrap()
+                .user_data(),
+            r#"{"delete":{"id":1,"b":false,"i":10,"s":"bar"}}"#
+        );
+    }
+
+    #[engine_test]
+    pub fn large_weight_quotes_key(engine: &dyn ConnectorTestEngine) {
+        let config = JsonEncoderConfig {
+            update_format: InsertDelete,
+            ..Default::default()
+        };
+        let (mut encoder, _) = encoder(config, MockOutputConsumer::new());
+        let error = encoder
+            .encode(batch(
+                engine,
+                &[(super::MAX_DUPLICATES + 1, batches()[0][0].1)],
+            ))
+            .unwrap_err();
+        let key = error
+            .downcast_ref::<super::ErrorWithUserData>()
+            .unwrap()
+            .user_data();
+        assert_eq!(
+            serde_json::from_str::<Value>(key).unwrap(),
+            json!({"id":0, "b":true, "i":null, "s":"foo"})
         );
     }
 
@@ -1542,10 +1570,16 @@ pub mod test {
 
             let error =
                 encode(MockOutputConsumer::with_max_buffer_size_bytes(size - 1)).unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<super::ErrorWithUserData>()
+                    .unwrap()
+                    .user_data()
+                    .as_bytes(),
+                value.as_ref().unwrap().strip_suffix(b"\n").unwrap()
+            );
             let expected = format!(
-                "JSON record exceeds maximum buffer size supported by the output transport. Max \
-                 supported buffer size is {} bytes, but the following record requires {size} \
-                 bytes: ",
+                "JSON record exceeds maximum buffer size. The transport supports {} bytes. The record requires {size} bytes.\nInvalid fragment: '",
                 size - 1
             );
             assert!(

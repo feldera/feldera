@@ -1,8 +1,7 @@
 use crate::{
     ControllerError, OutputConsumer,
     catalog::{CursorWithPolarity, DeCollectionStream, RecordFormat, SerCursor},
-    format::{Encoder, InputFormat, MAX_RECORD_LEN_IN_ERRMSG, OutputFormat, ParseError, Parser},
-    util::truncate_ellipse,
+    format::{Encoder, ErrorWithUserData, InputFormat, OutputFormat, ParseError, Parser},
 };
 use anyhow::{Result as AnyResult, bail};
 use erased_serde::Serialize as ErasedSerialize;
@@ -413,12 +412,15 @@ impl Encoder for CsvEncoder {
                     let record =
                         std::str::from_utf8(&buffer[prev_len..new_len]).unwrap_or_default();
                     // We should be able to fit at least one record in the buffer.
-                    bail!(
-                        "CSV record exceeds maximum buffer size supported by the output transport. Max supported buffer size is {} bytes, but the following record requires {} bytes: '{}'.",
-                        self.max_buffer_size,
-                        new_len - prev_len,
-                        truncate_ellipse(record, MAX_RECORD_LEN_IN_ERRMSG, "...")
-                    );
+                    bail!(ErrorWithUserData::new(
+                        format!(
+                            "CSV record exceeds maximum buffer size. The transport supports {} bytes. The record requires {} bytes.",
+                            self.max_buffer_size,
+                            new_len - prev_len
+                        ),
+                        record,
+                        None,
+                    ));
                 }
                 true
             } else {
@@ -455,9 +457,9 @@ impl Encoder for CsvEncoder {
 
 #[cfg(any(test, feature = "testing"))]
 pub mod test {
-    use super::CsvOutputFormat;
     #[cfg(test)]
     use super::CsvSplitter;
+    use super::{CsvOutputFormat, Encoder};
     #[cfg(test)]
     use crate::format::Splitter;
     use crate::{
@@ -786,6 +788,30 @@ pub mod test {
             prop_assert_eq!(errors, vec![]);
             prop_assert_eq!(&updates, rows);
         });
+    }
+
+    #[engine_test]
+    pub fn oversized_csv_quotes_record(engine: &dyn ConnectorTestEngine) {
+        let relation = basic_relation();
+        let rows = Updates::from_json(
+            crate::test::published_schema(&relation),
+            &[(1, r#"{"id":1,"b":true,"i":2,"s":"csv-row"}"#)],
+        )
+        .unwrap();
+        let batch = engine
+            .output_batch(&relation, rows.rows(), rows.weights())
+            .unwrap();
+        let mut encoder = super::CsvEncoder::new(
+            Box::new(MockOutputConsumer::with_max_buffer_size_bytes(1)),
+            Default::default(),
+            false,
+        );
+        let error = encoder.encode(batch).unwrap_err();
+        let record = error
+            .downcast_ref::<super::ErrorWithUserData>()
+            .unwrap()
+            .user_data();
+        assert_eq!(record.trim_end(), "1,true,2,csv-row,1");
     }
 
     /// The encoder refuses an index.

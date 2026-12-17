@@ -8,10 +8,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result as AnyResult, bail};
 use dashmap::DashMap;
-use feldera_adapterlib::catalog::SerCursor;
 pub(crate) use feldera_adapterlib::utils::long_operation::LongOperationWarning;
 pub(crate) use feldera_adapterlib::utils::truncate_ellipse;
+use feldera_adapterlib::{
+    catalog::SerCursor, diagnostic::ConnectorDiagnostic, format::ErrorWithUserData,
+};
 use feldera_types::program_schema::SqlIdentifier;
+use feldera_types::{adapter_stats::INVALID_FRAGMENT_MARKER, secret_redaction::SecretRedactor};
 use itertools::Itertools;
 use size_of::HumanBytes;
 use tracing::{info, warn};
@@ -110,7 +113,7 @@ pub fn non_unique_key_error(
     index_name: &SqlIdentifier,
     error: &str,
     cursor: &mut dyn SerCursor,
-) -> String {
+) -> ErrorWithUserData {
     cursor.rewind_vals();
     let key_json = cursor.key_to_json().unwrap_or_else(|e| {
         serde_json::Value::String(format!(
@@ -148,17 +151,39 @@ pub fn non_unique_key_error(
         updates.push("    ...".to_string());
     }
 
-    let updates = updates.join("\n");
-
-    format!(
-        r#"Output connector configured with 'index={}' encountered multiple values with the same key. When configured with SQL index, the connector expects keys to be unique. To resolve this, either remove the 'index' attribute from the connector configuration or fix the '{}' view definition to ensure that '{}' is a unique index.
-The offending key is: {}.
-Error description: {error}.
-List of updates associated with this key:
-{updates}
-        "#,
-        index_name, view_name, index_name, key_json,
+    let record = format!("Key: {key_json}\nUpdates:\n{}", updates.join("\n"));
+    ErrorWithUserData::new(
+        format!(
+            "Output index '{index_name}' requires unique keys in view '{view_name}'. Change the view or remove the connector's index setting. Error description: {error}."
+        ),
+        &record,
+        None,
     )
+}
+
+/// Redact secrets in an error from `non_unique_key_error`.
+///
+/// Redact the quoted key and updates apart from the description, so that the result is still
+/// an `ErrorWithUserData` and the status can store the two parts.
+pub(crate) fn redact_non_unique_key_error(
+    error: anyhow::Error,
+    redactor: &SecretRedactor,
+) -> anyhow::Error {
+    let Some(quoted) = error.downcast_ref::<ErrorWithUserData>() else {
+        return ConnectorDiagnostic::from_anyhow(error, redactor).into();
+    };
+    let record =
+        ConnectorDiagnostic::from_anyhow(anyhow::anyhow!("{}", quoted.user_data()), redactor);
+    let diagnostic = ConnectorDiagnostic::from_anyhow(error, redactor);
+    if let Some(description) = diagnostic
+        .message()
+        .strip_suffix(&format!("\n{INVALID_FRAGMENT_MARKER} '{record}'"))
+    {
+        return ErrorWithUserData::new(description, record.message(), None).into();
+    }
+    // A secret crosses the boundary. The remaining text can still contain row data.
+    ConnectorDiagnostic::fixed("Cannot display the duplicate index key after secret redaction.")
+        .into()
 }
 
 /// Determine whether the key under an indexed cursor is an insert, delete or upsert.
@@ -183,10 +208,7 @@ pub fn indexed_operation_type(
             bail!(non_unique_key_error(
                 view_name,
                 index_name,
-                &format!(
-                    "Record {} is inserted {w} times",
-                    cursor.val_to_json().unwrap_or_default()
-                ),
+                &format!("A record is inserted {w} times"),
                 cursor
             ));
         }
@@ -195,11 +217,7 @@ pub fn indexed_operation_type(
             bail!(non_unique_key_error(
                 view_name,
                 index_name,
-                &format!(
-                    "Record {} is deleted {} times",
-                    cursor.val_to_json().unwrap_or_default(),
-                    -w
-                ),
+                &format!("A record is deleted {} times", w.unsigned_abs()),
                 cursor
             ));
         }
@@ -643,6 +661,24 @@ mod test {
     };
 
     use crate::util::{RateLimitCheckResult, TokenBucketRateLimiter, truncate_ellipse_middle};
+
+    #[test]
+    fn index_error_keeps_only_the_redacted_record() {
+        let redactor = super::SecretRedactor::new();
+        redactor.register("${secret:kubernetes:index/key}", "private-index-key");
+        let error =
+            super::ErrorWithUserData::new("index private-index-key", "private-index-key", None);
+        let error = super::redact_non_unique_key_error(error.into(), &redactor);
+        let quoted = error.downcast_ref::<super::ErrorWithUserData>().unwrap();
+        assert_eq!(quoted.user_data(), "${secret:kubernetes:index/key}");
+        assert!(!error.to_string().contains("private-index-key"));
+
+        redactor.register("${secret:kubernetes:index/boundary}", "'boundary-value");
+        let error = super::ErrorWithUserData::new("duplicate", "boundary-value", None);
+        let error = super::redact_non_unique_key_error(error.into(), &redactor);
+        assert!(error.downcast_ref::<super::ErrorWithUserData>().is_none());
+        assert!(!error.to_string().contains("boundary-value"));
+    }
 
     // -------- Truncation tests -------- //
 
