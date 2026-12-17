@@ -15521,11 +15521,11 @@
       },
       "ProcessConfig": {
         "type": "object",
-        "description": "How a connector runs in a process of its own: the `process` field of its\nconfiguration.",
+        "description": "Settings for a connector that runs in a process of its own, apart from the pipeline: the\n`process` field of its configuration.  The process reads or writes the connector's data and\nresolves the connector's secret references, so the pipeline never holds the connector's\nsecrets.  Every field is optional, so `{}` is a valid value.\n\nNot every pipeline supports this setting.  A pipeline that does not support it refuses the\nconnector with an error.",
         "properties": {
           "address": {
             "type": "string",
-            "description": "The address of the process's HTTP server, through which the pipeline activates the\nprocess and follows its status, such as `https://orders-kafka-0:8443`.  When unset,\nthe pipeline runs the process itself, on its own host, and restarts it when it exits.",
+            "description": "The address of the process's HTTP server, such as `https://orders-kafka-0:8443`.\nWhen unset, the pipeline starts the process on its own host, and restarts it when it\nexits.",
             "nullable": true
           },
           "commit_interval": {
