@@ -10,6 +10,15 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Output connectors: a new setting fails the pipeline when an output
+  connector reports an error, fatal or not
+  ([#8310](https://github.com/feldera/feldera/issues/8310)).  Set
+  `fail_on_output_error` in the runtime configuration for all output
+  connectors, or `fail_pipeline_on_error` on one output connector to
+  override it.  The pipeline saves no checkpoint after such an error, so a
+  restart writes the lost output again.  The default is off, so nothing
+  changes for existing pipelines.
+
 - Incompatible change (REST API, HTTP input connector): the pipeline now
   refuses an `/ingress` request when input to the table stays on hold for
   about 20 seconds and the pipeline accepted no data from the request.

@@ -477,6 +477,7 @@ class RuntimeConfig:
         checkpoint_interval: Optional[str] = None,
         datafusion_memory: Optional[str] = None,
         max_rss: Optional[str] = None,
+        fail_on_output_error: Optional[bool] = None,
     ):
         self.workers = workers
         self.hosts = hosts
@@ -536,6 +537,9 @@ class RuntimeConfig:
         self.dev_tweaks = dev_tweaks
         self.env = env
         self.logging = logging
+        # The server takes a boolean, not null, so leave it out when unset.
+        if fail_on_output_error is not None:
+            self.fail_on_output_error = fail_on_output_error
 
     def _store_duration(
         self,

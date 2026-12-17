@@ -466,6 +466,7 @@ fn map_val_to_limited_runtime_config(val: RuntimeConfigPropVal) -> serde_json::V
             io_workers: val.val19,
             env: BTreeMap::new(),
             dev_tweaks: DevTweaks::default(),
+            fail_on_output_error: false,
             logging: None,
             pipeline_template_configmap: None,
         })
@@ -2880,6 +2881,7 @@ async fn pipeline_versioning() {
         io_workers: None,
         env: BTreeMap::new(),
         dev_tweaks: DevTweaks::default(),
+        fail_on_output_error: false,
         logging: None,
         pipeline_template_configmap: None,
     })
@@ -5381,6 +5383,7 @@ async fn pipeline_provision_version_guard() {
                     init_containers: None,
                     checkpoint_during_suspend: false,
                     dev_tweaks: DevTweaks::default(),
+                    fail_on_output_error: false,
                     http_workers: None,
                     io_workers: None,
                     env: BTreeMap::new(),

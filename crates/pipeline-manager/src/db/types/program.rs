@@ -1122,6 +1122,7 @@ mod tests {
             start_after: None,
             distributed: false,
             process: None,
+            fail_pipeline_on_error: None,
         };
 
         // Reuse property value as it is only used in the errors

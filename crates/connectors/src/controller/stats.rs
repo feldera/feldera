@@ -684,6 +684,16 @@ pub struct ControllerStatus {
     /// [InputEndpointStatus::finished]), so that the labels that
     /// [Self::incomplete_labels] reports may have changed.
     pub(crate) input_completion_notify: Arc<Notify>,
+
+    /// The error from the first output endpoint whose error failed the
+    /// pipeline (see [`Self::output_error_fails_pipeline`]), or `None`.
+    ///
+    /// Once this is set, no checkpoint is saved, because the checkpoint could
+    /// cover the output that the endpoint lost.  An endpoint sets it before
+    /// the controller counts the failed batch as processed, so a checkpoint
+    /// whose output wait has ended sees it.
+    /// The endpoint's name, the error, and the error's text for the log.
+    output_failure: Mutex<Option<(String, String, String)>>,
 }
 
 /// Context needed by [`ControllerStatus::to_api_type`] to build the public
@@ -731,7 +741,51 @@ impl ControllerStatus {
             orphaned_input: Mutex::new(BufferSize::empty()),
             stopped_inputs: RwLock::new(None),
             input_completion_notify: Arc::new(Notify::new()),
+            output_failure: Mutex::new(None),
         }
+    }
+
+    /// Returns true if an error from output endpoint `endpoint_id` fails the
+    /// pipeline: the endpoint's `fail_pipeline_on_error`, if it is set, and
+    /// otherwise the pipeline's `fail_on_output_error`.
+    pub fn output_error_fails_pipeline(&self, endpoint_id: EndpointId) -> bool {
+        self.output_status()
+            .get(&endpoint_id)
+            .is_some_and(|endpoint| {
+                endpoint
+                    .config
+                    .connector_config
+                    .fail_pipeline_on_error
+                    .unwrap_or(self.pipeline_config.global.fail_on_output_error)
+            })
+    }
+
+    /// Records that `error` from output endpoint `endpoint_name` failed the
+    /// pipeline.  The first such error stays recorded.
+    pub fn set_output_failure(&self, endpoint_name: &str, error: &ControllerError) {
+        self.output_failure.lock().unwrap().get_or_insert_with(|| {
+            (
+                endpoint_name.to_string(),
+                error.to_string(),
+                feldera_types::error::DetailedError::log_message(error),
+            )
+        });
+    }
+
+    /// Returns the first output endpoint error that failed the pipeline, as
+    /// the endpoint's name and the error, or `None` if there is none.
+    pub fn output_failure(&self) -> Option<ControllerError> {
+        self.output_failure
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(
+                |(endpoint_name, error, log_error)| ControllerError::OutputEndpointFailure {
+                    endpoint_name: endpoint_name.clone(),
+                    error: error.clone(),
+                    log_error: log_error.clone(),
+                },
+            )
     }
 
     pub fn state(&self) -> PipelineState {
@@ -4247,6 +4301,32 @@ mod test {
         let parker = Parker::new();
         status.eoi(0, parker.unparker(), parker.unparker());
         !status.input_status()[&1].is_paused_by_user()
+    }
+
+    /// The recorded output failure gives the log only what the endpoint's
+    /// error gives it.  The API keeps the full text.
+    #[test]
+    fn output_failure_keeps_data_out_of_the_log() {
+        use feldera_adapterlib::errors::controller::ControllerError;
+        use feldera_types::error::DetailedError;
+
+        let status = ControllerStatus::new(
+            serde_json::from_value::<PipelineConfig>(json!({"inputs": {}})).unwrap(),
+            0,
+            None,
+            Uuid::nil(),
+        );
+        let error = ControllerError::output_transport_error(
+            "out",
+            true,
+            anyhow!("could not write record-value-4417"),
+        );
+        status.set_output_failure("out", &error);
+        let failure = status.output_failure().unwrap();
+        let text = failure.log_message();
+        assert!(!text.contains("record-value-4417"), "{text}");
+        assert!(text.contains("'out'"), "{text}");
+        assert!(failure.to_string().contains("record-value-4417"));
     }
 
     /// The summary lists each connector with a fatal error as failed, and each
