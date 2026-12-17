@@ -469,12 +469,27 @@ fn is_retryable(error: &RedisError) -> bool {
     if error.code() == Some("OOM") {
         return true;
     }
+    // A TLS error, such as a certificate that the other side does not trust,
+    // stays the same on each attempt.
+    if is_tls_error(error) {
+        return false;
+    }
     match error.retry_method() {
         RetryMethod::Reconnect | RetryMethod::RetryImmediately | RetryMethod::WaitAndRetry => true,
         // The redirects come from Redis Cluster, which this connector does not
         // support. A retry gets the same redirect.
         _ => false,
     }
+}
+
+/// Returns whether `error` comes from TLS. The TLS layer reports its errors,
+/// such as an untrusted server certificate or a client certificate that the
+/// server refuses, as an I/O error that holds a `rustls::Error`.
+fn is_tls_error(error: &RedisError) -> bool {
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<io::Error>())
+        .and_then(io::Error::get_ref)
+        .is_some_and(|inner| inner.is::<rustls::Error>())
 }
 
 impl OutputEndpoint for RedisOutputEndpoint {
@@ -764,17 +779,41 @@ mod tests {
     }
 
     /// Without the private CA, the asynchronous connection does not trust the
-    /// server.
+    /// server. A retry cannot fix that, so the endpoint fails at once, with
+    /// the default `max_retries`.
     #[test]
-    fn endpoint_rejects_an_untrusted_server() {
+    fn endpoint_rejects_an_untrusted_server_at_once() {
         let pki = TestPki::generate();
         let server = server(&pki, false);
-        let mut endpoint =
-            endpoint(json!({"connection_string": server.url(), "max_retries": 0})).unwrap();
+        let mut endpoint = endpoint(json!({"connection_string": server.url()})).unwrap();
+        let start = Instant::now();
         let err = endpoint.connect(Arc::new(NoCallbacks)).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("invalid peer certificate"), "{message}");
+        assert!(message.contains("a retry cannot fix"), "{message}");
         assert!(
-            format!("{err:#}").contains("invalid peer certificate"),
-            "{err:#}"
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The server refuses a client without a certificate. A retry cannot fix
+    /// that either.
+    #[test]
+    fn endpoint_without_a_client_certificate_fails_at_once() {
+        let pki = TestPki::generate();
+        let server = server(&pki, true);
+        let mut endpoint =
+            endpoint(json!({"connection_string": server.url(), "ssl_ca_pem": pki.ca_pem})).unwrap();
+        let start = Instant::now();
+        let err = endpoint.connect(Arc::new(NoCallbacks)).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("a retry cannot fix"), "{message}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
         );
     }
 
