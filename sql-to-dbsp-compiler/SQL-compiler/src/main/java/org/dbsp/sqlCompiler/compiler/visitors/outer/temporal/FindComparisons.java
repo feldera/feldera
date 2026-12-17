@@ -3,7 +3,6 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.temporal;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeHasWaterline;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineExpression;
 import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineTransferFunctions;
 import org.dbsp.sqlCompiler.compiler.visitors.monotone.NoWaterline;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
@@ -143,9 +142,8 @@ class FindComparisons {
         DBSPExpression withNow = leftHasNow ? binary.left : binary.right;
         DBSPExpression withoutNow = leftHasNow ? binary.right : binary.left;
 
-        // The expression that reads the clock must be monotone
-        WaterlineExpression me = this.mono.maybeGet(withNow);
-        if (me == null || !me.mayHaveWaterline())
+        // A window bound must never decrease, so it must be equal to its own waterline
+        if (!IsOwnWaterline.check(this.mono, withNow))
             return false;
 
         DBSPOpcode opcode = leftHasNow ? RewriteNow.swappedOpcode(binary.opcode) : binary.opcode;
