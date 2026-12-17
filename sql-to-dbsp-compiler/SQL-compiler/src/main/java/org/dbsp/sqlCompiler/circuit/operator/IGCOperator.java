@@ -8,7 +8,7 @@ import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
  * integral for each stream, and each operator that integrates the stream reads that integral.
  * A GC operator may thus remove a row only when none of these operators reads the row again;
  * see the invariants in
- * {@link org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.MonotoneAnalyzer}. */
+ * {@link org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.WaterlineAnalyzer}. */
 public interface IGCOperator extends IDBSPOuterNode {
     DBSPSimpleOperator asOperator();
 

@@ -14,7 +14,7 @@ import java.util.regex.Pattern;
  * defined.
  *
  * <p>The waterline of a call is the function applied to the waterlines of its arguments.  It is a
- * lower bound of the result: if every later value x of the monotone argument is at least its
+ * lower bound of the result: if every later value x of the argument is at least its
  * waterline w, then f(x) is at least f(w).  The function must satisfy this only on the arguments
  * where it does not fail; {@link #canFail} is true for a function that fails for some arguments.
  * These arguments must be closed upward: if the function does not fail for w, it does not fail for
@@ -24,16 +24,17 @@ import java.util.regex.Pattern;
  * least 0; these arguments are closed upward, and LN is monotone on them.  When the waterline w is
  * at least 0, every later x is at least w, so LN(x) is at least LN(w). */
 public abstract class MonotoneFunction {
-    /** In a pattern of names, the position of the suffix N of a nullable monotone argument */
+    /** In a pattern of names, the position of the suffix N of the argument in which the function
+     * is monotone, when that argument is nullable */
     static final String NULLABLE = "#";
     static final boolean FAILS = true;
     static final boolean NEVER_FAILS = false;
 
     /** The runtime names of the function: a regular expression in which {@link #NULLABLE} stands
-     * for the suffix N of the monotone argument when it is nullable, e.g. "ln_d#" for ln_d and
-     * ln_dN. */
+     * for the suffix N of the argument in which the function is monotone, when that argument is
+     * nullable, e.g. "ln_d#" for ln_d and ln_dN. */
     final Pattern names;
-    /** True if the names mark the position of a nullable monotone argument */
+    /** True if the names mark the position of the suffix N of a nullable argument */
     final boolean hasNullableArgument;
     /** True if the function fails for some arguments, e.g. LN of a negative number.  Such a
      * function has a saturating form, named like its form for arguments that are not nullable,
@@ -50,13 +51,13 @@ public abstract class MonotoneFunction {
      * @param expression  An expression computing the argument.
      * @param constant    True if the argument is a constant.
      * @param waterline   An expression computing the waterline of the argument; null if the argument
-     *                    is not monotone. */
+     *                    has no waterline. */
     record Argument(DBSPExpression expression, boolean constant, @Nullable DBSPExpression waterline) {
         boolean monotone() {
             return this.waterline != null;
         }
 
-        /** The expression computing the waterline of a monotone argument. */
+        /** The expression computing the waterline of an argument that has one. */
         public DBSPExpression waterline() {
             return Objects.requireNonNull(this.waterline);
         }
@@ -69,7 +70,7 @@ public abstract class MonotoneFunction {
     }
 
     /** @return An expression computing the waterline of {@code call} from the waterlines of
-     * its arguments, or null if the call is not monotone.
+     * its arguments, or null if the call has no waterline.
      * @param call  A call of this function, with what the analysis knows about its arguments. */
     @Nullable
     abstract DBSPExpression waterline(MonotoneFunctionCall call);

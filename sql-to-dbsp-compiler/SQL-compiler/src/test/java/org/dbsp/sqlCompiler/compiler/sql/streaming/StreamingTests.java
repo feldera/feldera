@@ -3048,7 +3048,7 @@ public class StreamingTests extends StreamingTestBase {
 
     @Test
     public void unionTest() {
-        // Tests the monotone analyzer for the sum and distinct operators
+        // Tests the waterline analysis for the sum and distinct operators
         String sql = """
                 CREATE TABLE series (
                     pickup TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR

@@ -1638,7 +1638,7 @@ public class IncrementalRegressionTests extends SqlIoTest {
 
     @Test
     public void unnestOrdinalityLateness() {
-        // Monotonicity analysis of UNNEST WITH ORDINALITY whose element type differs from the ordinality type
+        // Waterline analysis of UNNEST WITH ORDINALITY whose element type differs from the ordinality type
         var ccs = this.getCCS("""
                 CREATE TABLE T(ts TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR, arr VARCHAR ARRAY);
                 CREATE VIEW V AS SELECT T.ts, x.s, x.o FROM T, UNNEST(T.arr) WITH ORDINALITY AS x(s, o);""")

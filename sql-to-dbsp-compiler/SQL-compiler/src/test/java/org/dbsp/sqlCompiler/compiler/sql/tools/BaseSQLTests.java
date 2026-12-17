@@ -36,7 +36,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.CalciteO
 import org.dbsp.sqlCompiler.compiler.sql.MultiCrateTests;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitPostfix;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.LowerCircuitVisitor;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.MonotoneAnalyzer;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.WaterlineAnalyzer;
 import org.dbsp.sqlCompiler.ir.DBSPFunction;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
@@ -142,7 +142,7 @@ public class BaseSQLTests {
 
     @SuppressWarnings("unused")
     public static void showMonotone() {
-        Logger.INSTANCE.setLoggingLevel(MonotoneAnalyzer.class, 2);
+        Logger.INSTANCE.setLoggingLevel(WaterlineAnalyzer.class, 2);
     }
 
     @SuppressWarnings("unused")

@@ -15,24 +15,24 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
 
-/** A tuple type where the monotonicity is tracked per field */
-public class PartiallyMonotoneTuple
-        extends BaseMonotoneType
-        implements IMaybeMonotoneType {
-    final List<IMaybeMonotoneType> fields;
+/** A tuple type that records for each field whether the field has a waterline */
+public class TupleMaybeHasWaterline
+        extends BaseMaybeHasWaterline
+        implements IMaybeHasWaterline {
+    final List<IMaybeHasWaterline> fields;
     public final boolean raw;
     final DBSPTypeTupleBase type;
     final boolean anyMonotone;
     public final boolean mayBeNull;
 
-    public PartiallyMonotoneTuple(List<IMaybeMonotoneType> fields, boolean raw, boolean mayBeNull) {
+    public TupleMaybeHasWaterline(List<IMaybeHasWaterline> fields, boolean raw, boolean mayBeNull) {
         this.fields = fields;
         this.raw = raw;
         this.mayBeNull = mayBeNull;
-        List<DBSPType> fieldTypes = Linq.map(fields, IMaybeMonotoneType::getType);
-        // An empty tuple is always monotone
-        this.anyMonotone = Linq.any(fields, IMaybeMonotoneType::mayBeMonotone) ||
-                // Tup0<> is monotone, but Option<Tup0> is not.
+        List<DBSPType> fieldTypes = Linq.map(fields, IMaybeHasWaterline::getType);
+        // An empty tuple always has a waterline
+        this.anyMonotone = Linq.any(fields, IMaybeHasWaterline::mayHaveWaterline) ||
+                // Tup0<> has a waterline, but Option<Tup0> does not.
                 (fields.isEmpty() && !mayBeNull);
         if (raw) {
             Utilities.enforce(!mayBeNull);
@@ -42,13 +42,13 @@ public class PartiallyMonotoneTuple
         }
     }
 
-    /** Create a partially monotone tuple where no field is monotone */
-    public static PartiallyMonotoneTuple noMonotoneFields(DBSPTypeTupleBase tuple) {
+    /** Create a tuple type where no field has a waterline */
+    public static TupleMaybeHasWaterline noWaterlineFields(DBSPTypeTupleBase tuple) {
         int keySize = tuple.size();
-        List<IMaybeMonotoneType> parts = new ArrayList<>();
+        List<IMaybeHasWaterline> parts = new ArrayList<>();
         for (int i = 0; i < keySize; i++)
-            parts.add(NonMonotoneType.nonMonotone(tuple.getFieldType(i)));
-        return new PartiallyMonotoneTuple(parts, tuple.isRaw(), tuple.mayBeNull);
+            parts.add(NoWaterline.noWaterline(tuple.getFieldType(i)));
+        return new TupleMaybeHasWaterline(parts, tuple.isRaw(), tuple.mayBeNull);
     }
 
     /** Number of fields in the tuple */
@@ -64,8 +64,8 @@ public class PartiallyMonotoneTuple
     @Override @Nullable
     public DBSPType getProjectedType() {
         // May return an empty tuple
-        List<IMaybeMonotoneType> monotone = Linq.where(this.fields, IMaybeMonotoneType::mayBeMonotone);
-        List<DBSPType> fields = Linq.map(monotone, IMaybeMonotoneType::getProjectedType);
+        List<IMaybeHasWaterline> monotone = Linq.where(this.fields, IMaybeHasWaterline::mayHaveWaterline);
+        List<DBSPType> fields = Linq.map(monotone, IMaybeHasWaterline::getProjectedType);
         if (this.raw)
             return new DBSPTypeRawTuple(CalciteObject.EMPTY, false, fields);
         else
@@ -73,7 +73,7 @@ public class PartiallyMonotoneTuple
     }
 
     @Override
-    public boolean mayBeMonotone() {
+    public boolean mayHaveWaterline() {
         return this.anyMonotone;
     }
 
@@ -81,8 +81,8 @@ public class PartiallyMonotoneTuple
     public DBSPExpression projectExpression(DBSPExpression source) {
         List<DBSPExpression> results = new ArrayList<>();
         int index = 0;
-        for (IMaybeMonotoneType type: this.fields) {
-            if (type.mayBeMonotone()) {
+        for (IMaybeHasWaterline type: this.fields) {
+            if (type.mayHaveWaterline()) {
                 results.add(type.projectExpression(source.field(index)));
             }
             index++;
@@ -94,45 +94,45 @@ public class PartiallyMonotoneTuple
     }
 
     @Override
-    public IMaybeMonotoneType withMaybeNull(boolean maybeNull) {
-        return new PartiallyMonotoneTuple(this.fields, this.raw, maybeNull);
+    public IMaybeHasWaterline withMaybeNull(boolean maybeNull) {
+        return new TupleMaybeHasWaterline(this.fields, this.raw, maybeNull);
     }
 
     @Override
-    public IMaybeMonotoneType union(IMaybeMonotoneType other) {
-        return new PartiallyMonotoneTuple(
-                Linq.zip(this.fields, other.to(PartiallyMonotoneTuple.class).fields, IMaybeMonotoneType::union),
+    public IMaybeHasWaterline union(IMaybeHasWaterline other) {
+        return new TupleMaybeHasWaterline(
+                Linq.zip(this.fields, other.to(TupleMaybeHasWaterline.class).fields, IMaybeHasWaterline::union),
                 this.raw, this.mayBeNull);
     }
 
     @Override
-    public IMaybeMonotoneType intersection(IMaybeMonotoneType other) {
-        return new PartiallyMonotoneTuple(
-                Linq.zip(this.fields, other.to(PartiallyMonotoneTuple.class).fields, IMaybeMonotoneType::intersection),
+    public IMaybeHasWaterline intersection(IMaybeHasWaterline other) {
+        return new TupleMaybeHasWaterline(
+                Linq.zip(this.fields, other.to(TupleMaybeHasWaterline.class).fields, IMaybeHasWaterline::intersection),
                 this.raw, this.mayBeNull);
     }
 
-    /** The declared monotone type of field {@code index}. */
-    public IMaybeMonotoneType getFieldType(int index) {
+    /** The declared type of field {@code index}, with its waterline information. */
+    public IMaybeHasWaterline getFieldType(int index) {
         return this.fields.get(index);
     }
 
-    /** The monotone type of an expression of the form t.i, where t has this type:
-     * a field read from a nullable tuple is itself nullable. */
-    public IMaybeMonotoneType getFieldExpressionType(int index) {
-        IMaybeMonotoneType result = this.getFieldType(index);
+    /** The type of an expression of the form t.i, where t has this type, with its waterline
+     * information: a field read from a nullable tuple is itself nullable. */
+    public IMaybeHasWaterline getFieldExpressionType(int index) {
+        IMaybeHasWaterline result = this.getFieldType(index);
         if (this.mayBeNull)
             result = result.withMaybeNull(true);
         return result;
     }
 
     /** Given an index in the original type, return an index into a type
-     * that contains only the components that may be monotone. */
+     * that contains only the components that may have a waterline. */
     public int compressedIndex(int fieldNo) {
         int result = 0;
         for (int i = 0; i < fieldNo; i++) {
-            IMaybeMonotoneType field = this.getFieldType(i);
-            if (field.mayBeMonotone())
+            IMaybeHasWaterline field = this.getFieldType(i);
+            if (field.mayHaveWaterline())
                 result++;
         }
         return result;
@@ -148,7 +148,7 @@ public class PartiallyMonotoneTuple
             result.append("?");
         }
         result.append("(");
-        for (IMaybeMonotoneType field: this.fields) {
+        for (IMaybeHasWaterline field: this.fields) {
             result.append(field.toString());
             result.append(", ");
         }

@@ -1923,7 +1923,7 @@ public class ArrayFunctionsTests extends SqlIoTest {
 
     @Test
     public void testNestedLambdaStreaming() {
-        // Verifies that the Monotonicity analysis accepts operator functions
+        // Verifies that the waterline analysis accepts operator functions
         // that contain nested closures
         var ccs = this.getCCS("""
                 CREATE TABLE T(ts TIMESTAMP LATENESS INTERVAL 1 HOURS, x INT ARRAY ARRAY);

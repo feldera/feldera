@@ -45,7 +45,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.LeftJoinChains;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.OptimizeNonNulls;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.merkle.MerkleHashes;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.MonotoneAnalyzer;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.WaterlineAnalyzer;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.RecursiveComponents;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.ValidateRecursiveOperators;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.rowNumber.EliminateRowNumber;
@@ -188,20 +188,20 @@ public class CircuitOptimizer extends Passes {
         // fused, which is after the CSE earlier in this pipeline.
         this.add(new CSE(compiler));
         this.add(new ShareWindowIntegrals(compiler));
-        // Combining Joins with subsequent filters can improve the precision of the monotonicity analysis
+        // Combining Joins with subsequent filters can improve the precision of the waterline analysis
         this.add(new OptimizeWithGraph(compiler, g -> new FilterJoinVisitor(compiler, g)));
-        // Runs before MonotoneAnalyzer, whose SeparateIntegrators gives the join its own integral
+        // Runs before WaterlineAnalyzer, whose SeparateIntegrators gives the join its own integral
         // wherever garbage collection needs it
         this.add(new ShareOutputIntegrators(compiler));
-        this.add(new MonotoneAnalyzer(compiler));
-        // Can remove this table after the monotone analysis only
+        this.add(new WaterlineAnalyzer(compiler));
+        // Can remove this table after the waterline analysis only
         this.add(new RemoveTable(compiler, DBSPCompiler.ERROR_TABLE_NAME));
         // The circuit is complete here, start optimizing for real.
 
         this.add(new OptimizeWithGraph(compiler, g -> new CloneOperatorsWithFanout(compiler, g)));
         this.add(new LinearPostprocessRetainKeys(compiler));
         this.add(new ExpandIndexedInputs(compiler));
-        // Needs the GC operators of MonotoneAnalyzer and the primary-key indexes of ExpandIndexedInputs.
+        // Needs the GC operators of WaterlineAnalyzer and the primary-key indexes of ExpandIndexedInputs.
         // Only an incremental compilation reports unbounded state
         if (options.languageOptions.incrementalize) {
             this.add(new FindUnboundedState(compiler));

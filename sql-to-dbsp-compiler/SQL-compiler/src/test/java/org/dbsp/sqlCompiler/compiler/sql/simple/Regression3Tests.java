@@ -1050,7 +1050,7 @@ public class Regression3Tests extends SqlIoTest {
                  2 | 2""");
     }
 
-    /** A NULL ROW constant reaching the monotonicity analysis */
+    /** A NULL ROW constant reaching the waterline analysis */
     @Test
     public void nullRowConstantMonotone() {
         this.getCC("""

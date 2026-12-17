@@ -132,7 +132,7 @@ public class DeltaExpandOperators extends CircuitCloneVisitor {
     @Override
     public void postorder(DBSPHopOperator operator) {
         // This is not exactly true, since hop operators are expanded into a map and
-        // a flatmap, but it turns out that for monotonicity analysis it's simpler
+        // a flatmap, but it turns out that for the waterline analysis it's simpler
         // to analyze the original operator.
         this.identity(operator);
     }
@@ -352,9 +352,9 @@ public class DeltaExpandOperators extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPLeftJoinFilterMapOperator operator) {
-        // Before the monotone analysis a LeftJoinFilterMap carries a filter and no map
+        // Before the waterline analysis a LeftJoinFilterMap carries a filter and no map
         Utilities.enforce(operator.map == null,
-                () -> "LeftJoinFilterMap carries a map before the monotone analysis: " + operator);
+                () -> "LeftJoinFilterMap carries a map before the waterline analysis: " + operator);
         this.expandLeftJoin(operator, operator.getFilter());
     }
 
@@ -505,7 +505,7 @@ public class DeltaExpandOperators extends CircuitCloneVisitor {
     public void postorder(DBSPJoinFilterMapOperator operator) {
         // At this point in the compilation we do not expect a JoinFilterMap operator to
         // actually have a map.
-        Utilities.enforce(operator.map == null, () -> "JoinFilterMap carries a map before the monotone analysis: " + operator);
+        Utilities.enforce(operator.map == null, () -> "JoinFilterMap carries a map before the waterline analysis: " + operator);
         List<OutputPort> inputs = Linq.map(operator.inputs, this::mapped);
         List<OutputPort> sumInputs = new ArrayList<>();
 

@@ -45,7 +45,7 @@ record MonotoneFunctionCall(MonotoneFunction function, DBSPApplyExpression call,
         return new DBSPApplyExpression(this.call.getNode(), name, this.call.getType().withMayBeNull(false), result);
     }
 
-    /** An expression computing the waterline of the call, or null if the call is not monotone. */
+    /** An expression computing the waterline of the call, or null if the call has no waterline. */
     @Nullable
     DBSPExpression waterline() {
         return this.function.waterline(this);
