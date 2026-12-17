@@ -939,7 +939,6 @@ fn resolve_connector_config(
 ///
 /// * `endpoint_name` - The connector's name.
 /// * `config` - The connector's configuration, which sets `process`.
-/// * `distributed` - Whether the coordinator distributes the connector.
 ///
 /// # Returns
 ///
@@ -947,10 +946,9 @@ fn resolve_connector_config(
 fn check_process_input(
     endpoint_name: &str,
     config: &ConnectorConfig,
-    distributed: bool,
 ) -> Result<(), ControllerError> {
     let refused = [
-        (distributed || config.distributed, "'distributed'"),
+        (config.distributed, "'distributed'"),
         (config.soft_delete, "'soft_delete'"),
         (config.preprocessor.is_some(), "'preprocessor'"),
     ];
@@ -10614,11 +10612,7 @@ impl ControllerInner {
 
         let in_process = endpoint_config.connector_config.process.is_some();
         if in_process {
-            check_process_input(
-                endpoint_name,
-                &endpoint_config.connector_config,
-                distributed.is_some(),
-            )?;
+            check_process_input(endpoint_name, &endpoint_config.connector_config)?;
         }
         let resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
