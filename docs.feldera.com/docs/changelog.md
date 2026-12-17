@@ -50,6 +50,17 @@ Source edition can be found on github.
   as `dbsp_connectors=debug`, no longer selects the lines with the new target:
   use `debug`, or add `feldera_user_data=debug`.
 
+- Output connector status now includes a `record` field when an error quotes
+  rows from a failed Postgres statement, an oversized CSV or JSON record,
+  a JSON record with a very large weight, or a duplicate index key and its
+  updates. The static Avro encoder also marks out-of-range numbers and
+  non-string map keys that it quotes. A support bundle with `no_user_data`
+  replaces the whole message in `stats.json` and removes the `record` field.
+  The pipeline logs the text of these errors only at the debug level, on a
+  line with the target `feldera_user_data`.
+  If a Postgres statement causes a lost transaction, `record` includes the
+  server reason.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

@@ -26,10 +26,14 @@ use crate::{
 use anyhow::{Context, Result as AnyResult, anyhow, bail};
 use crossbeam::channel::{RecvTimeoutError, SendTimeoutError};
 use feldera_adapterlib::catalog::SerKeyRange;
-use feldera_adapterlib::format::MAX_RECORD_LEN_IN_ERRMSG;
+use feldera_adapterlib::format::{
+    ErrorWithUserData, MAX_RECORD_LEN_IN_ERRMSG, find_first_error_with_user_data,
+    text_without_user_data,
+};
 use feldera_adapterlib::transport::{
     CommandHandler, OutputBatchType, OutputEndpointCallbacks, Step,
 };
+use feldera_adapterlib::utils::truncate_with_ellipsis;
 use feldera_types::{
     adapter_stats::ConnectorHealth,
     error::debug_detail,
@@ -149,7 +153,7 @@ impl EndpointHealth {
     /// A worker could not write and tries again.
     fn failure(&mut self, worker: usize, error: &anyhow::Error) {
         let text =
-            format!("worker-thread-{worker} cannot write to PostgreSQL and tries again: {error}");
+            format!("worker-thread-{worker} cannot write to PostgreSQL and tries again: {error:#}");
         self.failures.retain(|(idx, _)| *idx != worker);
         self.set(ConnectorHealth::unhealthy(&text));
         self.failures.push((worker, text));
@@ -246,6 +250,51 @@ enum TransactionState {
     EncodeFailed,
 }
 
+/// Why the server lost the transaction of a batch.
+enum TransactionLossCause {
+    /// A statement failed. PostgreSQL can quote the row in its error text.
+    StatementFailed(String),
+    /// The transaction did not start, or the session ended. The text has no row data.
+    ConnectionFailed(String),
+}
+
+impl TransactionLossCause {
+    fn statement_failed(source: &anyhow::Error) -> Self {
+        Self::StatementFailed(format!("{source:#}"))
+    }
+
+    /// Build the retryable error that reports the lost transaction when the batch ends.
+    ///
+    /// The text of a failed statement goes into the user data part of the error.
+    fn lost_transaction_error(self, table: &str) -> BackoffError {
+        let description = format!(
+            "the transaction was lost before the rows for table {table:?} could be committed"
+        );
+        let error = match self {
+            Self::StatementFailed(cause) => anyhow::Error::new(ErrorWithUserData::new(
+                description,
+                &truncate_with_ellipsis(&cause, MAX_LOST_CAUSE_LEN),
+                None,
+            )),
+            Self::ConnectionFailed(cause) => {
+                let cause = truncate_ellipse(&cause, MAX_LOST_CAUSE_LEN, "...");
+                anyhow!("{description}: {cause}")
+            }
+        };
+        BackoffError::Temporary(error)
+    }
+}
+
+/// Add a context. Keep the typed error if it has user data, so that the status can store it.
+fn batch_error_context(error: anyhow::Error, context: impl Into<String>) -> anyhow::Error {
+    let context = context.into();
+    if find_first_error_with_user_data(&error).is_some() {
+        error.context(context)
+    } else {
+        anyhow!("{context}: {error:#}")
+    }
+}
+
 /// What [`PostgresWorker::retry_connecting_with_backoff`] did.
 enum Reconnect {
     /// The worker has a new connection, with its statements prepared.
@@ -266,8 +315,15 @@ enum Reconnect {
 #[allow(clippy::disallowed_types)]
 fn sqlstate(error: &BackoffError) -> String {
     let (BackoffError::Temporary(error) | BackoffError::Permanent(error)) = error;
+    sqlstate_of(error)
+}
+
+/// The same for an error that can have the postgres error below a statement error.
+#[allow(clippy::disallowed_types)]
+fn sqlstate_of(error: &anyhow::Error) -> String {
     error
-        .downcast_ref::<LibraryError>()
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<LibraryError>())
         .and_then(|e| e.downcast_ref::<postgres::Error>())
         .and_then(postgres::Error::code)
         .map_or_else(|| "none".to_owned(), |code| code.code().to_owned())
@@ -280,6 +336,27 @@ struct ReconnectError {
     /// A failure to log in has no session that can stay open, whatever the
     /// severity of the error.
     prepare: bool,
+}
+
+fn statement_error(
+    name: &str,
+    num_records: usize,
+    payload: &str,
+    source: anyhow::Error,
+) -> ErrorWithUserData {
+    // Reserve room for the description and the server detail.
+    const HEADROOM: usize = 512;
+    let budget = MAX_CONNECTOR_ERROR_LEN
+        .saturating_sub(format!("{source:#}").len() + HEADROOM)
+        .min(MAX_RECORD_LEN_IN_ERRMSG);
+    ErrorWithUserData::new(
+        format!(
+            "while executing {name} statement for {num_records} record(s) ({} bytes)",
+            payload.len()
+        ),
+        &truncate_with_ellipsis(payload, budget),
+        Some(source),
+    )
 }
 
 /// A single postgres worker that owns a connection and runs on a dedicated thread.
@@ -326,7 +403,7 @@ struct PostgresWorker {
     transaction_state: TransactionState,
     /// Why the transaction is [`TransactionState::Lost`], for the error that
     /// reports the batch if the worker cannot write it.
-    lost_cause: Option<String>,
+    lost_cause: Option<TransactionLossCause>,
     /// The batch being written, kept for as long as it may need writing again.
     pending_batch: Option<PendingBatch>,
     /// Shared counter of records sent to postgres in the current batch.
@@ -475,7 +552,7 @@ impl PostgresWorker {
             return;
         }
 
-        let Err(e) = self.exec_statement_inner(stmt, &mut value, name, num_records) else {
+        let Err(error) = self.exec_statement_inner(stmt, &mut value, name, num_records) else {
             return;
         };
 
@@ -483,9 +560,8 @@ impl PostgresWorker {
         // transaction and a fresh encode, which `write_batch` drives.  Until
         // then, the connector is unhealthy.  If `write_batch` gives up, then
         // `batch_end` reports the dropped batch as an error.
-        if e.should_retry() {
-            let code = sqlstate(&e);
-            let error = e.inner();
+        if self.transaction_state == TransactionState::Lost {
+            let code = sqlstate_of(&error);
             tracing::warn!(
                 "postgres: worker-thread-{} could not run a statement (SQLSTATE {code}), so it \
                  writes the batch again; the error text is in the log at the debug level",
@@ -511,7 +587,7 @@ impl PostgresWorker {
             self.endpoint_id,
             &self.endpoint_name,
             false,
-            e.inner(),
+            error,
             Some("pg_exec"),
         );
     }
@@ -522,7 +598,7 @@ impl PostgresWorker {
         value: &mut Vec<u8>,
         name: &'static str,
         num_records: usize,
-    ) -> Result<(), BackoffError> {
+    ) -> AnyResult<()> {
         if value.last() != Some(&b']') {
             value.push(b']');
         }
@@ -531,46 +607,26 @@ impl PostgresWorker {
             return Ok(());
         }
 
-        let v: &str = std::str::from_utf8(value.as_slice()).map_err(|e| {
-            BackoffError::Permanent(anyhow!("record contains non utf-8 characters: {e}"))
-        })?;
+        let v: &str = std::str::from_utf8(value.as_slice())
+            .map_err(|e| anyhow!("record contains non utf-8 characters: {e}"))?;
 
         let result = {
             let _call = self.health.call(name);
-            self.transaction()
-                .map_err(BackoffError::Permanent)?
-                .execute(&stmt, &[&v])
+            self.transaction()?.execute(&stmt, &[&v])
         };
 
         if let Err(e) = result {
-            // Report only a prefix of the payload: it holds a whole batch of
-            // records, up to `max_buffer_size`, which is far too large
-            // to keep in the error list served by `/stats`. The postgres error
-            // below the context embeds the failing row, so a fixed prefix
-            // bound can push the whole message past MAX_CONNECTOR_ERROR_LEN;
-            // give the prefix only the room the error chain leaves over.
-            const ERRMSG_HEADROOM_BYTES: usize = 512;
             let error = BackoffError::from(e);
-            let cause = error.message();
-            let payload_prefix_budget = MAX_CONNECTOR_ERROR_LEN
-                .saturating_sub(error.message_len() + ERRMSG_HEADROOM_BYTES)
-                .min(MAX_RECORD_LEN_IN_ERRMSG);
-            let error = error.context(format!(
-                "while executing {name} statement for {num_records} record(s) ({} bytes), which start with: {}",
-                v.len(),
-                truncate_ellipse(v, payload_prefix_budget, "...")
-            ));
-
-            // Transaction state is decided by whether the error is retry-able.
-            self.transaction_state = if error.should_retry() {
-                self.lost_cause = Some(cause);
+            let retry = error.should_retry();
+            let source = error.into_source();
+            self.transaction_state = if retry {
+                self.lost_cause = Some(TransactionLossCause::statement_failed(&source));
                 TransactionState::Lost
             } else {
                 TransactionState::Rejected
             };
             self.discard_attempt_counts();
-
-            return Err(error);
+            return Err(statement_error(name, num_records, v, source).into());
         }
 
         // Count what this statement wrote. The transaction still has to commit
@@ -897,7 +953,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             return;
         };
         self.transaction_state = TransactionState::Lost;
-        self.lost_cause = Some(error.message());
+        self.lost_cause = Some(TransactionLossCause::ConnectionFailed(error.message()));
 
         // `write_batch` reports the connector as unhealthy and writes the
         // batch again.
@@ -979,19 +1035,12 @@ These statements were successfully prepared before reconnecting. Does the table 
         if self.transaction_state == TransactionState::Lost {
             self.discard_transaction();
             self.discard_attempt_counts();
-            let cause = self.lost_cause.take();
-            return Err(BackoffError::Temporary(anyhow!(
-                "the transaction was lost before the rows for table {:?} could be \
-                 committed: {}",
-                self.table,
-                truncate_ellipse(
-                    cause
-                        .as_deref()
-                        .unwrap_or("the connection to PostgreSQL dropped"),
-                    MAX_LOST_CAUSE_LEN,
-                    "..."
+            let cause = self.lost_cause.take().unwrap_or_else(|| {
+                TransactionLossCause::ConnectionFailed(
+                    "the connection to PostgreSQL dropped".to_owned(),
                 )
-            )));
+            });
+            return Err(cause.lost_transaction_error(&self.table));
         }
 
         let transaction = self.transaction.take().ok_or_else(|| {
@@ -1074,12 +1123,11 @@ These statements were successfully prepared before reconnecting. Does the table 
         let mut last_error = None;
         if self.transaction.is_none() {
             failed_starts = 1;
-            let error = anyhow!(
-                "{}",
-                self.lost_cause
-                    .take()
-                    .unwrap_or_else(|| "the transaction did not start".to_owned())
-            );
+            let error = match self.lost_cause.take() {
+                Some(TransactionLossCause::ConnectionFailed(cause)) => anyhow!(cause),
+                Some(cause) => cause.lost_transaction_error(&self.table).into_source(),
+                None => anyhow!("the transaction did not start"),
+            };
             self.report_unhealthy(&error);
             last_error = Some(error);
         }
@@ -1087,7 +1135,7 @@ These statements were successfully prepared before reconnecting. Does the table 
         let max_attempts = self.config.max_write_attempts();
         let mut attempt = 0;
         while attempt < max_attempts {
-            if let Some(previous_error) = &last_error {
+            if let Some(previous_error) = last_error.take() {
                 // The first new start does not wait: a session that ended
                 // while it was idle is usually replaced at once.
                 let wait = Self::backoff_after(failed_starts.saturating_sub(1))
@@ -1107,11 +1155,13 @@ These statements were successfully prepared before reconnecting. Does the table 
                     }
                     Reconnect::GaveUp(Some(error)) => return Err(error),
                     Reconnect::GaveUp(None) => {
-                        return Err(anyhow!(
-                            "the pipeline stopped before the rows for table {:?} could be \
-                             written again; the last failure was: {}",
-                            self.table,
-                            previous_error
+                        return Err(batch_error_context(
+                            previous_error,
+                            format!(
+                                "the pipeline stopped before the rows for table {:?} could be \
+                                 written again; the last failure was",
+                                self.table
+                            ),
                         ));
                     }
                 }
@@ -1146,7 +1196,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                 Ok(totals) => return Ok(totals),
                 Err(e) if e.should_retry() => {
                     let code = sqlstate(&e);
-                    let error = e.inner();
+                    let error = e.into_source();
                     tracing::error!(
                         "postgres: worker-thread-{} lost its transaction while writing a batch \
                          ({}, SQLSTATE {code}); the error text is in the log at the debug level",
@@ -1171,12 +1221,14 @@ These statements were successfully prepared before reconnecting. Does the table 
             1 => "1 attempt".to_owned(),
             n => format!("{n} attempts"),
         };
-        Err(anyhow!(
-            "gave up writing to table {:?} after {attempts}, so these rows \
-             were dropped; set `max_retries` higher, or remove it to write a batch again \
-             until it succeeds; the last failure was: {}",
-            self.table,
-            last_error.expect("the loop records a failure before it gives up")
+        Err(batch_error_context(
+            last_error.expect("the loop records a failure before it gives up"),
+            format!(
+                "gave up writing to table {:?} after {attempts}, so these rows \
+                 were dropped; set `max_retries` higher, or remove it to write a batch again \
+                 until it succeeds; the last failure was",
+                self.table
+            ),
         ))
     }
 
@@ -1512,13 +1564,11 @@ impl CommandHandler for PostgresOutputEndpointCommandHandler {
     fn command(&self, command: serde_json::Value) -> AnyResult<serde_json::Value> {
         let command = serde_json::from_value::<PostgresOutputEndpointCommand>(command.clone())
             .map_err(|e| {
-                let command = truncate_ellipse(
+                ErrorWithUserData::new(
+                    "Postgres output connector could not parse the command.",
                     &command.to_string(),
-                    MAX_RECORD_LEN_IN_ERRMSG,
-                    "...",
+                    Some(e.into()),
                 )
-                .into_owned();
-                anyhow!("Postgres output connector failed to parse command '{command}' with the following error: {e}")
             })?;
 
         match command {
@@ -1759,24 +1809,27 @@ impl PostgresOutputEndpoint {
             }
         }
 
-        if !errors.is_empty() {
-            let msg = errors
-                .iter()
-                .map(|e| format!("{e:#}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            // With one writer thread, which is the default, naming the count
-            // adds nothing to what the failure itself already says.
-            if errors.len() == 1 {
-                bail!("{msg}");
-            }
-            bail!(
-                "{} of the connector's writer threads failed: {msg}",
-                errors.len()
-            );
+        let count = errors.len();
+        let quoted = errors
+            .iter()
+            .position(|error| find_first_error_with_user_data(error).is_some())
+            .map(|index| errors.remove(index));
+        if errors.is_empty() {
+            return quoted.map_or(Ok(()), Err);
         }
-
-        Ok(())
+        let messages = errors
+            .iter()
+            .map(text_without_user_data)
+            .collect::<Vec<_>>()
+            .join("; ");
+        if count == 1 {
+            bail!("{messages}");
+        }
+        let context = format!("{count} of the connector's writer threads failed: {messages}");
+        Err(match quoted {
+            Some(error) => error.context(context),
+            None => anyhow!(context),
+        })
     }
 }
 
@@ -1836,7 +1889,9 @@ impl OutputConsumer for PostgresOutputEndpoint {
             // batch again. That is not a fault of the endpoint.
             Err(err) if controller.shutdown_token().is_cancelled() => {
                 tracing::debug!(
-                    "postgres: the pipeline stopped before the batch was written: {err:#}"
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
+                    "postgres: the pipeline stopped before the batch was written: {}",
+                    debug_detail(&format!("{err:#}"))
                 );
             }
             Err(err) => {
@@ -1847,7 +1902,7 @@ impl OutputConsumer for PostgresOutputEndpoint {
                     self.endpoint_id,
                     &self.endpoint_name,
                     false,
-                    anyhow!("failed to commit changes to Postgres: {err:#}"),
+                    batch_error_context(err, "failed to commit changes to Postgres"),
                     Some("pg_batch_end"),
                 );
             }
@@ -4081,6 +4136,59 @@ pub mod tests {
             assert_eq!(got, records);
         }
 
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn lost_transaction_reports_lock_timeout(engine: &dyn PipelineTestEngine) {
+            let mut client = pg_client();
+            setup_table(&mut client);
+            let mut config = make_config_with_extra_columns(1, Vec::new());
+            config.max_retries = Some(0);
+            let mut uri = url::Url::parse(&config.uri).unwrap();
+            uri.query_pairs_mut()
+                .append_pair("options", "-clock_timeout=250ms");
+            config.uri = uri.into();
+
+            let (controller, _errors) = crate::integrated::postgres::test::pg::test_circuit(
+                engine,
+                serde_json::from_value(json!({"workers": 1})).unwrap(),
+            );
+            let id = EndpointId::default();
+            let output = serde_json::from_value(json!({
+                "stream": "postgres_view", "index": "postgres_idx",
+                "transport": {"name": "postgres_output", "config": config}
+            }))
+            .unwrap();
+            controller.status().add_output(
+                &id,
+                "test_endpoint",
+                &output,
+                None,
+                true,
+                Arc::default(),
+            );
+            let mut endpoint = make_endpoint_from_config(&config, controller.weak_inner());
+            let mut lock = client.transaction().unwrap();
+            // Hold the lock until the worker reports the failed INSERT at batch end.
+            lock.batch_execute(&format!("LOCK TABLE {TEST_TABLE} IN SHARE MODE"))
+                .unwrap();
+            encode_batch(
+                &mut endpoint,
+                &build_insert_batch(engine, &[numbered_record(1)]),
+            );
+            lock.rollback().unwrap();
+            let status = controller.status().output_status()[&id].to_api_type(true);
+            drop(endpoint);
+            controller.stop().unwrap();
+
+            let errors = status.transport_errors.unwrap();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let error = &errors[0];
+            assert_eq!(error.tag.as_deref(), Some("pg_batch_end"));
+            let reason = "canceling statement due to lock timeout";
+            assert!(error.message.contains(reason), "{}", error.message);
+            assert!(error.record.as_deref().unwrap().contains(reason));
+            assert!(error.message.contains("Invalid fragment:"));
+        }
+
         /// A statement that waits for a row lock gets no error. The connector
         /// reports itself as unhealthy while it waits, and as healthy when the
         /// batch is written.
@@ -4476,6 +4584,103 @@ pub mod tests {
             let got = query_all(&mut client);
             assert_eq!(got, records);
         }
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    /// The SQLSTATE of a failed statement is below the statement error and its contexts.
+    #[test]
+    fn sqlstate_of_a_statement_error() {
+        use crate::test::postgres::postgres_url;
+
+        let mut client = postgres::Client::connect(&postgres_url(), postgres::NoTls).unwrap();
+        let source = BackoffError::from(client.execute("SELECT 1/0", &[]).unwrap_err());
+        assert_eq!(sqlstate(&source), "22012");
+        let error = anyhow::Error::new(statement_error("insert", 1, "row", source.into_source()))
+            .context("write failed");
+        assert_eq!(sqlstate_of(&error), "22012");
+        assert_eq!(sqlstate_of(&anyhow!("no server error")), "none");
+    }
+
+    #[test]
+    fn lost_transaction_record_keeps_server_reason() {
+        let reason = "canceling statement due to statement timeout";
+        let context = "postgres error: transient: SqlState: Some(E57014)";
+        let source = anyhow::Error::new(std::io::Error::other(reason)).context(context);
+        let error =
+            TransactionLossCause::statement_failed(&source).lost_transaction_error("orders");
+        assert!(error.should_retry());
+        let error = error.into_source();
+        let description =
+            r#"the transaction was lost before the rows for table "orders" could be committed"#;
+        let record = format!("{context}: {reason}");
+        assert_eq!(
+            find_first_error_with_user_data(&error).unwrap().user_data(),
+            record
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            format!("{description}\nInvalid fragment: '{record}'")
+        );
+
+        let long = TransactionLossCause::StatementFailed("日".repeat(MAX_LOST_CAUSE_LEN))
+            .lost_transaction_error("orders")
+            .into_source();
+        let expected = "日".repeat((MAX_LOST_CAUSE_LEN - 3) / "日".len()) + "...";
+        assert_eq!(
+            find_first_error_with_user_data(&long).unwrap().user_data(),
+            expected
+        );
+
+        let plain = TransactionLossCause::ConnectionFailed("connection closed".into())
+            .lost_transaction_error("orders")
+            .into_source();
+        assert!(find_first_error_with_user_data(&plain).is_none());
+        assert_eq!(
+            plain.to_string(),
+            format!("{description}: connection closed")
+        );
+    }
+
+    #[test]
+    fn statement_quotes_bounded_payload() {
+        let detail = "s".repeat(MAX_CONNECTOR_ERROR_LEN / 2);
+        let payload = "日".repeat(MAX_RECORD_LEN_IN_ERRMSG);
+        let error = anyhow::Error::new(statement_error("insert", 8, &payload, anyhow!("{detail}")));
+        let record = find_first_error_with_user_data(&error).unwrap().user_data();
+        assert!(record.ends_with("...") && payload.starts_with(record.trim_end_matches("...")));
+        let message = format!("{error:#}");
+        assert!(message.starts_with(&format!(
+            "while executing insert statement for 8 record(s) ({} bytes)",
+            payload.len()
+        )));
+        assert!(message.ends_with(&detail));
+        assert!(message.len() <= MAX_CONNECTOR_ERROR_LEN);
+    }
+
+    #[test]
+    fn bad_command_quotes_payload() {
+        let handler = PostgresOutputEndpointCommandHandler {
+            extra_columns: Default::default(),
+            allowed_extra_column_names: Default::default(),
+        };
+        let command = serde_json::json!({"bad": "command-value"});
+        let error = handler.command(command.clone()).unwrap_err();
+        assert_eq!(
+            find_first_error_with_user_data(&error).unwrap().user_data(),
+            command.to_string()
+        );
+        assert!(
+            error
+                .chain()
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("unknown variant")
+        );
     }
 }
 

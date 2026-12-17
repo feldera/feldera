@@ -216,7 +216,7 @@ impl ConnectorHealth {
     }
 }
 
-/// Text that comes before a quoted text record in a parse error message.
+/// Text that comes before a quoted text record in a connector error message.
 pub const INVALID_FRAGMENT_MARKER: &str = "Invalid fragment:";
 /// Text that comes before a quoted binary record in a parse error message.
 pub const INVALID_BYTES_MARKER: &str = "Invalid bytes:";

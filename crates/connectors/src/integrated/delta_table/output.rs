@@ -1597,7 +1597,7 @@ async fn stream_encode_and_write(
                 inner.endpoint_id,
                 &inner.endpoint_name,
                 false,
-                anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &inner.redactor)),
+                crate::util::redact_non_unique_key_error(e, &inner.redactor),
                 Some("delta_uniqueness_violation"),
             );
         }
@@ -1992,7 +1992,7 @@ impl DeltaTableWriter {
                         inner.endpoint_id,
                         &inner.endpoint_name,
                         false,
-                        anyhow::Error::new(ConnectorDiagnostic::from_anyhow(e, &inner.redactor)),
+                        crate::util::redact_non_unique_key_error(e, &inner.redactor),
                         Some("delta_uniqueness_violation"),
                     );
                 }
