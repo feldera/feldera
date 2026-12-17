@@ -1,4 +1,5 @@
 use crate::secret::Secret;
+use crate::size::ConfigSize;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt::Display};
 use utoipa::ToSchema;
@@ -273,6 +274,19 @@ pub struct IcebergReaderConfig {
     /// This option can be used to specify the range of event times to include in the snapshot,
     /// e.g.: `ts BETWEEN '2005-01-01 00:00:00' AND '2010-12-31 23:59:59'`.
     pub snapshot_filter: Option<String>,
+
+    /// Minimum size of a group of data files, such as `"1Gi"`. Default: `"10Gi"`.
+    ///
+    /// The connector reads the initial snapshot in groups and adds a resume
+    /// point after each group. After a restart, it continues after the last
+    /// group that it read. This applies only on one host without
+    /// `timestamp_column`. If `transaction_mode` is not `none`, the pipeline
+    /// must also resume open transactions. A group has at least as many data
+    /// files as `io_workers` (default: `workers`). A size larger than the
+    /// snapshot, such as `"1Pi"`, reads it in one group without resume points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub snapshot_chunk_size: Option<ConfigSize>,
 
     /// Optional snapshot id.
     ///

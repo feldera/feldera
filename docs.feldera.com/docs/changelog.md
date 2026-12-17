@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Iceberg input connector: after a restart during the initial snapshot, the
+  connector continues after the last group of data files that it read. See
+  `snapshot_chunk_size`. An older version refuses such a checkpoint. A version
+  before v0.393.0 reads the whole snapshot again, and the rows read before the
+  checkpoint appear twice.
+
 ## v0.399.0
 
 - Delta Lake input connector: the connector can now read a table from a

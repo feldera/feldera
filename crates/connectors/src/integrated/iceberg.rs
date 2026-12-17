@@ -814,6 +814,16 @@ pub mod tests {
                 ),
                 "{log}"
             );
+            assert!(
+                log.contains(
+                    "groups with the snapshot filter (filter withheld, see the debug level)"
+                ),
+                "{log}"
+            );
+            assert!(
+                log.contains("after a saved data file task (file withheld, see the debug level)"),
+                "{log}"
+            );
             // The range and the query of the range.
             assert!(debug_markers >= 2, "the debug level has no detail: {log}");
             assert!(!stderr.contains(MARKER), "{stderr}");
@@ -898,6 +908,71 @@ pub mod tests {
             .input_collection(&input_relation, &Default::default())
             .unwrap();
         let reader = endpoint.open(&collection.input_handle(), None).unwrap();
+        reader.extend();
+        let start = Instant::now();
+        while !consumer.state().eoi {
+            assert!(start.elapsed() < Duration::from_secs(60), "no end of input");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // The same filter in a read in groups of data files.
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new(|_, error| panic!("{error}"))));
+        let config = serde_json::from_value(json!({"transport": {"name": "iceberg_input",
+            "config": {"metadata_location": table.metadata_location().unwrap(), "mode": "snapshot",
+                "snapshot_filter": "ts >= '2136-01-01 00:00:00'", "snapshot_chunk_size": "1",
+                "max_retries": 0}
+        }}))
+        .unwrap();
+        let endpoint = crate::integrated::create_integrated_input_endpoint(
+            "test_input",
+            &config,
+            &pipeline,
+            create_runtime_env(&pipeline).unwrap(),
+            Box::new(consumer.clone()),
+            None,
+            Arc::new(SecretRedactor::new()),
+        )
+        .unwrap();
+        let collection = engine
+            .input_collection(&relation, &Default::default())
+            .unwrap();
+        let reader = endpoint.open(&collection.input_handle(), None).unwrap();
+        reader.extend();
+        let start = Instant::now();
+        while !consumer.state().eoi {
+            assert!(start.elapsed() < Duration::from_secs(60), "no end of input");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // A resume after a group: the saved data file path can hold a partition value.
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new(|_, error| panic!("{error}"))));
+        let config = serde_json::from_value(json!({"transport": {"name": "iceberg_input",
+            "config": {"metadata_location": table.metadata_location().unwrap(), "mode": "snapshot",
+                "snapshot_chunk_size": "1", "max_retries": 0}
+        }}))
+        .unwrap();
+        let endpoint = crate::integrated::create_integrated_input_endpoint(
+            "test_input",
+            &config,
+            &pipeline,
+            create_runtime_env(&pipeline).unwrap(),
+            Box::new(consumer.clone()),
+            None,
+            Arc::new(SecretRedactor::new()),
+        )
+        .unwrap();
+        let collection = engine
+            .input_collection(&relation, &Default::default())
+            .unwrap();
+        let resume = json!({
+            "snapshot_id": table.metadata().current_snapshot_id().unwrap(), "eoi": false,
+            "snapshot_last_task": {"path": format!("{}/data/ts={MARKER}/x.parquet", table.metadata().location()), "start": 0},
+        });
+        let reader = endpoint
+            .open(&collection.input_handle(), Some(resume))
+            .unwrap();
         reader.extend();
         let start = Instant::now();
         while !consumer.state().eoi {
