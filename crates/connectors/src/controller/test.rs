@@ -19530,7 +19530,8 @@ pub fn a_pipeline_refuses_an_input_connector_in_a_process(engine: &dyn PipelineT
         error.to_string(),
         "invalid controller configuration: invalid transport configuration for endpoint \
          'orders': 'process' is set, but this \
-         pipeline runs no input connector in a process of its own"
+         pipeline runs no input connector in a process of its own; remove 'process' from the \
+         connector's configuration to run the connector in the pipeline"
     );
 }
 
@@ -19578,7 +19579,8 @@ pub fn a_pipeline_refuses_an_output_connector_in_a_process(engine: &dyn Pipeline
         error.to_string(),
         "invalid controller configuration: invalid transport configuration for endpoint \
          'orders': 'process' is set, but this \
-         pipeline runs no output connector in a process of its own"
+         pipeline runs no output connector in a process of its own; remove 'process' from the \
+         connector's configuration to run the connector in the pipeline"
     );
 }
 
