@@ -6048,8 +6048,9 @@ export type RedisOutputConfig = {
    * `0` permits no retry. `null` retries until the attempt succeeds or the
    * pipeline stops. When the retries are used up, the connector reports an
    * error and the batch is lost. An error that a retry cannot fix, such as a
-   * wrong password or a command that Redis rejects, loses the batch
-   * immediately.
+   * wrong password, a TLS certificate that is not trusted, or a command
+   * that Redis rejects, loses the batch immediately. At startup, such an
+   * error stops the pipeline at once.
    *
    * The connector reports itself unhealthy when a retry also fails, and
    * healthy again when Redis answers again. Defaults to `10`.
