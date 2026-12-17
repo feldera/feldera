@@ -1251,6 +1251,7 @@ impl IcebergInputReader {
                             endpoint.endpoint_name
                         );
                         debug!(
+                            target: feldera_types::constants::USER_DATA_LOG_TARGET,
                             "iceberg {}: the saved snapshot timestamp is {}",
                             endpoint.endpoint_name,
                             debug_detail(ts)
@@ -1267,6 +1268,7 @@ impl IcebergInputReader {
                             endpoint.endpoint_name
                         );
                         debug!(
+                            target: feldera_types::constants::USER_DATA_LOG_TARGET,
                             "iceberg {}: the saved data file task is at byte {} of {}",
                             endpoint.endpoint_name,
                             last.start,
@@ -1929,6 +1931,7 @@ impl IcebergInputEndpointInner {
             },
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "iceberg {}: snapshot query: {}",
             self.endpoint_name,
             debug_detail(&snapshot_query),
@@ -2081,6 +2084,7 @@ impl IcebergInputEndpointInner {
             },
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "iceberg {}: snapshot group query: {}",
             self.endpoint_name,
             debug_detail(group_query),
@@ -2240,6 +2244,7 @@ impl IcebergInputEndpointInner {
             self.endpoint_name,
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "iceberg {}: {}",
             self.endpoint_name,
             debug_detail(&format!(
@@ -2724,6 +2729,7 @@ impl IcebergInputEndpointInner {
                 self.endpoint_name
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "iceberg {}: {}",
                 self.endpoint_name,
                 debug_detail(&self.redactor.redact(&message))
@@ -3045,6 +3051,7 @@ impl IcebergInputEndpointInner {
                         self.endpoint_name
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "iceberg {}: {}",
                         self.endpoint_name,
                         debug_detail(&self.redactor.redact(&message))
@@ -3427,6 +3434,7 @@ impl IcebergInputEndpointInner {
                         self.endpoint_name
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "iceberg {}: error opening the table: {}",
                         self.endpoint_name,
                         debug_detail(&self.redactor.redact(&e.to_string()))
@@ -3724,6 +3732,7 @@ impl IcebergInputEndpointInner {
     ) -> bool {
         let descr = format!("{descr} query '{query}'");
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "iceberg {}: {}",
             self.endpoint_name,
             debug_detail(&format!(
@@ -3860,6 +3869,7 @@ impl IcebergInputEndpointInner {
                         self.endpoint_name
                     );
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "iceberg {}: {}",
                         self.endpoint_name,
                         debug_detail(&self.redactor.redact(&message))

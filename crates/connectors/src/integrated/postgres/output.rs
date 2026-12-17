@@ -492,6 +492,7 @@ impl PostgresWorker {
                 self.health.worker
             );
             tracing::debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "postgres: worker-thread-{} could not run a statement: {}",
                 self.health.worker,
                 debug_detail(&format!("{error:#}"))
@@ -776,6 +777,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                         self.health.worker
                     );
                     tracing::debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "postgres: worker-thread-{} could not connect again: {}",
                         self.health.worker,
                         debug_detail(&format!("{error:#}"))
@@ -906,6 +908,7 @@ These statements were successfully prepared before reconnecting. Does the table 
             sqlstate(&error)
         );
         tracing::debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "postgres: worker-thread-{} could not start a transaction: {}",
             self.health.worker,
             debug_detail(&format!("{:#}", error.inner()))
@@ -1124,6 +1127,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                             self.health.worker,
                         );
                         tracing::debug!(
+                            target: feldera_types::constants::USER_DATA_LOG_TARGET,
                             "postgres: worker-thread-{} could not start a batch again: {}",
                             self.health.worker,
                             debug_detail(&format!("{error:#}"))
@@ -1150,6 +1154,7 @@ These statements were successfully prepared before reconnecting. Does the table 
                         self.attempt_label(attempt),
                     );
                     tracing::debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "postgres: worker-thread-{} lost its transaction while writing a batch: {}",
                         self.health.worker,
                         debug_detail(&format!("{error:#}"))

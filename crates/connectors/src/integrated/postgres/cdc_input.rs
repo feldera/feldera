@@ -1085,6 +1085,7 @@ impl PostgresCdcInputInner {
                     e.kind()
                 );
                 debug!(
+                    target: feldera_types::constants::USER_DATA_LOG_TARGET,
                     "postgres_cdc {}: etl pipeline error: {}",
                     &self.endpoint_name,
                     debug_detail(&e.to_string())
@@ -1508,6 +1509,7 @@ impl TableErrorMonitor {
             &self.endpoint_name
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "postgres_cdc {}: {}",
             &self.endpoint_name,
             debug_detail(&format!("{error:#}"))
@@ -1587,6 +1589,7 @@ impl TableErrorMonitor {
             self.publication,
         );
         debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "postgres_cdc {}: {}",
             &self.endpoint_name,
             debug_detail(&format!("{error:#}"))
@@ -2535,6 +2538,7 @@ async fn roll_back_stop_error(
                 previous.as_type()
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "postgres_cdc {endpoint_name}: rolled back {} for table {table_id}",
                 debug_detail(&format!("{state:?}"))
             );
@@ -2548,6 +2552,7 @@ async fn roll_back_stop_error(
                 e.kind()
             );
             debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
                 "postgres_cdc {endpoint_name}: {}",
                 debug_detail(&format!(
                     "cannot roll back {state:?} for table {table_id}: {e}"

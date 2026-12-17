@@ -437,10 +437,11 @@ impl DynamoDBWorker {
                             endpoint = %self.endpoint_name,
                             "dynamodb: skipping a non-unique output key; the key and its records are in the log at the debug level"
                         );
-                        debug!(
-                            endpoint = %self.endpoint_name,
-                            "dynamodb: skipping non-unique output key: {}",
-                            debug_detail(&self.redactor.redact(&format!("{e:#}")))
+                        feldera_types::log_debug_data!(
+                            tracing,
+                            "dynamodb: skipping non-unique output key on endpoint '{}': {}",
+                            self.endpoint_name,
+                            self.redactor.redact(&format!("{e:#}"))
                         );
                     }
                     None
@@ -580,6 +581,7 @@ impl DynamoDBWorker {
                             "dynamodb: write error(s) on shutdown (data may be lost); the error text is in the log at the debug level"
                         );
                         debug!(
+                            target: feldera_types::constants::USER_DATA_LOG_TARGET,
                             endpoint = %self.endpoint_name,
                             "dynamodb: write error(s) on shutdown: {}",
                             debug_detail(&self.redactor.redact(&format!("{error:#}")))

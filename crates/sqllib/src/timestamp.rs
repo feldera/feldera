@@ -893,6 +893,7 @@ impl Zone {
             "failed to parse a time zone; the time zone is in the log at the debug level"
         );
         tracing::debug!(
+            target: feldera_types::constants::USER_DATA_LOG_TARGET,
             "failed to parse timezone '{}'",
             feldera_types::error::debug_detail(s)
         );

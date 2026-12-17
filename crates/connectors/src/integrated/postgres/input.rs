@@ -406,7 +406,11 @@ impl PostgresInputEndpointInner {
                 last_event_number += 1;
             }
             let value = json!(dynamic_values).to_string();
-            debug!("postgres about to insert {}", debug_detail(&value));
+            debug!(
+                target: feldera_types::constants::USER_DATA_LOG_TARGET,
+                "postgres about to insert {}",
+                debug_detail(&value)
+            );
             let ret = input_stream.insert(value.as_ref(), &None);
             if let Err(ret) = ret {
                 errors.push(ParseError::text_event_error(

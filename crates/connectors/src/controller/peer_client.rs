@@ -134,6 +134,7 @@ impl PeerClient {
                 );
                 if !body.is_empty() {
                     debug!(
+                        target: feldera_types::constants::USER_DATA_LOG_TARGET,
                         "the leader on host {host} answered the report of step {} with: {}",
                         report.step,
                         debug_detail(&body)
