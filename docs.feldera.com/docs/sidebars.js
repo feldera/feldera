@@ -334,6 +334,7 @@ const connectors = {
         'connectors/orchestration',
         'connectors/completion-tokens',
         'connectors/secret-references',
+        'connectors/process',
         {
             type: 'category',
             label: 'Input',
