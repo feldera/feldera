@@ -86,8 +86,7 @@ pub struct RedisOutputConfig {
     /// first connection is lost, and the connector retries the batch (see
     /// `max_retries`).
     ///
-    /// A pipeline stop can wait up to this long for a connect or a send that
-    /// is in progress. Defaults to `10s`.
+    /// A pipeline stop ends every wait at once. Defaults to `10s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, default = default_timeout)]
     pub timeout: Option<ConfigDuration>,
