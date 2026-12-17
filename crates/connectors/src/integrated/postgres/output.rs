@@ -3941,7 +3941,7 @@ pub mod tests {
         /// locks go away soon after that.
         #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
         pub fn restarted_writer_does_not_wait_for_a_dead_sessions_row_locks(
-            engine: &dyn ConnectorTestEngine,
+            engine: &dyn PipelineTestEngine,
         ) {
             let mut client = pg_client();
             setup_table(&mut client);
