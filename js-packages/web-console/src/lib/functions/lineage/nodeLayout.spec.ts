@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { Lineage } from '#lib/services/manager/index.ts'
 import { buildFullLayoutInput } from './fullLayout.ts'
 import { parseLineage } from './graph.ts'
-import { measureRelationSizes } from './nodeSize.ts'
+import { computeRelationSizes, measureRelationTexts } from './nodeSize.ts'
 import { buildSimpleLayout } from './simpleLayout.ts'
 
 const fake: TextMeasurer = { measure: (text) => text.length * 7 }
@@ -35,12 +35,20 @@ const lineage: Lineage = {
 
 describe('lineage layout', () => {
   const graph = parseLineage(lineage)
-  const sizes = measureRelationSizes(graph, fake, fake)
+  const texts = measureRelationTexts(graph, fake, fake)
+  const sizes = computeRelationSizes(graph, texts, null)
 
-  it('clamps width and computes height', () => {
-    expect(sizes.widths[0]).toBe(200)
-    expect(sizes.widths[1]).toBe(360)
-    expect(sizes.heights[0]).toBe(32 + 24 * 2 + 6 + 4)
+  it('sizes nodes without columns by default', () => {
+    expect(sizes.widths[1]).toBe(200)
+    expect(sizes.heights[0]).toBe(32 + 4)
+  })
+
+  it('sizes nodes by their shown columns', () => {
+    // Shows t_a.y and the long column of t_wide.
+    const shown = computeRelationSizes(graph, texts, new Uint8Array([0, 1, 1, 0, 0, 0]))
+    expect(shown.widths[1]).toBe(360)
+    expect(shown.heights[0]).toBe(32 + 24 + 6 + 4)
+    expect(shown.heights[3]).toBe(32 + 4)
   })
 
   it('lays out tables left, pipeline middle, views right', () => {

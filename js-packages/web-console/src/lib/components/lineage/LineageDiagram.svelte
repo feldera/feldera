@@ -68,7 +68,14 @@
     get mode() {
       return diagram.mode
     },
-    select: (selection) => diagram.select(selection),
+    get expanded() {
+      return diagram.expanded
+    },
+    get shownColumns() {
+      return diagram.shownColumns
+    },
+    toggleRelation: (relation) => diagram.toggleRelation(relation),
+    selectColumn: (relation, column) => void diagram.selectColumn(relation, column),
     revealRelation: (relation) => {
       const span = graph.relationSpans[relation]
       if (span) {
@@ -127,12 +134,14 @@
     if (isHitHidden(hit)) {
       await changeMode('full')
     }
-    diagram.select(
-      hit.column === null
-        ? { kind: 'relation', relation: hit.relation }
-        : { kind: 'column', relation: hit.relation, column: hit.column }
-    )
-    // Wait until the diagram shows the layout of the new mode.
+    if (hit.column === null) {
+      if (diagram.expanded !== hit.relation) {
+        diagram.toggleRelation(hit.relation)
+      }
+    } else {
+      await diagram.selectColumn(hit.relation, hit.column)
+    }
+    // Wait until the diagram shows the new layout.
     await tick()
     const id = relationNodeId(hit.relation)
     if (hit.column === null) {
@@ -153,7 +162,7 @@
 
   const onkeydown = (e: KeyboardEvent) => {
     if (e.key === 'Escape' && !(e.target instanceof HTMLInputElement)) {
-      diagram.select(null)
+      void diagram.dismiss()
     }
   }
 </script>
@@ -180,7 +189,9 @@
       {getEdgeClass}
       isEdgeRaised={isHighlighted}
       bind:controller
-      onpaneclick={() => diagram.select(null)}
+      getAnchorNodeId={() =>
+        diagram.anchorRelation === null ? null : relationNodeId(diagram.anchorRelation)}
+      onpaneclick={() => void diagram.dismiss()}
     ></VirtualFlow>
   {:else if diagram.layoutError !== null}
     <div class="flex h-full flex-col items-center justify-center gap-3 p-4 text-center">
@@ -192,6 +203,14 @@
   {:else}
     <div class="flex h-full flex-col items-center justify-center gap-3 p-4 text-center">
       <IconLoader class="h-6 animate-spin fill-current"></IconLoader>
+      <span>Computing layout</span>
+    </div>
+  {/if}
+  {#if diagram.isLayoutPending}
+    <div
+      class="absolute top-2 left-2 z-10 flex items-center gap-2 rounded-container bg-surface-50-950 px-2 py-1 text-sm shadow"
+    >
+      <IconLoader class="h-4 animate-spin fill-current"></IconLoader>
       <span>Computing layout</span>
     </div>
   {/if}

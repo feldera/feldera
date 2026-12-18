@@ -1,17 +1,17 @@
 import { getContext, setContext } from 'svelte'
-import type {
-  LineageGraph,
-  LineageHighlight,
-  LineageMode,
-  LineageSelection
-} from '#lib/functions/lineage/types.ts'
+import type { LineageGraph, LineageHighlight, LineageMode } from '#lib/functions/lineage/types.ts'
 
 export interface LineageContext {
   readonly graph: LineageGraph
   /** Reactive: reading it in a template or $derived tracks highlight changes. */
   readonly highlight: LineageHighlight
   readonly mode: LineageMode
-  select(selection: LineageSelection | null): void
+  /** Reactive. Relation that shows all its columns, or null. */
+  readonly expanded: number | null
+  /** Reactive. Columns that collapsed nodes show, by global column id. Null: no columns. */
+  readonly shownColumns: Uint8Array | null
+  toggleRelation(relation: number): void
+  selectColumn(relation: number, column: number): void
   revealRelation(relation: number): void
   revealColumn(relation: number, column: number): void
 }

@@ -88,3 +88,35 @@ it('opens at zoom 1 and zooms faster than Svelte Flow on pinch and wheel', async
   wheel({ deltaY: 100, clientX: 500, clientY: 350 })
   await expect.poll(() => afterPinch / viewportZoom(container)).toBeGreaterThan(1.25)
 })
+
+it('moves and resizes the nodes when a new layout has the same visible nodes', async () => {
+  // Two nodes that stay in the viewport in both layouts.
+  const twoNodes = (topHeight: number): GraphLayout => ({
+    nodes: [
+      { id: 'top', x: 0, y: 0, width: NODE_WIDTH, height: topHeight },
+      { id: 'bottom', x: 0, y: topHeight + GAP, width: NODE_WIDTH, height: NODE_HEIGHT }
+    ],
+    edges: [],
+    bounds: { x: 0, y: 0, width: NODE_WIDTH, height: topHeight + GAP + NODE_HEIGHT }
+  })
+  let setLayout: ((layout: GraphLayout) => void) | undefined
+  const { container } = render(VirtualFlowHarness, {
+    layout: twoNodes(NODE_HEIGHT),
+    get setLayout() {
+      return setLayout
+    },
+    set setLayout(value) {
+      setLayout = value
+    }
+  })
+  const nodeRect = (id: string) =>
+    container.querySelector(`.svelte-flow__node[data-id="${id}"]`)!.getBoundingClientRect()
+  await expect.poll(() => renderedNodeIds(container)).toEqual(['top', 'bottom'])
+  const distance = () => nodeRect('bottom').top - nodeRect('top').top
+  const distanceBefore = distance()
+
+  setLayout!(twoNodes(NODE_HEIGHT + 100))
+
+  await expect.poll(distance).toBeCloseTo(distanceBefore + 100, 0)
+  expect(nodeRect('top').height).toBeCloseTo(NODE_HEIGHT + 100, 0)
+})

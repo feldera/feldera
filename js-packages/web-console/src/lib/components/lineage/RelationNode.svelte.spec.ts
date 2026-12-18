@@ -16,7 +16,11 @@ const graph = {
   columnSpans: [[[1, 1, 1, 2], null]]
 } as unknown as LineageGraph
 
-const makeContext = (relationMark: Mark, columnMarks: Mark[]) => {
+const makeContext = (
+  relationMark: Mark,
+  columnMarks: Mark[],
+  { expanded = 0 as number | null, shownColumns = null as Uint8Array | null } = {}
+) => {
   const context = {
     graph,
     highlight: {
@@ -25,7 +29,10 @@ const makeContext = (relationMark: Mark, columnMarks: Mark[]) => {
       columns: new Uint8Array(columnMarks)
     },
     mode: 'full',
-    select: vi.fn(),
+    expanded,
+    shownColumns,
+    toggleRelation: vi.fn(),
+    selectColumn: vi.fn(),
     revealRelation: vi.fn(),
     revealColumn: vi.fn()
   } as unknown as LineageContext
@@ -37,9 +44,18 @@ describe('RelationNode', () => {
     const context = makeContext(Mark.None, [Mark.None, Mark.None])
     const screen = render(RelationNodeFixture, { lineage: context })
     await screen.getByTestId('relation-header').click()
-    expect(context.select).toHaveBeenLastCalledWith({ kind: 'relation', relation: 0 })
+    expect(context.toggleRelation).toHaveBeenLastCalledWith(0)
     await screen.getByTestId('column-row').nth(1).click()
-    expect(context.select).toHaveBeenLastCalledWith({ kind: 'column', relation: 0, column: 1 })
+    expect(context.selectColumn).toHaveBeenLastCalledWith(0, 1)
+  })
+
+  it('shows only the shown columns when collapsed', async () => {
+    const context = makeContext(Mark.None, [Mark.None, Mark.None], {
+      expanded: null,
+      shownColumns: new Uint8Array([0, 1])
+    })
+    const screen = render(RelationNodeFixture, { lineage: context })
+    await expect.element(screen.getByTestId('column-row')).toHaveTextContent('amount')
   })
 
   it('reveals without selecting from the code buttons', async () => {
@@ -49,7 +65,8 @@ describe('RelationNode', () => {
     expect(context.revealRelation).toHaveBeenCalledWith(0)
     await screen.getByTestId('column-code-button').nth(1).click({ force: true })
     expect(context.revealColumn).toHaveBeenCalledWith(0, 1)
-    expect(context.select).not.toHaveBeenCalled()
+    expect(context.toggleRelation).not.toHaveBeenCalled()
+    expect(context.selectColumn).not.toHaveBeenCalled()
   })
 
   it('applies highlight classes', async () => {

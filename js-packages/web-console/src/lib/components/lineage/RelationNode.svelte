@@ -14,6 +14,13 @@
   const columns = $derived(graph.columns[relation])
   const firstColumnId = $derived(graph.columnOffset[relation])
   const relationMark = $derived(context.highlight.relations[relation])
+  const isExpanded = $derived(context.expanded === relation)
+  // The expanded node shows every column, a collapsed node only the columns that the layout has room for.
+  const visibleColumns = $derived(
+    columns
+      .map((name, index) => ({ name, index }))
+      .filter(({ index }) => isExpanded || context.shownColumns?.[firstColumnId + index] === 1)
+  )
 
   const kindIcon: Record<RelationKind, string> = {
     table: 'fd-table-2',
@@ -48,18 +55,23 @@
     (context.highlight.columns?.[firstColumnId + column] ?? Mark.None) !== Mark.None
 </script>
 
+<!-- The expanded node grows down and right over its neighbours, the layout keeps the collapsed size. -->
 <div
-  class="h-full w-full cursor-pointer rounded-container border-2 bg-surface-50-950 text-sm {borderClass}"
+  class="cursor-pointer rounded-container border-2 bg-surface-50-950 text-sm {borderClass} {isExpanded
+    ? 'min-h-full w-max max-w-[360px] min-w-full shadow-lg'
+    : 'h-full w-full'}"
   class:border-dashed={kind === 'local_view'}
+  data-expanded={isExpanded || undefined}
   data-testid="relation-node"
 >
   <div
-    class="group flex h-8 items-center gap-[6px] border-b border-surface-200-800 px-[10px] {headerClass}"
+    class="group flex h-8 items-center gap-[6px] border-surface-200-800 px-[10px] outline-none {headerClass}"
+    class:border-b={visibleColumns.length > 0}
     role="button"
     tabindex="-1"
     data-testid="relation-header"
-    onclick={() => context.select({ kind: 'relation', relation })}
-    onkeydown={(e) => e.key === 'Enter' && context.select({ kind: 'relation', relation })}
+    onclick={() => context.toggleRelation(relation)}
+    onkeydown={(e) => e.key === 'Enter' && context.toggleRelation(relation)}
   >
     <span class="fd {kindIcon[kind]} shrink-0 text-[14px]"></span>
     <span class="truncate text-[13px] font-semibold" title={name}>{name}</span>
@@ -76,15 +88,14 @@
       }}
     ></button>
   </div>
-  {#each columns as column, c (c)}
+  {#each visibleColumns as { name: column, index: c } (c)}
     <div
-      class="group flex h-6 items-center gap-[8px] px-[10px] text-xs {columnClass(c)}"
+      class="group flex h-6 items-center gap-[8px] px-[10px] text-[13px] outline-none {columnClass(c)}"
       role="button"
       tabindex="-1"
       data-testid="column-row"
-      onclick={() => context.select({ kind: 'column', relation, column: c })}
-      onkeydown={(e) =>
-        e.key === 'Enter' && context.select({ kind: 'column', relation, column: c })}
+      onclick={() => context.selectColumn(relation, c)}
+      onkeydown={(e) => e.key === 'Enter' && context.selectColumn(relation, c)}
     >
       <span class="truncate" title={column}>{column}</span>
       {#if hasSpan(c)}
@@ -104,4 +115,14 @@
       {/if}
     </div>
   {/each}
+  {#if visibleColumns.length > 0}
+    <div class="h-[6px]"></div>
+  {/if}
 </div>
+
+<style>
+  /* Svelte Flow sets the z-index of a node inline. */
+  :global(.svelte-flow__node:has([data-expanded])) {
+    z-index: 1000 !important;
+  }
+</style>

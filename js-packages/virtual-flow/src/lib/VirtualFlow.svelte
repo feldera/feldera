@@ -38,6 +38,11 @@
      * else 'top-left'.
      */
     initialView?: 'top-left' | 'fit'
+    /**
+     * Called when the layout changes. If the node with this id is in the old and the new layout,
+     * the view moves with it, so it stays at the same place on screen. Else the initial view applies.
+     */
+    getAnchorNodeId?: () => string | null
     onpaneclick?: () => void
     /** Set by the component. */
     controller?: VirtualFlowController
@@ -72,6 +77,7 @@
     overscan = 0.5,
     maxZoom = 1.5,
     initialView,
+    getAnchorNodeId,
     onpaneclick,
     controller = $bindable(),
     children
@@ -133,14 +139,30 @@
     }
   })
 
+  // The layout whose view is on screen. Not reactive.
+  let viewedLayout: GraphLayout | null = null
+
   $effect(() => {
     const state = layoutState
     if (state.isInitialViewApplied || containerWidth === 0 || containerHeight === 0) {
       return
     }
     state.isInitialViewApplied = true
-    viewport = untrack(computeInitialViewport)
+    const previous = viewedLayout
+    viewedLayout = layout
+    viewport = untrack(() => (previous && viewportFollowingAnchor(previous)) ?? computeInitialViewport())
   })
+
+  function viewportFollowingAnchor(previous: GraphLayout): Viewport | null {
+    const id = getAnchorNodeId?.()
+    const before = id ? previous.nodes.find((node) => node.id === id) : undefined
+    const after = id ? layout.nodes.find((node) => node.id === id) : undefined
+    if (!before || !after) {
+      return null
+    }
+    const { x, y, zoom } = viewport
+    return { x: x - (after.x - before.x) * zoom, y: y - (after.y - before.y) * zoom, zoom }
+  }
 
   // Query the index again only when the viewport leaves the covered area, or when the covered area is much larger than needed.
   $effect(() => {
@@ -159,8 +181,9 @@
 
   function updateVisible(state: typeof layoutState, area: Rect) {
     const nodeIndices = state.index.queryNodes(area).sort((a, b) => a - b)
-    if (!isSameNodeList(visibleNodes, nodeIndices)) {
-      visibleNodes = nodeIndices.map((i) => flowNodeOf(state.nodeCache, layout.nodes[i]))
+    const nodes = nodeIndices.map((i) => flowNodeOf(state.nodeCache, layout.nodes[i]))
+    if (!isSameList(visibleNodes, nodes)) {
+      visibleNodes = nodes
     }
     const edgeIndices = state.index.queryEdges(area)
     if (!isSameEdgeList(visibleEdges, edgeIndices)) {
@@ -169,11 +192,9 @@
     coveredArea = area
   }
 
-  function isSameNodeList(current: Node[], nodeIndices: number[]) {
-    return (
-      current.length === nodeIndices.length &&
-      nodeIndices.every((nodeIndex, i) => layout.nodes[nodeIndex].id === current[i].id)
-    )
+  // A new layout has new node objects, also for the same ids.
+  function isSameList(current: Node[], next: Node[]) {
+    return current.length === next.length && next.every((node, i) => node === current[i])
   }
 
   function isSameEdgeList(current: LayoutEdge[], edgeIndices: number[]) {

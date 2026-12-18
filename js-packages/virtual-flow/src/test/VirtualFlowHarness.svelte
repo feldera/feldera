@@ -3,8 +3,22 @@
   import type { GraphLayout } from '../lib/types'
   import GridNode from './GridNode.svelte'
 
-  let { layout, controller = $bindable() }: { layout: GraphLayout; controller?: VirtualFlowController } =
-    $props()
+  let {
+    layout: initialLayout,
+    controller = $bindable(),
+    setLayout = $bindable()
+  }: {
+    layout: GraphLayout
+    controller?: VirtualFlowController
+    /** Set by the harness. Changes the layout of the mounted flow. */
+    setLayout?: (layout: GraphLayout) => void
+  } = $props()
+
+  // svelte-ignore state_referenced_locally
+  let layout = $state.raw(initialLayout)
+  setLayout = (next) => {
+    layout = next
+  }
 </script>
 
 <div style="width: 1000px; height: 700px">
