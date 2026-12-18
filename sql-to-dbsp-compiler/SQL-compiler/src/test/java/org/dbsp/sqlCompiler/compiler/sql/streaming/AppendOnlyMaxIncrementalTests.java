@@ -276,7 +276,7 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
     }
 
     /** A view that holds the value of NOW() is a virtual clock.  V has a lower and an upper
-     * bound; W has an upper bound only. */
+     * bound; W has an upper bound only; U has the virtual clock in its output. */
     @Test
     public void issue8388NowClock() {
         var ccs = this.getCCS("""
@@ -287,21 +287,31 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
                   ON d.ts > c.t - INTERVAL 1 HOUR AND d.ts <= c.t;
                 CREATE VIEW w AS
                 SELECT d.id FROM data d JOIN clock c
-                  ON d.ts < c.t - INTERVAL 1 HOUR;""");
+                  ON d.ts < c.t - INTERVAL 1 HOUR;
+                CREATE VIEW u AS
+                SELECT d.id, c.t FROM data d JOIN clock c
+                  ON d.ts > c.t - INTERVAL 1 HOUR AND d.ts <= c.t;""");
         // Validated on Postgres, with the latest value of NOW() as a relation with one row
         String none = """
                  id | weight
                 -------------""";
+        String noneU = """
+                 id | t | weight
+                -----------------""";
         ccs.stepMultiView("""
                 INSERT INTO data VALUES
                     (1, '2026-01-01 10:00:00'), (2, '2026-01-01 10:30:00'),
-                    (3, '2026-01-01 11:30:00'), (4, NULL);""", Map.of("v", none, "w", none));
+                    (3, '2026-01-01 11:30:00'), (4, NULL);""", Map.of("v", none, "w", none, "u", noneU));
         ccs.stepMultiView("INSERT INTO now VALUES ('2026-01-01 11:00:00');", Map.of(
                 "v", """
                  id | weight
                 -------------
                  2  | 1""",
-                "w", none));
+                "w", none,
+                "u", """
+                 id | t                   | weight
+                -----------------------------------
+                 2  | 2026-01-01 11:00:00 | 1"""));
         ccs.stepMultiView("INSERT INTO now VALUES ('2026-01-01 12:00:00');", Map.of(
                 "v", """
                  id | weight
@@ -312,7 +322,12 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
                  id | weight
                 -------------
                  1  | 1
-                 2  | 1"""));
+                 2  | 1""",
+                "u", """
+                 id | t                   | weight
+                -----------------------------------
+                 2  | 2026-01-01 11:00:00 | -1
+                 3  | 2026-01-01 12:00:00 | 1"""));
         ccs.stepMultiView("INSERT INTO data VALUES (5, '2026-01-01 11:45:00'), (6, '2026-01-01 09:00:00');", Map.of(
                 "v", """
                  id | weight
@@ -321,13 +336,21 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
                 "w", """
                  id | weight
                 -------------
-                 6  | 1"""));
+                 6  | 1""",
+                "u", """
+                 id | t                   | weight
+                -----------------------------------
+                 5  | 2026-01-01 12:00:00 | 1"""));
         ccs.stepMultiView("REMOVE FROM data VALUES (3, '2026-01-01 11:30:00');", Map.of(
                 "v", """
                  id | weight
                 -------------
                  3  | -1""",
-                "w", none));
+                "w", none,
+                "u", """
+                 id | t                   | weight
+                -----------------------------------
+                 3  | 2026-01-01 12:00:00 | -1"""));
         ccs.stepMultiView("INSERT INTO now VALUES ('2026-01-01 13:00:00');", Map.of(
                 "v", """
                  id | weight
@@ -336,7 +359,11 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
                 "w", """
                  id | weight
                 -------------
-                 5  | 1"""));
+                 5  | 1""",
+                "u", """
+                 id | t                   | weight
+                -----------------------------------
+                 5  | 2026-01-01 12:00:00 | -1"""));
     }
 
     /** A virtual clock that is the join of two virtual clocks: one bound of the window from each
@@ -472,7 +499,8 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
             new Shape("two_filters", MAX, """
                     CREATE VIEW v AS SELECT d.id FROM data d JOIN clock c ON d.ts >= c.t;
                     CREATE VIEW w AS SELECT d.id FROM data d JOIN clock c ON d.ts < c.t;"""),
-            // W reads the virtual clock, so it keeps the join that V does not need
+            // W reads the virtual clock: a join of the rows that the window keeps with the
+            // virtual clock gives the rows of W
             new Shape("two_readers", MAX, """
                     CREATE VIEW v AS SELECT d.id FROM data d JOIN clock c ON d.ts >= c.t;
                     CREATE VIEW w AS SELECT d.id, c.t FROM data d JOIN clock c ON d.ts >= c.t;"""),
@@ -480,6 +508,7 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
             new Shape("max_and_count", "SELECT MAX(ts) AS t, COUNT(*) AS n FROM events", """
                     CREATE VIEW v AS SELECT d.id FROM data d JOIN clock c ON d.ts >= c.t;
                     CREATE VIEW w AS SELECT d.id FROM data d JOIN clock c ON d.id >= c.n;"""),
+            // The join reads the rows that the window keeps
             new Shape("clock_in_output", MAX,
                     "CREATE VIEW v AS SELECT d.id, c.t FROM data d JOIN clock c ON d.ts >= c.t;"),
             // A MIN decreases
@@ -521,9 +550,9 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
             data_condition   | 1       | 0     | yes
             two_columns      | 1       | 0     | yes
             two_filters      | 2       | 0     | no
-            two_readers      | 1       | 1     | no
+            two_readers      | 1       | 1     | yes
             max_and_count    | 1       | 1     | no
-            clock_in_output  | 0       | 1     | no
+            clock_in_output  | 1       | 1     | yes
             min              | 0       | 1     | no
             not_append_only  | 0       | 1     | no
             coalesce         | 0       | 1     | no
