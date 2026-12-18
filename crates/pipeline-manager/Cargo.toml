@@ -152,6 +152,7 @@ vergen-gitcl = { workspace = true, features = ["build", "cargo", "rustc", "si"] 
 
 [dev-dependencies]
 rsa = { workspace = true }
+getrandom = { workspace = true }
 rand = { workspace = true }
 proptest = { workspace = true }
 # A test writes a Zstd entry, which the support bundle check must reject.
