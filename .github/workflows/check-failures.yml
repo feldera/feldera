@@ -7,6 +7,9 @@ on:
     branches:
       - main
 
+# Posts through a Slack webhook only.
+permissions: {}
+
 jobs:
   on-failure:
     runs-on: ubuntu-latest-amd64

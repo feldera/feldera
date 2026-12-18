@@ -2,6 +2,11 @@ name: Adapter Tests
 
 on:
   workflow_call:
+    secrets:
+      ci_postgres_password:
+        required: false
+      ci_postgres_tls_crt:
+        required: false
   workflow_dispatch:
     inputs:
       run_id:

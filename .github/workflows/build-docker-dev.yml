@@ -7,8 +7,14 @@ env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ghcr.io/feldera/feldera-dev
 
+permissions:
+  contents: read
+
 jobs:
   build-docker-ci-dev:
+    permissions:
+      contents: read
+      packages: write
     name: Build Docker Container used by Actions
     strategy:
       matrix:
@@ -87,6 +93,9 @@ jobs:
   # it adds in the github UI. It's a github bug:
   # https://github.com/orgs/community/discussions/45969
   merge-manifests:
+    permissions:
+      contents: read
+      packages: write
     name: Merge Docker Manifests
     runs-on: ubuntu-latest-amd64
     needs: build-docker-ci-dev

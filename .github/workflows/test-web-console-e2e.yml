@@ -21,8 +21,14 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   web-console-integration-tests:
+    permissions:
+      contents: read
+      packages: read
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'web-console-integration-tests') }}
     name: Web Console Integration Tests
     runs-on: [gke-runners-amd64]
@@ -108,6 +114,9 @@ jobs:
   # provider at the same issuer URL. On the host network, all three share
   # localhost; a service container would need a host alias on both sides.
   web-console-e2e-auth:
+    permissions:
+      contents: read
+      packages: read
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'web-console-e2e-auth') }}
     name: Web Console E2E Tests (OIDC login)
     runs-on: ubuntu-latest-amd64
