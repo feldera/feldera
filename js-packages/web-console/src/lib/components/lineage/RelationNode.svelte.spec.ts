@@ -1,0 +1,62 @@
+import { describe, expect, it, vi } from 'vitest'
+import { page } from 'vitest/browser'
+import { render } from 'vitest-browser-svelte'
+import { type LineageGraph, Mark } from '#lib/functions/lineage/types.ts'
+import type { LineageContext } from './lineageContext.ts'
+import RelationNodeFixture from './RelationNodeFixture.svelte'
+
+const graph = {
+  relationCount: 1,
+  names: ['orders'],
+  kinds: ['view'],
+  columns: [['id', 'amount']],
+  columnOffset: new Int32Array([0, 2]),
+  hasSelfLoop: new Uint8Array([0]),
+  relationSpans: [[1, 1, 1, 5]],
+  columnSpans: [[[1, 1, 1, 2], null]]
+} as unknown as LineageGraph
+
+const makeContext = (relationMark: Mark, columnMarks: Mark[]) => {
+  const context = {
+    graph,
+    highlight: {
+      selection: null,
+      relations: new Uint8Array([relationMark]),
+      columns: new Uint8Array(columnMarks)
+    },
+    mode: 'full',
+    select: vi.fn(),
+    revealRelation: vi.fn(),
+    revealColumn: vi.fn()
+  } as unknown as LineageContext
+  return context
+}
+
+describe('RelationNode', () => {
+  it('selects on header and column click', async () => {
+    const context = makeContext(Mark.None, [Mark.None, Mark.None])
+    const screen = render(RelationNodeFixture, { lineage: context })
+    await screen.getByTestId('relation-header').click()
+    expect(context.select).toHaveBeenLastCalledWith({ kind: 'relation', relation: 0 })
+    await screen.getByTestId('column-row').nth(1).click()
+    expect(context.select).toHaveBeenLastCalledWith({ kind: 'column', relation: 0, column: 1 })
+  })
+
+  it('reveals without selecting from the code buttons', async () => {
+    const context = makeContext(Mark.None, [Mark.None, Mark.None])
+    const screen = render(RelationNodeFixture, { lineage: context })
+    await screen.getByTestId('relation-code-button').click()
+    expect(context.revealRelation).toHaveBeenCalledWith(0)
+    await screen.getByTestId('column-code-button').nth(1).click({ force: true })
+    expect(context.revealColumn).toHaveBeenCalledWith(0, 1)
+    expect(context.select).not.toHaveBeenCalled()
+  })
+
+  it('applies highlight classes', async () => {
+    const context = makeContext(Mark.Selected, [Mark.Related, Mark.Selected])
+    const screen = render(RelationNodeFixture, { lineage: context })
+    await expect.element(screen.getByTestId('relation-node')).toHaveClass('ring-tertiary-100-900')
+    await expect.element(screen.getByTestId('column-row').nth(0)).toHaveClass('bg-tertiary-100-900')
+    await expect.element(screen.getByTestId('column-row').nth(1)).toHaveClass('font-semibold')
+  })
+})

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { TabsPanel } from 'common-ui'
   import PanelAdHocQuery from '#lib/components/pipelines/editor/TabAdHocQuery.svelte'
+  import * as TabDataLineage from '#lib/components/pipelines/editor/TabDataLineage.svelte'
   import * as TabSamplyProfile from '#lib/components/pipelines/editor/TabSamplyProfile.svelte'
   import { useLayoutSettings } from '#lib/compositions/layout/useLayoutSettings.svelte.ts'
   import { useLocalStorage } from '#lib/compositions/localStore.svelte.js'
@@ -39,6 +40,13 @@
         id: 'Samply' as const,
         label: TabSamplyProfile.Label,
         panel: TabSamplyProfile.default,
+        keepAlive: false,
+        tabBarEnd: TabBarEndClose
+      },
+      {
+        id: 'Data Lineage' as const,
+        label: TabDataLineage.Label,
+        panel: TabDataLineage.default,
         keepAlive: false,
         tabBarEnd: TabBarEndClose
       }
