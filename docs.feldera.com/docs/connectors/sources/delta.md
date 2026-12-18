@@ -412,6 +412,11 @@ necessary audience into the pipeline pods. See
 Pipeline pods do not contain the default Kubernetes API token, so this property
 has no default value.
 
+The token file is a file of the pipeline pod. Thus, a deployment that does not
+allow local paths in connectors (`pipeline.allowLocalFileUris: false` in the
+[Helm chart values](/get-started/enterprise/helm-chart-reference)) refuses this
+property. In such a deployment, use a bearer token or a client certificate.
+
 ```json
 {
   "uri": "delta-sharing://sales_share.default.orders",

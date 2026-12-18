@@ -858,6 +858,9 @@ pub struct DeltaTableReaderConfig {
 /// The URI scheme of a table on a Delta Sharing server.
 pub const DELTA_SHARING_URI_PREFIX: &str = "delta-sharing://";
 
+/// The name of the property that holds the path of the token file.
+pub const DELTA_SHARING_TOKEN_FILE: &str = "delta_sharing_token_file";
+
 /// A table on a Delta Sharing server and the way to authenticate to that
 /// server, as [`DeltaTableReaderConfig::delta_sharing`] reads them from the
 /// connector configuration.
