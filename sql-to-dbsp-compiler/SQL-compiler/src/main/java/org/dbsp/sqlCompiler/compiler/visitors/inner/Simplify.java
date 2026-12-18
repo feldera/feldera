@@ -36,6 +36,7 @@ import org.dbsp.sqlCompiler.ir.IsIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.IsNumericLiteral;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyMethodExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPArrayExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBaseTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBinaryExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBlockExpression;
@@ -96,6 +97,8 @@ import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.format.ResolverStyle;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
@@ -244,9 +247,30 @@ public class Simplify extends ExpressionTranslator {
         return result.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
     }
 
-    @Override
-    public void postorder(DBSPCastExpression expression) {
-        DBSPExpression source = this.getE(expression.source);
+    /** The array {@code array} cast to the type of {@code expression}, as an array of
+     * constants; null if the cast of an element does not fold into a constant. */
+    @Nullable
+    DBSPArrayExpression castArrayElements(DBSPCastExpression expression, DBSPArrayExpression array) {
+        if (array.data == null)
+            return null;
+        DBSPTypeArray type = expression.getType().to(DBSPTypeArray.class);
+        DBSPType elementType = type.getElementType();
+        List<DBSPExpression> elements = new ArrayList<>();
+        for (DBSPExpression element : array.data) {
+            DBSPExpression cast = element.cast(expression.getNode(), elementType, expression.safe);
+            DBSPCastExpression elementCast = cast.as(DBSPCastExpression.class);
+            DBSPExpression folded = elementCast != null ? this.simplifyCast(elementCast, element) : cast;
+            // An element cast that does not fold can fail at runtime; a failure in a safe
+            // cast makes the whole array NULL, not only the element
+            if (!folded.isCompileTimeConstant())
+                return null;
+            elements.add(folded);
+        }
+        return new DBSPArrayExpression(expression.getNode(), type, elements);
+    }
+
+    /** The simplified form of {@code expression}, whose source simplifies to {@code source} */
+    DBSPExpression simplifyCast(DBSPCastExpression expression, DBSPExpression source) {
         DBSPType type = expression.getType();
         DBSPExpression result = source.cast(expression.getNode(), type, expression.safe);
         // (array<T>)(array<unknown>)a -> array<T>.
@@ -262,6 +286,10 @@ public class Simplify extends ExpressionTranslator {
         } else if (source.is(DBSPFailExpression.class)) {
             result = new DBSPFailExpression(expression.getNode(), expression.getType(),
                     source.to(DBSPFailExpression.class).message);
+        } else if (source.is(DBSPArrayExpression.class) && type.is(DBSPTypeArray.class)) {
+            DBSPArrayExpression folded = this.castArrayElements(expression, source.to(DBSPArrayExpression.class));
+            if (folded != null)
+                result = folded;
         }
         DBSPLiteral lit = source.as(DBSPLiteral.class);
         if (lit != null) {
@@ -418,7 +446,13 @@ public class Simplify extends ExpressionTranslator {
             }
         }
         Utilities.enforce(expression.getType().sameType(result.getType()));
-        this.map(expression, result);
+        return result;
+    }
+
+    @Override
+    public void postorder(DBSPCastExpression expression) {
+        DBSPExpression source = this.getE(expression.source);
+        this.map(expression, this.simplifyCast(expression, source));
     }
 
     @Override

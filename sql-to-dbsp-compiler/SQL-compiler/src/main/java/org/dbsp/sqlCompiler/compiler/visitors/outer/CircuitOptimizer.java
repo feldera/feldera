@@ -127,6 +127,7 @@ public class CircuitOptimizer extends Passes {
         // this.dump(3);
         // First part of optimizations may still synthesize some circuit components
         this.add(new UDFInliner(compiler).getCircuitRewriter(false));
+        this.add(new RemoveUnusedFunctions(compiler));
         // Runs before ImplementNow so temporal filters compare fields instead of
         // expensive computations, which makes them implementable as windows
         this.add(new DecomposeExpensiveFilters(compiler));
@@ -230,6 +231,9 @@ public class CircuitOptimizer extends Passes {
         this.add(new ValidateRecursiveOperators(compiler));
         this.add(new LowerAsof(compiler));
         this.add(new LowerCircuitVisitor(compiler));
+        // Before ExpandCasts, which hides constant arrays in casts.
+        this.add(new ConstantArrayContains(compiler));
+        this.add(new RemoveUnusedFunctions(compiler));
         this.add(new AdjustSqlIndex(compiler).circuitRewriter(true));
         this.add(new OptimizeWithGraph(compiler, g -> new BalancedJoins(compiler, g), 1));
         this.add(new OptimizeWithGraph(compiler, g -> new ChainVisitor(compiler, g)));
@@ -258,6 +262,7 @@ public class CircuitOptimizer extends Passes {
         // this.add(new TestSerialize(compiler));
         this.add(new CheckHints(compiler));
         this.add(new ComparatorDeclarations(compiler, new DeclareComparators(compiler)));
+        this.add(new RemoveUnusedFunctions(compiler));
         // Before the Merkle hashes, so that they hash the circuit the Gen-2 engine reads
         this.add(new Conditional(compiler, new Gen2Passes(compiler), () -> options.ioOptions.gen2));
         this.add(new CompactNames(compiler));

@@ -40,6 +40,7 @@ import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexVisitorImpl;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlSyntax;
 import org.apache.calcite.sql.fun.SqlQuantifyOperator;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
@@ -690,8 +691,12 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         }
     }
 
+    static String getCallName(SqlOperator operator) {
+        return operator.getName().toLowerCase();
+    }
+
     static String getCallName(RexCall call) {
-        return call.op.getName().toLowerCase();
+        return getCallName(call.op);
     }
 
     /** Build a call to a runtime function whose name encodes the types of its operands.
@@ -914,12 +919,19 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         }
     }
 
+    /** The name of the runtime function that implements the array or map function
+     * {@code operator}: the lowercase operator name, followed by N (nullable) or _ for each
+     * operand type */
+    public static String getArrayOrMapCallName(SqlOperator operator, DBSPType... operandTypes) {
+        StringBuilder builder = new StringBuilder(getCallName(operator));
+        for (DBSPType type : operandTypes)
+            builder.append(type.nullableUnderlineSuffix());
+        return builder.toString();
+    }
+
     String getArrayOrMapCallName(RexCall call, DBSPExpression... ops) {
-        String method = getCallName(call);
-        StringBuilder stringBuilder = new StringBuilder(method);
-        for (DBSPExpression op : ops)
-            stringBuilder.append(op.getType().nullableUnderlineSuffix());
-        return stringBuilder.toString();
+        DBSPType[] types = Linq.map(ops, DBSPExpression::getType, DBSPType.class);
+        return getArrayOrMapCallName(call.op, types);
     }
 
     /**
@@ -2403,7 +2415,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 if (!arg0.getType().mayBeNull)
                     resultType = resultType.withMayBeNull(false);
 
-                String method = getCallName(call) + arg0.type.nullableUnderlineSuffix();
+                String method = getArrayOrMapCallName(call, arg0);
                 DBSPExpression exp = new DBSPApplyExpression(node, method, resultType, arg0, arg1);
                 return exp.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
             }
