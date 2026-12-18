@@ -4,6 +4,7 @@ mod deletion_vector;
 mod field_id_adapter;
 pub(crate) mod input;
 pub(crate) mod merge;
+mod nan_skipping;
 pub(crate) mod output;
 
 pub use output::delta_output_serde_config;

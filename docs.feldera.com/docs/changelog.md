@@ -10,6 +10,15 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Delta Lake input: a `filter` or `snapshot_filter` on a `REAL` or `DOUBLE`
+  column now reads the same rows as the same condition in SQL. Before, a
+  condition such as `x > 100` or `x < 10` could drop a row where `x` is NaN,
+  because the Delta log and Parquet statistics leave NaN out of a column's
+  min and max ([#8086](https://github.com/feldera/feldera/issues/8086)). A
+  condition such as `x = 50` could also read a NaN in a data file whose
+  other values are all 50 as 50. Now a condition on a `REAL` or `DOUBLE`
+  column skips no data files. Conditions on other columns still skip files.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of
