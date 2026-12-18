@@ -179,6 +179,34 @@ The one exception to this is `/stop?force=false`, which will result in a forcefu
 | **Synchronizing**     | The last phase of a concurrent bootstrap. Inputs are paused for a short time while the computed views are brought online. |
 (*) Also a possible desired status
 
+### Failed and unhealthy connectors
+
+A connector that has a fatal error stops, but the pipeline continues to
+run, so the runtime status stays `Running` or `Paused`.  To find such a
+connector without reading the status of each connector, use
+`connector_stats` in `deployment_runtime_status_details`:
+
+| Field | Contents |
+|-------|----------|
+| `num_errors` | The total number of errors of all connectors. |
+| `failed` | The names of the connectors that have a fatal error. |
+| `unhealthy` | The names of the connectors that report `Unhealthy` health and have no fatal error.  Such a connector retries until it can send or receive data again. |
+
+Each name has the form `table.connector` or `view.connector`.  The
+lists include input and output connectors, and they are absent when
+they are empty.  For example:
+
+```json
+"connector_stats": {
+  "num_errors": 3,
+  "failed": ["orders_view.kafka_out"]
+}
+```
+
+The pipeline updates `deployment_runtime_status_details` while it is
+`Running` or `Paused`.  The runner reads it periodically, so a change can
+take some seconds to appear.
+
 ### Runtime status diagram
 
 There are several transition restrictions:

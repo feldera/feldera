@@ -489,7 +489,7 @@ impl RuntimeStatusDetails {
 }
 
 /// Statistics across all connectors.
-#[derive(Serialize, Deserialize, ToSchema, Eq, PartialEq, Debug, Clone)]
+#[derive(Serialize, Deserialize, ToSchema, Eq, PartialEq, Debug, Clone, Default)]
 pub struct ConnectorStats {
     /// Total number of errors across all connectors.
     ///
@@ -498,4 +498,62 @@ pub struct ConnectorStats {
     /// - `num_encode_errors` from all output connectors
     /// - `num_transport_errors` from all output connectors
     pub num_errors: u64,
+
+    /// Names of the input and output connectors that have a fatal error, in
+    /// sorted order.  A connector with a fatal error has stopped, but the
+    /// pipeline continues to run.
+    ///
+    /// Each name has the form `table.connector` or `view.connector`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<String>,
+
+    /// Names of the input and output connectors that report `Unhealthy`
+    /// health and have no fatal error, in sorted order.  Such a connector
+    /// cannot send or receive data now, but it retries.
+    ///
+    /// Each name has the form `table.connector` or `view.connector`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unhealthy: Vec<String>,
+}
+
+#[cfg(test)]
+mod test {
+    use super::ConnectorStats;
+    use serde_json::json;
+
+    /// Status from a pipeline that does not report failed or unhealthy
+    /// connectors reads as empty lists, and empty lists are not written.
+    #[test]
+    fn connector_stats_without_failed_or_unhealthy() {
+        let stats: ConnectorStats = serde_json::from_value(json!({"num_errors": 5})).unwrap();
+        assert_eq!(
+            stats,
+            ConnectorStats {
+                num_errors: 5,
+                ..ConnectorStats::default()
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&stats).unwrap(),
+            json!({"num_errors": 5})
+        );
+    }
+
+    #[test]
+    fn connector_stats_with_failed_and_unhealthy() {
+        let stats = ConnectorStats {
+            num_errors: 5,
+            failed: vec!["t.a".to_string()],
+            unhealthy: vec!["v.b".to_string()],
+        };
+        let value = serde_json::to_value(&stats).unwrap();
+        assert_eq!(
+            value,
+            json!({"num_errors": 5, "failed": ["t.a"], "unhealthy": ["v.b"]})
+        );
+        assert_eq!(
+            serde_json::from_value::<ConnectorStats>(value).unwrap(),
+            stats
+        );
+    }
 }

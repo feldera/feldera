@@ -1245,6 +1245,41 @@ impl ControllerStatus {
         self.outputs.read_recursive()
     }
 
+    /// Returns the names of the connectors that have a fatal error, and the
+    /// names of the connectors without a fatal error that are unhealthy.  Both
+    /// lists include input and output connectors and are sorted.
+    pub fn failed_and_unhealthy_connectors(&self) -> (Vec<String>, Vec<String>) {
+        fn is_unhealthy(health: Option<ConnectorHealth>) -> bool {
+            matches!(
+                health,
+                Some(ConnectorHealth {
+                    status: ConnectorHealthStatus::Unhealthy,
+                    ..
+                })
+            )
+        }
+
+        let mut failed = Vec::new();
+        let mut unhealthy = Vec::new();
+        for input in self.input_status().values() {
+            if input.fatal_error.lock().unwrap().is_some() {
+                failed.push(input.endpoint_name.clone());
+            } else if is_unhealthy(input.health()) {
+                unhealthy.push(input.endpoint_name.clone());
+            }
+        }
+        for output in self.output_status().values() {
+            if output.fatal_error.lock().unwrap().is_some() {
+                failed.push(output.endpoint_name.clone());
+            } else if is_unhealthy(output.health.lock().unwrap().clone()) {
+                unhealthy.push(output.endpoint_name.clone());
+            }
+        }
+        failed.sort();
+        unhealthy.sort();
+        (failed, unhealthy)
+    }
+
     /// Returns the record and step counts that the output endpoint has processed.
     pub(super) fn output_processed_records(
         &self,
@@ -4185,6 +4220,96 @@ mod test {
         let parker = Parker::new();
         status.eoi(0, parker.unparker(), parker.unparker());
         !status.input_status()[&1].is_paused_by_user()
+    }
+
+    /// The summary lists each connector with a fatal error as failed, and each
+    /// other connector with an unhealthy status as unhealthy, sorted by name.
+    #[test]
+    fn failed_and_unhealthy_connectors() {
+        let status = ControllerStatus::new(
+            serde_json::from_value::<PipelineConfig>(json!({"inputs": {}})).unwrap(),
+            0,
+            None,
+            Uuid::nil(),
+        );
+        let input_config: InputEndpointConfig = serde_json::from_value(json!({
+            "stream": "t",
+            "transport": { "name": "file_input", "config": { "path": "unused" } },
+        }))
+        .unwrap();
+        let output_config: super::OutputEndpointConfig = serde_json::from_value(json!({
+            "stream": "v",
+            "transport": { "name": "file_output", "config": { "path": "unused" } },
+        }))
+        .unwrap();
+
+        // (name, fatal error, health, preprocessor stall), in reverse name
+        // order, to show that the lists are sorted.
+        let inputs = [
+            (
+                "t.unhealthy",
+                false,
+                Some(ConnectorHealth::unhealthy("x")),
+                false,
+            ),
+            ("t.stalled", false, None, true),
+            ("t.no_health", false, None, false),
+            ("t.healthy", false, Some(ConnectorHealth::healthy()), false),
+            (
+                "t.failed",
+                true,
+                Some(ConnectorHealth::unhealthy("x")),
+                false,
+            ),
+        ];
+        for (id, (name, fatal, health, stall)) in inputs.into_iter().enumerate() {
+            let endpoint = InputEndpointStatus::new(
+                name,
+                input_config.clone(),
+                None,
+                None,
+                None,
+                Arc::default(),
+            );
+            if fatal {
+                *endpoint.fatal_error.lock().unwrap() = Some("error".to_string());
+            }
+            *endpoint.health.lock().unwrap() = health;
+            if stall {
+                *endpoint.preprocessor_stall.lock().unwrap() = Some("stall".to_string());
+            }
+            status
+                .inputs
+                .write()
+                .insert(id as super::EndpointId, endpoint);
+        }
+
+        let outputs = [
+            ("v.unhealthy", false, Some(ConnectorHealth::unhealthy("x"))),
+            ("v.healthy", false, Some(ConnectorHealth::healthy())),
+            ("v.failed", true, None),
+        ];
+        for (id, (name, fatal, health)) in outputs.into_iter().enumerate() {
+            let endpoint = OutputEndpointStatus::new(
+                name,
+                &output_config,
+                Default::default(),
+                None,
+                Arc::default(),
+            );
+            if fatal {
+                *endpoint.fatal_error.lock().unwrap() = Some("error".to_string());
+            }
+            *endpoint.health.lock().unwrap() = health;
+            status
+                .outputs
+                .write()
+                .insert(100 + id as super::EndpointId, endpoint);
+        }
+
+        let (failed, unhealthy) = status.failed_and_unhealthy_connectors();
+        assert_eq!(failed, ["t.failed", "v.failed"]);
+        assert_eq!(unhealthy, ["t.stalled", "t.unhealthy", "v.unhealthy"]);
     }
 
     /// A label stays incomplete until every endpoint with it has finished: it
