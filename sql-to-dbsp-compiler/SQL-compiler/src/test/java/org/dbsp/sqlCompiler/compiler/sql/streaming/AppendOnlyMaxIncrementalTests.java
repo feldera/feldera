@@ -238,8 +238,9 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
                  b       | 2026-01-01 12:00:00 | 5          | 5                    | 1"""));
     }
 
-    /** The MAX of an empty table is NULL: the view is empty, also for the row with the least
-     * key.  The view follows the MAX when it gets a value and when it grows. */
+    /** The MAX of an empty table is NULL: the views are empty, also for the row with the least
+     * key.  The views follow the MAX when it gets a value and when it grows.  V has a lower
+     * and an upper bound; W has an upper bound only. */
     @Test
     public void issue8388EmptyClock() {
         var ccs = this.getCCS("""
@@ -248,31 +249,60 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
                 CREATE VIEW v AS
                 SELECT d.k, d.v
                 FROM data d JOIN (SELECT MAX(n) AS m FROM seq) c
-                  ON d.k >= c.m - 10 AND d.k <= c.m;""").withStringTrim();
+                  ON d.k >= c.m - 10 AND d.k <= c.m;
+                CREATE VIEW w AS
+                SELECT d.k, d.v
+                FROM data d JOIN (SELECT MAX(n) AS m FROM seq) c
+                  ON d.k < c.m - 10;""").withStringTrim();
         // Validated on Postgres
         String none = """
                  k | v | weight
                 ----------------""";
-        ccs.step("INSERT INTO data VALUES (-2147483648, 'min'), (NULL, 'null'), (5, 'five'), (20, 'twenty');", none);
+        ccs.stepMultiView(
+                "INSERT INTO data VALUES (-2147483648, 'min'), (NULL, 'null'), (5, 'five'), (20, 'twenty');",
+                Map.of("v", none, "w", none));
         // The MAX of NULL values is NULL
-        ccs.step("INSERT INTO seq VALUES (NULL);", none);
-        ccs.step("INSERT INTO seq VALUES (12);", """
+        ccs.stepMultiView("INSERT INTO seq VALUES (NULL);", Map.of("v", none, "w", none));
+        ccs.stepMultiView("INSERT INTO seq VALUES (12);", Map.of(
+                "v", """
                  k | v    | weight
                 -------------------
-                 5 | five | 1""");
-        ccs.step("INSERT INTO seq VALUES (25);", """
+                 5 | five | 1""",
+                "w", """
+                 k           | v   | weight
+                ----------------------------
+                 -2147483648 | min | 1"""));
+        ccs.stepMultiView("INSERT INTO seq VALUES (25);", Map.of(
+                "v", """
                  k  | v      | weight
                 ----------------------
                  5  | five   | -1
-                 20 | twenty | 1""");
-        ccs.step("INSERT INTO data VALUES (22, 'late'), (3, 'old');", """
+                 20 | twenty | 1""",
+                "w", """
+                 k | v    | weight
+                -------------------
+                 5 | five | 1"""));
+        ccs.stepMultiView("INSERT INTO data VALUES (22, 'late'), (3, 'old');", Map.of(
+                "v", """
                  k  | v    | weight
                 --------------------
-                 22 | late | 1""");
-        ccs.step("REMOVE FROM data VALUES (20, 'twenty');", """
+                 22 | late | 1""",
+                "w", """
+                 k | v   | weight
+                ------------------
+                 3 | old | 1"""));
+        ccs.stepMultiView("REMOVE FROM data VALUES (20, 'twenty');", Map.of(
+                "v", """
                  k  | v      | weight
                 ----------------------
-                 20 | twenty | -1""");
+                 20 | twenty | -1""",
+                "w", none));
+        ccs.stepMultiView("REMOVE FROM data VALUES (3, 'old');", Map.of(
+                "v", none,
+                "w", """
+                 k | v   | weight
+                ------------------
+                 3 | old | -1"""));
     }
 
     /** A view that holds the value of NOW() is a virtual clock.  V has a lower and an upper
@@ -402,6 +432,35 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
                  id | weight
                 -------------
                  2  | 1""");
+    }
+
+    /** A filter with an upper bound only over an integer clock.  A value that is smaller than the
+     * MAX does not move the bound; a row with a NULL key is never in the view. */
+    @Test
+    public void issue8388UpperBoundOnly() {
+        var ccs = this.getCCS("""
+                CREATE TABLE events (n INT NOT NULL) WITH ('append_only' = 'true');
+                CREATE TABLE data (id INT, k INT);
+                CREATE LOCAL VIEW clock AS SELECT MAX(n) AS c FROM events;
+                CREATE VIEW v AS SELECT d.id FROM data d JOIN clock c ON d.k <= c.c - 5;""");
+        // Validated on Postgres
+        String none = """
+                 id | weight
+                -------------""";
+        ccs.step("INSERT INTO data VALUES (1, 0), (2, 10), (3, NULL);", none);
+        ccs.step("INSERT INTO events VALUES (5);", """
+                 id | weight
+                -------------
+                 1  | 1""");
+        ccs.step("INSERT INTO events VALUES (3);", none);
+        ccs.step("INSERT INTO events VALUES (15);", """
+                 id | weight
+                -------------
+                 2  | 1""");
+        ccs.step("REMOVE FROM data VALUES (1, 0);", """
+                 id | weight
+                -------------
+                 1  | -1""");
     }
 
     /** An aggregate grouped by the column that a MAX bounds from below.  The bound is NULL while
@@ -545,11 +604,11 @@ public class AppendOnlyMaxIncrementalTests extends StreamingTestBase {
             max              | 1       | 0     | yes
             max_minus        | 1       | 0     | yes
             now              | 1       | 1     | yes
-            upper            | 1       | 0     | no
+            upper            | 1       | 0     | yes
             subquery         | 1       | 0     | yes
             data_condition   | 1       | 0     | yes
             two_columns      | 1       | 0     | yes
-            two_filters      | 2       | 0     | no
+            two_filters      | 2       | 0     | yes
             two_readers      | 1       | 1     | yes
             max_and_count    | 1       | 1     | no
             clock_in_output  | 1       | 1     | yes

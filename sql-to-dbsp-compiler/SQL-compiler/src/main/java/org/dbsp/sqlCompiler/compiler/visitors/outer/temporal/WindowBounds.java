@@ -18,14 +18,31 @@ import org.dbsp.sqlCompiler.ir.type.IsBoundedType;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeTypedBox;
+import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
 
+/** An interval of the values of an expression over the data row.  The bounds of the interval
+ * are expressions over a clock.  An interval with a bound that is NULL holds no value.
+ * @param lower      Lower bound; null if the interval has none.
+ * @param upper      Upper bound; null if the interval has none.
+ * @param common     The expression over the data row.
+ * @param complement True if the interval is the complement of an interval that has an upper
+ *                   bound only.  This interval holds all values if its bound is NULL. */
 record WindowBounds(
         DBSPCompiler compiler,
         @Nullable WindowBound lower,
         @Nullable WindowBound upper,
-        DBSPExpression common) {
+        DBSPExpression common,
+        boolean complement) {
+    /** The complement of this interval, which has an upper bound only: the values that are
+     * not NULL and not in this interval. */
+    WindowBounds complementBounds() {
+        Utilities.enforce(this.lower == null && this.upper != null && !this.complement);
+        WindowBound opposite = new WindowBound(!this.upper.inclusive(), this.upper.expression());
+        return new WindowBounds(this.compiler, opposite, null, this.common, true);
+    }
+
     DBSPClosureExpression makeWindow(DBSPType windowKeyType) {
         // The input has type Tup1<Timestamp>, since it is produced by scalarNow().
         DBSPType timestampType = ContainsNow.timestampType();

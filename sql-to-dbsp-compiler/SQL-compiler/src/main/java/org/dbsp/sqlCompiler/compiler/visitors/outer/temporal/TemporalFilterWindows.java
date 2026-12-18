@@ -10,6 +10,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
@@ -30,6 +31,7 @@ import org.dbsp.util.Utilities;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Consumer;
 
 /** The window operators that implement the filters that compare an expression over the data row
@@ -86,7 +88,19 @@ abstract class TemporalFilterWindows {
     DBSPSimpleOperator implementTemporalFilter(CalciteRelNode relNode,
                                                DBSPSimpleOperator source,
                                                TemporalFilterList comparisons) {
-        WindowBounds bounds = comparisons.getWindowBounds(this.compiler);
+        WindowBounds filterBounds = comparisons.getWindowBounds(this.compiler);
+        // A window frees its state only below its lower bound.  A filter with an upper bound
+        // only keeps the rows that are not in the window of the opposite comparison:
+        //
+        //                                              +---------------------------------------------+
+        //                                              |                                             v
+        // source -> rows with a key that is not NULL --+-> map_index -> D -> window -> I -> map -> minus
+        //                                                                      ^
+        //                                                          clock -> bounds
+        //
+        // A filter with a lower bound is this circuit without the minus.
+        boolean subtract = filterBounds.lower() == null;
+        WindowBounds bounds = subtract ? filterBounds.complementBounds() : filterBounds;
         DBSPExpression common = bounds.common();
         // This exact type is shared by the indexed stream and both window bounds.
         DBSPType windowKeyType = this.windowKeyType(common.getType());
@@ -131,7 +145,7 @@ abstract class TemporalFilterWindows {
         // Apply window function.  Operator is incremental, so add D & I around it
         DBSPDifferentiateOperator diffIndex = new DBSPDifferentiateOperator(relNode, index.outputPort());
         this.addOperator.accept(diffIndex);
-        boolean lowerInclusive = bounds.lower() == null || bounds.lower().inclusive();
+        boolean lowerInclusive = Objects.requireNonNull(bounds.lower()).inclusive();
         boolean upperInclusive = bounds.upper() == null || bounds.upper().inclusive();
         CalciteRelNode windowNode = relNode.copy();
         FindSourcePositions finder = new FindSourcePositions(this.compiler, false);
@@ -139,8 +153,7 @@ abstract class TemporalFilterWindows {
         windowNode.addSourcePositions(finder.positions);
         DBSPSimpleOperator window = new DBSPWindowOperator(
                 windowNode, lowerInclusive, upperInclusive,
-                // -infinity if not specified
-                bounds.lower() == null, diffIndex.outputPort(), windowBounds.outputPort());
+                false, diffIndex.outputPort(), windowBounds.outputPort());
         this.addOperator.accept(window);
         DBSPSimpleOperator winInt = new DBSPIntegrateOperator(relNode, window.outputPort());
         this.addOperator.accept(winInt);
@@ -168,7 +181,12 @@ abstract class TemporalFilterWindows {
             deindex = new DBSPMapOperator(relNode, rebuild, new DBSPTypeZSet(inputType), winInt.outputPort());
         }
         this.addOperator.accept(deindex);
-        return deindex;
+        if (!subtract)
+            return deindex;
+        DBSPSubtractOperator result = new DBSPSubtractOperator(
+                relNode, source.outputPort(), deindex.outputPort());
+        this.addOperator.accept(result);
+        return result;
     }
 
     /**
