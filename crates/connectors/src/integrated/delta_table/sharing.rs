@@ -61,6 +61,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
+use tracing::warn;
 use url::Url;
 
 /// How long before a token or a storage credential expires the connector
@@ -70,10 +71,29 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How many times a request is sent again when the server is not reachable or
-/// answers with HTTP 429 or 5xx.
-const MAX_RETRIES: u32 = 3;
-const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
+/// The lifetime that the connector assumes for storage credentials for which
+/// the server gives no expiration time. It is the shortest lifetime of
+/// temporary credentials in AWS.
+const DEFAULT_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(15 * 60);
+
+/// How the connector sends a request again when the server is not reachable
+/// or answers with HTTP 429 or 5xx.
+#[derive(Clone, Copy)]
+struct RetryPolicy {
+    /// The delay before the second attempt. Each later delay is twice the
+    /// delay before it, up to [`MAX_RETRY_DELAY`].
+    first_delay: Duration,
+    /// No attempt starts later than this after the first attempt.
+    timeout: Duration,
+}
+
+/// The connector waits about one minute for the server before it reports an
+/// error.
+const RETRY_POLICY: RetryPolicy = RetryPolicy {
+    first_delay: Duration::from_millis(500),
+    timeout: Duration::from_secs(60),
+};
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// The most text of an error answer that an error message quotes.
 const MAX_ERROR_BODY_CHARS: usize = 1024;
@@ -115,39 +135,58 @@ impl<T> Cached<T> {
     }
 }
 
+/// Returns the text of `error` and of its causes.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        text.push_str(&format!(": {cause}"));
+        next = cause.source();
+    }
+    text
+}
+
 /// Sends the request that `build` returns, and sends it again after a delay
 /// if the server is not reachable or answers with HTTP 429 or 5xx.
 ///
+/// Each failed attempt but the last one is logged as a warning.
+///
 /// # Arguments
 ///
+/// * `request` - what the request is, for the warnings.
 /// * `build` - makes the request. It is called once for each attempt.
-/// * `first_retry_delay` - the delay before the second attempt. Each later
-///   delay is twice the delay before it.
+/// * `policy` - the delays between the attempts, and when the attempts stop.
 ///
 /// # Returns
 ///
 /// The answer of the server, which can be an error answer, or the error of
 /// the last attempt if no answer arrived.
 async fn send_with_retries(
+    request: &str,
     build: impl Fn() -> RequestBuilder,
-    first_retry_delay: Duration,
+    policy: RetryPolicy,
 ) -> Result<Response, reqwest::Error> {
-    let mut delay = first_retry_delay;
-    for _ in 0..MAX_RETRIES {
-        match build().send().await {
+    let start = Instant::now();
+    let mut delay = policy.first_delay;
+    loop {
+        let result = build().send().await;
+        let reason = match &result {
             Ok(response)
                 if response.status() != StatusCode::TOO_MANY_REQUESTS
                     && !response.status().is_server_error() =>
             {
-                return Ok(response);
+                return result;
             }
-            _ => {
-                sleep(delay).await;
-                delay *= 2;
-            }
+            Ok(response) => format!("HTTP {}", response.status()),
+            Err(e) => error_chain(e),
+        };
+        if start.elapsed() + delay > policy.timeout {
+            return result;
         }
+        warn!("{request} failed: {reason}; retrying in {delay:?}");
+        sleep(delay).await;
+        delay = (delay * 2).min(MAX_RETRY_DELAY);
     }
-    build().send().await
 }
 
 /// Describes an error answer for an error message: the status and the start
@@ -212,12 +251,12 @@ impl TokenEndpoint {
     /// * `http` - the HTTP client, which holds the client certificate.
     /// * `renew` - request a new token even if the current one has not
     ///   expired.
-    /// * `first_retry_delay` - see [`send_with_retries`].
+    /// * `retry` - see [`send_with_retries`].
     async fn access_token(
         &self,
         http: &Client,
         renew: bool,
-        first_retry_delay: Duration,
+        retry: RetryPolicy,
     ) -> AnyResult<String> {
         let mut token = self.token.lock().await;
         if !renew
@@ -231,18 +270,11 @@ impl TokenEndpoint {
             ("grant_type", "client_credentials"),
             ("client_id", self.client_id.as_str()),
         ];
-        let response = send_with_retries(
-            || http.post(self.url.clone()).form(&form),
-            first_retry_delay,
-        )
-        .await
-        .map_err(|e| {
-            anyhow!(
-                "request to the token endpoint '{}' failed: {:#}",
-                self.url,
-                anyhow!(e)
-            )
-        })?;
+        let request = format!("request to the token endpoint '{}'", self.url);
+        let response =
+            send_with_retries(&request, || http.post(self.url.clone()).form(&form), retry)
+                .await
+                .map_err(|e| anyhow!("{request} failed: {:#}", anyhow!(e)))?;
         if !response.status().is_success() {
             bail!(
                 "the token endpoint '{}' refused the client credentials request of client '{}': {}",
@@ -329,7 +361,8 @@ struct TemporaryCredentials {
     aws_temp_credentials: Option<AwsTempCredentials>,
     azure_user_delegation_sas: Option<AzureUserDelegationSas>,
     gcp_oauth_token: Option<GcpOauthToken>,
-    /// Milliseconds since the Unix epoch.
+    /// Milliseconds since the Unix epoch. See [`TemporaryCredentials::lifetime`]
+    /// for credentials without it.
     expiration_time: Option<i64>,
 }
 
@@ -339,13 +372,19 @@ struct TemporaryCredentialsResponse {
 }
 
 impl TemporaryCredentials {
-    /// Returns the time until the credentials expire, or `None` if the server
-    /// did not set an expiration time.
-    fn lifetime(&self) -> Option<Duration> {
-        self.expiration_time.map(|expiration| {
-            let millis = expiration.saturating_sub(Utc::now().timestamp_millis());
-            Duration::from_millis(millis.max(0) as u64)
-        })
+    /// Returns the time until the credentials expire.
+    ///
+    /// If the server did not set an expiration time, this is
+    /// [`DEFAULT_CREDENTIAL_LIFETIME`]. Thus, the connector does not keep
+    /// credentials that can expire at a time that it does not know.
+    fn lifetime(&self) -> Duration {
+        match self.expiration_time {
+            Some(expiration) => {
+                let millis = expiration.saturating_sub(Utc::now().timestamp_millis());
+                Duration::from_millis(millis.max(0) as u64)
+            }
+            None => DEFAULT_CREDENTIAL_LIFETIME,
+        }
     }
 
     fn into_aws(self) -> AnyResult<AwsCredential> {
@@ -434,7 +473,7 @@ pub(crate) struct SharingClient {
     /// `<share>.<schema>.<table>`, for error messages.
     table_name: String,
     token_source: TokenSource,
-    first_retry_delay: Duration,
+    retry: RetryPolicy,
 }
 
 impl Debug for SharingClient {
@@ -458,11 +497,7 @@ impl SharingClient {
     /// The client, or an error if the client certificate or its key is not
     /// valid PEM.
     pub(crate) fn new(config: &DeltaSharingConfig) -> AnyResult<Self> {
-        Self::with_http_client(
-            config,
-            Client::builder().https_only(true),
-            FIRST_RETRY_DELAY,
-        )
+        Self::with_http_client(config, Client::builder().https_only(true), RETRY_POLICY)
     }
 
     /// Creates a client on top of `http`, to which it adds the timeouts and
@@ -470,7 +505,7 @@ impl SharingClient {
     fn with_http_client(
         config: &DeltaSharingConfig,
         http: reqwest::ClientBuilder,
-        first_retry_delay: Duration,
+        retry: RetryPolicy,
     ) -> AnyResult<Self> {
         crate::ensure_default_crypto_provider();
         let mut http = http
@@ -523,7 +558,7 @@ impl SharingClient {
             table_url,
             table_name: format!("{}.{}.{}", config.share, config.schema, config.table),
             token_source,
-            first_retry_delay,
+            retry,
         })
     }
 
@@ -547,9 +582,7 @@ impl SharingClient {
                 Ok(token.to_string())
             }
             TokenSource::Endpoint(endpoint) => {
-                endpoint
-                    .access_token(&self.http, renew, self.first_retry_delay)
-                    .await
+                endpoint.access_token(&self.http, renew, self.retry).await
             }
         }
     }
@@ -572,19 +605,19 @@ impl SharingClient {
         operation: &str,
         build: impl Fn(&Client) -> RequestBuilder,
     ) -> AnyResult<bytes::Bytes> {
-        let failed = |reason: String| {
-            anyhow!(
-                "Delta Sharing request to {operation} of table '{}' failed: {reason}",
-                self.table_name
-            )
-        };
+        let request = format!(
+            "Delta Sharing request to {operation} of table '{}'",
+            self.table_name
+        );
+        let failed = |reason: String| anyhow!("{request} failed: {reason}");
 
         let mut renew = false;
         loop {
             let token = self.bearer_token(renew).await?;
             let response = send_with_retries(
+                &request,
                 || build(&self.http).bearer_auth(&token),
-                self.first_retry_delay,
+                self.retry,
             )
             .await
             .map_err(|e| failed(format!("{:#}", anyhow!(e))))?;
@@ -766,7 +799,10 @@ impl<C: Send + Sync> CredentialProvider for SharingCredentialProvider<C> {
         let fresh = async {
             let temporary = self.client.temporary_credentials(&self.location).await?;
             let lifetime = temporary.lifetime();
-            Ok(Cached::new(Arc::new((self.convert)(temporary)?), lifetime))
+            Ok(Cached::new(
+                Arc::new((self.convert)(temporary)?),
+                Some(lifetime),
+            ))
         }
         .await
         .map_err(|e: anyhow::Error| ObjectStoreError::Generic {
