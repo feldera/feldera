@@ -89,7 +89,7 @@ public class NonNullExpressions extends SymbolicInterpreter<NonNullExpressions.V
 
     /** Convert a type to an abstract value.
      * @param allNonNull If true, every part of the value is never NULL, whatever its type */
-    private static Value fromType(DBSPType type, boolean allNonNull) {
+    static Value fromType(DBSPType type, boolean allNonNull) {
         DBSPType valueType = type.derefIfNeeded();
         boolean nonNull = allNonNull || !valueType.mayBeNull;
         if (valueType.is(DBSPTypeTupleBase.class)) {
