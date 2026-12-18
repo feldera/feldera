@@ -5431,6 +5431,41 @@ export type PostgresWriterConfig = {
    */
   extra_columns?: Array<string>
   /**
+   * How long the server lets the connection of a worker thread stay idle inside an
+   * open transaction before it ends the session, for example `5m`. Unset selects
+   * the default, `5m`. A positive value rounds up to the next millisecond.
+   *
+   * The connector sets this with `SET LOCAL idle_in_transaction_session_timeout` after
+   * it begins the transaction of each batch. If a pipeline pod dies without closing its
+   * connection, the server ends the session of the dead pod after this time and
+   * releases its row locks, so a restarted pipeline does not wait for them.
+   *
+   * A worker thread that encodes for longer than this between two flushes loses its
+   * transaction, and the connector writes the batch again. That loses no rows while
+   * retries are left. With `max_retries` set to `0`, the worker drops its part of the
+   * batch, and other workers may already have committed theirs.
+   *
+   * `0s` sends no setting, so the value of the session applies: the one from the
+   * `options` of the URI, from `ALTER ROLE`, or from the server configuration. Use it
+   * on a server that does not know `idle_in_transaction_session_timeout`.
+   */
+  idle_in_transaction_timeout?: string | null
+  /**
+   * How long a statement of a batch waits for a lock that another session holds,
+   * for example `30s`. Unset selects the default, `30s`. A positive value rounds up to
+   * the next millisecond.
+   *
+   * The connector sets this with `SET LOCAL lock_timeout` after it begins the
+   * transaction of each batch. The value replaces any `lock_timeout` from the
+   * server, from `ALTER ROLE` or `ALTER DATABASE`, or from the `options` of the URI,
+   * for that transaction. When the wait ends, the connector writes the batch again,
+   * as for any failure that can go away.
+   *
+   * `0s` sends no setting, so the value of the session applies: the one from the
+   * `options` of the URI, from `ALTER ROLE`, or from the server configuration.
+   */
+  lock_timeout?: string | null
+  /**
    * The maximum buffer size for a single operation, such as `"1Mi"`.
    * Note that the buffers of `INSERT`, `UPDATE` and `DELETE` queries are
    * separate.
