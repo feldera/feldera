@@ -4,6 +4,9 @@ on:
   merge_group:
   workflow_dispatch:
 
+# Each job below grants only what it or its called workflow needs.
+permissions: {}
+
 jobs:
   # HOW JOBS ARE STRUCTURED IN THIS FILE
   #
@@ -30,39 +33,50 @@ jobs:
   invoke-build-rust:
     name: Build Rust
     uses: ./.github/workflows/build-rust.yml
-    secrets: inherit
+    permissions:
+      actions: write
+      contents: read
 
   invoke-build-java:
     name: Build Java
     uses: ./.github/workflows/build-java.yml
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
 
   invoke-tests-rust-doc:
     name: Rust Doc Tests
     uses: ./.github/workflows/test-rust-doc.yml
-    secrets: inherit
+    permissions:
+      contents: read
 
   invoke-build-docs:
     name: Build Docs
     uses: ./.github/workflows/build-docs.yml
-    secrets: inherit
+    permissions:
+      contents: read
 
   invoke-tests-web-console-unit:
     name: Web Console Unit Tests
     uses: ./.github/workflows/test-web-console-unit.yml
-    secrets: inherit
+    permissions:
+      contents: read
 
   invoke-tests-unit:
     name: Unit Tests
     needs: [invoke-build-rust, invoke-build-java]
     uses: ./.github/workflows/test-unit.yml
-    secrets: inherit
+    permissions:
+      actions: read
+      contents: read
 
   invoke-tests-adapter:
     name: Adapter Tests
     needs: [invoke-build-rust]
     uses: ./.github/workflows/test-adapters.yml
-    secrets: inherit
+    secrets:
+      ci_postgres_password: ${{ secrets.ci_postgres_password }}
+      ci_postgres_tls_crt: ${{ secrets.ci_postgres_tls_crt }}
     permissions:
       actions: read
       contents: read
@@ -72,13 +86,18 @@ jobs:
     name: Build Docker
     needs: [invoke-build-rust, invoke-build-java, invoke-tests-web-console-unit]
     uses: ./.github/workflows/build-docker.yml
-    secrets: inherit
+    permissions:
+      actions: read
+      contents: read
+      packages: write
 
   invoke-validate-demos:
     name: Validate pipeline-manager Demos
     needs: [invoke-build-java]
     uses: ./.github/workflows/validate-demos.yml
-    secrets: inherit
+    permissions:
+      actions: read
+      contents: read
 
   invoke-generate-sbom:
     name: Generate SBOMs
@@ -86,7 +105,9 @@ jobs:
     uses: ./.github/workflows/generate-sbom.yml
     with:
       image_digest: ${{ needs.invoke-build-docker.outputs.image_digest }}
-    secrets: inherit
+    permissions:
+      contents: read
+      packages: read
 
   invoke-tests-web-console-e2e:
     name: Web Console End-to-End Tests
@@ -94,7 +115,10 @@ jobs:
     uses: ./.github/workflows/test-web-console-e2e.yml
     with:
       image_digest: ${{ needs.invoke-build-docker.outputs.image_digest }}
-    secrets: inherit
+    permissions:
+      actions: write
+      contents: read
+      packages: read
 
   invoke-tests-integration-platform:
     name: Integration Tests
@@ -114,7 +138,10 @@ jobs:
       contents: read
       packages: read
       id-token: write
-    secrets: inherit
+    secrets:
+      OIDC_TEST_CLIENT_SECRET: ${{ secrets.OIDC_TEST_CLIENT_SECRET }}
+      OIDC_TEST_USERNAME: ${{ secrets.OIDC_TEST_USERNAME }}
+      OIDC_TEST_PASSWORD: ${{ secrets.OIDC_TEST_PASSWORD }}
 
   invoke-tests-integration-runtime:
     name: Integration Tests
@@ -125,13 +152,13 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    secrets: inherit
 
   invoke-tests-java:
     name: Java Tests
     needs: [invoke-build-java]
     uses: ./.github/workflows/test-java.yml
-    secrets: inherit
+    permissions:
+      contents: read
 
   invoke-publish-crates-dry-run:
     name: Publish Crates (Dry Run)
@@ -139,7 +166,9 @@ jobs:
     uses: ./.github/workflows/publish-crates.yml
     with:
       environment: ci
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
 
   cancel-if-tests-web-console-unit-failed:
     name: Cancel if Web Console Unit Tests Failed

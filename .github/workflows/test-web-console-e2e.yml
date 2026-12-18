@@ -21,8 +21,14 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   web-console-integration-tests:
+    permissions:
+      contents: read
+      packages: read
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'web-console-integration-tests') }}
     name: Web Console Integration Tests
     runs-on: [gke-runners-amd64]
@@ -46,7 +52,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         run: |
@@ -106,6 +114,9 @@ jobs:
   # provider at the same issuer URL. On the host network, all three share
   # localhost; a service container would need a host alias on both sides.
   web-console-e2e-auth:
+    permissions:
+      contents: read
+      packages: read
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'web-console-e2e-auth') }}
     name: Web Console E2E Tests (OIDC login)
     runs-on: ubuntu-latest-amd64
@@ -116,10 +127,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Login to GHCR with GITHUB_TOKEN
         env:
@@ -177,7 +190,7 @@ jobs:
 
       - name: Upload Playwright traces
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: web-console-e2e-auth-traces
           path: js-packages/web-console/test-results

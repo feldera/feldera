@@ -46,7 +46,7 @@ repos:
       - id: zizmor
         # the hook needs Python 3.11+; the pre-commit in our CI image runs on 3.10
         language_version: python3.12
-        args: ["--min-severity", "high"]
+        args: ["--min-severity", "medium"]
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
     hooks:

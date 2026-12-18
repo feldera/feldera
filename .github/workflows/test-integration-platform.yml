@@ -12,6 +12,13 @@ on:
         description: "Image digest to test, sha256:<hex>. Wins over image_tag."
         required: false
         type: string
+    secrets:
+      OIDC_TEST_CLIENT_SECRET:
+        required: false
+      OIDC_TEST_USERNAME:
+        required: false
+      OIDC_TEST_PASSWORD:
+        required: false
   workflow_dispatch:
     inputs:
       image_tag:
@@ -24,8 +31,14 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   manager-no-network:
+    permissions:
+      contents: read
+      packages: read
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'manager-no-network') }}
     name: Make sure manager runs without access to a network
     runs-on: ubuntu-latest-amd64
@@ -76,6 +89,9 @@ jobs:
           docker network rm no-internet-net || true
 
   manager-https-rbac:
+    permissions:
+      contents: read
+      packages: read
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'manager-https-rbac') }}
     name: HTTPS, RBAC and OIDC trust
     runs-on: ubuntu-latest-amd64
@@ -88,10 +104,10 @@ jobs:
       OIDC_TEST_PASSWORD: ${{ secrets.OIDC_TEST_PASSWORD }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
 
       - name: Login to GHCR with GITHUB_TOKEN
         env:
@@ -236,7 +252,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Check OIDC configuration and connectivity
         if: vars.OIDC_TEST_ISSUER != '' && vars.OIDC_TEST_CLIENT_ID != ''
@@ -311,7 +327,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Check OIDC configuration and connectivity
         if: vars.OIDC_TEST_ISSUER != '' && vars.OIDC_TEST_CLIENT_ID != ''
@@ -354,7 +370,7 @@ jobs:
           DELTA_TABLE_TEST_SHARING_ENDPOINT: ${{ vars.DELTA_SHARING_TEST_ENDPOINT }}
 
       - name: Download fda binary
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: fda-${{ matrix.target }}
           path: build
