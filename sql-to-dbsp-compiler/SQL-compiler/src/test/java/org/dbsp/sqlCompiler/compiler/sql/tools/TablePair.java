@@ -12,8 +12,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-/** A pair of tables with the same columns: table LATE_name with LATENESS on some columns and
- * table PLAIN_name without; every change goes to both tables or to neither.
+/** A pair of tables with the same columns: table LATE_name with LATENESS on some columns, or
+ * append-only, and table PLAIN_name without either; every change goes to both tables or to
+ * neither.
  * @param <R>  Type of a row. */
 public final class TablePair<R extends Record> {
     /** The prefixes of the names of the two tables. */
@@ -46,15 +47,20 @@ public final class TablePair<R extends Record> {
     final List<Column> columns = new ArrayList<>();
     /** The columns of the LATE_ table that have LATENESS. */
     public final LatenessSchema<R> schema = new LatenessSchema<>();
+    /** True if the LATE_ table is append-only; the tables then receive only insertions. */
+    public final boolean appendOnly;
 
     /** @param name         Suffix of the table names: the tables are LATE_name and PLAIN_name.
      *  @param nullable     True if the boxed columns of the tables accept NULL.
      *  @param rowClass     The record whose components are the columns of the tables.
-     *  @param lateColumns  The columns with LATENESS in the LATE_ table; each is a component of the record. */
-    public TablePair(String name, boolean nullable, Class<R> rowClass, List<ColumnWithLateness<R, ?>> lateColumns) {
+     *  @param lateColumns  The columns with LATENESS in the LATE_ table; each is a component of the record.
+     *  @param appendOnly   True if the LATE_ table is append-only. */
+    public TablePair(String name, boolean nullable, Class<R> rowClass, List<ColumnWithLateness<R, ?>> lateColumns,
+                     boolean appendOnly) {
         this.name = name;
         this.rowClass = rowClass;
         this.nullable = nullable;
+        this.appendOnly = appendOnly;
         for (RecordComponent component : rowClass.getRecordComponents()) {
             // The row records are nested in the test classes, which are in another package
             component.getAccessor().setAccessible(true);
@@ -67,6 +73,14 @@ public final class TablePair<R extends Record> {
                     () -> "Column " + late + " with LATENESS is not a " + late.sqlType());
             this.schema.addColumn(late);
         }
+    }
+
+    /** @param name         Suffix of the table names: the tables are LATE_name and PLAIN_name.
+     *  @param nullable     True if the boxed columns of the tables accept NULL.
+     *  @param rowClass     The record whose components are the columns of the tables.
+     *  @param lateColumns  The columns with LATENESS in the LATE_ table; each is a component of the record. */
+    public TablePair(String name, boolean nullable, Class<R> rowClass, List<ColumnWithLateness<R, ?>> lateColumns) {
+        this(name, nullable, rowClass, lateColumns, false);
     }
 
     /** The column named {@code name}, or null if there is none. */
@@ -126,19 +140,22 @@ public final class TablePair<R extends Record> {
     }
 
     /** The CREATE TABLE statement for one table of the pair.
-     * @param prefix    Prefix of the table name, LATE_ or PLAIN_.
-     * @param lateness  True to add LATENESS to the columns in the schema. */
-    public String create(String prefix, boolean lateness) {
+     * @param prefix     Prefix of the table name, LATE_ or PLAIN_.
+     * @param underTest  True for the LATE_ table: the columns in the schema get LATENESS, and the
+     *                   table is append-only if the pair is. */
+    public String create(String prefix, boolean underTest) {
         List<String> declarations = new ArrayList<>();
         for (Column column : this.columns) {
             String declaration = column.name() + " " + column.sqlType;
             if (!column.mayBeNull() || !this.nullable)
                 declaration += " NOT NULL";
-            if (lateness)
+            if (underTest)
                 declaration += this.schema.lateness(column.name());
             declarations.add(declaration);
         }
-        return "CREATE TABLE " + prefix + this.name + " (" + String.join(", ", declarations) + ");\n";
+        String properties = underTest && this.appendOnly ? " WITH ('append_only' = 'true')" : "";
+        return "CREATE TABLE " + prefix + this.name + " (" + String.join(", ", declarations) + ")" +
+                properties + ";\n";
     }
 
     /** True if the row can be stored in the tables: a NULL needs a nullable pair. */

@@ -17,14 +17,14 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.PositionOnlyRel;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Projection;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneClosureType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneExpression;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneTransferFunctions;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.NonMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.PartiallyMonotoneTuple;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.ScalarMonotoneType;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.ClosureMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineExpression;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineTransferFunctions;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.HasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.NoWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.TupleMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.ScalarMaybeHasWaterline;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitCloneVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.ExpandIndexedInputs;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.AggregateDeltaExpansion;
@@ -39,7 +39,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.OperatorDeltaExpan
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.ReplacementDeltaExpansion;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.StarJoinDeltaExpansion;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.expansion.StarJoinFilterMapDeltaExpansion;
-import org.dbsp.sqlCompiler.circuit.annotation.AlwaysMonotone;
+import org.dbsp.sqlCompiler.circuit.annotation.AlwaysHasWaterline;
 import org.dbsp.sqlCompiler.circuit.annotation.NullsFirstPreventsGC;
 import org.dbsp.sqlCompiler.circuit.annotation.Waterline;
 import org.dbsp.sqlCompiler.ir.aggregate.DBSPMinMax;
@@ -88,7 +88,7 @@ import java.util.Objects;
 import java.util.Set;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 
-/** As a result of the Monotonicity analysis, this pass inserts new operators:
+/** As a result of the waterline analysis, this pass inserts new operators:
  * - apply operators that compute the bounds that drive the controlled filters
  * - {@link DBSPControlledKeyFilterOperator} operators to throw away tuples that are not "useful"
  * - {@link DBSPWaterlineOperator} operators near sources with lateness information
@@ -132,8 +132,8 @@ import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
  **/
 public class InsertLimiters extends CircuitCloneVisitor {
     /** For each operator in the expansion of the operators of this circuit
-     * the list of its monotone output columns */
-    public final Monotonicity.MonotonicityInformation expansionMonotoneValues;
+     * the list of its output columns that have a waterline */
+    public final WaterlineAnalysis.WaterlineInformation expansionWaterlineInformation;
     /** Circuit that contains the expansion of the circuit we are modifying */
     public final DBSPCircuit expandedCircuit;
     /** Maps each original operator to the set of operators it was expanded to */
@@ -152,12 +152,12 @@ public class InsertLimiters extends CircuitCloneVisitor {
 
     public InsertLimiters(DBSPCompiler compiler,
                           DBSPCircuit expandedCircuit,
-                          Monotonicity.MonotonicityInformation expansionMonotoneValues,
+                          WaterlineAnalysis.WaterlineInformation expansionWaterlineInformation,
                           Map<DBSPSimpleOperator, OperatorDeltaExpansion> expandedInto,
                           Set<DBSPOperator> reachableFromError) {
         super(compiler, false);
         this.expandedCircuit = expandedCircuit;
-        this.expansionMonotoneValues = expansionMonotoneValues;
+        this.expansionWaterlineInformation = expansionWaterlineInformation;
         this.expandedInto = expandedInto;
         this.bound = new HashMap<>();
         this.errorStreams = new ArrayList<>();
@@ -168,7 +168,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
     OutputPort boundOf(DBSPOperator operator, OutputPort input) {
         OutputPort bound = this.bound.get(input);
         Utilities.enforce(bound != null,
-                () -> operator + " has a monotone output but its input " + input + " has no bound");
+                () -> operator + " has an output with a waterline but its input " + input + " has no bound");
         return bound;
     }
 
@@ -241,7 +241,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         if (operatorFromExpansion == null)
             return null;
         Utilities.enforce(!this.circuit.contains(operatorFromExpansion));
-        MonotoneExpression monotone = this.expansionMonotoneValues.get(
+        WaterlineExpression monotone = this.expansionWaterlineInformation.get(
                 operatorFromExpansion.to(DBSPSimpleOperator.class));
         if (monotone == null)
             return null;
@@ -258,9 +258,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
         return bound;
     }
 
-    void nonMonotone(DBSPSimpleOperator operator) {
+    void noWaterline(DBSPSimpleOperator operator) {
         Logger.INSTANCE.belowLevel(this, 1)
-                .append("Not monotone: ")
+                .append("No waterline: ")
                 .appendSupplier(operator::toString)
                 .newline();
     }
@@ -277,7 +277,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
     void addBoundsForNonExpandedOperator(DBSPSimpleOperator represented) {
         ReplacementDeltaExpansion expanded = this.getReplacement(represented);
         if (expanded == null)
-            this.nonMonotone(represented);
+            this.noWaterline(represented);
         else
             this.addBounds(represented, expanded.replacement, 0);
     }
@@ -298,7 +298,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         if (bound != null)
             this.markBound(operator.outputPort(), bound);
         else
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         super.postorder(operator);
     }
 
@@ -338,7 +338,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         super.postorder(operator);
     }
 
-    /** The bounds of a window, computed by a closure with parameter {@code parameter}
+    /** The bounds of a window as waterlines, computed by a closure with parameter {@code parameter}
      * applied to the stream {@code input}. */
     record WindowEdges(OutputPort input, DBSPParameter[] parameter, DBSPExpression lower, DBSPExpression upper) {}
 
@@ -350,8 +350,18 @@ public class InsertLimiters extends CircuitCloneVisitor {
         return unary.source;
     }
 
-    /** The bounds of a window, which RewriteNow computes with an Apply operator
-     * that boxes them into TypedBox values. */
+    /** The waterline that a window bound gives: a waterline is never NULL, and a NULL
+     * bound says nothing about the keys, like the minimum value. */
+    static DBSPExpression boundWaterline(DBSPExpression bound) {
+        DBSPType type = bound.getType();
+        if (!type.mayBeNull)
+            return bound;
+        DBSPExpression minimum = type.withMayBeNull(false).to(IsBoundedType.class).getMinValue();
+        return new DBSPBinaryExpression(bound.getNode(), type, DBSPOpcode.COALESCE, bound, minimum.some())
+                .neverFailsUnwrap(bound.getNode());
+    }
+
+    /** The bounds of a window, which an Apply operator computes and boxes into TypedBox values. */
     WindowEdges windowEdges(DBSPWindowOperator operator) {
         DBSPApplyOperator apply = operator.right().node().as(DBSPApplyOperator.class);
         Utilities.enforce(apply != null,
@@ -364,7 +374,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPExpression upper = unbox(body.fields[1]);
         Utilities.enforce(lower != null && upper != null,
                 () -> "Bounds of " + operator + " are not boxed: " + function);
-        return new WindowEdges(this.mapped(apply.input()), function.parameters, lower, upper);
+        return new WindowEdges(this.mapped(apply.input()), function.parameters,
+                boundWaterline(lower), boundWaterline(upper));
     }
 
     /** Adds the operators that compute the bound of a window's output.
@@ -375,14 +386,14 @@ public class InsertLimiters extends CircuitCloneVisitor {
         if (expanded == null)
             return null;
         DBSPSimpleOperator replacement = expanded.replacement.to(DBSPSimpleOperator.class);
-        MonotoneExpression monotone = this.expansionMonotoneValues.get(replacement);
+        WaterlineExpression monotone = this.expansionWaterlineInformation.get(replacement);
         if (monotone == null)
             return null;
         WindowEdges edges = this.windowEdges(operator);
-        IMaybeMonotoneType output = Monotonicity.getBodyType(monotone);
-        // A bound holds only the monotone columns: the key, and the value when it is
-        // an empty tuple, which counts as monotone.
-        boolean valueInBound = output.to(PartiallyMonotoneTuple.class).getFieldType(1).mayBeMonotone();
+        IMaybeHasWaterline output = WaterlineAnalysis.getBodyType(monotone);
+        // A bound holds only the columns that have a waterline: the key, and the value when it is
+        // an empty tuple, which counts as having one.
+        boolean valueInBound = output.to(TupleMaybeHasWaterline.class).getFieldType(1).mayHaveWaterline();
 
         // WL(x) is the waterline of x; window.lower and window.upper are the current window bounds.
         OutputPort bound;
@@ -396,7 +407,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
             DBSPApplyOperator upper = new DBSPApplyOperator(
                     operator.getRelNode(), edges.upper().deepCopy().closure(edges.parameter()), edges.input(), null);
             this.addOperator(upper);
-            // The key is the first monotone field of the input's bound
+            // The key is the first field of the input's bound
             DBSPVariablePath inputVar = inputBound.outputType().ref().var();
             DBSPVariablePath upperVar = edges.upper().getType().ref().var();
             DBSPExpression keyBound = min(
@@ -428,7 +439,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
     @Override
     public void postorder(DBSPWindowOperator operator) {
         if (this.windowBound(operator) == null)
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         super.postorder(operator);
     }
 
@@ -441,7 +452,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
                 this.markBound(operator.outputPort(), bound);
             }
         } else {
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         }
         super.postorder(operator);
     }
@@ -464,13 +475,13 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OutputPort source = this.mapped(aggregator.input());
         OperatorDeltaExpansion expanded = this.expandedInto.get(aggregator);
         if (expanded == null) {
-            this.nonMonotone(aggregator);
+            this.noWaterline(aggregator);
             super.postorder(aggregator);
             return;
         }
 
         ReplacementDeltaExpansion ae = expanded.to(ReplacementDeltaExpansion.class);
-        if (aggregator.annotations.first(AlwaysMonotone.class) != null) {
+        if (aggregator.annotations.first(AlwaysHasWaterline.class) != null) {
             // This operator computes its own waterline.
             // This treatment is similar to the ImplementNow.scalarNow function.
 
@@ -515,7 +526,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OutputPort limiter = this.bound.get(aggregator.input());
         if (limiter == null) {
             super.postorder(aggregator);
-            this.nonMonotone(aggregator);
+            this.noWaterline(aggregator);
             return;
         }
 
@@ -528,19 +539,19 @@ public class InsertLimiters extends CircuitCloneVisitor {
             return;
         }
 
-        MonotoneExpression monotoneValue2 = this.expansionMonotoneValues.get(ae.replacement);
+        WaterlineExpression monotoneValue2 = this.expansionWaterlineInformation.get(ae.replacement);
         if (monotoneValue2 == null) {
             this.map(aggregator, filteredAggregator);
             return;
         }
-        IMaybeMonotoneType projection2 = Monotonicity.getBodyType(Objects.requireNonNull(monotoneValue2));
+        IMaybeHasWaterline projection2 = WaterlineAnalysis.getBodyType(Objects.requireNonNull(monotoneValue2));
         this.addOperator(filteredAggregator);
         this.createRetainKeys(aggregator.getRelNode(), filteredAggregator.outputPort(), projection2, limiter2);
         this.map(aggregator.outputPort(), filteredAggregator.outputPort(), false);
     }
 
     void createRetainKeys(CalciteRelNode node, OutputPort data,
-                          IMaybeMonotoneType dataProjection, OutputPort control) {
+                          IMaybeHasWaterline dataProjection, OutputPort control) {
         if (!INSERT_RETAIN_KEYS)
             return;
         DBSPSimpleOperator itrk = DBSPIntegrateTraceRetainKeysOperator.create(
@@ -555,7 +566,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OutputPort source = this.mapped(aggregator.input());
         OperatorDeltaExpansion expanded = this.expandedInto.get(aggregator);
         if (expanded == null) {
-            this.nonMonotone(aggregator);
+            this.noWaterline(aggregator);
             super.postorder(aggregator);
             return;
         }
@@ -564,7 +575,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OutputPort limiter = this.bound.get(aggregator.input());
         if (limiter == null) {
             super.postorder(aggregator);
-            this.nonMonotone(aggregator);
+            this.noWaterline(aggregator);
             return;
         }
 
@@ -578,8 +589,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
         }
 
         this.addOperator(filteredAggregator);
-        MonotoneExpression monotoneValue2 = this.expansionMonotoneValues.get(ae.replacement);
-        IMaybeMonotoneType projection2 = Monotonicity.getBodyType(Objects.requireNonNull(monotoneValue2));
+        WaterlineExpression monotoneValue2 = this.expansionWaterlineInformation.get(ae.replacement);
+        IMaybeHasWaterline projection2 = WaterlineAnalysis.getBodyType(Objects.requireNonNull(monotoneValue2));
         this.createRetainKeys(aggregator.getRelNode(), filteredAggregator.outputPort(), projection2, limiter2);
         this.map(aggregator, filteredAggregator, false);
     }
@@ -614,7 +625,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         final OutputPort source = this.mapped(aggregator.input());
         final OperatorDeltaExpansion expanded = this.expandedInto.get(aggregator);
         if (expanded == null) {
-            this.nonMonotone(aggregator);
+            this.noWaterline(aggregator);
             super.postorder(aggregator);
             return;
         }
@@ -623,23 +634,23 @@ public class InsertLimiters extends CircuitCloneVisitor {
         final OutputPort limiter = this.bound.get(aggregator.input());
         if (limiter == null) {
             super.postorder(aggregator);
-            this.nonMonotone(aggregator);
+            this.noWaterline(aggregator);
             return;
         }
 
         if (INSERT_RETAIN_VALUES) {
-            // Check if the value part has monotone fields; for some operators we can use this information to GC
-            final MonotoneExpression inputMonotoneValue = this.expansionMonotoneValues.get(ae.aggregator.inputs.get(0));
+            // Check if the value part has fields with waterlines; for some operators we can use this information to GC
+            final WaterlineExpression inputMonotoneValue = this.expansionWaterlineInformation.get(ae.aggregator.inputs.get(0));
             if (inputMonotoneValue != null) {
-                IMaybeMonotoneType projection = Monotonicity.getBodyType(Objects.requireNonNull(inputMonotoneValue));
-                final var tuple = projection.to(PartiallyMonotoneTuple.class);
+                IMaybeHasWaterline projection = WaterlineAnalysis.getBodyType(Objects.requireNonNull(inputMonotoneValue));
+                final var tuple = projection.to(TupleMaybeHasWaterline.class);
                 final var value = tuple.getFieldType(1);
                 final var key = tuple.getFieldType(0);
-                if (value.mayBeMonotone()) {
-                    PartiallyMonotoneTuple keyPart = PartiallyMonotoneTuple.noMonotoneFields(
+                if (value.mayHaveWaterline()) {
+                    TupleMaybeHasWaterline keyPart = TupleMaybeHasWaterline.noWaterlineFields(
                             key.getType().to(DBSPTypeTupleBase.class));
-                    // Projection which only keeps the monotone part of the values
-                    projection = new PartiallyMonotoneTuple(Linq.list(keyPart, value), tuple.raw, tuple.mayBeNull);
+                    // Projection which only keeps the part of the values that has a waterline
+                    projection = new TupleMaybeHasWaterline(Linq.list(keyPart, value), tuple.raw, tuple.mayBeNull);
                     final int limit;
                     DBSPIntegrateTraceRetainNValuesOperator.WhichN which;
                     @Nullable DBSPClosureExpression alsoRetain = null;
@@ -679,8 +690,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
                         };
                         var var = this.getLimiterDataOutputType(limiter).ref().var();
                         List<DBSPExpression> monotoneFields = new ArrayList<>();
-                        int outerIndex = key.mayBeMonotone() ? 1 : 0;
-                        Utilities.enforce(value.to(PartiallyMonotoneTuple.class).size() == 1,
+                        int outerIndex = key.mayHaveWaterline() ? 1 : 0;
+                        Utilities.enforce(value.to(TupleMaybeHasWaterline.class).size() == 1,
                                 () -> "Aggregate input value is not a single field: " + value);
                         monotoneFields.add(var.deref().field(outerIndex).field(0).applyCloneIfNeeded());
                         DBSPExpression func = new DBSPTupleExpression(monotoneFields, false);
@@ -706,8 +717,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
         }
 
         this.addOperator(filteredAggregator);
-        MonotoneExpression monotoneValue2 = this.expansionMonotoneValues.get(ae.aggregator);
-        IMaybeMonotoneType projection2 = Monotonicity.getBodyType(Objects.requireNonNull(monotoneValue2));
+        WaterlineExpression monotoneValue2 = this.expansionWaterlineInformation.get(ae.aggregator);
+        IMaybeHasWaterline projection2 = WaterlineAnalysis.getBodyType(Objects.requireNonNull(monotoneValue2));
         this.createRetainKeys(aggregator.getRelNode(), source, projection2, limiter2);
         this.createRetainKeys(aggregator.getRelNode(), filteredAggregator.outputPort(), projection2, limiter2);
 
@@ -722,25 +733,25 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OperatorDeltaExpansion expanded = this.expandedInto.get(lag);
         OutputPort limiter = this.bound.get(lag.input());
         if (expanded == null || limiter == null) {
-            this.nonMonotone(lag);
+            this.noWaterline(lag);
             super.postorder(lag);
             return;
         }
 
         ReplacementDeltaExpansion ae = expanded.to(ReplacementDeltaExpansion.class);
-        MonotoneExpression inputValue = this.expansionMonotoneValues.get(ae.replacement.inputs.get(0));
+        WaterlineExpression inputValue = this.expansionWaterlineInformation.get(ae.replacement.inputs.get(0));
         if (inputValue == null) {
-            this.nonMonotone(lag);
+            this.noWaterline(lag);
             super.postorder(lag);
             return;
         }
 
         // The bound of the output, for the operators that read it
         if (this.addBounds(lag, ae.replacement, 0) == null)
-            this.nonMonotone(lag);
+            this.noWaterline(lag);
 
-        PartiallyMonotoneTuple projection =
-                Monotonicity.getBodyType(inputValue).to(PartiallyMonotoneTuple.class);
+        TupleMaybeHasWaterline projection =
+                WaterlineAnalysis.getBodyType(inputValue).to(TupleMaybeHasWaterline.class);
         DBSPLagWithWaterlineOperator replacement = this.lagWithWaterline(lag, projection, limiter);
         if (replacement == null) {
             super.postorder(lag);
@@ -749,14 +760,14 @@ public class InsertLimiters extends CircuitCloneVisitor {
         this.map(lag, replacement);
     }
 
-    /** Given a LAG operator, the monotone fields of its input, and the bound of its input, return
+    /** Given a LAG operator, the fields of its input that have a waterline, and the bound of its input, return
      * the {@link DBSPLagWithWaterlineOperator} that replaces it, or null when the rows that can
      * still change do not come last in each partition of the sort order.  When only the NULL
      * order of the first column of the sort order prevents the replacement, annotate
      * {@code lag} with {@link NullsFirstPreventsGC}. */
     @Nullable
     DBSPLagWithWaterlineOperator lagWithWaterline(
-            DBSPLagOperator lag, PartiallyMonotoneTuple projection, OutputPort limiter) {
+            DBSPLagOperator lag, TupleMaybeHasWaterline projection, OutputPort limiter) {
         // The waterline of the first column C of the sort order bounds the rows that can change:
         // every later change has C at or above it.  These rows come last in each partition when
         // C is ascending and its NULL values, which are never late, sort last.
@@ -764,9 +775,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
         if (first == null || !first.ascending)
             return null;
         final int column = first.fieldNo;
-        IMaybeMonotoneType value = projection.getFieldType(1);
-        if (!value.mayBeMonotone() ||
-                !value.to(PartiallyMonotoneTuple.class).getFieldType(column).mayBeMonotone())
+        IMaybeHasWaterline value = projection.getFieldType(1);
+        if (!value.mayHaveWaterline() ||
+                !value.to(TupleMaybeHasWaterline.class).getFieldType(column).mayHaveWaterline())
             return null;
         DBSPTypeTupleBase rowType = lag.input().getOutputIndexedZSetType()
                 .elementType.to(DBSPTypeTupleBase.class);
@@ -799,33 +810,33 @@ public class InsertLimiters extends CircuitCloneVisitor {
         ReplacementDeltaExpansion expanded = this.getReplacement(operator);
         if (expanded == null) {
             super.postorder(operator);
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
             return;
         }
 
         OutputPort source = expanded.replacement.inputs.get(0);
-        MonotoneExpression inputValue = this.expansionMonotoneValues.get(source);
+        WaterlineExpression inputValue = this.expansionWaterlineInformation.get(source);
         if (inputValue == null) {
             super.postorder(operator);
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
             return;
         }
 
         OutputPort boundSource = this.bound.get(source);
         if (boundSource == null) {
             super.postorder(operator);
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
             return;
         }
 
         // Preserve the field that the data is indexed on from the source
-        IMaybeMonotoneType projection = Monotonicity.getBodyType(inputValue);
-        PartiallyMonotoneTuple tuple = projection.to(PartiallyMonotoneTuple.class);
-        IMaybeMonotoneType tuple0 = tuple.getFieldType(0);
+        IMaybeHasWaterline projection = WaterlineAnalysis.getBodyType(inputValue);
+        TupleMaybeHasWaterline tuple = projection.to(TupleMaybeHasWaterline.class);
+        IMaybeHasWaterline tuple0 = tuple.getFieldType(0);
         // Drop field 1 of the value projection.
-        if (!tuple0.mayBeMonotone()) {
+        if (!tuple0.mayHaveWaterline()) {
             super.postorder(operator);
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
             return;
         }
 
@@ -837,9 +848,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
         final DBSPVariablePath var = varType.var();
         DBSPExpression body = var.field(0).deref();
         DBSPClosureExpression closure = body.closure(var);
-        MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
-                this.compiler(), operator, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
-        MonotoneExpression monotone = analyzer.applyAnalysis(closure);
+        WaterlineTransferFunctions analyzer = new WaterlineTransferFunctions(
+                this.compiler(), operator, WaterlineTransferFunctions.ArgumentKind.IndexedZSet, projection);
+        WaterlineExpression monotone = analyzer.applyAnalysis(closure);
         Objects.requireNonNull(monotone);
 
         DBSPClosureExpression function = monotone.getReducedExpression().to(DBSPClosureExpression.class);
@@ -855,7 +866,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
             DBSPType keyType = operator.getOutputIndexedZSetType().keyType;
             if (keyType.is(DBSPTypeTupleBase.class) && keyType.to(DBSPTypeTupleBase.class).size() == 0) {
                 // Special case when the key of the operator is an empty tuple.
-                // The Tup0 tuple is always monotone, so we have to include it in the output of the bound.
+                // The Tup0 tuple always has a waterline, so we have to include it in the output of the bound.
                 body0 = new DBSPRawTupleExpression(
                         new DBSPTupleExpression(),
                         new DBSPTupleExpression(var.field(0).deref()));
@@ -863,9 +874,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
                 body0 = new DBSPRawTupleExpression(new DBSPTupleExpression(var.field(0).deref()));
             }
             DBSPClosureExpression closure0 = body0.closure(var);
-            analyzer = new MonotoneTransferFunctions(
-                    this.compiler(), operator, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
-            MonotoneExpression monotone0 = analyzer.applyAnalysis(closure0);
+            analyzer = new WaterlineTransferFunctions(
+                    this.compiler(), operator, WaterlineTransferFunctions.ArgumentKind.IndexedZSet, projection);
+            WaterlineExpression monotone0 = analyzer.applyAnalysis(closure0);
             Objects.requireNonNull(monotone0);
 
             DBSPClosureExpression function0 = monotone0.getReducedExpression().to(DBSPClosureExpression.class);
@@ -901,7 +912,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         if (expanded != null)
             this.processJoin(expanded.replacement.to(DBSPStreamJoinIndexOperator.class));
         else
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         super.postorder(operator);
     }
 
@@ -911,7 +922,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         if (expanded != null)
             this.processJoin(expanded.replacement.to(DBSPStreamJoinOperator.class));
         else
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         super.postorder(operator);
     }
 
@@ -930,8 +941,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
 
         DBSPSimpleOperator result = operator.withInputs(Linq.list(source), false)
                 .to(DBSPSimpleOperator.class);
-        MonotoneExpression sourceMonotone = this.expansionMonotoneValues.get(expansion.distinct.right());
-        IMaybeMonotoneType projection = Monotonicity.getBodyType(Objects.requireNonNull(sourceMonotone));
+        WaterlineExpression sourceMonotone = this.expansionWaterlineInformation.get(expansion.distinct.right());
+        IMaybeHasWaterline projection = WaterlineAnalysis.getBodyType(Objects.requireNonNull(sourceMonotone));
         this.createRetainKeys(operator.getRelNode(), source, projection, sourceLimiter);
         // Same limiter as the source
         this.markBound(expansion.distinct.outputPort(), sourceLimiter);
@@ -945,7 +956,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         boolean monotone = this.processDistinct(operator);
         if (!monotone) {
             super.postorder(operator);
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         }
     }
 
@@ -954,7 +965,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         boolean monotone = this.processDistinct(operator);
         if (!monotone) {
             super.postorder(operator);
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         }
     }
 
@@ -962,14 +973,14 @@ public class InsertLimiters extends CircuitCloneVisitor {
      * @param antiJoin  Antijoin from the expanded circuit. */
     @Nullable
     OutputPort antiJoinBound(DBSPAntiJoinOperator antiJoin) {
-        MonotoneExpression monotone = this.expansionMonotoneValues.get(antiJoin);
+        WaterlineExpression monotone = this.expansionWaterlineInformation.get(antiJoin);
         if (monotone == null)
             return null;
-        IMaybeMonotoneType output = Monotonicity.getBodyType(monotone);
+        IMaybeHasWaterline output = WaterlineAnalysis.getBodyType(monotone);
         List<OutputPort> keyBounds = new ArrayList<>();
         for (OutputPort input: antiJoin.inputs) {
-            IMaybeMonotoneType inputProjection = Monotonicity.getBodyType(
-                    Objects.requireNonNull(this.expansionMonotoneValues.get(input)));
+            IMaybeHasWaterline inputProjection = WaterlineAnalysis.getBodyType(
+                    Objects.requireNonNull(this.expansionWaterlineInformation.get(input)));
             keyBounds.add(this.project(this.boundOf(antiJoin, input), inputProjection, output));
         }
         OutputPort bound = createMinBound(this.compiler, keyBounds);
@@ -985,13 +996,13 @@ public class InsertLimiters extends CircuitCloneVisitor {
     void retainLeftJoinRight(DBSPJoinBaseOperator join, LeftJoinDeltaExpansion expansion,
                              OutputPort antiJoinBound) {
         DBSPAntiJoinOperator antiJoin = expansion.antiJoin;
-        IMaybeMonotoneType antiJoinProjection = Monotonicity.getBodyType(
-                Objects.requireNonNull(this.expansionMonotoneValues.get(antiJoin)));
-        IMaybeMonotoneType leftProjection = Monotonicity.getBodyType(
-                Objects.requireNonNull(this.expansionMonotoneValues.get(antiJoin.left())));
-        IMaybeMonotoneType rightProjection = Monotonicity.getBodyType(
-                Objects.requireNonNull(this.expansionMonotoneValues.get(antiJoin.right())));
-        PartiallyMonotoneTuple rightTarget = Monotonicity.commonKey(rightProjection, leftProjection);
+        IMaybeHasWaterline antiJoinProjection = WaterlineAnalysis.getBodyType(
+                Objects.requireNonNull(this.expansionWaterlineInformation.get(antiJoin)));
+        IMaybeHasWaterline leftProjection = WaterlineAnalysis.getBodyType(
+                Objects.requireNonNull(this.expansionWaterlineInformation.get(antiJoin.left())));
+        IMaybeHasWaterline rightProjection = WaterlineAnalysis.getBodyType(
+                Objects.requireNonNull(this.expansionWaterlineInformation.get(antiJoin.right())));
+        TupleMaybeHasWaterline rightTarget = WaterlineAnalysis.commonKey(rightProjection, leftProjection);
         OutputPort bound = this.project(antiJoinBound, antiJoinProjection, rightTarget);
         this.createRetainKeys(join.getRelNode(), this.mapped(join.right()), rightTarget, bound);
     }
@@ -1010,23 +1021,23 @@ public class InsertLimiters extends CircuitCloneVisitor {
                 .to(DBSPJoinBaseOperator.class);
         // A left join retains its right input with the bound of its antijoin
         if (leftLimiter != null && !(expansion instanceof LeftJoinDeltaExpansion)) {
-            MonotoneExpression leftMonotone = this.expansionMonotoneValues.get(
+            WaterlineExpression leftMonotone = this.expansionWaterlineInformation.get(
                     expansion.getLeftIntegrator().input());
             // Yes, the limit of the left input is applied to the right one.
-            IMaybeMonotoneType leftProjection = Monotonicity.getBodyType(Objects.requireNonNull(leftMonotone));
-            // Check if the "key" field is monotone
-            if (leftProjection.to(PartiallyMonotoneTuple.class).getFieldType(0).mayBeMonotone()) {
+            IMaybeHasWaterline leftProjection = WaterlineAnalysis.getBodyType(Objects.requireNonNull(leftMonotone));
+            // Check if the "key" field has a waterline
+            if (leftProjection.to(TupleMaybeHasWaterline.class).getFieldType(0).mayHaveWaterline()) {
                 this.createRetainKeys(join.getRelNode(), right, leftProjection, leftLimiter);
             }
         }
 
         if (rightLimiter != null) {
-            MonotoneExpression rightMonotone = this.expansionMonotoneValues.get(
+            WaterlineExpression rightMonotone = this.expansionWaterlineInformation.get(
                     expansion.getRightIntegrator().input());
             // Yes, the limit of the right input is applied to the left one.
-            IMaybeMonotoneType rightProjection = Monotonicity.getBodyType(Objects.requireNonNull(rightMonotone));
-            // Check if the "key" field is monotone
-            if (rightProjection.to(PartiallyMonotoneTuple.class).getFieldType(0).mayBeMonotone()) {
+            IMaybeHasWaterline rightProjection = WaterlineAnalysis.getBodyType(Objects.requireNonNull(rightMonotone));
+            // Check if the "key" field has a waterline
+            if (rightProjection.to(TupleMaybeHasWaterline.class).getFieldType(0).mayHaveWaterline()) {
                 this.createRetainKeys(join.getRelNode(), left, rightProjection, rightLimiter);
             }
         }
@@ -1054,7 +1065,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OperatorDeltaExpansion expanded = this.expandedInto.get(join);
         if (expanded == null) {
             this.replace(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
@@ -1062,7 +1073,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPSimpleOperator result = this.gcJoin(join, expansion);
         if (result == null) {
             this.replace(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
@@ -1092,7 +1103,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OperatorDeltaExpansion expanded = this.expandedInto.get(join);
         if (expanded == null) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
@@ -1100,7 +1111,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPSimpleOperator result = this.gcJoin(join, expansion);
         if (result == null) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
@@ -1118,16 +1129,16 @@ public class InsertLimiters extends CircuitCloneVisitor {
     /** Retain the inputs of a star join.  The trace of an input is read with the keys of the
      * changes of the other inputs, so a key of input i may be GCed only when it is below
      * WL(input j[key]) for each other input j.  Input i gets no GC operator when another input
-     * has no bound, or when the other inputs have no monotone key field in common.
+     * has no bound, or when the other inputs have no key field with a waterline in common.
      * @param integrators  The delayed integrals of the inputs, from the expansion of {@code join}. */
     void retainStarJoinInputs(DBSPStarJoinBaseOperator join, List<DBSPDelayedIntegralOperator> integrators) {
         int size = join.inputs.size();
-        // The monotone type of each input that has a bound; null for an input without a bound
-        List<IMaybeMonotoneType> projections = new ArrayList<>(size);
+        // The type, with waterline information, of each input that has a bound; null for an input without a bound
+        List<IMaybeHasWaterline> projections = new ArrayList<>(size);
         for (int i = 0; i < size; i++) {
-            MonotoneExpression monotone = this.expansionMonotoneValues.get(integrators.get(i).input());
+            WaterlineExpression monotone = this.expansionWaterlineInformation.get(integrators.get(i).input());
             boolean bounded = monotone != null && this.bound.get(join.inputs.get(i)) != null;
-            projections.add(bounded ? Monotonicity.getBodyType(monotone) : null);
+            projections.add(bounded ? WaterlineAnalysis.getBodyType(monotone) : null);
         }
         for (int i = 0; i < size; i++) {
             List<Integer> others = new ArrayList<>();
@@ -1136,15 +1147,15 @@ public class InsertLimiters extends CircuitCloneVisitor {
                     others.add(j);
             if (Linq.any(others, j -> projections.get(j) == null))
                 continue;
-            // The key fields that are monotone in each other input
-            PartiallyMonotoneTuple commonKey = null;
+            // The key fields that have a waterline in each other input
+            TupleMaybeHasWaterline commonKey = null;
             for (int j : others) {
-                IMaybeMonotoneType other = projections.get(j);
-                commonKey = Monotonicity.commonKey(commonKey == null ? other : commonKey, other);
+                IMaybeHasWaterline other = projections.get(j);
+                commonKey = WaterlineAnalysis.commonKey(commonKey == null ? other : commonKey, other);
             }
-            if (commonKey == null || !commonKey.getFieldType(0).mayBeMonotone())
+            if (commonKey == null || !commonKey.getFieldType(0).mayHaveWaterline())
                 continue;
-            PartiallyMonotoneTuple target = commonKey;
+            TupleMaybeHasWaterline target = commonKey;
             List<OutputPort> keyBounds = Linq.map(others,
                     j -> this.project(this.bound.get(join.inputs.get(j)), projections.get(j), target));
             OutputPort bound = keyBounds.get(0);
@@ -1176,9 +1187,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
         for (var star: expansion.joins) {
             for (var op : star.joins)
                 this.processJoin(op);
-            MonotoneExpression monotoneValue = this.expansionMonotoneValues.get(star.result);
-            if (monotoneValue == null || !monotoneValue.mayBeMonotone()) {
-                this.nonMonotone(star.result);
+            WaterlineExpression monotoneValue = this.expansionWaterlineInformation.get(star.result);
+            if (monotoneValue == null || !monotoneValue.mayHaveWaterline()) {
+                this.noWaterline(star.result);
             } else {
                 this.addBounds(null, star.result, 0);
             }
@@ -1194,7 +1205,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
     public void postorder(DBSPStarJoinOperator join) {
         if (!this.processStarJoin(join)) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
         }
     }
 
@@ -1202,7 +1213,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
     public void postorder(DBSPStarJoinIndexOperator join) {
         if (!this.processStarJoin(join)) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
         }
     }
 
@@ -1212,7 +1223,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         List<OutputPort> limiters = Linq.map(join.inputs, this.bound::get);
         if (expanded == null || Linq.all(limiters, Objects::isNull)) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
@@ -1227,9 +1238,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
         for (var star: expansion.joins) {
             for (var op : star.joins)
                 this.processJoin(op);
-            MonotoneExpression monotoneValue = this.expansionMonotoneValues.get(star.result);
-            if (monotoneValue == null || !monotoneValue.mayBeMonotone()) {
-                this.nonMonotone(star.result);
+            WaterlineExpression monotoneValue = this.expansionWaterlineInformation.get(star.result);
+            if (monotoneValue == null || !monotoneValue.mayHaveWaterline()) {
+                this.noWaterline(star.result);
             } else {
                 this.addBounds(null, star.result, 0);
             }
@@ -1247,7 +1258,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OperatorDeltaExpansion expanded = this.expandedInto.get(join);
         if (expanded == null) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
@@ -1255,7 +1266,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPSimpleOperator result = this.gcJoin(join, expansion);
         if (result == null) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
@@ -1273,24 +1284,24 @@ public class InsertLimiters extends CircuitCloneVisitor {
     private void processIntegral(@Nullable DBSPDelayedIntegralOperator replacement) {
         if (replacement == null)
             return;
-        if (replacement.hasAnnotation(a -> a.is(AlwaysMonotone.class))) {
+        if (replacement.hasAnnotation(a -> a.is(AlwaysHasWaterline.class))) {
             OutputPort limiter = this.bound.get(replacement.input());
             if (limiter != null) {
                 this.markBound(replacement.outputPort(), limiter);
             } else {
-                this.nonMonotone(replacement);
+                this.noWaterline(replacement);
             }
         }
     }
 
-    OutputPort extractTimestamp(PartiallyMonotoneTuple sourceType, int tsIndex, OutputPort source) {
+    OutputPort extractTimestamp(TupleMaybeHasWaterline sourceType, int tsIndex, OutputPort source) {
         // First index to apply to the limiter
-        int outerIndex = sourceType.getFieldType(0).mayBeMonotone() ? 1 : 0;
-        PartiallyMonotoneTuple sourceTypeValue = sourceType.getFieldType(1).to(PartiallyMonotoneTuple.class);
+        int outerIndex = sourceType.getFieldType(0).mayHaveWaterline() ? 1 : 0;
+        TupleMaybeHasWaterline sourceTypeValue = sourceType.getFieldType(1).to(TupleMaybeHasWaterline.class);
         // Second index to apply to the limiter
         int innerIndex = 0;
         for (int i = 0; i < tsIndex; i++) {
-            if (sourceTypeValue.getFieldType(i).mayBeMonotone())
+            if (sourceTypeValue.getFieldType(i).mayHaveWaterline())
                 innerIndex++;
         }
 
@@ -1308,7 +1319,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OperatorDeltaExpansion expansion = this.expandedInto.get(join);
         if (expansion == null) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
         ReplacementDeltaExpansion repl = expansion.to(ReplacementDeltaExpansion.class);
@@ -1316,7 +1327,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         // The retention below needs a left row to match the latest right row preceding its timestamp
         if (!join.isLeftAfterRight()) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
         this.processJoin(expanded);
@@ -1327,43 +1338,43 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OutputPort rightTS = this.asofTimestampBound(join.right(), expanded.right(), join.rightTimestampIndex);
         if (rightTS == null) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
         DBSPTypeTuple keyType = join.getKeyType().to(DBSPTypeTuple.class);
-        PartiallyMonotoneTuple keyPart = PartiallyMonotoneTuple.noMonotoneFields(keyType);
+        TupleMaybeHasWaterline keyPart = TupleMaybeHasWaterline.noWaterlineFields(keyType);
 
         DBSPTypeTupleBase leftValueType = join.getLeftInputValueType().to(DBSPTypeTupleBase.class);
-        List<IMaybeMonotoneType> leftValueFields = new ArrayList<>();
+        List<IMaybeHasWaterline> leftValueFields = new ArrayList<>();
         for (int i = 0; i < leftValueType.size(); i++) {
             DBSPType field = leftValueType.getFieldType(i);
-            IMaybeMonotoneType mono;
+            IMaybeHasWaterline mono;
             if (i == join.leftTimestampIndex) {
-                mono = new MonotoneType(field);
+                mono = new HasWaterline(field);
             } else {
-                mono = NonMonotoneType.nonMonotone(field);
+                mono = NoWaterline.noWaterline(field);
             }
             leftValueFields.add(mono);
         }
-        PartiallyMonotoneTuple leftValuePart = new PartiallyMonotoneTuple(leftValueFields, false, false);
-        PartiallyMonotoneTuple leftDataProjection = new PartiallyMonotoneTuple(
+        TupleMaybeHasWaterline leftValuePart = new TupleMaybeHasWaterline(leftValueFields, false, false);
+        TupleMaybeHasWaterline leftDataProjection = new TupleMaybeHasWaterline(
                 Linq.list(keyPart, leftValuePart), true, false);
 
         DBSPTypeTupleBase rightValueType = join.getRightInputValueType().to(DBSPTypeTupleBase.class);
-        List<IMaybeMonotoneType> rightValueFields = new ArrayList<>();
+        List<IMaybeHasWaterline> rightValueFields = new ArrayList<>();
         for (int i = 0; i < rightValueType.size(); i++) {
             DBSPType field = rightValueType.getFieldType(i);
-            IMaybeMonotoneType mono;
+            IMaybeHasWaterline mono;
             if (i == join.rightTimestampIndex) {
-                mono = new MonotoneType(field);
+                mono = new HasWaterline(field);
             } else {
-                mono = NonMonotoneType.nonMonotone(field);
+                mono = NoWaterline.noWaterline(field);
             }
             rightValueFields.add(mono);
         }
-        PartiallyMonotoneTuple rightValuePart = new PartiallyMonotoneTuple(rightValueFields, false, false);
-        PartiallyMonotoneTuple rightDataProjection = new PartiallyMonotoneTuple(
+        TupleMaybeHasWaterline rightValuePart = new TupleMaybeHasWaterline(rightValueFields, false, false);
+        TupleMaybeHasWaterline rightDataProjection = new TupleMaybeHasWaterline(
                 Linq.list(keyPart, rightValuePart), true, false);
 
         if (INSERT_RETAIN_VALUES) {
@@ -1403,16 +1414,16 @@ public class InsertLimiters extends CircuitCloneVisitor {
     @Nullable
     OutputPort asofTimestampBound(OutputPort input, OutputPort expandedInput, int timestampIndex) {
         OutputPort limiter = this.bound.get(input);
-        MonotoneExpression monotone = this.expansionMonotoneValues.get(expandedInput);
+        WaterlineExpression monotone = this.expansionWaterlineInformation.get(expandedInput);
         if (limiter == null || monotone == null)
             return null;
-        PartiallyMonotoneTuple mono = Monotonicity.getBodyType(monotone).to(PartiallyMonotoneTuple.class);
+        TupleMaybeHasWaterline mono = WaterlineAnalysis.getBodyType(monotone).to(TupleMaybeHasWaterline.class);
         // The value part of the key-value tuple
-        IMaybeMonotoneType value = mono.getFieldType(1);
-        if (!value.mayBeMonotone())
+        IMaybeHasWaterline value = mono.getFieldType(1);
+        if (!value.mayHaveWaterline())
             return null;
-        IMaybeMonotoneType timestamp = value.to(PartiallyMonotoneTuple.class).getFieldType(timestampIndex);
-        if (!timestamp.mayBeMonotone())
+        IMaybeHasWaterline timestamp = value.to(TupleMaybeHasWaterline.class).getFieldType(timestampIndex);
+        if (!timestamp.mayHaveWaterline())
             return null;
         return this.extractTimestamp(mono, timestampIndex, limiter);
     }
@@ -1421,41 +1432,41 @@ public class InsertLimiters extends CircuitCloneVisitor {
      * @param projection Projection over the (key, value) pair selecting the compared fields.
      * @param extract    Closure extracting the compared fields' bounds from the
      *                   opposite delta path's limiter. */
-    record JoinInputRetention(PartiallyMonotoneTuple projection, DBSPClosureExpression extract) {}
+    record JoinInputRetention(TupleMaybeHasWaterline projection, DBSPClosureExpression extract) {}
 
     /** Compute the value retention for one input trace of a join.
      *
      * @param parameterNumber Parameter of the join function that is GCed: 1 = left, 2 = right.
-     * @param oppositePathTuple Monotone type of the opposite delta path's output.
+     * @param oppositePathTuple Type of the opposite delta path's output, with waterline information.
      * @param iomap       Maps join output fields to (parameter#, field#) pairs.
      * @param valueType   Value type of the input whose trace is GCed.
-     * @param keyPart     Monotone type for the join key: no monotone fields.
+     * @param keyPart     Type for the join key: no field has a waterline.
      * @return null when there is no GC. */
     @Nullable
     JoinInputRetention joinInputRetention(
-            int parameterNumber, PartiallyMonotoneTuple oppositePathTuple,
-            Projection.IOMap iomap, DBSPTypeTuple valueType, PartiallyMonotoneTuple keyPart) {
+            int parameterNumber, TupleMaybeHasWaterline oppositePathTuple,
+            Projection.IOMap iomap, DBSPTypeTuple valueType, TupleMaybeHasWaterline keyPart) {
         final DBSPVariablePath var = Objects.requireNonNull(oppositePathTuple.getProjectedType()).ref().var();
-        List<IMaybeMonotoneType> value = new ArrayList<>();
+        List<IMaybeHasWaterline> value = new ArrayList<>();
         List<DBSPExpression> monotoneFields = new ArrayList<>();
         for (int field = 0; field < valueType.size(); field++) {
             int outputField = iomap.firstOutputField(parameterNumber, field);
-            final IMaybeMonotoneType compareField;
+            final IMaybeHasWaterline compareField;
             if (outputField < 0) {
                 // Field not used in the join output
-                compareField = new NonMonotoneType(valueType.getFieldType(field));
+                compareField = new NoWaterline(valueType.getFieldType(field));
             } else {
                 compareField = oppositePathTuple.getFieldType(outputField);
             }
             // The value part must have one entry per field of the value type
             value.add(compareField);
-            if (compareField.mayBeMonotone())
+            if (compareField.mayHaveWaterline())
                 monotoneFields.add(var.deref().field(oppositePathTuple.compressedIndex(outputField)));
         }
         if (monotoneFields.isEmpty())
             return null;
-        PartiallyMonotoneTuple valuePart = new PartiallyMonotoneTuple(value, false, false);
-        PartiallyMonotoneTuple projection = new PartiallyMonotoneTuple(
+        TupleMaybeHasWaterline valuePart = new TupleMaybeHasWaterline(value, false, false);
+        TupleMaybeHasWaterline projection = new TupleMaybeHasWaterline(
                 Linq.list(keyPart, valuePart), true, false);
         DBSPExpression func = new DBSPTupleExpression(monotoneFields, false);
         return new JoinInputRetention(projection, func.closure(var));
@@ -1466,7 +1477,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         OperatorDeltaExpansion expanded = this.expandedInto.get(join);
         if (expanded == null) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
         JoinFilterMapExpansion expansion = expanded.to(JoinFilterMapExpansion.class);
@@ -1474,7 +1485,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         final DBSPSimpleOperator result = this.gcJoin(join, expansion);
         if (result == null) {
             super.postorder(join);
-            this.nonMonotone(join);
+            this.noWaterline(join);
             return;
         }
 
@@ -1490,7 +1501,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         if (limiter != null)
             this.markBound(join.outputPort(), limiter);
 
-        // If any of the filters leftFilter or rightFilter has monotone outputs,
+        // If any of the filters leftFilter or rightFilter has outputs with waterlines,
         // we can use these to GC the other input of the join using
         // DBSPIntegrateTraceRetainValuesOperator.
 
@@ -1511,7 +1522,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPTypeTuple rightValueType = join.right().getOutputIndexedZSetType().getElementTypeTuple();
 
         DBSPTypeTuple keyType = join.getKeyType().to(DBSPTypeTuple.class);
-        PartiallyMonotoneTuple keyPart = PartiallyMonotoneTuple.noMonotoneFields(keyType);
+        TupleMaybeHasWaterline keyPart = TupleMaybeHasWaterline.noWaterlineFields(keyType);
 
         OutputPort leftDeltaLimiter = this.bound.get(expansion.leftFilter.outputPort());
         OutputPort rightDeltaLimiter = this.bound.get(expansion.rightFilter.outputPort());
@@ -1519,12 +1530,12 @@ public class InsertLimiters extends CircuitCloneVisitor {
         // GC the left input trace using the right delta path's bound.
         boolean retainedLeftInput = false;
         if (rightDeltaLimiter != null) {
-            final MonotoneExpression rightPathMonotone = this.expansionMonotoneValues.get(expansion.rightFilter);
-            final IMaybeMonotoneType rightPathProjection =
-                Monotonicity.getBodyType(Objects.requireNonNull(rightPathMonotone));
-            if (rightPathProjection.mayBeMonotone()) {
-                final PartiallyMonotoneTuple rightPathTuple = rightPathProjection
-                    .to(PartiallyMonotoneTuple.class);
+            final WaterlineExpression rightPathMonotone = this.expansionWaterlineInformation.get(expansion.rightFilter);
+            final IMaybeHasWaterline rightPathProjection =
+                WaterlineAnalysis.getBodyType(Objects.requireNonNull(rightPathMonotone));
+            if (rightPathProjection.mayHaveWaterline()) {
+                final TupleMaybeHasWaterline rightPathTuple = rightPathProjection
+                    .to(TupleMaybeHasWaterline.class);
                 Utilities.enforce(rightPathTuple.size() == iomap.size());
                 JoinInputRetention retention = this.joinInputRetention(
                         1, rightPathTuple, iomap, leftValueType, keyPart);
@@ -1542,10 +1553,10 @@ public class InsertLimiters extends CircuitCloneVisitor {
 
         // GC the right input trace using the left delta path's bound.
         if (leftDeltaLimiter != null) {
-            final MonotoneExpression leftPathMonotone = this.expansionMonotoneValues.get(expansion.leftFilter);
-            final IMaybeMonotoneType leftPathProjection = Monotonicity.getBodyType(Objects.requireNonNull(leftPathMonotone));
-            if (leftPathProjection.mayBeMonotone()) {
-                final PartiallyMonotoneTuple leftPathTuple = leftPathProjection.to(PartiallyMonotoneTuple.class);
+            final WaterlineExpression leftPathMonotone = this.expansionWaterlineInformation.get(expansion.leftFilter);
+            final IMaybeHasWaterline leftPathProjection = WaterlineAnalysis.getBodyType(Objects.requireNonNull(leftPathMonotone));
+            if (leftPathProjection.mayHaveWaterline()) {
+                final TupleMaybeHasWaterline leftPathTuple = leftPathProjection.to(TupleMaybeHasWaterline.class);
                 Utilities.enforce(leftPathTuple.size() == iomap.size());
                 JoinInputRetention retention = this.joinInputRetention(
                         2, leftPathTuple, iomap, rightValueType, keyPart);
@@ -1568,40 +1579,40 @@ public class InsertLimiters extends CircuitCloneVisitor {
     }
 
     /** Given two expressions with the same type, compute the MAX expression pointwise,
-     * only on their monotone fields.
+     * only on their fields that have a waterline.
      * @param left             Left expression.
      * @param right            Right expression.
-     * @param leftProjection   Describes monotone fields of left expression.
-     * @param rightProjection  Describes monotone fields of right expression. */
+     * @param leftProjection   Describes the fields of left expression that have a waterline.
+     * @param rightProjection  Describes the fields of right expression that have a waterline. */
     DBSPExpression max(DBSPExpression left,
                        DBSPExpression right,
-                       IMaybeMonotoneType leftProjection,
-                       IMaybeMonotoneType rightProjection) {
-        if (leftProjection.is(ScalarMonotoneType.class)) {
-            if (leftProjection.is(NonMonotoneType.class)) {
+                       IMaybeHasWaterline leftProjection,
+                       IMaybeHasWaterline rightProjection) {
+        if (leftProjection.is(ScalarMaybeHasWaterline.class)) {
+            if (leftProjection.is(NoWaterline.class)) {
                 return right;
-            } else if (rightProjection.is(NonMonotoneType.class)) {
+            } else if (rightProjection.is(NoWaterline.class)) {
                 return left;
             } else {
                 return ExpressionCompiler.makeBinaryExpression(left.getNode(),
                         left.getType(), DBSPOpcode.AGG_MAX, left, right);
             }
-        } else if (leftProjection.is(PartiallyMonotoneTuple.class)) {
-            PartiallyMonotoneTuple l = leftProjection.to(PartiallyMonotoneTuple.class);
-            PartiallyMonotoneTuple r = rightProjection.to(PartiallyMonotoneTuple.class);
+        } else if (leftProjection.is(TupleMaybeHasWaterline.class)) {
+            TupleMaybeHasWaterline l = leftProjection.to(TupleMaybeHasWaterline.class);
+            TupleMaybeHasWaterline r = rightProjection.to(TupleMaybeHasWaterline.class);
             Utilities.enforce(r.size() == l.size());
             List<DBSPExpression> fields = new ArrayList<>();
             int leftIndex = 0;
             int rightIndex = 0;
             for (int i = 0; i < l.size(); i++) {
-                IMaybeMonotoneType li = l.getFieldType(i);
-                IMaybeMonotoneType ri = r.getFieldType(i);
+                IMaybeHasWaterline li = l.getFieldType(i);
+                IMaybeHasWaterline ri = r.getFieldType(i);
                 DBSPExpression le = null;
                 DBSPExpression re = null;
-                if (li.mayBeMonotone()) {
+                if (li.mayHaveWaterline()) {
                     le = left.field(leftIndex++);
                 }
-                if (ri.mayBeMonotone()) {
+                if (ri.mayHaveWaterline()) {
                     re = right.field(rightIndex++);
                 }
                 if (le == null && re == null)
@@ -1629,31 +1640,31 @@ public class InsertLimiters extends CircuitCloneVisitor {
     void processJoin(@Nullable DBSPJoinBaseOperator expanded) {
         if (expanded == null)
             return;
-        MonotoneExpression monotoneValue = this.expansionMonotoneValues.get(expanded);
-        if (monotoneValue == null || !monotoneValue.mayBeMonotone()) {
-            this.nonMonotone(expanded);
+        WaterlineExpression monotoneValue = this.expansionWaterlineInformation.get(expanded);
+        if (monotoneValue == null || !monotoneValue.mayHaveWaterline()) {
+            this.noWaterline(expanded);
             return;
         }
         OutputPort leftLimiter = this.bound.get(expanded.left());
         OutputPort rightLimiter = this.bound.get(expanded.right());
         if (leftLimiter == null && rightLimiter == null) {
-            this.nonMonotone(expanded);
+            this.noWaterline(expanded);
             return;
         }
 
-        PartiallyMonotoneTuple out = Monotonicity.getBodyType(monotoneValue).to(PartiallyMonotoneTuple.class);
+        TupleMaybeHasWaterline out = WaterlineAnalysis.getBodyType(monotoneValue).to(TupleMaybeHasWaterline.class);
         DBSPType outputType = out.getProjectedType();
         Utilities.enforce(outputType != null);
         OutputPort merger;
-        PartiallyMonotoneTuple leftMono = null;
-        MonotoneExpression lm = this.expansionMonotoneValues.get(expanded.left());
+        TupleMaybeHasWaterline leftMono = null;
+        WaterlineExpression lm = this.expansionWaterlineInformation.get(expanded.left());
         if (lm != null) {
-            leftMono = Monotonicity.getBodyType(lm).to(PartiallyMonotoneTuple.class);
+            leftMono = WaterlineAnalysis.getBodyType(lm).to(TupleMaybeHasWaterline.class);
         }
-        PartiallyMonotoneTuple rightMono = null;
-        MonotoneExpression rm = this.expansionMonotoneValues.get(expanded.right());
+        TupleMaybeHasWaterline rightMono = null;
+        WaterlineExpression rm = this.expansionWaterlineInformation.get(expanded.right());
         if (rm != null) {
-            rightMono = Monotonicity.getBodyType(rm).to(PartiallyMonotoneTuple.class);
+            rightMono = WaterlineAnalysis.getBodyType(rm).to(TupleMaybeHasWaterline.class);
         }
 
         if (leftLimiter != null && rightLimiter != null) {
@@ -1666,9 +1677,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
             int leftIndex = 0;
             int rightIndex = 0;
 
-            if (leftMono.getFieldType(0).mayBeMonotone()) {
+            if (leftMono.getFieldType(0).mayHaveWaterline()) {
                 leftIndex++;
-                if (rightMono.getFieldType(0).mayBeMonotone()) {
+                if (rightMono.getFieldType(0).mayHaveWaterline()) {
                     rightIndex++;
                     fields[0] = max(
                             l.deref().field(0),
@@ -1679,7 +1690,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
                     fields[0] = l.deref().field(0).applyCloneIfNeeded();
                 }
             } else {
-                if (rightMono.getFieldType(0).mayBeMonotone()) {
+                if (rightMono.getFieldType(0).mayHaveWaterline()) {
                     rightIndex++;
                     fields[0] = r.deref().field(0).applyCloneIfNeeded();
                 } else {
@@ -1687,11 +1698,11 @@ public class InsertLimiters extends CircuitCloneVisitor {
                 }
             }
 
-            if (leftMono.getFieldType(1).mayBeMonotone())
+            if (leftMono.getFieldType(1).mayHaveWaterline())
                 fields[1] = l.deref().field(leftIndex).applyCloneIfNeeded();
             else
                 fields[1] = new DBSPTupleExpression();
-            if (rightMono.getFieldType(1).mayBeMonotone())
+            if (rightMono.getFieldType(1).mayHaveWaterline())
                 fields[2] = r.deref().field(rightIndex).applyCloneIfNeeded();
             else
                 fields[2] = new DBSPTupleExpression();
@@ -1706,11 +1717,11 @@ public class InsertLimiters extends CircuitCloneVisitor {
             DBSPVariablePath var = new DBSPVariablePath(this.getLimiterDataOutputType(leftLimiter).ref());
             DBSPExpression k = new DBSPTupleExpression();
             int currentField = 0;
-            if (leftMono.getFieldType(0).mayBeMonotone()) {
+            if (leftMono.getFieldType(0).mayHaveWaterline()) {
                 k = var.deref().field(currentField++).applyCloneIfNeeded();
             }
             DBSPExpression l = new DBSPTupleExpression();
-            if (leftMono.getFieldType(1).mayBeMonotone())
+            if (leftMono.getFieldType(1).mayHaveWaterline())
                 l = var.deref().field(currentField).applyCloneIfNeeded();
             DBSPClosureExpression closure =
                     new DBSPRawTupleExpression(
@@ -1726,10 +1737,10 @@ public class InsertLimiters extends CircuitCloneVisitor {
             DBSPExpression k = new DBSPTupleExpression();
             DBSPExpression r = new DBSPTupleExpression();
             int currentField = 0;
-            if (rightMono.getFieldType(0).mayBeMonotone()) {
+            if (rightMono.getFieldType(0).mayHaveWaterline()) {
                 k = var.deref().field(currentField++).applyCloneIfNeeded();
             }
-            if (rightMono.getFieldType(1).mayBeMonotone())
+            if (rightMono.getFieldType(1).mayHaveWaterline())
                 r = var.deref().field(currentField).applyCloneIfNeeded();
             DBSPClosureExpression closure =
                     new DBSPRawTupleExpression(
@@ -1771,9 +1782,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
     }
 
     /** The primary key columns of a table that have a LATENESS.
-     * @param keyProjection   The key columns; monotone if the column has a LATENESS.
+     * @param keyProjection   The key columns; a column has a waterline if it has a LATENESS.
      * @param waterlineFields For each key column with a LATENESS, its field in the waterline. */
-    record KeyLateness(PartiallyMonotoneTuple keyProjection, List<Integer> waterlineFields) {
+    record KeyLateness(TupleMaybeHasWaterline keyProjection, List<Integer> waterlineFields) {
         /** The fields of the waterline 'w' that belong to key columns. */
         DBSPTupleExpression keyWaterline(DBSPVariablePath w) {
             return new DBSPTupleExpression(
@@ -1782,23 +1793,23 @@ public class InsertLimiters extends CircuitCloneVisitor {
     }
 
     static KeyLateness keyLateness(DBSPSourceMultisetOperator input) {
-        List<IMaybeMonotoneType> keyFields = new ArrayList<>();
+        List<IMaybeHasWaterline> keyFields = new ArrayList<>();
         List<Integer> waterlineFields = new ArrayList<>();
         int latenessIndex = 0;
         for (IColumnMetadata column: input.to(IHasColumnsMetadata.class).getColumnsMetadata()) {
             boolean hasLateness = column.getLateness() != null;
             if (column.isPrimaryKey()) {
                 if (hasLateness) {
-                    keyFields.add(new MonotoneType(column.getType()));
+                    keyFields.add(new HasWaterline(column.getType()));
                     waterlineFields.add(latenessIndex);
                 } else {
-                    keyFields.add(NonMonotoneType.nonMonotone(column.getType()));
+                    keyFields.add(NoWaterline.noWaterline(column.getType()));
                 }
             }
             if (hasLateness)
                 latenessIndex++;
         }
-        return new KeyLateness(new PartiallyMonotoneTuple(keyFields, false, false), waterlineFields);
+        return new KeyLateness(new TupleMaybeHasWaterline(keyFields, false, false), waterlineFields);
     }
 
     /** The closure (waterline, key) -> bool of an input with a primary key;
@@ -1844,9 +1855,9 @@ public class InsertLimiters extends CircuitCloneVisitor {
      * {@link DBSPInputMapWithWaterlineOperator}*/
     DBSPOperator processLateness(
             ProgramIdentifier viewOrTable, DBSPSimpleOperator operator, DBSPSimpleOperator expansion) {
-        MonotoneExpression me = this.expansionMonotoneValues.get(expansion);
+        WaterlineExpression me = this.expansionWaterlineInformation.get(expansion);
         if (me == null) {
-            this.nonMonotone(expansion);
+            this.noWaterline(expansion);
             return operator;
         }
         DBSPSourceMultisetOperator multisetInput = operator.as(DBSPSourceMultisetOperator.class);
@@ -1866,7 +1877,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         }
 
         // The columns with a LATENESS declaration, as a projection of the row
-        List<IMaybeMonotoneType> declaredFields = new ArrayList<>();
+        List<IMaybeHasWaterline> declaredFields = new ArrayList<>();
         List<DBSPExpression> timestamps = new ArrayList<>();
         int index = 0;
         DBSPTypeTupleBase rowType = operator.getOutputZSetType().elementType.to(DBSPTypeTupleBase.class);
@@ -1877,15 +1888,15 @@ public class InsertLimiters extends CircuitCloneVisitor {
             if (lateness != null) {
                 DBSPExpression field = waterlineValue(operator.getNode(), t.deref().field(index));
                 timestamps.add(subtractLateness(operator.getNode(), field, lateness));
-                declaredFields.add(new MonotoneType(columnType));
+                declaredFields.add(new HasWaterline(columnType));
             } else {
-                declaredFields.add(NonMonotoneType.nonMonotone(columnType));
+                declaredFields.add(NoWaterline.noWaterline(columnType));
             }
             index++;
         }
 
         if (timestamps.isEmpty()) {
-            this.nonMonotone(expansion);
+            this.noWaterline(expansion);
             return operator;
         }
 
@@ -1897,7 +1908,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPTupleExpression timestamp = new DBSPTupleExpression(timestamps, false);
         DBSPExpression minValue = timestamp.getType().minimumValue();
         DBSPClosureExpression max = timestampMax(operator.getRelNode(), minValue.getType().to(DBSPTypeTupleBase.class));
-        PartiallyMonotoneTuple declared = new PartiallyMonotoneTuple(declaredFields, false, false);
+        TupleMaybeHasWaterline declared = new TupleMaybeHasWaterline(declaredFields, false, false);
         LatenessFilter lateness = this.latenessFilter(viewOrTable, rowType, declared, minValue.getType());
 
         DBSPOperator result;
@@ -1965,7 +1976,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         this.addOperator(extend);
         OutputPort merged = extend.outputPort();
         if (operator.is(DBSPViewOperator.class))
-            merged = this.mergeViewWaterline(expansion, declared, Monotonicity.getBodyType(me), merged);
+            merged = this.mergeViewWaterline(expansion, declared, WaterlineAnalysis.getBodyType(me), merged);
         this.markBound(operator.outputPort(), merged);
         this.markBound(expansion.outputPort(), merged);
 
@@ -1988,8 +1999,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
             //   would depend on when compaction runs.
             KeyLateness keyLateness = keyLateness(multisetInput);
             if (!keyLateness.waterlineFields().isEmpty()) {
-                IMaybeMonotoneType projection = new PartiallyMonotoneTuple(
-                        List.of(keyLateness.keyProjection(), NonMonotoneType.nonMonotone(indexedOutputType.elementType)),
+                IMaybeHasWaterline projection = new TupleMaybeHasWaterline(
+                        List.of(keyLateness.keyProjection(), NoWaterline.noWaterline(indexedOutputType.elementType)),
                         true, false);
                 // Project the waterline to the components that correspond to key columns
                 DBSPVariablePath w = timestamp.getType().ref().var();
@@ -2037,16 +2048,16 @@ public class InsertLimiters extends CircuitCloneVisitor {
      * bound on the columns it covers.
      * @param expansion      Operator the view expands to.
      * @param declared       Projection to the columns with a LATENESS declaration.
-     * @param combinedType   Monotone type of the view's output, from {@link Monotonicity}.
+     * @param combinedType   Type of the view's output with waterline information, from {@link WaterlineAnalysis}.
      * @param declaredBound  Bound computed from the LATENESS declarations.
-     * @return declaredBound when the view's input has no monotone column, else the merged bound. */
-    OutputPort mergeViewWaterline(DBSPSimpleOperator expansion, PartiallyMonotoneTuple declared,
-                                  IMaybeMonotoneType combinedType, OutputPort declaredBound) {
+     * @return declaredBound when the view's input has no column with a waterline, else the merged bound. */
+    OutputPort mergeViewWaterline(DBSPSimpleOperator expansion, TupleMaybeHasWaterline declared,
+                                  IMaybeHasWaterline combinedType, OutputPort declaredBound) {
         OutputPort input = expansion.inputs.get(0);
-        MonotoneExpression inputMonotone = this.expansionMonotoneValues.get(input);
+        WaterlineExpression inputMonotone = this.expansionWaterlineInformation.get(input);
         if (inputMonotone == null)
             return declaredBound;
-        IMaybeMonotoneType inherited = Monotonicity.getBodyType(inputMonotone);
+        IMaybeHasWaterline inherited = WaterlineAnalysis.getBodyType(inputMonotone);
         OutputPort inheritedBound = this.boundOf(expansion, input);
 
         DBSPVariablePath inh = this.getLimiterDataOutputType(inheritedBound).ref().var();
@@ -2063,7 +2074,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
     record LatenessFilter(DBSPClosureExpression function, DBSPClosureExpression error) {}
 
     LatenessFilter latenessFilter(ProgramIdentifier tableOrViewName, DBSPType rowType,
-                                  IMaybeMonotoneType monotoneType, DBSPType controlType) {
+                                  IMaybeHasWaterline monotoneType, DBSPType controlType) {
         DBSPType leftSliceType = Objects.requireNonNull(monotoneType.getProjectedType());
         Utilities.enforce(leftSliceType.sameType(controlType),
                 () -> "Projection type does not match control type " + leftSliceType + "/" + controlType);
@@ -2106,7 +2117,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
             if (bound != null)
                 this.markBound(operator.outputPort(), bound);
         } else {
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         }
         super.postorder(operator);
     }
@@ -2120,7 +2131,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
             if (bound != null)
                 this.markBound(operator.outputPort(), bound);
         } else {
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         }
         super.postorder(operator);
     }
@@ -2134,14 +2145,14 @@ public class InsertLimiters extends CircuitCloneVisitor {
             if (bound != null)
                 this.markBound(operator.outputPort(), bound);
         } else {
-            this.nonMonotone(operator);
+            this.noWaterline(operator);
         }
         super.postorder(operator);
     }
 
     /** Compute an expression which projects a source expression into a subset of
      * its fields.  For example, the source may be v: (i32), while the sourceProjection
-     * is (NonMonotone(i64), Monotone(i32)).  The destination may be (Monotone(i32)).
+     * is (NoWaterline(i64), HasWaterline(i32)).  The destination may be (HasWaterline(i32)).
      * In this case the result will be just (v.0).
      * @param source                  Expression to project.
      * @param sourceProjection        Describes the type of source.
@@ -2151,32 +2162,32 @@ public class InsertLimiters extends CircuitCloneVisitor {
      *                                a subset of the fields in the sourceProjection.
      */
     DBSPExpression project(DBSPExpression source,
-                           IMaybeMonotoneType sourceProjection,
-                           IMaybeMonotoneType destinationProjection) {
-        if (destinationProjection.is(ScalarMonotoneType.class)) {
-            Utilities.enforce(sourceProjection.is(ScalarMonotoneType.class));
-            Utilities.enforce(sourceProjection.mayBeMonotone() || !destinationProjection.mayBeMonotone());
+                           IMaybeHasWaterline sourceProjection,
+                           IMaybeHasWaterline destinationProjection) {
+        if (destinationProjection.is(ScalarMaybeHasWaterline.class)) {
+            Utilities.enforce(sourceProjection.is(ScalarMaybeHasWaterline.class));
+            Utilities.enforce(sourceProjection.mayHaveWaterline() || !destinationProjection.mayHaveWaterline());
             return source;
-        } else if (destinationProjection.is(PartiallyMonotoneTuple.class)) {
-            Utilities.enforce(sourceProjection.is(PartiallyMonotoneTuple.class));
-            PartiallyMonotoneTuple src = sourceProjection.to(PartiallyMonotoneTuple.class);
-            PartiallyMonotoneTuple dest = destinationProjection.to(PartiallyMonotoneTuple.class);
+        } else if (destinationProjection.is(TupleMaybeHasWaterline.class)) {
+            Utilities.enforce(sourceProjection.is(TupleMaybeHasWaterline.class));
+            TupleMaybeHasWaterline src = sourceProjection.to(TupleMaybeHasWaterline.class);
+            TupleMaybeHasWaterline dest = destinationProjection.to(TupleMaybeHasWaterline.class);
             Utilities.enforce(src.size() == dest.size());
             List<DBSPExpression> fields = new ArrayList<>();
             int currentIndex = 0;
             for (int i = 0; i < dest.size(); i++) {
-                IMaybeMonotoneType destField = dest.getFieldType(i);
-                if (destField.mayBeMonotone() && !src.getFieldType(i).mayBeMonotone() && isEmptyTuple(destField)) {
+                IMaybeHasWaterline destField = dest.getFieldType(i);
+                if (destField.mayHaveWaterline() && !src.getFieldType(i).mayHaveWaterline() && isEmptyTuple(destField)) {
                     // The bound of an empty tuple is the empty tuple
                     fields.add(destField.getType().to(DBSPTypeTupleBase.class).makeTuple());
-                } else if (destField.mayBeMonotone()) {
+                } else if (destField.mayHaveWaterline()) {
                     final int field = i;
-                    Utilities.enforce(src.getFieldType(i).mayBeMonotone(),
-                            () -> "Destination field " + field + " is monotone but source field is not: " +
+                    Utilities.enforce(src.getFieldType(i).mayHaveWaterline(),
+                            () -> "Destination field " + field + " has a waterline but the source field has none: " +
                                     sourceProjection + " -> " + destinationProjection);
                     fields.add(this.project(source.field(currentIndex), src.getFieldType(i), destField));
                 }
-                if (src.getFieldType(i).mayBeMonotone()) {
+                if (src.getFieldType(i).mayHaveWaterline()) {
                     currentIndex++;
                 }
             }
@@ -2210,20 +2221,20 @@ public class InsertLimiters extends CircuitCloneVisitor {
      * Create and insert an operator which projects the output of limit.
      *
      * @param limit       The output of this operator is being projected.
-     * @param source      Monotonicity information about the output of limit.
-     * @param destination Monotonicity information for the desired output.
+     * @param source      Waterline information about the output of limit.
+     * @param destination Waterline information for the desired output.
      * @return The operator performing the projection.
      * The operator is inserted in the graph.
      */
-    OutputPort project(OutputPort limit, IMaybeMonotoneType source, IMaybeMonotoneType destination) {
+    OutputPort project(OutputPort limit, IMaybeHasWaterline source, IMaybeHasWaterline destination) {
         DBSPVariablePath var = this.getLimiterDataOutputType(limit).ref().var();
         DBSPExpression proj = this.project(var.deref(), source, destination);
         return this.createApply(limit, proj.closure(var));
     }
 
     /** True if {@code type} describes an empty tuple. */
-    static boolean isEmptyTuple(IMaybeMonotoneType type) {
-        return type.is(PartiallyMonotoneTuple.class) && type.to(PartiallyMonotoneTuple.class).size() == 0;
+    static boolean isEmptyTuple(IMaybeHasWaterline type) {
+        return type.is(TupleMaybeHasWaterline.class) && type.to(TupleMaybeHasWaterline.class).size() == 0;
     }
 
     /** Create an operator computing the pointwise minimum of bounds that have the same type.
@@ -2259,28 +2270,28 @@ public class InsertLimiters extends CircuitCloneVisitor {
     @Nullable
     private OutputPort processSumOrDiff(DBSPSimpleOperator expanded) {
         // Handles sum and subtract operators
-        MonotoneExpression monotoneValue = this.expansionMonotoneValues.get(expanded);
-        if (monotoneValue == null || !monotoneValue.mayBeMonotone()) {
-            this.nonMonotone(expanded);
+        WaterlineExpression monotoneValue = this.expansionWaterlineInformation.get(expanded);
+        if (monotoneValue == null || !monotoneValue.mayHaveWaterline()) {
+            this.noWaterline(expanded);
             return null;
         }
 
         // Create a projection for each input
         // Collect input limits
         List<OutputPort> limiters = new ArrayList<>();
-        List<IMaybeMonotoneType> mono = new ArrayList<>();
+        List<IMaybeHasWaterline> mono = new ArrayList<>();
         for (OutputPort input: expanded.inputs) {
             OutputPort limiter = this.bound.get(input);
             if (limiter == null) {
-                this.nonMonotone(expanded);
+                this.noWaterline(expanded);
                 return null;
             }
             limiters.add(limiter);
-            MonotoneExpression me = this.expansionMonotoneValues.get(input);
-            mono.add(Objects.requireNonNull(Monotonicity.getBodyType(Objects.requireNonNull(me))));
+            WaterlineExpression me = this.expansionWaterlineInformation.get(input);
+            mono.add(Objects.requireNonNull(WaterlineAnalysis.getBodyType(Objects.requireNonNull(me))));
         }
 
-        IMaybeMonotoneType out = Monotonicity.getBodyType(monotoneValue);
+        IMaybeHasWaterline out = WaterlineAnalysis.getBodyType(monotoneValue);
         DBSPType outputType = out.getProjectedType();
         Utilities.enforce(outputType != null);
 
@@ -2297,7 +2308,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
     public void postorder(DBSPViewOperator operator) {
         if (operator.viewName.equals(DBSPCompiler.ERROR_VIEW_NAME)) {
             // Replace the error table input with the sum of the error streams collected so far.
-            // MonotoneAnalyzer sorted operators downstream of the error table last, so only views
+            // WaterlineAnalyzer sorted operators downstream of the error table last, so only views
             // computed from this one come later; a stream added after this point is never summed.
             OutputPort collected;
             if (this.errorStreams.isEmpty()) {
@@ -2364,22 +2375,22 @@ public class InsertLimiters extends CircuitCloneVisitor {
             ReplacementDeltaExpansion expanded = this.getReplacement(operator);
             if (expanded != null) {
                 DBSPSimpleOperator operatorFromExpansion = expanded.replacement;
-                MonotoneExpression monotone = this.expansionMonotoneValues.get(operatorFromExpansion);
-                if (monotone != null && monotone.mayBeMonotone()) {
+                WaterlineExpression monotone = this.expansionWaterlineInformation.get(operatorFromExpansion);
+                if (monotone != null && monotone.mayHaveWaterline()) {
                     OutputPort source = operatorFromExpansion.inputs.get(0);
                     OutputPort boundSource = this.boundOf(operatorFromExpansion, source);
 
-                    MonotoneClosureType monoClosure = monotone.getMonotoneType().to(MonotoneClosureType.class);
-                    IMaybeMonotoneType bodyType = monoClosure.getBodyType();
-                    Utilities.enforce(bodyType.mayBeMonotone());
-                    PartiallyMonotoneTuple tuple = bodyType.to(PartiallyMonotoneTuple.class);
-                    if (!tuple.getFieldType(monotoneFieldIndex).mayBeMonotone())
+                    ClosureMaybeHasWaterline monoClosure = monotone.getWaterlineType().to(ClosureMaybeHasWaterline.class);
+                    IMaybeHasWaterline bodyType = monoClosure.getBodyType();
+                    Utilities.enforce(bodyType.mayHaveWaterline());
+                    TupleMaybeHasWaterline tuple = bodyType.to(TupleMaybeHasWaterline.class);
+                    if (!tuple.getFieldType(monotoneFieldIndex).mayHaveWaterline())
                         this.failNoWaterline(operator, monotoneFieldIndex);
                     int controlFieldIndex = 0;
                     Utilities.enforce(monotoneFieldIndex < tuple.size());
                     for (int i = 0; i < monotoneFieldIndex; i++) {
-                        IMaybeMonotoneType field = tuple.getFieldType(i);
-                        if (field.mayBeMonotone())
+                        IMaybeHasWaterline field = tuple.getFieldType(i);
+                        if (field.mayHaveWaterline())
                             controlFieldIndex++;
                     }
 
@@ -2440,11 +2451,11 @@ public class InsertLimiters extends CircuitCloneVisitor {
                     WindowStreams window = this.window(windowNode, true, false, true,
                             ix.outputPort(), apply.outputPort());
                     // GC for window: the waterline delayed
-                    PartiallyMonotoneTuple projection = new PartiallyMonotoneTuple(
+                    TupleMaybeHasWaterline projection = new TupleMaybeHasWaterline(
                             // We project the key of the index node, which is always the first field.
-                            Linq.list(new MonotoneType(tsType)), false, false);
+                            Linq.list(new HasWaterline(tsType)), false, false);
 
-                    // The boundSource may have more than 1 monotone field, keep only the one we care about.
+                    // The boundSource may have more than 1 field, keep only the one we care about.
                     DBSPTypeTuple monotoneFields = boundSource.outputType().to(DBSPTypeTuple.class);
                     if (monotoneFields.size() > 1) {
                         DBSPVariablePath v = boundSource.outputType().ref().var();

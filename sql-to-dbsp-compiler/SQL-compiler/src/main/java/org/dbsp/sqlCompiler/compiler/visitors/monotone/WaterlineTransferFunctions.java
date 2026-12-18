@@ -66,10 +66,11 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Given a function (ClosureExpression) and the
- * monotonicity information of its parameters, this visitor
- * computes a MonotoneExpression corresponding to the function. */
-public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpression> {
+ * Given a function (ClosureExpression) and the waterline information of its parameters, this
+ * visitor computes a WaterlineExpression for the function: the parts of the result that have a
+ * waterline, and the function that computes the waterline of the result from the waterlines of
+ * the parameters. */
+public class WaterlineTransferFunctions extends TranslateVisitor<WaterlineExpression> {
     /** Description of the type of the argument of the analyzed function */
     public enum ArgumentKind {
         /** The argument represents a value in a ZSet.
@@ -107,12 +108,12 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
         }
     }
 
-    IMaybeMonotoneType[] parameterTypes;
+    IMaybeHasWaterline[] parameterTypes;
     /** Maps each declaration to its current value. */
-    final DeclarationValue<MonotoneExpression> variables;
-    /** Monotone expressions which are guaranteed to have constant values */
+    final DeclarationValue<WaterlineExpression> variables;
+    /** Expressions with a waterline which are guaranteed to have constant values */
     final ExpressionSet constantExpressions;
-    /** Monotone expressions which are guaranteed to have constant and positive values
+    /** Expressions with a waterline which are guaranteed to have constant and positive values
      * (They all must have numeric types) */
     final ExpressionSet positiveExpressions;
     final ResolveReferences resolver;
@@ -121,22 +122,22 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
      * Only used for debugging. */
     final DBSPSimpleOperator operator;
 
-    /** Create a visitor to analyze the monotonicity of a closure
+    /** Create a visitor to analyze the waterlines of a closure
      * @param compiler      Compiler.
      * @param operator      Operator whose function is analyzed.
-     * @param parameterTypes Monotonicity information for the function parameters.
+     * @param parameterTypes Waterline information for the function parameters.
      *                      This information comes from the operator that is
      *                      a source for this function.
      * @param argumentKind  Describes the arguments of the analyzed function. */
-    public MonotoneTransferFunctions(DBSPCompiler compiler,
+    public WaterlineTransferFunctions(DBSPCompiler compiler,
                                      DBSPSimpleOperator operator,
                                      ArgumentKind argumentKind,
-                                     IMaybeMonotoneType... parameterTypes) {
+                                     IMaybeHasWaterline... parameterTypes) {
         super(compiler);
         this.operator = operator;
         this.parameterTypes = parameterTypes;
-        for (IMaybeMonotoneType p : parameterTypes)
-            Utilities.enforce(!p.is(MonotoneClosureType.class));
+        for (IMaybeHasWaterline p : parameterTypes)
+            Utilities.enforce(!p.is(ClosureMaybeHasWaterline.class));
         this.argumentKind = argumentKind;
         this.variables = new DeclarationValue<>();
         this.resolver = new ResolveReferences(compiler, false);
@@ -171,7 +172,7 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
             outputFields.add(field);
         }
 
-        // The columns produced from the collection elements are not monotone.
+        // The columns produced from the collection elements have no waterline.
         // TODO: this is very conservative for postProcess results
         List<DBSPType> columnTypes = expression.unshuffledColumnTypes();
         for (int i = expression.passthroughIndexes.size(); i < columnTypes.size(); i++)
@@ -186,7 +187,7 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
         this.resolver.apply(closure);
         this.preorder(closure);
         // The result applies to the original expression
-        MonotoneExpression result = this.maybeGet(closure);
+        WaterlineExpression result = this.maybeGet(closure);
         this.maybeSet(expression, result);
         return VisitDecision.STOP;
     }
@@ -195,25 +196,25 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
     public VisitDecision preorder(DBSPClosureExpression expression) {
         if (!this.context.isEmpty()) {
             // A lambda inside the analyzed function, e.g., the argument of TRANSFORM.
-            // Treat it as an opaque non-monotone value; do not analyze the body, whose
+            // Treat it as an opaque value without a waterline; do not analyze the body, whose
             // variables are not tracked by this analysis.
-            IMaybeMonotoneType nmt = NonMonotoneType.nonMonotone(expression.getType());
-            this.set(expression, new MonotoneExpression(expression, nmt, null));
+            IMaybeHasWaterline nmt = NoWaterline.noWaterline(expression.getType());
+            this.set(expression, new WaterlineExpression(expression, nmt, null));
             return VisitDecision.STOP;
         }
 
         // Must be the outermost call of the visitor.
         DBSPType[] projectedTypes = Linq.map(
-                Objects.requireNonNull(this.parameterTypes), IMaybeMonotoneType::getProjectedType, DBSPType.class);
+                Objects.requireNonNull(this.parameterTypes), IMaybeHasWaterline::getProjectedType, DBSPType.class);
 
         DBSPParameter[] projectedParameters;
         switch (this.argumentKind) {
             case IndexedZSet: {
                 // Functions that iterate over IndexedZSets have the signature: |t: (&key, &value)| body.
                 Utilities.enforce(this.parameterTypes.length == 1);
-                PartiallyMonotoneTuple tuple = this.parameterTypes[0].to(PartiallyMonotoneTuple.class);
-                List<IMaybeMonotoneType> fields = Linq.map(tuple.fields, MonotoneRefType::new);
-                this.parameterTypes = new IMaybeMonotoneType[]{new PartiallyMonotoneTuple(fields, tuple.raw, tuple.mayBeNull)};
+                TupleMaybeHasWaterline tuple = this.parameterTypes[0].to(TupleMaybeHasWaterline.class);
+                List<IMaybeHasWaterline> fields = Linq.map(tuple.fields, RefMaybeHasWaterline::new);
+                this.parameterTypes = new IMaybeHasWaterline[]{new TupleMaybeHasWaterline(fields, tuple.raw, tuple.mayBeNull)};
                 DBSPType paramType;
                 DBSPType[] tupleFields = Linq.map(projectedTypes[0].to(DBSPTypeTupleBase.class).tupFields,
                         DBSPType::ref, DBSPType.class);
@@ -231,7 +232,7 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
             case ZSet: {
                 // Functions with one on or more parameters that iterate over ZSets have the
                 // signature |p0: &type0, p1: &type1| body.
-                this.parameterTypes = Linq.map(this.parameterTypes, MonotoneRefType::new, IMaybeMonotoneType.class);
+                this.parameterTypes = Linq.map(this.parameterTypes, RefMaybeHasWaterline::new, IMaybeHasWaterline.class);
                 projectedParameters = new DBSPParameter[projectedTypes.length];
                 for (int i = 0; i < projectedTypes.length; i++)
                     projectedParameters[i] = new DBSPParameter(
@@ -244,22 +245,22 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
         }
 
         for (int i = 0; i < projectedTypes.length; i++) {
-            MonotoneExpression parameterValue =
-                    new MonotoneExpression(expression.parameters[i].asVariable(),
+            WaterlineExpression parameterValue =
+                    new WaterlineExpression(expression.parameters[i].asVariable(),
                             this.parameterTypes[i],
                             projectedParameters[i].asVariable());
             this.variables.put(expression.parameters[i], parameterValue);
         }
         this.push(expression);
         // Check that the expression is a pure tree; this is required by the dataflow analysis,
-        // which represents monotonicity information as a key-value map indexed by expressions.
+        // which represents waterline information as a key-value map indexed by expressions.
         new RepeatedExpressions(this.compiler, true, true).apply(expression.body);
         expression.body.accept(this);
         this.pop(expression);
-        MonotoneExpression bodyValue = this.get(expression.body);
-        if (bodyValue.mayBeMonotone()) {
+        WaterlineExpression bodyValue = this.get(expression.body);
+        if (bodyValue.mayHaveWaterline()) {
             // Synthesize function for apply operator which will
-            // compute the associated monotone value.
+            // compute the associated waterline.
             DBSPParameter[] applyParameters;
             DBSPExpression applyBody = bodyValue.getReducedExpression();
             switch (this.argumentKind) {
@@ -270,17 +271,17 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
                     //    let t = (&(*a).0, &(*a).1);  // t has type (&K, &V), as expected by the previous body
                     //    <previous body using t>
                     // }
-                    PartiallyMonotoneTuple tuple = this.parameterTypes[0].to(PartiallyMonotoneTuple.class);
+                    TupleMaybeHasWaterline tuple = this.parameterTypes[0].to(TupleMaybeHasWaterline.class);
                     DBSPParameter applyParameter = new DBSPParameter("a", projectedTypes[0].ref());
                     List<DBSPExpression> parameterFieldsToKeep = new ArrayList<>();
                     int index = 0;
-                    // However, not all fields of the "a" parameter may be monotone, so we only
-                    // include the ones that are.
-                    if (tuple.getFieldType(0).mayBeMonotone()) {
+                    // However, not all fields of the "a" parameter may have a waterline, so we only
+                    // include the ones that do.
+                    if (tuple.getFieldType(0).mayHaveWaterline()) {
                         parameterFieldsToKeep.add(applyParameter.asVariable().deref().field(index).borrow());
                         index++;
                     }
-                    if (tuple.getFieldType(1).mayBeMonotone()) {
+                    if (tuple.getFieldType(1).mayHaveWaterline()) {
                         parameterFieldsToKeep.add(applyParameter.asVariable().deref().field(index).borrow());
                     }
                     Utilities.enforce(!parameterFieldsToKeep.isEmpty());
@@ -329,13 +330,13 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
                 }
             }
             DBSPClosureExpression closure = applyBody.closure(applyParameters);
-            MonotoneClosureType cloType = new MonotoneClosureType(bodyValue.type,
+            ClosureMaybeHasWaterline cloType = new ClosureMaybeHasWaterline(bodyValue.type,
                     expression.parameters,
                     applyParameters);
-            MonotoneExpression result = new MonotoneExpression(expression, cloType, closure);
+            WaterlineExpression result = new WaterlineExpression(expression, cloType, closure);
             this.set(expression, result);
             Logger.INSTANCE.belowLevel(this, 1)
-                    .appendSupplier(() -> "MonotoneExpression for " + expression + " is " + result)
+                    .appendSupplier(() -> "WaterlineExpression for " + expression + " is " + result)
                     .newline();
         }
         return VisitDecision.STOP;
@@ -344,7 +345,7 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
     @Override
     public void postorder(DBSPVariablePath var) {
         IDBSPDeclaration declaration = this.resolver.reference.getDeclaration(var);
-        MonotoneExpression value = this.variables.get(declaration);
+        WaterlineExpression value = this.variables.get(declaration);
         this.maybeSet(var, value);
         if (value == null)
             return;
@@ -357,29 +358,29 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
     @Override
     public void postorder(DBSPFieldExpression expression) {
-        // t.0, where t may have monotone fields.
-        MonotoneExpression value = this.get(expression.expression);
-        PartiallyMonotoneTuple tuple = value.type.to(PartiallyMonotoneTuple.class);
-        IMaybeMonotoneType fieldType = tuple.getFieldExpressionType(expression.fieldNo);
+        // t.0, where t may have fields with waterlines.
+        WaterlineExpression value = this.get(expression.expression);
+        TupleMaybeHasWaterline tuple = value.type.to(TupleMaybeHasWaterline.class);
+        IMaybeHasWaterline fieldType = tuple.getFieldExpressionType(expression.fieldNo);
         DBSPExpression reduced = null;
-        if (fieldType.mayBeMonotone())
+        if (fieldType.mayHaveWaterline())
             reduced = value.getReducedExpression().field(tuple.compressedIndex(expression.fieldNo));
-        MonotoneExpression result = new MonotoneExpression(
+        WaterlineExpression result = new WaterlineExpression(
                 expression, fieldType, reduced);
         this.maybeSet(expression, result);
     }
 
     @Override
     public void postorder(DBSPBorrowExpression expression) {
-        MonotoneExpression value = this.get(expression.expression);
-        IMaybeMonotoneType sourceType = value.type;
+        WaterlineExpression value = this.get(expression.expression);
+        IMaybeHasWaterline sourceType = value.type;
         DBSPExpression reduced = null;
-        IMaybeMonotoneType type = NonMonotoneType.nonMonotone(expression.type);
-        if (sourceType.mayBeMonotone()) {
+        IMaybeHasWaterline type = NoWaterline.noWaterline(expression.type);
+        if (sourceType.mayHaveWaterline()) {
             reduced = value.getReducedExpression().borrow();
-            type = new MonotoneRefType(sourceType);
+            type = new RefMaybeHasWaterline(sourceType);
         }
-        MonotoneExpression result = new MonotoneExpression(expression, type, reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, type, reduced);
         if (this.constantExpressions.contains(expression.expression))
             this.constantExpressions.add(expression);
         this.set(expression, result);
@@ -387,12 +388,12 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
     @Override
     public void postorder(DBSPDerefExpression expression) {
-        MonotoneExpression value = this.get(expression.expression);
-        IMaybeMonotoneType type = value.type;
+        WaterlineExpression value = this.get(expression.expression);
+        IMaybeHasWaterline type = value.type;
         DBSPExpression reduced = null;
-        if (type.mayBeMonotone())
+        if (type.mayHaveWaterline())
             reduced = value.getReducedExpression().deref();
-        MonotoneExpression result = new MonotoneExpression(expression, type.to(MonotoneRefType.class).base, reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, type.to(RefMaybeHasWaterline.class).base, reduced);
         if (this.constantExpressions.contains(expression.expression))
             this.constantExpressions.add(expression);
         this.set(expression, result);
@@ -401,22 +402,22 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
     @Override
     public void postorder(DBSPBaseTupleExpression expression) {
         if (expression.fields == null) {
-            // A tuple constant with NULL value cannot be monotone
-            IMaybeMonotoneType nmt = NonMonotoneType.nonMonotone(expression.getType());
-            this.set(expression, new MonotoneExpression(expression, nmt, null));
+            // A tuple constant with NULL value has no waterline
+            IMaybeHasWaterline nmt = NoWaterline.noWaterline(expression.getType());
+            this.set(expression, new WaterlineExpression(expression, nmt, null));
             return;
         }
         DBSPExpression reduced = null;
-        MonotoneExpression[] fields = Linq.map(expression.fields, this::get, MonotoneExpression.class);
-        IMaybeMonotoneType[] types = Linq.map(fields, MonotoneExpression::getMonotoneType, IMaybeMonotoneType.class);
-        PartiallyMonotoneTuple tuple = new PartiallyMonotoneTuple(
+        WaterlineExpression[] fields = Linq.map(expression.fields, this::get, WaterlineExpression.class);
+        IMaybeHasWaterline[] types = Linq.map(fields, WaterlineExpression::getWaterlineType, IMaybeHasWaterline.class);
+        TupleMaybeHasWaterline tuple = new TupleMaybeHasWaterline(
                 Linq.list(types), expression.isRaw(), expression.getType().mayBeNull);
-        if (tuple.mayBeMonotone()) {
-            MonotoneExpression[] monotoneFields = Linq.where(
-                    fields, f -> f.getMonotoneType().mayBeMonotone(), MonotoneExpression.class);
+        if (tuple.mayHaveWaterline()) {
+            WaterlineExpression[] monotoneFields = Linq.where(
+                    fields, f -> f.getWaterlineType().mayHaveWaterline(), WaterlineExpression.class);
             Utilities.enforce(monotoneFields.length > 0 || fields.length == 0);
             DBSPExpression[] monotoneComponents = Linq.map(
-                    monotoneFields, MonotoneExpression::getReducedExpression, DBSPExpression.class);
+                    monotoneFields, WaterlineExpression::getReducedExpression, DBSPExpression.class);
             DBSPTypeTuple type = new DBSPTypeTuple(CalciteObject.EMPTY,
                     false,
                     Linq.list(Linq.map(monotoneComponents, DBSPExpression::getType, DBSPType.class)));
@@ -428,15 +429,15 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
         if (allConstant) {
             this.constantExpressions.add(expression);
         }
-        MonotoneExpression result = new MonotoneExpression(expression, tuple, reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, tuple, reduced);
         this.set(expression, result);
     }
 
     @Override
     public void postorder(DBSPLiteral expression) {
-        if (!MonotoneTransferFunctions.typeCanBeMonotone(expression.getType())) {
-            IMaybeMonotoneType nmt = NonMonotoneType.nonMonotone(expression.getType());
-            MonotoneExpression result = new MonotoneExpression(expression, nmt, null);
+        if (!WaterlineTransferFunctions.typeCanHaveWaterline(expression.getType())) {
+            IMaybeHasWaterline nmt = NoWaterline.noWaterline(expression.getType());
+            WaterlineExpression result = new WaterlineExpression(expression, nmt, null);
             this.set(expression, result);
             return;
         }
@@ -447,16 +448,16 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
             // A waterline bounds the values that are not NULL, and a NULL literal has none, so
             // every waterline is valid for it; the maximum value of its type never goes down
             if (!waterlineType.is(IsBoundedType.class)) {
-                IMaybeMonotoneType nmt = NonMonotoneType.nonMonotone(expression.getType());
-                this.set(expression, new MonotoneExpression(expression, nmt, null));
+                IMaybeHasWaterline nmt = NoWaterline.noWaterline(expression.getType());
+                this.set(expression, new WaterlineExpression(expression, nmt, null));
                 return;
             }
             waterline = waterlineType.to(IsBoundedType.class).getMaxValue();
         } else {
             waterline = expression.getWithNullable(false);
         }
-        MonotoneExpression result = new MonotoneExpression(
-                expression, new MonotoneType(expression.getType()), waterline);
+        WaterlineExpression result = new WaterlineExpression(
+                expression, new HasWaterline(expression.getType()), waterline);
         // A NULL literal is not a constant in this analysis: the rules for a constant operand,
         // such as x - c or ROUND(x, c), do not apply to c = NULL, which makes the result NULL
         // for every row.
@@ -469,67 +470,67 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
     @Override
     public void postorder(DBSPExpression expression) {
-        // All other cases: result is not monotone.
+        // All other cases: the result has no waterline.
         DBSPType type = expression.getType();
-        IMaybeMonotoneType nmt = NonMonotoneType.nonMonotone(type);
-        MonotoneExpression result = new MonotoneExpression(expression, nmt, null);
+        IMaybeHasWaterline nmt = NoWaterline.noWaterline(type);
+        WaterlineExpression result = new WaterlineExpression(expression, nmt, null);
         this.set(expression, result);
     }
 
     @Override
     public void postorder(DBSPCloneExpression expression) {
-        MonotoneExpression source = this.get(expression.expression);
+        WaterlineExpression source = this.get(expression.expression);
         DBSPExpression reduced = null;
 
-        if (source.mayBeMonotone()) {
+        if (source.mayHaveWaterline()) {
             reduced = new DBSPCloneExpression(expression.getNode(), source.getReducedExpression());
         }
         if (this.positiveExpressions.contains(expression.expression))
             this.positiveExpressions.add(expression);
         if (this.constantExpressions.contains(expression.expression))
             this.constantExpressions.add(expression);
-        MonotoneExpression result = new MonotoneExpression(expression, source.getMonotoneType(), reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, source.getWaterlineType(), reduced);
         this.set(expression, result);
     }
 
     @Override
     public void postorder(DBSPSomeExpression expression) {
-        MonotoneExpression source = this.get(expression.expression);
+        WaterlineExpression source = this.get(expression.expression);
         DBSPExpression reduced = null;
 
-        if (source.mayBeMonotone()) {
+        if (source.mayHaveWaterline()) {
             reduced = source.getReducedExpression();
         }
         if (this.positiveExpressions.contains(expression.expression))
             this.positiveExpressions.add(expression);
         if (this.constantExpressions.contains(expression.expression))
             this.constantExpressions.add(expression);
-        MonotoneExpression result = new MonotoneExpression(
-                expression, source.getMonotoneType().withMaybeNull(true), reduced);
+        WaterlineExpression result = new WaterlineExpression(
+                expression, source.getWaterlineType().withMaybeNull(true), reduced);
         this.set(expression, result);
     }
 
     @Override
     public void postorder(DBSPUnwrapExpression expression) {
-        MonotoneExpression source = this.get(expression.expression);
+        WaterlineExpression source = this.get(expression.expression);
         DBSPExpression reduced = null;
 
-        if (source.mayBeMonotone()) {
+        if (source.mayHaveWaterline()) {
             reduced = source.getReducedExpression();
         }
         if (this.positiveExpressions.contains(expression.expression))
             this.positiveExpressions.add(expression);
         if (this.constantExpressions.contains(expression.expression))
             this.constantExpressions.add(expression);
-        IMaybeMonotoneType monoType = source.getMonotoneType().withMaybeNull(false);
-        MonotoneExpression result = new MonotoneExpression(
+        IMaybeHasWaterline monoType = source.getWaterlineType().withMaybeNull(false);
+        WaterlineExpression result = new WaterlineExpression(
                 expression, monoType, reduced);
         this.set(expression, result);
     }
 
     @Override
     public void postorder(DBSPBlockExpression expression) {
-        MonotoneExpression result;
+        WaterlineExpression result;
         if (expression.lastExpression != null) {
             result = this.get(expression.lastExpression);
             if (this.constantExpressions.contains(expression.lastExpression))
@@ -537,7 +538,7 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
             if (this.positiveExpressions.contains(expression.lastExpression))
                 this.positiveExpressions.add(expression);
         } else {
-            result = new MonotoneExpression(expression, new NonMonotoneType(expression.type), null);
+            result = new WaterlineExpression(expression, new NoWaterline(expression.type), null);
         }
         this.set(expression, result);
     }
@@ -548,11 +549,11 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
         // variable value after visiting the initializer.
         this.push(expression);
         expression.initializer.accept(this);
-        MonotoneExpression value = this.get(expression.initializer);
+        WaterlineExpression value = this.get(expression.initializer);
         this.variables.put(expression, value);
 
         expression.consumer.accept(this);
-        MonotoneExpression result = this.get(expression.consumer);
+        WaterlineExpression result = this.get(expression.consumer);
         if (this.constantExpressions.contains(expression.consumer))
             this.constantExpressions.add(expression);
         if (this.positiveExpressions.contains(expression.consumer))
@@ -564,10 +565,10 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
     @Override
     public void postorder(DBSPLetExpression expression) {
-        MonotoneExpression value = this.get(expression.initializer);
+        WaterlineExpression value = this.get(expression.initializer);
         this.variables.put(expression, value);
 
-        MonotoneExpression result = this.get(expression.consumer);
+        WaterlineExpression result = this.get(expression.consumer);
         if (this.constantExpressions.contains(expression.consumer))
             this.constantExpressions.add(expression);
         if (this.positiveExpressions.contains(expression.consumer))
@@ -579,7 +580,7 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
     public void postorder(DBSPLetStatement statement) {
         if (statement.initializer == null)
             return;
-        MonotoneExpression value = this.get(statement.initializer);
+        WaterlineExpression value = this.get(statement.initializer);
         this.variables.put(statement, value);
     }
 
@@ -617,8 +618,8 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
     @Override
     public void postorder(DBSPTimeAddSub expression) {
-        MonotoneExpression left = this.get(expression.left);
-        MonotoneExpression right = this.get(expression.right);
+        WaterlineExpression left = this.get(expression.left);
+        WaterlineExpression right = this.get(expression.right);
         DBSPExpression reduced = null;
         if (this.constantExpressions.contains(expression.left) &&
                 this.constantExpressions.contains(expression.right))
@@ -626,27 +627,27 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
         // TIME plus or minus an INTERVAL wraps around midnight, so it is not monotone
         boolean wraps = expression.type.is(DBSPTypeTime.class);
-        boolean lm = !wraps && left.mayBeMonotone();
-        boolean rm = !wraps && right.mayBeMonotone();
+        boolean lm = !wraps && left.mayHaveWaterline();
+        boolean rm = !wraps && right.mayHaveWaterline();
 
-        // Assume type is not monotone
-        IMaybeMonotoneType resultType = new NonMonotoneType(expression.type);
+        // Assume the result has no waterline
+        IMaybeHasWaterline resultType = new NoWaterline(expression.type);
         if ((expression.opcode == DBSPOpcode.ADD) && lm && rm) {
-            // The addition of two monotone expressions is monotone
-            resultType = new MonotoneType(expression.type);
+            // The sum of two expressions with waterlines has a waterline
+            resultType = new HasWaterline(expression.type);
             reduced = onWaterlines(expression, left.getReducedExpression(), right.getReducedExpression());
         }
-        // Some expressions are monotone if some of their operands are constant
+        // Some expressions have a waterline if some of their operands are constant
         if (lm && expression.opcode == DBSPOpcode.SUB) {
-            // Subtracting a constant from a monotone expression produces a monotone result.
+            // Subtracting a constant from an expression with a waterline gives a result with a waterline.
             // A constant has no waterline when its value can fail, e.g. a CAST without a
             // saturating form.
             if (this.constantExpressions.contains(expression.right) && rm) {
-                resultType = left.copyMonotonicity(expression.type);
+                resultType = left.copyWaterline(expression.type);
                 reduced = onWaterlines(expression, left.getReducedExpression(), right.getReducedExpression());
             }
         }
-        MonotoneExpression result = new MonotoneExpression(expression, resultType, reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, resultType, reduced);
         this.set(expression, result);
     }
 
@@ -666,34 +667,34 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
     @Override
     public void postorder(DBSPBinaryExpression expression) {
-        MonotoneExpression left = this.get(expression.left);
-        MonotoneExpression right = this.get(expression.right);
+        WaterlineExpression left = this.get(expression.left);
+        WaterlineExpression right = this.get(expression.right);
         DBSPExpression reduced = null;
         if (this.constantExpressions.contains(expression.left) &&
             this.constantExpressions.contains(expression.right))
             this.constantExpressions.add(expression);
 
-        boolean lm = left.mayBeMonotone();
-        boolean rm = right.mayBeMonotone();
+        boolean lm = left.mayHaveWaterline();
+        boolean rm = right.mayHaveWaterline();
 
-        // Assume type is not monotone
-        IMaybeMonotoneType resultType = NonMonotoneType.nonMonotone(expression.type);
+        // Assume the result has no waterline
+        IMaybeHasWaterline resultType = NoWaterline.noWaterline(expression.type);
         if ((expression.opcode == DBSPOpcode.ADD ||
                 expression.opcode == DBSPOpcode.U64_TO_BINARY ||
                 expression.opcode == DBSPOpcode.U128_TO_BINARY) && lm && rm) {
-            // The addition of two monotone expressions is monotone
-            resultType = new MonotoneType(expression.type);
+            // The sum of two expressions with waterlines has a waterline
+            resultType = new HasWaterline(expression.type);
             reduced = onWaterlines(expression, left.getReducedExpression(), right.getReducedExpression());
         }
-        // MAX and MAX_NULL_WINS are NULL when either argument is NULL, so either monotone argument
-        // bounds the result.  MAX_IGNORE_NULLS returns the other argument when one is NULL, so only
-        // a monotone argument that is never NULL bounds it.
+        // MAX and MAX_NULL_WINS are NULL when either argument is NULL, so the waterline of either
+        // argument bounds the result.  MAX_IGNORE_NULLS returns the other argument when one is NULL,
+        // so only the waterline of an argument that is never NULL bounds it.
         boolean isMax = expression.opcode == DBSPOpcode.MAX || expression.opcode == DBSPOpcode.MAX_NULL_WINS;
         boolean isMaxIgnoreNulls = expression.opcode == DBSPOpcode.MAX_IGNORE_NULLS;
         boolean leftBounds = isMax ? lm : isMaxIgnoreNulls && lm && neverNull(expression.left);
         boolean rightBounds = isMax ? rm : isMaxIgnoreNulls && rm && neverNull(expression.right);
         if (leftBounds || rightBounds) {
-            resultType = new MonotoneType(expression.type);
+            resultType = new HasWaterline(expression.type);
             if (!leftBounds) {
                 reduced = castToTypeOf(expression, right.getReducedExpression());
             } else if (!rightBounds) {
@@ -703,49 +704,49 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
             }
         } else if ((expression.opcode == DBSPOpcode.MIN || expression.opcode == DBSPOpcode.MIN_IGNORE_NULLS)
                 && lm && rm) {
-            // The result of MIN is monotone if both expressions are monotone
-            resultType = new MonotoneType(expression.type);
+            // The result of MIN has a waterline if both expressions have one
+            resultType = new HasWaterline(expression.type);
             reduced = onWaterlines(expression, left.getReducedExpression(), right.getReducedExpression());
         } else if (expression.opcode == DBSPOpcode.COALESCE && lm && rm) {
             // A value of COALESCE is a value of one of its arguments, so it is at least the smaller
             // waterline
-            resultType = new MonotoneType(expression.type);
+            resultType = new HasWaterline(expression.type);
             reduced = new DBSPBinaryExpression(expression.getNode(), expression.type.withMayBeNull(false),
                     DBSPOpcode.MIN, castToTypeOf(expression, left.getReducedExpression()),
                     castToTypeOf(expression, right.getReducedExpression()));
         }
-        // Some expressions are monotone if some of their operands are constant
-        if (left.mayBeMonotone() && expression.opcode == DBSPOpcode.SUB) {
-            // Subtracting a constant from a monotone expression produces a monotone result.
+        // Some expressions have a waterline if some of their operands are constant
+        if (left.mayHaveWaterline() && expression.opcode == DBSPOpcode.SUB) {
+            // Subtracting a constant from an expression with a waterline gives a result with a waterline.
             // A constant has no waterline when its value can fail, e.g. a CAST without a
             // saturating form.
             if (this.constantExpressions.contains(expression.right) && rm) {
-                resultType = left.copyMonotonicity(expression.type);
+                resultType = left.copyWaterline(expression.type);
                 reduced = onWaterlines(expression, left.getReducedExpression(), right.getReducedExpression());
             }
         }
-        if (left.mayBeMonotone() && this.isPositiveLiteral(expression.right) &&
+        if (left.mayHaveWaterline() && this.isPositiveLiteral(expression.right) &&
                 (expression.opcode == DBSPOpcode.DIV ||
                         expression.opcode == DBSPOpcode.MUL ||
                         expression.opcode == DBSPOpcode.MUL_INTERVAL ||
                         expression.opcode == DBSPOpcode.DIV_INTERVAL)) {
-            // Multiplying or dividing a monotone expression by
-            // a positive constant produces a monotone result
-            resultType = left.copyMonotonicity(expression.type);
+            // Multiplying or dividing an expression with a waterline by
+            // a positive constant gives a result with a waterline
+            resultType = left.copyWaterline(expression.type);
             reduced = onWaterlines(expression, left.getReducedExpression(), right.getReducedExpression());
         }
         // MUL_INTERVAL always has the number on the right
-        if (right.mayBeMonotone() && this.isPositiveLiteral(expression.left) &&
+        if (right.mayHaveWaterline() && this.isPositiveLiteral(expression.left) &&
                 expression.opcode == DBSPOpcode.MUL) {
-            // Multiplying a positive constant by a monotone expression produces a monotone result
-            resultType = right.copyMonotonicity(expression.type);
+            // Multiplying a positive constant by an expression with a waterline gives a result with a waterline
+            resultType = right.copyWaterline(expression.type);
             reduced = onWaterlines(expression, left.getReducedExpression(), right.getReducedExpression());
         }
-        MonotoneExpression result = new MonotoneExpression(expression, resultType, reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, resultType, reduced);
         this.set(expression, result);
     }
 
-    static public boolean typeCanBeMonotone(DBSPType type) {
+    static public boolean typeCanHaveWaterline(DBSPType type) {
         return type.is(IsNumericType.class) ||
                 type.is(IsTimeRelatedType.class) ||
                 type.is(DBSPTypeBool.class);
@@ -763,17 +764,17 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
     @Override
     public void postorder(DBSPCastExpression expression) {
-        MonotoneExpression source = this.get(expression.source);
+        WaterlineExpression source = this.get(expression.source);
         DBSPExpression reduced = null;
 
-        // A cast preserves monotonicity if the result type can represent monotone values
+        // A cast keeps the waterline if the result type can have a waterline
         // and the cast preserves order.  A SAFE_CAST that can fail returns NULL among values,
         // which is not monotone for either position of NULL in the order.
-        boolean outputTypeMayBeMonotone = typeCanBeMonotone(expression.getType());
+        boolean outputTypeMayBeMonotone = typeCanHaveWaterline(expression.getType());
         boolean nullAmongValues = expression.safe.isSafe() && expression.canFail();
-        boolean isMonotone = source.mayBeMonotone() && outputTypeMayBeMonotone && !nullAmongValues &&
+        boolean hasWaterline = source.mayHaveWaterline() && outputTypeMayBeMonotone && !nullAmongValues &&
                 castPreservesOrder(expression.source.getType(), expression.getType());
-        if (isMonotone) {
+        if (hasWaterline) {
             DBSPExpression waterline = source.getReducedExpression();
             DBSPType type = expression.getType().withMayBeNull(false);
             if (waterline.getType().sameType(type))
@@ -784,38 +785,38 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
             else if (DBSPCastExpression.hasSaturatingForm(waterline.getType(), type))
                 reduced = waterline.cast(expression.getNode(), type, DBSPCastExpression.CastType.Saturating);
             else
-                isMonotone = false;
+                hasWaterline = false;
         }
-        IMaybeMonotoneType resultType;
-        if (isMonotone) {
-            resultType = source.copyMonotonicity(expression.getType());
+        IMaybeHasWaterline resultType;
+        if (hasWaterline) {
+            resultType = source.copyWaterline(expression.getType());
         } else {
-            resultType = NonMonotoneType.nonMonotone(expression.type);
+            resultType = NoWaterline.noWaterline(expression.type);
         }
         if (this.positiveExpressions.contains(expression.source) &&
                 expression.type.is(IsNumericType.class))
             this.positiveExpressions.add(expression);
         if (this.constantExpressions.contains(expression.source))
             this.constantExpressions.add(expression);
-        MonotoneExpression result = new MonotoneExpression(expression, resultType, reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, resultType, reduced);
         this.set(expression, result);
     }
 
     @Override
     public void postorder(DBSPUnsignedWrapExpression expression) {
-        MonotoneExpression source = this.get(expression.source);
+        WaterlineExpression source = this.get(expression.source);
         this.positiveExpressions.add(expression);
         if (this.constantExpressions.contains(expression.source))
             this.constantExpressions.add(expression);
         // DESC reverses the order, and NULLS FIRST encodes NULL, which is never late, below every value
         if (!expression.ascending || (expression.source.getType().mayBeNull && !expression.nullsLast)) {
-            MonotoneExpression result = new MonotoneExpression(
-                    expression, new NonMonotoneType(expression.getType()), null);
+            WaterlineExpression result = new WaterlineExpression(
+                    expression, new NoWaterline(expression.getType()), null);
             this.set(expression, result);
             return;
         }
         DBSPExpression reduced = null;
-        if (source.mayBeMonotone()) {
+        if (source.mayHaveWaterline()) {
             DBSPExpression waterline = source.getReducedExpression();
             // The encoding of a nullable value uses a wider integer; the encoding of Some(w) is
             // the integer of the value w in the data
@@ -824,16 +825,16 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
             reduced = new DBSPUnsignedWrapExpression(
                     expression.getNode(), waterline, expression.ascending, expression.nullsLast);
         }
-        MonotoneExpression result = new MonotoneExpression(
-                expression, source.copyMonotonicity(expression.getType()), reduced);
+        WaterlineExpression result = new WaterlineExpression(
+                expression, source.copyWaterline(expression.getType()), reduced);
         this.set(expression, result);
     }
 
     @Override
     public void postorder(DBSPUnsignedUnwrapExpression expression) {
-        MonotoneExpression source = this.get(expression.source);
+        WaterlineExpression source = this.get(expression.source);
         DBSPExpression reduced = null;
-        if (source.mayBeMonotone()) {
+        if (source.mayHaveWaterline()) {
             DBSPType type = expression.getType();
             DBSPExpression decoded = new DBSPUnsignedUnwrapExpression(expression.getNode(),
                     source.getReducedExpression(), type, expression.ascending, expression.nullsLast);
@@ -842,8 +843,8 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
         }
         if (this.constantExpressions.contains(expression.source))
             this.constantExpressions.add(expression);
-        MonotoneExpression result = new MonotoneExpression(
-                expression, source.copyMonotonicity(expression.getType()), reduced);
+        WaterlineExpression result = new WaterlineExpression(
+                expression, source.copyWaterline(expression.getType()), reduced);
         this.set(expression, result);
     }
 
@@ -859,27 +860,27 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
 
     @Override
     public void postorder(DBSPUnaryExpression expression) {
-        MonotoneExpression source = this.get(expression.source);
+        WaterlineExpression source = this.get(expression.source);
         DBSPExpression reduced = null;
-        IMaybeMonotoneType resultType = NonMonotoneType.nonMonotone(expression.getType());
-        if (monotoneUnary.contains(expression.opcode) && source.mayBeMonotone()) {
+        IMaybeHasWaterline resultType = NoWaterline.noWaterline(expression.getType());
+        if (monotoneUnary.contains(expression.opcode) && source.mayHaveWaterline()) {
             reduced = new DBSPUnaryExpression(expression.getNode(), expression.getType().withMayBeNull(false),
                     expression.opcode, source.getReducedExpression());
             if (this.positiveExpressions.contains(expression.source))
                 this.positiveExpressions.add(expression);
-            resultType = source.copyMonotonicity(expression.getType());
+            resultType = source.copyWaterline(expression.getType());
         }
         if (this.constantExpressions.contains(expression.source))
             this.constantExpressions.add(expression);
-        MonotoneExpression result = new MonotoneExpression(expression, resultType, reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, resultType, reduced);
         this.set(expression, result);
     }
 
     /** What the analysis knows about argument {@code index} of {@code expression}. */
     MonotoneFunction.Argument argument(DBSPApplyExpression expression, int index) {
         DBSPExpression argument = expression.arguments[index];
-        MonotoneExpression monotone = this.get(argument);
-        DBSPExpression waterline = monotone.mayBeMonotone() ? monotone.getReducedExpression() : null;
+        WaterlineExpression monotone = this.get(argument);
+        DBSPExpression waterline = monotone.mayHaveWaterline() ? monotone.getReducedExpression() : null;
         return new MonotoneFunction.Argument(argument, this.constantExpressions.contains(argument), waterline);
     }
 
@@ -887,13 +888,13 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
     public void postorder(DBSPApplyExpression expression) {
         boolean allArgsConstant = Linq.all(expression.arguments, this.constantExpressions::contains);
         DBSPExpression reduced = null;
-        IMaybeMonotoneType resultType = NonMonotoneType.nonMonotone(expression.getType());
+        IMaybeHasWaterline resultType = NoWaterline.noWaterline(expression.getType());
         String name = expression.getFunctionName();
         boolean isDeterministic = name == null || !name.equals("now");
         if (name != null) {
             if (name.equals("now")) {
                 // Only when called from ImplementNow
-                resultType = new MonotoneType(expression.getType());
+                resultType = new HasWaterline(expression.getType());
                 reduced = expression.replaceArguments();
             } else {
                 MonotoneFunction function = MonotoneFunction.find(name);
@@ -904,14 +905,14 @@ public class MonotoneTransferFunctions extends TranslateVisitor<MonotoneExpressi
                     MonotoneFunctionCall call = new MonotoneFunctionCall(function, expression, arguments);
                     reduced = call.waterline();
                     if (reduced != null)
-                        resultType = new MonotoneType(expression.getType());
+                        resultType = new HasWaterline(expression.getType());
                 }
             }
         }
         if (allArgsConstant && isDeterministic) {
             this.constantExpressions.add(expression);
         }
-        MonotoneExpression result = new MonotoneExpression(expression, resultType, reduced);
+        WaterlineExpression result = new WaterlineExpression(expression, resultType, reduced);
         this.set(expression, result);
     }
 

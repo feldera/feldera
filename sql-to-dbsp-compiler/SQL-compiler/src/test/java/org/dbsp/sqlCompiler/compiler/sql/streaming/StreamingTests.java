@@ -11,6 +11,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainKeysOperato
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
@@ -2571,7 +2572,8 @@ public class StreamingTests extends StreamingTestBase {
 
     @Test
     public void unboundedLowerWindowLast() {
-        // ts2's window has no lower bound, so it should be applied after ts's bounded window
+        // The filter on ts2 has no lower bound, so it should be applied after the window of ts.
+        // The window for ts2 holds the rows that the filter rejects: ts2 > now().
         String sql = """
                 CREATE TABLE t (
                   id INT NOT NULL PRIMARY KEY,
@@ -2592,10 +2594,21 @@ public class StreamingTests extends StreamingTestBase {
 
             @Override
             public void endVisit() {
-                // Postorder is topological, so the bounded window must be visited first.
+                // Postorder is topological, so the window of ts must be visited first.
                 Assert.assertEquals(2, this.windows.size());
-                Assert.assertFalse(this.windows.get(0).lowerUnbounded);
-                Assert.assertTrue(this.windows.get(1).lowerUnbounded);
+                DBSPWindowOperator first = this.windows.get(0);
+                DBSPWindowOperator second = this.windows.get(1);
+                // ts >= now() - INTERVAL 1 HOUR
+                Assert.assertTrue(first.lowerInclusive);
+                // ts2 > now(), the opposite of ts2 <= now()
+                Assert.assertFalse(second.lowerInclusive);
+                Assert.assertFalse(first.lowerUnbounded);
+                Assert.assertFalse(second.lowerUnbounded);
+                // The second window reads the rows that the first window keeps
+                DBSPOperator source = second.left().node();
+                while (source != first && !source.inputs.isEmpty())
+                    source = source.inputs.get(0).node();
+                Assert.assertSame(first, source);
             }
         });
     }
@@ -3048,7 +3061,7 @@ public class StreamingTests extends StreamingTestBase {
 
     @Test
     public void unionTest() {
-        // Tests the monotone analyzer for the sum and distinct operators
+        // Tests the waterline analysis for the sum and distinct operators
         String sql = """
                 CREATE TABLE series (
                     pickup TIMESTAMP NOT NULL LATENESS INTERVAL 1 HOUR

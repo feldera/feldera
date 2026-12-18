@@ -16,7 +16,7 @@ import java.util.List;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 
-/** Models the Rust AggregateIncremental node in the expansion circuit that the monotonicity
+/** Models the Rust AggregateIncremental node in the expansion circuit that the waterline
  * analysis (DeltaExpandOperators) builds.  The code generator never sees this operator. */
 @NonCoreIR
 public final class DBSPPrimitiveAggregateOperator extends DBSPBinaryOperator

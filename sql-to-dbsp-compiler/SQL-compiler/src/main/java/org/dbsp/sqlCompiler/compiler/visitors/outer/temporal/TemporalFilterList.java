@@ -50,7 +50,7 @@ record TemporalFilterList(List<TemporalFilter> comparisons) implements BooleanEx
                 upper = combine(upper, result, toLower);
             }
         }
-        return new WindowBounds(compiler, lower, upper, common);
+        return new WindowBounds(compiler, lower, upper, common, false);
     }
 
     @Override

@@ -8,8 +8,8 @@ import org.dbsp.sqlCompiler.compiler.frontend.ExpressionCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.PartiallyMonotoneTuple;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.TupleMaybeHasWaterline;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
@@ -63,7 +63,7 @@ public final class DBSPIntegrateTraceRetainNValuesOperator
      * satisfy {@code alsoRetain}, and n of the other values.
      * @param alsoRetain  Predicate on a value; null when no value is retained regardless of the control. */
     public static DBSPIntegrateTraceRetainNValuesOperator create(
-            DBSPCompiler compiler, CalciteRelNode node, OutputPort data, IMaybeMonotoneType dataProjection,
+            DBSPCompiler compiler, CalciteRelNode node, OutputPort data, IMaybeHasWaterline dataProjection,
             OutputPort control, int n, WhichN which, @Nullable DBSPClosureExpression alsoRetain) {
         DBSPType controlType = control.outputType();
         DBSPVariablePath controlArg = controlType.ref().var();
@@ -73,7 +73,7 @@ public final class DBSPIntegrateTraceRetainNValuesOperator
         DBSPVariablePath dataArg = valueType.ref().var();
         DBSPParameter param = new DBSPParameter(dataArg.variable, dataArg.getType());
         DBSPExpression project = dataProjection
-                .to(PartiallyMonotoneTuple.class)
+                .to(TupleMaybeHasWaterline.class)
                 .getFieldType(1)
                 .projectExpression(dataArg.deref());
         DBSPExpression compare = DBSPControlledKeyFilterOperator.generateTupleCompare(

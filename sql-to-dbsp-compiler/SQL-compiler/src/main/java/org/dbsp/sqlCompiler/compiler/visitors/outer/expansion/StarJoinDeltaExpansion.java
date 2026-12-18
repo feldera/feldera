@@ -9,8 +9,8 @@ import java.util.List;
 /** Expansion of a {@link org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinOperator} or a
  * {@link org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinIndexOperator} with inputs A₁ ... Aₙ:
  * Σᵢ z⁻¹A₁ ⋈ ... ⋈ ΔAᵢ ⋈ ... ⋈ z⁻¹Aₙ, one term per input.  The terms with several changes are
- * omitted: they are at least as monotone as the terms kept, so the monotonicity of the sum is the
- * same. */
+ * omitted: their columns have at least the waterlines of the terms kept, so the waterlines of the
+ * sum are the same. */
 public class StarJoinDeltaExpansion extends OperatorDeltaExpansion {
     /** z⁻¹A₁ ... z⁻¹Aₙ */
     public final List<DBSPDelayedIntegralOperator> integrators;

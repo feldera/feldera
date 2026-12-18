@@ -6,20 +6,20 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 
 import javax.annotation.Nullable;
 
-/** A monotone type that is a reference to another type */
-public class MonotoneRefType
-        extends BaseMonotoneType
-        implements IMaybeMonotoneType {
+/** A reference to a type that may have a waterline */
+public class RefMaybeHasWaterline
+        extends BaseMaybeHasWaterline
+        implements IMaybeHasWaterline {
     final DBSPType type;
-    final IMaybeMonotoneType base;
+    final IMaybeHasWaterline base;
 
-    public MonotoneRefType(IMaybeMonotoneType base) {
+    public RefMaybeHasWaterline(IMaybeHasWaterline base) {
         this.base = base;
         this.type = base.getType().ref();
     }
 
     @Override
-    public IMaybeMonotoneType withMaybeNull(boolean maybeNull) {
+    public IMaybeHasWaterline withMaybeNull(boolean maybeNull) {
         if (maybeNull)
             throw new UnsupportedException(this.type.getNode());
         return this;
@@ -40,8 +40,8 @@ public class MonotoneRefType
     }
 
     @Override
-    public boolean mayBeMonotone() {
-        return this.base.mayBeMonotone();
+    public boolean mayHaveWaterline() {
+        return this.base.mayHaveWaterline();
     }
 
     @Override
@@ -50,13 +50,13 @@ public class MonotoneRefType
     }
 
     @Override
-    public IMaybeMonotoneType union(IMaybeMonotoneType other) {
-        return new MonotoneRefType(this.base.union(other.to(MonotoneRefType.class).base));
+    public IMaybeHasWaterline union(IMaybeHasWaterline other) {
+        return new RefMaybeHasWaterline(this.base.union(other.to(RefMaybeHasWaterline.class).base));
     }
 
     @Override
-    public IMaybeMonotoneType intersection(IMaybeMonotoneType other) {
-        return new MonotoneRefType(this.base.intersection(other.to(MonotoneRefType.class).base));
+    public IMaybeHasWaterline intersection(IMaybeHasWaterline other) {
+        return new RefMaybeHasWaterline(this.base.intersection(other.to(RefMaybeHasWaterline.class).base));
     }
 
     @Override

@@ -3,7 +3,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.temporal;
 import org.dbsp.sqlCompiler.compiler.Documentation;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
-import org.dbsp.sqlCompiler.circuit.annotation.AlwaysMonotone;
+import org.dbsp.sqlCompiler.circuit.annotation.AlwaysHasWaterline;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPApplyOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
@@ -11,7 +11,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDifferentiateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIncrementalConstantOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNowOperator;
@@ -19,7 +18,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPUnaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IInputOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
@@ -33,12 +31,10 @@ import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerRewriteVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.ReferenceMap;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.ResolveReferences;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitCloneVisitor;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.FindSourcePositions;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.InsertLimiters;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.IDBSPDeclaration;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
-import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPConditionalIncrementExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
@@ -50,15 +46,12 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRef;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
-import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
-import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -182,8 +175,28 @@ public class RewriteNow extends CircuitCloneVisitor {
         }
     }
 
+    /** The windows that implement the temporal filters over NOW */
+    final TemporalFilterWindows windows;
+
     public RewriteNow(DBSPCompiler compiler) {
         super(compiler, false);
+        this.windows = new TemporalFilterWindows(compiler, this::addOperator) {
+            @Override
+            DBSPType windowKeyType(DBSPType type) {
+                // NOW is never NULL, so no bound is NULL; rows with NULL keys are filtered away
+                return type.withMayBeNull(false);
+            }
+
+            @Override
+            DBSPApplyOperator windowBounds(CalciteRelNode relNode, WindowBounds bounds, DBSPType windowKeyType) {
+                DBSPSimpleOperator scalarNow = RewriteNow.this.scalarNow();
+                DBSPClosureExpression makeWindow = bounds.makeWindow(windowKeyType);
+                DBSPApplyOperator windowBounds = new DBSPApplyOperator(
+                        relNode, makeWindow, scalarNow.outputPort(), null);
+                RewriteNow.this.addOperator(windowBounds);
+                return windowBounds;
+            }
+        };
     }
 
     /** Join {@code input} with the NOW stream; {@code operator} is the operator being rewritten,
@@ -320,168 +333,6 @@ public class RewriteNow extends CircuitCloneVisitor {
         return waterline;
     }
 
-    /** Combine consecutive compatible expressions in the decomposition */
-    static List<BooleanExpression> combineExpressions(List<BooleanExpression> decomposition) {
-        List<BooleanExpression> combined = new ArrayList<>();
-        BooleanExpression current = null;
-        for (BooleanExpression expression : decomposition) {
-            if (current == null) {
-                current = expression;
-            } else {
-                if (current.compatible(expression)) {
-                    current = current.combine(expression);
-                } else {
-                    combined.add(current.seal());
-                    current = expression;
-                }
-            }
-        }
-        if (current != null)
-            combined.add(current.seal());
-        return combined;
-    }
-
-    /**
-     * Implement a temporal comparison described as a list of comparisons.
-     *
-     * @param operator    Original filter operator
-     * @param source      Result of filtering from previous comparisons.
-     * @param comparisons A list of compatible comparisons that can be compiled into a window.
-     * @return An operator whose output is the result of the filtering.
-     */
-    DBSPSimpleOperator implementTemporalFilter(DBSPFilterOperator operator,
-                                               DBSPSimpleOperator source,
-                                               TemporalFilterList comparisons) {
-        // Now input comes from here
-        CalciteRelNode relNode = operator.getRelNode();
-        DBSPSimpleOperator scalarNow = this.scalarNow();
-        WindowBounds bounds = comparisons.getWindowBounds(this.compiler());
-        DBSPExpression common = bounds.common();
-        // This exact type is shared by the indexed stream and both window bounds.
-        DBSPType windowKeyType = common.getType().withMayBeNull(false);
-        DBSPClosureExpression makeWindow = bounds.makeWindow(windowKeyType);
-        DBSPSimpleOperator windowBounds = new DBSPApplyOperator(operator.getRelNode(),
-                makeWindow, scalarNow.outputPort(), null);
-        this.addOperator(windowBounds);
-
-        // Filter null keys away; they would not be selected anyway, and the
-        // window operator requires non-nullable keys.
-        DBSPTypeTupleBase inputType = source.getOutputZSetElementType().to(DBSPTypeTupleBase.class);
-        DBSPParameter param = comparisons.getParameter();
-        if (common.getType().mayBeNull) {
-            DBSPClosureExpression nonNull =
-                    common.is_null().not().closure(param);
-            DBSPFilterOperator filter = new DBSPFilterOperator(relNode, nonNull, source.outputPort());
-            this.addOperator(filter);
-            source = filter;
-        }
-
-        // Index input by the temporal key.  When the key is a column, the value omits
-        // that column, and the map after the window puts it back from the key.
-        int keyColumn = bounds.keyColumn(param);
-        DBSPExpression value;
-        if (keyColumn < 0) {
-            value = param.asVariable().deref().applyClone();
-        } else {
-            List<DBSPExpression> valueFields = new ArrayList<>();
-            for (int i = 0; i < inputType.size(); i++)
-                if (i != keyColumn)
-                    valueFields.add(param.asVariable().deref().field(i).applyCloneIfNeeded());
-            value = new DBSPTupleExpression(valueFields, false);
-        }
-        DBSPClosureExpression indexFunction =
-                new DBSPRawTupleExpression(
-                        common.cast(common.getNode(), windowKeyType,
-                                DBSPCastExpression.CastType.SqlUnsafe),
-                        value).closure(param);
-        DBSPTypeIndexedZSet ix = new DBSPTypeIndexedZSet(operator.getRelNode(),
-                windowKeyType,
-                value.getType());
-        DBSPMapIndexOperator index = new DBSPMapIndexOperator(operator.getRelNode(),
-                indexFunction, ix, source.outputPort());
-        this.addOperator(index);
-
-        // Apply window function.  Operator is incremental, so add D & I around it
-        DBSPDifferentiateOperator diffIndex = new DBSPDifferentiateOperator(relNode, index.outputPort());
-        this.addOperator(diffIndex);
-        boolean lowerInclusive = bounds.lower() == null || bounds.lower().inclusive();
-        boolean upperInclusive = bounds.upper() == null || bounds.upper().inclusive();
-        CalciteRelNode windowNode = relNode.copy();
-        FindSourcePositions finder = new FindSourcePositions(this.compiler, false);
-        finder.apply(makeWindow);
-        windowNode.addSourcePositions(finder.positions);
-        DBSPSimpleOperator window = new DBSPWindowOperator(
-                windowNode, lowerInclusive, upperInclusive,
-                // -infinity if not specified
-                bounds.lower() == null, diffIndex.outputPort(), windowBounds.outputPort());
-        this.addOperator(window);
-        DBSPSimpleOperator winInt = new DBSPIntegrateOperator(relNode, window.outputPort());
-        this.addOperator(winInt);
-
-        DBSPSimpleOperator deindex;
-        if (keyColumn < 0) {
-            // Deindex result of window
-            deindex = new DBSPDeindexOperator(relNode, window.getFunctionNode(), winInt.outputPort());
-        } else {
-            // Restore the columns and drop the key
-            DBSPVariablePath var = ix.getKVRefType().var();
-            DBSPExpression[] fields = new DBSPExpression[inputType.size()];
-            for (int i = 0; i < inputType.size(); i++) {
-                if (i == keyColumn) {
-                    // The key has the column's type, except that it cannot be NULL
-                    fields[i] = var.field(0).deref().applyCloneIfNeeded()
-                            .cast(common.getNode(), inputType.getFieldType(i),
-                                    DBSPCastExpression.CastType.SqlUnsafe);
-                } else {
-                    int valueField = i < keyColumn ? i : i - 1;
-                    fields[i] = var.field(1).deref().field(valueField).applyCloneIfNeeded();
-                }
-            }
-            DBSPClosureExpression rebuild = inputType.makeTuple(fields).closure(var);
-            deindex = new DBSPMapOperator(relNode, rebuild, new DBSPTypeZSet(inputType), winInt.outputPort());
-        }
-        this.addOperator(deindex);
-        return deindex;
-    }
-
-    /**
-     * Implement a list of filters, some of which may be temporal filters
-     *
-     * @param operator Original filter operator.
-     * @param filters  A decomposition of the filter's condition into a sequence
-     *                 of Boolean expressions, some of which may be suitable for
-     *                 temporal filters.
-     * @return The replacement for the original filter operator.
-     */
-    DBSPSimpleOperator implementTemporalFilters(DBSPFilterOperator operator,
-                                                List<BooleanExpression> filters) {
-        int nonTemporal = Linq.where(filters, f -> f.is(NonTemporalFilter.class)).size();
-        Utilities.enforce(nonTemporal <= 1);
-        if (nonTemporal == 1) {
-            // Only the last element may be a non-temporal filter
-            Utilities.enforce(Utilities.last(filters).is(NonTemporalFilter.class));
-        }
-        OutputPort current = this.mapped(operator.input());
-        DBSPParameter param = operator.getClosureFunction().parameters[0];
-        for (BooleanExpression expression : filters) {
-            if (expression.is(NonTemporalFilter.class)) {
-                // must be the last in the list
-                return current.simpleNode();
-            } else if (expression.is(TemporalFilterList.class)) {
-                current = this.implementTemporalFilter(
-                        operator, current.simpleNode(), expression.to(TemporalFilterList.class)).outputPort();
-            } else {
-                // NowComparison expressions have been eliminated by combineExpressions
-                DBSPExpression body = expression.to(NoNow.class).noNow().wrapBoolIfNeeded();
-                DBSPClosureExpression closure = body.closure(param);
-                DBSPFilterOperator filter = new DBSPFilterOperator(operator.getRelNode(), closure, current);
-                this.addOperator(filter);
-                current = filter.outputPort();
-            }
-        }
-        return current.simpleNode();
-    }
-
     @Override
     public void postorder(DBSPFilterOperator operator) {
         DBSPClosureExpression function = operator.getClosureFunction();
@@ -493,9 +344,11 @@ public class RewriteNow extends CircuitCloneVisitor {
 
         function = function.ensureTree(this.compiler).to(DBSPClosureExpression.class);
         List<BooleanExpression> filters = this.findTemporalFilters(operator, function);
-        filters = combineExpressions(filters);
+        filters = TemporalFilterWindows.combineExpressions(filters);
         Utilities.enforce(!filters.isEmpty());
-        DBSPSimpleOperator result = this.implementTemporalFilters(operator, filters);
+        DBSPSimpleOperator result = this.windows.implementTemporalFilters(
+                operator.getRelNode(), this.mapped(operator.input()),
+                operator.getClosureFunction().parameters[0], filters);
         // If the last value in the list is a NonTemporalFilter, implement that as well
         BooleanExpression leftOver = Utilities.last(filters);
 
@@ -589,7 +442,7 @@ public class RewriteNow extends CircuitCloneVisitor {
                     TypeCompiler.makeIndexedZSet(DBSPTypeTuple.EMPTY, new DBSPTypeTuple(timestamp)), now.outputPort());
             this.addOperator(this.nowIndexed);
         }
-        this.nowIndexed.addAnnotation(AlwaysMonotone.INSTANCE, DBSPSimpleOperator.class);
+        this.nowIndexed.addAnnotation(AlwaysHasWaterline.INSTANCE, DBSPSimpleOperator.class);
         return VisitDecision.CONTINUE;
     }
 }
