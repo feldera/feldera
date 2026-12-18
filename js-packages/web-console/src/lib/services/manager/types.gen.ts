@@ -1476,6 +1476,57 @@ export type DeltaTableReaderConfig = {
    */
   datetime?: string | null
   /**
+   * Bearer token for the Delta Sharing server.
+   *
+   * The connector sends this token with each request to the server and
+   * cannot renew it. Set exactly one of `delta_sharing_bearer_token`,
+   * `delta_sharing_token_file`, and `delta_sharing_token_endpoint`.
+   */
+  delta_sharing_bearer_token?: string | null
+  /**
+   * OAuth client ID that the connector sends to
+   * `delta_sharing_token_endpoint`.
+   */
+  delta_sharing_client_id?: string | null
+  /**
+   * Private key of the client certificate in PEM format, not encrypted.
+   */
+  delta_sharing_client_key?: string | null
+  /**
+   * Client certificate in PEM format, followed by its intermediate
+   * certificates, if any.
+   */
+  delta_sharing_client_pem?: string | null
+  /**
+   * URL of the Delta Sharing server.
+   *
+   * Required when `uri` has the form
+   * `delta-sharing://<share>.<schema>.<table>`, and not valid otherwise.
+   * This is the `endpoint` field of a sharing profile file. The URL must
+   * start with `https://`.
+   */
+  delta_sharing_endpoint?: string | null
+  /**
+   * URL of the OAuth token endpoint that issues access tokens for the
+   * Delta Sharing server.
+   *
+   * The connector authenticates to this endpoint with the client
+   * certificate in `delta_sharing_client_pem` (OAuth client credentials
+   * with mutual TLS, RFC 8705), and sends the access token to the Delta
+   * Sharing server as the bearer token. Requires `delta_sharing_client_id`,
+   * `delta_sharing_client_pem`, and `delta_sharing_client_key`. The URL
+   * must start with `https://`.
+   */
+  delta_sharing_token_endpoint?: string | null
+  /**
+   * Path of a file that contains an OIDC token for the Delta Sharing
+   * server, for example a projected Kubernetes service account token.
+   *
+   * The connector reads the file again before each request to the server,
+   * and sends its contents as the bearer token.
+   */
+  delta_sharing_token_file?: string | null
+  /**
    * Optional final table version.
    *
    * Valid only when the connector follows the transaction log: `follow`,
@@ -1668,6 +1719,20 @@ export type DeltaTableReaderConfig = {
     | string
     | null
     | DeltaTableChangeFeed
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
     | null
     | string
     | null

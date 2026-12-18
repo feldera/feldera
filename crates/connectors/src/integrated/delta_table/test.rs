@@ -10275,6 +10275,84 @@ pub fn unity_people_2m(engine: &dyn PipelineTestEngine) {
     forget(json_file);
 }
 
+/// Returns the settings of a connector that reads from the Delta Sharing server of
+/// the Databricks workspace, without the bearer token, and a bearer token that the
+/// server accepts.
+///
+/// The endpoint of the server comes from `DELTA_TABLE_TEST_SHARING_ENDPOINT` and the
+/// token from `DELTA_TABLE_TEST_SHARING_TOKEN`. The server offers the tables
+/// `default.people_2m` and `feldera_cdf_test.keyed_merge` of the Unity Catalog tests
+/// in the share `feldera_sharing_test`. Returns `None` if no endpoint is set, which
+/// makes a test skip itself.
+#[cfg(feature = "delta-unity-test")]
+fn sharing_config_and_token() -> Option<(HashMap<String, String>, String)> {
+    let endpoint = std::env::var("DELTA_TABLE_TEST_SHARING_ENDPOINT").unwrap_or_default();
+    if endpoint.is_empty() {
+        println!("DELTA_TABLE_TEST_SHARING_ENDPOINT is unset; skipping");
+        return None;
+    }
+    let config = [
+        ("delta_sharing_endpoint".to_string(), endpoint),
+        ("aws_region".to_string(), "us-west-1".to_string()),
+        // Set long timeout for reading large files from S3.
+        ("timeout".to_string(), "1000 secs".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    Some((
+        config,
+        std::env::var("DELTA_TABLE_TEST_SHARING_TOKEN").unwrap(),
+    ))
+}
+
+/// Read the 2M-record dataset from a Delta Sharing server, with the bearer token in
+/// the connector configuration.
+#[cfg(feature = "delta-unity-test")]
+#[engine_test(serial(delta_s3))]
+pub fn delta_sharing_people_2m(engine: &dyn PipelineTestEngine) {
+    let Some((mut config, token)) = sharing_config_and_token() else {
+        return;
+    };
+    config.insert("delta_sharing_bearer_token".to_string(), token);
+
+    let table_uri = "delta-sharing://feldera_sharing_test.default.people_2m";
+    let json_file = delta_table_snapshot_to_json(engine, table_uri, &people_relation(), &config);
+
+    assert_eq!(file_zset(&people_relation(), &json_file).len(), 2_000_000);
+}
+
+/// Read a partitioned table from a Delta Sharing server, with a bearer token that
+/// the connector reads from a file, and check each row.
+///
+/// `python/tests/platform/fixtures/unity_change_feed.py` builds the table, which
+/// holds 40 rows, one in each partition `a<nn>`. The test reads the current
+/// snapshot, because Databricks removes the files of earlier versions.
+#[cfg(feature = "delta-unity-test")]
+#[engine_test(serial(delta_s3))]
+pub fn delta_sharing_keyed_merge(engine: &dyn PipelineTestEngine) {
+    let Some((mut config, token)) = sharing_config_and_token() else {
+        return;
+    };
+    let token_file = NamedTempFile::new().unwrap();
+    std::fs::write(token_file.path(), token).unwrap();
+    config.insert(
+        "delta_sharing_token_file".to_string(),
+        token_file.path().display().to_string(),
+    );
+
+    let table_uri = "delta-sharing://feldera_sharing_test.feldera_cdf_test.keyed_merge";
+    let json_file = delta_table_snapshot_to_json(engine, table_uri, &basic_relation(), &config);
+
+    let expected: Vec<Value> = (0..40)
+        .map(|id| json!({ "id": id, "b": false, "i": null, "s": format!("a{id:02}") }))
+        .collect();
+    assert_zset_eq(
+        &file_zset(&basic_relation(), &json_file),
+        &rows_zset(&basic_relation(), &expected),
+        "rows of the shared table",
+    );
+}
+
 /// Connector settings that read an unordered snapshot one data file per group.
 fn one_file_per_chunk() -> [(&'static str, Value); 3] {
     [

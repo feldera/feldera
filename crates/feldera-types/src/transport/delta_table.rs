@@ -279,6 +279,12 @@ pub struct DeltaTableWriterConfig {
 
 impl DeltaTableWriterConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if self.uri.starts_with(DELTA_SHARING_URI_PREFIX) {
+            return Err(format!(
+                "a '{DELTA_SHARING_URI_PREFIX}' table is read-only: \
+                 the Delta Sharing protocol has no write operations"
+            ));
+        }
         if self.threads.is_some_and(|t| t == 0) {
             return Err("threads must be greater than 0".to_string());
         }
@@ -788,6 +794,57 @@ pub struct DeltaTableReaderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
 
+    /// URL of the Delta Sharing server.
+    ///
+    /// Required when `uri` has the form
+    /// `delta-sharing://<share>.<schema>.<table>`, and not valid otherwise.
+    /// This is the `endpoint` field of a sharing profile file. The URL must
+    /// start with `https://`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sharing_endpoint: Option<String>,
+
+    /// Bearer token for the Delta Sharing server.
+    ///
+    /// The connector sends this token with each request to the server and
+    /// cannot renew it. Set exactly one of `delta_sharing_bearer_token`,
+    /// `delta_sharing_token_file`, and `delta_sharing_token_endpoint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sharing_bearer_token: Option<String>,
+
+    /// Path of a file that contains an OIDC token for the Delta Sharing
+    /// server, for example a projected Kubernetes service account token.
+    ///
+    /// The connector reads the file again before each request to the server,
+    /// and sends its contents as the bearer token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sharing_token_file: Option<String>,
+
+    /// URL of the OAuth token endpoint that issues access tokens for the
+    /// Delta Sharing server.
+    ///
+    /// The connector authenticates to this endpoint with the client
+    /// certificate in `delta_sharing_client_pem` (OAuth client credentials
+    /// with mutual TLS, RFC 8705), and sends the access token to the Delta
+    /// Sharing server as the bearer token. Requires `delta_sharing_client_id`,
+    /// `delta_sharing_client_pem`, and `delta_sharing_client_key`. The URL
+    /// must start with `https://`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sharing_token_endpoint: Option<String>,
+
+    /// OAuth client ID that the connector sends to
+    /// `delta_sharing_token_endpoint`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sharing_client_id: Option<String>,
+
+    /// Client certificate in PEM format, followed by its intermediate
+    /// certificates, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sharing_client_pem: Option<String>,
+
+    /// Private key of the client certificate in PEM format, not encrypted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_sharing_client_key: Option<String>,
+
     /// Storage options for configuring backend object store.
     ///
     /// For specific options available for different storage backends, see:
@@ -796,6 +853,214 @@ pub struct DeltaTableReaderConfig {
     /// * [Google Cloud Storage options](https://docs.rs/object_store/latest/object_store/gcp/enum.GoogleConfigKey.html)
     #[serde(flatten)]
     pub object_store_config: HashMap<String, String>,
+}
+
+/// The URI scheme of a table on a Delta Sharing server.
+pub const DELTA_SHARING_URI_PREFIX: &str = "delta-sharing://";
+
+/// A table on a Delta Sharing server and the way to authenticate to that
+/// server, as [`DeltaTableReaderConfig::delta_sharing`] reads them from the
+/// connector configuration.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DeltaSharingConfig {
+    /// URL of the Delta Sharing server.
+    pub endpoint: url::Url,
+    pub share: String,
+    pub schema: String,
+    pub table: String,
+    pub auth: DeltaSharingAuth,
+}
+
+/// The credential that a connector presents to a Delta Sharing server.
+#[derive(Clone, Eq, PartialEq)]
+pub enum DeltaSharingAuth {
+    /// A fixed bearer token.
+    BearerToken(String),
+    /// A file whose contents are the bearer token.
+    TokenFile(String),
+    /// An access token from an OAuth token endpoint, to which the client
+    /// certificate is the credential (RFC 8705).
+    ClientCertificate {
+        token_endpoint: url::Url,
+        client_id: String,
+        /// Certificate chain in PEM format, leaf first.
+        client_pem: String,
+        /// Private key in PEM format.
+        client_key: String,
+    },
+}
+
+impl std::fmt::Debug for DeltaSharingAuth {
+    /// Formats the method without the token or the private key.
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BearerToken(_) => f.write_str("BearerToken"),
+            Self::TokenFile(path) => write!(f, "TokenFile({path:?})"),
+            Self::ClientCertificate {
+                token_endpoint,
+                client_id,
+                ..
+            } => write!(
+                f,
+                "ClientCertificate {{ token_endpoint: {:?}, client_id: {client_id:?} }}",
+                token_endpoint.as_str()
+            ),
+        }
+    }
+}
+
+/// Parses `value` as the `https://` URL of the property `name`.
+fn parse_https_url(name: &str, value: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(value).map_err(|e| format!("invalid '{name}' URL: {e}"))?;
+    if url.scheme() != "https" {
+        return Err(format!("'{name}' must be an 'https://' URL"));
+    }
+    Ok(url)
+}
+
+impl DeltaTableReaderConfig {
+    /// `true` if `uri` names a table on a Delta Sharing server.
+    pub fn is_delta_sharing(&self) -> bool {
+        self.uri.starts_with(DELTA_SHARING_URI_PREFIX)
+    }
+
+    /// Reads the Delta Sharing settings of the connector.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(None)` if `uri` does not name a table on a Delta Sharing server,
+    /// and an error message if the settings are incomplete or contradict
+    /// each other.
+    pub fn delta_sharing(&self) -> Result<Option<DeltaSharingConfig>, String> {
+        let properties = [
+            ("delta_sharing_endpoint", &self.delta_sharing_endpoint),
+            (
+                "delta_sharing_bearer_token",
+                &self.delta_sharing_bearer_token,
+            ),
+            ("delta_sharing_token_file", &self.delta_sharing_token_file),
+            (
+                "delta_sharing_token_endpoint",
+                &self.delta_sharing_token_endpoint,
+            ),
+            ("delta_sharing_client_id", &self.delta_sharing_client_id),
+            ("delta_sharing_client_pem", &self.delta_sharing_client_pem),
+            ("delta_sharing_client_key", &self.delta_sharing_client_key),
+        ];
+
+        let Some(name) = self.uri.strip_prefix(DELTA_SHARING_URI_PREFIX) else {
+            return match properties.iter().find(|(_, value)| value.is_some()) {
+                Some((property, _)) => Err(format!(
+                    "'{property}' is valid only when 'uri' has the form \
+                     '{DELTA_SHARING_URI_PREFIX}<share>.<schema>.<table>'"
+                )),
+                None => Ok(None),
+            };
+        };
+
+        // The last two parts are the schema and the table, so only the share
+        // name can contain periods.
+        let mut parts = name.rsplitn(3, '.');
+        let (table, schema, share) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(table), Some(schema), Some(share))
+                if !table.is_empty() && !schema.is_empty() && !share.is_empty() =>
+            {
+                (table, schema, share)
+            }
+            _ => {
+                return Err(format!(
+                    "invalid Delta Sharing table URI '{}': expected \
+                     '{DELTA_SHARING_URI_PREFIX}<share>.<schema>.<table>'",
+                    self.uri
+                ));
+            }
+        };
+
+        let endpoint = self.delta_sharing_endpoint.as_deref().ok_or_else(|| {
+            format!("a '{DELTA_SHARING_URI_PREFIX}' table URI requires 'delta_sharing_endpoint'")
+        })?;
+        let endpoint = parse_https_url("delta_sharing_endpoint", endpoint)?;
+
+        // The server supplies the storage credentials, so a configured one
+        // would have no effect.
+        let mut storage_credential = self
+            .object_store_config
+            .keys()
+            .find(|key| {
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "aws_access_key_id" | "access_key_id"
+                )
+            })
+            .cloned();
+        super::object_store::visit_credentials(&self.object_store_config, &mut |key, _| {
+            storage_credential.get_or_insert_with(|| key.to_string());
+        });
+        if let Some(key) = storage_credential {
+            return Err(format!(
+                "'{key}' is not valid with a '{DELTA_SHARING_URI_PREFIX}' table URI: \
+                 the Delta Sharing server supplies the storage credentials"
+            ));
+        }
+
+        let client_certificate = [
+            ("delta_sharing_client_id", &self.delta_sharing_client_id),
+            ("delta_sharing_client_pem", &self.delta_sharing_client_pem),
+            ("delta_sharing_client_key", &self.delta_sharing_client_key),
+        ];
+
+        let auth = match (
+            &self.delta_sharing_bearer_token,
+            &self.delta_sharing_token_file,
+            &self.delta_sharing_token_endpoint,
+        ) {
+            (Some(token), None, None) => DeltaSharingAuth::BearerToken(token.clone()),
+            (None, Some(path), None) => DeltaSharingAuth::TokenFile(path.clone()),
+            (None, None, Some(token_endpoint)) => {
+                let [client_id, client_pem, client_key] =
+                    client_certificate.map(|(name, value)| {
+                        value.clone().ok_or_else(|| {
+                            format!("'delta_sharing_token_endpoint' requires '{name}'")
+                        })
+                    });
+                DeltaSharingAuth::ClientCertificate {
+                    token_endpoint: parse_https_url(
+                        "delta_sharing_token_endpoint",
+                        token_endpoint,
+                    )?,
+                    client_id: client_id?,
+                    client_pem: client_pem?,
+                    client_key: client_key?,
+                }
+            }
+            (None, None, None) => {
+                return Err(format!(
+                    "a '{DELTA_SHARING_URI_PREFIX}' table URI requires one of \
+                     'delta_sharing_bearer_token', 'delta_sharing_token_file', and \
+                     'delta_sharing_token_endpoint'"
+                ));
+            }
+            _ => {
+                return Err("set only one of 'delta_sharing_bearer_token', \
+                     'delta_sharing_token_file', and 'delta_sharing_token_endpoint'"
+                    .to_string());
+            }
+        };
+
+        if self.delta_sharing_token_endpoint.is_none()
+            && let Some((name, _)) = client_certificate.iter().find(|(_, value)| value.is_some())
+        {
+            return Err(format!("'{name}' requires 'delta_sharing_token_endpoint'"));
+        }
+
+        Ok(Some(DeltaSharingConfig {
+            endpoint,
+            share: share.to_string(),
+            schema: schema.to_string(),
+            table: table.to_string(),
+            auth,
+        }))
+    }
 }
 
 impl DeltaTableReaderConfig {
@@ -816,6 +1081,12 @@ impl crate::sensitive::SensitiveValues for DeltaTableReaderConfig {
     fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
         crate::sensitive::visit_url("uri", &self.uri, visit);
         super::object_store::visit_credentials(&self.object_store_config, visit);
+        if let Some(token) = &self.delta_sharing_bearer_token {
+            visit("delta_sharing_bearer_token", token);
+        }
+        if let Some(key) = &self.delta_sharing_client_key {
+            visit("delta_sharing_client_key", key);
+        }
     }
 }
 
@@ -1272,6 +1543,7 @@ impl DeltaTableReaderConfig {
         if self.scan_parallelism.is_some_and(|n| n == 0) {
             return Err("'scan_parallelism' must be greater than 0".to_string());
         }
+        self.delta_sharing()?;
         Ok(())
     }
 
@@ -1376,5 +1648,224 @@ impl DeltaTableReaderConfig {
     /// The table URI for logs and errors, without credentials.
     pub fn display_uri(&self) -> String {
         url_without_credentials(&self.uri)
+    }
+}
+
+#[cfg(test)]
+mod delta_sharing_tests {
+    use super::*;
+    use crate::sensitive::SensitiveValues;
+
+    const BEARER: &str = r#""delta_sharing_bearer_token":"secret-token""#;
+    const ENDPOINT: &str = r#""delta_sharing_endpoint":"https://sharing.example.com/api""#;
+    const CERTIFICATE: &str = r#""delta_sharing_token_endpoint":"https://auth.example.com/token",
+        "delta_sharing_client_id":"client-1",
+        "delta_sharing_client_pem":"CERTIFICATE",
+        "delta_sharing_client_key":"PRIVATE KEY""#;
+
+    /// A reader config for `uri` with the JSON properties in `extra`.
+    fn config(uri: &str, extra: &[&str]) -> DeltaTableReaderConfig {
+        let mut properties = vec![format!(r#""uri":"{uri}","mode":"snapshot""#)];
+        properties.extend(extra.iter().map(|property| property.to_string()));
+        serde_json::from_str(&format!("{{{}}}", properties.join(","))).unwrap()
+    }
+
+    /// The validation error of a shared table with the properties in `extra`.
+    fn error(extra: &[&str]) -> String {
+        config("delta-sharing://share.schema.table", extra)
+            .validate()
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_table_uri_without_the_scheme_is_not_a_shared_table() {
+        let config = config("s3://bucket/table", &[]);
+        assert!(!config.is_delta_sharing());
+        assert_eq!(config.delta_sharing(), Ok(None));
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn each_authentication_method_is_read() {
+        let shared = |extra: &[&str]| {
+            config("delta-sharing://share.schema.table", extra)
+                .delta_sharing()
+                .unwrap()
+                .unwrap()
+        };
+
+        let bearer = shared(&[ENDPOINT, BEARER]);
+        assert_eq!(bearer.endpoint.as_str(), "https://sharing.example.com/api");
+        assert_eq!(
+            (&*bearer.share, &*bearer.schema, &*bearer.table),
+            ("share", "schema", "table")
+        );
+        assert_eq!(
+            bearer.auth,
+            DeltaSharingAuth::BearerToken("secret-token".to_string())
+        );
+
+        let file = shared(&[ENDPOINT, r#""delta_sharing_token_file":"/run/token""#]);
+        assert_eq!(
+            file.auth,
+            DeltaSharingAuth::TokenFile("/run/token".to_string())
+        );
+
+        let certificate = shared(&[ENDPOINT, CERTIFICATE]);
+        assert_eq!(
+            certificate.auth,
+            DeltaSharingAuth::ClientCertificate {
+                token_endpoint: "https://auth.example.com/token".parse().unwrap(),
+                client_id: "client-1".to_string(),
+                client_pem: "CERTIFICATE".to_string(),
+                client_key: "PRIVATE KEY".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn periods_belong_to_the_share_name() {
+        let shared = config("delta-sharing://a.b.schema.table", &[ENDPOINT, BEARER])
+            .delta_sharing()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (&*shared.share, &*shared.schema, &*shared.table),
+            ("a.b", "schema", "table")
+        );
+    }
+
+    #[test]
+    fn a_table_name_needs_three_parts() {
+        for uri in [
+            "delta-sharing://schema.table",
+            "delta-sharing://share..table",
+            "delta-sharing://share.schema.",
+            "delta-sharing://",
+        ] {
+            let error = config(uri, &[ENDPOINT, BEARER]).validate().unwrap_err();
+            assert!(error.contains("<share>.<schema>.<table>"), "{uri}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_endpoints_must_use_https() {
+        assert!(error(&[BEARER]).contains("requires 'delta_sharing_endpoint'"));
+
+        let plain = r#""delta_sharing_endpoint":"http://sharing.example.com""#;
+        assert!(error(&[plain, BEARER]).contains("'delta_sharing_endpoint' must be an 'https://'"));
+
+        let token_endpoint = CERTIFICATE.replace("https://auth", "http://auth");
+        assert!(
+            error(&[ENDPOINT, &token_endpoint])
+                .contains("'delta_sharing_token_endpoint' must be an 'https://'")
+        );
+    }
+
+    #[test]
+    fn exactly_one_authentication_method_is_accepted() {
+        assert!(error(&[ENDPOINT]).contains("requires one of"));
+
+        let file = r#""delta_sharing_token_file":"/run/token""#;
+        assert!(error(&[ENDPOINT, BEARER, file]).contains("set only one of"));
+        assert!(error(&[ENDPOINT, BEARER, CERTIFICATE]).contains("set only one of"));
+    }
+
+    #[test]
+    fn the_client_certificate_properties_go_together() {
+        for missing in [
+            "delta_sharing_client_id",
+            "delta_sharing_client_pem",
+            "delta_sharing_client_key",
+        ] {
+            let incomplete: Vec<&str> = CERTIFICATE
+                .split(',')
+                .filter(|property| !property.contains(missing))
+                .collect();
+            let message = error(&[ENDPOINT, &incomplete.join(",")]);
+            assert!(
+                message.contains(&format!("requires '{missing}'")),
+                "{message}"
+            );
+        }
+
+        let stray = r#""delta_sharing_client_id":"client-1""#;
+        assert!(
+            error(&[ENDPOINT, BEARER, stray])
+                .contains("'delta_sharing_client_id' requires 'delta_sharing_token_endpoint'")
+        );
+    }
+
+    #[test]
+    fn storage_credentials_are_refused() {
+        for credential in [
+            r#""aws_access_key_id":"AKIA""#,
+            r#""aws_secret_access_key":"secret""#,
+            r#""azure_storage_sas_key":"sig=1""#,
+            r#""google_service_account_key":"{}""#,
+        ] {
+            let message = error(&[ENDPOINT, BEARER, credential]);
+            assert!(
+                message.contains("supplies the storage credentials"),
+                "{message}"
+            );
+        }
+
+        // Other storage options stay valid.
+        let region = r#""aws_region":"us-west-1""#;
+        assert!(
+            config("delta-sharing://s.s.t", &[ENDPOINT, BEARER, region])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn sharing_properties_need_a_sharing_uri() {
+        let message = config("s3://bucket/table", &[ENDPOINT])
+            .validate()
+            .unwrap_err();
+        assert!(message.contains("'delta_sharing_endpoint' is valid only when"));
+    }
+
+    #[test]
+    fn the_token_and_the_key_are_sensitive() {
+        let mut names = Vec::new();
+        config("delta-sharing://s.s.t", &[ENDPOINT, BEARER])
+            .visit_sensitive_values(&mut |name, value| names.push((name.to_string(), value.len())));
+        config("delta-sharing://s.s.t", &[ENDPOINT, CERTIFICATE])
+            .visit_sensitive_values(&mut |name, value| names.push((name.to_string(), value.len())));
+        assert_eq!(
+            names,
+            [
+                (
+                    "delta_sharing_bearer_token".to_string(),
+                    "secret-token".len()
+                ),
+                ("delta_sharing_client_key".to_string(), "PRIVATE KEY".len()),
+            ]
+        );
+
+        let debug = format!(
+            "{:?}",
+            config("delta-sharing://s.s.t", &[ENDPOINT, CERTIFICATE]).delta_sharing()
+        );
+        assert!(
+            !debug.contains("PRIVATE KEY") && debug.contains("client-1"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn unset_properties_are_not_serialized() {
+        let serialized = serde_json::to_string(&config("s3://bucket/table", &[])).unwrap();
+        assert!(!serialized.contains("delta_sharing"), "{serialized}");
+    }
+
+    #[test]
+    fn an_output_connector_refuses_a_shared_table() {
+        let writer: DeltaTableWriterConfig =
+            serde_json::from_str(r#"{"uri":"delta-sharing://share.schema.table"}"#).unwrap();
+        assert!(writer.validate().unwrap_err().contains("read-only"));
     }
 }

@@ -5261,6 +5261,7 @@ mod local_file_uri_tests {
             "az://c/t",
             "abfss://c@a/t",
             "uc://c.s.t",
+            "delta-sharing://s.c.t",
         ] {
             assert!(delta(uri).local_file_uris(false).is_empty(), "{uri}");
         }

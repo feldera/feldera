@@ -9,6 +9,7 @@ use crate::integrated::delta_table::deletion_vector::{
     MaskedFile, ReadMode, filtered_parquet_table, read_deletion_vector,
 };
 use crate::integrated::delta_table::field_id_adapter::FieldIdAdapterFactory;
+use crate::integrated::delta_table::sharing::{SharedTableStorage, SharingClient, open_storage};
 use crate::integrated::delta_table::table_error_text;
 use crate::integrated::delta_table::{
     ReadSchema, delta_input_serde_config, register_storage_handlers,
@@ -71,6 +72,7 @@ use deltalake::kernel::{
     Action, Add as AddAction, AddCDCFile as AddCdcAction, DeletionVectorDescriptor,
     Remove as RemoveAction,
 };
+use deltalake::logstore::object_store::ObjectStore;
 use deltalake::logstore::{self, IORuntime};
 use deltalake::table::builder::ensure_table_uri;
 use deltalake::table::config::TablePropertiesExt;
@@ -1798,6 +1800,16 @@ fn eval_delete_filter(expr: &dyn PhysicalExpr, batch: &RecordBatch) -> AnyResult
         .collect())
 }
 
+/// Where a Delta table is stored.
+struct TableSource {
+    /// The URL of the table directory.
+    url: url::Url,
+    /// The object store to read the table from, with `/` at the root of the
+    /// bucket or container. `None` if delta-rs derives the store from `url`
+    /// and the storage options.
+    store: Option<Arc<dyn ObjectStore>>,
+}
+
 struct DeltaTableInputEndpointInner {
     endpoint_name: String,
     schema: Relation,
@@ -1851,6 +1863,10 @@ struct DeltaTableInputEndpointInner {
     ///   later null-fills for earlier commits, and a dropped column is ignored
     ///   once gone.
     schema_table: Mutex<Option<Arc<DeltaTable>>>,
+
+    /// The object store of a table on a Delta Sharing server, which
+    /// [`table_source`](Self::table_source) opens on its first call.
+    shared_table: tokio::sync::OnceCell<SharedTableStorage>,
 
     /// Whether the table records a change feed, as of the last `metaData`
     /// action the connector read.
@@ -1943,6 +1959,7 @@ impl DeltaTableInputEndpointInner {
             used_sql_columns: OnceLock::new(),
             config_referenced_columns: OnceLock::new(),
             schema_table: Mutex::new(None),
+            shared_table: tokio::sync::OnceCell::new(),
             change_data_feed_enabled: AtomicBool::new(false),
             distributed,
             redactor,
@@ -3719,6 +3736,61 @@ impl DeltaTableInputEndpointInner {
         }
     }
 
+    /// Finds where the table that the configuration names is stored.
+    ///
+    /// For a table on a Delta Sharing server, the first call asks the server
+    /// for the storage location of the table and opens its object store.
+    /// Later calls return the same store, which keeps its credentials
+    /// current.
+    async fn table_source(&self) -> AnyResult<TableSource> {
+        let Some(sharing) = self.config.delta_sharing().map_err(|e| anyhow!(e))? else {
+            let url = ensure_table_uri(&self.config.uri).map_err(|e| {
+                anyhow!(
+                    "{}",
+                    table_error_text("invalid Delta table uri", &self.config.uri, &e.to_string())
+                )
+            })?;
+            return Ok(TableSource { url, store: None });
+        };
+
+        let shared = self
+            .shared_table
+            .get_or_try_init(|| async {
+                let client = Arc::new(SharingClient::new(&sharing)?);
+                let shared = open_storage(
+                    client,
+                    &self.config.object_store_config,
+                    IORuntime::RT(TOKIO_DEDICATED_IO.handle().clone()),
+                )
+                .await?;
+                info!(
+                    "delta_table {}: shared table '{}' is stored at '{}'",
+                    &self.endpoint_name,
+                    self.config.display_uri(),
+                    shared.location
+                );
+                AnyResult::<_>::Ok(shared)
+            })
+            .await?;
+        Ok(TableSource {
+            url: shared.location.clone(),
+            store: Some(shared.store.clone()),
+        })
+    }
+
+    /// Returns a builder for the table at `source`, with the storage settings
+    /// of the connector.
+    fn table_builder(&self, source: &TableSource) -> AnyResult<DeltaTableBuilder> {
+        let builder = DeltaTableBuilder::from_url(source.url.clone())
+            .map_err(|e| anyhow!("invalid Delta table URL '{}': {e}", source.url))?
+            .with_storage_options(self.config.object_store_config.clone())
+            .with_io_runtime(IORuntime::RT(TOKIO_DEDICATED_IO.handle().clone()));
+        Ok(match &source.store {
+            Some(store) => builder.with_storage_backend(store.clone(), source.url.clone()),
+            None => builder,
+        })
+    }
+
     /// Open existing delta table.  Use version or timestamp specified in the configuration, if any.
     async fn open_table(&self) -> Result<DeltaTable, ControllerError> {
         debug!(
@@ -3727,12 +3799,8 @@ impl DeltaTableInputEndpointInner {
             self.config.display_uri()
         );
 
-        // DeltaTableBuilder::from_uri panics on error, so we use `from_valid_uri` instead.
-        let url = ensure_table_uri(&self.config.uri).map_err(|e| {
-            ControllerError::invalid_transport_configuration(
-                &self.endpoint_name,
-                &table_error_text("invalid Delta table uri", &self.config.uri, &e.to_string()),
-            )
+        let source = self.table_source().await.map_err(|e| {
+            ControllerError::invalid_transport_configuration(&self.endpoint_name, &format!("{e:#}"))
         })?;
 
         let delta_table: DeltaTable = {
@@ -3751,15 +3819,12 @@ impl DeltaTableInputEndpointInner {
 
             loop {
                 // DeltaTableBuilder doesn't implement Clone, so we need to create a new instance every time.
-                let table_builder = DeltaTableBuilder::from_url(url.clone())
-                    .map_err(|e| {
-                        ControllerError::invalid_transport_configuration(
-                            &self.endpoint_name,
-                            &format!("invalid Delta table URL '{url}': {e}"),
-                        )
-                    })?
-                    .with_storage_options(self.config.object_store_config.clone())
-                    .with_io_runtime(IORuntime::RT(TOKIO_DEDICATED_IO.handle().clone()));
+                let table_builder = self.table_builder(&source).map_err(|e| {
+                    ControllerError::invalid_transport_configuration(
+                        &self.endpoint_name,
+                        &format!("{e:#}"),
+                    )
+                })?;
 
                 let table_builder = if let Some(DeltaResumeInfo {
                     version: Some(version),
@@ -5415,22 +5480,14 @@ impl DeltaTableInputEndpointInner {
         if self.schema_snapshot().version() == Some(version) {
             return Ok(());
         }
-        let url = ensure_table_uri(&self.config.uri).map_err(|e| {
-            anyhow!(
-                "{}",
-                table_error_text("invalid Delta table uri", &self.config.uri, &e.to_string())
-            )
-        })?;
+        let source = self.table_source().await?;
         let table = self
             .retry(
                 &format!("error loading Delta table schema at version {version}"),
                 Some("delta-schema-load"),
                 || async {
                     // DeltaTableBuilder isn't Clone, so build it anew on each retry.
-                    DeltaTableBuilder::from_url(url.clone())
-                        .map_err(|e| anyhow!("invalid Delta table URL '{url}': {e}"))?
-                        .with_storage_options(self.config.object_store_config.clone())
-                        .with_io_runtime(IORuntime::RT(TOKIO_DEDICATED_IO.handle().clone()))
+                    self.table_builder(&source)?
                         .with_version(version)
                         .load()
                         .await
