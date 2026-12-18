@@ -1,3 +1,4 @@
+use super::nan_skipping::{GuardFloatFilters, guard_float_conjuncts};
 use crate::catalog::{ArrowStream, InputCollectionHandle};
 use crate::format::InputBuffer;
 use crate::integrated::DistributedInput;
@@ -1924,6 +1925,8 @@ impl DeltaTableInputEndpointInner {
         consumer.set_custom_metrics(Arc::clone(&metrics) as Arc<dyn ConnectorMetrics>);
 
         let resume_status = resume_info.unwrap_or_else(DeltaResumeInfo::initial);
+
+        datafusion.add_analyzer_rule(Arc::new(GuardFloatFilters));
 
         let endpoint = Self {
             endpoint_name: endpoint_name.to_string(),
@@ -4076,6 +4079,8 @@ impl DeltaTableInputEndpointInner {
             let expr = expr
                 .rewrite(&mut TypeCoercionRewriter::new(&df_schema))
                 .data()?;
+            // As `GuardFloatFilters` does for the single-host reader.
+            let expr = guard_float_conjuncts(expr, &df_schema);
             let expr = ExprSimplifier::new(
                 SimplifyContext::builder()
                     .with_schema(Arc::new(df_schema))
@@ -8103,7 +8108,10 @@ pub mod distributed_snapshot_tests {
         DeltaTableInputEndpointInner::new(
             "t.delta",
             config,
-            SessionContext::new(),
+            // As the connector plans: see `plan_listing_without_statistics`.
+            SessionContext::new_with_config(super::plan_listing_without_statistics(
+                Default::default(),
+            )),
             Box::new(consumer),
             relation,
             resume_info,
@@ -9591,6 +9599,166 @@ pub mod distributed_snapshot_tests {
                 }
             }
         }
+    }
+
+    /// Returns the sorted `id`s that `query` returns.
+    #[cfg(test)]
+    async fn query_ids(ctx: &SessionContext, query: &str) -> Vec<i64> {
+        let batches = ctx.sql(query).await.unwrap().collect().await.unwrap();
+        let mut ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        ids.sort();
+        ids
+    }
+
+    /// A filter on a DOUBLE column keeps the same rows as in memory, although
+    /// Parquet and the Delta log leave NaN out of a column's min and max: it
+    /// keeps a NaN row that it matches (#8086), and does not read a file whose
+    /// min and max are equal as a constant.  That holds for each way of
+    /// reading the snapshot: one host, several hosts, and one chunk of files.
+    #[tokio::test]
+    async fn filters_keep_nan_rows() {
+        use arrow::array::Float64Array;
+        use futures_util::TryStreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().display());
+        let mut table = CreateBuilder::new()
+            .with_location(&uri)
+            .with_columns([
+                StructField::new("id", DataType::Primitive(PrimitiveType::Long), false),
+                StructField::new("x", DataType::Primitive(PrimitiveType::Double), true),
+            ])
+            .await
+            .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int64, false),
+            ArrowField::new("x", ArrowDataType::Float64, true),
+        ]));
+        // One file per write.  A NaN is in a file whose max is 50, a -NaN in a
+        // file whose min is 50, and one file holds only NaN.
+        let writes: [&[(i64, Option<f64>)]; 6] = [
+            &[(0, Some(1.0)), (1, Some(2.0)), (2, Some(5.0))],
+            &[(10, Some(40.0)), (11, Some(50.0)), (12, Some(f64::NAN))],
+            &[(20, Some(200.0)), (21, Some(300.0))],
+            &[(30, Some(f64::NAN))],
+            &[(40, None), (41, Some(-f64::NAN))],
+            &[(50, Some(50.0)), (51, Some(-f64::NAN))],
+        ];
+        let mut batches = Vec::new();
+        for rows in writes {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.1))),
+                ],
+            )
+            .unwrap();
+            batches.push(batch.clone());
+            table = table
+                .write(vec![batch])
+                .with_save_mode(SaveMode::Append)
+                .await
+                .unwrap();
+        }
+        let table = Arc::new(table);
+        #[allow(deprecated)]
+        let adds = table
+            .get_active_add_actions_by_predicate(None)
+            .map_ok(|file| file.add_action())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(adds.len(), writes.len());
+
+        let memory = SessionContext::new();
+        memory
+            .register_table(
+                "t",
+                Arc::new(MemTable::try_new(schema.clone(), vec![batches]).unwrap()),
+            )
+            .unwrap();
+
+        for filter in [
+            "x > 100",
+            "x >= 100",
+            "x <> 50",
+            "not (x <= 100)",
+            "x > 100 or id = 0",
+            "x > 100 and id >= 0",
+            "x between 100 and cast('NaN' as double)",
+            "x = cast('NaN' as double)",
+            "x not in (1, 2)",
+            "abs(x) > 100",
+            "x > id",
+            "x < 10",
+            "x = 50",
+            "x in (1, 50)",
+            "x is null",
+            "x is not null",
+        ] {
+            let expected = query_ids(&memory, &format!("select id from t where {filter}")).await;
+            let config = json!({"uri": uri, "mode": "snapshot", "filter": filter});
+            let endpoint =
+                endpoint_with_consumer(config.clone(), None, None, MockInputConsumer::new());
+            assert_eq!(
+                read_filtered(&endpoint, &table, filter).await,
+                expected,
+                "{filter}: one host"
+            );
+
+            endpoint
+                .register_snapshot_chunk(&table, &adds)
+                .await
+                .unwrap();
+            assert_eq!(
+                query_ids(
+                    &endpoint.datafusion,
+                    &format!(
+                        "select id from {} where {filter}",
+                        super::SNAPSHOT_CHUNK_TABLE
+                    )
+                )
+                .await,
+                expected,
+                "{filter}: a chunk"
+            );
+
+            for n_hosts in [2, 3] {
+                let mut hosts = Vec::new();
+                for host in 0..n_hosts {
+                    let shard =
+                        InputShard::new(host, n_hosts, InputDistribution { home: 1 }).unwrap();
+                    let endpoint = endpoint_with_consumer(
+                        config.clone(),
+                        Some(shard),
+                        None,
+                        MockInputConsumer::new(),
+                    );
+                    hosts.extend(read_filtered(&endpoint, &table, filter).await);
+                }
+                hosts.sort();
+                assert_eq!(hosts, expected, "{filter}: {n_hosts} hosts");
+            }
+        }
+
+        // The test means something only if NaN satisfies some of the filters.
+        assert!(
+            query_ids(&memory, "select id from t where x > 100")
+                .await
+                .contains(&12)
+        );
     }
 
     /// A host records the files that the hosts divide in its checkpoint while
