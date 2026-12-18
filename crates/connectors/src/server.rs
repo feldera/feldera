@@ -7722,6 +7722,145 @@ pub mod test_http {
         })
     }
 
+    /// An ad-hoc query that returns 10^9 rows from the 1000 rows of `test_output1`, so it runs
+    /// much longer than a test waits.
+    const SLOW_ADHOC_QUERY: &str = "SELECT a.id, b.id AS b_id, c.id AS c_id \
+        FROM test_output1 a CROSS JOIN test_output1 b CROSS JOIN test_output1 c";
+
+    /// Starts a pipeline whose `test_output1` holds 1000 rows.
+    async fn start_adhoc_test_server(engine: &dyn PipelineTestEngine) -> TestServer {
+        let server = start_test_server(
+            engine,
+            &json!({"name": "test", "inputs": {}, "outputs": {}}),
+            Uuid::new_v4(),
+        )
+        .await;
+        start_pipeline(&server).await;
+        send_input(&server, &test_batches(0, 1000)).await;
+        server
+    }
+
+    /// Sends `sql` as an ad-hoc query with JSON output on the websocket `ws`.
+    async fn send_adhoc_ws_query<S>(ws: &mut S, sql: &str)
+    where
+        S: futures::Sink<awc::ws::Message, Error = awc::error::WsProtocolError> + Unpin,
+    {
+        use futures::SinkExt;
+        let request = json!({"sql": sql, "format": "json"}).to_string();
+        ws.send(awc::ws::Message::Text(request.into()))
+            .await
+            .unwrap();
+    }
+
+    /// Returns the next frame on `ws` that is not a data frame, or `None` at the end of the
+    /// stream. Fails if no such frame comes within 10 s.
+    async fn next_ws_control_frame<S>(ws: &mut S) -> Option<awc::ws::Frame>
+    where
+        S: Stream<Item = Result<awc::ws::Frame, awc::error::WsProtocolError>> + Unpin,
+    {
+        use futures::StreamExt;
+        let next = async {
+            while let Some(frame) = ws.next().await {
+                match frame.unwrap() {
+                    awc::ws::Frame::Text(_)
+                    | awc::ws::Frame::Binary(_)
+                    | awc::ws::Frame::Continuation(_) => {}
+                    control => return Some(control),
+                }
+            }
+            None
+        };
+        timeout(Duration::from_secs(10), next)
+            .await
+            .expect("no control frame within 10 s")
+    }
+
+    /// Waits for the first data frame of a query on `ws`, so the query runs.
+    async fn wait_for_ws_data<S>(ws: &mut S)
+    where
+        S: Stream<Item = Result<awc::ws::Frame, awc::error::WsProtocolError>> + Unpin,
+    {
+        use futures::StreamExt;
+        let frame = timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("no data within 10 s");
+        assert!(
+            matches!(frame, Some(Ok(awc::ws::Frame::Text(_)))),
+            "{frame:?}"
+        );
+    }
+
+    /// An ad-hoc query over a websocket returns its rows, then the server closes the
+    /// websocket normally.
+    #[engine_test]
+    pub fn adhoc_websocket_query_completes(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            use futures::StreamExt;
+            ensure_default_crypto_provider();
+            let mut server = start_adhoc_test_server(engine).await;
+
+            let mut ws = server.ws_at("/query").await.unwrap();
+            send_adhoc_ws_query(&mut ws, "SELECT COUNT(*) AS c FROM test_output1").await;
+            let mut text = String::new();
+            let close = loop {
+                match timeout(Duration::from_secs(10), ws.next()).await.unwrap() {
+                    Some(Ok(awc::ws::Frame::Text(bytes))) => {
+                        text.push_str(std::str::from_utf8(&bytes).unwrap())
+                    }
+                    frame => break frame,
+                }
+            };
+            assert!(text.contains(r#""c":1000"#), "{text}");
+            assert!(
+                matches!(
+                    &close,
+                    Some(Ok(awc::ws::Frame::Close(Some(reason))))
+                        if reason.code == awc::ws::CloseCode::Normal
+                ),
+                "{close:?}"
+            );
+        })
+    }
+
+    /// When the client closes the websocket of a running ad-hoc query, the server stops the
+    /// query and answers the close at once, not when the query ends.
+    #[engine_test]
+    pub fn adhoc_websocket_close_stops_query(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            use futures::SinkExt;
+            ensure_default_crypto_provider();
+            let mut server = start_adhoc_test_server(engine).await;
+
+            let mut ws = server.ws_at("/query").await.unwrap();
+            send_adhoc_ws_query(&mut ws, SLOW_ADHOC_QUERY).await;
+            wait_for_ws_data(&mut ws).await;
+            ws.send(awc::ws::Message::Close(None)).await.unwrap();
+            let frame = next_ws_control_frame(&mut ws).await;
+            assert!(matches!(frame, Some(awc::ws::Frame::Close(_))), "{frame:?}");
+        })
+    }
+
+    /// The server answers a ping while an ad-hoc query runs.
+    #[engine_test]
+    pub fn adhoc_websocket_ping_during_query(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            use futures::SinkExt;
+            ensure_default_crypto_provider();
+            let mut server = start_adhoc_test_server(engine).await;
+
+            let mut ws = server.ws_at("/query").await.unwrap();
+            send_adhoc_ws_query(&mut ws, SLOW_ADHOC_QUERY).await;
+            wait_for_ws_data(&mut ws).await;
+            ws.send(awc::ws::Message::Ping("p".into())).await.unwrap();
+            let frame = next_ws_control_frame(&mut ws).await;
+            assert!(
+                matches!(&frame, Some(awc::ws::Frame::Pong(bytes)) if &bytes[..] == b"p"),
+                "{frame:?}"
+            );
+            ws.send(awc::ws::Message::Close(None)).await.unwrap();
+        })
+    }
+
     /// `POST /testing/load` replaces the running program: the loader builds the new circuit,
     /// with the UDF library that the request names, and the new program starts without the
     /// rows of the old one, behind new ingress endpoints.

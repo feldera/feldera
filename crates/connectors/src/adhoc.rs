@@ -1,7 +1,10 @@
 use crate::controller::ConsistentSnapshot;
 use crate::{Controller, PipelineError};
 use actix_web::{HttpRequest, HttpResponse, http::header, web::Payload};
-use actix_ws::{AggregatedMessage, CloseCode, CloseReason, Closed, Session as WsSession};
+use actix_ws::{
+    AggregatedMessage, AggregatedMessageStream, CloseCode, CloseReason, Closed,
+    Session as WsSession,
+};
 use datafusion::common::metadata::ScalarAndMetadata;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchema, ParamValues};
@@ -20,7 +23,8 @@ use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
-use tracing::warn;
+use std::time::Instant;
+use tracing::{debug, info, warn};
 
 mod executor;
 mod format;
@@ -42,11 +46,12 @@ async fn ws_close(ws_session: WsSession, code: CloseCode) {
         .await;
 }
 
+/// Runs the query and sends its result. Returns whether the query ran without an error.
 async fn adhoc_query_handler(
     df: DataFrame,
     mut ws_session: WsSession,
     args: AdhocQueryArgs,
-) -> Result<(), Closed> {
+) -> Result<bool, Closed> {
     // Set up execution before encoding. Planning and execute-time-setup
     // errors (e.g. selecting from a non-materialized source) surface here;
     // report them on the websocket and close, matching the per-format error
@@ -58,7 +63,7 @@ async fn adhoc_query_handler(
                 .text(serde_json::to_string(&e).unwrap_or_else(|_| e.to_string()))
                 .await?;
             ws_close(ws_session, CloseCode::Error).await;
-            return Ok(());
+            return Ok(false);
         }
     };
 
@@ -73,7 +78,7 @@ async fn adhoc_query_handler(
                     Err(e) => {
                         ws_session.text(format!("ERROR: {}", e)).await?;
                         ws_close(ws_session, CloseCode::Error).await;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
@@ -90,7 +95,7 @@ async fn adhoc_query_handler(
                             .text(serde_json::to_string(&json_err).unwrap())
                             .await?;
                         ws_close(ws_session, CloseCode::Error).await;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
@@ -113,7 +118,7 @@ async fn adhoc_query_handler(
                             )
                             .await?;
                         ws_close(ws_session, CloseCode::Error).await;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
@@ -134,7 +139,7 @@ async fn adhoc_query_handler(
                             )
                             .await?;
                         ws_close(ws_session, CloseCode::Error).await;
-                        break;
+                        return Ok(false);
                     }
                 }
             }
@@ -150,12 +155,29 @@ async fn adhoc_query_handler(
                         .text(serde_json::to_string(&e).unwrap_or(e.to_string()))
                         .await?;
                     ws_close(ws_session, CloseCode::Error).await;
+                    return Ok(false);
                 }
             }
         }
     }
 
-    Ok(())
+    Ok(true)
+}
+
+/// Reads client messages while a query runs, and answers pings. Returns when the
+/// client closes the connection.
+async fn wait_for_client_close(stream: &mut AggregatedMessageStream, mut ws_session: WsSession) {
+    while let Some(msg) = stream.next().await {
+        match msg {
+            Ok(AggregatedMessage::Ping(msg)) => {
+                if ws_session.pong(&msg).await.is_err() {
+                    return;
+                }
+            }
+            Ok(AggregatedMessage::Close(_)) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 pub async fn adhoc_websocket(
@@ -188,22 +210,39 @@ pub async fn adhoc_websocket(
 
                     match maybe_args {
                         Ok(args) => {
+                            let start = Instant::now();
+                            // The SQL can hold user data, so only the debug log shows it.
+                            info!("ad-hoc query started ({} bytes of SQL)", args.sql.len());
+                            debug!("ad-hoc query SQL: {:?}", args.sql);
                             let df = execute_sql(&controller, &args.sql).await;
                             match df {
                                 Ok(df) => {
-                                    // If the query is successful, we handle it based on the format.
-                                    if adhoc_query_handler(df, ws_session.clone(), args)
-                                        .await
-                                        .is_err()
-                                    {
-                                        // Connection was closed, we exit the loop.
-                                        return;
-                                    } else {
-                                        ws_close(ws_session, CloseCode::Normal).await;
-                                        return;
-                                    }
+                                    // Run the query and read the socket at the same time. If the
+                                    // client closes the socket first, the query future is dropped,
+                                    // which cancels the query.
+                                    let result = tokio::select! {
+                                        result = adhoc_query_handler(df, ws_session.clone(), args) => result,
+                                        () = wait_for_client_close(&mut stream, ws_session.clone()) => Err(Closed),
+                                    };
+                                    let outcome = match result {
+                                        Ok(true) => "completed",
+                                        Ok(false) => "failed",
+                                        Err(Closed) => "stopped, the client closed the connection",
+                                    };
+                                    info!(
+                                        "ad-hoc query {outcome} after {:.3}s",
+                                        start.elapsed().as_secs_f64()
+                                    );
+                                    // Also replies to a close from the client, so the client
+                                    // does not wait for the close handshake to time out.
+                                    ws_close(ws_session, CloseCode::Normal).await;
+                                    return;
                                 }
                                 Err(e) => {
+                                    info!(
+                                        "ad-hoc query failed after {:.3}s",
+                                        start.elapsed().as_secs_f64()
+                                    );
                                     let _r = ws_session
                                         .text(serde_json::to_string(&e).unwrap_or(e.to_string()))
                                         .await;
