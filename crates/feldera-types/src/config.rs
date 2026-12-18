@@ -16,7 +16,8 @@ use crate::transport::adhoc::AdHocInputConfig;
 use crate::transport::clock::{ClockConfig, ClockTimezoneOffset};
 use crate::transport::datagen::DatagenInputConfig;
 use crate::transport::delta_table::{
-    DeltaTableReaderConfig, DeltaTableUpdateMode, DeltaTableWriteMode, DeltaTableWriterConfig,
+    DELTA_SHARING_TOKEN_FILE, DeltaTableReaderConfig, DeltaTableUpdateMode, DeltaTableWriteMode,
+    DeltaTableWriterConfig,
 };
 use crate::transport::dynamodb::DynamoDBWriterConfig;
 use crate::transport::file::{FileInputConfig, FileOutputConfig};
@@ -4499,6 +4500,9 @@ impl TransportConfig {
     /// The local paths of a Delta Lake or Iceberg connector, as (property, value) pairs.
     /// Before references are `resolved`, skips them. After, checks every value, because a
     /// resolved value can look like a reference.
+    ///
+    /// The token file of a Delta Sharing table is a local path in every form, also as a
+    /// reference: the connector opens it as a file and sends its contents to the server.
     pub fn local_file_uris(&self, resolved: bool) -> Vec<(&'static str, &str)> {
         let locations = match self {
             TransportConfig::DeltaTableInput(config) => vec![("uri", Some(&*config.uri))],
@@ -4516,6 +4520,10 @@ impl TransportConfig {
             )],
             _ => Vec::new(),
         };
+        let token_file = match self {
+            TransportConfig::DeltaTableInput(config) => config.delta_sharing_token_file.as_deref(),
+            _ => None,
+        };
         locations
             .into_iter()
             .filter_map(|(property, location)| Some((property, location?)))
@@ -4527,6 +4535,7 @@ impl TransportConfig {
                     ))
                     && is_local_file_uri(location)
             })
+            .chain(token_file.map(|path| (DELTA_SHARING_TOKEN_FILE, path)))
             .collect()
     }
 
@@ -5279,5 +5288,31 @@ mod local_file_uri_tests {
             iceberg.local_file_uris(false),
             vec![("metadata_location", "file:///t/m.json")]
         );
+    }
+
+    /// The connector opens the token file as a file, whatever the value looks like.
+    #[test]
+    fn a_delta_sharing_token_file_is_local() {
+        let sharing = |authentication: serde_json::Value| -> TransportConfig {
+            let mut config = json!({"uri": "delta-sharing://s.c.t", "mode": "snapshot",
+                "delta_sharing_endpoint": "https://sharing.example.com/api"});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(authentication.as_object().unwrap().clone());
+            serde_json::from_value(json!({"name": "delta_table_input", "config": config})).unwrap()
+        };
+        for path in ["/run/token", "token", "s3://b/token", "${env:X}"] {
+            let transport = sharing(json!({"delta_sharing_token_file": path}));
+            for resolved in [false, true] {
+                assert_eq!(
+                    transport.local_file_uris(resolved),
+                    vec![("delta_sharing_token_file", path)],
+                    "{path}"
+                );
+            }
+        }
+        let token = sharing(json!({"delta_sharing_bearer_token": "token"}));
+        assert!(token.local_file_uris(true).is_empty());
     }
 }

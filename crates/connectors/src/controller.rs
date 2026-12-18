@@ -109,6 +109,7 @@ use feldera_types::time_series::SampleStatistics;
 use feldera_types::transaction::{
     ConcurrentBootstrapPhase, StartTransactionResponse, TransactionId,
 };
+use feldera_types::transport::delta_table::DELTA_SHARING_TOKEN_FILE;
 use governor::DefaultDirectRateLimiter;
 use governor::Quota;
 use governor::RateLimiter;
@@ -891,6 +892,7 @@ fn refused_by(value: Option<String>) -> bool {
 
 /// Resolves secret references in `config`, then refuses local paths if `refuse_local`.
 /// The error names only the property, because the value can come from a secret.
+/// It also names what to configure in place of the property.
 fn resolve_connector_config(
     secrets_dir: &Path,
     endpoint_name: &str,
@@ -905,10 +907,15 @@ fn resolve_connector_config(
         resolve_secret_references_in_connector_config_with(secrets_dir, config, redactor)
             .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
     if refuse_local && let Some((property, _)) = resolved.transport.local_file_uris(true).first() {
+        let alternative = if *property == DELTA_SHARING_TOKEN_FILE {
+            "'delta_sharing_bearer_token' or 'delta_sharing_token_endpoint'"
+        } else {
+            "an object store URL, such as 's3://bucket/path'"
+        };
         return Err(ControllerError::invalid_transport_configuration(
             endpoint_name,
             &format!(
-                "'{property}' is on the local filesystem of the pipeline, which is not allowed (use an object store URL, such as 's3://bucket/path')"
+                "'{property}' is on the local filesystem of the pipeline, which is not allowed (use {alternative})"
             ),
         ));
     }
@@ -13888,6 +13895,42 @@ mod local_file_uri_tests {
             assert!(check(uri, false).is_ok());
         }
         assert!(check("s3://b/t", true).is_ok());
+    }
+
+    /// The token file of a Delta Sharing table fails, also when a secret holds its path.
+    /// The error names the authentication methods that read no file.
+    #[test]
+    fn refuses_a_delta_sharing_token_file() {
+        let secrets = tempfile::tempdir().unwrap();
+        let dir = secrets.path().join("kubernetes").join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("path"), "/run/token").unwrap();
+
+        let check = |authentication: serde_json::Value, refuse: bool| {
+            let mut transport = json!({"uri": "delta-sharing://s.c.t", "mode": "snapshot",
+                "delta_sharing_endpoint": "https://sharing.example.com/api"});
+            transport
+                .as_object_mut()
+                .unwrap()
+                .extend(authentication.as_object().unwrap().clone());
+            let config = serde_json::from_value(
+                json!({"transport": {"name": "delta_table_input", "config": transport}}),
+            )
+            .unwrap();
+            resolve_connector_config(secrets.path(), "c", &config, refuse, &SecretRedactor::new())
+        };
+        for path in ["/run/token", "${secret:kubernetes:t/path}"] {
+            let token_file = json!({"delta_sharing_token_file": path});
+            let error = check(token_file.clone(), true).unwrap_err().to_string();
+            assert!(
+                error.contains("'delta_sharing_token_file' is on the local filesystem")
+                    && error.contains("use 'delta_sharing_bearer_token'"),
+                "{error}"
+            );
+            assert!(!error.contains("/run/token"), "{error}");
+            assert!(check(token_file, false).is_ok());
+        }
+        assert!(check(json!({"delta_sharing_bearer_token": "token"}), true).is_ok());
     }
 
     /// A connector with a backpressure threshold of 0 never runs, so the
