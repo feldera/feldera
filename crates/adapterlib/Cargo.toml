@@ -25,7 +25,7 @@ feldera-storage = { workspace = true }
 feldera-fxp = { workspace = true, features = ["serde"] }
 anyhow = { workspace = true, features = ["backtrace"] }
 aws-sdk-dynamodb = { workspace = true, optional = true }
-actix-web = { workspace = true, features = ["cookies", "macros", "compress-gzip", "compress-brotli"] }
+actix-web = { workspace = true, features = ["macros", "compress-gzip", "compress-brotli"] }
 erased-serde = { workspace = true }
 dyn-clone = { workspace = true }
 arrow = { workspace = true, features = ["chrono-tz"] }

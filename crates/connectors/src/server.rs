@@ -2698,13 +2698,13 @@ fn json_profile_body(
 pub mod test_http_helpers {
     use std::collections::BTreeMap;
 
-    use actix_test::{PayloadError, TestServer, TestServerConfig};
     use actix_web::{
         App,
         http::StatusCode,
         middleware::Logger,
         web::{self, Data as WebData},
     };
+    use feldera_types::test_http_server::{self, PayloadError, TestServer};
     use std::{
         io::Write,
         path::Path,
@@ -2761,14 +2761,24 @@ pub mod test_http_helpers {
     /// waits govern liveness.
     pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-    /// Returns actix-test's server configuration with the pipeline server's client
-    /// request timeout.
+    /// Starts a test server with the pipeline server's client request timeout.
     ///
-    /// actix-test keeps actix's 5 s timeout, so a handler that holds the test
+    /// actix keeps a 5 s timeout by default, so a handler that holds the test
     /// server's only worker for 5 s fails the new connections waiting behind it
     /// with 408 Request Timeout.
-    fn test_server_config() -> TestServerConfig {
-        actix_test::config().client_request_timeout(CLIENT_REQUEST_TIMEOUT)
+    fn start_test_http_server<F, T, B>(factory: F) -> TestServer
+    where
+        F: Fn() -> App<T> + Send + Clone + 'static,
+        T: actix_web::dev::ServiceFactory<
+                actix_web::dev::ServiceRequest,
+                Config = (),
+                Response = actix_web::dev::ServiceResponse<B>,
+                Error = actix_web::Error,
+                InitError = (),
+            > + 'static,
+        B: actix_web::body::MessageBody + 'static,
+    {
+        test_http_server::start_with(CLIENT_REQUEST_TIMEOUT, factory)
     }
 
     /// Writes `config` to a temporary file, as a launcher writes `config.json`.
@@ -3191,7 +3201,7 @@ pub mod test_http_helpers {
                     let state = state.clone();
                     move || bootstrap(builder, factory, state)
                 });
-                servers.push(actix_test::start_with(test_server_config(), {
+                servers.push(start_test_http_server({
                     let state = state.clone();
                     move || build_app(App::new().wrap(Logger::default()), state.clone())
                 }));
@@ -3665,9 +3675,7 @@ pub mod test_http_helpers {
             state.complete_initialization(controller).is_ok(),
             "a new server state takes the controller"
         );
-        actix_test::start_with(test_server_config(), move || {
-            build_app(App::new(), state.clone())
-        })
+        start_test_http_server(move || build_app(App::new(), state.clone()))
     }
 
     /// Like [`start_test_server_with_state`], but the tables and views of the
@@ -3774,7 +3782,7 @@ pub mod test_http_helpers {
         }
 
         let state_ret = state.clone();
-        let server = actix_test::start_with(test_server_config(), move || {
+        let server = start_test_http_server(move || {
             build_app(App::new().wrap(Logger::default()), state.clone())
         });
 
@@ -7220,7 +7228,6 @@ mod test_program_load {
 pub mod test_http {
     use std::collections::BTreeMap;
 
-    use actix_test::{PayloadError, TestServer};
     use actix_web::{
         http::StatusCode,
         web::{Bytes, Data as WebData},
@@ -7228,6 +7235,7 @@ pub mod test_http {
     use async_stream::stream;
     use awc::ClientRequest;
     use feldera_adapterlib::test::{Capability, Updates, ZSet, async_wait, default_timeout_ms};
+    use feldera_types::test_http_server::{PayloadError, TestServer};
     use feldera_types::{
         adapter_stats::TransactionStatus,
         checkpoint::{CheckpointResponse, CheckpointStatus},

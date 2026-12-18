@@ -51,10 +51,9 @@ actix-files = "0.7.3"
 # 3.20.1 adds the decoder limit for CVE-2026-128242; actix-web below applies it.
 actix-http = "3.20.1"
 actix-tls = { version = "3.4.0", default-features = false, features = ["accept", "rustls-0_23"] }
-actix-test = "0.1.1"
 # 4.18.2 bounds decompressed request bodies by the extractor limits (CVE-2026-128242).
 # Test: `gzip_bomb_is_not_decompressed_past_the_json_limit`.
-actix-web = "4.18.2"
+actix-web = { version = "4.18.2", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "http2", "unicode", "compat", "ws"] }
 actix-web-httpauth = "0.8.0"
 actix-web-static-files = "4.0.1"
 actix-ws = "0.3.0"
@@ -89,7 +88,7 @@ async-std = "1.12.0"
 async-stream = "0.3.5"
 async-trait = "0.1"
 atomic = "0.6.0"
-awc = "3.5.1"
+awc = { version = "3.5.1", default-features = false, features = ["compress-brotli", "compress-gzip", "compress-zstd"] }
 aws-config = "1.8.13"
 aws-sdk-dynamodb = { version = "1.110.0", default-features = false, features = [
   "default-https-client",
