@@ -333,6 +333,9 @@ jobs:
           DELTA_TABLE_TEST_UNITY_HOST: ${{ vars.DATABRICKS_WORKSPACE_HOST }}
           UNITY_CI_SERVICE_PRINCIPAL_APPLICATION_ID: ${{ vars.UNITY_CI_SERVICE_PRINCIPAL_APPLICATION_ID }}
           DELTA_TABLE_TEST_UNITY_DV_TABLE: ${{ vars.DELTA_TABLE_TEST_UNITY_DV_TABLE }}
+          # The Delta Sharing test reads a share of the same workspace with
+          # the access token of feldera-ci as its bearer token.
+          DELTA_TABLE_TEST_SHARING_ENDPOINT: ${{ vars.DELTA_SHARING_TEST_ENDPOINT }}
 
       - name: Download fda binary
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
