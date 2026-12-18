@@ -45,6 +45,13 @@ struct Behavior {
     exec_time: Duration,
     /// `EXEC` keeps the server busy and never replies.
     stall: bool,
+    /// Closes the connection when the commands queued in a transaction are
+    /// larger than this, as Redis 7.4 and later do for
+    /// `client-query-buffer-limit`.
+    query_buffer_limit: Option<usize>,
+    /// The answer to `CONFIG GET client-query-buffer-limit`. Without it, the
+    /// server refuses `CONFIG`, as for a user that may not run it.
+    config_limit: Option<usize>,
 }
 
 #[derive(Default)]
@@ -147,13 +154,37 @@ fn serve(
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let mut queued = Vec::new();
+    // The size of the queued commands, as Redis counts it: each argument and
+    // a pointer to it.
+    let mut queued_bytes = 0;
     let mut rejected = false;
     while let Some(command) = read_command(&mut reader) {
         let _busy = busy.lock().unwrap();
         if command[0].eq_ignore_ascii_case(b"EXEC") {
             state.lock().unwrap().transactions += 1;
         }
+        if command[0].eq_ignore_ascii_case(b"SET") {
+            queued_bytes += command.iter().map(|arg| arg.len() + 8).sum::<usize>();
+            if behavior
+                .query_buffer_limit
+                .is_some_and(|limit| queued_bytes > limit)
+            {
+                // Close the connection and discard the transaction.
+                return;
+            }
+        }
         let reply = match command[0].to_ascii_uppercase().as_slice() {
+            b"CONFIG" => match behavior.config_limit {
+                Some(limit) => {
+                    let limit = limit.to_string();
+                    format!(
+                        "*2\r\n$25\r\nclient-query-buffer-limit\r\n${}\r\n{limit}\r\n",
+                        limit.len()
+                    )
+                }
+                None => "-NOPERM this user has no permissions to run the 'config|get' command\r\n"
+                    .to_string(),
+            },
             b"AUTH" if behavior.reject_auth => {
                 "-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_string()
             }
@@ -184,6 +215,7 @@ fn serve(
                     }
                 }
                 thread::sleep(behavior.exec_time);
+                queued_bytes = 0;
                 let replies = queued.len();
                 state.lock().unwrap().committed.append(&mut queued);
                 if applies(behavior.silent) {
@@ -423,6 +455,82 @@ fn retries_when_redis_is_out_of_memory() {
     write_batch(&mut endpoint, "k", "v").unwrap();
 
     assert_eq!(server.committed(), vec![pair("k", "v")]);
+    assert_eq!(server.connections(), 2);
+}
+
+/// Redis 7.4 and later close the connection of a transaction that is larger
+/// than `client-query-buffer-limit`. Each retry would fail the same way, so
+/// the endpoint does not retry, and says why.
+#[test]
+fn does_not_retry_a_transaction_over_the_query_buffer_limit() {
+    let server = FakeRedis::start(Behavior {
+        query_buffer_limit: Some(100),
+        config_limit: Some(100),
+        ..Default::default()
+    });
+    let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+
+    let error = write_batch(&mut endpoint, "k", &"v".repeat(100))
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        error.contains(
+            "needs 128 bytes of the Redis query buffer, more than the server's `client-query-buffer-limit` of 100 bytes"
+        ),
+        "{error}"
+    );
+    assert!(error.contains("the 1 updates are lost"), "{error}");
+    assert_eq!(server.connections(), 1);
+    assert_eq!(callbacks.unhealthy_reports(), vec![true]);
+
+    // A smaller batch gets through on a new connection.
+    write_batch(&mut endpoint, "k2", "v2").unwrap();
+    assert_eq!(server.committed(), vec![pair("k2", "v2")]);
+    assert_eq!(server.connections(), 2);
+}
+
+/// Redis before 7.4 runs a transaction of any size, so the limit that the
+/// server reports does not stop a larger transaction.
+#[test]
+fn sends_a_transaction_over_the_limit_to_a_server_that_runs_it() {
+    let server = FakeRedis::start(Behavior {
+        config_limit: Some(100),
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+
+    write_batch(&mut endpoint, "k", &"v".repeat(100)).unwrap();
+
+    assert_eq!(server.committed(), vec![pair("k", &"v".repeat(100))]);
+}
+
+/// If the server does not tell its limit, the endpoint cannot tell a
+/// transaction that is too large from a lost connection. It retries, and its
+/// error gives the size of the transaction and the likely cause.
+#[test]
+fn retries_and_gives_the_size_when_the_limit_is_unknown() {
+    let limit = 1024 * 1024;
+    let server = FakeRedis::start(Behavior {
+        query_buffer_limit: Some(limit),
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(1), CancellationToken::new());
+
+    let error = write_batch(&mut endpoint, "k", &"v".repeat(limit))
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("after 1 retries"), "{error}");
+    // `SET`, the key, and the value, each with 8 bytes for its pointer.
+    assert!(
+        error.contains("needs 1048604 bytes of the Redis query buffer"),
+        "{error}"
+    );
+    assert!(
+        error.contains("raise `client-query-buffer-limit`"),
+        "{error}"
+    );
     assert_eq!(server.connections(), 2);
 }
 
