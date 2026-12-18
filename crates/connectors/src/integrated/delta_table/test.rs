@@ -10282,27 +10282,28 @@ pub fn unity_people_2m(engine: &dyn PipelineTestEngine) {
 /// The endpoint of the server comes from `DELTA_TABLE_TEST_SHARING_ENDPOINT` and the
 /// token from `DELTA_TABLE_TEST_SHARING_TOKEN`. The server offers the tables
 /// `default.people_2m` and `feldera_cdf_test.keyed_merge` of the Unity Catalog tests
-/// in the share `feldera_sharing_test`. Returns `None` if no endpoint is set, which
-/// makes a test skip itself.
+/// in the share `feldera_sharing_test`.
+///
+/// Panics if one of the two variables is not set or is empty. Thus, a test fails in
+/// an environment that is not configured for it, and does not pass without a check.
 #[cfg(feature = "delta-unity-test")]
-fn sharing_config_and_token() -> Option<(HashMap<String, String>, String)> {
-    let endpoint = std::env::var("DELTA_TABLE_TEST_SHARING_ENDPOINT").unwrap_or_default();
-    if endpoint.is_empty() {
-        println!("DELTA_TABLE_TEST_SHARING_ENDPOINT is unset; skipping");
-        return None;
-    }
+fn sharing_config_and_token() -> (HashMap<String, String>, String) {
+    let required = |name: &str| match std::env::var(name) {
+        Ok(value) if !value.is_empty() => value,
+        _ => panic!("the Delta Sharing tests need the environment variable {name}"),
+    };
     let config = [
-        ("delta_sharing_endpoint".to_string(), endpoint),
+        (
+            "delta_sharing_endpoint".to_string(),
+            required("DELTA_TABLE_TEST_SHARING_ENDPOINT"),
+        ),
         ("aws_region".to_string(), "us-west-1".to_string()),
         // Set long timeout for reading large files from S3.
         ("timeout".to_string(), "1000 secs".to_string()),
     ]
     .into_iter()
     .collect();
-    Some((
-        config,
-        std::env::var("DELTA_TABLE_TEST_SHARING_TOKEN").unwrap(),
-    ))
+    (config, required("DELTA_TABLE_TEST_SHARING_TOKEN"))
 }
 
 /// Read the 2M-record dataset from a Delta Sharing server, with the bearer token in
@@ -10310,9 +10311,7 @@ fn sharing_config_and_token() -> Option<(HashMap<String, String>, String)> {
 #[cfg(feature = "delta-unity-test")]
 #[engine_test(serial(delta_s3))]
 pub fn delta_sharing_people_2m(engine: &dyn PipelineTestEngine) {
-    let Some((mut config, token)) = sharing_config_and_token() else {
-        return;
-    };
+    let (mut config, token) = sharing_config_and_token();
     config.insert("delta_sharing_bearer_token".to_string(), token);
 
     let table_uri = "delta-sharing://feldera_sharing_test.default.people_2m";
@@ -10330,9 +10329,7 @@ pub fn delta_sharing_people_2m(engine: &dyn PipelineTestEngine) {
 #[cfg(feature = "delta-unity-test")]
 #[engine_test(serial(delta_s3))]
 pub fn delta_sharing_keyed_merge(engine: &dyn PipelineTestEngine) {
-    let Some((mut config, token)) = sharing_config_and_token() else {
-        return;
-    };
+    let (mut config, token) = sharing_config_and_token();
     let token_file = NamedTempFile::new().unwrap();
     std::fs::write(token_file.path(), token).unwrap();
     config.insert(

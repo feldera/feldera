@@ -251,8 +251,8 @@ jobs:
           DELTA_TABLE_TEST_UNITY_HOST: ${{ vars.DATABRICKS_WORKSPACE_HOST }}
           # The Delta Sharing tests read a share of the same workspace as an
           # OIDC federation recipient, which accepts the access token of
-          # feldera-ci as its bearer token. The tests skip themselves until
-          # this repo variable holds the endpoint of that recipient.
+          # feldera-ci as its bearer token. The tests fail if this repo
+          # variable does not hold the endpoint of that recipient.
           DELTA_TABLE_TEST_SHARING_ENDPOINT: ${{ vars.DELTA_SHARING_TEST_ENDPOINT }}
           DELTA_TABLE_TEST_SHARING_TOKEN: ${{ steps.databricks-oidc.outputs.token }}
 
