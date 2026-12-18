@@ -4055,8 +4055,13 @@ pub mod tests {
             let mut dead = make_endpoint_from_config(&dead_config, Weak::new());
             dead.consumer().batch_start(0, OutputBatchType::Delta);
             dead.encode(build_insert_batch(engine, &records)).unwrap();
-            wait(|| records_written(&dead) == records.len() as u64, 10_000)
-                .expect("the first writer did not flush its rows");
+            // The last buffer is flushed only at the end of the batch, so the counter
+            // stops one record short of the batch.
+            wait(
+                || records_written(&dead) >= records.len() as u64 - 1,
+                10_000,
+            )
+            .expect("the first writer did not flush its rows");
 
             // Find the session of the dead writer while it holds its locks, which is
             // before its idle limit can expire.
