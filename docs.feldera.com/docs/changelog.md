@@ -53,6 +53,12 @@ Source edition can be found on github.
   An older Feldera instance ignores the option. `fda` and the Python SDK then
   stop with an error and do not save the bundle.
 
+- Redis output connector: when a batch deletes a key and sets it, as for each
+  update of a row, the connector sends only the `SET`.  Before, it sent a
+  `DEL` and a `SET` for the key, so Redis ran two commands for each update.
+  A key that the batch only deletes still gets a `DEL`.  See
+  [Updates](/connectors/sinks/redis#updates).
+
 ## v0.398.0
 
 - Behavior change (output connectors): when a pipeline with the

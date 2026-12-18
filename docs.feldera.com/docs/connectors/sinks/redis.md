@@ -159,6 +159,21 @@ form this key by defining the `key_separator` field in the connector definition.
 
 The key will be as follows: `c0:c1`
 
+### Updates
+
+The pipeline sends a change to a row as a deletion of the old row and an
+insertion of the new row. In a batch, the connector writes each key with one
+command:
+
+| What the batch does to a key | Command |
+|---|---|
+| Inserts a row | `SET` |
+| Deletes a row and inserts a row, as for an update | `SET` |
+| Deletes a row | `DEL`, at the end of the transaction |
+
+The connector does not send a `DEL` for a key that the batch also sets,
+because the `SET` gives the same result in the transaction.
+
 ## Connection and retries
 
 The connector writes each batch of updates as one Redis transaction
