@@ -338,7 +338,7 @@ public class InsertLimiters extends CircuitCloneVisitor {
         super.postorder(operator);
     }
 
-    /** The bounds of a window, computed by a closure with parameter {@code parameter}
+    /** The bounds of a window as waterlines, computed by a closure with parameter {@code parameter}
      * applied to the stream {@code input}. */
     record WindowEdges(OutputPort input, DBSPParameter[] parameter, DBSPExpression lower, DBSPExpression upper) {}
 
@@ -350,8 +350,18 @@ public class InsertLimiters extends CircuitCloneVisitor {
         return unary.source;
     }
 
-    /** The bounds of a window, which RewriteNow computes with an Apply operator
-     * that boxes them into TypedBox values. */
+    /** The waterline that a window bound gives: a waterline is never NULL, and a NULL
+     * bound says nothing about the keys, like the minimum value. */
+    static DBSPExpression boundWaterline(DBSPExpression bound) {
+        DBSPType type = bound.getType();
+        if (!type.mayBeNull)
+            return bound;
+        DBSPExpression minimum = type.withMayBeNull(false).to(IsBoundedType.class).getMinValue();
+        return new DBSPBinaryExpression(bound.getNode(), type, DBSPOpcode.COALESCE, bound, minimum.some())
+                .neverFailsUnwrap(bound.getNode());
+    }
+
+    /** The bounds of a window, which an Apply operator computes and boxes into TypedBox values. */
     WindowEdges windowEdges(DBSPWindowOperator operator) {
         DBSPApplyOperator apply = operator.right().node().as(DBSPApplyOperator.class);
         Utilities.enforce(apply != null,
@@ -364,7 +374,8 @@ public class InsertLimiters extends CircuitCloneVisitor {
         DBSPExpression upper = unbox(body.fields[1]);
         Utilities.enforce(lower != null && upper != null,
                 () -> "Bounds of " + operator + " are not boxed: " + function);
-        return new WindowEdges(this.mapped(apply.input()), function.parameters, lower, upper);
+        return new WindowEdges(this.mapped(apply.input()), function.parameters,
+                boundWaterline(lower), boundWaterline(upper));
     }
 
     /** Adds the operators that compute the bound of a window's output.
