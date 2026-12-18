@@ -17,6 +17,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNegateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IPrimitive;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
@@ -342,6 +343,39 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         var consolidated = this.inheritAnnotations(operator, region,
                 new DBSPConsolidateOperator(node, changes.getOutput(1)), sum);
         this.map(operator.outputPort(), consolidated.outputPort(), true);
+    }
+
+    /** The subtraction: the atomic sum of the left input and of the right input negated, so a
+     * row that both inputs have in the step never reaches a reader.
+     * <pre>{@code
+     * left         right
+     *   |            |
+     *   |            v
+     *   |        [ Negate ]
+     *   v            |
+     * [ AtomicSum ] <'
+     *   |
+     *   v
+     * output
+     * }</pre> */
+    @Override
+    public void postorder(DBSPSubtractOperator operator) {
+        OutputPort left = this.mapped(operator.left());
+        OutputPort right = this.mapped(operator.right());
+        if (left.kind() != StreamKind.DELTA) {
+            super.postorder(operator);
+            return;
+        }
+        CalciteRelNode node = operator.getRelNode();
+        RegionAnnotation region = this.newRegion(operator);
+        @Nullable String difference = streamId(operator.outputPort());
+        var negated = this.inheritAnnotations(operator, region,
+                new DBSPNegateOperator(node, right), extend(difference, ".neg"));
+        this.addOperator(negated);
+        // The output of the subtraction keeps the id of the subtraction
+        var sum = this.inheritAnnotations(operator, region,
+                new DBSPAtomicSumOperator(node, left, negated.outputPort()), difference);
+        this.map(operator.outputPort(), sum.outputPort(), true);
     }
 
     /** The incremental join of two streams of changes: the changes of L join R are

@@ -23,6 +23,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPNestedOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceMultisetOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
@@ -840,6 +841,28 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertEquals(gathered.getOutput(1), single(circuit, DBSPConsolidateOperator.class).input());
     }
 
+    /** The subtraction of an OFFSET becomes a Negate of the right input and the atomic sum of
+     * the left input and the Negate: a Sum, an accumulator and a consolidation. */
+    @Test
+    public void subtractionBecomesAtomicSum() {
+        DBSPCompiler compiler = this.gen2Compiler("""
+                CREATE TABLE t(k INT, v INT);
+                CREATE VIEW o AS SELECT * FROM (SELECT k, v FROM t ORDER BY v LIMIT 5 OFFSET 2);""");
+        DBSPCircuit unlowered = finalCircuit(compiler);
+        DBSPSubtractOperator subtract = single(unlowered, DBSPSubtractOperator.class);
+        DBSPCircuit circuit = new Gen2Lowering(compiler).apply(unlowered);
+        new TestSerialize(compiler).apply(circuit);
+        Assert.assertTrue(all(circuit, DBSPSubtractOperator.class).isEmpty());
+        DBSPNegateOperator negate = single(circuit, DBSPNegateOperator.class);
+        DBSPSumOperator sum = Linq.where(all(circuit, DBSPSumOperator.class),
+                s -> s.inputs.contains(negate.outputPort())).get(0);
+        Assert.assertEquals(negate.outputPort(), sum.inputs.get(1));
+        DBSPConsolidateOperator consolidate = single(circuit, DBSPConsolidateOperator.class);
+        Assert.assertEquals(accumulatorOf(circuit, sum.outputPort()).getOutput(1), consolidate.input());
+        // The output of the subtraction keeps the id of the subtraction
+        Assert.assertEquals(hash(subtract), hash(consolidate));
+    }
+
     /** NOW() is a chain aggregate; a join reads its output. */
     static final String ISSUE_8088 = """
                 CREATE TABLE t(k INT, d DATE);
@@ -954,6 +977,7 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE VIEW mx AS SELECT k, MAX(v) FROM u GROUP BY k;
                 CREATE VIEW sm AS SELECT k, SUM(v) FROM u GROUP BY k;
                 CREATE VIEW g AS SELECT MAX(v) FROM u;
+                CREATE VIEW o AS SELECT * FROM (SELECT k, v FROM u ORDER BY v LIMIT 5 OFFSET 2);
                 CREATE VIEW lf AS SELECT t.k, t.v, u.v AS w FROM t LEFT JOIN u ON t.k = u.k AND t.v > u.v;""");
         DBSPCircuit circuit = finalCircuit(compiler);
         Set<String> beforeLowering = persistentIds(circuit);
