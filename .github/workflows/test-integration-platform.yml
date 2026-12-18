@@ -12,6 +12,13 @@ on:
         description: "Image digest to test, sha256:<hex>. Wins over image_tag."
         required: false
         type: string
+    secrets:
+      OIDC_TEST_CLIENT_SECRET:
+        required: false
+      OIDC_TEST_USERNAME:
+        required: false
+      OIDC_TEST_PASSWORD:
+        required: false
   workflow_dispatch:
     inputs:
       image_tag:
@@ -24,8 +31,14 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   manager-no-network:
+    permissions:
+      contents: read
+      packages: read
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'manager-no-network') }}
     name: Make sure manager runs without access to a network
     runs-on: ubuntu-latest-amd64
@@ -76,6 +89,9 @@ jobs:
           docker network rm no-internet-net || true
 
   manager-https-rbac:
+    permissions:
+      contents: read
+      packages: read
     if: ${{ !contains(vars.CI_SKIP_JOBS, 'manager-https-rbac') }}
     name: HTTPS, RBAC and OIDC trust
     runs-on: ubuntu-latest-amd64

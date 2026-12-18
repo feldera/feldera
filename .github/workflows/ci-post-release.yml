@@ -11,6 +11,9 @@ env:
   SCCACHE_GCS_BUCKET: ${{ vars.SCCACHE_GCS_BUCKET }}
   SCCACHE_GCS_RW_MODE: READ_WRITE
 
+permissions:
+  contents: read
+
 jobs:
   # Ideally this would just invoke `publish-python.yml`
   #
@@ -166,7 +169,9 @@ jobs:
     uses: ./.github/workflows/publish-crates.yml
     with:
       environment: release
-    secrets: inherit
+    permissions:
+      contents: read
+      id-token: write
 
   adjust-versions:
     runs-on: [gke-runners-amd64]

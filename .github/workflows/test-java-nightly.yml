@@ -18,6 +18,9 @@ env:
   # container runner's $HOME.
   MAVEN_OPTS: -Dmaven.repo.local=/home/ubuntu/.m2/repository
 
+permissions:
+  contents: read
+
 jobs:
   java-tests:
     name: Execute Java SLT
