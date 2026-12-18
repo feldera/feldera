@@ -304,6 +304,10 @@ public final class ConnectorValidator {
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, PostgresWriterConfig.class, reporter);
                     break;
+                case "clickhouse_output":
+                    validateConfig(transportConfig, outerJson, configPointer,
+                            outerStart, ClickHouseWriterConfig.class, reporter);
+                    break;
                 case "dynamodb_output":
                     validateConfig(transportConfig, outerJson, configPointer,
                             outerStart, DynamoDBWriterConfig.class, reporter);
