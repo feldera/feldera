@@ -18,6 +18,9 @@ public class PostgresWriterConfig implements IValidateConfig {
     private static final String DEFAULT_CDC_OP_COLUMN = "__feldera_op";
     private static final String DEFAULT_CDC_TS_COLUMN = "__feldera_ts";
 
+    /** The runtime reads "max_retries" as a u32. */
+    private static final long MAX_RETRIES_LIMIT = 4294967295L;
+
     private static final String EXTRA_COLUMNS = "extra_columns";
     // The fields of an "extra_columns" entry that is an object.
     private static final String EXTRA_COLUMN_NAME = "name";
@@ -90,6 +93,27 @@ public class PostgresWriterConfig implements IValidateConfig {
     @JsonProperty("threads")
     public int threads = 1;
 
+    /** Number of times a worker writes a batch again after a failure that can go away. */
+    @Nullable
+    @JsonProperty("max_retries")
+    public Long maxRetries = null;
+
+    /**
+     * How long a statement of a batch waits for a lock, for example {@code "30s"}.
+     * {@code "0s"} sends no setting.
+     */
+    @Nullable
+    @JsonProperty("lock_timeout")
+    public JsonNode lockTimeout = null;
+
+    /**
+     * How long the server lets a worker's connection stay idle inside a transaction,
+     * for example {@code "5m"}.  {@code "0s"} sends no setting.
+     */
+    @Nullable
+    @JsonProperty("idle_in_transaction_timeout")
+    public JsonNode idleInTransactionTimeout = null;
+
     @Nullable
     @JsonProperty(EXTRA_COLUMNS)
     public List<JsonNode> extraColumns = null;
@@ -149,6 +173,16 @@ public class PostgresWriterConfig implements IValidateConfig {
                     "\"threads\" must be at least 1");
             ok = false;
         }
+        if (maxRetries != null && (maxRetries < 0 || maxRetries > MAX_RETRIES_LIMIT)) {
+            reporter.warnPath("max_retries", INVALID_CONFIGURATION,
+                    "\"max_retries\" must be between 0 and " + MAX_RETRIES_LIMIT);
+            ok = false;
+        }
+        if (!ConfigDuration.check(reporter, "lock_timeout", this.lockTimeout))
+            ok = false;
+        if (!ConfigDuration.check(reporter,
+                "idle_in_transaction_timeout", this.idleInTransactionTimeout))
+            ok = false;
         return ok;
     }
 
