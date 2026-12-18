@@ -15,8 +15,9 @@ use redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionInfo, ErrorKind, Pipeline,
     RedisError, RetryMethod, TlsCertificates,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::mem::take;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,6 +76,10 @@ pub struct RedisOutputEndpoint {
     /// and after an error.
     connection: Option<(MultiplexedConnection, Instant)>,
     pipeline: Option<Pipeline>,
+    /// The keys that the current batch deletes. `push_key` puts a key here,
+    /// not in `pipeline`, and a later `SET` of the key in the batch removes
+    /// it. `batch_end` adds a `DEL` to `pipeline` for each key that is left.
+    deletes: HashSet<Vec<u8>>,
     /// The size of the transaction in `pipeline`, as Redis counts it against
     /// [`QUERY_BUFFER_LIMIT`].
     transaction_bytes: u64,
@@ -185,6 +190,7 @@ impl RedisOutputEndpoint {
             shutdown,
             connection: None,
             pipeline: None,
+            deletes: HashSet::new(),
             transaction_bytes: 0,
             query_buffer_limit: None,
             callbacks: None,
@@ -627,6 +633,7 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let mut pipeline = Pipeline::new();
         pipeline.atomic();
         self.pipeline = Some(pipeline);
+        self.deletes.clear();
         self.transaction_bytes = 0;
         Ok(())
     }
@@ -652,12 +659,20 @@ impl OutputEndpoint for RedisOutputEndpoint {
             )
         })?;
 
+        // The encoder sends each update of a row as the deletion of the old
+        // row and the insertion of the new row, so a batch often deletes a
+        // key and then sets it. In one transaction, the `SET` alone gives the
+        // same result, so a `SET` cancels a `DEL` of its key that comes
+        // before it. A `DEL` that no `SET` follows goes at the end of the
+        // transaction, after every `SET`, so that it still deletes the key.
         if let Some(val) = val {
+            if !self.deletes.is_empty() {
+                self.deletes.remove(key);
+            }
             pipeline.set(key, val);
             self.transaction_bytes += queued_bytes(&[b"SET", key, val]);
         } else {
-            pipeline.del(key);
-            self.transaction_bytes += queued_bytes(&[b"DEL", key]);
+            self.deletes.insert(key.to_vec());
         }
 
         Ok(())
@@ -668,9 +683,14 @@ impl OutputEndpoint for RedisOutputEndpoint {
     fn batch_end(&mut self) -> AnyResult<()> {
         let _guard = self.span();
 
-        let pipeline = self.pipeline.take().ok_or_else(|| {
+        let mut pipeline = self.pipeline.take().ok_or_else(|| {
             ConnectorDiagnostic::fixed("redis: batch_end called before batch_start: unreachable")
         })?;
+
+        for key in take(&mut self.deletes) {
+            self.transaction_bytes += queued_bytes(&[b"DEL", &key]);
+            pipeline.del(key.as_slice());
+        }
 
         let count = pipeline.cmd_iter().count();
         if count == 0 {
