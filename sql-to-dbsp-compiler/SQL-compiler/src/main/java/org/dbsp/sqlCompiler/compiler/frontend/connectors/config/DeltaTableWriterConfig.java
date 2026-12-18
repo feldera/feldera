@@ -52,6 +52,12 @@ public class DeltaTableWriterConfig implements IValidateConfig {
     @Override
     public boolean validate(ConfigReporter reporter) {
         boolean ok = true;
+        if (uri.startsWith(DeltaTableReaderConfig.DELTA_SHARING_URI_PREFIX)) {
+            reporter.warnPath("uri", "Invalid configuration",
+                    "a \"" + DeltaTableReaderConfig.DELTA_SHARING_URI_PREFIX
+                            + "\" table is read-only: the Delta Sharing protocol has no write operations");
+            ok = false;
+        }
         if (threads != null && threads == 0) {
             reporter.warnPath("threads", "Invalid configuration",
                     "\"threads\" must be greater than 0");
