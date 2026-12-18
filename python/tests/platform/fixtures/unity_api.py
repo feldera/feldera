@@ -95,8 +95,11 @@ def _github_oidc_token(audience: str) -> str:
 _cached_databricks_token: tuple[str, float] | None = None
 
 
-def token_from_github_oidc(host: str, client_id: str) -> str:
+def token_from_github_oidc(host: str, client_id: str, min_lifetime_s: float = 0) -> str:
     """Exchange this job's own GitHub OIDC token for a Databricks one.
+
+    `min_lifetime_s` is how long the caller needs the token. A cached token
+    that comes closer than this to its expiry is replaced.
 
     Cached until close to Databricks' own reported expiry (`expires_in`,
     typically ~3600s for `scope=all-apis` -- `all-apis` is the standard,
@@ -112,7 +115,7 @@ def token_from_github_oidc(host: str, client_id: str) -> str:
     global _cached_databricks_token
     if _cached_databricks_token is not None:
         cached, deadline = _cached_databricks_token
-        if time.monotonic() < deadline:
+        if time.monotonic() + min_lifetime_s < deadline:
             return cached
 
     subject_token = _github_oidc_token(GITHUB_OIDC_AUDIENCE)
@@ -137,8 +140,11 @@ def token_from_github_oidc(host: str, client_id: str) -> str:
     return access_token
 
 
-def token_from_env(host: str) -> str:
+def token_from_env(host: str, min_lifetime_s: float = 0) -> str:
     """A ready-to-use bearer token.
+
+    `min_lifetime_s` is how long the caller needs the token; see
+    `token_from_github_oidc`, the one source that keeps a token for later calls.
 
     Tries, in order: a token already minted (DELTA_TABLE_TEST_UNITY_TOKEN,
     for a by-hand run with a personal `databricks auth token`); a live
@@ -152,7 +158,7 @@ def token_from_env(host: str) -> str:
         return direct
     client_id = os.environ.get("UNITY_CI_SERVICE_PRINCIPAL_APPLICATION_ID")
     if client_id and os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"):
-        return token_from_github_oidc(host, client_id)
+        return token_from_github_oidc(host, client_id, min_lifetime_s)
     return token(
         host,
         require("DELTA_TABLE_TEST_UNITY_CLIENT_ID"),
