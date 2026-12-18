@@ -5,21 +5,22 @@ use std::time::Duration;
 use utoipa::ToSchema;
 
 /// The longest time that an `/ingress` request waits for a paused HTTP input
-/// endpoint before the endpoint accepts any of its data.
+/// endpoint before the endpoint accepts any of its data. The time counts from
+/// the last time that the endpoint took data of the request.
 ///
-/// The API server stops waiting for the pipeline after a timeout of its own,
-/// and the pipeline cannot see that. This limit must stay below that timeout
-/// for every pipeline version that the API server supports, or the client
-/// gets an error for a request that the pipeline applies later.
+/// The API server gives up on a request when no data of it moves for a
+/// timeout of its own, and the pipeline cannot see that. This limit must stay
+/// below that timeout for every pipeline version that the API server supports,
+/// or the client gets an error for a request that the pipeline applies later.
 pub const HTTP_INPUT_MAX_PAUSED_WAIT: Duration = Duration::from_secs(20);
 
 /// The longest time that an HTTP input endpoint reads and discards the rest of
 /// the body of an `/ingress` request that it refuses.
 ///
 /// The API server reads the answer of the pipeline only after it sent the
-/// body. Its timeout must leave room for this time after
-/// [`HTTP_INPUT_MAX_PAUSED_WAIT`].
-pub const HTTP_INPUT_MAX_REFUSAL_DRAIN: Duration = Duration::from_secs(5);
+/// body. While the endpoint reads, data moves, so the API server keeps the
+/// request.
+pub const HTTP_INPUT_MAX_REFUSAL_DRAIN: Duration = Duration::from_secs(60);
 
 /// Configuration for data output via HTTP.
 ///
