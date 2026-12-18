@@ -8,7 +8,7 @@ use crate::common_error::CommonError;
 use crate::db::storage::Storage;
 use crate::db::types::tenant::TenantId;
 use crate::error::ManagerError;
-use crate::runner::interaction::StreamLength;
+use crate::runner::interaction::{ProxyTimeout, StreamLength};
 use actix_http::StatusCode;
 use actix_web::{
     HttpRequest, HttpResponse, get,
@@ -23,23 +23,23 @@ use feldera_types::query_params::{
     SamplyProfileGetParams, SamplyProfileParams, StatsParams,
 };
 use feldera_types::runtime_status::BootstrapConfig;
-use feldera_types::transport::http::{HTTP_INPUT_MAX_PAUSED_WAIT, HTTP_INPUT_MAX_REFUSAL_DRAIN};
+use feldera_types::transport::http::HTTP_INPUT_MAX_PAUSED_WAIT;
 use feldera_types::{program_schema::SqlIdentifier, query_params::ActivateParams};
 use std::time::Duration;
 use tracing::{debug, info};
 
 pub mod support_bundle;
 
-/// How long the API server waits for a pipeline to answer an `/ingress` request.
-const INGRESS_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the API server waits for an `/ingress` request that makes no progress: the
+/// pipeline takes no data of the request and does not answer. The time of the upload does
+/// not count, so a large upload passes.
+const INGRESS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-// A pipeline of this version refuses a held request within these two limits. If this timeout
-// came first, the client would get a 503 for a request that the pipeline applies later.
-// A pipeline of a version before these limits can still hold a request for longer.
-const _: () = assert!(
-    INGRESS_TIMEOUT.as_secs()
-        >= HTTP_INPUT_MAX_PAUSED_WAIT.as_secs() + HTTP_INPUT_MAX_REFUSAL_DRAIN.as_secs() + 5
-);
+// A pipeline of this version takes no data for at most this wait before it refuses a held
+// request. After the wait, it reads the rest of the body, which is progress. If this
+// timeout came first, the client would get a 503 for a request that the pipeline refuses.
+// A pipeline of a version before this limit can still hold a request for longer.
+const _: () = assert!(INGRESS_IDLE_TIMEOUT.as_secs() >= HTTP_INPUT_MAX_PAUSED_WAIT.as_secs() + 10);
 
 /// Insert Data
 ///
@@ -59,16 +59,18 @@ const _: () = assert!(
 ///
 /// Input to the table can be on hold: the pipeline or the HTTP input connector
 /// of the table is paused, the pipeline is bootstrapping, or the pipeline
-/// cannot keep up with its input.  The pipeline then waits for about 20
-/// seconds.  If input is still on hold and the pipeline accepted no data from
-/// the request, it answers `429 Too Many Requests` with the error code
-/// `IngressPaused`.  No part of the request was applied, so it is safe to send
+/// cannot keep up with its input.  The pipeline then takes no data of the
+/// request.  If input is still on hold after about 20 seconds without data
+/// and the pipeline accepted no data from the request, it answers
+/// `429 Too Many Requests` with the error code `IngressPaused`.  No part of the request was applied, so it is safe to send
 /// it again.  A pipeline that runs an older runtime version holds the request
 /// with no limit.
 ///
-/// After a `503 Service Unavailable` with the error code
-/// `PipelineInteractionUnreachable`, the outcome is unknown: the pipeline can
-/// have applied part or all of the request.
+/// The time of the upload has no limit.  When the pipeline takes no data of
+/// the request and does not answer for 30 seconds, the answer is
+/// `503 Service Unavailable` with the error code
+/// `PipelineInteractionUnreachable`.  After this answer the outcome is
+/// unknown: the pipeline can have applied part or all of the request.
 // TODO: implement chunked and batch modes.
 #[utoipa::path(
     context_path = "/v0",
@@ -149,7 +151,7 @@ pub(crate) async fn http_input(
             &endpoint,
             req,
             body,
-            Some(INGRESS_TIMEOUT),
+            Some(ProxyTimeout::Idle(INGRESS_IDLE_TIMEOUT)),
             StreamLength::Bounded,
         )
         .await
@@ -243,7 +245,7 @@ pub(crate) async fn http_output(
             &endpoint,
             req,
             body,
-            Some(Duration::MAX),
+            Some(ProxyTimeout::Total(Duration::MAX)),
             StreamLength::UntilPipelineStops,
         )
         .await
@@ -929,7 +931,7 @@ pub(crate) async fn get_pipeline_time_series_stream(
             "time_series_stream",
             request,
             body,
-            Some(Duration::MAX),
+            Some(ProxyTimeout::Total(Duration::MAX)),
             StreamLength::UntilPipelineStops,
         )
         .await
@@ -987,7 +989,7 @@ pub(crate) async fn get_pipeline_circuit_json_profile(
             "dump_json_profile",
             request,
             body,
-            Some(Duration::from_secs(120)),
+            Some(ProxyTimeout::Total(Duration::from_secs(120))),
             StreamLength::Bounded,
         )
         .await
@@ -1692,7 +1694,7 @@ pub(crate) async fn get_pipeline_samply_profile(
             "samply_profile",
             request,
             body,
-            Some(Duration::MAX),
+            Some(ProxyTimeout::Total(Duration::MAX)),
             StreamLength::Bounded,
         )
         .await
@@ -1753,7 +1755,7 @@ pub(crate) async fn get_pipeline_heap_profile(
             "heap_profile",
             request,
             body,
-            Some(Duration::from_secs(120)),
+            Some(ProxyTimeout::Total(Duration::from_secs(120))),
             StreamLength::Bounded,
         )
         .await
@@ -2169,7 +2171,7 @@ pub(crate) async fn pipeline_adhoc_sql(
                 "query",
                 request,
                 body,
-                Some(Duration::MAX),
+                Some(ProxyTimeout::Total(Duration::MAX)),
                 StreamLength::Bounded,
             )
             .await

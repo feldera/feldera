@@ -375,11 +375,11 @@ impl HttpInputEndpoint {
     /// Returns on reaching the end of the `payload` stream
     /// (if any) or when the pipeline terminates.
     ///
-    /// The API server gives up on a request after a timeout of its own, and
-    /// the endpoint cannot see that. A request that the endpoint then applies
-    /// has no one to report to, and the client can send it a second time. So
-    /// a paused endpoint treats a request, which started at `started`, as
-    /// [`PausedLimits`] says.
+    /// The API server gives up on a request when no data of it moves for some
+    /// time, and the endpoint cannot see that. A request that the endpoint then
+    /// applies has no one to report to, and the client can send it a second
+    /// time. So a paused endpoint treats a request, which started at `started`,
+    /// as [`PausedLimits`] says.
     pub(crate) async fn complete_request(
         &self,
         payload: Payload,
@@ -411,7 +411,9 @@ impl HttpInputEndpoint {
     {
         debug!("HTTP input endpoint '{}': start of request", self.name());
 
-        let refusal_deadline = started + limits.max_wait;
+        // The last time that the endpoint took data of the request. The API server
+        // measures its idle time from about the same moment.
+        let mut last_read = started;
         // True after the first push: from then on the pipeline holds part of the request.
         let mut pushed = false;
         let mut paused_tail_bytes = limits.tail_bytes;
@@ -441,6 +443,7 @@ impl HttpInputEndpoint {
             if paused && !pushed {
                 // Nothing was pushed, so the refusal is exact. The deadline wins over a
                 // resume that comes too late.
+                let refusal_deadline = last_read + limits.max_wait;
                 let resumed = timeout_at(refusal_deadline, status_watch.changed())
                     .await
                     .is_ok();
@@ -491,6 +494,7 @@ impl HttpInputEndpoint {
                     ))?
                 }
                 Ok(Some(Ok(bytes))) => {
+                    last_read = Instant::now();
                     num_bytes += bytes.len();
                     if !force && self.state() == PipelineState::Paused {
                         paused_tail_bytes = paused_tail_bytes.saturating_sub(bytes.len());
@@ -516,8 +520,9 @@ impl HttpInputEndpoint {
 /// How a paused endpoint treats a request.
 #[derive(Clone, Copy)]
 struct PausedLimits {
-    /// A request that pushed no data is refused when the endpoint is still
-    /// paused this long after the start of the request.
+    /// A request that pushed no data is refused when the endpoint is paused
+    /// and took no data of the request for this long. The time counts from
+    /// the last read of the body, or from the start of the request.
     max_wait: Duration,
     /// How long the endpoint reads and discards the rest of the body of a
     /// request that it refuses.
@@ -1306,13 +1311,48 @@ mod test {
     }
 
     /// A format such as Parquet or Avro pushes only at the end of the body.
-    /// When an upload takes longer than the limit and the endpoint pauses
-    /// near its end, the endpoint refuses the request at once: a wait would
-    /// pass the timeout of the API server, and the client could not know if
-    /// the data was applied. This is a documented limit.
+    /// The limit counts from the last read, not from the start of the request,
+    /// so an upload that takes longer than the limit still waits for a short
+    /// pause near its end.
     #[tokio::test(start_paused = true)]
-    async fn long_upload_that_pushes_at_the_end_is_refused_at_once() {
+    async fn long_upload_that_pushes_at_the_end_waits_for_a_short_pause() {
         let (endpoint, pushed) = open_counting_with("sponge", true);
+        endpoint.inner.set_state(PipelineState::Running);
+
+        let (sender, receiver) = unbounded_channel();
+        let read = Cell::new(0);
+        let request = endpoint.complete_request_within(
+            body(receiver, &read),
+            false,
+            None,
+            Instant::now(),
+            LIMITS,
+        );
+        let client = async {
+            sender.send(line("1\n")).unwrap();
+            sleep(LIMITS.max_wait + Duration::from_secs(5)).await;
+            sender.send(line("2\n")).unwrap();
+            until(|| read.get() == 2).await;
+            endpoint.inner.set_state(PipelineState::Paused);
+            sender.send(line("3\n")).unwrap();
+            drop(sender);
+            sleep(LIMITS.max_wait / 2).await;
+            assert_eq!(pushed.load(Ordering::Acquire), 0);
+            endpoint.inner.set_state(PipelineState::Running);
+        };
+        let (result, ()) = ended(async { tokio::join!(request, client) }).await;
+
+        result.unwrap();
+        assert_eq!(read.get(), 3);
+        assert_eq!(pushed.load(Ordering::Acquire), 1);
+    }
+
+    /// The limit counts from the last read of the body: a request that the
+    /// endpoint read from for a long time is refused one limit after the
+    /// endpoint stopped, and not at once.
+    #[tokio::test(start_paused = true)]
+    async fn refusal_comes_one_limit_after_the_last_read() {
+        let (endpoint, pushed) = open_counting_with("last read", true);
         endpoint.inner.set_state(PipelineState::Running);
 
         let (sender, receiver) = unbounded_channel();
@@ -1324,13 +1364,12 @@ mod test {
                 .await;
             (result, started.elapsed())
         };
+        let upload = LIMITS.max_wait + Duration::from_secs(5);
         let client = async {
+            sleep(upload).await;
             sender.send(line("1\n")).unwrap();
-            sleep(LIMITS.max_wait + Duration::from_secs(5)).await;
-            sender.send(line("2\n")).unwrap();
-            until(|| read.get() == 2).await;
+            until(|| read.get() == 1).await;
             endpoint.inner.set_state(PipelineState::Paused);
-            sender.send(line("3\n")).unwrap();
             drop(sender);
         };
         let ((result, waited), ()) = ended(async { tokio::join!(request, client) }).await;
@@ -1339,12 +1378,11 @@ mod test {
             matches!(result, Err(PipelineError::IngressPaused { .. })),
             "{result:?}"
         );
-        let paused_at = LIMITS.max_wait + Duration::from_secs(5);
+        let limit = upload + LIMITS.max_wait;
         assert!(
-            waited >= paused_at && waited < paused_at + Duration::from_secs(2),
+            waited >= limit && waited < limit + Duration::from_secs(2),
             "{waited:?}"
         );
-        assert_eq!(read.get(), 3);
         assert_eq!(pushed.load(Ordering::Acquire), 0);
     }
 }
