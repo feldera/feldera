@@ -68,7 +68,7 @@ jobs:
     steps:
       # workflow_run checks out the default branch: the capture script is
       # always main's copy, never the PR's
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
@@ -81,7 +81,7 @@ jobs:
 
       - name: Upload observation archive
         if: steps.capture.outputs.reason == 'jobs-failed'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: fred-observe-${{ github.event.workflow_run.id }}
           path: /tmp/fred-observe
@@ -90,7 +90,7 @@ jobs:
       - name: Generate org membership lookup token
         id: app-token-org
         if: steps.capture.outputs.reason == 'jobs-failed' && steps.capture.outputs.pr_number != ''
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.MYTHICAL_FRED_OSS_CLIENT_ID }}
           private-key: ${{ secrets.MYTHICAL_FRED_OSS_PEM }}
@@ -162,7 +162,7 @@ jobs:
     steps:
       - name: Generate GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.MYTHICAL_FRED_OSS_CLIENT_ID }}
           private-key: ${{ secrets.MYTHICAL_FRED_OSS_PEM }}
@@ -175,7 +175,7 @@ jobs:
 
       - name: Generate read-only clone token
         id: app-token-ro
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.MYTHICAL_FRED_OSS_CLIENT_ID }}
           private-key: ${{ secrets.MYTHICAL_FRED_OSS_PEM }}
@@ -183,7 +183,7 @@ jobs:
             internal-skills
           permission-contents: read
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           # the PR's branch at its tip: where the author will take the fix from
           ref: ${{ env.PR_HEAD_REF }}
@@ -211,7 +211,7 @@ jobs:
           done
 
       - name: Download observation archive
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: fred-observe-${{ github.event.workflow_run.id }}
           path: /tmp/fred-observe
