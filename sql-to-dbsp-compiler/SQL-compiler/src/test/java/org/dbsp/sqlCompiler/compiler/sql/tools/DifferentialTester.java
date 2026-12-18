@@ -12,15 +12,15 @@ import java.util.Map;
 import java.util.Set;
 
 /** Differential test of GC.  The program declares pairs of tables: in each pair, table
- * LATE_name has LATENESS on some columns, and table PLAIN_name has the same columns without
- * LATENESS.  View LATE_ALL computes the results under test over the LATE_ tables, and view
+ * LATE_name has LATENESS on some columns, or is append-only, and table PLAIN_name has the same
+ * columns without either.  View LATE_ALL computes the results under test over the LATE_ tables, and view
  * PLAIN_ALL computes the same results over the PLAIN_ tables.  The PLAIN_ tables are the oracle.
  * <ul>
  *   <li>A model of the LATE_ table's waterlines decides which changes are late.
  *   <li>Both tables of a pair receive the same changes.  The tester skips for each pair
  *       a change that is late for its LATE_ table; </li>
- *   <li>LATENESS only enables GC, so without late changes LATE_ALL and PLAIN_ALL must be
- *       equal.</li>
+ *   <li>LATENESS and append_only only enable GC, so without late changes LATE_ALL and
+ *       PLAIN_ALL must be equal.</li>
  *   <li>The circuit compacts after each step, so GC discards state on the LATE_ side.</li>
  *   <li>View D is the symmetric difference of LATE_ALL and PLAIN_ALL, plus the rows of
  *       ERROR_VIEW, where the circuit reports late rows</li>
@@ -161,6 +161,7 @@ public final class DifferentialTester {
         if (!pair.rowClass.isInstance(row))
             return "";
         R typed = pair.rowClass.cast(row);
+        Utilities.enforce(!pair.appendOnly, () -> "Delete from the append-only table LATE_" + pair.name);
         if (!pair.fits(typed) || !this.model(pair).delete(typed))
             return "";
         return pair.statements("REMOVE FROM ", typed);

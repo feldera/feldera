@@ -51,6 +51,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.ValidateRecursiveO
 import org.dbsp.sqlCompiler.compiler.visitors.outer.rowNumber.EliminateRowNumber;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.rowNumber.RemoveUnusedRowNumbers;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.temporal.ImplementNow;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.temporal.ImplementVirtualClocks;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.windowSharing.ShareWindowIntegrals;
 import org.dbsp.sqlCompiler.compiler.visitors.unusedFields.UnusedFields;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
@@ -156,6 +157,7 @@ public class CircuitOptimizer extends Passes {
         this.add(new CSE(compiler));
         // First invocation, fuses aggregates and maps
         this.add(new FuseIntoArrayAgg(compiler));
+        this.add(new ImplementVirtualClocks(compiler));
         this.add(new ExpandAggregates(compiler, compiler.weightVar));
         this.add(new ExpandAggregateZero(compiler));
         this.add(new Conditional(compiler, new RemoveStarJoins(compiler), this.compiler.metadata::noStarJoins));

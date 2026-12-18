@@ -151,6 +151,47 @@ Two details of the query matter for correctness:
   that ranks the changes. Filtering out the deletions before ranking would
   "resurrect" the previous insertion of a deleted key.
 
+## Virtual clocks
+
+The value of `NOW()` never decreases.  Other values have this property too: the
+maximum of a column of an [`append_only`](#append_only-tables) table can only grow,
+because the table never loses rows.  A view that holds such values in a single row
+is a **virtual clock**.  A view that holds the value of `NOW()` is a virtual clock
+too.
+
+A query can compare a column with a virtual clock, as a
+[temporal filter](/tutorials/time-series#now-and-temporal-filters) compares a
+column with `NOW()`:
+
+```sql
+CREATE TABLE events (
+    ts TIMESTAMP NOT NULL
+) WITH ('append_only' = 'true');
+
+CREATE TABLE data (
+    id INT,
+    ts TIMESTAMP
+);
+
+-- A virtual clock: the latest event time
+CREATE LOCAL VIEW clock AS
+SELECT MAX(ts) AS t FROM events;
+
+-- The records of the hour before the latest event
+CREATE VIEW recent AS
+SELECT d.*
+FROM data d JOIN clock c
+  ON d.ts >= c.t - INTERVAL 1 HOUR AND d.ts <= c.t;
+```
+
+The compiler implements many such comparisons in the same way as temporal
+filters: it stores only the records of `data` that can still enter or leave the
+result, so the state of the query does not grow with the history of `data`.
+
+A virtual clock that holds a maximum advances only when its table receives new
+records.  While the table is empty, the maximum is `NULL`, and the comparison
+selects no records.
+
 ## Unbounded state warnings
 
 The compiler analyzes programs to find operators whose state is
