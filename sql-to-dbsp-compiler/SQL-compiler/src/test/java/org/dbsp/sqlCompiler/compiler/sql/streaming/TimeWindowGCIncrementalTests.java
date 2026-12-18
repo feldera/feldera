@@ -126,10 +126,10 @@ public class TimeWindowGCIncrementalTests extends StreamingTestBase {
             ts >= NOW() - 1 hour NOT NULL                       | W
             ts > NOW() - 1 hour                                 | W
             ts > NOW() - 1 hour NOT NULL                        | W
-            ts <= NOW() + 30 minutes                            | -
-            ts <= NOW() + 30 minutes NOT NULL                   | -
-            ts < NOW() + 30 minutes                             | -
-            ts < NOW() + 30 minutes NOT NULL                    | -
+            ts <= NOW() + 30 minutes                            | W
+            ts <= NOW() + 30 minutes NOT NULL                   | W
+            ts < NOW() + 30 minutes                             | W
+            ts < NOW() + 30 minutes NOT NULL                    | W
             ts BETWEEN                                          | W
             ts BETWEEN NOT NULL                                 | W
             NOW() - 1 hour <= ts                                | W
@@ -150,8 +150,8 @@ public class TimeWindowGCIncrementalTests extends StreamingTestBase {
             NOW() filter, GROUP BY hour NOT NULL                | KW
             NOW() filter, LATENESS, GROUP BY hour               | KW
             NOW() filter, LATENESS, GROUP BY hour NOT NULL      | KW
-            upper bound, LATENESS, GROUP BY hour                | K
-            upper bound, LATENESS, GROUP BY hour NOT NULL       | K
+            upper bound, LATENESS, GROUP BY hour                | KW
+            upper bound, LATENESS, GROUP BY hour NOT NULL       | KW
             BETWEEN, LATENESS, GROUP BY hour                    | KW
             BETWEEN, LATENESS, GROUP BY hour NOT NULL           | KW
             filter on b, LATENESS on ts, GROUP BY hour          | W
