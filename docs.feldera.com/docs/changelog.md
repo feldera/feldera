@@ -240,6 +240,24 @@ Source edition can be found on github.
   compiler server is down.  The default, `none`, keeps the current behavior.
   See the [Helm chart reference](/get-started/enterprise/helm-chart-reference).
 
+- Behavior change (Redis output connector): the connector writes each batch
+  on one long-lived connection.  Before, it used a pool of 10 connections that
+  closed and reopened every 10 minutes, which caused a latency spike.  When a
+  write fails because of a network error, a lost connection, or a temporary
+  server state such as `LOADING`, `READONLY` (after a failover), or `OOM`, the
+  connector now retries the batch on a new connection.  Before, the batch was
+  lost at once.  The connector also retries the first connection when the
+  pipeline starts.  Two new settings control the retries: `max_retries`
+  (`10` by default, about 2 minutes; `null` for no limit) and `timeout`
+  (`"10s"` by default).  While the connector retries, its output waits in a
+  queue, and the pipeline pauses when the queue is full.  An error that a
+  retry cannot fix fails at once: for example, a wrong password, a TLS
+  certificate that is not trusted, or, on Redis 7.4 and later, a batch larger
+  than the server's `client-query-buffer-limit` when the connector can read
+  that limit.  See
+  [Connection and retries](/connectors/sinks/redis#connection-and-retries) and
+  [Large batches](/connectors/sinks/redis#large-batches).
+
 - Unstable feature `staged_program`: a new program can compile while the
   pipeline runs its active program, and the next start uses it without a
   compilation.  Use `PATCH /v0/pipelines/{name}/staged` and
