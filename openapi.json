@@ -10742,6 +10742,41 @@
             "description": "Optional timestamp for the snapshot in the ISO-8601/RFC-3339 format, e.g.,\n\"2024-12-09T16:09:53+00:00\".\n\nWhen this option is set, the connector finds and opens the version of the table as of the\nspecified point in time (based on the server time recorded in the transaction log, not the\nevent time encoded in the data).  In the snapshot-taking modes it retrieves the snapshot\nof this version of the table.  In the log-following modes (`follow`,\n`snapshot_and_follow`, `cdc`) it follows transaction log records **after** this version.\n\nNote: at most one of `version` and `datetime` options can be specified.\nWhen neither of the two options is specified, the latest committed version of the table\nis used.",
             "nullable": true
           },
+          "delta_sharing_bearer_token": {
+            "type": "string",
+            "description": "Bearer token for the Delta Sharing server.\n\nThe connector sends this token with each request to the server and\ncannot renew it. Set exactly one of `delta_sharing_bearer_token`,\n`delta_sharing_token_file`, and `delta_sharing_token_endpoint`.",
+            "nullable": true
+          },
+          "delta_sharing_client_id": {
+            "type": "string",
+            "description": "OAuth client ID that the connector sends to\n`delta_sharing_token_endpoint`.",
+            "nullable": true
+          },
+          "delta_sharing_client_key": {
+            "type": "string",
+            "description": "Private key of the client certificate in PEM format, not encrypted.",
+            "nullable": true
+          },
+          "delta_sharing_client_pem": {
+            "type": "string",
+            "description": "Client certificate in PEM format, followed by its intermediate\ncertificates, if any.",
+            "nullable": true
+          },
+          "delta_sharing_endpoint": {
+            "type": "string",
+            "description": "URL of the Delta Sharing server.\n\nRequired when `uri` has the form\n`delta-sharing://<share>.<schema>.<table>`, and not valid otherwise.\nThis is the `endpoint` field of a sharing profile file. The URL must\nstart with `https://`.",
+            "nullable": true
+          },
+          "delta_sharing_token_endpoint": {
+            "type": "string",
+            "description": "URL of the OAuth token endpoint that issues access tokens for the\nDelta Sharing server.\n\nThe connector authenticates to this endpoint with the client\ncertificate in `delta_sharing_client_pem` (OAuth client credentials\nwith mutual TLS, RFC 8705), and sends the access token to the Delta\nSharing server as the bearer token. Requires `delta_sharing_client_id`,\n`delta_sharing_client_pem`, and `delta_sharing_client_key`. The URL\nmust start with `https://`.",
+            "nullable": true
+          },
+          "delta_sharing_token_file": {
+            "type": "string",
+            "description": "Path of a file that contains an OIDC token for the Delta Sharing\nserver, for example a projected Kubernetes service account token.\n\nThe connector reads the file again before each request to the server,\nand sends its contents as the bearer token.",
+            "nullable": true
+          },
           "end_version": {
             "type": "integer",
             "format": "int64",

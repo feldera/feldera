@@ -24,7 +24,7 @@ exactly once fault tolerance.
 
 | Property                    | Type   | Default    | Description   |
 |-----------------------------|--------|------------|---------------|
-| `uri`*                      | string |            | Table URI, e.g., `s3://feldera-fraud-detection-data/demographics_train`. Supported URI schemes include: <ul><li>AWS S3: `s3://`, `s3a://`</li><li>Azure Blob Storage: `az://`, `adl://`, `azure://`, `abfs://`, `abfss://`</li><li>Google Cloud Storage: `gs://`</li><li>`uc://` - Unity catalog</li></ul> |
+| `uri`*                      | string |            | Table URI, e.g., `s3://feldera-fraud-detection-data/demographics_train`. Supported URI schemes include: <ul><li>AWS S3: `s3://`, `s3a://`</li><li>Azure Blob Storage: `az://`, `adl://`, `azure://`, `abfs://`, `abfss://`</li><li>Google Cloud Storage: `gs://`</li><li>`uc://` - Unity catalog</li><li>`delta-sharing://` - a table on a [Delta Sharing](#delta-sharing) server</li></ul> |
 | `mode`*                     | enum   |            | Table read mode. Four options are available: <ul> <li>`snapshot` - read a snapshot of the table and stop.</li> <li>`follow` - follow the changelog of the table, only ingesting changes (new and deleted rows)</li> <li>`snapshot_and_follow` - Read a snapshot of the table before switching to the `follow` mode.  This mode implements the backfill pattern where we load historical data for the table before ingesting the stream of real-time updates.</li><li>`cdc` - Change-Data-Capture (CDC) mode. The connector treats the table as an append-only log where every row represents an insert or delete action. The order of actions is determined by the `cdc_order_by` property, and the type of each action is determined by the `cdc_delete_filter` property. Removed rows are ignored, so users can clean up old log entries without affecting the contents of the ingested stream. In this mode, the connector does not read the initial snapshot of the table and follows the transaction log starting from the version of the table specified by the `version` or `datetime` property. This mode reads a change log that the writer encoded as table rows; to read the Delta Lake change data feed (CDF), see [`change_feed`](#reading-the-change-data-feed).</li> </ul>|
 | `transaction_mode`          | enum   | `always`   | Determines how the connector breaks up its input into transactions. Supported values are `none`, `snapshot`, `catchup`, and `always`. See [below](#transactions) for details. |
 | `change_feed`               | enum   | `off`      | <p>How the connector reads changes: from the table's [Change Data Feed](#reading-the-change-data-feed), or from the data files each commit added and removed. The result is the same either way; the option chooses how a change is read.</p><ul><li>`auto` - read change data when a commit records it, otherwise read the commit's file actions.</li><li>`require` - like `auto`, but fail at startup unless the table has `delta.enableChangeDataFeed` set.</li><li>`off` - never read change data feed.</li></ul><p>Valid only in the `follow` and `snapshot_and_follow` modes.</p>|
@@ -298,6 +298,171 @@ is set: check that `changeDataFeed` is among the table's `writerFeatures`.
 [Column mapping](https://docs.delta.io/latest/delta-column-mapping.html) lets a
 Delta table rename or reorder columns without rewriting its data files. Feldera
 reads both mapping modes, `name` and `id`.
+
+## Delta Sharing
+
+The connector can read a table from a server that implements the
+[Delta Sharing protocol](https://github.com/delta-io/delta-sharing/blob/main/PROTOCOL.md).
+It uses the directory-based access mode of the protocol:
+
+1. The connector authenticates to the server and asks for the storage location
+   of the table.
+2. The server returns temporary credentials for that location.
+3. The connector reads the Delta table directly from the object store. It asks
+   for new credentials before the current credentials expire.
+
+Because the connector reads the table directly, all read modes and all other
+connector options work as they do for a table that you open by its storage URI.
+
+### Requirements
+
+| Item        | Requirement |
+|-------------|-------------|
+| Access mode | The server must offer directory-based access (`dir`) for the table. The connector does not read tables through pre-signed URLs. |
+| Storage     | The table must be in Amazon S3, Azure Blob Storage, or Google Cloud Storage. The server selects the storage and supplies the credentials for it. |
+| Network     | The pipeline must be able to connect to the server, to the object store, and to the token endpoint if you configure one. |
+
+### Configuration
+
+Set `uri` to `delta-sharing://<share>.<schema>.<table>` and add the properties below.
+
+| Property                       | Type   | Description |
+|--------------------------------|--------|-------------|
+| `delta_sharing_endpoint`*      | string | URL of the Delta Sharing server. This is the `endpoint` field of a sharing profile file. The URL must start with `https://`. |
+| `delta_sharing_bearer_token`   | string | Bearer token for the server. See [Bearer token](#bearer-token). |
+| `delta_sharing_token_file`     | string | Path of a file in the pipeline container that contains an OIDC token. See [Token file](#token-file). |
+| `delta_sharing_token_endpoint` | string | URL of the OAuth token endpoint. The URL must start with `https://`. See [Client certificate](#client-certificate). |
+| `delta_sharing_client_id`      | string | OAuth client ID. |
+| `delta_sharing_client_pem`     | string | Client certificate in PEM format, followed by its intermediate certificates, if any. |
+| `delta_sharing_client_key`     | string | Private key of the client certificate in PEM format, not encrypted. |
+| `aws_region`                   | string | AWS region of the bucket that contains the table. Required when the table is in Amazon S3. |
+
+[*]: Required fields
+
+- Select exactly one authentication method. The connector refuses a
+  configuration that has none or more than one.
+- The server supplies the storage credentials. The connector refuses storage
+  credentials, such as `aws_access_key_id`, together with a `delta-sharing://`
+  URI.
+- These properties apply to one connector. Two connectors in one pipeline can
+  read from different servers with different credentials.
+- The connector verifies the certificate of the server and of the token
+  endpoint against the system trust store of the pipeline container.
+- If the share name contains periods, the connector uses the last two parts of
+  the name as the schema and the table.
+
+### Authentication
+
+| Method | Properties | Use this method when | Renewal |
+|--------|------------|----------------------|---------|
+| [Bearer token](#bearer-token) | `delta_sharing_bearer_token` | The data provider gives you a token | None |
+| [Token file](#token-file) | `delta_sharing_token_file` | The server trusts an OIDC identity provider, for example your Kubernetes cluster | The connector reads the file before each request to the server |
+| [Client certificate](#client-certificate) | `delta_sharing_token_endpoint`, `delta_sharing_client_id`, `delta_sharing_client_pem`, `delta_sharing_client_key` | The server uses OAuth with mutual TLS client authentication ([RFC 8705](https://www.rfc-editor.org/rfc/rfc8705)) | The connector requests a new access token before the current token expires |
+
+If the server answers HTTP 401, the connector gets the token again and repeats
+the request one time. This does not apply to `delta_sharing_bearer_token`,
+because the connector cannot renew that token.
+
+#### Bearer token
+
+The connector sends the token with each request. It cannot renew the token.
+When the token expires, the connector reports an error, and you must put a new
+token in the configuration.
+
+A sharing profile file contains both values:
+
+| Profile field | Connector property           |
+|---------------|------------------------------|
+| `endpoint`    | `delta_sharing_endpoint`     |
+| `bearerToken` | `delta_sharing_bearer_token` |
+
+```json
+{
+  "uri": "delta-sharing://sales_share.default.orders",
+  "mode": "snapshot_and_follow",
+  "delta_sharing_endpoint": "https://sharing.example.com/delta-sharing",
+  "delta_sharing_bearer_token": "${secret:kubernetes:delta-sharing/token}",
+  "aws_region": "us-west-1"
+}
+```
+
+#### Token file
+
+The file contains a JSON Web Token (JWT) from an OIDC identity provider. The
+connector sends this token to the server as the bearer token and does not
+change it. The server must trust the issuer of the token, and the token must
+have the audience that the server expects.
+
+The connector reads the file again before each request to the server. Thus,
+when the identity provider replaces the token in the file, the connector uses
+the new token.
+
+To use a Kubernetes service account token, mount a projected token with the
+necessary audience into the pipeline pods. See
+[Extra volumes](/get-started/enterprise/helm-chart-reference#extra-volumes).
+Pipeline pods do not contain the default Kubernetes API token, so this property
+has no default value.
+
+```json
+{
+  "uri": "delta-sharing://sales_share.default.orders",
+  "mode": "snapshot_and_follow",
+  "delta_sharing_endpoint": "https://sharing.example.com/delta-sharing",
+  "delta_sharing_token_file": "/var/run/secrets/delta-sharing/token",
+  "aws_region": "us-west-1"
+}
+```
+
+#### Client certificate
+
+The client certificate is the credential. There is no client secret.
+
+1. The connector connects to the token endpoint with mutual TLS and sends an
+   OAuth client credentials request that contains the client ID.
+2. The token endpoint returns an access token.
+3. The connector sends the access token to the Delta Sharing server as the
+   bearer token.
+
+The connector also presents the client certificate to the Delta Sharing server
+when that server asks for one. This is necessary when the access token is bound
+to the certificate.
+
+The connector reads the certificate and the key when the pipeline starts. To
+use a new certificate, change the secret and start the pipeline again.
+
+```json
+{
+  "uri": "delta-sharing://sales_share.default.orders",
+  "mode": "snapshot_and_follow",
+  "delta_sharing_endpoint": "https://sharing.example.com/shares/v1",
+  "delta_sharing_token_endpoint": "https://auth.example.com/oauth/token",
+  "delta_sharing_client_id": "<CLIENT_ID>",
+  "delta_sharing_client_pem": "${secret:kubernetes:delta-sharing-client/tls.crt}",
+  "delta_sharing_client_key": "${secret:kubernetes:delta-sharing-client/tls.key}",
+  "aws_region": "eu-central-1"
+}
+```
+
+### Databricks
+
+| Recipient type  | `delta_sharing_endpoint` | Authentication |
+|-----------------|--------------------------|----------------|
+| Token           | The `endpoint` field of the credential file | `delta_sharing_bearer_token` |
+| OIDC federation | `https://<workspace host>/api/2.0/delta-sharing/metastores/<metastore ID>/recipients/<recipient ID>` | `delta_sharing_token_file` |
+
+Databricks offers directory-based access only for tables that obey its
+[cloud token eligibility](https://docs.databricks.com/aws/en/opensharing/create-share#cloud-token-eligibility)
+rules. For example, the provider must share the table `WITH HISTORY`.
+
+### Troubleshooting
+
+| Symptom | Cause | Action |
+|---------|-------|--------|
+| The connector reports that the server does not offer directory-based access to the table | The server offers only pre-signed URLs for this table | Ask the provider to enable directory-based access |
+| The connector reports a storage location that is not supported | The table is not in one of the three supported object stores | None. The connector cannot read this table |
+| The connector asks you to set `aws_region` | The table is in Amazon S3, and the configuration does not give the region of the bucket | Set `aws_region` |
+| HTTP 401 or 403 from the server | The server does not accept the token | Compare the `iss`, `sub`, and `aud` claims in the error message with the trust settings of the server. The message never contains the token |
+| TLS error at the token endpoint | The endpoint does not accept the client certificate, or the key does not match the certificate | Check the certificate chain, the key, and the client ID |
 
 ## Transactions
 

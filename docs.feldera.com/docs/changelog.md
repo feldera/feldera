@@ -10,6 +10,15 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Delta Lake input connector: the connector can now read a table from a
+  [Delta Sharing](/connectors/sources/delta#delta-sharing) server that offers
+  the directory-based access mode.  Set `uri` to
+  `delta-sharing://<share>.<schema>.<table>` and `delta_sharing_endpoint` to
+  the URL of the server.  The connector authenticates with a bearer token,
+  with an OIDC token that it reads from a file, or with a client certificate
+  (OAuth with mutual TLS, RFC 8705).  The table can be in Amazon S3, Azure
+  Blob Storage, or Google Cloud Storage.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of
