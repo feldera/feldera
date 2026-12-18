@@ -22,13 +22,13 @@ const TABLE_PATH: &str = "/prefix/shares/share/schemas/schema/tables/table";
 /// Sends a request again as long as a test can need it. No test waits for the
 /// timeout: the server of a test answers after a few attempts.
 const RETRY: RetryPolicy = RetryPolicy {
-    first_delay: Duration::from_micros(100),
+    delay: |_| Duration::from_micros(100),
     timeout: Duration::from_secs(60),
 };
 
 /// Sends each request one time.
 const NO_RETRY: RetryPolicy = RetryPolicy {
-    first_delay: Duration::from_micros(100),
+    delay: |_| Duration::from_micros(100),
     timeout: Duration::ZERO,
 };
 
@@ -339,6 +339,112 @@ async fn a_server_that_stays_down_is_an_error() {
     assert!(error.contains("down for maintenance"), "{error}");
 }
 
+/// The policy gets the number of retries so far, so its delays can grow. Here
+/// the delay before the third retry is longer than the time for all attempts.
+#[tokio::test]
+async fn the_delay_depends_on_the_number_of_retries() {
+    let server = MockServer::start().await;
+    Mock::given(path(format!("{TABLE_PATH}/metadata")))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let retry = RetryPolicy {
+        delay: |retries| match retries {
+            0 | 1 => Duration::from_micros(100),
+            _ => Duration::from_secs(3600),
+        },
+        timeout: Duration::from_secs(10),
+    };
+    let error = client_with_retry(&server, bearer("t"), retry)
+        .table_location()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("HTTP 503"), "{error}");
+}
+
+/// An error answer can be a long HTML page. The message quotes its start on
+/// one line.
+#[tokio::test]
+async fn a_long_error_answer_is_cut() {
+    let server = MockServer::start().await;
+    let page = format!(
+        "<html>\n  <body>{}</body>\n</html>",
+        "x".repeat(4 * MAX_ERROR_BODY_LEN)
+    );
+    Mock::given(path(format!("{TABLE_PATH}/metadata")))
+        .respond_with(ResponseTemplate::new(403).set_body_string(page))
+        .mount(&server)
+        .await;
+
+    let error = client(&server, bearer("t"))
+        .table_location()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("HTTP 403 Forbidden: <html> <body>xxx"),
+        "{error}"
+    );
+    assert!(error.ends_with("x..."), "{error}");
+    assert!(error.len() < 2 * MAX_ERROR_BODY_LEN, "{error}");
+}
+
+/// Returns a port of this host on which no server listens.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// A URL can hold credentials in its userinfo and in its query string. An
+/// error names the server and the token endpoint without them.
+#[tokio::test]
+async fn an_error_names_a_url_without_its_credentials() {
+    let port = closed_port();
+    let endpoint = format!("http://user:password-1@127.0.0.1:{port}/prefix/?sig=signature-1");
+
+    let client = SharingClient::with_http_client(
+        &config(&endpoint, bearer("t")),
+        Client::builder(),
+        NO_RETRY,
+    )
+    .unwrap();
+    let error = format!("{:#}", client.table_location().await.unwrap_err());
+    assert!(
+        error.contains(&format!(
+            "on server 'http://127.0.0.1:{port}/prefix/' failed"
+        )),
+        "{error}"
+    );
+    let shown = format!("{error} {client:?}");
+    assert!(!shown.contains("password-1"), "{shown}");
+    assert!(!shown.contains("signature-1"), "{shown}");
+
+    let pki = TestPki::generate();
+    let auth = DeltaSharingAuth::ClientCertificate {
+        token_endpoint: format!("http://user:password-2@127.0.0.1:{port}/token?sig=signature-2")
+            .parse()
+            .unwrap(),
+        client_id: "client-1".to_string(),
+        client_pem: pki.client_cert_pem.clone(),
+        client_key: pki.client_key_pem.clone(),
+    };
+    let client =
+        SharingClient::with_http_client(&config(&endpoint, auth), Client::builder(), NO_RETRY)
+            .unwrap();
+    let error = format!("{:#}", client.table_location().await.unwrap_err());
+    assert!(
+        error.contains(&format!(
+            "request to the token endpoint 'http://127.0.0.1:{port}/token' failed"
+        )),
+        "{error}"
+    );
+    assert!(!error.contains("password-2"), "{error}");
+    assert!(!error.contains("signature-2"), "{error}");
+}
+
 /// Starts a server that closes its first `failures` connections without an
 /// answer, and answers each later request with `body`.
 ///
@@ -596,17 +702,29 @@ async fn an_open_store_uses_replaced_credentials() {
 
 #[test]
 fn an_s3_table_needs_a_region() {
-    let no_env = |_: &str| None;
+    let no_env = Vec::<String>::new;
+    let env = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
     let options = |key: &str| HashMap::from([(key.to_string(), "us-west-1".to_string())]);
 
-    assert!(!s3_region_is_set(&HashMap::new(), no_env));
-    assert!(!s3_region_is_set(&options("aws_endpoint"), no_env));
-    assert!(s3_region_is_set(&options("aws_region"), no_env));
-    assert!(s3_region_is_set(&options("AWS_REGION"), no_env));
-    assert!(s3_region_is_set(&options("region"), no_env));
-    assert!(s3_region_is_set(&HashMap::new(), |name| {
-        (name == "AWS_DEFAULT_REGION").then(|| "us-west-1".to_string())
-    }));
+    assert!(!s3_region_is_set(&HashMap::new(), no_env()));
+    assert!(!s3_region_is_set(&options("aws_endpoint"), no_env()));
+    assert!(s3_region_is_set(&options("aws_region"), no_env()));
+    assert!(s3_region_is_set(&options("AWS_REGION"), no_env()));
+    assert!(s3_region_is_set(&options("region"), no_env()));
+    assert!(s3_region_is_set(&options("default_region"), no_env()));
+    assert!(s3_region_is_set(
+        &HashMap::new(),
+        env(&["HOME", "AWS_DEFAULT_REGION"])
+    ));
+    assert!(!s3_region_is_set(
+        &HashMap::new(),
+        env(&["HOME", "AWS_ENDPOINT"])
+    ));
 }
 
 #[tokio::test]
