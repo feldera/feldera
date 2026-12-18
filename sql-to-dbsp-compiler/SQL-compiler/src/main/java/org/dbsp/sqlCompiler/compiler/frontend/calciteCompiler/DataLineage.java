@@ -27,9 +27,19 @@ import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexOver;
 import org.apache.calcite.rex.RexSubQuery;
 import org.apache.calcite.rex.RexWindow;
+import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNodeList;
+import org.apache.calcite.sql.SqlOrderBy;
+import org.apache.calcite.sql.SqlSelect;
+import org.apache.calcite.sql.SqlWith;
 import org.apache.calcite.util.ImmutableBitSet;
+import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
+import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlCreateTable;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlCreateView;
+import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlExtendedColumnDeclaration;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateRelationStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateTableStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateViewStatement;
@@ -40,6 +50,7 @@ import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -114,9 +125,14 @@ public class DataLineage {
         }
     }
 
-    /** A table or view of the program, with its position in the output. */
+    /** A table or view of the program, with its position in the output.
+     * @param span        Source range of the name in the CREATE statement, or null if unknown.
+     * @param columnSpans Parallel to {@code columns}; null items are columns with no known source range.
+     *                    Empty if {@code span} is null. */
     record Relation(int index, String name, String kind, List<String> columns,
-                    @Nullable CreateViewStatement view) {}
+                    @Nullable CreateViewStatement view,
+                    @Nullable SourcePositionRange span,
+                    List<SourcePositionRange> columnSpans) {}
 
     final List<Relation> relations = new ArrayList<>();
     final Map<String, Relation> byName = new HashMap<>();
@@ -133,11 +149,91 @@ public class DataLineage {
                 kind = view.getViewKind() == SqlCreateView.ViewKind.LOCAL ? "local_view" : "view";
             }
             List<String> columns = Linq.map(statement.getColumns(), c -> c.getName().name());
+            SourcePositionRange span = nameSpan(statement);
+            List<SourcePositionRange> columnSpans = span == null
+                    ? List.of() : columnSpans(statement, columns.size());
             Relation relation = new Relation(
-                    this.relations.size(), statement.getName().name(), kind, columns, view);
+                    this.relations.size(), statement.getName().name(), kind, columns, view, span, columnSpans);
             this.relations.add(relation);
             this.byName.put(relation.name, relation);
         }
+    }
+
+    /** The range, or null if it is not a valid source range. */
+    @Nullable
+    static SourcePositionRange validRange(@Nullable SqlNode node) {
+        if (node == null)
+            return null;
+        SourcePositionRange range = new SourcePositionRange(node.getParserPosition());
+        return range.isValid() ? range : null;
+    }
+
+    /** The range of the relation name in its CREATE statement. */
+    @Nullable
+    static SourcePositionRange nameSpan(CreateRelationStatement statement) {
+        SqlNode sql = statement.parsedStatement.statement();
+        if (sql instanceof SqlCreateTable table)
+            return validRange(table.name);
+        if (sql instanceof SqlCreateView view)
+            return validRange(view.name);
+        return null;
+    }
+
+    /** One range per column, null where the column has no known source range. */
+    static List<SourcePositionRange> columnSpans(CreateRelationStatement statement, int columnCount) {
+        List<SourcePositionRange> result = new ArrayList<>();
+        SqlNode sql = statement.parsedStatement.statement();
+        if (sql instanceof SqlCreateTable table) {
+            // Same order as the column metadata: constraints are skipped.
+            for (SqlNode item: table.columnsOrForeignKeys) {
+                if (item instanceof SqlExtendedColumnDeclaration column)
+                    result.add(validRange(column.name));
+            }
+        } else if (sql instanceof SqlCreateView view) {
+            result.addAll(viewColumnSpans(view));
+        }
+        // Defensive: keep the list parallel to the columns.
+        if (result.size() != columnCount) {
+            result.clear();
+            for (int i = 0; i < columnCount; i++)
+                result.add(null);
+        }
+        return result;
+    }
+
+    /** Ranges of the columns of a view: the explicit column list, else the select list of the query. */
+    static List<SourcePositionRange> viewColumnSpans(SqlCreateView view) {
+        SqlNodeList items = view.columnList;
+        if (items == null) {
+            SqlNode query = view.query;
+            // Look through the wrappers that do not change the select list.
+            while (true) {
+                if (query instanceof SqlOrderBy orderBy)
+                    query = orderBy.query;
+                else if (query instanceof SqlWith with)
+                    query = with.body;
+                else if (query != null && (query.getKind() == SqlKind.UNION
+                        || query.getKind() == SqlKind.INTERSECT || query.getKind() == SqlKind.EXCEPT))
+                    query = ((SqlCall) query).operand(0);
+                else
+                    break;
+            }
+            if (!(query instanceof SqlSelect select))
+                return List.of();
+            items = select.getSelectList();
+            for (SqlNode item: items) {
+                if (item instanceof SqlIdentifier id && id.isStar())
+                    return List.of();
+            }
+        }
+        List<SourcePositionRange> result = new ArrayList<>();
+        for (SqlNode item: items)
+            result.add(validRange(item));
+        // The validator expands a star in place, and all expanded items get the position of the star.
+        // Such items do not point to a column, so drop them.
+        List<SourcePositionRange> ranges = new ArrayList<>(result);
+        result.replaceAll(range -> Collections.frequency(ranges, range) > 1 ? null : range);
+        return result;
     }
 
     static long encode(int relation, int column) {
@@ -169,7 +265,23 @@ public class DataLineage {
                     .append(", \"kind\": ").append(Utilities.doubleQuote(relation.kind, false))
                     .append(", \"columns\": [")
                     .append(String.join(", ", Linq.map(relation.columns, c -> Utilities.doubleQuote(c, false))))
-                    .append("]}");
+                    .append("]");
+            if (relation.span != null) {
+                stream.append(", \"span\": ");
+                writeSpan(stream, relation.span);
+                stream.append(", \"column_spans\": [");
+                for (int c = 0; c < relation.columnSpans.size(); c++) {
+                    if (c > 0)
+                        stream.append(", ");
+                    SourcePositionRange columnSpan = relation.columnSpans.get(c);
+                    if (columnSpan == null)
+                        stream.append("null");
+                    else
+                        writeSpan(stream, columnSpan);
+                }
+                stream.append("]");
+            }
+            stream.append("}");
         }
         stream.newline().decrease().append("],").newline();
 
@@ -198,6 +310,12 @@ public class DataLineage {
         }
         stream.newline().decrease().append("]");
         stream.newline().decrease().append("}");
+    }
+
+    /** Write a range as [start line, start column, end line, end column]; the end column is inclusive. */
+    static void writeSpan(IIndentStream stream, SourcePositionRange range) {
+        stream.append("[").append(range.start.line).append(", ").append(range.start.column)
+                .append(", ").append(range.end.line).append(", ").append(range.end.column).append("]");
     }
 
     /** Write a list of [relation, column, kind] items, sorted by column and kind. */

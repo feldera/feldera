@@ -365,6 +365,7 @@ It contains the following fields:
         feldera_ir::LineageKind,
         feldera_ir::LineageRelation,
         feldera_ir::LineageRelationKind,
+        feldera_ir::LineageSpan,
         feldera_types::config::ProgramIr,
         feldera_types::config::UdfLibrary,
 

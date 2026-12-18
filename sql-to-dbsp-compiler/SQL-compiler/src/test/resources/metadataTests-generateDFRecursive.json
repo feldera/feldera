@@ -503,8 +503,8 @@
   ],
   "lineage": {
     "relations": [
-      {"name": "input", "kind": "table", "columns": ["x"]},
-      {"name": "fibonacci", "kind": "view", "columns": ["n", "value"]}
+      {"name": "input", "kind": "table", "columns": ["x"], "span": [2, 14, 2, 18], "column_spans": [[2, 21, 2, 21]]},
+      {"name": "fibonacci", "kind": "view", "columns": ["n", "value"], "span": [4, 13, 4, 21], "column_spans": [[7, 12, 7, 17], [7, 20, 7, 29]]}
     ],
     "columns": [
       [[]],

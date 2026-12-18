@@ -3978,12 +3978,23 @@ export type LineageKind = 'D:I' | 'D:T' | 'D:A' | 'I:F' | 'I:J' | 'I:G' | 'I:S' 
  * A table or view.
  */
 export type LineageRelation = {
+  /**
+   * Parallel to `columns`: the source range of each column, or `null` when it is unknown.
+   * Empty when the compiler gives no source positions.
+   */
+  column_spans?: Array<LineageSpan | null>
   columns: Array<string>
   kind: LineageRelationKind
   name: string
+  span?: LineageSpan | null
 }
 
 export type LineageRelationKind = 'table' | 'view' | 'local_view'
+
+/**
+ * A source range: `[start line, start column, end line, end column]`. Lines and columns start at 1 and the end column is inclusive.
+ */
+export type LineageSpan = [number, number, number, number]
 
 /**
  * A role assignable to a tenant member: `read`, `write`, or `admin`. `owner`

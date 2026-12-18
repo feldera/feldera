@@ -31,6 +31,40 @@ pub struct LineageRelation {
     pub name: String,
     pub kind: LineageRelationKind,
     pub columns: Vec<String>,
+
+    /// The name of the relation in its `CREATE` statement.
+    /// Absent when the compiler gives no source positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<LineageSpan>,
+
+    /// Parallel to `columns`: the source range of each column, or `null` when it is unknown.
+    /// Empty when the compiler gives no source positions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<Option<LineageSpan>>)]
+    pub column_spans: Vec<Option<LineageSpan>>,
+}
+
+/// A source range `(start line, start column, end line, end column)`.
+/// Lines and columns start at 1 and the end column is inclusive.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct LineageSpan(pub usize, pub usize, pub usize, pub usize);
+
+// The derived schema of a tuple struct is an array of objects, so we write it by hand.
+impl<'s> ToSchema<'s> for LineageSpan {
+    fn schema() -> (&'s str, RefOr<Schema>) {
+        let index = ObjectBuilder::new()
+            .schema_type(SchemaType::Integer)
+            .minimum(Some(1.0));
+        let span = ArrayBuilder::new()
+            .items(index)
+            .min_items(Some(4))
+            .max_items(Some(4))
+            .description(Some(
+                "A source range: `[start line, start column, end line, end column]`. \
+                 Lines and columns start at 1 and the end column is inclusive.",
+            ));
+        ("LineageSpan", span.into())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema, PartialEq, Eq, Hash)]
@@ -116,8 +150,10 @@ mod tests {
     fn lineage_round_trip() {
         let value = json!({
             "relations": [
-                {"name": "t", "kind": "table", "columns": ["id", "a"]},
-                {"name": "v", "kind": "local_view", "columns": ["s"]}
+                {"name": "t", "kind": "table", "columns": ["id", "a"],
+                 "span": [1, 14, 1, 14], "column_spans": [[1, 17, 1, 18], [2, 3, 2, 3]]},
+                {"name": "v", "kind": "local_view", "columns": ["s"],
+                 "span": [4, 13, 4, 13], "column_spans": [null]}
             ],
             "columns": [[[], []], [[[0, 1, "D:T"]]]],
             "rows": [[], [[0, 0, "I:F"]]]
@@ -129,5 +165,14 @@ mod tests {
             vec![LineageEdge(0, 1, LineageKind::Transformation)]
         );
         assert_eq!(serde_json::to_value(&lineage).unwrap(), value);
+    }
+
+    #[test]
+    fn lineage_without_spans() {
+        let value = json!({"name": "t", "kind": "table", "columns": ["id"]});
+        let relation: LineageRelation = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(relation.span, None);
+        assert!(relation.column_spans.is_empty());
+        assert_eq!(serde_json::to_value(&relation).unwrap(), value);
     }
 }

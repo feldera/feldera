@@ -236,10 +236,14 @@ public class MetadataTests extends BaseSQLTests {
         JsonNode lineage = mapper.readTree(builder.toString()).get("lineage");
         JsonNode expected = mapper.readTree("""
                 {"relations": [
-                  {"name": "t", "kind": "table", "columns": ["id", "a", "b"]},
-                  {"name": "u", "kind": "table", "columns": ["id", "c"]},
-                  {"name": "lv", "kind": "local_view", "columns": ["id", "s", "b"]},
-                  {"name": "v", "kind": "view", "columns": ["b", "total", "n"]}],
+                  {"name": "t", "kind": "table", "columns": ["id", "a", "b"],
+                   "span": [1,14,1,14], "column_spans": [[1,16,1,17],[1,45,1,45],[1,52,1,52]]},
+                  {"name": "u", "kind": "table", "columns": ["id", "c"],
+                   "span": [2,14,2,14], "column_spans": [[2,16,2,17],[2,33,2,33]]},
+                  {"name": "lv", "kind": "local_view", "columns": ["id", "s", "b"],
+                   "span": [3,19,3,20], "column_spans": [[3,32,3,35],[3,38,3,47],[3,50,3,50]]},
+                  {"name": "v", "kind": "view", "columns": ["b", "total", "n"],
+                   "span": [4,26,4,26], "column_spans": [[4,38,4,38],[4,41,4,55],[4,58,4,70]]}],
                  "columns": [
                   [[], [], []],
                   [[], []],
@@ -247,6 +251,34 @@ public class MetadataTests extends BaseSQLTests {
                   [[[2,2,"D:I"]], [[2,1,"D:A"]], []]],
                  "rows": [[], [], [[0,0,"I:J"],[1,0,"I:J"],[1,1,"I:F"]], [[2,2,"I:G"]]]}""");
         Assert.assertEquals(expected, lineage);
+    }
+
+    @Test
+    public void dataflowLineageSpans() throws IOException {
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE t(id INT NOT NULL PRIMARY KEY, a INT);
+                CREATE VIEW v1 (x, y) AS SELECT id, a FROM t;
+                CREATE VIEW v2 AS SELECT a, id + 1 AS c FROM t;
+                CREATE VIEW v3 AS SELECT * FROM t;""");
+        DBSPCircuit circuit = compiler.getFinalCircuit(true);
+        Assert.assertNotNull(circuit);
+        StringBuilder builder = new StringBuilder();
+        compiler.getDataflow(builder, circuit);
+        ObjectMapper mapper = Utilities.deterministicObjectMapper();
+        JsonNode relations = mapper.readTree(builder.toString()).get("lineage").get("relations");
+        Assert.assertEquals(mapper.readTree("[1, 14, 1, 14]"), relations.get(0).get("span"));
+        // Table columns: the column name.
+        Assert.assertEquals(mapper.readTree("[[1, 16, 1, 17], [1, 45, 1, 45]]"),
+                relations.get(0).get("column_spans"));
+        // Explicit column list of a view.
+        Assert.assertEquals(mapper.readTree("[[2, 17, 2, 17], [2, 20, 2, 20]]"),
+                relations.get(1).get("column_spans"));
+        // Select list items, including the whole item of an aliased expression.
+        Assert.assertEquals(mapper.readTree("[[3, 26, 3, 26], [3, 29, 3, 39]]"),
+                relations.get(2).get("column_spans"));
+        // A star in the select list gives no column ranges.
+        Assert.assertEquals(mapper.readTree("[null, null]"), relations.get(3).get("column_spans"));
     }
 
     @Test

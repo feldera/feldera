@@ -10,7 +10,7 @@ mod lir;
 mod mir;
 
 pub use hir::{CalciteId, CalcitePlan, Condition, Op, Operand, Rel};
-pub use lineage::{Lineage, LineageEdge, LineageKind, LineageRelation, LineageRelationKind};
+pub use lineage::{Lineage, LineageEdge, LineageKind, LineageRelation, LineageRelationKind, LineageSpan};
 pub use lir::{LirCircuit, LirEdge, LirNode, LirNodeId, LirStreamId};
 pub use mir::{MirInput, MirNode, MirNodeId};
 use utoipa::ToSchema;

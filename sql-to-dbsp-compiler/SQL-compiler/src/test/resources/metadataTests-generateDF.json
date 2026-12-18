@@ -184,8 +184,8 @@
   ],
   "lineage": {
     "relations": [
-      {"name": "t", "kind": "table", "columns": ["col1", "col2"]},
-      {"name": "v", "kind": "view", "columns": ["EXPR$0"]}
+      {"name": "t", "kind": "table", "columns": ["col1", "col2"], "span": [1, 14, 1, 14], "column_spans": [[1, 17, 1, 20], [1, 36, 1, 39]]},
+      {"name": "v", "kind": "view", "columns": ["EXPR$0"], "span": [2, 13, 2, 13], "column_spans": [[2, 25, 2, 33]]}
     ],
     "columns": [
       [[], []],

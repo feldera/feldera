@@ -436,6 +436,7 @@ export type {
   LineageKind,
   LineageRelation,
   LineageRelationKind,
+  LineageSpan,
   ListApiKeysData,
   ListApiKeysError,
   ListApiKeysErrors,

@@ -13179,6 +13179,18 @@
           "columns"
         ],
         "properties": {
+          "column_spans": {
+            "type": "array",
+            "items": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/LineageSpan"
+                }
+              ],
+              "nullable": true
+            },
+            "description": "Parallel to `columns`: the source range of each column, or `null` when it is unknown.\nEmpty when the compiler gives no source positions."
+          },
           "columns": {
             "type": "array",
             "items": {
@@ -13190,6 +13202,14 @@
           },
           "name": {
             "type": "string"
+          },
+          "span": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/LineageSpan"
+              }
+            ],
+            "nullable": true
           }
         }
       },
@@ -13200,6 +13220,16 @@
           "view",
           "local_view"
         ]
+      },
+      "LineageSpan": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "description": "A source range: `[start line, start column, end line, end column]`. Lines and columns start at 1 and the end column is inclusive.",
+        "maxItems": 4,
+        "minItems": 4
       },
       "MemberRole": {
         "type": "string",
