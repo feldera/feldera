@@ -3234,6 +3234,18 @@ export type IcebergReaderConfig = GlueCatalogConfig &
      */
     num_parsers?: number | null
     /**
+     * Minimum size of a group of data files, such as `"1Gi"`. Default: `"10Gi"`.
+     *
+     * The connector reads the initial snapshot in groups and adds a resume
+     * point after each group. After a restart, it continues after the last
+     * group that it read. This applies only on one host without
+     * `timestamp_column`. If `transaction_mode` is not `none`, the pipeline
+     * must also resume open transactions. A group has at least as many data
+     * files as `io_workers` (default: `workers`). A size larger than the
+     * snapshot, such as `"1Pi"`, reads it in one group without resume points.
+     */
+    snapshot_chunk_size?: string | null
+    /**
      * Optional row filter.
      *
      * This option is only valid when `mode` is set to `snapshot` or `snapshot_and_follow`.
@@ -3307,6 +3319,8 @@ export type IcebergReaderConfig = GlueCatalogConfig &
       | null
       | IcebergIngestMode
       | number
+      | null
+      | string
       | null
       | string
       | null

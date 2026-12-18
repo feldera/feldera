@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Iceberg input connector: after a restart during the initial snapshot, the
+  connector continues after the last group of data files that it read. See
+  `snapshot_chunk_size`. An older version refuses such a checkpoint. A version
+  before v0.393.0 reads the whole snapshot again, and the rows read before the
+  checkpoint appear twice.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of
