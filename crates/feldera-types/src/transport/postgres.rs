@@ -441,27 +441,38 @@ pub struct PostgresWriterConfig {
     pub max_retries: Option<u32>,
 
     /// How long a statement of a batch waits for a lock that another session holds,
-    /// for example `30s`. Unset selects the default, `30s`. `0s` waits without a limit.
+    /// for example `30s`. Unset selects the default, `30s`. A positive value rounds up to
+    /// the next millisecond.
     ///
     /// The connector sets this with `SET LOCAL lock_timeout` after it begins the
     /// transaction of each batch. The value replaces any `lock_timeout` from the
     /// server, from `ALTER ROLE` or `ALTER DATABASE`, or from the `options` of the URI,
     /// for that transaction. When the wait ends, the connector writes the batch again,
     /// as for any failure that can go away.
+    ///
+    /// `0s` sends no setting, so the value of the session applies: the one from the
+    /// `options` of the URI, from `ALTER ROLE`, or from the server configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, default = default_lock_timeout)]
     pub lock_timeout: Option<ConfigDuration>,
 
     /// How long the server lets the connection of a worker thread stay idle inside an
     /// open transaction before it ends the session, for example `5m`. Unset selects
-    /// the default, `5m`. `0s` sets no limit.
+    /// the default, `5m`. A positive value rounds up to the next millisecond.
     ///
     /// The connector sets this with `SET LOCAL idle_in_transaction_session_timeout` after
     /// it begins the transaction of each batch. If a pipeline pod dies without closing its
     /// connection, the server ends the session of the dead pod after this time and
     /// releases its row locks, so a restarted pipeline does not wait for them.
+    ///
     /// A worker thread that encodes for longer than this between two flushes loses its
-    /// transaction, and the connector writes the batch again.
+    /// transaction, and the connector writes the batch again. That loses no rows while
+    /// retries are left. With `max_retries` set to `0`, the worker drops its part of the
+    /// batch, and other workers may already have committed theirs.
+    ///
+    /// `0s` sends no setting, so the value of the session applies: the one from the
+    /// `options` of the URI, from `ALTER ROLE`, or from the server configuration. Use it
+    /// on a server that does not know `idle_in_transaction_session_timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, default = default_idle_in_transaction_timeout)]
     pub idle_in_transaction_timeout: Option<ConfigDuration>,
@@ -521,13 +532,14 @@ impl PostgresWriterConfig {
             .map_or(u64::MAX, |retries| u64::from(retries) + 1)
     }
 
-    /// The `lock_timeout` to set for each batch transaction, from [`Self::lock_timeout`].
+    /// The `lock_timeout` to set for each batch transaction, from the field
+    /// [`lock_timeout`](Self#structfield.lock_timeout).
     pub fn lock_timeout(&self) -> ConfigDuration {
         self.lock_timeout.unwrap_or(DEFAULT_LOCK_TIMEOUT)
     }
 
-    /// The `idle_in_transaction_session_timeout` to set for each batch transaction, from
-    /// [`Self::idle_in_transaction_timeout`].
+    /// The `idle_in_transaction_session_timeout` to set for each batch transaction, from the
+    /// field [`idle_in_transaction_timeout`](Self#structfield.idle_in_transaction_timeout).
     pub fn idle_in_transaction_timeout(&self) -> ConfigDuration {
         self.idle_in_transaction_timeout
             .unwrap_or(DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT)

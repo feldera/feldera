@@ -33,8 +33,8 @@ in the PostgreSQL table.
 | `on_conflict_do_nothing`         | bool    | `false`        | Specifies how the connector handles conflicts when executing an `INSERT` into a table with a primary key. By default, an existing row with the same key is overwritten. Setting this flag to `true` preserves the existing row and ignores the new insert. <p> This setting does not affect `UPDATE` statements, which always replace the value associated with the key.</p><p>**This setting has no effect when `mode = "cdc"`, since all operations are performed as append-only `INSERT`s into the target table. Any conflict in CDC mode will result in an error.**</p> |
 | `threads`                        | integer | `1`            | Number of parallel worker threads used to write to PostgreSQL. Each worker opens its own connection and handles a disjoint partition of the data. Increasing this value can improve throughput for large batches. Must be at least 1.                                                                                                                                                                                                                                                                                                                                       |
 | `max_retries`                    | integer | no limit       | The number of times a worker thread writes a batch again after a failure that can go away, such as a lost connection or a read-only server. When not set, the connector writes the batch again until it succeeds. When `0`, it drops the batch at the first failure. See [connection loss and connection poolers](#connection-loss-and-connection-poolers).                                                                                                                                                                                                                 |
-| `lock_timeout`                   | string  | `"30s"`        | How long a statement of a batch waits for a lock that another session holds, such as `"30s"`. The connector sets it with `SET LOCAL lock_timeout` after it begins the transaction of each batch, which replaces any value from the server, a role, the database, or the `options` of the URI. When the wait ends, the connector writes the batch again. `"0s"` waits without a limit. See [a pipeline that stops with a transaction open](#a-pipeline-that-stops-with-a-transaction-open). |
-| `idle_in_transaction_timeout`    | string  | `"5m"`         | How long the server lets the connection of a worker thread stay idle inside an open transaction before it ends the session, such as `"5m"`. The connector sets it with `SET LOCAL idle_in_transaction_session_timeout` after it begins the transaction of each batch. `"0s"` sets no limit. See [a pipeline that stops with a transaction open](#a-pipeline-that-stops-with-a-transaction-open). |
+| `lock_timeout`                   | string  | `"30s"`        | How long a statement of a batch waits for a lock that another session holds, such as `"30s"`. The connector sets it with `SET LOCAL lock_timeout` after it begins the transaction of each batch, which replaces any value from the server, a role, the database, or the `options` of the URI. When the wait ends, the connector writes the batch again. `"0s"` sends no setting, so the value of the session applies. See [a pipeline that stops with a transaction open](#a-pipeline-that-stops-with-a-transaction-open). |
+| `idle_in_transaction_timeout`    | string  | `"5m"`         | How long the server lets the connection of a worker thread stay idle inside an open transaction before it ends the session, such as `"5m"`. The connector sets it with `SET LOCAL idle_in_transaction_session_timeout` after it begins the transaction of each batch. `"0s"` sends no setting, so the value of the session applies. See [a pipeline that stops with a transaction open](#a-pipeline-that-stops-with-a-transaction-open). |
 | `extra_columns`                  | array of strings |        | The list of PostgreSQL columns that the Feldera view does not write. The connector writes the value last set by the `set_extra_columns` command into each of them; see [Extra columns](#extra-columns).                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 [*]: Required fields
@@ -224,15 +224,25 @@ each batch transaction, in one extra round trip:
   writes the batch again, so the wait appears in the connector status.
 
 Both use `SET LOCAL`, so they end with the transaction and work through
-PgBouncer in transaction mode. Both replace values from `ALTER ROLE`,
+PgBouncer in transaction mode. A positive value rounds up to the next
+millisecond, and the server accepts at most about 24.8 days, so the connector
+caps longer values at that. Both replace values from `ALTER ROLE`,
 `ALTER DATABASE`, the server configuration, and the `options` of the URI.
-Set a value to `"0s"` for no limit.
+
+Set a field to `"0s"` to send no setting for it. The value of the session
+then applies: the one from the `options` of the URI, from `ALTER ROLE`, or
+from the server configuration. When both fields are `"0s"`, the connector
+sends no statement after `BEGIN`. Use `"0s"` for `idle_in_transaction_timeout`
+on a server that does not know `idle_in_transaction_session_timeout`, such as
+a PostgreSQL before 9.6 or some PostgreSQL-compatible databases.
 
 The idle limit must be longer than the time a worker thread takes to encode
 rows between two flushes. A thread that exceeds it loses its transaction, and
-the connector writes the batch again, which costs a retry and loses no rows.
-The server accepts at most about 24.8 days, and the connector caps longer
-values at that.
+the connector writes the batch again. While retries are left, this costs a
+retry and loses no rows. With `max_retries` set to `0`, the worker drops its
+part of the batch, and other workers may already have committed theirs. If a
+`SET` fails after `BEGIN` worked, the connector counts that as an attempt of
+`max_retries`.
 
 The server has similar settings that apply to every client: the server
 setting `idle_in_transaction_session_timeout`, the `tcp_keepalives_*` settings,
