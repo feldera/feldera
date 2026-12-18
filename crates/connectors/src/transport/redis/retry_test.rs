@@ -12,6 +12,7 @@ use feldera_types::duration::ConfigDuration;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::redis::RedisOutputConfig;
 use std::io::{BufRead, BufReader, Write};
+use std::mem::take;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -61,6 +62,9 @@ struct ServerState {
     transactions: usize,
     /// Key and value of each `SET` in an applied transaction, in order.
     committed: Vec<(String, String)>,
+    /// The commands of each applied transaction, in order, as `SET key value`
+    /// or `DEL key`.
+    applied: Vec<Vec<String>>,
 }
 
 /// A server that speaks enough of the Redis protocol for the endpoint.
@@ -118,6 +122,10 @@ impl FakeRedis {
     fn committed(&self) -> Vec<(String, String)> {
         self.state.lock().unwrap().committed.clone()
     }
+
+    fn applied(&self) -> Vec<Vec<String>> {
+        self.state.lock().unwrap().applied.clone()
+    }
 }
 
 /// Reads one command, an array of bulk strings. Returns `None` at the end of
@@ -154,6 +162,8 @@ fn serve(
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut writer = stream;
     let mut queued = Vec::new();
+    // The queued `SET` and `DEL` commands, as text.
+    let mut transaction = Vec::new();
     // The size of the queued commands, as Redis counts it: each argument and
     // a pointer to it.
     let mut queued_bytes = 0;
@@ -163,7 +173,7 @@ fn serve(
         if command[0].eq_ignore_ascii_case(b"EXEC") {
             state.lock().unwrap().transactions += 1;
         }
-        if command[0].eq_ignore_ascii_case(b"SET") {
+        if command[0].eq_ignore_ascii_case(b"SET") || command[0].eq_ignore_ascii_case(b"DEL") {
             queued_bytes += command.iter().map(|arg| arg.len() + 8).sum::<usize>();
             if behavior
                 .query_buffer_limit
@@ -200,10 +210,16 @@ fn serve(
             }
             b"SET" => {
                 queued.push((text(&command[1]), text(&command[2])));
+                transaction.push(format!("SET {} {}", text(&command[1]), text(&command[2])));
+                "+QUEUED\r\n".to_string()
+            }
+            b"DEL" => {
+                transaction.push(format!("DEL {}", text(&command[1])));
                 "+QUEUED\r\n".to_string()
             }
             b"EXEC" if rejected => {
                 queued.clear();
+                transaction.clear();
                 "-EXECABORT Transaction discarded because of previous errors.\r\n".to_string()
             }
             b"EXEC" if behavior.reject_exec => "-ERR rejected by the test\r\n".to_string(),
@@ -216,12 +232,26 @@ fn serve(
                 }
                 thread::sleep(behavior.exec_time);
                 queued_bytes = 0;
-                let replies = queued.len();
-                state.lock().unwrap().committed.append(&mut queued);
+                // `SET` replies `OK`, and `DEL` the number of keys it deleted.
+                let replies: String = transaction
+                    .iter()
+                    .map(|command| {
+                        if command.starts_with("DEL") {
+                            ":1\r\n"
+                        } else {
+                            "+OK\r\n"
+                        }
+                    })
+                    .collect();
+                let reply = format!("*{}\r\n{replies}", transaction.len());
+                {
+                    let mut state = state.lock().unwrap();
+                    state.committed.append(&mut queued);
+                    state.applied.push(take(&mut transaction));
+                }
                 if applies(behavior.silent) {
                     continue;
                 }
-                let reply = format!("*{replies}\r\n{}", "+OK\r\n".repeat(replies));
                 if behavior.exec_time.is_zero() {
                     reply
                 } else {
@@ -754,6 +784,85 @@ fn does_not_send_an_empty_batch() {
     write_batch(&mut endpoint, "k", "v").unwrap();
 
     assert_eq!(server.transactions(), 1);
+}
+
+/// Writes one batch of `updates`, in order. An update without a value deletes
+/// its key.
+fn write_updates(
+    endpoint: &mut RedisOutputEndpoint,
+    updates: &[(&str, Option<&str>)],
+) -> AnyResult<()> {
+    endpoint.batch_start(0, OutputBatchType::Delta)?;
+    for (key, value) in updates {
+        endpoint.push_key(Some(key.as_bytes()), value.map(str::as_bytes), &[])?;
+    }
+    endpoint.batch_end()
+}
+
+/// The encoder sends the deletions of a step before its insertions, so an
+/// update of a row is a `DEL` and then a `SET` of its key. The endpoint sends
+/// only the `SET`. A key that the batch only deletes keeps its `DEL`, at the
+/// end of the transaction.
+#[test]
+fn sends_no_del_for_a_key_that_the_batch_sets() {
+    let server = FakeRedis::start(Behavior::default());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+
+    write_updates(
+        &mut endpoint,
+        &[
+            ("updated", None),
+            ("deleted", None),
+            ("updated", Some("new")),
+            ("inserted", Some("1")),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(
+        server.applied(),
+        vec![vec!["SET updated new", "SET inserted 1", "DEL deleted"]]
+    );
+}
+
+/// A `DEL` that no `SET` of the same key follows in the batch still deletes
+/// the key: also after a `SET` of the key in the batch, and when the `SET`
+/// comes in the next batch.
+#[test]
+fn a_del_that_no_set_follows_still_deletes() {
+    let server = FakeRedis::start(Behavior::default());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+
+    write_updates(&mut endpoint, &[("k", Some("v")), ("k", None), ("j", None)]).unwrap();
+    write_updates(&mut endpoint, &[("j", Some("w"))]).unwrap();
+
+    let mut first = server.applied()[0].clone();
+    // The order of the deletions in a transaction does not matter.
+    first[1..].sort();
+    assert_eq!(first, vec!["SET k v", "DEL j", "DEL k"]);
+    assert_eq!(server.applied()[1], vec!["SET j w"]);
+}
+
+/// The size of a transaction, which the endpoint checks against the server's
+/// `client-query-buffer-limit`, includes the deletions that it sends.
+#[test]
+fn counts_the_deletions_in_the_size_of_a_transaction() {
+    let server = FakeRedis::start(Behavior {
+        query_buffer_limit: Some(100),
+        config_limit: Some(100),
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(0), CancellationToken::new());
+
+    let error = write_updates(&mut endpoint, &[(&"k".repeat(100), None)])
+        .unwrap_err()
+        .to_string();
+
+    // `DEL` and the key, each with 8 bytes for its pointer.
+    assert!(
+        error.contains("needs 119 bytes of the Redis query buffer"),
+        "{error}"
+    );
 }
 
 /// Retries wait from 0.5s up to 32s, also after many retries with no limit.
