@@ -35,10 +35,10 @@ import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeTypedBox;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Implements with window operators the filters that {@link FindVirtualClockFilters} found.  The
@@ -112,16 +112,16 @@ public class RewriteVirtualClockFilters extends CircuitCloneVisitor {
 
         @Override
         DBSPApplyOperator windowBounds(CalciteRelNode relNode, WindowBounds bounds, DBSPType windowKeyType) {
-            WindowBound lower = bounds.lower();
+            WindowBound lower = Objects.requireNonNull(bounds.lower());
             WindowBound upper = bounds.upper();
-            CalciteObject node = lower != null ? lower.expression().getNode() : upper.expression().getNode();
+            CalciteObject node = lower.expression().getNode();
             DBSPExpression none = windowKeyType.none();
             DBSPExpression max = windowKeyType.withMayBeNull(false).to(IsBoundedType.class).getMaxValue().some();
             DBSPCastExpression.CastType unsafe = DBSPCastExpression.CastType.SqlUnsafe;
 
             // A stream with one row that holds the two bounds
             DBSPTupleExpression row = new DBSPTupleExpression(
-                    lower != null ? lower.expression().cast(node, windowKeyType, unsafe) : none,
+                    lower.expression().cast(node, windowKeyType, unsafe),
                     upper != null ? upper.expression().cast(node, windowKeyType, unsafe) : max);
             DBSPTypeTupleBase rowType = row.getTypeAsTupleBase();
             DBSPMapOperator boundsRow = new DBSPMapOperator(
@@ -140,22 +140,26 @@ public class RewriteVirtualClockFilters extends CircuitCloneVisitor {
                     InsertLimiters.timestampMax(node, rowType), diff.outputPort());
             this.addOperator.accept(current);
 
-            // A comparison with a NULL bound is not true for any row; a window with
-            // two NULL bounds is empty, since the keys are never NULL
             DBSPVariablePath b = rowType.ref().var();
-            List<DBSPExpression> unknown = new ArrayList<>();
-            if (lower != null)
-                unknown.add(b.deref().field(0).is_null());
-            if (upper != null)
-                unknown.add(b.deref().field(1).is_null());
-            DBSPExpression anyUnknown = unknown.get(0);
-            for (DBSPExpression u : unknown.subList(1, unknown.size()))
-                anyUnknown = ExpressionCompiler.makeBinaryExpression(
-                        node, DBSPTypeBool.create(false), DBSPOpcode.OR, anyUnknown, u);
-            DBSPExpression lowerBound = new DBSPIfExpression(
-                    node, anyUnknown, none.deepCopy(), b.deref().field(0).applyCloneIfNeeded());
-            DBSPExpression upperBound = new DBSPIfExpression(
-                    node, anyUnknown.deepCopy(), none.deepCopy(), b.deref().field(1).applyCloneIfNeeded());
+            final DBSPExpression lowerBound, upperBound;
+            if (bounds.complement()) {
+                // The complement of an interval with a NULL bound holds all keys: its lower
+                // bound is NULL, which is before all keys
+                lowerBound = b.deref().field(0).applyCloneIfNeeded();
+                upperBound = max.deepCopy();
+            } else {
+                // A comparison with a NULL bound is not true for any row; a window with
+                // two NULL bounds is empty, since the keys are never NULL
+                DBSPExpression anyUnknown = b.deref().field(0).is_null();
+                if (upper != null)
+                    anyUnknown = ExpressionCompiler.makeBinaryExpression(
+                            node, DBSPTypeBool.create(false), DBSPOpcode.OR,
+                            anyUnknown, b.deref().field(1).is_null());
+                lowerBound = new DBSPIfExpression(
+                        node, anyUnknown, none.deepCopy(), b.deref().field(0).applyCloneIfNeeded());
+                upperBound = new DBSPIfExpression(
+                        node, anyUnknown.deepCopy(), none.deepCopy(), b.deref().field(1).applyCloneIfNeeded());
+            }
             DBSPClosureExpression pair = new DBSPRawTupleExpression(node,
                     DBSPTypeTypedBox.wrapTypedBox(lowerBound, false),
                     DBSPTypeTypedBox.wrapTypedBox(upperBound, false))
