@@ -3,8 +3,9 @@
 //! In this mode the sharing server does not serve the data. It tells the
 //! connector where the table is stored and issues temporary credentials for
 //! that location, and the connector reads the Delta table from the object
-//! store. A solid arrow carries a token, a location, or a storage credential.
-//! The dotted arrow carries the files of the table.
+//! store. Each arrow has a label that says what it carries: the dotted arrow,
+//! labeled `files`, carries the table data, and the solid arrows carry a
+//! token, a location, or a storage credential.
 //!
 //! ```text
 //! ┌────────────────┐  access token   ┌────────────────┐
@@ -31,13 +32,14 @@
 //! only a URL in one of the three object stores. A server cannot point the
 //! connector at the local file system.
 
+use crate::util::truncate_ellipse;
 use anyhow::{Context, Result as AnyResult, anyhow, bail};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
 use deltalake::aws::storage::S3ObjectStoreFactory;
-use deltalake::logstore::object_store::aws::AwsCredential;
+use deltalake::logstore::object_store::aws::{AmazonS3ConfigKey, AwsCredential};
 use deltalake::logstore::object_store::azure::{
     AzureConfigKey, AzureCredential, MicrosoftAzureBuilder, split_sas,
 };
@@ -51,6 +53,8 @@ use deltalake::logstore::object_store::{
 };
 use deltalake::logstore::{IORuntime, StorageConfig};
 use deltalake::table::normalize_table_url;
+use feldera_adapterlib::utils::backoff::calculate_backoff_delay;
+use feldera_types::display_url::url_without_credentials;
 use feldera_types::transport::delta_table::{DeltaSharingAuth, DeltaSharingConfig};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, header};
 use serde::Deserialize;
@@ -80,23 +84,23 @@ const DEFAULT_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// or answers with HTTP 429 or 5xx.
 #[derive(Clone, Copy)]
 struct RetryPolicy {
-    /// The delay before the second attempt. Each later delay is twice the
-    /// delay before it, up to [`MAX_RETRY_DELAY`].
-    first_delay: Duration,
+    /// Returns the delay before a retry. The argument is the number of
+    /// retries before it.
+    delay: fn(u32) -> Duration,
     /// No attempt starts later than this after the first attempt.
     timeout: Duration,
 }
 
 /// The connector waits about one minute for the server before it reports an
-/// error.
+/// error. The delays are those of the other requests of the connector.
 const RETRY_POLICY: RetryPolicy = RetryPolicy {
-    first_delay: Duration::from_millis(500),
+    delay: calculate_backoff_delay,
     timeout: Duration::from_secs(60),
 };
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 
-/// The most text of an error answer that an error message quotes.
-const MAX_ERROR_BODY_CHARS: usize = 1024;
+/// The most bytes of an error answer that an error message quotes. An error
+/// answer can be a full HTML page.
+const MAX_ERROR_BODY_LEN: usize = 1024;
 
 /// What the connector tells the server that it can read.
 ///
@@ -149,7 +153,9 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 /// Sends the request that `build` returns, and sends it again after a delay
 /// if the server is not reachable or answers with HTTP 429 or 5xx.
 ///
-/// Each failed attempt but the last one is logged as a warning.
+/// Each failed attempt but the last one is logged as a warning. An error of
+/// the HTTP client does not name the URL of the request, which can hold
+/// credentials: the caller names the server.
 ///
 /// # Arguments
 ///
@@ -167,9 +173,9 @@ async fn send_with_retries(
     policy: RetryPolicy,
 ) -> Result<Response, reqwest::Error> {
     let start = Instant::now();
-    let mut delay = policy.first_delay;
+    let mut retries = 0;
     loop {
-        let result = build().send().await;
+        let result = build().send().await.map_err(reqwest::Error::without_url);
         let reason = match &result {
             Ok(response)
                 if response.status() != StatusCode::TOO_MANY_REQUESTS
@@ -180,12 +186,13 @@ async fn send_with_retries(
             Ok(response) => format!("HTTP {}", response.status()),
             Err(e) => error_chain(e),
         };
+        let delay = (policy.delay)(retries);
         if start.elapsed() + delay > policy.timeout {
             return result;
         }
         warn!("{request} failed: {reason}; retrying in {delay:?}");
         sleep(delay).await;
-        delay = (delay * 2).min(MAX_RETRY_DELAY);
+        retries += 1;
     }
 }
 
@@ -194,13 +201,8 @@ async fn send_with_retries(
 async fn error_text(response: Response) -> String {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    let body: String = body
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(MAX_ERROR_BODY_CHARS)
-        .collect();
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = truncate_ellipse(&body, MAX_ERROR_BODY_LEN, "...");
     if body.is_empty() {
         format!("HTTP {status}")
     } else {
@@ -270,30 +272,29 @@ impl TokenEndpoint {
             ("grant_type", "client_credentials"),
             ("client_id", self.client_id.as_str()),
         ];
-        let request = format!("request to the token endpoint '{}'", self.url);
+        let shown_url = url_without_credentials(self.url.as_str());
+        let request = format!("request to the token endpoint '{shown_url}'");
         let response =
             send_with_retries(&request, || http.post(self.url.clone()).form(&form), retry)
                 .await
                 .map_err(|e| anyhow!("{request} failed: {:#}", anyhow!(e)))?;
         if !response.status().is_success() {
             bail!(
-                "the token endpoint '{}' refused the client credentials request of client '{}': {}",
-                self.url,
+                "the token endpoint '{shown_url}' refused the client credentials request of \
+                 client '{}': {}",
                 self.client_id,
                 error_text(response).await
             );
         }
-        let body = response.bytes().await.with_context(|| {
-            format!(
-                "error reading the answer of the token endpoint '{}'",
-                self.url
-            )
-        })?;
+        let body = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| {
+                format!("error reading the answer of the token endpoint '{shown_url}'")
+            })?;
         let answer: TokenResponse = serde_json::from_slice(&body).with_context(|| {
-            format!(
-                "the answer of the token endpoint '{}' is not an OAuth token response",
-                self.url
-            )
+            format!("the answer of the token endpoint '{shown_url}' is not an OAuth token response")
         })?;
 
         let fresh = Cached::new(
@@ -472,6 +473,8 @@ pub(crate) struct SharingClient {
     table_url: Url,
     /// `<share>.<schema>.<table>`, for error messages.
     table_name: String,
+    /// The endpoint of the server without credentials, for error messages.
+    server: String,
     token_source: TokenSource,
     retry: RetryPolicy,
 }
@@ -480,7 +483,10 @@ impl Debug for SharingClient {
     /// Formats the client without its token.
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharingClient")
-            .field("table_url", &self.table_url.as_str())
+            .field(
+                "table_url",
+                &url_without_credentials(self.table_url.as_str()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -537,10 +543,11 @@ impl SharingClient {
             }
         };
 
+        let server = url_without_credentials(config.endpoint.as_str());
         let mut table_url = config.endpoint.clone();
         table_url
             .path_segments_mut()
-            .map_err(|()| anyhow!("invalid 'delta_sharing_endpoint' URL '{}'", config.endpoint))?
+            .map_err(|()| anyhow!("invalid 'delta_sharing_endpoint' URL '{server}'"))?
             .pop_if_empty()
             .extend([
                 "shares",
@@ -557,6 +564,7 @@ impl SharingClient {
                 .context("error creating the HTTP client for the Delta Sharing server")?,
             table_url,
             table_name: format!("{}.{}.{}", config.share, config.schema, config.table),
+            server,
             token_source,
             retry,
         })
@@ -606,8 +614,8 @@ impl SharingClient {
         build: impl Fn(&Client) -> RequestBuilder,
     ) -> AnyResult<bytes::Bytes> {
         let request = format!(
-            "Delta Sharing request to {operation} of table '{}'",
-            self.table_name
+            "Delta Sharing request to {operation} of table '{}' on server '{}'",
+            self.table_name, self.server
         );
         let failed = |reason: String| anyhow!("{request} failed: {reason}");
 
@@ -627,7 +635,7 @@ impl SharingClient {
                 return response
                     .bytes()
                     .await
-                    .map_err(|e| failed(format!("error reading the answer: {e}")));
+                    .map_err(|e| failed(format!("error reading the answer: {}", e.without_url())));
             }
             if status == StatusCode::UNAUTHORIZED
                 && !renew
@@ -823,26 +831,29 @@ pub(crate) struct SharedTableStorage {
     pub(crate) location: Url,
 }
 
-/// The storage options that give the region of an S3 bucket. The environment
-/// variables of the same names in uppercase do the same.
-const S3_REGION_OPTIONS: [&str; 3] = ["aws_region", "region", "aws_default_region"];
+/// Returns true if the object store reads the region of an S3 bucket from
+/// `name`, the name of a storage option or of an environment variable in
+/// uppercase or lowercase.
+fn is_s3_region_key(name: &str) -> bool {
+    matches!(
+        AmazonS3ConfigKey::from_str(&name.to_ascii_lowercase()),
+        Ok(AmazonS3ConfigKey::Region | AmazonS3ConfigKey::DefaultRegion)
+    )
+}
 
 /// Returns true if `options` or the environment give the region of an S3
 /// bucket.
 ///
 /// # Arguments
 ///
-/// * `options` - the storage options of the connector. A key can be in
-///   uppercase or lowercase.
-/// * `env` - returns the value of an environment variable.
+/// * `options` - the storage options of the connector.
+/// * `env_names` - the names of the environment variables that are set.
 fn s3_region_is_set(
     options: &HashMap<String, String>,
-    env: impl Fn(&str) -> Option<String>,
+    env_names: impl IntoIterator<Item = String>,
 ) -> bool {
-    S3_REGION_OPTIONS.iter().any(|name| {
-        options.keys().any(|key| key.eq_ignore_ascii_case(name))
-            || env(&name.to_ascii_uppercase()).is_some()
-    })
+    options.keys().any(|key| is_s3_region_key(key))
+        || env_names.into_iter().any(|name| is_s3_region_key(&name))
 }
 
 /// Opens the object store that holds the table of `client`.
@@ -877,7 +888,8 @@ pub(crate) async fn open_storage(
 
     let store: Arc<dyn ObjectStore> = match scheme {
         ObjectStoreScheme::AmazonS3 => {
-            if !s3_region_is_set(storage_options, |name| std::env::var(name).ok()) {
+            let env_names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+            if !s3_region_is_set(storage_options, env_names) {
                 bail!(
                     "table '{}' is in Amazon S3 ('{location}'): set 'aws_region' to the \
                      region of the bucket",

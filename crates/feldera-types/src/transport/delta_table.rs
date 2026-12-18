@@ -861,7 +861,7 @@ pub const DELTA_SHARING_URI_PREFIX: &str = "delta-sharing://";
 /// A table on a Delta Sharing server and the way to authenticate to that
 /// server, as [`DeltaTableReaderConfig::delta_sharing`] reads them from the
 /// connector configuration.
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct DeltaSharingConfig {
     /// URL of the Delta Sharing server.
     pub endpoint: url::Url,
@@ -869,6 +869,19 @@ pub struct DeltaSharingConfig {
     pub schema: String,
     pub table: String,
     pub auth: DeltaSharingAuth,
+}
+
+impl std::fmt::Debug for DeltaSharingConfig {
+    /// Formats the settings with the endpoint URL without its credentials.
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeltaSharingConfig")
+            .field("endpoint", &url_without_credentials(self.endpoint.as_str()))
+            .field("share", &self.share)
+            .field("schema", &self.schema)
+            .field("table", &self.table)
+            .field("auth", &self.auth)
+            .finish()
+    }
 }
 
 /// The credential that a connector presents to a Delta Sharing server.
@@ -891,7 +904,8 @@ pub enum DeltaSharingAuth {
 }
 
 impl std::fmt::Debug for DeltaSharingAuth {
-    /// Formats the method without the token or the private key.
+    /// Formats the method without the token, the private key, or the
+    /// credentials of the token endpoint URL.
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BearerToken(_) => f.write_str("BearerToken"),
@@ -903,7 +917,7 @@ impl std::fmt::Debug for DeltaSharingAuth {
             } => write!(
                 f,
                 "ClientCertificate {{ token_endpoint: {:?}, client_id: {client_id:?} }}",
-                token_endpoint.as_str()
+                url_without_credentials(token_endpoint.as_str())
             ),
         }
     }
@@ -1081,6 +1095,17 @@ impl crate::sensitive::SensitiveValues for DeltaTableReaderConfig {
     fn visit_sensitive_values(&self, visit: &mut dyn FnMut(&str, &str)) {
         crate::sensitive::visit_url("uri", &self.uri, visit);
         super::object_store::visit_credentials(&self.object_store_config, visit);
+        for (name, url) in [
+            ("delta_sharing_endpoint", &self.delta_sharing_endpoint),
+            (
+                "delta_sharing_token_endpoint",
+                &self.delta_sharing_token_endpoint,
+            ),
+        ] {
+            if let Some(url) = url {
+                crate::sensitive::visit_url(name, url, visit);
+            }
+        }
         if let Some(token) = &self.delta_sharing_bearer_token {
             visit("delta_sharing_bearer_token", token);
         }
@@ -1852,6 +1877,36 @@ mod delta_sharing_tests {
         );
         assert!(
             !debug.contains("PRIVATE KEY") && debug.contains("client-1"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn the_credentials_of_an_endpoint_url_are_sensitive() {
+        let endpoint =
+            r#""delta_sharing_endpoint":"https://user:password@sharing.example.com/api""#;
+        let certificate = CERTIFICATE.replace("/token", "/token?sig=signature");
+        let config = config("delta-sharing://s.s.t", &[endpoint, &certificate]);
+
+        let mut names = Vec::new();
+        config.visit_sensitive_values(&mut |name, _| names.push(name.to_string()));
+        assert_eq!(
+            names,
+            [
+                "delta_sharing_endpoint",
+                "delta_sharing_token_endpoint",
+                "delta_sharing_client_key"
+            ]
+        );
+
+        let debug = format!("{:?}", config.delta_sharing());
+        assert!(
+            debug.contains("https://sharing.example.com/api")
+                && debug.contains("https://auth.example.com/token"),
+            "{debug}"
+        );
+        assert!(
+            !debug.contains("password") && !debug.contains("signature"),
             "{debug}"
         );
     }
