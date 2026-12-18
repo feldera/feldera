@@ -207,3 +207,25 @@ When the retries are used up, or the error is one that a retry cannot fix,
 such as a wrong password or a TLS certificate that is not trusted, the
 connector reports an error and the batch is lost. At startup, such an error
 stops the pipeline at once. The connector is not fault tolerant.
+
+### Large batches
+
+Redis 7.4 and later limit the size of a transaction. If the commands that a
+transaction queues are larger than the server's `client-query-buffer-limit`
+(1 GiB by default), Redis closes the connection and discards the transaction.
+A large batch, such as the first output of a backfill, can be larger than this
+limit. Redis counts each `SET` as the length of its key and value plus 27
+bytes, and each `DEL` as the length of its key plus 19 bytes. Redis versions
+before 7.4 do not apply this limit to transactions.
+
+When the connector starts, it reads `client-query-buffer-limit` with
+`CONFIG GET`. This changes what happens when a batch that is larger than the
+limit loses its connection:
+
+| `CONFIG GET` | What the connector does |
+|---|---|
+| Answered | Does not retry the batch. It reports an error that gives the size of the batch and the limit, and the batch is lost. |
+| Refused, for example because the user cannot run `CONFIG` | Retries the batch, as after any lost connection, and each retry fails the same way. The error gives the size of the batch. |
+
+To write such a batch, raise `client-query-buffer-limit` on the Redis server,
+for example with `CONFIG SET client-query-buffer-limit 2gb`.

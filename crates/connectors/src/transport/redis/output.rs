@@ -15,6 +15,7 @@ use redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionInfo, ErrorKind, Pipeline,
     RedisError, RetryMethod, TlsCertificates,
 };
+use std::collections::HashMap;
 use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -36,6 +37,19 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// the old connection gets this long to arrive before the endpoint treats the
 /// old connection as lost.
 const LATE_REPLY_GRACE: Duration = Duration::from_millis(100);
+
+/// The Redis setting that limits the size of a transaction. Redis 7.4 and
+/// later close the connection of a client whose queued transaction is larger
+/// (redis/redis#12961), and discard the transaction.
+const QUERY_BUFFER_LIMIT: &str = "client-query-buffer-limit";
+
+/// The smallest value that Redis permits for [`QUERY_BUFFER_LIMIT`]. A
+/// transaction that is not larger never reaches the limit.
+const MIN_QUERY_BUFFER_LIMIT: u64 = 1024 * 1024;
+
+/// The bytes that Redis adds to the size of a queued command for each
+/// argument: one pointer (`queueMultiCommand` in Redis's `multi.c`).
+const QUEUED_BYTES_PER_ARGUMENT: u64 = 8;
 
 /// Handles output to Redis.
 ///
@@ -61,6 +75,12 @@ pub struct RedisOutputEndpoint {
     /// and after an error.
     connection: Option<(MultiplexedConnection, Instant)>,
     pipeline: Option<Pipeline>,
+    /// The size of the transaction in `pipeline`, as Redis counts it against
+    /// [`QUERY_BUFFER_LIMIT`].
+    transaction_bytes: u64,
+    /// The server's [`QUERY_BUFFER_LIMIT`], read at `connect`, or `None` if
+    /// the server did not tell it.
+    query_buffer_limit: Option<u64>,
     callbacks: Option<Arc<dyn OutputEndpointCallbacks>>,
     /// Whether the last health report was unhealthy.
     unhealthy: bool,
@@ -72,10 +92,12 @@ pub struct RedisOutputEndpoint {
 enum Operation<'a> {
     /// Opens the first connection.
     Connect,
-    /// Writes `pipeline`, a transaction of `count` updates.
+    /// Writes `pipeline`, a transaction of `count` updates that has the size
+    /// `bytes` for [`QUERY_BUFFER_LIMIT`].
     Write {
         pipeline: &'a Pipeline,
         count: usize,
+        bytes: u64,
     },
 }
 
@@ -163,6 +185,8 @@ impl RedisOutputEndpoint {
             shutdown,
             connection: None,
             pipeline: None,
+            transaction_bytes: 0,
+            query_buffer_limit: None,
             callbacks: None,
             unhealthy: false,
             last_health_check: None,
@@ -235,6 +259,38 @@ impl RedisOutputEndpoint {
             .await
             .ok()
             .flatten()
+    }
+
+    /// Reads the server's [`QUERY_BUFFER_LIMIT`] on the held connection.
+    /// Returns `None` if the server does not tell it, for example because the
+    /// user may not run `CONFIG` or a managed service turned it off.
+    async fn read_query_buffer_limit(&self) -> Option<u64> {
+        let mut connection = self.connection.as_ref()?.0.clone();
+        let mut config_get = redis::cmd("CONFIG");
+        config_get.arg("GET").arg(QUERY_BUFFER_LIMIT);
+        let query = config_get.query_async::<HashMap<String, String>>(&mut connection);
+        let reply = tokio::select! {
+            reply = tokio::time::timeout(self.timeout, query) => reply,
+            _ = self.shutdown.cancelled() => return None,
+        };
+        let limit = match reply {
+            Ok(Ok(reply)) => reply
+                .get(QUERY_BUFFER_LIMIT)
+                .and_then(|limit| limit.parse().ok()),
+            Ok(Err(error)) => {
+                info!("redis: cannot read `{QUERY_BUFFER_LIMIT}` from the server: {error}");
+                return None;
+            }
+            Err(_) => {
+                info!("redis: no reply to `CONFIG GET {QUERY_BUFFER_LIMIT}`");
+                return None;
+            }
+        };
+        match limit {
+            Some(limit) => info!("redis: the server's `{QUERY_BUFFER_LIMIT}` is {limit} bytes"),
+            None => info!("redis: the server did not give its `{QUERY_BUFFER_LIMIT}`"),
+        }
+        limit
     }
 
     /// Makes one attempt to write `pipeline`, a transaction of `count`
@@ -320,7 +376,45 @@ impl RedisOutputEndpoint {
                 self.connection = Some((connection, Instant::now()));
                 Ok(())
             }
-            Operation::Write { pipeline, count } => self.write(pipeline, *count).await,
+            Operation::Write {
+                pipeline, count, ..
+            } => self.write(pipeline, *count).await,
+        }
+    }
+
+    /// Returns the error message if `error` shows that Redis closed the
+    /// connection because the transaction of `operation` is larger than the
+    /// server's [`QUERY_BUFFER_LIMIT`]. Each retry would fail the same way.
+    ///
+    /// A server older than Redis 7.4 runs such a transaction, so the endpoint
+    /// does not reject a transaction before it sends it.
+    fn too_large(&self, operation: &Operation<'_>, error: &RedisError) -> Option<String> {
+        let Operation::Write { count, bytes, .. } = operation else {
+            return None;
+        };
+        let limit = self.query_buffer_limit?;
+        (error.is_connection_dropped() && *bytes > limit).then(|| {
+            format!(
+                "redis: failed to write a transaction of {count} updates: the transaction needs {bytes} bytes of the Redis query buffer, more than the server's `{QUERY_BUFFER_LIMIT}` of {limit} bytes, so Redis closed the connection before it ran the transaction; the {count} updates are lost, and a retry would fail the same way. Raise `{QUERY_BUFFER_LIMIT}` on the Redis server. Error: {error}"
+            )
+        })
+    }
+
+    /// Returns a note for `error`, if Redis may have closed the connection
+    /// because the transaction of `operation` is too large, and the endpoint
+    /// does not know the server's [`QUERY_BUFFER_LIMIT`].
+    fn size_note(&self, operation: &Operation<'_>, error: &RedisError) -> String {
+        match operation {
+            Operation::Write { bytes, .. }
+                if self.query_buffer_limit.is_none()
+                    && error.is_connection_dropped()
+                    && *bytes > MIN_QUERY_BUFFER_LIMIT =>
+            {
+                format!(
+                    ". The transaction needs {bytes} bytes of the Redis query buffer. Redis 7.4 and later close the connection of a transaction that is larger than the server's `{QUERY_BUFFER_LIMIT}` (1 GiB by default), and then each retry fails the same way. If this is the cause, raise `{QUERY_BUFFER_LIMIT}` on the Redis server"
+                )
+            }
+            _ => String::new(),
         }
     }
 
@@ -356,6 +450,11 @@ impl RedisOutputEndpoint {
                 }
             };
 
+            if let Some(message) = self.too_large(&operation, &error) {
+                self.report_health(Some(&message));
+                bail!(message);
+            }
+            let note = self.size_note(&operation, &error);
             if !is_retryable(&error) {
                 let message = format!(
                     "redis: failed to {what} with an error that a retry cannot fix{}: {error}",
@@ -369,7 +468,7 @@ impl RedisOutputEndpoint {
                 .is_some_and(|max_retries| retries >= max_retries)
             {
                 let message = format!(
-                    "redis: failed to {what} after {retries} retries{}. Make sure that the Redis server is available, or increase `max_retries`. Last error: {error}",
+                    "redis: failed to {what} after {retries} retries{}. Make sure that the Redis server is available, or increase `max_retries`. Last error: {error}{note}",
                     operation.consequence(maybe_applied)
                 );
                 self.report_health(Some(&message));
@@ -381,8 +480,9 @@ impl RedisOutputEndpoint {
             let of_limit = self
                 .max_retries
                 .map_or_else(String::new, |max| format!(" of {max}"));
-            let message =
-                format!("redis: failed to {what}: {error}; retry {retries}{of_limit} in {delay:?}");
+            let message = format!(
+                "redis: failed to {what}: {error}; retry {retries}{of_limit} in {delay:?}{note}"
+            );
             if retries == 1 {
                 info!("{message}");
             } else {
@@ -482,6 +582,14 @@ fn is_retryable(error: &RedisError) -> bool {
     }
 }
 
+/// The size of a command with the arguments `args` in a queued transaction,
+/// as Redis counts it against [`QUERY_BUFFER_LIMIT`].
+fn queued_bytes(args: &[&[u8]]) -> u64 {
+    args.iter()
+        .map(|arg| arg.len() as u64 + QUEUED_BYTES_PER_ARGUMENT)
+        .sum()
+}
+
 /// Returns whether `error` comes from TLS. The TLS layer reports its errors,
 /// such as an untrusted server certificate or a client certificate that the
 /// server refuses, as an I/O error that holds a `rustls::Error`.
@@ -498,8 +606,11 @@ impl OutputEndpoint for RedisOutputEndpoint {
         self.callbacks = Some(callbacks);
         // Redis can start at the same time as the pipeline, so the first
         // connection is retried too.
-        let result = TOKIO.block_on(self.with_retries(Operation::Connect));
-        result.map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+        TOKIO
+            .block_on(self.with_retries(Operation::Connect))
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?;
+        self.query_buffer_limit = TOKIO.block_on(self.read_query_buffer_limit());
+        Ok(())
     }
 
     fn max_buffer_size_bytes(&self) -> usize {
@@ -516,6 +627,7 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let mut pipeline = Pipeline::new();
         pipeline.atomic();
         self.pipeline = Some(pipeline);
+        self.transaction_bytes = 0;
         Ok(())
     }
 
@@ -542,8 +654,10 @@ impl OutputEndpoint for RedisOutputEndpoint {
 
         if let Some(val) = val {
             pipeline.set(key, val);
+            self.transaction_bytes += queued_bytes(&[b"SET", key, val]);
         } else {
             pipeline.del(key);
+            self.transaction_bytes += queued_bytes(&[b"DEL", key]);
         }
 
         Ok(())
@@ -567,6 +681,7 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let result = TOKIO.block_on(self.with_retries(Operation::Write {
             pipeline: &pipeline,
             count,
+            bytes: self.transaction_bytes,
         }));
         result.map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
