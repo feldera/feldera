@@ -11,6 +11,7 @@ use deltalake::Path;
 use deltalake::logstore::object_store::ObjectStoreExt;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wiremock::matchers::{body_json, header, header_exists, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -18,7 +19,29 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// `/prefix`.
 const TABLE_PATH: &str = "/prefix/shares/share/schemas/schema/tables/table";
 
-const RETRY_DELAY: Duration = Duration::from_millis(1);
+/// Sends a request again as long as a test can need it. No test waits for the
+/// timeout: the server of a test answers after a few attempts.
+const RETRY: RetryPolicy = RetryPolicy {
+    first_delay: Duration::from_micros(100),
+    timeout: Duration::from_secs(60),
+};
+
+/// Sends each request one time.
+const NO_RETRY: RetryPolicy = RetryPolicy {
+    first_delay: Duration::from_micros(100),
+    timeout: Duration::ZERO,
+};
+
+/// How many times a server of these tests fails before it answers.
+const FAILURES: u64 = 5;
+
+/// Storage options that make an S3 store send its requests to the mock
+/// server.
+const S3_OPTIONS: [(&str, &str); 3] = [
+    ("aws_region", "us-west-1"),
+    ("aws_endpoint", "{server}"),
+    ("aws_allow_http", "true"),
+];
 
 fn config(endpoint: &str, auth: DeltaSharingAuth) -> DeltaSharingConfig {
     DeltaSharingConfig {
@@ -33,10 +56,18 @@ fn config(endpoint: &str, auth: DeltaSharingAuth) -> DeltaSharingConfig {
 /// A client for the mock sharing server, whose endpoint has a path and a
 /// trailing slash.
 fn client(server: &MockServer, auth: DeltaSharingAuth) -> SharingClient {
+    client_with_retry(server, auth, RETRY)
+}
+
+fn client_with_retry(
+    server: &MockServer,
+    auth: DeltaSharingAuth,
+    retry: RetryPolicy,
+) -> SharingClient {
     SharingClient::with_http_client(
         &config(&format!("{}/prefix/", server.uri()), auth),
         Client::builder(),
-        RETRY_DELAY,
+        retry,
     )
     .unwrap()
 }
@@ -277,8 +308,8 @@ async fn a_server_error_is_tried_again() {
     let server = MockServer::start().await;
     Mock::given(path(format!("{TABLE_PATH}/metadata")))
         .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(2)
-        .expect(2)
+        .up_to_n_times(FAILURES)
+        .expect(FAILURES)
         .mount(&server)
         .await;
     mount_metadata(&server, "t", "s3://bucket/table").await;
@@ -288,22 +319,68 @@ async fn a_server_error_is_tried_again() {
     assert_eq!(location.url.as_str(), "s3://bucket/table/");
 }
 
+/// When the time for more attempts is over, the client reports the answer of
+/// the last attempt.
 #[tokio::test]
 async fn a_server_that_stays_down_is_an_error() {
     let server = MockServer::start().await;
     Mock::given(path(format!("{TABLE_PATH}/metadata")))
         .respond_with(ResponseTemplate::new(503).set_body_string("down for maintenance"))
-        .expect(u64::from(MAX_RETRIES) + 1)
+        .expect(1)
         .mount(&server)
         .await;
 
-    let error = client(&server, bearer("t"))
+    let error = client_with_retry(&server, bearer("t"), NO_RETRY)
         .table_location()
         .await
         .unwrap_err()
         .to_string();
     assert!(error.contains("HTTP 503"), "{error}");
     assert!(error.contains("down for maintenance"), "{error}");
+}
+
+/// Starts a server that closes its first `failures` connections without an
+/// answer, and answers each later request with `body`.
+///
+/// # Returns
+///
+/// The URL of the server.
+async fn start_unreliable_server(failures: usize, body: String) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        for connection in 0.. {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if connection < failures {
+                continue;
+            }
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "the client closed the connection");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    uri
+}
+
+#[tokio::test]
+async fn a_request_that_gets_no_answer_is_tried_again() {
+    let body = metadata("s3://bucket/table", json!(["dir"]));
+    let uri = start_unreliable_server(FAILURES as usize, body).await;
+    let client =
+        SharingClient::with_http_client(&config(&uri, bearer("t")), Client::builder(), RETRY)
+            .unwrap();
+
+    let location = client.table_location().await.unwrap();
+    assert_eq!(location.name, "s3://bucket/table");
 }
 
 fn aws_credentials(expiration_time: i64) -> serde_json::Value {
@@ -352,6 +429,29 @@ async fn expired_credentials_are_replaced() {
     provider.get_credential().await.unwrap();
 }
 
+/// The connector does not know when these credentials expire, so it must not
+/// keep them forever.
+#[tokio::test]
+async fn credentials_without_an_expiration_time_get_the_default_lifetime() {
+    let server = MockServer::start().await;
+    let mut credentials = aws_credentials(0);
+    credentials
+        .as_object_mut()
+        .unwrap()
+        .remove("expirationTime");
+    mount_credentials(&server, "s3://bucket/table", credentials, 1).await;
+
+    let provider = aws_provider(&server);
+    let before = Instant::now();
+    provider.get_credential().await.unwrap();
+    let after = Instant::now();
+
+    let credential = provider.credential.lock().await;
+    let replace_at = credential.as_ref().unwrap().replace_at.unwrap();
+    let usable = usable_for(DEFAULT_CREDENTIAL_LIFETIME);
+    assert!(before + usable <= replace_at && replace_at <= after + usable);
+}
+
 #[tokio::test]
 async fn credentials_of_another_cloud_are_refused() {
     let server = MockServer::start().await;
@@ -376,13 +476,12 @@ fn object(body: &str) -> ResponseTemplate {
 }
 
 /// Opens the store of a table at `location` on the mock server, which is also
-/// the endpoint of the object store, and reads `probe.txt` from the table
-/// directory.
-async fn read_probe(
+/// the endpoint of the object store.
+async fn open_store(
     server: &MockServer,
     location: &str,
     storage_options: &[(&str, &str)],
-) -> AnyResult<String> {
+) -> AnyResult<SharedTableStorage> {
     mount_metadata(server, "t", location).await;
     let options: HashMap<String, String> = storage_options
         .iter()
@@ -395,7 +494,11 @@ async fn read_probe(
     )
     .await?;
     assert_eq!(storage.location.as_str(), format!("{location}/"));
+    Ok(storage)
+}
 
+/// Reads `probe.txt` from the table directory of `storage`.
+async fn read_probe_file(storage: &SharedTableStorage) -> AnyResult<String> {
     let bytes = storage
         .store
         .get(&Path::from("table/probe.txt"))
@@ -405,27 +508,90 @@ async fn read_probe(
     Ok(String::from_utf8(bytes.to_vec())?)
 }
 
+/// Opens the store of a table at `location` with [`open_store`], and reads
+/// `probe.txt` from the table directory.
+async fn read_probe(
+    server: &MockServer,
+    location: &str,
+    storage_options: &[(&str, &str)],
+) -> AnyResult<String> {
+    read_probe_file(&open_store(server, location, storage_options).await?).await
+}
+
 /// The object store answers only a request that carries the credential of
 /// the sharing server.
 #[tokio::test]
 async fn an_s3_store_uses_the_credentials_of_the_server() {
-    let server = MockServer::start().await;
-    let credentials = aws_credentials(millis_from_now(3_600_000));
-    mount_credentials(&server, "s3://bucket/table", credentials, 1).await;
+    for location in ["s3://bucket/table", "s3a://bucket/table"] {
+        let server = MockServer::start().await;
+        let credentials = aws_credentials(millis_from_now(3_600_000));
+        mount_credentials(&server, location, credentials, 1).await;
+        mount_s3_probe(&server, "session-token", "from s3").await;
+
+        let content = read_probe(&server, location, &S3_OPTIONS).await;
+        assert_eq!(content.unwrap(), "from s3", "{location}");
+    }
+}
+
+/// Makes the mock object store answer a read of `probe.txt` that is signed
+/// with the session token `session_token` with `body`.
+async fn mount_s3_probe(server: &MockServer, session_token: &str, body: &str) {
     Mock::given(method("GET"))
         .and(path("/bucket/table/probe.txt"))
-        .and(header("x-amz-security-token", "session-token"))
-        .respond_with(object("from s3"))
-        .mount(&server)
+        .and(header("x-amz-security-token", session_token))
+        .respond_with(object(body))
+        .mount(server)
         .await;
+}
 
-    let options = [
-        ("aws_region", "us-west-1"),
-        ("aws_endpoint", "{server}"),
-        ("aws_allow_http", "true"),
-    ];
-    let content = read_probe(&server, "s3://bucket/table", &options).await;
+/// The sharing server answers neither the first requests for the location
+/// nor the first requests for the credentials.
+#[tokio::test]
+async fn an_outage_of_the_server_at_start_is_tolerated() {
+    let server = MockServer::start().await;
+    for resource in ["metadata", "temporary-table-credentials"] {
+        Mock::given(path(format!("{TABLE_PATH}/{resource}")))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(FAILURES)
+            .expect(FAILURES)
+            .mount(&server)
+            .await;
+    }
+    let credentials = aws_credentials(millis_from_now(3_600_000));
+    mount_credentials(&server, "s3://bucket/table", credentials, 1).await;
+    mount_s3_probe(&server, "session-token", "from s3").await;
+
+    let content = read_probe(&server, "s3://bucket/table", &S3_OPTIONS).await;
     assert_eq!(content.unwrap(), "from s3");
+}
+
+/// A store asks for its credential before each request. Thus, a store that
+/// is open, as it is while the connector follows a table, gets the
+/// credentials that replace expired ones.
+#[tokio::test]
+async fn an_open_store_uses_replaced_credentials() {
+    let server = MockServer::start().await;
+    // The first credentials have expired when the store sends its second
+    // request.
+    for (session_token, expiration_time) in [("first", -1000), ("second", 3_600_000)] {
+        let mut credentials = aws_credentials(millis_from_now(expiration_time));
+        credentials["awsTempCredentials"]["sessionToken"] = json!(session_token);
+        Mock::given(path(format!("{TABLE_PATH}/temporary-table-credentials")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"credentials": credentials})),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_s3_probe(&server, session_token, session_token).await;
+    }
+
+    let storage = open_store(&server, "s3://bucket/table", &S3_OPTIONS)
+        .await
+        .unwrap();
+    assert_eq!(read_probe_file(&storage).await.unwrap(), "first");
+    assert_eq!(read_probe_file(&storage).await.unwrap(), "second");
 }
 
 #[test]
@@ -445,28 +611,32 @@ fn an_s3_table_needs_a_region() {
 
 #[tokio::test]
 async fn an_azure_store_uses_the_sas_token_of_the_server() {
-    let server = MockServer::start().await;
-    let location = "abfss://container@account.dfs.core.windows.net/table";
-    let credentials = json!({
-        "location": location,
-        "azureUserDelegationSas": {"sasToken": "sv=2024-01-01&sr=d&sig=signature%2Bvalue"},
-        "expirationTime": millis_from_now(3_600_000),
-    });
-    mount_credentials(&server, location, credentials, 1).await;
-    Mock::given(method("GET"))
-        .and(path_regex("/container/table/probe.txt$"))
-        .and(query_param("sig", "signature+value"))
-        .and(query_param("sr", "d"))
-        .respond_with(object("from azure"))
-        .mount(&server)
-        .await;
+    for location in [
+        "abfss://container@account.dfs.core.windows.net/table",
+        "abfs://container@account.dfs.core.windows.net/table",
+    ] {
+        let server = MockServer::start().await;
+        let credentials = json!({
+            "location": location,
+            "azureUserDelegationSas": {"sasToken": "sv=2024-01-01&sr=d&sig=signature%2Bvalue"},
+            "expirationTime": millis_from_now(3_600_000),
+        });
+        mount_credentials(&server, location, credentials, 1).await;
+        Mock::given(method("GET"))
+            .and(path_regex("/container/table/probe.txt$"))
+            .and(query_param("sig", "signature+value"))
+            .and(query_param("sr", "d"))
+            .respond_with(object("from azure"))
+            .mount(&server)
+            .await;
 
-    let options = [
-        ("azure_storage_endpoint", "{server}"),
-        ("azure_allow_http", "true"),
-    ];
-    let content = read_probe(&server, location, &options).await;
-    assert_eq!(content.unwrap(), "from azure");
+        let options = [
+            ("azure_storage_endpoint", "{server}"),
+            ("azure_allow_http", "true"),
+        ];
+        let content = read_probe(&server, location, &options).await;
+        assert_eq!(content.unwrap(), "from azure", "{location}");
+    }
 }
 
 #[tokio::test]
@@ -591,7 +761,12 @@ fn start_tls_server(
 
 /// A client for the TLS server on `port` that trusts the CA of `server_pki`
 /// and presents the client certificate of `client_pki`.
-fn certificate_client(port: u16, server_pki: &TestPki, client_pki: &TestPki) -> SharingClient {
+fn certificate_client(
+    port: u16,
+    server_pki: &TestPki,
+    client_pki: &TestPki,
+    retry: RetryPolicy,
+) -> SharingClient {
     let auth = DeltaSharingAuth::ClientCertificate {
         token_endpoint: format!("https://localhost:{port}/token").parse().unwrap(),
         client_id: "client-1".to_string(),
@@ -602,7 +777,7 @@ fn certificate_client(port: u16, server_pki: &TestPki, client_pki: &TestPki) -> 
     SharingClient::with_http_client(
         &config(&format!("https://localhost:{port}"), auth),
         Client::builder().add_root_certificate(root),
-        RETRY_DELAY,
+        retry,
     )
     .unwrap()
 }
@@ -611,7 +786,7 @@ fn certificate_client(port: u16, server_pki: &TestPki, client_pki: &TestPki) -> 
 async fn an_access_token_is_obtained_with_the_client_certificate() {
     let pki = TestPki::generate();
     let (port, state, server) = start_tls_server(&pki, "token-1");
-    let client = certificate_client(port, &pki, &pki);
+    let client = certificate_client(port, &pki, &pki, RETRY);
 
     // The second request uses the same access token.
     for _ in 0..2 {
@@ -629,14 +804,14 @@ async fn a_refused_access_token_is_renewed_one_time() {
 
     // The server refuses the first access token and accepts the second.
     let (port, state, server) = start_tls_server(&pki, "token-2");
-    let client = certificate_client(port, &pki, &pki);
+    let client = certificate_client(port, &pki, &pki, RETRY);
     client.table_location().await.unwrap();
     assert_eq!(state.token_requests.load(Ordering::SeqCst), 2);
     server.stop(false).await;
 
     // The server refuses each access token.
     let (port, state, server) = start_tls_server(&pki, "no-such-token");
-    let client = certificate_client(port, &pki, &pki);
+    let client = certificate_client(port, &pki, &pki, RETRY);
     let error = client.table_location().await.unwrap_err().to_string();
     assert!(error.contains("HTTP 401"), "{error}");
     assert_eq!(state.token_requests.load(Ordering::SeqCst), 2);
@@ -649,7 +824,7 @@ async fn a_certificate_of_another_ca_gets_no_access_token() {
     let other_pki = TestPki::generate();
     let (port, state, server) = start_tls_server(&pki, "token-1");
 
-    let error = certificate_client(port, &pki, &other_pki)
+    let error = certificate_client(port, &pki, &other_pki, NO_RETRY)
         .table_location()
         .await
         .unwrap_err()

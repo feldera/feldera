@@ -309,7 +309,9 @@ It uses the directory-based access mode of the protocol:
    of the table.
 2. The server returns temporary credentials for that location.
 3. The connector reads the Delta table directly from the object store. It asks
-   for new credentials before the current credentials expire.
+   for new credentials before the current credentials expire. If the server
+   does not state when the credentials expire, the connector asks for new
+   credentials every 14 minutes.
 
 Because the connector reads the table directly, all read modes and all other
 connector options work as they do for a table that you open by its storage URI.
@@ -463,6 +465,7 @@ rules. For example, the provider must share the table `WITH HISTORY`.
 | The connector asks you to set `aws_region` | The table is in Amazon S3, and the configuration does not give the region of the bucket | Set `aws_region` |
 | HTTP 401 or 403 from the server | The server does not accept the token | Compare the `iss`, `sub`, and `aud` claims in the error message with the trust settings of the server. The message never contains the token |
 | TLS error at the token endpoint | The endpoint does not accept the client certificate, or the key does not match the certificate | Check the certificate chain, the key, and the client ID |
+| The log shows warnings that a Delta Sharing request failed and that the connector tries again | The server or the token endpoint is not reachable, or answers HTTP 429 or 5xx | None, if the requests succeed later. The connector sends a request again for about one minute before it reports an error. If the pipeline does not start, check the URL and the network |
 
 ## Transactions
 
