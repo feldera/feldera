@@ -10,6 +10,27 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- PostgreSQL output connector: a pipeline pod that died during a network
+  partition left a session that stayed idle in a transaction and kept its row
+  locks, so the restarted pipeline waited for them, for 15 minutes or more
+  ([#8307](https://github.com/feldera/feldera/issues/8307)). The connector now
+  sends `SET LOCAL lock_timeout` and `SET LOCAL idle_in_transaction_session_timeout`
+  in one statement after `BEGIN` of each batch transaction. Two new fields set
+  them: `lock_timeout`, which defaults to `"30s"`, and
+  `idle_in_transaction_timeout`, which defaults to `"5m"`. The server ends the
+  session of a dead pod after the idle limit, and a statement that waits longer
+  than `lock_timeout` for a lock fails with `55P03`, which the connector writes
+  again. `SET LOCAL` replaces a value from the server configuration, from
+  `ALTER ROLE` or `ALTER DATABASE`, and from the `options` of the URI. If you set
+  `lock_timeout` in the URI `options` or with `ALTER ROLE`, put the value in the
+  connector field, or set the field to `"0s"`. A field set to `"0s"` sends no
+  setting, so the value of the session applies, and with both fields at `"0s"`
+  the connector sends no extra statement. A worker thread that encodes for
+  longer than the idle limit between two flushes loses its transaction and
+  writes the batch again, which drops its part of the batch when
+  `max_retries` is `0`. Raise `idle_in_transaction_timeout` for a pipeline that
+  encodes for that long.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of

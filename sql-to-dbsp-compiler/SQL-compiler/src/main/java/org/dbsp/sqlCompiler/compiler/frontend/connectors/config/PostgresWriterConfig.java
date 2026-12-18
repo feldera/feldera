@@ -61,6 +61,27 @@ public class PostgresWriterConfig implements IValidateConfig {
     @JsonProperty("threads")
     public int threads = 1;
 
+    /** Number of times a worker writes a batch again after a failure that can go away. */
+    @Nullable
+    @JsonProperty("max_retries")
+    public Long maxRetries = null;
+
+    /**
+     * How long a statement of a batch waits for a lock, for example {@code "30s"}.
+     * {@code "0s"} sends no setting.
+     */
+    @Nullable
+    @JsonProperty("lock_timeout")
+    public JsonNode lockTimeout = null;
+
+    /**
+     * How long the server lets a worker's connection stay idle inside a transaction,
+     * for example {@code "5m"}.  {@code "0s"} sends no setting.
+     */
+    @Nullable
+    @JsonProperty("idle_in_transaction_timeout")
+    public JsonNode idleInTransactionTimeout = null;
+
     @Nullable
     @JsonProperty("extra_columns")
     public List<String> extraColumns = null;
@@ -118,6 +139,14 @@ public class PostgresWriterConfig implements IValidateConfig {
                     "\"threads\" must be at least 1");
             ok = false;
         }
+        if (!ConfigDuration.check(reporter,
+                "lock_timeout", this.lockTimeout,
+                "lock_timeout_secs", null))
+            ok = false;
+        if (!ConfigDuration.check(reporter,
+                "idle_in_transaction_timeout", this.idleInTransactionTimeout,
+                "idle_in_transaction_timeout_secs", null))
+            ok = false;
         return ok;
     }
 }

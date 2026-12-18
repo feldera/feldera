@@ -1345,6 +1345,55 @@ public class ConnectorTests extends BaseSQLTests {
     }
 
     @Test
+    public void postgresWriterTimeouts() {
+        cleanViewConnectorTest("""
+                "transport": {
+                  "name": "postgres_output",
+                  "config": {
+                    "uri": "postgres://localhost/db",
+                    "table": "t",
+                    "max_retries": 3,
+                    "lock_timeout": "30s",
+                    "idle_in_transaction_timeout": "5m"
+                  }
+                }""");
+        cleanViewConnectorTest("""
+                "transport": {
+                  "name": "postgres_output",
+                  "config": {
+                    "uri": "postgres://localhost/db",
+                    "table": "t",
+                    "lock_timeout": "0s",
+                    "idle_in_transaction_timeout": "0s"
+                  }
+                }""");
+    }
+
+    @Test
+    public void postgresWriterMalformedTimeouts() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "postgres_output",
+                  "config": {
+                    "uri": "postgres://localhost/db",
+                    "table": "t",
+                    "lock_timeout": "ten seconds"
+                  }
+                }""",
+                "unknown unit 'ten seconds';");
+        viewConnectorTest("""
+                "transport": {
+                  "name": "postgres_output",
+                  "config": {
+                    "uri": "postgres://localhost/db",
+                    "table": "t",
+                    "idle_in_transaction_timeout": "5y"
+                  }
+                }""",
+                "unknown unit 'y' in duration '5y'");
+    }
+
+    @Test
     public void postgresWriterCdcOnConflictDoNothing() {
         viewConnectorTest("""
                 "transport": {
