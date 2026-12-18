@@ -2245,8 +2245,11 @@ fn get_status(
                         .saturating_add(endpoint.metrics.num_encode_errors)
                         .saturating_add(endpoint.metrics.num_transport_errors);
                 }
+                let (failed, unhealthy) = controller.status().failed_and_unhealthy_connectors();
                 let connector_stats = ConnectorStats {
                     num_errors: total_errors,
+                    failed,
+                    unhealthy,
                 };
 
                 ExtendedRuntimeStatus {
@@ -7873,6 +7876,86 @@ pub mod test_http {
                 .unwrap();
             assert!(response.status().is_success());
             assert_eq!(memory_max().await, Some(ConfigSize::from_mb(600)));
+        });
+    }
+
+    /// `/status` lists the connectors that have a fatal error and the
+    /// connectors that are unhealthy.
+    #[engine_test]
+    pub fn status_reports_failed_and_unhealthy_connectors(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+            let tempdir = TempDir::new().unwrap();
+            let input_path = tempdir.path().join("input.csv");
+            std::fs::write(&input_path, "").unwrap();
+            let output = |name: &str| {
+                json!({
+                    "stream": "test_output1",
+                    "transport": {
+                        "name": "file_output",
+                        "config": {"path": tempdir.path().join(name)},
+                    },
+                    "format": {"name": "csv", "config": {}},
+                })
+            };
+            let (server, state) = start_test_server_with_state(
+                engine,
+                &json!({
+                    "name": "test",
+                    "inputs": {
+                        "in": {
+                            "stream": "test_input1",
+                            "transport": {
+                                "name": "file_input",
+                                "config": {"path": input_path},
+                            },
+                            "format": {"name": "csv", "config": {}},
+                        },
+                    },
+                    "outputs": {"out_a": output("a.csv"), "out_b": output("b.csv")},
+                }),
+                Uuid::new_v4(),
+                BootstrapConfig::from(BootstrapPolicy::Allow),
+                &[Some("v0")],
+                None,
+            )
+            .await;
+            start_pipeline(&server).await;
+
+            let connector_stats = async || {
+                let status = server
+                    .get("/status")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<ExtendedRuntimeStatus>()
+                    .await
+                    .unwrap();
+                serde_json::from_value::<RuntimeStatusDetails>(status.runtime_status_details)
+                    .unwrap()
+                    .connector_stats
+                    .unwrap()
+            };
+            let stats = connector_stats().await;
+            assert!(stats.failed.is_empty(), "{stats:?}");
+            assert!(stats.unhealthy.is_empty(), "{stats:?}");
+
+            let controller = state.controller().unwrap();
+            let status = controller.status();
+            for input in status.input_status().values() {
+                *input.health.lock().unwrap() = Some(
+                    feldera_types::adapter_stats::ConnectorHealth::unhealthy("retrying"),
+                );
+            }
+            for output in status.output_status().values() {
+                if output.endpoint_name == "out_b" {
+                    *output.fatal_error.lock().unwrap() = Some("stopped".to_string());
+                }
+            }
+
+            let stats = connector_stats().await;
+            assert_eq!(stats.failed, ["out_b"]);
+            assert_eq!(stats.unhealthy, ["in"]);
         });
     }
 

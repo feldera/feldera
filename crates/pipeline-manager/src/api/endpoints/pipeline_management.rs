@@ -1119,6 +1119,7 @@ async fn fetch_connector_error_stats(
 
     Some(ConnectorStats {
         num_errors: total_errors,
+        ..ConnectorStats::default()
     })
 }
 
@@ -3232,7 +3233,10 @@ mod tests {
                 Some(
                     RuntimeStatusDetails {
                         reason: Some("abc".to_string()),
-                        connector_stats: Some(ConnectorStats { num_errors: 123 }),
+                        connector_stats: Some(ConnectorStats {
+                            num_errors: 123,
+                            ..ConnectorStats::default()
+                        }),
                         approval_diff: Some(json!({"a": "b"})),
                         memory_max: None,
                     }

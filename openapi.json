@@ -10379,11 +10379,25 @@
           "num_errors"
         ],
         "properties": {
+          "failed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the input and output connectors that have a fatal error, in\nsorted order.  A connector with a fatal error has stopped, but the\npipeline continues to run.\n\nEach name has the form `table.connector` or `view.connector`."
+          },
           "num_errors": {
             "type": "integer",
             "format": "int64",
             "description": "Total number of errors across all connectors.\n\n- `num_transport_errors` from all input connectors\n- `num_parse_errors` from all input connectors\n- `num_encode_errors` from all output connectors\n- `num_transport_errors` from all output connectors",
             "minimum": 0
+          },
+          "unhealthy": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of the input and output connectors that report `Unhealthy`\nhealth and have no fatal error, in sorted order.  Such a connector\ncannot send or receive data now, but it retries.\n\nEach name has the form `table.connector` or `view.connector`."
           }
         }
       },

@@ -10,6 +10,13 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Pipeline status: `connector_stats` in `deployment_runtime_status_details`
+  now lists the connectors that have a fatal error (`failed`) and the
+  connectors that are unhealthy (`unhealthy`).  Before, a connector could
+  stop while the pipeline status stayed `Running`, and only the status of
+  that connector showed the problem
+  ([#8400](https://github.com/feldera/feldera/issues/8400)).
+
 - Delta Lake input: a `filter` or `snapshot_filter` on a `REAL` or `DOUBLE`
   column now reads the same rows as the same condition in SQL. Before, a
   condition such as `x > 100` or `x < 10` could drop a row where `x` is NaN,

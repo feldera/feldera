@@ -1167,6 +1167,14 @@ export type ConnectorHealthStatus = 'Healthy' | 'Unhealthy'
  */
 export type ConnectorStats = {
   /**
+   * Names of the input and output connectors that have a fatal error, in
+   * sorted order.  A connector with a fatal error has stopped, but the
+   * pipeline continues to run.
+   *
+   * Each name has the form `table.connector` or `view.connector`.
+   */
+  failed?: Array<string>
+  /**
    * Total number of errors across all connectors.
    *
    * - `num_transport_errors` from all input connectors
@@ -1175,6 +1183,14 @@ export type ConnectorStats = {
    * - `num_transport_errors` from all output connectors
    */
   num_errors: number
+  /**
+   * Names of the input and output connectors that report `Unhealthy`
+   * health and have no fatal error, in sorted order.  Such a connector
+   * cannot send or receive data now, but it retries.
+   *
+   * Each name has the form `table.connector` or `view.connector`.
+   */
+  unhealthy?: Array<string>
 }
 
 /**
