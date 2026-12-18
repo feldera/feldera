@@ -10,6 +10,26 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Incompatible change (REST API, HTTP input connector): the pipeline now
+  refuses an `/ingress` request when input to the table stays on hold for
+  about 20 seconds and the pipeline accepted no data from the request.
+  Input is on hold while the pipeline or the connector is paused, while the
+  pipeline bootstraps, and while the input buffer of the connector is full.
+  The answer is `429 Too Many Requests` with the error code
+  `IngressPaused`, and it is safe to
+  [send the request again](/connectors/sources/http#input-on-hold).  Before,
+  the pipeline held the request with no limit: the API server answered 503
+  after 30 seconds, and the pipeline applied the data later
+  ([#8233](https://github.com/feldera/feldera/issues/8233)).  A client that
+  sends data while input can be on hold for more than 20 seconds must now
+  send the request again after a 429.  The Python SDK does this
+  automatically.  A pipeline that runs an older runtime version keeps the
+  old behavior.  The API server also no longer limits the time of an
+  `/ingress` request to 30 seconds.  Before, a request whose upload took
+  longer got `503 Service Unavailable`, and the pipeline still applied the
+  data.  The API server now gives up on a request only when, for 30 seconds,
+  the pipeline takes no data of the request and does not answer.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of

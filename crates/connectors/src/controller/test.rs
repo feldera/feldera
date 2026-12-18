@@ -6916,7 +6916,7 @@ fn send_ingress_with_force(endpoint: &HttpInputEndpoint, ids: Range<u32>, force:
         .await
         .unwrap();
         endpoint
-            .complete_request(payload, force, None)
+            .complete_request(payload, force, None, tokio::time::Instant::now())
             .await
             .unwrap();
     });

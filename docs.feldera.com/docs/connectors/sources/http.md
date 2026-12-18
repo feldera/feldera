@@ -118,6 +118,54 @@ for product_id in range(0, 1000):
         batch.clear()
 ```
 
+## Input on hold
+
+Input to a table can be on hold for one of these reasons:
+
+* The pipeline is paused.
+* The HTTP input connector of the table is paused.
+* The pipeline is bootstrapping.
+* The input buffer of the connector is full, because the pipeline cannot keep
+  up with its input.
+
+While input is on hold, the pipeline takes no data of a request.  If input
+is still on hold after about 20 seconds without data and the pipeline
+accepted no data from the request, the pipeline answers
+`429 Too Many Requests` with the error code `IngressPaused` and a
+`Retry-After` header.  No part of the request was applied, so it is safe to
+send the request again.  The Python API sends the request again
+automatically, as many times as its retry configuration permits.
+
+To push data to a pipeline that you paused on purpose, set the query
+parameter `force=true`.  Do not use `force=true` when the input buffer is
+full: the pipeline then keeps the data in memory with no limit.
+
+The pipeline cannot refuse a request after it accepted part of the data.  If
+input goes on hold at that time, the pipeline still accepts up to 1 MiB of
+the request, so that a small request ends normally.  A larger request waits
+until input resumes.
+
+The API server has no limit on the time of an upload.  It gives up on a
+request only when, for 30 seconds, the pipeline takes no data of the request
+and does not answer.  It then answers `503 Service Unavailable` with the
+error code `PipelineInteractionUnreachable`.  After this answer the outcome
+is unknown: the pipeline can have applied part or all of the request.  This
+can occur in these cases:
+
+| Case | What occurs |
+|---|---|
+| Input goes on hold after the pipeline accepted part of the request, and more than 1 MiB remains | The request waits until input resumes.  If that takes more than 30 seconds, the client gets the 503.  Small requests prevent this |
+| The client stops sending data for more than 30 seconds | The client gets the 503 |
+| The pipeline refuses a request whose upload continues for more than 60 seconds | The pipeline reads and discards the rest of the body for 60 seconds at most.  A client that sends for longer gets a connection error or a 503 in place of the 429 |
+
+The formats Parquet, Avro, Arrow IPC and raw `blob` have one more rule: the
+pipeline accepts data in these formats only at the end of the body.  So the
+pipeline can refuse such a request at any time during the upload, and the
+client must then send all of the file again.
+
+These rules apply to a pipeline whose runtime version has them.  A pipeline
+that runs an older runtime version holds a request with no limit.
+
 ## Connector metadata
 
 A request can attach "connector metadata" to the records it carries.  Pass the metadata as a JSON object in the `connector_metadata` query parameter.  The

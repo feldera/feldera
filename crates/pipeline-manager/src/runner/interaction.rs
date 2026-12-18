@@ -15,11 +15,13 @@ use awc::{ClientRequest, ClientResponse};
 use crossbeam::sync::ShardedLock;
 use feldera_types::error::ErrorResponse;
 use feldera_types::query::{MAX_WS_FRAME_SIZE, WS_SUBPROTOCOL};
-use futures_util::{StreamExt, future};
+use futures_util::{StreamExt, future, stream};
+use std::cell::Cell;
 use std::fmt::Display;
+use std::rc::Rc;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep_until};
 use tracing::{error, info, warn};
 
 use crate::db::listen_table::PIPELINE_NOTIFY_CHANNEL_CAPACITY;
@@ -137,6 +139,18 @@ pub fn format_timeout_error_message<T: Display>(timeout: Duration, error: T) -> 
          or other reasons (e.g., deadlock): the pipeline logs might contain \
          additional information (original send request error: {error})",
         timeout.as_secs()
+    )
+}
+
+/// Formats the error message displayed when a request to a pipeline made no progress.
+pub fn format_idle_timeout_error_message(idle: Duration) -> String {
+    format!(
+        "for {}s, the pipeline took no data of the request and did not respond -- \
+         the pipeline can have applied part or all of the request. This can be because \
+         input to the pipeline is on hold after the pipeline accepted part of the request, \
+         because the client stopped sending data, or other reasons (e.g., deadlock): the \
+         pipeline logs might contain additional information",
+        idle.as_secs()
     )
 }
 
@@ -585,14 +599,14 @@ impl RunnerInteraction {
         endpoint: &str,
         request: HttpRequest,
         body: Payload,
-        timeout: Option<Duration>, // If no timeout is specified, a default timeout is used
+        timeout: Option<ProxyTimeout>, // If no timeout is specified, a default timeout is used
         length: StreamLength,
     ) -> Result<HttpResponse, ManagerError> {
         let (location, _cache_hit) = self.check_pipeline(tenant_id, pipeline_name).await?;
         let url = self
             .common_config
             .pipeline_url(&location, endpoint, request.query_string());
-        let timeout = timeout.unwrap_or(Self::PIPELINE_HTTP_REQUEST_TIMEOUT);
+        let timeout = timeout.unwrap_or(ProxyTimeout::Total(Self::PIPELINE_HTTP_REQUEST_TIMEOUT));
         streaming_proxy(client, &url, pipeline_name, &request, body, timeout, length).await
     }
 
@@ -748,6 +762,18 @@ fn is_missing_route(status: actix_web::http::StatusCode, body: &[u8]) -> bool {
         && serde_json::from_slice::<ErrorResponse>(body).is_err()
 }
 
+/// When the API server gives up on a request that it forwards to a pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProxyTimeout {
+    /// The pipeline must start its response within this time from the start of the
+    /// request. The time includes the upload of the request body.
+    Total(Duration),
+    /// The request fails when, for this long, the pipeline takes no part of the request
+    /// body and does not start its response. An upload of any length passes while its
+    /// data moves.
+    Idle(Duration),
+}
+
 /// How long a response streamed from a pipeline runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamLength {
@@ -770,15 +796,21 @@ pub(crate) async fn streaming_proxy(
     url: &str,
     pipeline_name: &str,
     request: &HttpRequest,
-    body: Payload,
-    timeout: Duration,
+    mut body: Payload,
+    timeout: ProxyTimeout,
     length: StreamLength,
 ) -> Result<HttpResponse, ManagerError> {
+    // The timeout of awc counts from the start of the request, so an idle timeout
+    // replaces it.
+    let (total, idle) = match timeout {
+        ProxyTimeout::Total(total) => (total, None),
+        ProxyTimeout::Idle(idle) => (Duration::MAX, Some(idle)),
+    };
     // `.no_decompress()` suppresses awc's own `Accept-Encoding` header and keeps the
     // pipeline's bytes as they are; the manager never decodes a streamed body.
     let mut new_request = client
         .request(request.method().clone(), url)
-        .timeout(timeout)
+        .timeout(total)
         .force_close()
         .no_decompress();
 
@@ -795,11 +827,46 @@ pub(crate) async fn streaming_proxy(
     let new_request = new_request;
     let request_str = RunnerInteraction::format_request(&new_request);
 
+    // awc reads the body only when it can send more of it to the pipeline, so the time
+    // of its last read, the end of the body included, is the time of the last progress.
+    let last_read = Rc::new(Cell::new(Instant::now()));
+    let body = {
+        let last_read = last_read.clone();
+        stream::poll_fn(move |cx| {
+            let item = body.poll_next_unpin(cx);
+            if item.is_ready() {
+                last_read.set(Instant::now());
+            }
+            item
+        })
+    };
+
     // Perform request to the pipeline
-    let response = new_request
-        .send_stream(body)
-        .await
-        .map_err(|e| pipeline_send_error(pipeline_name, &request_str, timeout, e))?;
+    let send = new_request.send_stream(body);
+    let response = match idle {
+        None => send.await,
+        Some(idle) => {
+            tokio::pin!(send);
+            loop {
+                tokio::select! {
+                    result = &mut send => break result,
+                    _ = sleep_until(last_read.get() + idle) => {
+                        // The body moved during the sleep, so the wait starts again.
+                        if Instant::now() < last_read.get() + idle {
+                            continue;
+                        }
+                        return Err(RunnerError::PipelineInteractionUnreachable {
+                            pipeline_name: pipeline_name.to_string(),
+                            request: request_str,
+                            error: format_idle_timeout_error_message(idle),
+                        }
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+    .map_err(|e| pipeline_send_error(pipeline_name, &request_str, total, e))?;
 
     let status = response.status();
 
@@ -905,7 +972,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            Duration::from_secs(10),
+            ProxyTimeout::Total(Duration::from_secs(10)),
             StreamLength::Bounded,
         )
         .await
@@ -934,7 +1001,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            Duration::from_secs(10),
+            ProxyTimeout::Total(Duration::from_secs(10)),
             StreamLength::Bounded,
         )
         .await
@@ -1052,7 +1119,7 @@ mod tests {
                 "test-pipeline",
                 &req,
                 payload,
-                Duration::from_secs(10),
+                ProxyTimeout::Total(Duration::from_secs(10)),
                 length,
             )
             .await
@@ -1154,6 +1221,158 @@ mod tests {
         to_bytes(resp.into_body()).await.unwrap().to_vec()
     }
 
+    /// A pipeline refuses an `/ingress` request that it did not apply with a 429
+    /// and a `Retry-After` header (#8233). Clients decide by these two to send
+    /// the request again, so the proxy must relay both, with the error body.
+    #[actix_web::test]
+    async fn test_streaming_proxy_relays_an_ingress_refusal() {
+        use actix_web::FromRequest as _;
+        setup();
+        let mock_server = MockServer::start().await;
+
+        let error = br#"{"message": "x", "error_code": "IngressPaused", "details": {}}"#;
+        Mock::given(method("POST"))
+            .and(path("/ingress/t0"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_bytes(error.to_vec())
+                    .insert_header("content-type", "application/json")
+                    .insert_header("retry-after", "5"),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let url = format!("{}/ingress/t0", mock_server.uri());
+        let client = awc::Client::default();
+        let (req, mut inner_payload) = TestRequest::post().set_payload("1\n").to_http_parts();
+        let payload = Payload::from_request(&req, &mut inner_payload)
+            .into_inner()
+            .unwrap();
+        let resp = streaming_proxy(
+            &client,
+            &url,
+            "test-pipeline",
+            &req,
+            payload,
+            ProxyTimeout::Total(Duration::from_secs(10)),
+            StreamLength::Bounded,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.status(), 429);
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
+        assert_eq!(read_body(resp).await, error);
+    }
+
+    /// A POST request whose body is `chunks` items, one for each `gap`. With
+    /// `stall`, the body then stays open and sends no more.
+    fn slow_post_request(chunks: usize, gap: Duration, stall: bool) -> (HttpRequest, Payload) {
+        use actix_web::FromRequest as _;
+        let body = futures_util::stream::unfold(0, move |sent| async move {
+            if sent == chunks {
+                if !stall {
+                    return None;
+                }
+                future::pending::<()>().await;
+            }
+            tokio::time::sleep(gap).await;
+            let chunk = actix_web::web::Bytes::from_static(b"1\n");
+            Some((Ok::<_, actix_web::error::PayloadError>(chunk), sent + 1))
+        });
+        let (req, _) = TestRequest::post().to_http_parts();
+        let mut inner_payload: actix_web::dev::Payload = actix_web::dev::Payload::Stream {
+            payload: Box::pin(body),
+        };
+        let payload = Payload::from_request(&req, &mut inner_payload)
+            .into_inner()
+            .unwrap();
+        (req, payload)
+    }
+
+    /// A pipeline that reads the head of one request and then takes no more
+    /// data and does not answer. It keeps the connection until `release` drops.
+    fn silent_pipeline() -> (String, std::sync::mpsc::Sender<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_request_head(&mut stream);
+            let _ = released.recv();
+        });
+        (format!("http://127.0.0.1:{port}/ingress/t0"), release)
+    }
+
+    /// The idle timeout does not count the time of an upload: a body that
+    /// takes longer than the timeout passes while its data moves (#8233).
+    /// With a total timeout, the API server answers 503 for such a request,
+    /// and the pipeline still applies it.
+    #[actix_web::test]
+    async fn test_streaming_proxy_idle_timeout_passes_a_long_upload() {
+        setup();
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ingress/t0"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        // The upload takes 3 s, and no gap comes near the timeout of 2 s.
+        let timeout = Duration::from_secs(2);
+        let (req, payload) = slow_post_request(30, Duration::from_millis(100), false);
+        let started = Instant::now();
+        let resp = streaming_proxy(
+            &awc::Client::default(),
+            &format!("{}/ingress/t0", mock_server.uri()),
+            "test-pipeline",
+            &req,
+            payload,
+            ProxyTimeout::Idle(timeout),
+            StreamLength::Bounded,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.status(), 200);
+        assert!(started.elapsed() > timeout, "{:?}", started.elapsed());
+    }
+
+    /// The idle timeout ends a request when the pipeline takes no data and
+    /// does not answer: after the end of a short body, and when the client
+    /// stops in the middle of the body.
+    #[actix_web::test]
+    async fn test_streaming_proxy_idle_timeout_ends_a_request_without_progress() {
+        setup();
+        let timeout = Duration::from_millis(500);
+        for stall in [false, true] {
+            let (url, _release) = silent_pipeline();
+            let (req, payload) = slow_post_request(1, Duration::ZERO, stall);
+            let started = Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(60),
+                streaming_proxy(
+                    &awc::Client::default(),
+                    &url,
+                    "test-pipeline",
+                    &req,
+                    payload,
+                    ProxyTimeout::Idle(timeout),
+                    StreamLength::Bounded,
+                ),
+            )
+            .await
+            .expect("the request never ended");
+
+            let err = result.unwrap_err();
+            assert_eq!(err.error_code(), "PipelineInteractionUnreachable");
+            assert!(err.to_string().contains("took no data"), "{err}");
+            assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
+        }
+    }
+
     /// The client's `Accept-Encoding` reaches the pipeline; a response without
     /// `Content-Encoding` is relayed as identity, explicitly, so the manager's
     /// `Compress` middleware (installed on the `App` in `api/main.rs`) leaves the stream alone.
@@ -1184,7 +1403,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            Duration::from_secs(10),
+            ProxyTimeout::Total(Duration::from_secs(10)),
             StreamLength::Bounded,
         )
         .await
@@ -1225,7 +1444,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            Duration::from_secs(10),
+            ProxyTimeout::Total(Duration::from_secs(10)),
             StreamLength::Bounded,
         )
         .await
@@ -1266,7 +1485,7 @@ mod tests {
             "test-pipeline",
             &req,
             payload,
-            Duration::from_secs(10),
+            ProxyTimeout::Total(Duration::from_secs(10)),
             StreamLength::Bounded,
         )
         .await

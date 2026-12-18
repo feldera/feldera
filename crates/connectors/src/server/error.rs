@@ -42,7 +42,9 @@
 
 use crate::{ControllerError, ParseError, dyn_event};
 use actix_web::{
-    HttpResponse, HttpResponseBuilder, ResponseError, body::BoxBody, http::StatusCode,
+    HttpResponse, HttpResponseBuilder, ResponseError,
+    body::BoxBody,
+    http::{StatusCode, header::RETRY_AFTER},
 };
 use anyhow::Error as AnyError;
 use arrow::error::ArrowError;
@@ -147,6 +149,10 @@ impl ErrorResponse {
     }
 }
 
+/// Seconds that a client waits before it sends again an `/ingress` request that
+/// [`PipelineError::IngressPaused`] refused.
+const INGRESS_PAUSED_RETRY_AFTER_SECONDS: u32 = 5;
+
 /// Top-level error type returned by the pipeline server.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
@@ -167,6 +173,12 @@ pub enum PipelineError {
         error: String,
     },
     ApiConnectionLimit,
+    /// An `/ingress` request found the table's HTTP input endpoint paused and
+    /// was refused before the endpoint accepted any of its data.
+    IngressPaused {
+        /// How long the request waited for the endpoint.
+        waited_seconds: u64,
+    },
     ControllerError {
         // Fold `ControllerError` directly into `PipelineError` to simplify
         // the error hierarchy from the user's perspective.
@@ -272,6 +284,16 @@ impl Display for PipelineError {
             Self::ApiConnectionLimit => {
                 f.write_str("The API connections limit has been exceded. Close some of the existing connections before opening new ones.")
             }
+            Self::IngressPaused { waited_seconds } => {
+                write!(
+                    f,
+                    "The pipeline accepted no data from this request in {waited_seconds} s, because input to the table is on hold. \
+                     Possible causes: the pipeline or the HTTP input connector of the table is paused, the pipeline is bootstrapping, \
+                     or the input buffer of the connector is full because the pipeline cannot keep up with its input. \
+                     No part of the request was applied. Send the request again when input resumes. \
+                     To push data to a pipeline that you paused on purpose, set 'force=true'."
+                )
+            }
             Self::ControllerError{ error } => {
                 error.fmt(f)
             }
@@ -325,6 +347,7 @@ impl DetailedError for PipelineError {
             Self::MissingUrlEncodedParam { .. } => Cow::from("MissingUrlEncodedParam"),
             Self::InvalidParam { .. } => Cow::from("InvalidParam"),
             Self::ApiConnectionLimit => Cow::from("ApiConnectionLimit"),
+            Self::IngressPaused { .. } => Cow::from("IngressPaused"),
             Self::ParseErrors { .. } => Cow::from("ParseErrors"),
             Self::ControllerError { error } => error.error_code(),
             Self::HeapProfilerError { .. } => Cow::from("HeapProfilerError"),
@@ -341,6 +364,8 @@ impl DetailedError for PipelineError {
         match self {
             Self::Initializing => Level::INFO,
             Self::Terminating => Level::INFO,
+            // Normal operation of a pipeline under backpressure.
+            Self::IngressPaused { .. } => Level::INFO,
             Self::ControllerError { error } => error.log_level(),
             _ => Level::ERROR,
         }
@@ -360,6 +385,7 @@ impl ResponseError for PipelineError {
             Self::MissingUrlEncodedParam { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidParam { .. } => StatusCode::BAD_REQUEST,
             Self::ApiConnectionLimit => StatusCode::TOO_MANY_REQUESTS,
+            Self::IngressPaused { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::ParseErrors { .. } => StatusCode::BAD_REQUEST,
             Self::HeapProfilerError { .. } => StatusCode::BAD_REQUEST,
             Self::ControllerError { error } => error.status_code(),
@@ -373,7 +399,11 @@ impl ResponseError for PipelineError {
     }
 
     fn error_response(&self) -> HttpResponse<BoxBody> {
-        HttpResponseBuilder::new(self.status_code()).json(ErrorResponse::from_error(self))
+        let mut builder = HttpResponseBuilder::new(self.status_code());
+        if matches!(self, Self::IngressPaused { .. }) {
+            builder.insert_header((RETRY_AFTER, INGRESS_PAUSED_RETRY_AFTER_SECONDS.to_string()));
+        }
+        builder.json(ErrorResponse::from_error(self))
     }
 }
 
@@ -391,12 +421,28 @@ impl PipelineError {
 
 #[cfg(test)]
 mod tests {
-    use super::ErrorResponse;
+    use super::{ErrorResponse, INGRESS_PAUSED_RETRY_AFTER_SECONDS, PipelineError};
+    use actix_web::ResponseError;
+    use actix_web::http::{StatusCode, header::RETRY_AFTER};
     use feldera_types::error::DetailedError;
     use feldera_types::secret_redaction::secret_redactor;
     use serde::Serialize;
     use serde_json::json;
     use std::borrow::Cow;
+
+    /// The Python SDK sends a non-idempotent request again only after a 408
+    /// or a 429, and it waits as `Retry-After` says.
+    #[test]
+    fn ingress_paused_is_a_429_with_retry_after() {
+        let error = PipelineError::IngressPaused { waited_seconds: 20 };
+        let response = error.error_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response.headers().get(RETRY_AFTER).unwrap(),
+            &INGRESS_PAUSED_RETRY_AFTER_SECONDS.to_string()
+        );
+        assert_eq!(error.error_code(), "IngressPaused");
+    }
 
     /// Exercise the production JSON formatter with the real registry. Serde
     /// escapes rejected strings, and JSON adds another escaping layer.
