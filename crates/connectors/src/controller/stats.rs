@@ -684,6 +684,11 @@ pub struct ControllerStatus {
     /// [InputEndpointStatus::finished]), so that the labels that
     /// [Self::incomplete_labels] reports may have changed.
     pub(crate) input_completion_notify: Arc<Notify>,
+
+    /// The step of the newest checkpoint, or 0 before the first one.  An
+    /// output buffer flushes at this step, so that one flush never carries
+    /// output from both sides of the checkpoint (issue #8375).
+    output_checkpoint_step: Atomic<Step>,
 }
 
 /// Context needed by [`ControllerStatus::to_api_type`] to build the public
@@ -731,6 +736,7 @@ impl ControllerStatus {
             orphaned_input: Mutex::new(BufferSize::empty()),
             stopped_inputs: RwLock::new(None),
             input_completion_notify: Arc::new(Notify::new()),
+            output_checkpoint_step: Atomic::new(0),
         }
     }
 
@@ -1712,15 +1718,28 @@ impl ControllerStatus {
 
     /// Ask every output endpoint to record what it has transmitted once it has
     /// transmitted everything derived from the first `threshold` records the
-    /// pipeline ingested.
+    /// pipeline ingested.  `step` is the step of the checkpoint: an output
+    /// buffer flushes at it (see [`Self::output_checkpoint_step`]).
     ///
-    /// Call from the circuit thread when a checkpoint starts;
+    /// Call from the circuit thread when a checkpoint starts, before it queues
+    /// the output of a later step;
     /// [`Self::take_output_checkpoint_totals`] collects the readings once the
     /// endpoints have got there.
-    pub fn arm_output_checkpoint(&self, threshold: u64) {
+    pub fn arm_output_checkpoint(&self, threshold: u64, step: Step) {
+        self.output_checkpoint_step.store(step, Ordering::Release);
         for endpoint_stats in self.output_status().values() {
             endpoint_stats.arm_checkpoint(threshold);
         }
+    }
+
+    /// The step of the newest checkpoint, or 0 before the first one.
+    ///
+    /// An output buffer that holds output up to this step flushes before it
+    /// takes the output of a later step.  Otherwise, after a restart from the
+    /// checkpoint, the pipeline sends the later output again, and the sink can
+    /// get a delete whose insert the flush cancelled (issue #8375).
+    pub fn output_checkpoint_step(&self) -> Step {
+        self.output_checkpoint_step.load(Ordering::Acquire)
     }
 
     /// Collect what each output endpoint transmitted for the armed checkpoint,
@@ -3613,10 +3632,9 @@ struct CheckpointLatch {
     /// `threshold` records.
     ///
     /// The endpoint lands on this figure exactly, because the circuit hands it
-    /// one batch per step and the checkpoint covers whole steps. The exception
-    /// is output buffering: a flush can span the checkpoint, carrying the
-    /// counter past it in one write, and the reading then covers the whole
-    /// flush.
+    /// one batch per step and the checkpoint covers whole steps. An output
+    /// buffer also lands on it, because it flushes at the checkpoint's step
+    /// (see [`ControllerStatus::output_checkpoint_step`]).
     threshold: u64,
 
     /// What the endpoint had transmitted when it caught up, once it does.
