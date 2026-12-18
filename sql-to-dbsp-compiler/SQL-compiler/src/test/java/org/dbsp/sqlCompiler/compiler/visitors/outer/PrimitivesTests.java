@@ -799,9 +799,10 @@ public class PrimitivesTests extends SqlIoTest {
     }
 
     /** An antijoin becomes the keys of its right input, the primitives of a distinct of these
-     * keys and of a join of the left input with them, a Negate, and a Sum with the left input.
-     * The lowering replaces the antijoin with a distinct and a join, and its next application
-     * replaces these two.  A LEFT JOIN with a condition on both sides has an antijoin. */
+     * keys and of a join of the left input with them, a Negate, and the atomic sum of the left
+     * input and the Negate: a Sum, an accumulator and a consolidation.  The lowering replaces
+     * the antijoin with a distinct, a join and an atomic sum, and its next application replaces
+     * these.  A LEFT JOIN with a condition on both sides has an antijoin. */
     @Test
     public void antijoinBecomesDistinctAndJoin() {
         DBSPCompiler compiler = this.gen2Compiler("""
@@ -834,6 +835,9 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertEquals(negate.outputPort(), difference.inputs.get(1));
         OutputPort left = accumulatorOf(circuit, difference.inputs.get(0)).getOutput(1);
         Assert.assertEquals(1, Linq.where(kernels, kernel -> kernel.inputs.contains(left)).size());
+        // Readers see the difference only after the accumulator gathers all of it
+        DBSPAccumulatorOperator gathered = accumulatorOf(circuit, difference.outputPort());
+        Assert.assertEquals(gathered.getOutput(1), single(circuit, DBSPConsolidateOperator.class).input());
     }
 
     /** NOW() is a chain aggregate; a join reads its output. */

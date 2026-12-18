@@ -419,22 +419,25 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
 
     /** The antijoin: the rows of the left input whose key the right input does not have.  A
      * distinct and a join compute the rows of the left input whose key the right input has, and
-     * the output is the left input minus these rows.
+     * the output is the atomic sum of the left input and of these rows negated, so a left row
+     * whose key the right input has never reaches a reader.
      * <pre>{@code
      * left                    right
      *   |                       |
      *   |                       v
-     *   |             [ MapIndex: the keys ]
+     *   |            [ MapIndex: the keys ]
      *   |                       |
-     *   +---------.             v
-     *   |         |        [ Distinct ]
-     *   |         v             |
+     *   |                       v
+     *   +----------.      [ Distinct ]
+     *   |          |            |
+     *   |          v            |
      *   |    [ JoinIndex ] <----'
-     *   |         |
-     *   |         v
+     *   |          |
+     *   |          v
      *   |     [ Negate ]
-     *   v         |
-     * [ Sum ] <---'
+     *   |          |
+     *   v          v
+     * [    AtomicSum    ]
      *   |
      *   v
      * output
@@ -474,7 +477,7 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         this.addOperator(negated);
         // The output of the antijoin keeps the id of the antijoin
         var difference = this.inheritAnnotations(operator, region,
-                new DBSPSumOperator(node, left, negated.outputPort()), antijoin);
+                new DBSPAtomicSumOperator(node, left, negated.outputPort()), antijoin);
         this.map(operator.outputPort(), difference.outputPort(), true);
     }
 }
