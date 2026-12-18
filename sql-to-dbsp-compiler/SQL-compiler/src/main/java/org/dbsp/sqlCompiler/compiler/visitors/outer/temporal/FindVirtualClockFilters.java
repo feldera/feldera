@@ -89,14 +89,18 @@ public class FindVirtualClockFilters extends CircuitWithGraphsVisitor {
 
     /** A filter that reads a join with a virtual clock.
      * @param filter     The filter.
+     * @param rows       Function that computes a row of the filter from the inputs of the join.
      * @param data       Parameter that holds the data row in {@code conditions}.
      * @param clock      Parameter that holds the row of the virtual clock in {@code conditions}.
      * @param conditions Conjuncts of the predicate of the filter; none is a {@link NonTemporalFilter}.
      * @param readers    key: an operator that reads the rows that the filter keeps, and not the
      *                   virtual clock; value: its function, applied to a data row. */
-    record VirtualClockFilter(DBSPFilterOperator filter, DBSPParameter data, DBSPParameter clock,
-                       List<BooleanExpression> conditions,
-                       Map<DBSPSimpleOperator, DBSPClosureExpression> readers) {}
+    record VirtualClockFilter(DBSPFilterOperator filter, 
+                              DBSPClosureExpression rows,
+                              DBSPParameter data, 
+                              DBSPParameter clock,
+                              List<BooleanExpression> conditions,
+                              Map<DBSPSimpleOperator, DBSPClosureExpression> readers) {}
 
     /** A join with an empty key of a stream with a virtual clock.
      * @param clockIsLeft True if the virtual clock is the left input of the join.
@@ -345,8 +349,7 @@ public class FindVirtualClockFilters extends CircuitWithGraphsVisitor {
      * @param rows        Function that computes a row of the input of the filter from the
      *                    inputs of the join.
      * @param clockIsLeft True if the virtual clock is the left input of the join.
-     * @return The description of the filter, or null if windows cannot implement the filter
-     *         or no reader can read the windows. */
+     * @return The description of the filter, or null if windows cannot implement the filter. */
     @Nullable
     VirtualClockFilter analyze(DBSPStreamJoinOperator join, DBSPFilterOperator filter,
                                DBSPClosureExpression rows, boolean clockIsLeft) {
@@ -379,9 +382,7 @@ public class FindVirtualClockFilters extends CircuitWithGraphsVisitor {
 
         Map<DBSPSimpleOperator, DBSPClosureExpression> readers = new HashMap<>();
         this.findReaders(filter.outputPort(), rows, clockIsLeft, readers);
-        if (readers.isEmpty())
-            return null;
-        return new VirtualClockFilter(filter, data, clock, conditions, readers);
+        return new VirtualClockFilter(filter, rows, data, clock, conditions, readers);
     }
 
     /** Find the filters that read the rows of {@code stream}, directly or through maps, Noops
