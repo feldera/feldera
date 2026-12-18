@@ -49,7 +49,7 @@ jobs:
 
       - name: Generate org membership lookup token
         id: app-token-org
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.MYTHICAL_FRED_OSS_CLIENT_ID }}
           private-key: ${{ secrets.MYTHICAL_FRED_OSS_PEM }}
@@ -91,7 +91,7 @@ jobs:
     steps:
       - name: Generate GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.MYTHICAL_FRED_OSS_CLIENT_ID }}
           private-key: ${{ secrets.MYTHICAL_FRED_OSS_PEM }}
@@ -105,7 +105,7 @@ jobs:
 
       - name: Generate read-only clone token
         id: app-token-ro
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.MYTHICAL_FRED_OSS_CLIENT_ID }}
           private-key: ${{ secrets.MYTHICAL_FRED_OSS_PEM }}
@@ -115,7 +115,7 @@ jobs:
             internal-skills
           permission-contents: read
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           token: ${{ steps.app-token-ro.outputs.token }}
           # a pull_request run checks out the merge ref by default; a manual run must ask for it
