@@ -844,6 +844,14 @@ pub enum ControllerError {
         error: String,
     },
 
+    /// An output endpoint reported `error`, and the pipeline is configured to
+    /// fail on an error from that endpoint (see `fail_on_output_error` and
+    /// `fail_pipeline_on_error`).  The pipeline cannot continue.
+    OutputEndpointFailure {
+        endpoint_name: String,
+        error: String,
+    },
+
     /// Error evaluating the DBSP circuit, from the engine that runs it.
     DbspError {
         error: Box<dyn EngineError>,
@@ -1102,6 +1110,7 @@ impl DetailedError for ControllerError {
             Self::InputTransportError { .. } => Cow::from("InputTransportError"),
             Self::OutputTransportError { .. } => Cow::from("OutputTransportError"),
             Self::CommandError { .. } => Cow::from("CommandError"),
+            Self::OutputEndpointFailure { .. } => Cow::from("OutputEndpointFailure"),
             Self::PrometheusError { .. } => Cow::from("PrometheusError"),
             Self::DbspError { error } => error.error_code(),
             Self::DbspPanic => Cow::from("DbspPanic"),
@@ -1255,6 +1264,15 @@ impl Display for ControllerError {
                 write!(
                     f,
                     "parse error on input endpoint '{endpoint_name}': {error}"
+                )
+            }
+            Self::OutputEndpointFailure {
+                endpoint_name,
+                error,
+            } => {
+                write!(
+                    f,
+                    "the pipeline failed because output endpoint '{endpoint_name}' reported an error, and the pipeline is configured to fail on errors from this endpoint ('fail_on_output_error' or 'fail_pipeline_on_error'): {error}"
                 )
             }
             Self::EncodeError {
@@ -1687,6 +1705,13 @@ impl ControllerError {
         }
     }
 
+    pub fn output_endpoint_failure(endpoint_name: &str, error: &ControllerError) -> Self {
+        Self::OutputEndpointFailure {
+            endpoint_name: endpoint_name.to_owned(),
+            error: error.to_string(),
+        }
+    }
+
     pub fn command_error(endpoint_name: &str, error: &str) -> Self {
         Self::CommandError {
             endpoint_name: endpoint_name.to_owned(),
@@ -1778,6 +1803,7 @@ impl ControllerError {
             | Self::EncodeError { .. }
             | Self::InputTransportError { .. }
             | Self::OutputTransportError { .. }
+            | Self::OutputEndpointFailure { .. }
             | Self::CommandError { .. }
             | Self::PrometheusError { .. }
             | Self::DbspPanic

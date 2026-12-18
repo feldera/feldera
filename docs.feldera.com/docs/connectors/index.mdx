@@ -110,6 +110,11 @@ The following attributes are common to all connectors:
   of the specified labels have finished ingesting data.  This property is used in conjunction with the `labels` property
   to implement [automatic connector orchestration](/connectors/orchestration#automatic-connector-orchestration).
 
+* `fail_pipeline_on_error` - For an output connector only.  If set to true,
+  an error from this connector fails the pipeline.  If set to false, it does
+  not.  If it is not set, the pipeline's `fail_on_output_error` setting
+  applies.  See [Fail the pipeline on an output error](#fail-the-pipeline-on-an-output-error).
+
 * <a name="max_queued_records">`max_queued_records`</a> and <a
   name="max_queued_bytes">`max_queued_size`</a> - The approximate
   maximum number of records, or amount of data such as `"100Mi"`, to
@@ -435,7 +440,8 @@ status shows each of them, and so do the pipeline statistics.
 The pipeline continues to run after a connector reports a fatal error.  The
 other connectors continue to work, but the connector with the fatal error does
 nothing more until the pipeline restarts.  To recover, correct the cause of
-the error and then restart the pipeline.
+the error and then restart the pipeline.  To stop the pipeline instead, see
+[Fail the pipeline on an output error](#fail-the-pipeline-on-an-output-error).
 
 The health describes only a running connector.  An error, fatal or not,
 does not change the health, so a connector that stopped or lost data can
@@ -444,6 +450,30 @@ still show healthy.  Check `fatal_error` first.
 A connector that is unhealthy for a long time can slow the pipeline down,
 because input or output waits for it.  The `description` of the health status
 tells why the connector is unhealthy.
+
+### Fail the pipeline on an output error
+
+An error from an output connector, fatal or not, means that its destination
+no longer matches its view.  To stop the pipeline instead of continuing
+without that output, use these settings:
+
+| Setting | Where | Effect |
+|---|---|---|
+| `fail_on_output_error: true` | [Runtime configuration](/pipelines/configuration#runtime-configuration) | An error from any output connector fails the pipeline. |
+| `fail_pipeline_on_error` | Output connector | Overrides `fail_on_output_error` for this connector, with `true` or `false`. |
+
+By default, an error does not stop the pipeline.  Errors from input
+connectors never fail the pipeline.  A change to either setting takes
+effect at the next start, and it does not count as a change to the
+connector when the pipeline resumes from a checkpoint.
+
+The pipeline goes to the failed state with the connector's error as the
+reason.  With [fault tolerance](/pipelines/fault-tolerance), the pipeline
+saves no checkpoint after the error, because the checkpoint could cover
+the output that the connector lost.  After a restart, the pipeline
+continues from the last checkpoint before the error and writes the lost
+output again.  Correct the cause of the error first: if the connector
+reports an error again, the pipeline fails again.
 
 ## Additional resources
 

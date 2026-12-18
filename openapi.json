@@ -917,6 +917,7 @@
                       "io_workers": null,
                       "env": {},
                       "dev_tweaks": {},
+                      "fail_on_output_error": false,
                       "logging": null,
                       "pipeline_template_configmap": null
                     },
@@ -1005,6 +1006,7 @@
                       "io_workers": null,
                       "env": {},
                       "dev_tweaks": {},
+                      "fail_on_output_error": false,
                       "logging": null,
                       "pipeline_template_configmap": null
                     },
@@ -1119,6 +1121,7 @@
                   "io_workers": null,
                   "env": {},
                   "dev_tweaks": {},
+                  "fail_on_output_error": false,
                   "logging": null,
                   "pipeline_template_configmap": null
                 },
@@ -1186,6 +1189,7 @@
                     "io_workers": null,
                     "env": {},
                     "dev_tweaks": {},
+                    "fail_on_output_error": false,
                     "logging": null,
                     "pipeline_template_configmap": null
                   },
@@ -1365,6 +1369,7 @@
                     "io_workers": null,
                     "env": {},
                     "dev_tweaks": {},
+                    "fail_on_output_error": false,
                     "logging": null,
                     "pipeline_template_configmap": null
                   },
@@ -1506,6 +1511,7 @@
                   "io_workers": null,
                   "env": {},
                   "dev_tweaks": {},
+                  "fail_on_output_error": false,
                   "logging": null,
                   "pipeline_template_configmap": null
                 },
@@ -1573,6 +1579,7 @@
                     "io_workers": null,
                     "env": {},
                     "dev_tweaks": {},
+                    "fail_on_output_error": false,
                     "logging": null,
                     "pipeline_template_configmap": null
                   },
@@ -1667,6 +1674,7 @@
                     "io_workers": null,
                     "env": {},
                     "dev_tweaks": {},
+                    "fail_on_output_error": false,
                     "logging": null,
                     "pipeline_template_configmap": null
                   },
@@ -1942,6 +1950,7 @@
                     "io_workers": null,
                     "env": {},
                     "dev_tweaks": {},
+                    "fail_on_output_error": false,
                     "logging": null,
                     "pipeline_template_configmap": null
                   },
@@ -7662,6 +7671,7 @@
                     "io_workers": null,
                     "env": {},
                     "dev_tweaks": {},
+                    "fail_on_output_error": false,
                     "logging": null,
                     "pipeline_template_configmap": null
                   },
@@ -10211,6 +10221,11 @@
               "distributed": {
                 "type": "boolean",
                 "description": "Divide the work of this connector among the hosts of a multihost\npipeline.\n\nFor an input connector: when `false` (the default), the connector runs\non one host, which reads all of its input. When `true`, the connector\nruns on every host, and each host reads a different part of the input.\nOnly the Kafka, Delta Lake, and Iceberg input transports support this\nsetting.\n\nFor an output connector: when `false` (the default), the connector\nruns on one host, which writes all of its output.  When `true`, the\nconnector runs on every host, and each host writes the part of the\noutput on its own workers.  Only the null output transport, the\nDelta Lake output transport with `mode: append` and\n`update_mode: cdc`, and the Kafka output transport with `index` and no\n`postprocessor`, support this setting.  On other output connectors,\nit has no effect.  A distributed Delta Lake output commits each\ntransaction once, through its part on one host, and it does not support\noutput buffering.\n\nIn a single-host pipeline, this setting has no effect.\n\nVersions of Feldera that predate this option ignore it."
+              },
+              "fail_pipeline_on_error": {
+                "type": "boolean",
+                "description": "Fail the pipeline when this connector reports an error.  Valid for\noutput connectors only.\n\nWhen set, this overrides the pipeline's `fail_on_output_error` setting\nfor this connector.  When it is not set, the pipeline's setting\napplies.",
+                "nullable": true
               },
               "format": {
                 "allOf": [
@@ -14132,6 +14147,11 @@
                   "type": "string"
                 }
               },
+              "fail_on_output_error": {
+                "type": "boolean",
+                "description": "Fail the pipeline when an output connector reports an error.\n\nAn output connector that reports an error, fatal or not, has lost\noutput, so its destination no longer matches its view.  When this is\n`true`, such an error stops the pipeline in the failed state, with the\nconnector's error as the reason.  When it is `false`, the pipeline\ncontinues to run.\n\nWith fault tolerance, the pipeline does not save a checkpoint after the\nerror, so that a restart writes the lost output again.  Correct the\ncause of the error before the restart: if the connector reports an\nerror again, the pipeline fails again.\n\nThe `fail_pipeline_on_error` setting of an output connector overrides\nthis setting for that connector.  Input connectors ignore it.\n\nThe default is `false`.",
+                "default": false
+              },
               "fault_tolerance": {
                 "allOf": [
                   {
@@ -16342,6 +16362,11 @@
             "additionalProperties": {
               "type": "string"
             }
+          },
+          "fail_on_output_error": {
+            "type": "boolean",
+            "description": "Fail the pipeline when an output connector reports an error.\n\nAn output connector that reports an error, fatal or not, has lost\noutput, so its destination no longer matches its view.  When this is\n`true`, such an error stops the pipeline in the failed state, with the\nconnector's error as the reason.  When it is `false`, the pipeline\ncontinues to run.\n\nWith fault tolerance, the pipeline does not save a checkpoint after the\nerror, so that a restart writes the lost output again.  Correct the\ncause of the error before the restart: if the connector reports an\nerror again, the pipeline fails again.\n\nThe `fail_pipeline_on_error` setting of an output connector overrides\nthis setting for that connector.  Input connectors ignore it.\n\nThe default is `false`.",
+            "default": false
           },
           "fault_tolerance": {
             "allOf": [

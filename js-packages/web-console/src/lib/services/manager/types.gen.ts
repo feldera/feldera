@@ -907,6 +907,15 @@ export type ConnectorConfig = OutputBufferConfig & {
    * Versions of Feldera that predate this option ignore it.
    */
   distributed?: boolean
+  /**
+   * Fail the pipeline when this connector reports an error.  Valid for
+   * output connectors only.
+   *
+   * When set, this overrides the pipeline's `fail_on_output_error` setting
+   * for this connector.  When it is not set, the pipeline's setting
+   * applies.
+   */
+  fail_pipeline_on_error?: boolean | null
   format?: FormatConfig | null
   /**
    * Name of the index that the connector is attached to.
@@ -4711,6 +4720,26 @@ export type PipelineConfig = {
   env?: {
     [key: string]: string
   }
+  /**
+   * Fail the pipeline when an output connector reports an error.
+   *
+   * An output connector that reports an error, fatal or not, has lost
+   * output, so its destination no longer matches its view.  When this is
+   * `true`, such an error stops the pipeline in the failed state, with the
+   * connector's error as the reason.  When it is `false`, the pipeline
+   * continues to run.
+   *
+   * With fault tolerance, the pipeline does not save a checkpoint after the
+   * error, so that a restart writes the lost output again.  Correct the
+   * cause of the error before the restart: if the connector reports an
+   * error again, the pipeline fails again.
+   *
+   * The `fail_pipeline_on_error` setting of an output connector overrides
+   * this setting for that connector.  Input connectors ignore it.
+   *
+   * The default is `false`.
+   */
+  fail_on_output_error?: boolean
   fault_tolerance?: FtConfig
   /**
    * Number of DBSP hosts.
@@ -6290,6 +6319,26 @@ export type RuntimeConfig = {
   env?: {
     [key: string]: string
   }
+  /**
+   * Fail the pipeline when an output connector reports an error.
+   *
+   * An output connector that reports an error, fatal or not, has lost
+   * output, so its destination no longer matches its view.  When this is
+   * `true`, such an error stops the pipeline in the failed state, with the
+   * connector's error as the reason.  When it is `false`, the pipeline
+   * continues to run.
+   *
+   * With fault tolerance, the pipeline does not save a checkpoint after the
+   * error, so that a restart writes the lost output again.  Correct the
+   * cause of the error before the restart: if the connector reports an
+   * error again, the pipeline fails again.
+   *
+   * The `fail_pipeline_on_error` setting of an output connector overrides
+   * this setting for that connector.  Input connectors ignore it.
+   *
+   * The default is `false`.
+   */
+  fail_on_output_error?: boolean
   fault_tolerance?: FtConfig
   /**
    * Number of DBSP hosts.

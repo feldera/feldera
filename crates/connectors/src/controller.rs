@@ -4647,6 +4647,14 @@ impl CircuitThread {
     /// restart would read their input again.  The transaction stays open, as
     /// at any stop that comes before a commit.
     ///
+    /// The commit also cannot start after an output endpoint error that fails
+    /// the pipeline (see `ControllerStatus::output_failure`): the committed
+    /// state is the pipeline's checkpoint, and it could cover the output that
+    /// the endpoint lost.  This does not protect a transaction that committed
+    /// before the error, because the endpoints send a transaction's output
+    /// after it commits.  A driver that must not lose that output has to
+    /// keep the commit until the output is sent.
+    ///
     /// # Arguments
     ///
     /// * `total_consumed` - The input that this step fed, which is the last
@@ -4662,6 +4670,9 @@ impl CircuitThread {
     ) -> Option<Option<TransactionCommitMetadata>> {
         if !self.circuit.takes_commit_state() {
             return Some(None);
+        }
+        if self.controller.status.output_failure().is_some() {
+            return None;
         }
         let commit = self.get_commit_metadata(total_consumed)?;
         self.committing_state = Some(commit.state.clone());
@@ -5284,8 +5295,13 @@ impl CircuitThread {
             return;
         }
 
+        // A commit that came before the error is no checkpoint either: it
+        // could cover the output that the endpoint lost.
         let result = match self.controller.can_checkpoint_at_commit() {
             Err(error) => Err(Arc::new(ControllerError::from(error))),
+            Ok(()) if let Some(error) = self.controller.status.output_failure() => {
+                Err(Arc::new(error))
+            }
             Ok(()) => match &self.committed_state {
                 Some(state) => Ok(Checkpoint::clone(state)),
                 None => {
@@ -7506,6 +7522,7 @@ impl ControllerInit {
                 io_workers: config.global.io_workers,
                 env: config.global.env.clone(),
                 dev_tweaks: config.global.dev_tweaks.clone(),
+                fail_on_output_error: config.global.fail_on_output_error,
                 logging: config.global.logging,
                 pipeline_template_configmap: config.global.pipeline_template_configmap.clone(),
             },
@@ -7516,7 +7533,10 @@ impl ControllerInit {
                 &pipeline_diff,
             ),
             outputs: if !modified {
-                checkpoint_config.outputs
+                Self::checkpoint_outputs_with_replay_safe_config(
+                    checkpoint_config.outputs,
+                    &config.outputs,
+                )
             } else {
                 config.outputs
             },
@@ -7597,6 +7617,23 @@ impl ControllerInit {
             // inputs after a program-diff bootstrap.
             config_inputs
         }
+    }
+
+    /// The checkpointed output connectors, with the settings from
+    /// `new_outputs` that take effect on resume (see
+    /// `ConnectorConfig::apply_output_checkpoint_replay_config_from`).
+    fn checkpoint_outputs_with_replay_safe_config(
+        mut checkpoint_outputs: BTreeMap<Cow<'static, str>, OutputEndpointConfig>,
+        new_outputs: &BTreeMap<Cow<'static, str>, OutputEndpointConfig>,
+    ) -> BTreeMap<Cow<'static, str>, OutputEndpointConfig> {
+        for (connector_name, checkpoint_output) in checkpoint_outputs.iter_mut() {
+            if let Some(new_output) = new_outputs.get(connector_name) {
+                checkpoint_output
+                    .connector_config
+                    .apply_output_checkpoint_replay_config_from(&new_output.connector_config);
+            }
+        }
+        checkpoint_outputs
     }
 
     fn checkpoint_inputs_with_replay_safe_config(
@@ -11782,10 +11819,40 @@ impl ControllerInner {
     ) {
         self.status.encode_error(endpoint_id, tag, &error);
         let tag = tag.map(|tag| format!("{endpoint_name}-{tag}"));
-        self.error(
-            Arc::new(ControllerError::encode_error(endpoint_name, error)),
+        self.output_error(
+            endpoint_id,
+            endpoint_name,
+            ControllerError::encode_error(endpoint_name, error),
             tag,
         );
+    }
+
+    /// Reports `error` from output endpoint `endpoint_id`.  If an error from
+    /// this endpoint fails the pipeline, blocks checkpoints (see
+    /// `ControllerStatus::output_failure`), and then reports an error that
+    /// fails the pipeline.
+    ///
+    /// An error during a stop still blocks checkpoints, but it does not fail
+    /// the pipeline: some sinks report the output that they give up on the
+    /// way down, and a stop that the user asked for must not end as a failure.
+    fn output_error(
+        &self,
+        endpoint_id: EndpointId,
+        endpoint_name: &str,
+        error: ControllerError,
+        tag: Option<String>,
+    ) {
+        let error = if self.status.output_error_fails_pipeline(endpoint_id) {
+            self.status.set_output_failure(endpoint_name, &error);
+            if self.shutdown_token().is_cancelled() {
+                error
+            } else {
+                ControllerError::output_endpoint_failure(endpoint_name, &error)
+            }
+        } else {
+            error
+        };
+        self.error(Arc::new(error), tag);
     }
 
     /// Process an output transport error.
@@ -11802,12 +11869,10 @@ impl ControllerInner {
         self.status
             .output_transport_error(endpoint_id, fatal, tag, &error);
         let tag = tag.map(|tag| format!("{endpoint_name}-{tag}"));
-        self.error(
-            Arc::new(ControllerError::output_transport_error(
-                endpoint_name,
-                fatal,
-                error,
-            )),
+        self.output_error(
+            endpoint_id,
+            endpoint_name,
+            ControllerError::output_transport_error(endpoint_name, fatal, error),
             tag,
         );
     }
@@ -13288,6 +13353,18 @@ impl CheckpointThread {
             self.checkpoint.processed_records,
             &self.shutdown,
         )?;
+
+        // An output endpoint whose error fails the pipeline may have lost
+        // output that this checkpoint covers.  The endpoint reported the error
+        // before its progress reached the checkpoint, so the wait above sees
+        // it.  Do not save the checkpoint: a restart from the previous one
+        // writes the lost output again.
+        if let Some(error) = self.status.output_failure() {
+            info!(
+                "Checkpoint cancelled: an output endpoint reported an error that fails the pipeline, so the checkpoint could cover output that the endpoint lost. The checkpoint is not published; the last published checkpoint, if there is one, stays the one that a restart uses."
+            );
+            return Err(error);
+        }
 
         // Every endpoint has now transmitted the output this checkpoint covers
         // and recorded what that came to. Those readings are the endpoint

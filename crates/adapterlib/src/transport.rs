@@ -1971,6 +1971,12 @@ pub enum OutputBatchType {
 /// an error, or reports one through [`OutputEndpointCallbacks::error`].  The
 /// controller reports the error, and does not send the batch again.
 ///
+/// The endpoint must report the error before the batch counts as sent, that
+/// is, before `batch_end` or `steps_processed` returns.  With
+/// `fail_on_output_error` or `fail_pipeline_on_error`, the error blocks every
+/// later checkpoint.  A checkpoint waits for the batch to count as sent, so an
+/// error that came later would miss a checkpoint that covers the lost output.
+///
 /// # Every wait must end when the pipeline goes down
 ///
 /// Every method here runs on the controller's output thread for the endpoint.
