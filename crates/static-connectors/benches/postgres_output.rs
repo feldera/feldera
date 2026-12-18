@@ -72,6 +72,8 @@ fn make_config(threads: usize) -> PostgresWriterConfig {
         max_buffer_size: ConfigSize::from_mib(1),
         on_conflict_do_nothing: false,
         max_retries: None,
+        lock_timeout: None,
+        idle_in_transaction_timeout: None,
         threads,
     }
 }

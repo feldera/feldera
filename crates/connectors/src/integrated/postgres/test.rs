@@ -1855,6 +1855,9 @@ enum PoolerFault {
     /// statement timeout of the server cancels each statement that writes to
     /// the table and each statement to prepare. The session stays open.
     LockedTable,
+    /// The server rejects each `SET LOCAL` that the connector sends after
+    /// `BEGIN`, with this SQLSTATE and message. The session stays open.
+    RejectSettings(&'static str, &'static str),
     /// As `ServerDown`, from a pooler that sends its errors with severity
     /// ERROR, as PgBouncer did before 1.16. The fault clears itself after
     /// this number of failed statements to prepare.
@@ -1903,6 +1906,8 @@ struct PoolerCounts {
     statements: AtomicUsize,
     /// The time of each statement that a read-only server rejected.
     rejected_writes: Mutex<Vec<Instant>>,
+    /// `SET LOCAL` statements that the server rejected.
+    rejected_settings: AtomicUsize,
     /// Statements that wrote to a locked table.
     cancelled_writes: AtomicUsize,
     /// Statements to prepare that waited for a locked table.
@@ -2159,14 +2164,21 @@ impl FaultyPooler {
                 return Ok(());
             }
 
-            if let Some((sqlstate, message)) = Self::reject(header[0], fault, counts, &mut session)
+            let sets_local = header[0] == b'Q' && body.starts_with(b"SET LOCAL");
+            if let Some((sqlstate, message)) =
+                Self::reject(header[0], sets_local, fault, counts, &mut session)
             {
                 // The server does not get the statement. Skip the rest of the
-                // request, which ends with a Sync message, and answer it as
-                // the server does: an error, then ReadyForQuery. A statement
-                // that runs (Bind) is in a transaction, which has now failed.
-                let transaction_status = if header[0] == b'B' { b'E' } else { b'I' };
-                while header[0] != b'S' {
+                // request, and answer it as the server does: an error, then
+                // ReadyForQuery. A simple query is one message, and an extended
+                // query ends with a Sync message. A statement that runs (Bind)
+                // and a `SET LOCAL` are in a transaction, which has now failed.
+                let transaction_status = if header[0] == b'B' || sets_local {
+                    b'E'
+                } else {
+                    b'I'
+                };
+                while !matches!(header[0], b'Q' | b'S') {
                     client.read_exact(&mut header)?;
                     let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
                     client.read_exact(&mut vec![0u8; length - 4])?;
@@ -2273,6 +2285,7 @@ impl FaultyPooler {
     /// does not run the statement, and the session stays open.
     fn reject(
         message_type: u8,
+        sets_local: bool,
         fault: &Mutex<PoolerFault>,
         counts: &PoolerCounts,
         session: &mut PoolerSession,
@@ -2292,6 +2305,10 @@ impl FaultyPooler {
             (PoolerFault::LockedTable, b'P') => {
                 counts.cancelled_prepares.fetch_add(1, Ordering::Relaxed);
                 return Some(CANCELLED);
+            }
+            (PoolerFault::RejectSettings(sqlstate, message), _) if sets_local => {
+                counts.rejected_settings.fetch_add(1, Ordering::Relaxed);
+                return Some((*sqlstate, *message));
             }
             (PoolerFault::MissingTable, b'P') => {
                 *fault = PoolerFault::None;
@@ -3116,6 +3133,92 @@ pub fn zero_max_retries_drops_the_batch_at_the_first_failure(engine: &dyn Pipeli
         "{batch_error}"
     );
     assert_eq!(pg_row_count(&test.url, &test.table.name), 0);
+}
+
+/// Rejects each `SET LOCAL` with `sqlstate` and `message`, and checks that the
+/// connector drops the batch after `max_retries` + 1 attempts. Returns the
+/// error that reports the batch.
+fn settings_rejected(
+    engine: &dyn PipelineTestEngine,
+    name: &str,
+    max_retries: u32,
+    sqlstate: &'static str,
+    message: &'static str,
+) -> String {
+    let test = PoolerTest::with_max_retries(engine, name, 100, max_retries);
+
+    test.pooler
+        .set_fault(PoolerFault::RejectSettings(sqlstate, message));
+    test.controller.start();
+
+    let dropped = wait(|| test.batch_processed(), 20_000);
+    let fatal_error = test.fatal_error();
+    let batch_error = test.last_error("pg_batch_end");
+    let _ = test.controller.stop();
+    dropped.expect("timeout: the connector did not give up on the batch");
+
+    assert_eq!(
+        test.pooler.counts.rejected_settings.load(Ordering::Relaxed),
+        max_retries as usize + 1,
+        "each rejected `SET LOCAL` must use one attempt"
+    );
+    // The connector writes the next batch, so the error is not fatal.
+    assert_eq!(fatal_error, None);
+    assert_eq!(pg_row_count(&test.url, &test.table.name), 0);
+    batch_error.expect("the connector must report the batch that it dropped")
+}
+
+/// A `SET LOCAL` that fails after `BEGIN` worked uses an attempt. With
+/// `max_retries` set to 0, it is the only one.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn failed_settings_use_the_only_attempt(engine: &dyn PipelineTestEngine) {
+    let error = settings_rejected(
+        engine,
+        "test_pg_pooler_settings_once",
+        0,
+        "57014",
+        "canceling statement due to statement timeout",
+    );
+    assert!(
+        error.contains("after 1 attempt,") && error.contains("E57014"),
+        "{error}"
+    );
+    // The failure can go away, so the user does not have to change a field.
+    assert!(!error.contains("\"0s\""), "{error}");
+}
+
+/// A `SET LOCAL` that fails when the worker writes the batch again also uses
+/// an attempt.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn failed_settings_use_the_attempts(engine: &dyn PipelineTestEngine) {
+    let error = settings_rejected(
+        engine,
+        "test_pg_pooler_settings_retry",
+        2,
+        "57014",
+        "canceling statement due to statement timeout",
+    );
+    assert!(
+        error.contains("after 3 attempts") && error.contains("E57014"),
+        "{error}"
+    );
+}
+
+/// A server that does not know a setting rejects it each time. The error tells
+/// the user which field turns the setting off.
+#[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+pub fn unknown_setting_error_names_the_field(engine: &dyn PipelineTestEngine) {
+    let error = settings_rejected(
+        engine,
+        "test_pg_pooler_settings_unknown",
+        0,
+        "42704",
+        "unrecognized configuration parameter \"idle_in_transaction_session_timeout\"",
+    );
+    assert!(
+        error.contains("E42704") && error.contains("set `idle_in_transaction_timeout` to \"0s\""),
+        "{error}"
+    );
 }
 
 /// After a new session did not prepare the statements, for a cause that

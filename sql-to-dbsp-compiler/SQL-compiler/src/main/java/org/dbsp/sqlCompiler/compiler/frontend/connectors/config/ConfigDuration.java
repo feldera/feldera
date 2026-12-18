@@ -198,6 +198,19 @@ public final class ConfigDuration {
     }
 
     /**
+     * Checks a duration setting that has no deprecated spelling, reporting a malformed value.
+     *
+     * @param reporter Reporter used to emit the error.
+     * @param path     Relative JSON Pointer suffix of the setting.
+     * @param value    Value of the setting, or {@code null} if absent.
+     * @return {@code true} if there is nothing to report.
+     */
+    public static boolean check(ConfigReporter reporter, String path, @Nullable JsonNode value) {
+        // No deprecated value exists, so its path is never reported.
+        return check(reporter, path, value, path, null);
+    }
+
+    /**
      * Checks both spellings of a duration setting and returns the one in effect, its
      * value in nanoseconds.
      *
