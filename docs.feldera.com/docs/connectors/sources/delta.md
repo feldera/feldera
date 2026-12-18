@@ -310,8 +310,8 @@ It uses the directory-based access mode of the protocol:
 2. The server returns temporary credentials for that location.
 3. The connector reads the Delta table directly from the object store. It asks
    for new credentials before the current credentials expire. If the server
-   does not state when the credentials expire, the connector asks for new
-   credentials every 14 minutes.
+   does not state when the credentials expire, the connector assumes that they
+   are valid for 15 minutes.
 
 Because the connector reads the table directly, all read modes and all other
 connector options work as they do for a table that you open by its storage URI.
@@ -322,6 +322,7 @@ connector options work as they do for a table that you open by its storage URI.
 |-------------|-------------|
 | Access mode | The server must offer directory-based access (`dir`) for the table. The connector does not read tables through pre-signed URLs. |
 | Storage     | The table must be in Amazon S3, Azure Blob Storage, or Google Cloud Storage. The server selects the storage and supplies the credentials for it. |
+| Table files | All files of the table must be in the directory of the table. The connector does not read a table for which the server reports auxiliary locations. |
 | Network     | The pipeline must be able to connect to the server, to the object store, and to the token endpoint if you configure one. |
 
 ### Configuration
@@ -378,6 +379,10 @@ A sharing profile file contains both values:
 | `endpoint`    | `delta_sharing_endpoint`     |
 | `bearerToken` | `delta_sharing_bearer_token` |
 
+The example reads the token from a
+[secret reference](/connectors/secret-references), which you can use for the
+value of each connector property.
+
 ```json
 {
   "uri": "delta-sharing://sales_share.default.orders",
@@ -397,7 +402,9 @@ have the audience that the server expects.
 
 The connector reads the file again before each request to the server. Thus,
 when the identity provider replaces the token in the file, the connector uses
-the new token.
+the new token. A [secret reference](/connectors/secret-references) cannot do
+this, because Feldera resolves a reference only when the pipeline starts or
+resumes.
 
 To use a Kubernetes service account token, mount a projected token with the
 necessary audience into the pipeline pods. See
@@ -461,7 +468,8 @@ rules. For example, the provider must share the table `WITH HISTORY`.
 | Symptom | Cause | Action |
 |---------|-------|--------|
 | The connector reports that the server does not offer directory-based access to the table | The server offers only pre-signed URLs for this table | Ask the provider to enable directory-based access |
-| The connector reports a storage location that is not supported | The table is not in one of the three supported object stores | None. The connector cannot read this table |
+| The connector reports a storage location that is not supported | The table is not in one of the three supported object stores | The connector cannot read this table. [Let us know](https://github.com/feldera/feldera/issues) which object store you need |
+| The connector reports that the table has files outside its root directory | The server reports auxiliary locations for the table | The connector cannot read this table. [Let us know](https://github.com/feldera/feldera/issues) if you need this |
 | The connector asks you to set `aws_region` | The table is in Amazon S3, and the configuration does not give the region of the bucket | Set `aws_region` |
 | HTTP 401 or 403 from the server | The server does not accept the token | Compare the `iss`, `sub`, and `aud` claims in the error message with the trust settings of the server. The message never contains the token |
 | TLS error at the token endpoint | The endpoint does not accept the client certificate, or the key does not match the certificate | Check the certificate chain, the key, and the client ID |
