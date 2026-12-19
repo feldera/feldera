@@ -26,7 +26,7 @@ use crate::{
     samply::{SamplyProfile, SamplyState, SamplyStatus},
     transport::http::{
         HttpInputEndpoint, HttpInputTransport, HttpOutputEndpoint, HttpOutputTransport,
-        RequestMetadata,
+        IDEMPOTENCY_KEY_HEADER, IdempotencyKey, RequestMetadata,
     },
 };
 use crate::{ControllerStatus, dyn_event};
@@ -5347,6 +5347,13 @@ async fn input_endpoint(
         .transpose()
         .map_err(|error| PipelineError::InvalidParam { error })?;
 
+    let idempotency_key = req
+        .headers()
+        .get(IDEMPOTENCY_KEY_HEADER)
+        .map(|value| IdempotencyKey::parse(value.as_bytes()))
+        .transpose()
+        .map_err(|error| PipelineError::InvalidParam { error })?;
+
     // Generate deterministic endpoint name per (table_name, FormatConfig).
     let parser_endpoint_name = format!("{table_name}.api-ingress-{}", args.format);
     let format = parser_config_from_http_request(&parser_endpoint_name, &args.format, &req)?;
@@ -5378,7 +5385,7 @@ async fn input_endpoint(
 
     // Call endpoint to complete request.
     endpoint
-        .complete_request(payload, args.force, connector_metadata)
+        .complete_request(payload, args.force, connector_metadata, idempotency_key)
         .instrument(info_span!("http_input"))
         .await?;
 
@@ -8046,6 +8053,62 @@ pub mod test_http {
 
             let response = server.post("/egress/test_output1").send().await.unwrap();
             assert!(response.status().is_success(), "{}", response.status());
+        })
+    }
+
+    /// An `/ingress` request with the `Idempotency-Key` of an applied request
+    /// is not applied again, and one with other data is refused.
+    #[engine_test]
+    pub fn ingress_idempotency_key(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+
+            let server = start_test_server(
+                engine,
+                &json!({"name": "test", "inputs": {}, "outputs": {}}),
+                Uuid::new_v4(),
+            )
+            .await;
+            start_pipeline(&server).await;
+
+            let post = |key: &'static str, body: &'static str| {
+                let request = server
+                    .post("/ingress/test_input1?format=json&update_format=raw")
+                    .insert_header(("Idempotency-Key", key));
+                async move {
+                    let mut response = request.send_body(body).await.unwrap();
+                    let body = response.body().await.unwrap();
+                    (
+                        response.status(),
+                        String::from_utf8_lossy(&body).into_owned(),
+                    )
+                }
+            };
+            let rows = "{\"id\": 1, \"b\": true, \"i\": 1, \"s\": \"a\"}\n\
+                        {\"id\": 2, \"b\": true, \"i\": 2, \"s\": \"b\"}";
+
+            // The second request has the key in double quotes, which are not
+            // part of the key.
+            for key in ["k1", "\"k1\""] {
+                let (status, body) = post(key, rows).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let CompletionTokenResponse { token } = serde_json::from_str(&body).unwrap();
+                wait_for_completion(&server, &token).await;
+            }
+
+            let (status, body) =
+                post("k1", "{\"id\": 3, \"b\": true, \"i\": 3, \"s\": \"c\"}").await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(body.contains("IdempotencyKeyMismatch"), "{body}");
+
+            let (status, body) = post("", rows).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("Idempotency-Key"), "{body}");
+
+            assert_eq!(
+                adhoc_query_count(&server, "SELECT COUNT(*) AS c FROM test_output1").await,
+                2
+            );
         })
     }
 

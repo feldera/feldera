@@ -207,6 +207,23 @@ pub enum PipelineError {
     },
     /// A request for a `/coordination` route to a pipeline that has no coordinator.
     NoCoordinator,
+    /// An `/ingress` request has the idempotency key of an earlier request
+    /// with other data.
+    IdempotencyKeyMismatch {
+        key: String,
+    },
+    /// An `/ingress` request has the idempotency key of a request that is
+    /// still running.
+    IdempotencyKeyInProgress {
+        key: String,
+    },
+}
+
+impl PipelineError {
+    /// The seconds in the `Retry-After` header of an answer with
+    /// [PipelineError::IdempotencyKeyInProgress].  The pipeline cannot know
+    /// when the other request ends, so this is a hint.
+    pub const IDEMPOTENCY_KEY_RETRY_AFTER_SECS: u64 = 5;
 }
 
 impl From<ControllerError> for PipelineError {
@@ -320,7 +337,9 @@ impl Display for PipelineError {
                 write!(f, "Cannot execute {transition} transition starting from {status:?}")
             }
             Self::IncarnationUuidMismatch { requested, expected } => write!(f, "Incarnation UUID mismatch ({requested} in request, expected {expected})"),
-            Self::NoCoordinator => f.write_str("This pipeline has no coordinator, so it does not serve the /coordination routes. Only a host of a multihost pipeline serves them.")
+            Self::NoCoordinator => f.write_str("This pipeline has no coordinator, so it does not serve the /coordination routes. Only a host of a multihost pipeline serves them."),
+            Self::IdempotencyKeyMismatch { key } => write!(f, "An earlier request with idempotency key '{key}' had other data. Use a new key for new data."),
+            Self::IdempotencyKeyInProgress { key } => write!(f, "A request with idempotency key '{key}' is still running. Send the request again later."),
         }
     }
 }
@@ -345,6 +364,8 @@ impl DetailedError for PipelineError {
             Self::InvalidTransition(_, _) => Cow::from("InvalidTransition"),
             Self::IncarnationUuidMismatch { .. } => Cow::from("IncarnationUuidMismatch"),
             Self::NoCoordinator => Cow::from("NoCoordinator"),
+            Self::IdempotencyKeyMismatch { .. } => Cow::from("IdempotencyKeyMismatch"),
+            Self::IdempotencyKeyInProgress { .. } => Cow::from("IdempotencyKeyInProgress"),
         }
     }
 
@@ -366,6 +387,7 @@ impl DetailedError for PipelineError {
     /// | Parse errors of `/ingress` | Their number. Each one can quote its record |
     /// | Ad hoc query error | No query engine text: it can quote the query and values of rows |
     /// | Invalid parameter | No text: a parameter can be a value of the data, such as `/ingress` metadata |
+    /// | Idempotency key errors | No key: the client chooses it, and it can be a value of the data |
     /// | Other errors | The full text |
     fn log_message(&self) -> String {
         match self {
@@ -384,6 +406,14 @@ impl DetailedError for PipelineError {
             Self::InvalidParam { .. } => {
                 format!("Invalid parameter: {DATA_WITHHELD}. The response has the full text")
             }
+            Self::IdempotencyKeyMismatch { .. } => format!(
+                "An earlier request with the same idempotency key had other data: \
+                 {DATA_WITHHELD}. The response has the full text"
+            ),
+            Self::IdempotencyKeyInProgress { .. } => format!(
+                "A request with the same idempotency key is still running: \
+                 {DATA_WITHHELD}. The response has the full text"
+            ),
             Self::Initializing
             | Self::AwaitingApproval
             | Self::Terminating
@@ -422,11 +452,20 @@ impl ResponseError for PipelineError {
             Self::InvalidTransition(_, _) => StatusCode::BAD_REQUEST,
             Self::IncarnationUuidMismatch { .. } => StatusCode::BAD_REQUEST,
             Self::NoCoordinator => StatusCode::BAD_REQUEST,
+            Self::IdempotencyKeyMismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::IdempotencyKeyInProgress { .. } => StatusCode::CONFLICT,
         }
     }
 
     fn error_response(&self) -> HttpResponse<BoxBody> {
-        HttpResponseBuilder::new(self.status_code()).json(ErrorResponse::from_error(self))
+        let mut response = HttpResponseBuilder::new(self.status_code());
+        if let Self::IdempotencyKeyInProgress { .. } = self {
+            response.insert_header((
+                actix_web::http::header::RETRY_AFTER,
+                Self::IDEMPOTENCY_KEY_RETRY_AFTER_SECS,
+            ));
+        }
+        response.json(ErrorResponse::from_error(self))
     }
 }
 
@@ -444,7 +483,19 @@ impl PipelineError {
 
 #[cfg(test)]
 mod tests {
-    use super::ErrorResponse;
+    use super::{ErrorResponse, PipelineError};
+    use actix_web::ResponseError;
+    use actix_web::http::{StatusCode, header::RETRY_AFTER};
+
+    /// A request whose idempotency key is in progress gets 409 with
+    /// `Retry-After`, which the Python SDK obeys.
+    #[test]
+    fn idempotency_key_in_progress_has_retry_after() {
+        let response = PipelineError::IdempotencyKeyInProgress { key: "k".into() }.error_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "5");
+    }
+
     use feldera_types::error::DetailedError;
     use feldera_types::secret_redaction::secret_redactor;
     use serde::Serialize;
@@ -787,6 +838,14 @@ mod log_message_tests {
                     df: None,
                 },
                 "Error during query processing",
+            ),
+            (
+                PipelineError::IdempotencyKeyMismatch { key: RECORD.into() },
+                "other data",
+            ),
+            (
+                PipelineError::IdempotencyKeyInProgress { key: RECORD.into() },
+                "still running",
             ),
         ]
     }

@@ -71,6 +71,12 @@ _NOT_APPLIED_ERROR_CODES = frozenset(
 )
 
 
+# Pipeline error codes sent with a 409 when another request with the same
+# `Idempotency-Key` is still running. The pipeline did not apply this request,
+# and a retry with the same key is safe.
+_IN_PROGRESS_ERROR_CODES = frozenset({"IdempotencyKeyInProgress"})
+
+
 def _is_not_applied_503(exc: FelderaAPIError) -> bool:
     """True if a 503 shows that the manager did not apply the request.
 
@@ -202,6 +208,8 @@ class HttpRequests:
         if isinstance(exc, requests.exceptions.ConnectionError):
             return idempotent
         if isinstance(exc, FelderaAPIError):
+            if exc.status_code == 409 and exc.error_code in _IN_PROGRESS_ERROR_CODES:
+                return True
             return (
                 exc.status_code in self.config.retry_config.retryable_status_codes
                 and (
@@ -346,6 +354,7 @@ class HttpRequests:
         stream: bool = False,
         serialize: bool = True,
         idempotent: Optional[bool] = None,
+        headers: Optional[Mapping[str, str]] = None,
     ) -> Any:
         """
         :param http_method: The HTTP method to use. Takes the equivalent `requests.*` module. (Example: `requests.get`)
@@ -359,6 +368,7 @@ class HttpRequests:
             (only GET is assumed idempotent). Callers whose endpoint is
             idempotent by API contract, such as a desired-state setter,
             pass True so a dropped connection retries.
+        :param headers: Additional HTTP headers to send with every attempt.
 
         Send an HTTP request, retrying transient failures per the client's
         `RetryConfig`.
@@ -402,8 +412,10 @@ class HttpRequests:
         else:
             data = json_serialize(body)
 
+        extra_headers = dict(headers or {})
         headers = self._headers_with_auth()
         headers["Content-Type"] = content_type
+        headers.update(extra_headers)
 
         logging.debug(
             "sending %s request to: %s with headers: %s, and params: %s",
@@ -459,6 +471,7 @@ class HttpRequests:
             if err.status_code == 401 and callable(self.config.api_key):
                 headers = self._reauthenticated_headers(headers, request_path)
                 headers["Content-Type"] = content_type
+                headers.update(extra_headers)
                 return self._do_single_request(
                     http_method, request_path, data, params, stream, headers
                 )
@@ -490,6 +503,7 @@ class HttpRequests:
         stream: bool = False,
         serialize: bool = True,
         idempotent: Optional[bool] = None,
+        headers: Optional[Mapping[str, str]] = None,
     ) -> Any:
         return self.send_request(
             requests.post,
@@ -500,6 +514,7 @@ class HttpRequests:
             stream=stream,
             serialize=serialize,
             idempotent=idempotent,
+            headers=headers,
         )
 
     def patch(

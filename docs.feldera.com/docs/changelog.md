@@ -16,6 +16,15 @@ Source edition can be found on github.
   before v0.393.0 reads the whole snapshot again, and the rows read before the
   checkpoint appear twice.
 
+- HTTP input: an `/ingress` request can now have an `Idempotency-Key`
+  header.  The pipeline applies the data of a key at most once, so a client
+  can send a request again after a timeout, a lost connection, or a `503`
+  from the API server without inserting the rows twice
+  ([#8233](https://github.com/feldera/feldera/issues/8233)).  The Python
+  SDK's `push_to_pipeline` and `input_json` take an `idempotency_key`
+  argument, and retry such a request like an idempotent one.  See [Sending a
+  request again](/connectors/sources/http#sending-a-request-again).
+
 ## v0.399.0
 
 - Delta Lake input connector: the connector can now read a table from a

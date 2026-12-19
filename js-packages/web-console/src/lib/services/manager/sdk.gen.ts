@@ -1386,6 +1386,13 @@ export const getPipelineHeapProfile = <ThrowOnError extends boolean = true>(
  * On success, returns a completion token that can be passed to the
  * '/completion_status' endpoint to check whether the pipeline has fully
  * processed the data.
+ *
+ * A request that fails with a timeout or a lost connection can have been
+ * applied.  To send such a request again safely, give each request an
+ * `Idempotency-Key` header.  The pipeline applies the data of a key at most
+ * once for each table and format, and answers a second request with the same
+ * key with the outcome of the first.  It applies all of the data of a request
+ * with a key, or none of it.
  */
 export const httpInput = <ThrowOnError extends boolean = true>(
   options: Options<HttpInputData, ThrowOnError>

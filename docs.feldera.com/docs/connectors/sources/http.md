@@ -162,6 +162,56 @@ A request without the parameter inserts records for which
 `NULL` default.  A `connector_metadata` value that is not a JSON object is
 rejected with status 400 before the record is ingested.
 
+## Sending a request again
+
+A request can fail with no clear outcome: a timeout, a lost connection, or a
+`503` answer from the API server after the pipeline did not answer in time.
+The pipeline can still have applied the data of such a request.  A client
+that sends the request again can then insert the rows twice.
+
+To send a request again safely, give it an `Idempotency-Key` header with a
+key that is unique for its data, for example a UUID.  The key is 1 to 255
+visible ASCII characters, with or without double quotes.  The pipeline
+applies the data of a key at most once for each table and format:
+
+| Earlier request with the same key | Answer |
+|---|---|
+| None, or one that failed | The pipeline applies the data. |
+| One that is still running | `409`, error code `IdempotencyKeyInProgress`, with `Retry-After: 5`.  The pipeline does not apply the data.  Send the request again later. |
+| One that the pipeline applied | `200` with a new completion token, or the same parse errors as the earlier request.  The pipeline does not apply the data again. |
+| One with other data or other connector metadata | `422`, error code `IdempotencyKeyMismatch`. |
+
+The pipeline applies all of the data of a request with a key, or none of
+it.  To do this, it reads the whole body before it applies any of the data.
+This has three costs: the pipeline keeps the data of the request in memory,
+it does not apply data while the body arrives, and it applies all of the data
+in one step, whatever the value of `max_batch_size`.  A request without a key
+does not have these costs.
+
+```bash
+curl -i -X 'POST' \
+  'http://127.0.0.1:8080/v0/pipelines/supply-chain-pipeline/ingress/product?format=json' \
+  -H 'Idempotency-Key: 6f1c2a1e-9d0b-4c55-8a3e-0c4b8f2d7e11' \
+  -d '{"insert": {"pid": 0, "name": "hammer", "price": 5}}'
+```
+
+These status codes follow the IETF draft [The Idempotency-Key HTTP Header
+Field](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/).
+
+The Python API sends the header when you give it a key.  It then sends the
+request again after a timeout, a lost connection, or a `409` for a key in
+progress:
+
+```python
+import uuid
+
+pipeline.input_json("product", rows, idempotency_key=str(uuid.uuid4()))
+```
+
+The pipeline keeps the outcome of a key for 24 hours, and the outcomes of at
+most 100,000 keys for each table and format.  It keeps them in memory, so it
+forgets them when it restarts.
+
 ## Additional resources
 
 For more information, see:
