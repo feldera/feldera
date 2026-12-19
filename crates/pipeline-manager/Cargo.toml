@@ -160,10 +160,9 @@ proptest-derive = { workspace = true }
 pg-client-config = { workspace = true }
 base64 = { workspace = true }
 actix-http = { workspace = true }
-actix-test = { workspace = true }
 serial_test = { workspace = true }
 wiremock = { workspace = true }
-feldera-types = { workspace = true, features = ["testing"] }
+feldera-types = { workspace = true, features = ["testing", "test-http-server"] }
 itertools = { workspace = true }
 tokio = { workspace = true, features = ["sync", "test-util"] }
 libc = { workspace = true }  # For: asserting errno-to-ErrorKind mapping

@@ -33,6 +33,8 @@ pub mod sensitive;
 pub mod serde_with_context;
 pub mod size;
 pub mod suspend;
+#[cfg(feature = "test-http-server")]
+pub mod test_http_server;
 pub mod time_series;
 pub mod transaction;
 pub mod transport;
