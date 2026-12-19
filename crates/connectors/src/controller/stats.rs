@@ -49,7 +49,7 @@ use cpu_time::ProcessTime;
 use crossbeam::sync::Unparker;
 use feldera_adapterlib::{
     errors::journal::ControllerError,
-    format::{BufferSize, ParseError},
+    format::{BufferSize, ErrorWithUserData, ParseError, find_first_error_with_user_data},
     metrics::ConnectorMetrics,
     preprocess::PreprocessorWatchdog,
     transport::{InputReader, Resume, Step, Watermark},
@@ -65,7 +65,8 @@ use feldera_types::{
     adapter_stats::{
         CircuitInputWatermark, CompletedWatermark, ConnectorError, ConnectorHealth,
         ConnectorHealthStatus, ExternalInputEndpointMetrics, ExternalInputEndpointStatus,
-        ExternalOutputEndpointMetrics, ExternalOutputEndpointStatus, ShortEndpointConfig,
+        ExternalOutputEndpointMetrics, ExternalOutputEndpointStatus, INVALID_FRAGMENT_MARKER,
+        ShortEndpointConfig,
     },
     checkpoint::CheckpointActivity,
     config::{FtModel, PipelineConfig},
@@ -80,7 +81,6 @@ use serde::{Deserialize, Serialize};
 use size_of::HumanBytes;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
-    fmt::Display,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -3408,7 +3408,10 @@ fn stored_record_error(
 
     let record = truncate_with_ellipsis(&record, MAX_CONNECTOR_ERROR_LEN / 2);
     let budget = MAX_CONNECTOR_ERROR_LEN - record.len();
-    let after = truncate_with_ellipsis(&after, budget / 2);
+    let after = truncate_with_ellipsis(
+        &after,
+        (budget / 2).max(budget.saturating_sub(before.len())),
+    );
     let before = truncate_ellipse_middle_to_fit(&before, budget - after.len());
     (
         format!("{before}{record}{after}"),
@@ -3418,9 +3421,13 @@ fn stored_record_error(
 
 fn stored_health(mut health: ConnectorHealth, redactor: &SecretRedactor) -> ConnectorHealth {
     if let Some(description) = &mut health.description {
+        let quotes_record = description.contains(INVALID_FRAGMENT_MARKER);
         let message = redactor.redact(description);
         let message = secret_redactor().redact(&message);
         *description = redact_connection_credentials(&message).into_owned();
+        if quotes_record && !description.contains(INVALID_FRAGMENT_MARKER) {
+            *description = format!("{INVALID_FRAGMENT_MARKER} {description}");
+        }
     }
     health
 }
@@ -3447,21 +3454,49 @@ impl ConnectorErrorList {
         }
     }
 
-    pub fn add_error<E: Display>(
+    pub fn add_error(
         &mut self,
         tag: Option<&str>,
-        error: E,
+        error: &AnyError,
         index: u64,
         fatal: bool,
         redactor: &SecretRedactor,
     ) {
-        self.push_error(
-            tag,
-            index,
-            fatal,
-            stored_error_message(&error.to_string(), redactor),
-            None,
-        );
+        let (message, record) = if let Some(quoted) = find_first_error_with_user_data(error) {
+            let (prefix, record, suffix) = quoted.message_parts();
+            let mut chain = error.chain();
+            let mut before = String::new();
+            for context in chain.by_ref() {
+                if context.is::<ErrorWithUserData>() {
+                    break;
+                }
+                before.push_str(&context.to_string());
+                before.push_str(": ");
+            }
+            before.push_str(&prefix);
+            let mut after = suffix.to_owned();
+            for source in chain {
+                after.push_str(": ");
+                after.push_str(&source.to_string());
+            }
+            let (message, record) = stored_record_error(&before, record, &after, redactor);
+            if record.is_none() && !message.contains(INVALID_FRAGMENT_MARKER) {
+                // Keep the bundle marker if a secret or the size limit removed it.
+                let budget = MAX_CONNECTOR_ERROR_LEN - INVALID_FRAGMENT_MARKER.len() - 1;
+                (
+                    format!(
+                        "{INVALID_FRAGMENT_MARKER} {}",
+                        truncate_ellipse_middle_to_fit(&message, budget)
+                    ),
+                    None,
+                )
+            } else {
+                (message, record)
+            }
+        } else {
+            (stored_error_message(&error.to_string(), redactor), None)
+        };
+        self.push_error(tag, index, fatal, message, record);
     }
 
     fn push_error(
@@ -4471,7 +4506,7 @@ mod test {
         let mut list = ConnectorErrorList::new();
         list.add_error(
             Some("pg_exec"),
-            anyhow!("{error}"),
+            &anyhow!("{error}"),
             1,
             false,
             &SecretRedactor::new(),
@@ -4494,7 +4529,7 @@ mod test {
         let mut errors = ConnectorErrorList::new();
         errors.add_error(
             None,
-            "connect to stats-test-secret-value refused",
+            &anyhow!("connect to stats-test-secret-value refused"),
             1,
             false,
             &SecretRedactor::new(),
@@ -4750,6 +4785,76 @@ mod test {
             status.parse_errors.unwrap()[0].message,
             format!("Parse error: {reference}\nInvalid fragment: ''")
         );
+    }
+
+    #[test]
+    fn output_record_error_reaches_status() {
+        let reference = "${secret:kubernetes:output/row}";
+        let value = "output-record-secret";
+        let output = output_status(endpoint_redactor(reference, value), None);
+        let error = anyhow::Error::new(super::ErrorWithUserData::new(
+            "cannot write",
+            value,
+            Some(anyhow!("server quoted {value}")),
+        ))
+        .context("worker");
+        output.transport_error(false, None, &error);
+        output.encode_error(None, &error);
+        output.transport_error(false, None, &anyhow!("connection closed"));
+
+        let status = output.to_api_type(true);
+        let transport = status.transport_errors.unwrap();
+        for entry in [&transport[0], &status.encode_errors.unwrap()[0]] {
+            assert_eq!(entry.record.as_deref(), Some(reference));
+            assert_eq!(
+                entry.message,
+                format!(
+                    "worker: cannot write\nInvalid fragment: '{reference}': server quoted {reference}"
+                )
+            );
+        }
+        assert_eq!(transport[1].record, None);
+        assert_eq!(transport[1].message, "connection closed");
+    }
+
+    #[test]
+    fn output_record_error_keeps_server_detail_that_fits() {
+        let detail = "s".repeat(MAX_CONNECTOR_ERROR_LEN - 256);
+        let error = anyhow::Error::new(super::ErrorWithUserData::new(
+            "write failed",
+            "row",
+            Some(anyhow!("{detail}")),
+        ));
+        let output = output_status(Arc::default(), None);
+        output.transport_error(false, None, &error);
+        let entry = output.to_api_type(true).transport_errors.unwrap().remove(0);
+        assert_eq!(entry.message, format!("{error:#}"));
+    }
+
+    #[test]
+    fn output_record_boundary_keeps_bundle_marker() {
+        let output = output_status(
+            endpoint_redactor("${secret:kubernetes:output/start}", "fragment: 'private"),
+            None,
+        );
+        let error = super::ErrorWithUserData::new(
+            "cannot write",
+            "private row",
+            Some(anyhow!("server quoted another row")),
+        );
+        let error = anyhow::Error::new(error);
+        output.update_health(ConnectorHealth::unhealthy(&format!("{error:#}")));
+        output.transport_error(false, None, &error);
+        let status = output.to_api_type(true);
+        let description = status.health.unwrap().description.unwrap();
+        assert!(description.contains("Invalid fragment:"));
+        assert!(!description.contains("private"));
+        let entry = &status.transport_errors.unwrap()[0];
+        assert!(entry.record.is_none());
+        assert!(entry.message.contains("Invalid fragment:"));
+        assert!(entry.message.contains("${secret:kubernetes:output/start}"));
+        assert!(entry.message.contains("server quoted another row"));
+        assert!(!entry.message.contains("private"));
     }
 
     /// Output transport, fatal, and encode errors show the output's reference.

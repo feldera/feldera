@@ -864,8 +864,86 @@ impl OutputConsumer for PostprocessedConsumer {
 /// intends).
 pub const MAX_DUPLICATES: i64 = 1_000_000;
 
-/// Maximum length in bytes of a record in a parse error message.
+/// Maximum length in bytes of a record in a connector error message.
 pub const MAX_RECORD_LEN_IN_ERRMSG: usize = 4096;
+
+/// A connector error that quotes user data: a record, a key, or a part of one.
+#[derive(Debug)]
+pub struct ErrorWithUserData {
+    description: String,
+    user_data: String,
+    source: Option<anyhow::Error>,
+}
+
+impl ErrorWithUserData {
+    /// Put the quoted data in `user_data`. The description can contain names and counts, not data.
+    pub fn new(
+        description: impl Into<String>,
+        user_data: &str,
+        source: Option<anyhow::Error>,
+    ) -> Self {
+        Self {
+            description: description.into(),
+            user_data: truncate_with_ellipsis(user_data, MAX_RECORD_LEN_IN_ERRMSG).into_owned(),
+            source,
+        }
+    }
+
+    /// Return the description, which has no user data.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// Return the user data as it appears in the message.
+    pub fn user_data(&self) -> &str {
+        &self.user_data
+    }
+
+    /// Return the text before the user data, the user data, and the text after it.
+    pub fn message_parts(&self) -> (String, &str, &'static str) {
+        (
+            format!("{}\n{INVALID_FRAGMENT_MARKER} '", self.description),
+            &self.user_data,
+            "'",
+        )
+    }
+}
+
+impl Display for ErrorWithUserData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result<(), FmtError> {
+        let (before, user_data, after) = self.message_parts();
+        write!(f, "{before}{user_data}{after}")
+    }
+}
+
+impl StdError for ErrorWithUserData {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.source.as_ref().map(|source| source.as_ref())
+    }
+}
+
+/// Find the first error in the chain that quotes user data.
+pub fn find_first_error_with_user_data(error: &anyhow::Error) -> Option<&ErrorWithUserData> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ErrorWithUserData>())
+}
+
+/// Return the text of an error chain without the user data.
+///
+/// The text has each context down to the first [`ErrorWithUserData`], and only the description
+/// of that error.
+pub fn text_without_user_data(error: &anyhow::Error) -> String {
+    let mut parts = Vec::new();
+    for cause in error.chain() {
+        if let Some(quoting) = cause.downcast_ref::<ErrorWithUserData>() {
+            parts.push(quoting.description().to_string());
+            break;
+        }
+        parts.push(cause.to_string());
+    }
+    parts.join(": ")
+}
 
 /// Error parsing input data.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -1277,6 +1355,40 @@ mod test {
     use std::sync::{Arc, Mutex};
 
     use super::{BufferSize, InputBuffer, MAX_RECORD_LEN_IN_ERRMSG, ParseError};
+
+    /// The text of a second failed worker keeps its contexts and description, not its record.
+    #[test]
+    fn text_without_user_data_leaves_user_data_out() {
+        use super::{ErrorWithUserData, text_without_user_data};
+        let error = anyhow::Error::new(ErrorWithUserData::new(
+            "Avro requires string map keys.",
+            "CUSTOMER-42",
+            Some(anyhow::anyhow!("source detail")),
+        ))
+        .context("worker 2");
+        assert_eq!(
+            text_without_user_data(&error),
+            "worker 2: Avro requires string map keys."
+        );
+        assert_eq!(text_without_user_data(&anyhow::anyhow!("plain")), "plain");
+    }
+
+    #[test]
+    fn output_record_error() {
+        let prefix = "x".repeat(MAX_RECORD_LEN_IN_ERRMSG - 4);
+        let record = format!("{prefix}日日");
+        let error =
+            super::ErrorWithUserData::new("cannot write", &record, Some(anyhow::anyhow!("source")));
+        let error = anyhow::Error::new(error)
+            .context("statement")
+            .context("worker");
+        let quoted = super::find_first_error_with_user_data(&error).unwrap();
+        assert_eq!(quoted.message_parts().1, format!("{prefix}..."));
+        assert_eq!(
+            format!("{error:#}"),
+            format!("worker: statement: cannot write\nInvalid fragment: '{prefix}...': source")
+        );
+    }
 
     #[test]
     fn text_record_limit() {

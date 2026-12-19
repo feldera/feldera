@@ -1815,6 +1815,27 @@ pub fn output_non_unique_keys_skipped_test(engine: &dyn PipelineTestEngine) {
     )
     .expect("timeout waiting for the well-formed records to reach the Delta table");
 
+    let status = controller.api_status(true);
+    let errors_in_status = status.outputs[0].transport_errors.as_ref().unwrap();
+    let mut keys = Vec::new();
+    for error in errors_in_status
+        .iter()
+        .filter(|error| error.tag.as_deref() == Some("delta_uniqueness_violation"))
+    {
+        let record = error.record.as_deref().unwrap();
+        assert!(error.message.contains(record));
+        keys.push(record.lines().next().unwrap().to_owned());
+    }
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            r#"Key: {"bigint":100}"#,
+            r#"Key: {"bigint":200}"#,
+            r#"Key: {"bigint":300}"#
+        ]
+    );
+
     controller.stop().unwrap();
 
     // (a) Exactly the well-formed records are written; the non-unique keys are

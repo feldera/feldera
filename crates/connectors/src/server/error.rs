@@ -702,7 +702,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod log_message_tests {
+pub(crate) mod log_message_tests {
     use super::{ErrorResponse, PipelineError};
     use crate::{ControllerError, ParseError};
     use anyhow::anyhow;
@@ -732,7 +732,7 @@ mod log_message_tests {
     }
 
     /// What `f` logs at `level` and above.
-    fn log_of(level: Level, f: impl FnOnce()) -> String {
+    pub(crate) fn log_of(level: Level, f: impl FnOnce()) -> String {
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -894,5 +894,32 @@ mod log_message_tests {
         assert_eq!(lines.len(), 1, "{log}");
         assert!(lines[0].contains("ERROR"), "{log}");
         assert!(lines[0].contains("unreachable"), "{log}");
+    }
+
+    #[test]
+    fn output_transport_logs_record_only_on_one_marked_debug_line() {
+        let inner = feldera_adapterlib::format::ErrorWithUserData::new(
+            "cannot write key 'customer-42'",
+            "first row\nsecond row",
+            None,
+        );
+        let error = ControllerError::output_transport_error(
+            "orders_out",
+            false,
+            anyhow::Error::new(inner).context("writing a batch"),
+        )
+        .with_text_in_log(true);
+        let log = log_of(Level::DEBUG, || super::super::log_controller_error(&error));
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(
+            lines[0].contains("ERROR") && lines[0].contains("orders_out"),
+            "{log}"
+        );
+        for data in ["customer-42", "first row", "second row"] {
+            assert!(!lines[0].contains(data), "{log}");
+        }
+        assert!(lines[1].contains("DEBUG feldera_user_data:"), "{log}");
+        assert!(lines[1].contains(r"first row\nsecond row"), "{log}");
     }
 }

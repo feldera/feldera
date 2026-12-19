@@ -292,6 +292,50 @@ fn run_in_posix_runtime<F>(
     handle.kill().unwrap();
 }
 
+#[test]
+fn avro_encoder_keeps_out_of_range_values() {
+    run_in_posix_runtime(None, None, || {
+        let ids = [u32::MAX - 1, u32::MAX];
+        let tuples = ids
+            .into_iter()
+            .map(|id| Tup2(Tup2(KeyStruct::for_id(id), TestStruct::for_id(id)), 1))
+            .collect();
+        let batch = OrdIndexedZSet::from_tuples((), tuples);
+        let batch = Arc::new(SerBatchImpl::<_, KeyStruct, TestStruct>::new(batch));
+        let config = AvroEncoderConfig {
+            schema: Some(TestStruct::avro_schema().replacen(
+                r#""type": "long""#,
+                r#""type": "int""#,
+                1,
+            )),
+            key_mode: Some(AvroEncoderKeyMode::None),
+            threads: 2,
+            ..Default::default()
+        };
+        let mut encoder = AvroEncoder::create(
+            "out",
+            &Some(KeyStruct::relation_schema()),
+            &TestStruct::relation_schema(),
+            Box::new(MockOutputConsumer::new()),
+            config,
+            None,
+            true,
+        )
+        .unwrap();
+        let error = encoder.encode(batch).unwrap_err();
+        let record = feldera_adapterlib::format::find_first_error_with_user_data(&error)
+            .unwrap()
+            .user_data();
+        let quoted = record.parse::<u32>().unwrap();
+        assert!(ids.contains(&quoted));
+        // The message quotes one value only: the other worker gives only its description.
+        let message = format!("{error:#}");
+        for id in ids {
+            assert_eq!(message.contains(&id.to_string()), id == quoted, "{message}");
+        }
+    });
+}
+
 /// Test Avro encoder over a SpineSnapshot batch.
 ///
 /// This exercises split cursors over more complex batches consisting of multiple.

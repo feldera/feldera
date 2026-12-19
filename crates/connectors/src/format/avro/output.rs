@@ -145,6 +145,14 @@ struct AvroParallelEncoder {
     cdc_field: Option<String>,
 }
 
+fn conversion_error(context: &'static str, error: AnyError) -> AnyError {
+    if crate::format::find_first_error_with_user_data(&error).is_some() {
+        error.context(context)
+    } else {
+        anyhow!("{context}: {error}")
+    }
+}
+
 impl AvroParallelEncoder {
     fn view_name(&self) -> &SqlIdentifier {
         &self.value_sql_schema.name
@@ -175,7 +183,7 @@ impl AvroParallelEncoder {
                 &HashMap::new(),
                 &mut self.value_buffer,
             )
-            .map_err(|e| anyhow!("error converting record to Avro format: {e}"))?;
+            .map_err(|e| conversion_error("error converting record to Avro format", e))?;
 
         // The value schema ends with the CDC field, which is a string. Avro encodes a record
         // as the encodings of its fields, in schema order, with nothing between them. So the
@@ -212,7 +220,7 @@ impl AvroParallelEncoder {
             Self::start_message(self.skip_schema_id, &mut self.key_buffer);
             cursor
                 .serialize_key_avro(key_schema, &HashMap::new(), &mut self.key_buffer)
-                .map_err(|e| anyhow!("error converting record key to Avro format: {e}"))?;
+                .map_err(|e| conversion_error("error converting record key to Avro format", e))?;
         }
 
         while cursor.val_valid() {
@@ -735,7 +743,9 @@ Consider defining an index with `CREATE INDEX` and setting `index` field in conn
                             &HashMap::new(),
                             &mut self.value_buffer,
                         )
-                        .map_err(|e| anyhow!("error converting record to Avro format: {e}"))?;
+                        .map_err(|e| {
+                            conversion_error("error converting record to Avro format", e)
+                        })?;
 
                     match self.update_format {
                         AvroUpdateFormat::Raw => {
@@ -845,16 +855,24 @@ Consider defining an index with `CREATE INDEX` and setting `index` field in conn
 
         pool.join();
 
-        if !errors.is_empty() {
-            let msg = errors
-                .iter()
-                .map(|e| format!("{e:#}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            bail!("{} encoder worker(s) failed: {msg}", errors.len());
+        let count = errors.len();
+        let quoted = errors
+            .iter()
+            .position(|error| crate::format::find_first_error_with_user_data(error).is_some())
+            .map(|index| errors.remove(index));
+        if errors.is_empty() {
+            return quoted.map_or(Ok(()), Err);
         }
-
-        Ok(())
+        let messages = errors
+            .iter()
+            .map(crate::format::text_without_user_data)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let context = format!("{count} encoder worker(s) failed: {messages}");
+        Err(match quoted {
+            Some(error) => error.context(context),
+            None => anyhow!(context),
+        })
     }
 }
 
