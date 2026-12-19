@@ -4852,7 +4852,7 @@ impl CircuitThread {
                 continue;
             };
             if let Some(last) = &position.last {
-                input_metadata.insert(name.to_string(), last.clone());
+                input_metadata.insert(name.to_string(), controller.checkpoint_seek(name, last));
             }
             if position.behind {
                 repeating_inputs.insert(name.to_string());
@@ -10900,6 +10900,16 @@ impl ControllerInner {
         Ok(endpoint_id)
     }
 
+    /// The position to record in a checkpoint for the input endpoint named
+    /// `endpoint_name`, whose last step reported `seek` (see
+    /// [InputReader::checkpoint_seek]).
+    fn checkpoint_seek(&self, endpoint_name: &str, seek: &JsonValue) -> JsonValue {
+        match self.get_input_endpoint(endpoint_name) {
+            Some(reader) => reader.checkpoint_seek(seek.clone()),
+            None => seek.clone(),
+        }
+    }
+
     fn get_input_endpoint(&self, endpoint_name: &str) -> Option<Arc<dyn InputReader>> {
         let endpoint_id = self.status.input_endpoint_id_by_name(endpoint_name).ok()?;
         self.status
@@ -13294,10 +13304,8 @@ impl RunningCheckpoint {
             .iter()
             .filter(|(name, _)| config.inputs.contains_key(name.as_str()))
             .map(|(name, resume)| {
-                (
-                    name.clone(),
-                    resume.as_ref().unwrap().seek().unwrap().clone(),
-                )
+                let seek = resume.as_ref().unwrap().seek().unwrap();
+                (name.clone(), circuit.controller.checkpoint_seek(name, seek))
             })
             .collect();
         let processed_records = circuit

@@ -1,4 +1,7 @@
-use super::idempotency::{Claim, Fingerprint, IdempotencyKey, IdempotencyKeys, KeyClaim, Outcome};
+use super::idempotency::{
+    CheckpointedKey, Claim, Fingerprint, FlushedKeys, IdempotencyKey, IdempotencyKeys, KeyClaim,
+    Outcome,
+};
 use crate::format::StreamSplitter;
 use crate::transport::{InputEndpoint, InputQueue, InputReaderCommand};
 use crate::{
@@ -16,7 +19,7 @@ use circular_queue::CircularQueue;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::errors::controller::QuotesData;
 use feldera_adapterlib::format::BufferSize;
-use feldera_adapterlib::transport::{Resume, Watermark};
+use feldera_adapterlib::transport::{Resume, Watermark, parse_resume_info};
 use feldera_adapterlib::{ConnectorMetadata, JsonMetadataError};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::config::FtModel;
@@ -28,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::{
     hash::Hasher,
-    iter::repeat,
+    iter::{repeat, repeat_with},
     ops::ControlFlow,
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
@@ -100,17 +103,42 @@ impl RequestMetadata {
 ///
 /// `chunks` and `connector_metadata` hold the raw input for the journal.
 /// They are empty unless exactly-once fault tolerance is on.
+///
+/// `key` is set for every request with an idempotency key, with or without
+/// fault tolerance.
 #[derive(Default)]
 struct QueuedEntry {
     chunks: Vec<Vec<u8>>,
     /// The `connector_metadata` of the entry's request, as the client sent it.
     connector_metadata: Option<Arc<str>>,
+    /// The idempotency key of the entry's request, with its outcome.
+    key: Option<(IdempotencyKey, Outcome)>,
+}
+
+/// What the journal keeps about the idempotency key of a request.  The
+/// journal puts it on an extra chunk, with no data, after the chunks of the
+/// request.
+#[derive(Serialize, Deserialize)]
+struct JournaledKey {
+    key: String,
+    /// When the endpoint queued the request, in milliseconds since the epoch.
+    at_ms: i64,
+    outcome: Outcome,
 }
 
 struct HttpInputEndpointDetails {
     consumer: Box<dyn InputConsumer>,
     parser: Box<dyn Parser>,
     queue: InputQueue<QueuedEntry>,
+    /// The idempotency keys whose data reached the circuit.
+    flushed: FlushedKeys,
+}
+
+/// The `resume_info` of an HTTP input endpoint, which a checkpoint records.
+#[derive(Default, Serialize, Deserialize)]
+struct HttpResumeInfo {
+    #[serde(default)]
+    idempotency_keys: Vec<CheckpointedKey>,
 }
 
 impl HttpInputEndpointDetails {
@@ -143,11 +171,13 @@ impl HttpInputEndpointDetails {
         num_errors
     }
 
-    /// Queues `parsed` as one entry, so that one step flushes all of it.
+    /// Queues `parsed` as one entry, so that one step flushes all of it,
+    /// with the idempotency `key` of its request and the request's outcome.
     fn queue(
         &mut self,
         parsed: Parsed,
         connector_metadata: Option<&RequestMetadata>,
+        key: Option<(IdempotencyKey, Outcome)>,
         timestamp: DateTime<Utc>,
     ) {
         let Parsed {
@@ -165,6 +195,7 @@ impl HttpInputEndpointDetails {
             connector_metadata: connector_metadata
                 .filter(|_| self.exactly_once())
                 .map(|metadata| metadata.json.clone()),
+            key,
         };
         self.queue.push_with_aux((buffer, errors), timestamp, aux);
     }
@@ -243,6 +274,7 @@ impl HttpInputEndpointInner {
                     let Data {
                         chunks,
                         connector_metadata,
+                        keys,
                     } = rmpv::ext::from_value(data).unwrap();
                     let mut guard = self.details.lock().unwrap();
                     let details = guard.as_mut().unwrap();
@@ -251,7 +283,24 @@ impl HttpInputEndpointInner {
                     // A journal written before `connector_metadata` existed holds no
                     // entries for its chunks.
                     let mut connector_metadata = connector_metadata.into_iter().chain(repeat(None));
+                    // Likewise for `keys`.
+                    let mut keys = keys.into_iter().chain(repeat_with(|| None));
                     for chunk in chunks {
+                        if let Some(JournaledKey {
+                            key,
+                            at_ms,
+                            outcome,
+                        }) = keys.next().flatten()
+                        {
+                            // The chunk that holds a key holds no data.
+                            connector_metadata.next();
+                            let key = IdempotencyKey::parse(key.as_bytes())
+                                .expect("the journal holds a valid key");
+                            let at = DateTime::from_timestamp_millis(at_ms).unwrap_or_default();
+                            self.keys.lock().unwrap().restore(&key, outcome.clone(), at);
+                            details.flushed.insert(&key, outcome, at);
+                            continue;
+                        }
                         // The replay parses
                         // each chunk with the metadata of its request to reproduce the
                         // records and their hash.
@@ -307,10 +356,16 @@ impl HttpInputEndpointInner {
                 InputReaderCommand::Queue { .. } => {
                     let mut guard = self.details.lock().unwrap();
                     let details = guard.as_mut().unwrap();
-                    let (num_records, hasher, chunks) = details.queue.flush_with_aux();
-                    let (timestamps, chunks) = chunks.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+                    let (num_records, hasher, entries) = details.queue.flush_with_aux();
+                    for (timestamp, entry) in &entries {
+                        if let Some((key, outcome)) = &entry.key {
+                            details.flushed.insert(key, outcome.clone(), *timestamp);
+                        }
+                    }
+                    let (timestamps, entries) = entries.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+                    let data_timestamps = timestamps.clone();
                     let resume = Resume::new_data_only(
-                        || rmpv::ext::to_value(Data::from(chunks)).unwrap(),
+                        || rmpv::ext::to_value(Data::new(entries, &data_timestamps)).unwrap(),
                         hasher.map(|h| h.finish()),
                     );
                     details.consumer.extended(
@@ -425,6 +480,7 @@ impl HttpInputEndpoint {
                 .push_body(&mut payload, force, connector_metadata.as_ref(), None)
                 .await;
         };
+
         match IdempotencyKeys::claim(&self.inner.keys, &key, Instant::now()) {
             Claim::New(claim) => {
                 self.push_body(
@@ -601,7 +657,7 @@ impl HttpInputEndpoint {
                                         &mut parsed,
                                         &mut errors,
                                     );
-                                    details.queue(parsed, connector_metadata, timestamp);
+                                    details.queue(parsed, connector_metadata, None, timestamp);
                                 }
                             }
                         }
@@ -618,16 +674,18 @@ impl HttpInputEndpoint {
             self.name()
         );
         if let (Some(claim), Some(pending), Some(fingerprint)) = (claim, pending, fingerprint) {
-            self.inner.details.lock().unwrap().as_mut().unwrap().queue(
-                pending,
-                connector_metadata,
-                Utc::now(),
-            );
-            claim.finish(Outcome {
+            let outcome = Outcome {
                 fingerprint: fingerprint.finish(),
                 num_errors,
                 errors: errors.asc_iter().cloned().collect(),
-            });
+            };
+            self.inner.details.lock().unwrap().as_mut().unwrap().queue(
+                pending,
+                connector_metadata,
+                Some((claim.key().clone(), outcome.clone())),
+                Utc::now(),
+            );
+            claim.finish(outcome);
         }
         if errors.is_empty() {
             Ok(())
@@ -649,13 +707,34 @@ impl TransportInputEndpoint for HttpInputEndpoint {
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         _schema: Relation,
-        _resume_info: Option<serde_json::Value>,
+        resume_info: Option<serde_json::Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
+        // A checkpoint from a version without idempotency keys holds `null`.
+        let resume_info = match resume_info {
+            None | Some(serde_json::Value::Null) => HttpResumeInfo::default(),
+            Some(info) => parse_resume_info::<HttpResumeInfo>(&info)?,
+        };
+        let mut flushed = FlushedKeys::default();
+        {
+            let mut keys = self.inner.keys.lock().unwrap();
+            for CheckpointedKey {
+                key,
+                ended_ms,
+                outcome,
+            } in resume_info.idempotency_keys
+            {
+                let key = IdempotencyKey::parse(key.as_bytes()).map_err(|e| anyhow!(e))?;
+                let ended = DateTime::from_timestamp_millis(ended_ms).unwrap_or_default();
+                keys.restore(&key, outcome.clone(), ended);
+                flushed.insert(&key, outcome, ended);
+            }
+        }
         let queue = InputQueue::new(consumer.clone());
         *self.inner.details.lock().unwrap() = Some(HttpInputEndpointDetails {
             consumer,
             parser,
             queue,
+            flushed,
         });
         Ok(Box::new(self.clone()))
     }
@@ -674,6 +753,22 @@ impl InputReader for HttpInputEndpoint {
         // The background task exits after a fatal error or a panic.
         self.sender.is_closed()
     }
+
+    /// Adds the idempotency keys whose data is in the circuit to `seek`, which
+    /// is `null` for an HTTP input endpoint.
+    fn checkpoint_seek(&self, seek: serde_json::Value) -> serde_json::Value {
+        let keys = match self.inner.details.lock().unwrap().as_mut() {
+            Some(details) => details.flushed.checkpoint(Utc::now()),
+            None => Vec::new(),
+        };
+        if keys.is_empty() {
+            return seek;
+        }
+        serde_json::to_value(HttpResumeInfo {
+            idempotency_keys: keys,
+        })
+        .unwrap()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -683,19 +778,37 @@ struct Data {
     /// Empty in a journal written before the parameter existed.
     #[serde(default)]
     connector_metadata: Vec<Option<String>>,
+    /// For each chunk, `None` for a chunk of data, or the idempotency key of
+    /// the request whose data precedes it, for a chunk with no data.  Empty
+    /// in a journal written before idempotency keys existed.
+    #[serde(default)]
+    keys: Vec<Option<JournaledKey>>,
 }
 
-impl From<Vec<QueuedEntry>> for Data {
-    fn from(entries: Vec<QueuedEntry>) -> Self {
+impl Data {
+    /// The journal entry for `entries`, which the endpoint queued at
+    /// `timestamps`.
+    fn new(entries: Vec<QueuedEntry>, timestamps: &[DateTime<Utc>]) -> Self {
         let mut data = Self {
             chunks: Vec::new(),
             connector_metadata: Vec::new(),
+            keys: Vec::new(),
         };
-        for entry in entries {
+        for (entry, timestamp) in entries.into_iter().zip(timestamps) {
             for chunk in entry.chunks {
                 data.chunks.push(ByteBuf::from(chunk));
                 data.connector_metadata
                     .push(entry.connector_metadata.as_deref().map(str::to_string));
+                data.keys.push(None);
+            }
+            if let Some((key, outcome)) = entry.key {
+                data.chunks.push(ByteBuf::new());
+                data.connector_metadata.push(None);
+                data.keys.push(Some(JournaledKey {
+                    key: key.as_str().to_string(),
+                    at_ms: timestamp.timestamp_millis(),
+                    outcome,
+                }));
             }
         }
         data
@@ -718,7 +831,10 @@ mod test {
     use proptest::prelude::*;
     use serde_bytes::ByteBuf;
 
-    use super::{Data, HttpInputEndpoint, REPLAY_GATES, RequestMetadata};
+    use super::{
+        CheckpointedKey, Data, HttpInputEndpoint, HttpResumeInfo, Outcome, REPLAY_GATES,
+        RequestMetadata,
+    };
     use crate::TransportInputEndpoint;
     use crate::format::LineSplitter;
     use crate::server::PipelineError;
@@ -950,6 +1066,7 @@ mod test {
             connector_metadata: vec![Some(
                 r#"{"x": 123456789012345678901234567890123456789}"#.to_string(),
             )],
+            keys: Vec::new(),
         };
         reader.request(InputReaderCommand::Replay {
             metadata: serde_json::Value::Null,
@@ -1098,6 +1215,14 @@ mod test {
     /// Returns it with the number of lines that it flushed, which
     /// [flushed_lines] updates.
     fn open_line_counter(name: &str) -> (HttpInputEndpoint, Arc<AtomicUsize>) {
+        open_line_counter_with(name, None)
+    }
+
+    /// Like [open_line_counter], with the `resume_info` of a checkpoint.
+    fn open_line_counter_with(
+        name: &str,
+        resume_info: Option<serde_json::Value>,
+    ) -> (HttpInputEndpoint, Arc<AtomicUsize>) {
         let lines = Arc::new(AtomicUsize::new(0));
         let endpoint = HttpInputEndpoint::new(HttpInputConfig {
             name: name.to_string(),
@@ -1112,7 +1237,7 @@ mod test {
                     lines: lines.clone(),
                 }),
                 Relation::empty(),
-                None,
+                resume_info,
             )
             .unwrap();
         (endpoint, lines)
@@ -1269,6 +1394,45 @@ mod test {
             .unwrap();
         assert!(endpoint._queue_len() > 1);
         assert_eq!(flushed_lines(&endpoint, &lines), 6);
+    }
+
+    /// A key from a checkpoint expires 24 h after its request ended, even on
+    /// a host that booted since then.
+    #[tokio::test]
+    async fn checkpointed_key_expires_by_its_end_time() {
+        let checkpointed = |key: &str, ended_ms: i64| CheckpointedKey {
+            key: key.to_string(),
+            ended_ms,
+            // Matches no body, so a request with a key that is still there
+            // is refused.
+            outcome: Outcome {
+                fingerprint: 0,
+                num_errors: 0,
+                errors: Vec::new(),
+            },
+        };
+        let resume_info = serde_json::to_value(HttpResumeInfo {
+            idempotency_keys: vec![
+                checkpointed("old", 0),
+                checkpointed("new", chrono::Utc::now().timestamp_millis() - 3_600_000),
+            ],
+        })
+        .unwrap();
+        let (endpoint, lines) = open_line_counter_with("key-expiry", Some(resume_info));
+
+        let error = endpoint
+            .complete_request(body(&["a\n"]), true, None, key("new"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, PipelineError::IdempotencyKeyMismatch { .. }),
+            "{error}"
+        );
+        endpoint
+            .complete_request(body(&["a\n"]), true, None, key("old"))
+            .await
+            .unwrap();
+        assert_eq!(flushed_lines(&endpoint, &lines), 1);
     }
 
     /// A request that is dropped, as when actix drops the handler of a

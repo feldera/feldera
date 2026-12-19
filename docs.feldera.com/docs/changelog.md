@@ -22,8 +22,10 @@ Source edition can be found on github.
   from the API server without inserting the rows twice
   ([#8233](https://github.com/feldera/feldera/issues/8233)).  The Python
   SDK's `push_to_pipeline` and `input_json` take an `idempotency_key`
-  argument, and retry such a request like an idempotent one.  See [Sending a
-  request again](/connectors/sources/http#sending-a-request-again).
+  argument, and retry such a request like an idempotent one.  Checkpoints
+  and the fault-tolerance journal record the outcomes of keys, so they survive
+  a restart.  See [Sending a request
+  again](/connectors/sources/http#sending-a-request-again).
 
 ## v0.399.0
 

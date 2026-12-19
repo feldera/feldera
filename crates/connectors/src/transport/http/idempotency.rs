@@ -13,6 +13,8 @@
 //! data.
 
 use crate::ParseError;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,7 +66,7 @@ impl IdempotencyKey {
 }
 
 /// The outcome of a request with a key, which the endpoint applied.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Outcome {
     /// The [Fingerprint] of the request.
     pub(crate) fingerprint: u64,
@@ -107,7 +109,8 @@ impl Fingerprint {
 enum Entry {
     /// A request with the key is running.
     InProgress,
-    Done(Outcome),
+    /// A request with the key ended at the given time.
+    Done(Outcome, Instant),
 }
 
 /// The keys of the requests to one endpoint.
@@ -152,7 +155,7 @@ impl IdempotencyKeys {
         keys.expire(now);
         match keys.entries.get(key) {
             Some(Entry::InProgress) => Claim::InProgress,
-            Some(Entry::Done(outcome)) => Claim::Done(outcome.clone()),
+            Some(Entry::Done(outcome, _)) => Claim::Done(outcome.clone()),
             None => {
                 keys.entries.insert(key.clone(), Entry::InProgress);
                 Claim::New(KeyClaim {
@@ -170,15 +173,38 @@ impl IdempotencyKeys {
             if self.done.len() <= self.max_keys && now.duration_since(*ended) < self.retention {
                 break;
             }
-            self.entries.remove(key);
+            // A key that ended again later has a newer entry in `done`.
+            if matches!(self.entries.get(key), Some(Entry::Done(_, at)) if at == ended) {
+                self.entries.remove(key);
+            }
             self.done.pop_front();
         }
+    }
+
+    /// Records `outcome`, which a request with `key` reached at `ended`, as
+    /// read from a checkpoint or a journal.
+    pub(crate) fn restore(&mut self, key: &IdempotencyKey, outcome: Outcome, ended: DateTime<Utc>) {
+        // Check the age here, because an [Instant] cannot be earlier than
+        // the boot of the host, which can be less than `retention` ago.
+        let age = Utc::now()
+            .signed_duration_since(ended)
+            .to_std()
+            .unwrap_or_default();
+        if age >= self.retention {
+            return;
+        }
+        let now = Instant::now();
+        let ended = now.checked_sub(age).unwrap_or(now);
+        self.entries
+            .insert(key.clone(), Entry::Done(outcome, ended));
+        self.done.push_back((ended, key.clone()));
+        self.expire(now);
     }
 
     fn finish(&mut self, key: &IdempotencyKey, outcome: Option<Outcome>, now: Instant) {
         match outcome {
             Some(outcome) => {
-                self.entries.insert(key.clone(), Entry::Done(outcome));
+                self.entries.insert(key.clone(), Entry::Done(outcome, now));
                 self.done.push_back((now, key.clone()));
                 self.expire(now);
             }
@@ -207,6 +233,10 @@ pub(crate) struct KeyClaim {
 }
 
 impl KeyClaim {
+    pub(crate) fn key(&self) -> &IdempotencyKey {
+        &self.key
+    }
+
     /// Records the outcome of the request, which pushed its data.
     pub(crate) fn finish(mut self, outcome: Outcome) {
         self.finish_at(Some(outcome), Instant::now());
@@ -226,9 +256,83 @@ impl Drop for KeyClaim {
     }
 }
 
+/// A key with its outcome, as a checkpoint records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CheckpointedKey {
+    pub(crate) key: String,
+    /// When the request ended, in milliseconds since the epoch.
+    pub(crate) ended_ms: i64,
+    pub(crate) outcome: Outcome,
+}
+
+/// The outcomes of the keys whose data the endpoint flushed to the circuit.
+///
+/// A checkpoint records these outcomes, because they match the input in the
+/// circuit.
+pub(crate) struct FlushedKeys {
+    entries: HashMap<IdempotencyKey, (Outcome, DateTime<Utc>)>,
+    /// The keys in `entries`, oldest first, with the time of each outcome.
+    order: VecDeque<(DateTime<Utc>, IdempotencyKey)>,
+    retention: Duration,
+    max_keys: usize,
+}
+
+impl Default for FlushedKeys {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            retention: RETENTION,
+            max_keys: MAX_KEYS,
+        }
+    }
+}
+
+impl FlushedKeys {
+    /// Records that the endpoint flushed or replayed the data of a request
+    /// with `key`, or restored it from a checkpoint.  The request reached
+    /// `outcome` at `ended`.
+    pub(crate) fn insert(&mut self, key: &IdempotencyKey, outcome: Outcome, ended: DateTime<Utc>) {
+        self.entries.insert(key.clone(), (outcome, ended));
+        self.order.push_back((ended, key.clone()));
+        self.expire(Utc::now().max(ended));
+    }
+
+    fn expire(&mut self, now: DateTime<Utc>) {
+        while let Some((at, key)) = self.order.front() {
+            let age = now.signed_duration_since(*at).to_std().unwrap_or_default();
+            if self.order.len() <= self.max_keys && age < self.retention {
+                break;
+            }
+            // A key with a newer outcome has a newer entry in `order`.
+            if self.entries.get(key).is_some_and(|(_, t)| t == at) {
+                self.entries.remove(key);
+            }
+            self.order.pop_front();
+        }
+    }
+
+    /// The outcomes to record in a checkpoint at `now`, oldest first.
+    pub(crate) fn checkpoint(&mut self, now: DateTime<Utc>) -> Vec<CheckpointedKey> {
+        self.expire(now);
+        let mut keys: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, (outcome, ended))| CheckpointedKey {
+                key: key.as_str().to_string(),
+                ended_ms: ended.timestamp_millis(),
+                outcome: outcome.clone(),
+            })
+            .collect();
+        keys.sort_by_key(|key| key.ended_ms);
+        keys
+    }
+}
+
 #[cfg(test)]
 mod test {
-    use super::{Claim, IdempotencyKey, IdempotencyKeys, Outcome};
+    use super::{Claim, FlushedKeys, IdempotencyKey, IdempotencyKeys, Outcome};
+    use chrono::Utc;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -347,5 +451,28 @@ mod test {
             fingerprint_of(IdempotencyKeys::claim(&keys, &key("c"), much_later)),
             Some(2)
         );
+    }
+
+    /// A checkpoint records the outcomes of flushed keys, oldest first, and
+    /// the newest outcome of a key.
+    #[test]
+    fn checkpoint_records_flushed_keys() {
+        let mut flushed = FlushedKeys::default();
+        let now = Utc::now();
+        assert_eq!(flushed.checkpoint(now), []);
+
+        let earlier = now - chrono::Duration::seconds(1);
+        flushed.insert(&key("b"), applied(2), now);
+        flushed.insert(&key("a"), applied(1), earlier);
+        flushed.insert(&key("b"), applied(3), now);
+        let keys: Vec<_> = flushed
+            .checkpoint(now)
+            .into_iter()
+            .map(|key| (key.key, key.outcome.fingerprint))
+            .collect();
+        assert_eq!(keys, [("a".into(), 1), ("b".into(), 3)]);
+
+        // Outcomes expire, as in [IdempotencyKeys].
+        assert_eq!(flushed.checkpoint(now + chrono::Duration::days(2)), []);
     }
 }

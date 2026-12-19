@@ -209,8 +209,11 @@ pipeline.input_json("product", rows, idempotency_key=str(uuid.uuid4()))
 ```
 
 The pipeline keeps the outcome of a key for 24 hours, and the outcomes of at
-most 100,000 keys for each table and format.  It keeps them in memory, so it
-forgets them when it restarts.
+most 100,000 keys for each table and format.  A checkpoint records the
+outcomes of the keys whose data it holds, and with
+[fault tolerance](/pipelines/fault-tolerance) the journal records the others,
+so the pipeline keeps the outcomes when it restarts.  After a restart, a
+request with a key waits until the pipeline has replayed its journal.
 
 ## Additional resources
 
