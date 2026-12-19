@@ -1552,4 +1552,20 @@ public class Regression3Tests extends SqlIoTest {
                  1 | 2
                  3 | 1""");
     }
+
+    @Test
+    public void issue8425() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (k BIGINT);
+                CREATE TABLE t1 (k BIGINT);
+                CREATE VIEW v AS
+                SELECT a.k, CAST((0.25 * 1) AS VARCHAR) AS e,
+                       CAST(CAST(DATE '1970-01-01' AS TIMESTAMP) AS VARCHAR) AS ts
+                FROM t1 AS a WHERE a.k IN (SELECT k FROM t0);""").withStringTrim();
+        ccs.step("INSERT INTO t0 VALUES (1); INSERT INTO t1 VALUES (1);", """
+                 k | e    | ts                  | weight
+                -----------------------------------------
+                 1 | 0.25 | 1970-01-01 00:00:00 | 1""");
+    }
 }
