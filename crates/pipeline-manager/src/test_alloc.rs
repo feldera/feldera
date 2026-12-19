@@ -56,6 +56,10 @@ fn add(size: usize) {
 #[global_allocator]
 static GLOBAL: PeakAlloc = PeakAlloc;
 
+/// Held by a test that allocates many MiB around a call of [`peak_growth`], from its setup to
+/// its last measurement, so that two such tests do not move each other's counts.
+pub(crate) static LARGE_ALLOCATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Runs `f` and returns its output with the largest growth of live heap bytes during the call.
 ///
 /// The count is for the whole process, so tests that run in parallel add noise. Use bounds

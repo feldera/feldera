@@ -6,6 +6,7 @@ use crate::common_error::CommonError;
 use crate::compiler::{ProgramValidationRequest, ValidateProgramResponse};
 use crate::config::CommonConfig;
 use crate::db::error::DBError;
+use crate::db::operations::pipeline_parsing::LARGE_PROGRAM_INFO_FIELDS;
 use crate::db::storage::Storage;
 use crate::db::types::combined_status::{CombinedDesiredStatus, CombinedStatus, combine_since};
 use crate::db::types::deployment::{
@@ -90,9 +91,9 @@ fn remove_large_fields_from_program_info(
     mut program_info: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
     if let Some(serde_json::Value::Object(m)) = &mut program_info {
-        let _ = m.shift_remove("main_rust");
-        let _ = m.shift_remove("dataflow");
-        let _ = m.shift_remove("circuit_ir");
+        for field in LARGE_PROGRAM_INFO_FIELDS {
+            let _ = m.shift_remove(field);
+        }
     }
     program_info
 }
@@ -963,7 +964,12 @@ pub(crate) async fn list_pipelines(
 ) -> Result<HttpResponse, DBError> {
     let returned_pipelines: Vec<PipelineSelectedInfoInternal> = match &query.selector {
         PipelineFieldSelector::All => {
-            let pipelines = state.db.lock().await.list_pipelines(*tenant_id).await?;
+            // A detached handle reads without the storage lock, which a large read would
+            // hold for seconds.
+            let db = state.db.lock().await.detached_handle();
+            let pipelines = db
+                .list_pipelines_without_large_program_fields(*tenant_id)
+                .await?;
             pipelines
                 .into_iter()
                 .map(PipelineSelectedInfoInternal::new_all)
@@ -1162,11 +1168,9 @@ pub(crate) async fn get_pipeline(
     let pipeline_name = path.into_inner();
     let returned_pipeline = match &query.selector {
         PipelineFieldSelector::All => {
-            let pipeline = state
-                .db
-                .lock()
-                .await
-                .get_pipeline(*tenant_id, &pipeline_name)
+            let db = state.db.lock().await.detached_handle();
+            let pipeline = db
+                .get_pipeline_without_large_program_fields(*tenant_id, &pipeline_name)
                 .await?;
             PipelineSelectedInfoInternal::new_all(pipeline)
         }

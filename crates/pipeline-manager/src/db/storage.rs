@@ -32,6 +32,7 @@ use uuid::Uuid;
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ExtendedPipelineDescrRunner {
     Monitoring(ExtendedPipelineDescrMonitoring),
+    /// The program information lacks its large fields until the pipeline is `Provisioning`.
     Complete(ExtendedPipelineDescr),
 }
 
@@ -332,8 +333,9 @@ pub(crate) trait Storage {
         audiences: &[String],
     ) -> Result<Vec<(TenantId, Role)>, DBError>;
 
-    /// Retrieves a list of pipelines as extended descriptors.
-    async fn list_pipelines(
+    /// Retrieves a list of pipelines as extended descriptors. The program information of each
+    /// lacks the generated Rust, the dataflow graph and the circuit IR.
+    async fn list_pipelines_without_large_program_fields(
         &self,
         tenant_id: TenantId,
     ) -> Result<Vec<ExtendedPipelineDescr>, DBError>;
@@ -346,6 +348,14 @@ pub(crate) trait Storage {
 
     /// Retrieves a pipeline as extended descriptor.
     async fn get_pipeline(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Result<ExtendedPipelineDescr, DBError>;
+
+    /// Retrieves a pipeline as extended descriptor. Its program information lacks the
+    /// generated Rust, the dataflow graph and the circuit IR.
+    async fn get_pipeline_without_large_program_fields(
         &self,
         tenant_id: TenantId,
         name: &str,
