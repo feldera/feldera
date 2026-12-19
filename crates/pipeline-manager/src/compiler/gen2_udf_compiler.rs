@@ -466,7 +466,7 @@ fn reference_udf_library(
                 .to_string(),
         ));
     };
-    program_ir.udf_library = Some(udf_library);
+    Arc::make_mut(program_ir).udf_library = Some(udf_library);
     Ok(program_info)
 }
 
@@ -557,6 +557,7 @@ mod test {
     use serde_json::json;
     use std::collections::{BTreeMap, HashMap, HashSet};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
     use uuid::Uuid;
 
@@ -827,12 +828,12 @@ mod test {
         let program_info = PipelineConfigProgramInfo {
             inputs: BTreeMap::new(),
             outputs: BTreeMap::new(),
-            program_ir: Some(ProgramIr {
+            program_ir: Some(Arc::new(ProgramIr {
                 mir: HashMap::new(),
                 program_schema: json!({}),
                 circuit_ir: Some(json!([])),
                 udf_library: None,
-            }),
+            })),
         };
         let referenced = reference_udf_library(program_info.clone(), udf_library.clone()).unwrap();
         assert_eq!(

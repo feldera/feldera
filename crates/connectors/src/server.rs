@@ -3766,7 +3766,7 @@ pub mod test_http_helpers {
 
         let mut config = parse_config(&args.config_file).unwrap();
         if let Some(program_ir) = program_ir {
-            config.program_ir = Some(program_ir);
+            config.program_ir = Some(Arc::new(program_ir));
         }
         let builder = ControllerBuilder::new(&config, &engine.open_storage()).unwrap();
         // The state reads the storage of the pipeline through the builder, as a server does.
@@ -10480,7 +10480,7 @@ pub mod test_http {
         let (controller, mut config) = checkpoint_buffered_output(engine, dir.path(), records);
         controller.stop().unwrap();
 
-        config.program_ir = Some(test_program_ir("v1"));
+        config.program_ir = Some(Arc::new(test_program_ir("v1")));
         config.global.dev_tweaks.splitter_chunk_size_records = Some(1);
         let output = &mut config
             .outputs
@@ -10679,7 +10679,7 @@ pub mod test_http {
         // The IR names the table by the persistent id that the test circuit gives its input.
         let config_for = |view: &str| {
             let mut config = parse_config(config_file.path().display().to_string()).unwrap();
-            config.program_ir = Some(program_ir_with_table("input", view));
+            config.program_ir = Some(Arc::new(program_ir_with_table("input", view)));
             config
         };
         let circuit = |view: &str| TestCircuit::Identity {
@@ -11732,7 +11732,7 @@ pub mod test_http {
             "outputs": {},
         }))
         .unwrap();
-        config.program_ir = Some(test_program_ir("v0"));
+        config.program_ir = Some(Arc::new(test_program_ir("v0")));
         std::fs::write(
             tempdir.path().join("config.json"),
             serde_json::to_vec(&config).unwrap(),
