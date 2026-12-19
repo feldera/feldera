@@ -637,7 +637,7 @@ public class Simplify extends ExpressionTranslator {
                 if (b.value == null)
                     r = true;
                 else
-                    r = !b.value;
+                    r = b.value;
                 result = new DBSPBoolLiteral(expression.getNode(), expression.getType(), r);
             } else {
                 result = this.pushIntoConditional(source, expression, result);
@@ -649,7 +649,7 @@ public class Simplify extends ExpressionTranslator {
                 if (b.value == null)
                     r = true;
                 else
-                    r = b.value;
+                    r = !b.value;
                 result = new DBSPBoolLiteral(expression.getNode(), expression.getType(), r);
             } else {
                 result = this.pushIntoConditional(source, expression, result);
