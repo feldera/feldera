@@ -407,6 +407,8 @@ pub(crate) trait Storage {
     /// Creates a new pipeline if one with that name does not exist yet.
     /// If it already exists, update the existing one.
     /// The boolean returned is true iff the pipeline was newly created.
+    /// Refuses a `deployment_config` that differs from the stored one.
+    #[allow(clippy::too_many_arguments)]
     async fn new_or_update_pipeline(
         &self,
         tenant_id: TenantId,
@@ -415,6 +417,7 @@ pub(crate) trait Storage {
         platform_version: &str,
         bump_platform_version: bool,
         pipeline: PipelineDescr,
+        deployment_config: Option<&serde_json::Value>,
     ) -> Result<(bool, ExtendedPipelineDescr), DBError>;
 
     /// Testing only: update the platform_version field of a pipeline.

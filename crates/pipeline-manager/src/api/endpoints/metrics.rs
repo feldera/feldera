@@ -156,12 +156,7 @@ pub(crate) async fn get_metrics(
     client: WebData<awc::Client>,
     tenant_id: ReqData<TenantId>,
 ) -> Result<HttpResponse, ManagerError> {
-    let pipelines = state
-        .db
-        .lock()
-        .await
-        .list_pipelines_for_monitoring(*tenant_id)
-        .await?;
+    let pipelines = state.db.list_pipelines_for_monitoring(*tenant_id).await?;
 
     const NEWLINE: u8 = b'\n';
     let mut result = status_metrics(&pipelines).into_bytes();
@@ -437,12 +432,12 @@ pipeline_status{pipeline="pipeline-00000000-0000-0000-0000-000000000001",pipelin
         use crate::api::main::ServerState;
         use crate::db::test::setup_pg;
         use std::sync::Arc;
-        use tokio::sync::Mutex;
+
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let (db, _db_handle) = setup_pg().await;
-        let state = ServerState::test_state(Arc::new(Mutex::new(db))).await;
+        let state = ServerState::test_state(Arc::new(db)).await;
 
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))

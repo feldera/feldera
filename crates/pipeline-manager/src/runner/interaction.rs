@@ -18,7 +18,6 @@ use feldera_types::query::{MAX_WS_FRAME_SIZE, WS_SUBPROTOCOL};
 use futures_util::{StreamExt, future};
 use std::fmt::Display;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -207,7 +206,7 @@ fn pipeline_send_error(
 /// Helper for the API server endpoints to interact through HTTP with a pipeline or a pipeline runner.
 pub struct RunnerInteraction {
     common_config: CommonConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     endpoint_cache: Arc<ShardedLock<HashMap<(TenantId, String), CachedPipelineDescr>>>,
 }
 
@@ -220,7 +219,7 @@ impl RunnerInteraction {
 
     /// Creates the interaction interface.
     /// The database is used to retrieve pipelines.
-    pub fn new(common_config: CommonConfig, db: Arc<Mutex<StoragePostgres>>) -> Self {
+    pub fn new(common_config: CommonConfig, db: Arc<StoragePostgres>) -> Self {
         let endpoint_cache = Arc::new(ShardedLock::new(HashMap::new()));
         {
             let (tx, mut rx) = tokio::sync::mpsc::channel(PIPELINE_NOTIFY_CHANNEL_CAPACITY);
@@ -261,8 +260,6 @@ impl RunnerInteraction {
                 drop(cache);
                 let pipeline = self
                     .db
-                    .lock()
-                    .await
                     .get_pipeline_for_monitoring(tenant_id, pipeline_name)
                     .await?;
                 let cached_descriptor: CachedPipelineDescr = pipeline.into();
@@ -608,8 +605,6 @@ impl RunnerInteraction {
         // Retrieve pipeline
         let pipeline = self
             .db
-            .lock()
-            .await
             .get_pipeline_for_monitoring(tenant_id, pipeline_name)
             .await?;
 
@@ -676,8 +671,6 @@ impl RunnerInteraction {
     ) -> Result<HttpResponse, ManagerError> {
         let pipeline = self
             .db
-            .lock()
-            .await
             .get_pipeline_for_monitoring(tenant_id, pipeline_name)
             .await?;
         let url = format!(

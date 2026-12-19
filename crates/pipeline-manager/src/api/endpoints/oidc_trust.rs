@@ -85,7 +85,7 @@ pub(crate) async fn list_oidc_trust(
     state: WebData<ServerState>,
     tenant_id: ReqData<TenantId>,
 ) -> Result<HttpResponse, ManagerError> {
-    let items = state.db.lock().await.list_oidc_trust(*tenant_id).await?;
+    let items = state.db.list_oidc_trust(*tenant_id).await?;
     Ok(HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoCache]))
         .json(&items))
@@ -115,12 +115,7 @@ pub(crate) async fn get_oidc_trust(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ManagerError> {
     let name = path.into_inner();
-    let item = state
-        .db
-        .lock()
-        .await
-        .get_oidc_trust(*tenant_id, &name)
-        .await?;
+    let item = state.db.get_oidc_trust(*tenant_id, &name).await?;
     Ok(HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoCache]))
         .json(&item))
@@ -165,8 +160,6 @@ pub(crate) async fn post_oidc_trust(
     // permitted character set, and the issuer and subject against being empty.
     state
         .db
-        .lock()
-        .await
         .create_oidc_trust(
             *tenant_id,
             new_id,
@@ -211,12 +204,7 @@ pub(crate) async fn delete_oidc_trust(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ManagerError> {
     let name = path.into_inner();
-    state
-        .db
-        .lock()
-        .await
-        .delete_oidc_trust(*tenant_id, &name)
-        .await?;
+    state.db.delete_oidc_trust(*tenant_id, &name).await?;
     info!("Deleted OIDC trust '{name}' (tenant: {})", *tenant_id);
     Ok(HttpResponse::Ok().finish())
 }

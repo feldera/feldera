@@ -755,8 +755,6 @@ pub(crate) async fn get_pipeline_metrics(
 
     let pipeline = state
         .db
-        .lock()
-        .await
         .get_pipeline_for_monitoring(*tenant_id, &pipeline_name)
         .await?;
     let pipelines = std::slice::from_ref(&pipeline);
@@ -974,12 +972,7 @@ pub(crate) async fn extract_pipeline_dataflow_graph(
     pipeline_name: &str,
 ) -> Result<feldera_ir::Dataflow, ManagerError> {
     // Get pipeline from database
-    let pipeline = state
-        .db
-        .lock()
-        .await
-        .get_pipeline(tenant_id, pipeline_name)
-        .await?;
+    let pipeline = state.db.get_pipeline(tenant_id, pipeline_name).await?;
 
     // Extract dataflow from program_info
     if let Some(program_info_value) = &pipeline.program_info {
@@ -1345,8 +1338,6 @@ pub(crate) async fn get_checkpoint_status(
         .await;
     state
         .db
-        .lock()
-        .await
         .increment_notify_counter(*tenant_id, &pipeline_name)
         .await?;
     result
@@ -1477,8 +1468,6 @@ pub(crate) async fn get_checkpoints(
         .await;
     state
         .db
-        .lock()
-        .await
         .increment_notify_counter(*tenant_id, &pipeline_name)
         .await?;
     result
@@ -1779,8 +1768,6 @@ pub(crate) async fn post_pipeline_pause(
         .await?;
     state
         .db
-        .lock()
-        .await
         .increment_notify_counter(*tenant_id, &pipeline_name)
         .await?;
 
@@ -1844,8 +1831,6 @@ pub(crate) async fn post_pipeline_resume(
         .await?;
     state
         .db
-        .lock()
-        .await
         .increment_notify_counter(*tenant_id, &pipeline_name)
         .await?;
 
@@ -1935,8 +1920,6 @@ pub(crate) async fn post_pipeline_activate(
             .await?;
         state
             .db
-            .lock()
-            .await
             .increment_notify_counter(*tenant_id, &pipeline_name)
             .await?;
 
@@ -2038,8 +2021,6 @@ pub(crate) async fn post_pipeline_approve(
             .await?;
         state
             .db
-            .lock()
-            .await
             .increment_notify_counter(*tenant_id, &pipeline_name)
             .await?;
 
