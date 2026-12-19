@@ -70,6 +70,19 @@ Source edition can be found on github.
   as `dbsp_connectors=debug`, no longer selects the lines with the new target:
   use `debug`, or add `feldera_user_data=debug`.
 
+- Connectors: the Delta Lake input connector has a new transaction mode,
+  `transaction_mode: manual`, in which a client sets the table version that
+  the connector ingests up to.  The client sends the `set_target_version`
+  command to the new endpoint
+  `POST /v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/command`,
+  and the connector ingests the table up to that version in one transaction.
+  A client that sends the commands for several connectors in one
+  [transaction](/pipelines/transactions#transaction-api) ingests versions of
+  several tables as one change.  The Python SDK has
+  `Pipeline.set_delta_target_version` and `Pipeline.advance_delta_tables` for
+  this.  See
+  [setting the table version from a client](/connectors/sources/delta#setting-the-table-version-from-a-client).
+
 - Output connector status now includes a `record` field when an error quotes
   rows from a failed Postgres statement, an oversized CSV or JSON record,
   a JSON record with a very large weight, or a duplicate index key and its
