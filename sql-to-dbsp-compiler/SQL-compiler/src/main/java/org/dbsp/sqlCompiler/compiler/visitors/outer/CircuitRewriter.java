@@ -42,6 +42,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPTopKKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.DBSPDeclaration;
@@ -457,6 +458,30 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                     .to(DBSPLinearAggregateKernelOperator.class);
         }
         this.map(operator, result, true);
+    }
+
+    @Override
+    public void postorder(DBSPTopKKernelOperator operator) {
+        DBSPType outputType = this.transform(operator.outputType);
+        DBSPExpression function = this.transform(operator.getFunction());
+        DBSPClosureExpression outputProducer = this.transform(operator.outputProducer)
+                .to(DBSPClosureExpression.class);
+        DBSPExpression limit = this.transform(operator.limit);
+        OutputPort changes = this.mapped(operator.left());
+        OutputPort before = this.mapped(operator.right());
+        DBSPSimpleOperator result = operator;
+        if (!outputType.sameType(operator.outputType)
+                || function != operator.function
+                || limit != operator.limit
+                || outputProducer != operator.outputProducer
+                || !changes.equals(operator.left())
+                || !before.equals(operator.right())) {
+            result = new DBSPTopKKernelOperator(operator.getRelNode(), operator.numbering, function, limit,
+                    outputProducer, outputType.to(DBSPTypeIndexedZSet.class),
+                    changes, before)
+                    .copyAnnotations(operator);
+        }
+        this.map(operator, result);
     }
 
     @Override
