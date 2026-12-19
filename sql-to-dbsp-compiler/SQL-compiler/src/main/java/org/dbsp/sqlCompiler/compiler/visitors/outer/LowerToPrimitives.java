@@ -9,6 +9,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinIndexOperator;
@@ -29,9 +30,12 @@ import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperato
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPJoinKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPReorderOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPTopKKernelOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPComparatorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
@@ -513,5 +517,54 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         var difference = this.inheritAnnotations(operator, region,
                 new DBSPAtomicSumOperator(node, left, negated.outputPort()), antijoin);
         this.map(operator.outputPort(), difference.outputPort(), true);
+    }
+
+    /** The incremental top-k: a Reorder orders the values of each key by the comparator of the
+     * top-k, and the kernel reads the changes of the ordered stream and its integral before the
+     * step.  Top-ks of one stream with one comparator share the Reorder and its integral.
+     * <pre>{@code
+     *              input
+     *                |
+     *                v
+     *           [ Reorder ]
+     *                |
+     *                v
+     *         [ Accumulator ]
+     * 0: spine  |         | 1: changes
+     *           v         |
+     *   [ IntegralInput ] |
+     *           :         |
+     *           v         |
+     *  [ IntegralOutput ] |
+     *   before  |         |
+     *           v         v
+     *         [ TopKKernel ] --> output
+     * }</pre> */
+    @Override
+    public void postorder(DBSPIndexedTopKOperator operator) {
+        OutputPort input = this.mapped(operator.input());
+        // The top-k is IIncremental, so its input is a stream of changes
+        Utilities.enforce(input.kind() == StreamKind.DELTA,
+                () -> "Top-k " + operator + " reads " + input.kind());
+        CalciteRelNode node = operator.getRelNode();
+        RegionAnnotation region = this.newRegion(operator);
+        @Nullable String topK = streamId(operator.outputPort());
+        DBSPComparatorExpression comparator = operator.getFunction().to(DBSPComparatorExpression.class);
+        var reorder = this.inheritAnnotations(operator, region,
+                new DBSPReorderOperator(node, comparator, List.of(), input), extend(topK, ".reorder"));
+        this.addOperator(reorder);
+        @Nullable String ordered = streamId(reorder.outputPort());
+        var changes = this.inheritAnnotations(operator, region,
+                new DBSPAccumulatorOperator(node, reorder.outputPort()), extend(ordered, ".accumulator"));
+        this.addOperator(changes);
+        var integral = this.addIntegral(
+                operator, region, changes.getOutput(0), extend(ordered, ".shard_accintegral"));
+        // The output of the top-k keeps the id of the top-k
+        var kernel = this.inheritAnnotations(operator, region,
+                new DBSPTopKKernelOperator(node, operator.numbering, operator.getFunction(), operator.limit,
+                        operator.outputProducer, operator.getOutputIndexedZSetType(),
+                        changes.getOutput(1), integral.output.outputPort()),
+                topK);
+        this.map(operator.outputPort(), kernel.outputPort(), true);
     }
 }

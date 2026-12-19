@@ -327,6 +327,14 @@ public abstract class CircuitVisitor
         return this.preorder((DBSPBinaryOperator) node);
     }
 
+    public VisitDecision preorder(DBSPReorderOperator node) {
+        return this.preorder((DBSPUnaryOperator) node);
+    }
+
+    public VisitDecision preorder(DBSPTopKKernelOperator node) {
+        return this.preorder((DBSPBinaryOperator) node);
+    }
+
     public VisitDecision preorder(DBSPLinearAggregateKernelOperator node) {
         return this.preorder((DBSPOperator) node);
     }
@@ -743,6 +751,14 @@ public abstract class CircuitVisitor
     }
 
     public void postorder(DBSPJoinKernelOperator node) {
+        this.postorder((DBSPBinaryOperator) node);
+    }
+
+    public void postorder(DBSPReorderOperator node) {
+        this.postorder((DBSPUnaryOperator) node);
+    }
+
+    public void postorder(DBSPTopKKernelOperator node) {
         this.postorder((DBSPBinaryOperator) node);
     }
 

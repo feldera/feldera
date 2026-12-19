@@ -11,6 +11,7 @@ import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOutputOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPReorderOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.util.Utilities;
@@ -19,7 +20,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 /** Serializes as JSON a circuit by writing operators represented as pairs of halves
- * as a single node each. */
+ * as a single node each, and each Reorder with the layout of its output. */
 public class Gen2JsonVisitor extends ToJsonOuterVisitor {
     /** The class name of the node written for the two halves of an integral.  Output 0 of the
      * node is the stream of the output half: the integral before the step. */
@@ -120,6 +121,30 @@ public class Gen2JsonVisitor extends ToJsonOuterVisitor {
     @Override
     public VisitDecision preorder(DBSPDelayOutputOperator operator) {
         return this.fused(operator, DBSPDelayOperator.class.getSimpleName());
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPReorderOperator operator) {
+        if (super.preorder(operator).stop())
+            return VisitDecision.STOP;
+        // For each output value column, the input value column it holds
+        this.label("columns");
+        this.stream.beginArray();
+        for (int column: operator.columns())
+            this.stream.append(column);
+        this.stream.endArray();
+        // One entry for each leading output column, the most significant first; the other
+        // columns are ascending with NULL first
+        this.label("order");
+        this.stream.beginArray();
+        for (DBSPReorderOperator.SortKey key: operator.sortKeys()) {
+            this.stream.beginObject()
+                    .label("descending").append(key.descending())
+                    .label("nullsFirst").append(key.nullsFirst());
+            this.stream.endObject();
+        }
+        this.stream.endArray();
+        return VisitDecision.CONTINUE;
     }
 
     /** The node of the output half contains the input half */

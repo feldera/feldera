@@ -13,6 +13,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
@@ -35,6 +36,8 @@ import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDistinctKernelOperat
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralInputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPIntegralOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPJoinKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPReorderOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPTopKKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
@@ -52,8 +55,10 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteEmptyRel;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlCreateView;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.EquivalenceContext;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerRewriteVisitor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPComparatorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
@@ -61,6 +66,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeStruct;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeWeight;
@@ -756,13 +762,15 @@ public class PrimitivesTests extends SqlIoTest {
     }
 
     /** A circuit rewriter applies its transform to the list of aggregates of the kernel of an
-     * aggregate, and to the two functions of the kernel of a linear aggregate. */
+     * aggregate, to the two functions of the kernel of a linear aggregate, and to the comparator
+     * of a Reorder and the fields of the kernel of a top-k. */
     @Test
     public void rewriterTransformsKernels() {
         DBSPCompiler compiler = this.gen2Compiler("""
                 CREATE TABLE t(k INT, v INT);
                 CREATE VIEW a AS SELECT k, ARRAY_AGG(v) FROM t GROUP BY k;
-                CREATE VIEW s AS SELECT k, SUM(v) FROM t GROUP BY k;""");
+                CREATE VIEW s AS SELECT k, SUM(v) FROM t GROUP BY k;
+                CREATE VIEW o AS SELECT * FROM (SELECT k, v FROM t ORDER BY v LIMIT 3);""");
         DBSPCircuit circuit = new Gen2Lowering(compiler).apply(finalCircuit(compiler));
         // A transform that builds every expression again
         InnerRewriteVisitor rebuild = new InnerRewriteVisitor(compiler, true) {};
@@ -776,6 +784,12 @@ public class PrimitivesTests extends SqlIoTest {
         DBSPLinearAggregateKernelOperator newLinear = single(rewritten, DBSPLinearAggregateKernelOperator.class);
         Assert.assertNotSame(linear.function, newLinear.function);
         Assert.assertNotSame(linear.postProcess, newLinear.postProcess);
+        DBSPReorderOperator reorder = single(circuit, DBSPReorderOperator.class);
+        DBSPReorderOperator newReorder = single(rewritten, DBSPReorderOperator.class);
+        Assert.assertNotSame(reorder.getFunction(), newReorder.getFunction());
+        DBSPTopKKernelOperator topK = single(circuit, DBSPTopKKernelOperator.class);
+        DBSPTopKKernelOperator newTopK = single(rewritten, DBSPTopKKernelOperator.class);
+        Assert.assertNotSame(topK.outputProducer, newTopK.outputProducer);
     }
 
     /** The atomic sum of an aggregate without GROUP BY becomes a Sum of its three inputs, an
@@ -861,6 +875,120 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertEquals(accumulatorOf(circuit, sum.outputPort()).getOutput(1), consolidate.input());
         // The output of the subtraction keeps the id of the subtraction
         Assert.assertEquals(hash(subtract), hash(consolidate));
+    }
+
+    /** A top-k becomes a Reorder of its input by the comparator of the top-k, an accumulator and
+     * the two halves of the integral of the Reorder, and a kernel that reads the changes of the
+     * Reorder and its integral before the step.  The kernel carries the fields of the top-k. */
+    @Test
+    public void topKBecomesKernel() {
+        DBSPCompiler compiler = this.gen2Compiler("""
+                CREATE TABLE t(k INT, v INT);
+                CREATE VIEW o AS SELECT * FROM (SELECT k, v FROM t ORDER BY v LIMIT 3);""");
+        DBSPCircuit unlowered = finalCircuit(compiler);
+        DBSPIndexedTopKOperator topK = single(unlowered, DBSPIndexedTopKOperator.class);
+        DBSPCircuit circuit = new Gen2Lowering(compiler).apply(unlowered);
+        new TestSerialize(compiler).apply(circuit);
+        Assert.assertTrue(all(circuit, DBSPIndexedTopKOperator.class).isEmpty());
+        DBSPReorderOperator reorder = single(circuit, DBSPReorderOperator.class);
+        DBSPTopKKernelOperator kernel = single(circuit, DBSPTopKKernelOperator.class);
+        DBSPAccumulatorOperator accumulator = accumulatorOf(circuit, reorder.outputPort());
+        DBSPIntegralInputOperator integral = single(circuit, DBSPIntegralInputOperator.class);
+        Assert.assertEquals(accumulator.getOutput(0), integral.input());
+        Assert.assertEquals(accumulator.getOutput(1), kernel.left());
+        Assert.assertEquals(integral.output.outputPort(), kernel.right());
+        // The output of the top-k keeps the id of the top-k
+        Assert.assertEquals(hash(topK), hash(kernel));
+        Assert.assertTrue(EquivalenceContext.equiv(topK.getFunction(), reorder.getFunction()));
+        Assert.assertEquals(topK.numbering, kernel.numbering);
+        Assert.assertTrue(EquivalenceContext.equiv(topK.limit, kernel.limit));
+        Assert.assertTrue(EquivalenceContext.equiv(topK.outputProducer, kernel.outputProducer));
+    }
+
+    /** Two top-ks of one stream with one comparator and different limits share the Reorder, its
+     * accumulator and its integral, and each has a kernel. */
+    @Test
+    public void topKsShareReorder() {
+        DBSPCircuit circuit = this.gen2Circuit("""
+                CREATE TABLE t(k INT, v INT);
+                CREATE VIEW o3 AS SELECT * FROM (SELECT k, v FROM t ORDER BY v LIMIT 3);
+                CREATE VIEW o5 AS SELECT * FROM (SELECT k, v FROM t ORDER BY v LIMIT 5);""");
+        DBSPReorderOperator reorder = single(circuit, DBSPReorderOperator.class);
+        DBSPAccumulatorOperator accumulator = accumulatorOf(circuit, reorder.outputPort());
+        DBSPIntegralInputOperator integral = single(circuit, DBSPIntegralInputOperator.class);
+        List<DBSPTopKKernelOperator> kernels = all(circuit, DBSPTopKKernelOperator.class);
+        Assert.assertEquals(2, kernels.size());
+        for (DBSPTopKKernelOperator kernel : kernels) {
+            Assert.assertEquals(accumulator.getOutput(1), kernel.left());
+            Assert.assertEquals(integral.output.outputPort(), kernel.right());
+        }
+    }
+
+    /** The output type of a Reorder has the order columns first, and the accumulator and the
+     * integral after it have the same type.  The JSON for the Gen-2 engine also writes the input
+     * column of each output column and the direction and place of NULL of each order column,
+     * and no field of the top-k. */
+    @Test
+    public void reorderCollatesItsOutput() throws JsonProcessingException {
+        DBSPCompiler compiler = this.gen2Compiler("""
+                CREATE TABLE t(k INT, v VARCHAR, w DOUBLE);
+                CREATE VIEW o AS SELECT * FROM (SELECT k, v, w FROM t ORDER BY v DESC, w ASC NULLS FIRST LIMIT 3);""");
+        DBSPCircuit circuit = lowered(compiler);
+        DBSPReorderOperator reorderOperator = single(circuit, DBSPReorderOperator.class);
+        DBSPTypeTupleBase input = reorderOperator.input().getOutputIndexedZSetType().elementType.to(DBSPTypeTupleBase.class);
+        DBSPTypeTupleBase output = reorderOperator.getOutputIndexedZSetType().elementType.to(DBSPTypeTupleBase.class);
+        Assert.assertTrue(output.sameType(input.project(List.of(1, 2, 0))));
+        DBSPAccumulatorOperator accumulator = accumulatorOf(circuit, reorderOperator.outputPort());
+        DBSPIntegralInputOperator integral = single(circuit, DBSPIntegralInputOperator.class);
+        Assert.assertTrue(accumulator.outputType(0).sameType(reorderOperator.outputType()));
+        Assert.assertTrue(integral.output.outputType().sameType(reorderOperator.outputType()));
+        JsonNode json = gen2Json(compiler, circuit);
+        List<JsonNode> reorders = new ArrayList<>();
+        for (JsonNode operator: json.get("allOperators"))
+            if (operator.get("class").asText().equals(DBSPReorderOperator.class.getSimpleName()))
+                reorders.add(operator);
+        Assert.assertEquals(1, reorders.size());
+        JsonNode reorder = reorders.get(0);
+        Assert.assertEquals("[1,2,0]", reorder.get("columns").toString());
+        Assert.assertEquals("[{\"descending\":true,\"nullsFirst\":false},{\"descending\":false,\"nullsFirst\":true}]",
+                reorder.get("order").toString());
+        Assert.assertEquals(3, reorder.get("outputType").get("elementType").get("tupFields").size());
+        for (String field : List.of("collates", "limit", "numbering", "outputProducer"))
+            Assert.assertFalse(field, reorder.has(field));
+    }
+
+    /** A Reorder that makes a NOT NULL column nullable has the nullable column in its output
+     * type, keeps it through a JSON round trip, and is not equivalent to a Reorder that keeps
+     * the column NOT NULL. */
+    @Test
+    public void reorderMakesColumnsNullable() {
+        DBSPCompiler compiler = this.gen2Compiler("""
+                CREATE TABLE t(k INT, v INT NOT NULL);
+                CREATE VIEW o AS SELECT * FROM (SELECT k, v FROM t ORDER BY v LIMIT 3);""");
+        DBSPCircuit circuit = new CircuitCloneVisitor(compiler, false) {
+            @Override
+            public void postorder(DBSPReorderOperator operator) {
+                super.postorder(operator);
+                // A second Reorder of the same input, which nothing reads
+                DBSPComparatorExpression comparator = operator.getFunction().to(DBSPComparatorExpression.class);
+                OutputPort input = this.mapped(operator.input());
+                this.addOperator(new DBSPReorderOperator(operator.getRelNode(), comparator, List.of(0), input));
+            }
+        }.apply(lowered(compiler));
+        List<DBSPReorderOperator> reorders = all(circuit, DBSPReorderOperator.class);
+        Assert.assertEquals(2, reorders.size());
+        DBSPReorderOperator notNull = reorders.get(0).nullable.isEmpty() ? reorders.get(0) : reorders.get(1);
+        DBSPReorderOperator nullable = reorders.get(0).nullable.isEmpty() ? reorders.get(1) : reorders.get(0);
+        // v is value column 1 of the input and value column 0 of the output
+        DBSPTypeTupleBase input = nullable.input().getOutputIndexedZSetType().elementType.to(DBSPTypeTupleBase.class);
+        DBSPTypeTupleBase output = nullable.getOutputIndexedZSetType().elementType.to(DBSPTypeTupleBase.class);
+        Assert.assertFalse(input.getFieldType(1).mayBeNull);
+        Assert.assertTrue(output.getFieldType(0).mayBeNull);
+        Assert.assertFalse(nullable.equivalent(notNull));
+        DBSPCircuit decoded = new TestSerialize(compiler).apply(circuit);
+        List<List<Integer>> masks = Linq.map(all(decoded, DBSPReorderOperator.class), r -> r.nullable);
+        Assert.assertTrue(masks.contains(List.of(0)));
+        Assert.assertTrue(masks.contains(List.of()));
     }
 
     /** NOW() is a chain aggregate; a join reads its output. */
@@ -978,6 +1106,7 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE VIEW sm AS SELECT k, SUM(v) FROM u GROUP BY k;
                 CREATE VIEW g AS SELECT MAX(v) FROM u;
                 CREATE VIEW o AS SELECT * FROM (SELECT k, v FROM u ORDER BY v LIMIT 5 OFFSET 2);
+                CREATE VIEW tk AS SELECT * FROM (SELECT k, v FROM u ORDER BY v DESC LIMIT 2);
                 CREATE VIEW lf AS SELECT t.k, t.v, u.v AS w FROM t LEFT JOIN u ON t.k = u.k AND t.v > u.v;""");
         DBSPCircuit circuit = finalCircuit(compiler);
         Set<String> beforeLowering = persistentIds(circuit);
