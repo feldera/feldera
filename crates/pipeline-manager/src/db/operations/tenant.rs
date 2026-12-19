@@ -193,6 +193,13 @@ async fn displace_name_holder(
     keep: TenantId,
     name: &str,
 ) -> Result<Option<TenantInfo>, DBError> {
+    // Two renames that take the name of each other change the same two rows. Each locks both
+    // rows in id order first, so that neither waits for the other while it holds a row.
+    let stmt = txn
+        .prepare_cached("SELECT id FROM tenant WHERE id = $1 OR tenant = $2 ORDER BY id FOR UPDATE")
+        .await?;
+    txn.query(&stmt, &[&keep.0, &name]).await?;
+
     let stmt = txn
         .prepare_cached(
             "UPDATE tenant SET tenant = tenant || ' (' || id || ')' \

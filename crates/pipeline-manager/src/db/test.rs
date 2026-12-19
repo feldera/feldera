@@ -1515,25 +1515,9 @@ async fn delete_tenant_counts_a_concurrent_pipeline_creation() {
         .get(0);
 
     // The creation commits only after Postgres reports that the delete waits for it.
-    let observer = db.pool.get().await.unwrap();
-    let count_backends_waiting_for_creator =
-        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
     let delete = db.delete_tenant(tenant);
     tokio::pin!(delete);
-    loop {
-        let is_delete_waiting = async {
-            let row = observer
-                .query_one(count_backends_waiting_for_creator, &[&creator_pid])
-                .await
-                .unwrap();
-            row.get::<_, i64>(0) > 0
-        };
-        tokio::select! {
-            biased;
-            deleted = &mut delete => panic!("the delete did not wait for the creation: {deleted:?}"),
-            is_waiting = is_delete_waiting => if is_waiting { break },
-        }
-    }
+    poll_until_blocked_by(db, creator_pid, delete.as_mut()).await;
     creation.commit().await.unwrap();
 
     assert!(matches!(
@@ -1541,6 +1525,90 @@ async fn delete_tenant_counts_a_concurrent_pipeline_creation() {
         DBError::TenantNotEmpty { pipelines: 1, .. }
     ));
     db.get_pipeline(tenant, "p").await.unwrap();
+}
+
+/// Polls `waiter` until Postgres reports that a backend waits for a lock of the backend
+/// `holder_pid`. Panics if `waiter` completes first.
+async fn poll_until_blocked_by<F>(
+    db: &StoragePostgres,
+    holder_pid: i32,
+    mut waiter: std::pin::Pin<&mut F>,
+) where
+    F: Future,
+    F::Output: Debug,
+{
+    let observer = db.pool.get().await.unwrap();
+    let count_backends_waiting_for_holder =
+        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
+    loop {
+        let is_waiting = async {
+            let row = observer
+                .query_one(count_backends_waiting_for_holder, &[&holder_pid])
+                .await
+                .unwrap();
+            row.get::<_, i64>(0) > 0
+        };
+        tokio::select! {
+            biased;
+            output = &mut waiter => panic!("the call did not wait for the lock: {output:?}"),
+            is_waiting = is_waiting => if is_waiting { break },
+        }
+    }
+}
+
+/// Two renames that take the name of each other both complete.
+#[tokio::test]
+async fn renames_that_swap_two_tenant_names_both_complete() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let mut tenants = Vec::new();
+    for name in ["a", "b"] {
+        let tenant = db
+            .get_or_create_tenant_id(Uuid::now_v7(), name.to_string(), "p".to_string())
+            .await
+            .unwrap();
+        tenants.push((tenant, name));
+    }
+    tenants.sort_by_key(|(tenant, _)| tenant.0);
+    let [(low, low_name), (high, high_name)] = tenants[..] else {
+        unreachable!("two tenants were created")
+    };
+
+    // An open transaction runs the first half of the rename of `high` to the name of `low`.
+    let mut renamer = db.pool.get().await.unwrap();
+    let rename_high = transaction::begin(&mut renamer).await.unwrap();
+    let renamer_pid: i32 = rename_high
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    rename_high
+        .execute(
+            "UPDATE tenant SET tenant = tenant || ' (' || id || ')' WHERE id = $1",
+            &[&low.0],
+        )
+        .await
+        .unwrap();
+
+    // Its second half runs only after Postgres reports that the rename of `low` waits for it.
+    let rename_low = db.rename_tenant(low, high_name, true);
+    tokio::pin!(rename_low);
+    poll_until_blocked_by(db, renamer_pid, rename_low.as_mut()).await;
+    let complete_rename_high = async {
+        rename_high
+            .execute(
+                "UPDATE tenant SET tenant = $2 WHERE id = $1",
+                &[&high.0, &low_name],
+            )
+            .await
+            .unwrap();
+        rename_high.commit().await.unwrap();
+    };
+    let (renamed_low, ()) = tokio::join!(rename_low, complete_rename_high);
+
+    renamed_low.unwrap();
+    assert_eq!(db.get_tenant_name(low).await.unwrap(), high_name);
+    assert_eq!(db.get_tenant_name(high).await.unwrap(), low_name);
 }
 
 /// A profile refresh is claimed once per span, and again once the token says
