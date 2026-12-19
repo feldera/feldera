@@ -82,7 +82,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -816,45 +815,6 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
             NON_CONSTANT, REDUCIBLE_CONSTANT, IRREDUCIBLE_CONSTANT
         }
 
-        // Expressions with types from the following list (or with operands from
-        // this list) are not constant-folded.
-        // Calcite's evaluation of TIME and TIMESTAMP values is broken: it does not support
-        // TIMESTAMP with precisions above 3, and it converts a TIMESTAMP WITH TIME ZONE to a
-        // string as epoch milliseconds.
-        // The evaluation rules of VARIANT values are different.
-        // Calcite drops the fractional seconds when converting an INTERVAL to a string.
-        private static final EnumSet<SqlTypeName> NOT_EVALUATED = EnumSet.of(
-                SqlTypeName.TIME,
-                SqlTypeName.TIME_WITH_LOCAL_TIME_ZONE,
-                SqlTypeName.TIME_TZ,
-                SqlTypeName.TIMESTAMP,
-                SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE,
-                SqlTypeName.TIMESTAMP_TZ,
-                SqlTypeName.VARIANT);
-
-        /** True for the types whose values the Calcite executor does not compute as Feldera does */
-        private static boolean notEvaluated(SqlTypeName type) {
-            return NOT_EVALUATED.contains(type) || SqlTypeName.INTERVAL_TYPES.contains(type);
-        }
-
-        /** True for the casts that Calcite evaluates differently from Feldera:
-         * <ul>
-         *   <li>a cast of a DECIMAL or floating point value to a string: Calcite and Feldera
-         *       format these numbers differently, e.g., 1.50 and 1.5, or 1.0E-7 and 1e-7</li>
-         *   <li>a cast of a string to DECIMAL: Calcite truncates, e.g., '1.239' to the
-         *       DECIMAL(5, 2) 1.23, where Feldera rounds to 1.24</li>
-         * </ul> */
-        private static boolean castNotEvaluated(RexCall call) {
-            if (call.getKind() != SqlKind.CAST && call.getKind() != SqlKind.SAFE_CAST)
-                return false;
-            SqlTypeName from = call.getOperands().get(0).getType().getSqlTypeName();
-            SqlTypeName to = call.getType().getSqlTypeName();
-            if (to == SqlTypeName.DECIMAL && SqlTypeName.CHAR_TYPES.contains(from))
-                return true;
-            return SqlTypeName.CHAR_TYPES.contains(to)
-                    && (from == SqlTypeName.DECIMAL || SqlTypeName.APPROX_TYPES.contains(from));
-        }
-
         private final boolean treatDynamicCallsAsConstant;
 
         private final List<ReducibleExprLocator.Constancy> stack = new ArrayList<>();
@@ -1032,19 +992,7 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
                         || call.getOperator() instanceof SqlTypeConstructorFunction)) {
                 callConstancy = ReducibleExprLocator.Constancy.NON_CONSTANT;
             }
-            if (notEvaluated(call.getType().getSqlTypeName()))
-                callConstancy = Constancy.NON_CONSTANT;
-            for (RexNode operand : call.getOperands()) {
-                SqlTypeName operandType = operand.getType().getSqlTypeName();
-                if (notEvaluated(operandType))
-                    callConstancy = Constancy.NON_CONSTANT;
-                // Calcite computes on REAL and DOUBLE operands with the IEEE 754 rules,
-                // and Feldera stores -0 as +0 and treats all NaNs as equal: e.g., Calcite
-                // evaluates 1e0 / -0e0 to -Infinity, and Feldera to Infinity
-                if (SqlTypeName.APPROX_TYPES.contains(operandType))
-                    callConstancy = Constancy.NON_CONSTANT;
-            }
-            if (castNotEvaluated(call))
+            if (FelderaRexExecutor.callNotEvaluated(call))
                 callConstancy = Constancy.NON_CONSTANT;
 
             if (callConstancy == ReducibleExprLocator.Constancy.NON_CONSTANT) {

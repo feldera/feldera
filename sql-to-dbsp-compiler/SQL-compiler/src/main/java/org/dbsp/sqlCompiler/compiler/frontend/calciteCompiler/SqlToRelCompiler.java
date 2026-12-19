@@ -67,7 +67,6 @@ import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
-import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.runtime.CalciteContextException;
 import org.apache.calcite.runtime.MapEntry;
 import org.apache.calcite.schema.Function;
@@ -152,6 +151,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlArray
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlUserDefinedAggregationFunction;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.CalciteOptimizer;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.FelderaRexExecutor;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.PropertyList;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlAttributeDefinition;
@@ -361,7 +361,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         // This planner does not do anything.
         // We use a series of planner stages later to perform the real optimizations.
         RelOptPlanner planner = new HepPlanner(new HepProgramBuilder().build());
-        planner.setExecutor(RexUtil.EXECUTOR);
+        planner.setExecutor(FelderaRexExecutor.INSTANCE);
         HintStrategyTable hints = HintStrategyTable.builder()
                 .hintStrategy(HINT_BROADCAST, HintStrategy.builder(HintPredicates.JOIN)
                         .optionChecker(this::checkHintHasArgument)
