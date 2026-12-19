@@ -513,8 +513,6 @@ pub(crate) async fn get_pipeline_support_bundle(
     }
     let (pipeline, bundles) = state
         .db
-        .lock()
-        .await
         .get_support_bundle_data(
             *tenant_id,
             &pipeline_name,

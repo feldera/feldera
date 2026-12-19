@@ -6,7 +6,6 @@ use crate::db::types::monitor::{MonitorStatus, NewClusterMonitorEvent};
 use crate::error::source_error;
 use async_trait::async_trait;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{error, info};
 use uuid::Uuid;
@@ -66,7 +65,7 @@ pub trait ResourcesPoller {
 
 /// Indefinitely monitor the local cluster by polling the endpoints.
 pub async fn cluster_monitor<P: ResourcesPoller>(
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     common_config: CommonConfig,
     mut resources_poller: P,
 ) {
@@ -86,11 +85,7 @@ pub async fn cluster_monitor<P: ResourcesPoller>(
     let mut backoff = MONITOR_INTERVAL;
     loop {
         // Retrieve the latest event
-        let latest_event = db
-            .lock()
-            .await
-            .get_latest_cluster_monitor_event_extended()
-            .await;
+        let latest_event = db.get_latest_cluster_monitor_event_extended().await;
         let latest_event = match latest_event {
             Ok(latest_event) => Some(latest_event),
             Err(e) => {
@@ -189,8 +184,6 @@ pub async fn cluster_monitor<P: ResourcesPoller>(
 
             // Insert new event
             let stored = if let Err(e) = db
-                .lock()
-                .await
                 .new_cluster_monitor_event(
                     Uuid::now_v7(),
                     NewClusterMonitorEvent {
@@ -225,8 +218,6 @@ pub async fn cluster_monitor<P: ResourcesPoller>(
             // Clean up events that no longer need to be retained
             if stored
                 && let Err(e) = db
-                    .lock()
-                    .await
                     .delete_cluster_monitor_events_beyond_retention(
                         MONITOR_RETENTION_HOURS,
                         MONITOR_RETENTION_NUM,

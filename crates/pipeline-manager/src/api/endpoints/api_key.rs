@@ -71,7 +71,7 @@ pub(crate) async fn list_api_keys(
     state: WebData<ServerState>,
     tenant_id: ReqData<TenantId>,
 ) -> Result<HttpResponse, ManagerError> {
-    let api_keys = state.db.lock().await.list_api_keys(*tenant_id).await?;
+    let api_keys = state.db.list_api_keys(*tenant_id).await?;
     Ok(HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoCache]))
         .json(&api_keys))
@@ -104,7 +104,7 @@ pub(crate) async fn get_api_key(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ManagerError> {
     let name = path.into_inner();
-    let api_key = state.db.lock().await.get_api_key(*tenant_id, &name).await?;
+    let api_key = state.db.get_api_key(*tenant_id, &name).await?;
     Ok(HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoCache]))
         .json(&[api_key]))
@@ -151,8 +151,6 @@ pub(crate) async fn post_api_key(
     let generated_api_key = crate::auth::generate_api_key();
     let res = state
         .db
-        .lock()
-        .await
         .store_api_key_hash(*tenant_id, new_id, &req.name, &generated_api_key, role)
         .await
         .map(|_| {
@@ -195,8 +193,6 @@ pub(crate) async fn delete_api_key(
     let name = path.into_inner();
     let resp = state
         .db
-        .lock()
-        .await
         .delete_api_key(*tenant_id, &name)
         .await
         .map(|_| HttpResponse::Ok().finish())?;

@@ -407,7 +407,7 @@ async fn oidc_trust_auth(
     // picked one and a tenant administrator picked the other.
     // The query runs for all issuers. Thus a database outage gives the same
     // error for an operator issuer and for an unknown issuer.
-    let tenant_trusted = match state.db.lock().await.is_trusted_issuer(&iss).await {
+    let tenant_trusted = match state.db.is_trusted_issuer(&iss).await {
         Ok(trusted) => trusted,
         Err(e) => {
             error!("Trusted-issuer check failed for '{iss}': {e}");
@@ -483,11 +483,10 @@ async fn oidc_trust_auth(
         .config
         .owner_trusts
         .admits(&iss, &token_data.claims.sub, &audiences);
-    let matches = {
-        let db = state.db.lock().await;
-        db.match_oidc_trust(&iss, &token_data.claims.sub, &audiences)
-            .await
-    };
+    let matches = state
+        .db
+        .match_oidc_trust(&iss, &token_data.claims.sub, &audiences)
+        .await;
     let matches = match matches {
         Ok(m) => m,
         Err(e) => {
@@ -517,10 +516,7 @@ async fn oidc_trust_auth(
     // tenant routes on a deployment that has no tenants yet. Owner wins over any
     // tenant-scoped match.
     if owner_trust {
-        let acting = {
-            let db = state.db.lock().await;
-            resolve_owner_acting_tenant(&db, req.headers(), DEFAULT_TENANT_ID).await
-        };
+        let acting = resolve_owner_acting_tenant(&state.db, req.headers(), DEFAULT_TENANT_ID).await;
         let acting = match acting {
             Ok(t) => t,
             Err(e) => return Err((e, req)),
@@ -546,10 +542,7 @@ async fn oidc_trust_auth(
     };
     let (acting_tenant, role) = match selector {
         Some(selector) => {
-            let selected = {
-                let db = state.db.lock().await;
-                db.resolve_tenant_selector(&selector).await
-            };
+            let selected = state.db.resolve_tenant_selector(&selector).await;
             // Unknown tenant name/UUID surfaces as 404; a known tenant the token
             // is not trusted in is 403.
             let selected = match selected {
@@ -613,7 +606,7 @@ async fn owner_home_tenant(
     let Ok(name) = token_data.tenant_name(&state.config, &empty) else {
         return Ok(DEFAULT_TENANT_ID);
     };
-    let db = state.db.lock().await;
+    let db = &state.db;
     if state.config.provision_on_login {
         db.get_or_create_tenant_id(Uuid::now_v7(), name, provider.to_string())
             .await
@@ -643,7 +636,7 @@ async fn provision_login(
     email: Option<&str>,
 ) -> Result<(), DBError> {
     if !state.config.provision_on_login {
-        let db = state.db.lock().await;
+        let db = &state.db;
         db.get_or_create_user(Uuid::now_v7(), provider, subject, email)
             .await?;
         return Ok(());
@@ -656,7 +649,7 @@ async fn provision_login(
         let Some(name) = derived_tenant_name(&state.config, provider, subject) else {
             return Ok(());
         };
-        let db = state.db.lock().await;
+        let db = &state.db;
         db.resolve_login(
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -676,7 +669,7 @@ async fn provision_login(
         None if listed.len() == 1 => Some(listed[0].clone()),
         None => None,
     };
-    let db = state.db.lock().await;
+    let db = &state.db;
     if let Some(name) = &candidate {
         db.resolve_login(
             Uuid::now_v7(),
@@ -761,8 +754,6 @@ async fn refresh_user_profile(
 ) -> anyhow::Result<()> {
     let claimed = state
         .db
-        .lock()
-        .await
         .claim_profile_refresh(
             Uuid::now_v7(),
             provider,
@@ -786,8 +777,6 @@ async fn refresh_user_profile(
         fetch_user_profile(&endpoint, subject, token, destination, &state.oidc_clients).await?;
     state
         .db
-        .lock()
-        .await
         .store_user_profile(provider, subject, &profile)
         .await?;
     Ok(())
@@ -811,7 +800,7 @@ async fn select_acting_tenant(
             _ => Err(DBError::AmbiguousTenantMembership),
         };
     };
-    let tenant = match state.db.lock().await.get_tenant(sel).await {
+    let tenant = match state.db.get_tenant(sel).await {
         Ok(tenant) => Some(tenant),
         Err(DBError::UnknownTenantName { .. }) => None,
         Err(e) => return Err(e),
@@ -895,10 +884,7 @@ async fn bearer_auth(
                         ));
                     }
                 };
-                let acting = {
-                    let db = state.db.lock().await;
-                    resolve_owner_acting_tenant(&db, req.headers(), home).await
-                };
+                let acting = resolve_owner_acting_tenant(&state.db, req.headers(), home).await;
                 let acting_tenant = match acting {
                     Ok(t) => t,
                     Err(e) => return Err((e, req)),
@@ -936,13 +922,10 @@ async fn bearer_auth(
                 ));
             }
 
-            let memberships = {
-                let db = state.db.lock().await;
-                match db.list_user_memberships(&provider, &subject).await {
-                    Ok((memberships, _)) => memberships,
-                    Err(e) => {
-                        return Err((crate::error::ManagerError::from(e).into(), req));
-                    }
+            let memberships = match state.db.list_user_memberships(&provider, &subject).await {
+                Ok((memberships, _)) => memberships,
+                Err(e) => {
+                    return Err((crate::error::ManagerError::from(e).into(), req));
                 }
             };
 
@@ -1018,10 +1001,7 @@ async fn api_key_auth(
 ) -> Result<ServiceRequest, (actix_web::error::Error, ServiceRequest)> {
     // Check for an API-key
     let ad = req.app_data::<Data<ServerState>>();
-    let validate = {
-        let db = &ad.unwrap().db.lock().await;
-        db.validate_api_key(api_key_str).await
-    };
+    let validate = ad.unwrap().db.validate_api_key(api_key_str).await;
     match validate {
         Ok((tenant_id, role)) => {
             let selector = match tenant_selector(req.headers()) {
@@ -1029,13 +1009,7 @@ async fn api_key_auth(
                 Err(e) => return Err((e, req)),
             };
             if let Some(selector) = selector {
-                let selected = ad
-                    .unwrap()
-                    .db
-                    .lock()
-                    .await
-                    .resolve_tenant_selector(selector)
-                    .await;
+                let selected = ad.unwrap().db.resolve_tenant_selector(selector).await;
                 match selected {
                     Ok(selected) if selected == tenant_id => {}
                     Ok(_) | Err(DBError::UnknownTenantName { .. }) => {
@@ -2297,7 +2271,7 @@ mod test {
             .await
             .unwrap();
         }
-        let db = Arc::new(Mutex::new(conn));
+        let db = Arc::new(conn);
         let state = actix_web::web::Data::new(
             ServerState::new(
                 common_config,
@@ -2970,7 +2944,7 @@ mod test {
         )
         .await;
         {
-            let db = state.db.lock().await;
+            let db = &state.db;
             let tenant = db
                 .get_or_create_tenant_id(Uuid::now_v7(), "t".to_string(), "p".to_string())
                 .await
@@ -3087,7 +3061,7 @@ mod test {
         assert!(sent.elapsed() < super::FEDERATED_REJECTION_FLOOR);
 
         // A database outage gives the same reply for an operator issuer.
-        state.db.lock().await.pool.close();
+        state.db.pool.close();
         let mut outage = vec![];
         for iss in ["https://other.example.com", OPERATOR] {
             let req = test::TestRequest::get()

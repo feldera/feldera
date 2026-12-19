@@ -1031,8 +1031,6 @@ impl SupportBundleData {
     ) -> BundleResult<Vec<u8>> {
         let events = state
             .db
-            .lock()
-            .await
             .list_pipeline_monitor_events_extended(tenant_id, pipeline_name.to_string())
             .await
             .map_err(|e| e.to_string())?;
@@ -1250,12 +1248,7 @@ impl SupportBundleData {
         tenant_id: TenantId,
         pipeline_name: &str,
     ) -> Result<Vec<u8>, ManagerError> {
-        let mut pipeline = state
-            .db
-            .lock()
-            .await
-            .get_pipeline(tenant_id, pipeline_name)
-            .await?;
+        let mut pipeline = state.db.get_pipeline(tenant_id, pipeline_name).await?;
         if let Some(serde_json::Value::Object(program_info)) = &mut pipeline.program_info {
             program_info.shift_remove("dataflow");
         }
@@ -1583,8 +1576,6 @@ impl SupportDataCollector {
         let running_pipelines = self
             .state
             .db
-            .lock()
-            .await
             .list_pipelines_across_all_tenants_for_monitoring()
             .await?;
 
@@ -1689,8 +1680,6 @@ impl SupportDataCollector {
         let pipeline = match self
             .state
             .db
-            .lock()
-            .await
             .get_pipeline_by_id_for_monitoring(entry.tenant_id, entry.pipeline_id)
             .await
         {
@@ -1779,7 +1768,7 @@ impl SupportDataCollector {
         support_bundle: &SupportBundleData,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Get a client from the pool and create a transaction
-        let mut client = self.state.db.lock().await.pool.get().await?;
+        let mut client = self.state.db.pool.get().await?;
         let txn = transaction::begin(&mut client).await?;
 
         store_support_data_collection(&txn, pipeline_id, tenant_id, support_bundle).await?;
@@ -1793,7 +1782,7 @@ impl SupportDataCollector {
         &self,
         pipeline_id: PipelineId,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let mut client = self.state.db.lock().await.pool.get().await?;
+        let mut client = self.state.db.pool.get().await?;
         let txn = transaction::begin(&mut client).await?;
         let r =
             cleanup_old_support_data_collections(&txn, pipeline_id, self.retention_count as i64)
@@ -1860,7 +1849,7 @@ mod tests {
     use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
     use serde_json::json;
     use std::sync::Arc;
-    use tokio::sync::Mutex;
+
     use tokio::time::{Duration, sleep};
     use uuid::Uuid;
 
@@ -2620,7 +2609,7 @@ mod tests {
         // Setup test database and server state
         crate::ensure_default_crypto_provider();
         let (db, _temp_dir) = setup_pg().await;
-        let db: Arc<Mutex<crate::db::storage_postgres::StoragePostgres>> = Arc::new(Mutex::new(db));
+        let db: Arc<crate::db::storage_postgres::StoragePostgres> = Arc::new(db);
         let state: Arc<ServerState> = Arc::new(ServerState::test_state(db.clone()).await);
 
         // Create a tenant and pipeline
@@ -2629,110 +2618,92 @@ mod tests {
         let pipeline_id = PipelineId(Uuid::now_v7());
 
         // Create a pipeline
-        db.lock()
-            .await
-            .new_pipeline(tenant_id, pipeline_id.0, "v0", PipelineDescr::test_descr())
+        db.new_pipeline(tenant_id, pipeline_id.0, "v0", PipelineDescr::test_descr())
             .await
             .unwrap();
 
         // Set program status to success (required for deployment)
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_sql_compiled(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &SqlCompilationInfo::success(),
-                &json!({
-                    "schema": {
-                        "inputs": [],
-                        "outputs": []
-                    },
-                    "input_connectors": {},
-                    "output_connectors": {},
-                }),
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_rust(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_sql_compiled(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &SqlCompilationInfo::success(),
+            &json!({
+                "schema": {
+                    "inputs": [],
+                    "outputs": []
+                },
+                "input_connectors": {},
+                "output_connectors": {},
+            }),
+        )
+        .await
+        .unwrap();
+        db.transit_program_status_to_compiling_rust(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_success(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &RustCompilationInfo::default(),
-                "test-checksum",
-                "test-integrity-checksum",
-                "test-info-integrity-checksum",
-            )
-            .await
-            .unwrap();
+        db.transit_program_status_to_success(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &RustCompilationInfo::default(),
+            "test-checksum",
+            "test-integrity-checksum",
+            "test-info-integrity-checksum",
+        )
+        .await
+        .unwrap();
 
         // Set deployment status to running
-        db.lock()
-            .await
-            .set_deployment_resources_desired_status_provisioned(
-                tenant_id,
-                "test_pipeline",
-                RuntimeDesiredStatus::Running,
-                BootstrapConfig::default(),
-                false,
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_provisioning(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                Uuid::nil(),
-                json!({
-                    "inputs": {}
-                }),
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_provisioned(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                "test-location",
-                json!({}),
-                RuntimeStatus::Initializing,
-                json!(""),
-                RuntimeDesiredStatus::Running,
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .remain_deployment_resources_status_provisioned(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                json!({}),
-                RuntimeStatus::Running,
-                json!(""),
-                RuntimeDesiredStatus::Running,
-                Some(json!({
-                    "checkpoints": []
-                })),
-            )
-            .await
-            .unwrap();
+        db.set_deployment_resources_desired_status_provisioned(
+            tenant_id,
+            "test_pipeline",
+            RuntimeDesiredStatus::Running,
+            BootstrapConfig::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        db.transit_deployment_resources_status_to_provisioning(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            Uuid::nil(),
+            json!({
+                "inputs": {}
+            }),
+        )
+        .await
+        .unwrap();
+        db.transit_deployment_resources_status_to_provisioned(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            "test-location",
+            json!({}),
+            RuntimeStatus::Initializing,
+            json!(""),
+            RuntimeDesiredStatus::Running,
+        )
+        .await
+        .unwrap();
+        db.remain_deployment_resources_status_provisioned(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            json!({}),
+            RuntimeStatus::Running,
+            json!(""),
+            RuntimeDesiredStatus::Running,
+            Some(json!({
+                "checkpoints": []
+            })),
+        )
+        .await
+        .unwrap();
 
         // Create support data collector
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2755,7 +2726,7 @@ mod tests {
             .unwrap();
 
         // Verify support bundle data was stored
-        let mut client = db.lock().await.pool.get().await.unwrap();
+        let mut client = db.pool.get().await.unwrap();
         let txn = transaction::begin(&mut client).await.unwrap();
         let bundles =
             crate::db::operations::pipeline::get_support_bundle_data(&txn, pipeline_id, 10)
@@ -2765,45 +2736,33 @@ mod tests {
         assert_eq!(bundles.len(), 1);
 
         // Stop and clear the pipeline
-        db.lock()
-            .await
-            .set_deployment_resources_desired_status_stopped(tenant_id, "test_pipeline")
+        db.set_deployment_resources_desired_status_stopped(tenant_id, "test_pipeline")
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_stopping(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_stopped(tenant_id, pipeline_id, Version(1))
+        db.transit_deployment_resources_status_to_stopping(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.transit_deployment_resources_status_to_stopped(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_storage_status_to_clearing_if_not_cleared(tenant_id, "test_pipeline")
+        db.transit_storage_status_to_clearing_if_not_cleared(tenant_id, "test_pipeline")
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_storage_status_to_cleared(tenant_id, pipeline_id)
+        db.transit_storage_status_to_cleared(tenant_id, pipeline_id)
             .await
             .unwrap();
-        db.lock()
-            .await
-            .delete_pipeline(tenant_id, "test_pipeline")
+        db.delete_pipeline(tenant_id, "test_pipeline")
             .await
             .unwrap();
 
         // Verify support bundle data was deleted (due to CASCADE)
-        let mut client = db.lock().await.pool.get().await.unwrap();
+        let mut client = db.pool.get().await.unwrap();
         let txn = transaction::begin(&mut client).await.unwrap();
         let bundles =
             crate::db::operations::pipeline::get_support_bundle_data(&txn, pipeline_id, 10)
@@ -2820,7 +2779,7 @@ mod tests {
         // Setup test database and server state
         crate::ensure_default_crypto_provider();
         let (db, _temp_dir) = setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
         let state = Arc::new(ServerState::test_state(db.clone()).await);
 
         // Create a tenant and pipeline
@@ -2829,109 +2788,91 @@ mod tests {
         let pipeline_id = PipelineId(Uuid::now_v7());
 
         // Create a pipeline
-        db.lock()
-            .await
-            .new_pipeline(tenant_id, pipeline_id.0, "v0", PipelineDescr::test_descr())
+        db.new_pipeline(tenant_id, pipeline_id.0, "v0", PipelineDescr::test_descr())
             .await
             .unwrap();
 
         // Set pipeline to running status
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_sql_compiled(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &SqlCompilationInfo::success(),
-                &json!({
-                    "schema": {
-                        "inputs": [],
-                        "outputs": []
-                    },
-                    "input_connectors": {},
-                    "output_connectors": {},
-                }),
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_rust(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_sql_compiled(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &SqlCompilationInfo::success(),
+            &json!({
+                "schema": {
+                    "inputs": [],
+                    "outputs": []
+                },
+                "input_connectors": {},
+                "output_connectors": {},
+            }),
+        )
+        .await
+        .unwrap();
+        db.transit_program_status_to_compiling_rust(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_success(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &RustCompilationInfo::default(),
-                "checksum1",
-                "checksum2",
-                "checksum3",
-            )
-            .await
-            .unwrap();
+        db.transit_program_status_to_success(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &RustCompilationInfo::default(),
+            "checksum1",
+            "checksum2",
+            "checksum3",
+        )
+        .await
+        .unwrap();
 
-        db.lock()
-            .await
-            .set_deployment_resources_desired_status_provisioned(
-                tenant_id,
-                "test_pipeline",
-                RuntimeDesiredStatus::Running,
-                BootstrapConfig::default(),
-                false,
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_provisioning(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                Uuid::from_u128(1),
-                json!({
-                    "inputs": {}
-                }),
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_provisioned(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                "test-location",
-                json!({}),
-                RuntimeStatus::Initializing,
-                json!(""),
-                RuntimeDesiredStatus::Running,
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .remain_deployment_resources_status_provisioned(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                json!({}),
-                RuntimeStatus::Running,
-                json!(""),
-                RuntimeDesiredStatus::Running,
-                Some(json!({
-                    "checkpoints": []
-                })),
-            )
-            .await
-            .unwrap();
+        db.set_deployment_resources_desired_status_provisioned(
+            tenant_id,
+            "test_pipeline",
+            RuntimeDesiredStatus::Running,
+            BootstrapConfig::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        db.transit_deployment_resources_status_to_provisioning(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            Uuid::from_u128(1),
+            json!({
+                "inputs": {}
+            }),
+        )
+        .await
+        .unwrap();
+        db.transit_deployment_resources_status_to_provisioned(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            "test-location",
+            json!({}),
+            RuntimeStatus::Initializing,
+            json!(""),
+            RuntimeDesiredStatus::Running,
+        )
+        .await
+        .unwrap();
+        db.remain_deployment_resources_status_provisioned(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            json!({}),
+            RuntimeStatus::Running,
+            json!(""),
+            RuntimeDesiredStatus::Running,
+            Some(json!({
+                "checkpoints": []
+            })),
+        )
+        .await
+        .unwrap();
 
         // Create support data collector
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2952,7 +2893,7 @@ mod tests {
         }
 
         // Verify we have 5 collections initially
-        let mut client = db.lock().await.pool.get().await.unwrap();
+        let mut client = db.pool.get().await.unwrap();
         let txn = transaction::begin(&mut client).await.unwrap();
         let bundles =
             crate::db::operations::pipeline::get_support_bundle_data(&txn, pipeline_id, 10)
@@ -2968,7 +2909,7 @@ mod tests {
             .unwrap();
 
         // Verify only 3 collections remain (retention_count)
-        let mut client = db.lock().await.pool.get().await.unwrap();
+        let mut client = db.pool.get().await.unwrap();
         let txn = transaction::begin(&mut client).await.unwrap();
         let bundles = crate::db::operations::pipeline::get_support_bundle_data(
             &txn,
@@ -2989,7 +2930,7 @@ mod tests {
         // Setup test database and server state
         crate::ensure_default_crypto_provider();
         let (db, _temp_dir) = setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
         let state = Arc::new(ServerState::test_state(db.clone()).await);
 
         // Create a tenant and pipeline
@@ -2998,54 +2939,44 @@ mod tests {
         let pipeline_id = PipelineId(Uuid::now_v7());
 
         // Create a pipeline
-        db.lock()
-            .await
-            .new_pipeline(tenant_id, pipeline_id.0, "v0", PipelineDescr::test_descr())
+        db.new_pipeline(tenant_id, pipeline_id.0, "v0", PipelineDescr::test_descr())
             .await
             .unwrap();
 
         // Set pipeline to compiled status
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_sql_compiled(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &SqlCompilationInfo::success(),
-                &json!({
-                    "schema": {
-                        "inputs": [],
-                        "outputs": []
-                    },
-                    "input_connectors": {},
-                    "output_connectors": {},
-                }),
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_rust(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_sql_compiled(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &SqlCompilationInfo::success(),
+            &json!({
+                "schema": {
+                    "inputs": [],
+                    "outputs": []
+                },
+                "input_connectors": {},
+                "output_connectors": {},
+            }),
+        )
+        .await
+        .unwrap();
+        db.transit_program_status_to_compiling_rust(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_success(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &RustCompilationInfo::default(),
-                "checksum1",
-                "checksum2",
-                "checksum3",
-            )
-            .await
-            .unwrap();
+        db.transit_program_status_to_success(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &RustCompilationInfo::default(),
+            "checksum1",
+            "checksum2",
+            "checksum3",
+        )
+        .await
+        .unwrap();
 
         // Create support data collector
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3058,75 +2989,67 @@ mod tests {
         assert_eq!(collector.schedule.len(), 0);
 
         // Start the pipeline
-        db.lock()
-            .await
-            .set_deployment_resources_desired_status_provisioned(
-                tenant_id,
-                "test_pipeline",
-                RuntimeDesiredStatus::Running,
-                BootstrapConfig::default(),
-                false,
-            )
-            .await
-            .unwrap();
+        db.set_deployment_resources_desired_status_provisioned(
+            tenant_id,
+            "test_pipeline",
+            RuntimeDesiredStatus::Running,
+            BootstrapConfig::default(),
+            false,
+        )
+        .await
+        .unwrap();
 
         // Still not collecting data for this pipelines
         collector.check_for_new_pipelines().await.unwrap();
         assert_eq!(collector.schedule.len(), 0);
 
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_provisioning(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                Uuid::from_u128(456),
-                json!({
-                    "inputs": {}
-                }),
-            )
-            .await
-            .unwrap();
+        db.transit_deployment_resources_status_to_provisioning(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            Uuid::from_u128(456),
+            json!({
+                "inputs": {}
+            }),
+        )
+        .await
+        .unwrap();
 
         // Still not collecting data for this pipelines
         collector.check_for_new_pipelines().await.unwrap();
         assert_eq!(collector.schedule.len(), 0);
 
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_provisioned(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                "test-location",
-                json!({}),
-                RuntimeStatus::Initializing,
-                json!(""),
-                RuntimeDesiredStatus::Running,
-            )
-            .await
-            .unwrap();
+        db.transit_deployment_resources_status_to_provisioned(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            "test-location",
+            json!({}),
+            RuntimeStatus::Initializing,
+            json!(""),
+            RuntimeDesiredStatus::Running,
+        )
+        .await
+        .unwrap();
 
         // Still not collecting data for this pipelines
         collector.check_for_new_pipelines().await.unwrap();
         assert_eq!(collector.schedule.len(), 0);
 
-        db.lock()
-            .await
-            .remain_deployment_resources_status_provisioned(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                json!({}),
-                RuntimeStatus::Running,
-                json!(""),
-                RuntimeDesiredStatus::Running,
-                Some(json!({
-                    "checkpoints": []
-                })),
-            )
-            .await
-            .unwrap();
+        db.remain_deployment_resources_status_provisioned(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            json!({}),
+            RuntimeStatus::Running,
+            json!(""),
+            RuntimeDesiredStatus::Running,
+            Some(json!({
+                "checkpoints": []
+            })),
+        )
+        .await
+        .unwrap();
 
         // Check for new pipelines - should add the running pipeline
         collector.check_for_new_pipelines().await.unwrap();
@@ -3135,27 +3058,21 @@ mod tests {
         assert_eq!(scheduled_pipeline_id, pipeline_id);
 
         // Stop the pipeline
-        db.lock()
-            .await
-            .set_deployment_resources_desired_status_stopped(tenant_id, "test_pipeline")
+        db.set_deployment_resources_desired_status_stopped(tenant_id, "test_pipeline")
             .await
             .unwrap();
 
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_stopping(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+        db.transit_deployment_resources_status_to_stopping(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
 
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_stopped(tenant_id, pipeline_id, Version(1))
+        db.transit_deployment_resources_status_to_stopped(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
 
@@ -3168,58 +3085,50 @@ mod tests {
         assert_eq!(collector.schedule.len(), 0);
 
         // Start the pipeline again
-        db.lock()
-            .await
-            .set_deployment_resources_desired_status_provisioned(
-                tenant_id,
-                "test_pipeline",
-                RuntimeDesiredStatus::Running,
-                BootstrapConfig::default(),
-                false,
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_provisioning(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                Uuid::from_u128(123),
-                json!({
-                    "inputs": {}
-                }),
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_deployment_resources_status_to_provisioned(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                "test-location",
-                json!({}),
-                RuntimeStatus::Initializing,
-                json!(""),
-                RuntimeDesiredStatus::Running,
-            )
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .remain_deployment_resources_status_provisioned(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                json!({}),
-                RuntimeStatus::Running,
-                json!(""),
-                RuntimeDesiredStatus::Running,
-                None,
-            )
-            .await
-            .unwrap();
+        db.set_deployment_resources_desired_status_provisioned(
+            tenant_id,
+            "test_pipeline",
+            RuntimeDesiredStatus::Running,
+            BootstrapConfig::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        db.transit_deployment_resources_status_to_provisioning(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            Uuid::from_u128(123),
+            json!({
+                "inputs": {}
+            }),
+        )
+        .await
+        .unwrap();
+        db.transit_deployment_resources_status_to_provisioned(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            "test-location",
+            json!({}),
+            RuntimeStatus::Initializing,
+            json!(""),
+            RuntimeDesiredStatus::Running,
+        )
+        .await
+        .unwrap();
+        db.remain_deployment_resources_status_provisioned(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            json!({}),
+            RuntimeStatus::Running,
+            json!(""),
+            RuntimeDesiredStatus::Running,
+            None,
+        )
+        .await
+        .unwrap();
 
         // Check for new pipelines - should add the running pipeline again
         collector.check_for_new_pipelines().await.unwrap();
@@ -3291,7 +3200,7 @@ mod tests {
         // Setup test database and server state
         crate::ensure_default_crypto_provider();
         let (db, _temp_dir) = setup_pg().await;
-        let db: Arc<Mutex<crate::db::storage_postgres::StoragePostgres>> = Arc::new(Mutex::new(db));
+        let db: Arc<crate::db::storage_postgres::StoragePostgres> = Arc::new(db);
         let state: Arc<ServerState> = Arc::new(ServerState::test_state(db.clone()).await);
 
         // Create a tenant and pipeline
@@ -3303,9 +3212,7 @@ mod tests {
         // Create a pipeline
         let mut descr = PipelineDescr::test_descr();
         descr.name = pipeline_name.to_string();
-        db.lock()
-            .await
-            .new_pipeline(tenant_id, pipeline_id.0, "v0", descr)
+        db.new_pipeline(tenant_id, pipeline_id.0, "v0", descr)
             .await
             .unwrap();
 
@@ -3316,9 +3223,7 @@ mod tests {
         assert!(err_msg.contains("has not been compiled yet"));
 
         // Test 2: Set program status with program_info containing dataflow
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
 
@@ -3334,17 +3239,15 @@ mod tests {
             "dataflow": test_dataflow_value()
         });
 
-        db.lock()
-            .await
-            .transit_program_status_to_sql_compiled(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &SqlCompilationInfo::success(),
-                &program_info,
-            )
-            .await
-            .unwrap();
+        db.transit_program_status_to_sql_compiled(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &SqlCompilationInfo::success(),
+            &program_info,
+        )
+        .await
+        .unwrap();
 
         // Test 3: Pipeline with dataflow should return success
         let result = SupportBundleData::get_dataflow_graph(&state, tenant_id, pipeline_name).await;
@@ -3373,29 +3276,23 @@ mod tests {
         let pipeline_name_2 = "test_no_dataflow_pipeline";
         let mut descr2 = PipelineDescr::test_descr();
         descr2.name = pipeline_name_2.to_string();
-        db.lock()
-            .await
-            .new_pipeline(tenant_id, pipeline_id_2.0, "v0", descr2)
+        db.new_pipeline(tenant_id, pipeline_id_2.0, "v0", descr2)
             .await
             .unwrap();
 
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_sql(tenant_id, pipeline_id_2, Version(1))
+        db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id_2, Version(1))
             .await
             .unwrap();
 
-        db.lock()
-            .await
-            .transit_program_status_to_sql_compiled(
-                tenant_id,
-                pipeline_id_2,
-                Version(1),
-                &SqlCompilationInfo::success(),
-                &program_info_without_dataflow,
-            )
-            .await
-            .unwrap();
+        db.transit_program_status_to_sql_compiled(
+            tenant_id,
+            pipeline_id_2,
+            Version(1),
+            &SqlCompilationInfo::success(),
+            &program_info_without_dataflow,
+        )
+        .await
+        .unwrap();
 
         let result =
             SupportBundleData::get_dataflow_graph(&state, tenant_id, pipeline_name_2).await;
@@ -3411,7 +3308,7 @@ mod tests {
     async fn collected_record_and_events_carry_no_url_password() {
         crate::ensure_default_crypto_provider();
         let (db, _temp_dir) = setup_pg().await;
-        let db: Arc<Mutex<crate::db::storage_postgres::StoragePostgres>> = Arc::new(Mutex::new(db));
+        let db: Arc<crate::db::storage_postgres::StoragePostgres> = Arc::new(db);
         let state: Arc<ServerState> = Arc::new(ServerState::test_state(db.clone()).await);
         let tenant_id = TenantRecord::default().id;
         let pipeline_id = PipelineId(Uuid::now_v7());
@@ -3420,9 +3317,7 @@ mod tests {
         descr.runtime_config = json!({"env": {"INLINE_PASSWORD": "inline-config-kept"}});
         descr.udf_rust = "pub fn udf_example() {}".to_string();
         descr.udf_toml = "[dependencies]".to_string();
-        db.lock()
-            .await
-            .new_pipeline(tenant_id, pipeline_id.0, "v0", descr)
+        db.new_pipeline(tenant_id, pipeline_id.0, "v0", descr)
             .await
             .unwrap();
 
@@ -3435,7 +3330,7 @@ mod tests {
         })
         .to_string();
         {
-            let mut client = db.lock().await.pool.get().await.unwrap();
+            let mut client = db.pool.get().await.unwrap();
             let txn = transaction::begin(&mut client).await.unwrap();
             crate::db::operations::pipeline_monitor::new_pipeline_monitor_event(
                 &txn,
@@ -3488,8 +3383,6 @@ mod tests {
         .unwrap();
 
         let pipeline = db
-            .lock()
-            .await
             .get_pipeline(tenant_id, "collect_redaction")
             .await
             .unwrap();
@@ -3522,7 +3415,7 @@ mod tests {
         // Setup test database and server state
         crate::ensure_default_crypto_provider();
         let (db, _temp_dir) = setup_pg().await;
-        let db: Arc<Mutex<crate::db::storage_postgres::StoragePostgres>> = Arc::new(Mutex::new(db));
+        let db: Arc<crate::db::storage_postgres::StoragePostgres> = Arc::new(db);
         let state: Arc<ServerState> = Arc::new(ServerState::test_state(db.clone()).await);
 
         // Create a tenant and pipeline
@@ -3534,15 +3427,11 @@ mod tests {
         // Create a pipeline with program_info containing dataflow
         let mut descr = PipelineDescr::test_descr();
         descr.name = pipeline_name.to_string();
-        db.lock()
-            .await
-            .new_pipeline(tenant_id, pipeline_id.0, "v0", descr)
+        db.new_pipeline(tenant_id, pipeline_id.0, "v0", descr)
             .await
             .unwrap();
 
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
 
@@ -3558,17 +3447,15 @@ mod tests {
             "dataflow": test_dataflow_value()
         });
 
-        db.lock()
-            .await
-            .transit_program_status_to_sql_compiled(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &SqlCompilationInfo::success(),
-                &program_info,
-            )
-            .await
-            .unwrap();
+        db.transit_program_status_to_sql_compiled(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &SqlCompilationInfo::success(),
+            &program_info,
+        )
+        .await
+        .unwrap();
 
         let http_client = awc::Client::default();
 

@@ -10,8 +10,9 @@ use crate::db::transaction;
 use crate::db::transaction::LOCK_TIMEOUT;
 use crate::db::types::api_key::{ApiKeyDescr, ApiKeyId};
 use crate::db::types::deployment::{
-    DynamicConfig, DynamicResources, merge_deployment_config_on_edit,
-    parse_deployment_config_patch, patch_deployment_config, running_deployment_config,
+    DynamicConfig, DynamicResources, check_unchanged_deployment_config,
+    merge_deployment_config_on_edit, parse_deployment_config_patch, patch_deployment_config,
+    running_deployment_config,
 };
 use crate::db::types::monitor::{
     ClusterMonitorEvent, ClusterMonitorEventId, ExtendedClusterMonitorEvent,
@@ -4012,6 +4013,7 @@ async fn pipeline_deployment_patch() {
                 udf_toml: "".to_string(),
                 program_config: stopped.program_config.clone(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -7105,8 +7107,8 @@ fn db_impl_behaves_like_model() {
                             }
                             StorageAction::NewOrUpdatePipeline(tenant_id, new_id, original_name, platform_version, bump_platform_version,pipeline_descr) => {
                                 create_tenants_if_not_exists(&model, &handle, tenant_id).await.unwrap();
-                                let model_response = model.new_or_update_pipeline(tenant_id, new_id, &original_name, &platform_version, bump_platform_version, pipeline_descr.clone()).await;
-                                let impl_response = handle.db.new_or_update_pipeline(tenant_id, new_id, &original_name, &platform_version, bump_platform_version, pipeline_descr.clone()).await;
+                                let model_response = model.new_or_update_pipeline(tenant_id, new_id, &original_name, &platform_version, bump_platform_version, pipeline_descr.clone(), None).await;
+                                let impl_response = handle.db.new_or_update_pipeline(tenant_id, new_id, &original_name, &platform_version, bump_platform_version, pipeline_descr.clone(), None).await;
                                 check_response_pipeline_with_created(i, model_response, impl_response);
                             }
                             StorageAction::UpdatePipeline(tenant_id, original_name, name, client_metadata, platform_version, bump_platform_version, runtime_config, program_code, udf_rust, udf_toml, program_config) => {
@@ -9082,9 +9084,13 @@ impl Storage for Mutex<DbModel> {
         platform_version: &str,
         bump_platform_version: bool,
         pipeline: PipelineDescr,
+        deployment_config: Option<&serde_json::Value>,
     ) -> Result<(bool, ExtendedPipelineDescr), DBError> {
         match self.get_pipeline(tenant_id, original_name).await {
-            Ok(_) => Ok((false, {
+            Ok(current) => Ok((false, {
+                if let Some(given) = deployment_config {
+                    check_unchanged_deployment_config(current.deployment_config.as_ref(), given)?;
+                }
                 // POST/PUT replaces client metadata wholesale, expressed as a
                 // patch that sets every field, rather than patching it on top
                 // of the existing value.
@@ -9107,6 +9113,9 @@ impl Storage for Mutex<DbModel> {
             })),
             Err(e) => match e {
                 DBError::UnknownPipelineName { .. } => {
+                    if let Some(given) = deployment_config {
+                        check_unchanged_deployment_config(None, given)?;
+                    }
                     if original_name != pipeline.name {
                         return Err(DBError::CannotRenameNonExistingPipeline);
                     }
@@ -11812,21 +11821,4 @@ async fn start_and_stop_do_not_read_the_program_information() {
             LARGE_CIRCUIT_IR_BYTES / MIB
         );
     }
-}
-
-/// A detached handle reads what the storage it comes from wrote.
-#[tokio::test]
-async fn detached_handle_reads_the_same_database() {
-    let handle = test_setup().await;
-    let db = &handle.db;
-    let tenant_id = TenantRecord::default().id;
-    db.new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
-        .await
-        .unwrap();
-
-    let detached = db.detached_handle();
-    assert_eq!(
-        detached.get_pipeline(tenant_id, "p").await.unwrap(),
-        db.get_pipeline(tenant_id, "p").await.unwrap()
-    );
 }

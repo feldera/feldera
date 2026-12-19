@@ -15,7 +15,7 @@ use crate::runner::main::runner_main;
 use crate::runner::pipeline_executor::PipelineExecutor;
 use clap::{ArgMatches, Args, Command, FromArgMatches};
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tracing::info;
 use utoipa::OpenApi;
 
@@ -89,7 +89,7 @@ where
 
     // Run migrations before starting any service
     db.run_migrations().await?;
-    let db = Arc::new(Mutex::new(db));
+    let db = Arc::new(db);
 
     let db_clone = db.clone();
     let common_config_clone = common_config.clone();

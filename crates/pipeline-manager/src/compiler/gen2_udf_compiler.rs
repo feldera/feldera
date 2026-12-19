@@ -32,7 +32,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::Mutex;
 
 /// The name a UDF crate's source has in panic locations and compiler diagnostics.
 const UDF_SOURCE_NAME: &str = "udf.rs";
@@ -59,7 +58,7 @@ pub(super) fn gen2_udf_workspace_dir(config: &CompilerConfig) -> PathBuf {
 pub(super) async fn perform_gen2_udf_compilation(
     common_config: &CommonConfig,
     config: &CompilerConfig,
-    db: Option<Arc<Mutex<StoragePostgres>>>,
+    db: Option<Arc<StoragePostgres>>,
     tenant_id: TenantId,
     pipeline_id: PipelineId,
     pipeline_name_for_log: &str,
@@ -356,7 +355,7 @@ async fn build_udf_library(
     config: &CompilerConfig,
     crate_dir: &Path,
     profile: &CompilationProfile,
-    db: Option<Arc<Mutex<StoragePostgres>>>,
+    db: Option<Arc<StoragePostgres>>,
     tenant_id: TenantId,
     pipeline_id: PipelineId,
     pipeline_name_for_log: &str,
@@ -474,7 +473,7 @@ fn reference_udf_library(
 /// whole target directory when the disk is nearly full, as for the Rust compilation.
 pub(super) async fn cleanup_gen2_udf_compilation(
     config: &CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 ) -> Result<(), RustCompilationCleanupError> {
     let workspace_dir = gen2_udf_workspace_dir(config);
     if !workspace_dir.is_dir() {
@@ -485,8 +484,6 @@ pub(super) async fn cleanup_gen2_udf_compilation(
         clear_target_dir_if_disk_full(&workspace_dir.join("target")).await;
     }
     let existing_crates: HashSet<String> = db
-        .lock()
-        .await
         .list_pipeline_ids_across_all_tenants()
         .await?
         .into_iter()

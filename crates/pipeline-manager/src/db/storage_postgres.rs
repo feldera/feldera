@@ -10,7 +10,8 @@ use crate::db::storage::{ExtendedPipelineDescrRunner, Storage};
 use crate::db::transaction;
 use crate::db::types::api_key::ApiKeyDescr;
 use crate::db::types::deployment::{
-    DynamicConfig, patch_deployment_config, running_deployment_config,
+    DynamicConfig, check_unchanged_deployment_config, patch_deployment_config,
+    running_deployment_config,
 };
 use crate::db::types::monitor::{
     ClusterMonitorEvent, ClusterMonitorEventId, ExtendedClusterMonitorEvent,
@@ -688,6 +689,7 @@ impl Storage for StoragePostgres {
         platform_version: &str,
         bump_platform_version: bool,
         pipeline: PipelineDescr,
+        deployment_config: Option<&serde_json::Value>,
     ) -> Result<(bool, ExtendedPipelineDescr), DBError> {
         let mut client = self.pool.get().await?;
         let txn = transaction::begin(&mut client).await?;
@@ -696,7 +698,11 @@ impl Storage for StoragePostgres {
         let current =
             operations::pipeline::get_pipeline(&txn, tenant_id, original_name, true).await;
         let is_new: bool = match current {
-            Ok(_) => {
+            Ok(current) => {
+                // The row lock of `current` keeps the stored value fixed until the commit.
+                if let Some(given) = deployment_config {
+                    check_unchanged_deployment_config(current.deployment_config.as_ref(), given)?;
+                }
                 // Pipeline already exists, as such update it. For a full
                 // POST/PUT, client metadata is replaced, not patched on top of
                 // the existing value, so it is expressed as a patch that sets
@@ -724,6 +730,9 @@ impl Storage for StoragePostgres {
             }
             Err(DBError::UnknownPipelineName { .. }) => {
                 // Pipeline does not yet exist, as such create it
+                if let Some(given) = deployment_config {
+                    check_unchanged_deployment_config(None, given)?;
+                }
                 if original_name != pipeline.name {
                     return Err(DBError::CannotRenameNonExistingPipeline);
                 }
@@ -2064,20 +2073,6 @@ impl Storage for StoragePostgres {
 }
 
 impl StoragePostgres {
-    /// Returns a second handle to the same database.
-    ///
-    /// A read of a pipeline with a large program takes seconds. A caller that reaches this
-    /// storage through a lock takes a detached handle, releases the lock, and then reads.
-    pub fn detached_handle(&self) -> StoragePostgres {
-        StoragePostgres {
-            db_config: self.db_config.clone(),
-            config: self.config.clone(),
-            pool: self.pool.clone(),
-            #[cfg(feature = "postgresql_embedded")]
-            pg_inst: None,
-        }
-    }
-
     /// Public mirror of the `Storage::count_pipelines_needing_compilation`
     /// trait method: the enterprise runner derives compiler autoscaling demand
     /// from it but cannot name the crate-private `Storage` trait.
