@@ -288,7 +288,7 @@ fn subtraction_failed(left: impl fmt::Display, right: impl fmt::Display) -> ! {
 /// Panic for an INTERVAL negation `-value` that overflows.
 #[cold]
 fn negation_failed(value: impl fmt::Display) -> ! {
-    panic!("overflow in INTERVAL negation -{value}")
+    panic!("overflow in INTERVAL negation -({value})")
 }
 
 /// Divide a `ShortInterval` by a numeric value, producing a `ShortInterval`.
@@ -1322,7 +1322,7 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "overflow in INTERVAL negation --106751991 04:00:54.775808")]
+    #[should_panic(expected = "overflow in INTERVAL negation -(-106751991 04:00:54.775808)")]
     fn most_negative_short_interval_negation() {
         let _ = -ShortInterval::from_microseconds(i64::MIN);
     }

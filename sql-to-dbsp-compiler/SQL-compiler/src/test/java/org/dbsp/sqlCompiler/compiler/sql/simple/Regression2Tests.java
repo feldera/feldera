@@ -53,7 +53,7 @@ public class Regression2Tests extends SqlIoTest {
                 
                 CREATE MATERIALIZED VIEW v AS SELECT * FROM TABLE(
                 HOP(TABLE tbl, DESCRIPTOR(arr[1]), INTERVAL '1' MINUTE, INTERVAL '5' MINUTE));""",
-                "The argument of DESCRIPTOR must be an identifier");
+                "The argument of DESCRIPTOR must be a simple identifier");
     }
 
     @Test

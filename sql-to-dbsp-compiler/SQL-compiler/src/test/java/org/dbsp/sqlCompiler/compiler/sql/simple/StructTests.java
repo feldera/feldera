@@ -410,4 +410,20 @@ public class StructTests extends SqlIoTest {
                 ---
                  false""");
     }
+
+    @Test
+    public void unnestSingleFieldRowColumnName() {
+        // The column of an aliased UNNEST over an array of ROW values with one field
+        // has the name of the field, not the name of the alias
+        var ccs = this.getCCS("""
+                CREATE TABLE data(arr ROW(name VARCHAR) ARRAY, country VARCHAR);
+                CREATE LOCAL VIEW u AS SELECT * FROM data, UNNEST(arr) AS city;
+                CREATE VIEW v AS SELECT name, country FROM u;""");
+        ccs.withStringTrim().stepWeightOne(
+                "INSERT INTO data VALUES(ARRAY[ROW('Paris'), ROW('Lyon')], 'France')", """
+                 name  | country
+                -----------------
+                 Paris | France
+                 Lyon  | France""");
+    }
 }
