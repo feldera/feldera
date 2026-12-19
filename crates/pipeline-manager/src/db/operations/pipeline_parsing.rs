@@ -12,8 +12,8 @@ use crate::db::types::program::{ProgramError, ProgramStatus};
 use crate::db::types::resources_status::{ResourcesDesiredStatus, ResourcesStatus};
 use crate::db::types::storage::StorageStatus;
 use crate::db::types::utils::{
-    validate_deployment_config, validate_program_config, validate_program_info,
-    validate_runtime_config, validate_storage_status_details,
+    validate_deployment_config, validate_program_config, validate_runtime_config,
+    validate_storage_status_details,
 };
 use crate::db::types::version::Version;
 use crate::diagnostic_redaction::{
@@ -78,8 +78,24 @@ pub const PIPELINE_COLUMNS_EVENT_INFO: &str = "p.id,
      p.deployment_runtime_desired_status
      ";
 
+/// How much of the program information a full read of a pipeline row keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramInfoFields {
+    /// Every field.
+    All,
+    /// Every field except the generated Rust, the dataflow graph and the circuit IR, which
+    /// are skipped in the JSON text and never held in memory.
+    WithoutLargeFields,
+}
+
+/// The fields of the program information that [`ProgramInfoFields::WithoutLargeFields`] leaves out.
+pub const LARGE_PROGRAM_INFO_FIELDS: [&str; 3] = ["main_rust", "dataflow", "circuit_ir"];
+
 #[rustfmt::skip]
-pub fn parse_pipeline_row_all(row: &Row) -> Result<ExtendedPipelineDescr, DBError> {
+pub fn parse_pipeline_row_all(
+    row: &Row,
+    program_info_fields: ProgramInfoFields,
+) -> Result<ExtendedPipelineDescr, DBError> {
     // Destructuring is deliberate: adding a `ClientMetadata` field fails to
     // compile here until it is read out into the descriptor.
     let ClientMetadata { description, tags } = parse_from_row_client_metadata(row);
@@ -100,7 +116,7 @@ pub fn parse_pipeline_row_all(row: &Row) -> Result<ExtendedPipelineDescr, DBErro
         program_status: parse_from_row_program_status(row)?,
         program_status_since: parse_from_row_program_status_since(row),
         program_error: parse_from_row_program_error(row),
-        program_info: parse_from_row_program_info(row)?,
+        program_info: parse_from_row_program_info(row, "program_info", program_info_fields)?,
         program_binary_source_checksum: parse_from_row_program_binary_source_checksum(row),
         program_binary_integrity_checksum: parse_from_row_program_binary_integrity_checksum(row),
         program_info_integrity_checksum: parse_from_row_program_info_integrity_checksum(row),
@@ -123,7 +139,7 @@ pub fn parse_pipeline_row_all(row: &Row) -> Result<ExtendedPipelineDescr, DBErro
         deployment_runtime_status_since: parse_from_row_deployment_runtime_status_since(row),
         deployment_runtime_desired_status: parse_from_row_deployment_runtime_desired_status(row)?,
         deployment_runtime_desired_status_since: parse_from_row_deployment_runtime_desired_status_since(row),
-        staged_program: parse_from_row_staged_program(row)?,
+        staged_program: parse_from_row_staged_program(row, program_info_fields)?,
         max_program_version: Version(row.get("max_program_version")),
     })
 }
@@ -309,16 +325,61 @@ fn parse_from_row_program_error(row: &Row) -> ProgramError {
     deserialize_program_error_with_default(&row.get::<_, String>("program_error"))
 }
 
-fn parse_from_row_program_info(row: &Row) -> Result<Option<serde_json::Value>, DBError> {
-    // Program information: ProgramInfo
-    let program_info = match row.get::<_, Option<String>>("program_info") {
-        None => None,
-        Some(s) => Some(deserialize_json_value(&s)?),
+/// Reads a program information column. The value is not checked against `ProgramInfo`:
+/// each caller that needs the typed form deserializes it, and reports the error, itself.
+fn parse_from_row_program_info(
+    row: &Row,
+    column: &str,
+    fields: ProgramInfoFields,
+) -> Result<Option<serde_json::Value>, DBError> {
+    let Some(text) = row.get::<_, Option<&str>>(column) else {
+        return Ok(None);
     };
-    if let Some(value) = &program_info {
-        let _ = validate_program_info(value); // Prints to log if validation failed
+    match fields {
+        ProgramInfoFields::All => deserialize_json_value(text).map(Some),
+        ProgramInfoFields::WithoutLargeFields => {
+            feldera_types::deep_json::from_str::<WithoutLargeProgramInfoFields>(text)
+                .map(|value| Some(value.0))
+                .map_err(|e| DBError::InvalidJsonData {
+                    data: text.chars().take(200).collect(),
+                    error: format!("unable to deserialize the program info as JSON due to: {e}"),
+                })
+        }
     }
-    Ok(program_info)
+}
+
+/// A JSON value read without the entries of [`LARGE_PROGRAM_INFO_FIELDS`] of its top-level object.
+struct WithoutLargeProgramInfoFields(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for WithoutLargeProgramInfoFields {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TopLevel;
+
+        impl<'de> serde::de::Visitor<'de> for TopLevel {
+            type Value = serde_json::Value;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if LARGE_PROGRAM_INFO_FIELDS.contains(&key.as_str()) {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else {
+                        object.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(serde_json::Value::Object(object))
+            }
+        }
+
+        deserializer.deserialize_map(TopLevel).map(Self)
+    }
 }
 
 fn parse_from_row_program_binary_source_checksum(row: &Row) -> Option<String> {
@@ -347,14 +408,15 @@ fn parse_from_row_staged_program_status(row: &Row) -> Result<Option<StagedProgra
 }
 
 /// The staged program, if one is staged.
-fn parse_from_row_staged_program(row: &Row) -> Result<Option<StagedProgram>, DBError> {
+fn parse_from_row_staged_program(
+    row: &Row,
+    program_info_fields: ProgramInfoFields,
+) -> Result<Option<StagedProgram>, DBError> {
     let Some(status) = parse_from_row_staged_program_status(row)? else {
         return Ok(None);
     };
-    let program_info = match row.get::<_, Option<String>>("staged_program_info") {
-        None => None,
-        Some(s) => Some(deserialize_json_value(&s)?),
-    };
+    let program_info =
+        parse_from_row_program_info(row, "staged_program_info", program_info_fields)?;
     Ok(Some(StagedProgram {
         program_code: row.get("staged_program_code"),
         udf_rust: row.get("staged_udf_rust"),
@@ -599,6 +661,7 @@ fn deserialize_program_error_with_default(s: &str) -> ProgramError {
 
 #[cfg(test)]
 mod tests {
+    use super::WithoutLargeProgramInfoFields;
     use super::deserialize_diagnostic_json;
     use super::{
         PIPELINE_COLUMNS_ALL, PIPELINE_COLUMNS_EVENT_INFO, PIPELINE_COLUMNS_MONITORING,
@@ -1229,6 +1292,25 @@ mod tests {
         assert_eq!(
             deserialize_program_error_with_default("{\"system_error\": 123}"),
             default_program_error
+        );
+    }
+
+    /// A read without the large program fields skips a circuit IR of any nesting depth and
+    /// keeps the other fields.
+    #[test]
+    fn large_program_fields_of_any_depth_are_skipped() {
+        let depth = 10_000;
+        let text = format!(
+            r#"{{"schema":{{"inputs":[]}},"circuit_ir":{}{},"main_rust":"x","udf_stubs":"y"}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        let value = feldera_types::deep_json::from_str::<WithoutLargeProgramInfoFields>(&text)
+            .unwrap()
+            .0;
+        assert_eq!(
+            value,
+            serde_json::json!({"schema": {"inputs": []}, "udf_stubs": "y"})
         );
     }
 }

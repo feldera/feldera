@@ -461,10 +461,10 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
         // The complete descriptor can be converted into the monitoring one, which is done to avoid
         // checking which one was returned in the general flow.
         let cycle_start = Instant::now();
-        let pipeline_monitoring_or_complete = &self
-            .db
-            .lock()
-            .await
+        // The read of a complete descriptor takes seconds for a large program, so it runs
+        // without the storage lock.
+        let db = self.db.lock().await.detached_handle();
+        let pipeline_monitoring_or_complete = &db
             .get_pipeline_by_id_for_runner(
                 self.tenant_id,
                 self.pipeline_id,

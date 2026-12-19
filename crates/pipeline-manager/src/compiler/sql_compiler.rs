@@ -492,7 +492,12 @@ async fn fetch_sql_compiler(
     );
 
     // e.g., sql2dbsp-jar-with-dependencies-$SHA.jar
-    let jar_file_name = jar_dest_final.file_name().unwrap().to_str().unwrap();
+    let Some(jar_file_name) = jar_dest_final.file_name().and_then(|name| name.to_str()) else {
+        return Err(SqlCompilationError::SystemError(format!(
+            "The SQL compiler path '{}' does not name a JAR file.",
+            jar_dest_final.display()
+        )));
+    };
     // The URL where we can download the JAR file from.
     let jar_cache_url = format!(
         "{base_url}{jar_file_name}",

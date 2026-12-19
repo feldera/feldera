@@ -282,7 +282,8 @@ pub(crate) fn validate_program_config(
 pub(crate) fn validate_program_info(
     value: &serde_json::Value,
 ) -> Result<ProgramInfo, ValidationError> {
-    let deserialize_result = serde_json::from_value(value.clone())
+    // Reads the value in place: a copy of a large program information takes several GiB.
+    let deserialize_result = <ProgramInfo as serde::Deserialize>::deserialize(value)
         .map_err(|e| ValidationError::DeserializationFailed(e.to_string()));
     if let Err(e) = &deserialize_result {
         error!(
