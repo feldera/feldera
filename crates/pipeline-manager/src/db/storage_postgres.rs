@@ -2064,20 +2064,6 @@ impl Storage for StoragePostgres {
 }
 
 impl StoragePostgres {
-    /// Returns a second handle to the same database.
-    ///
-    /// A read of a pipeline with a large program takes seconds. A caller that reaches this
-    /// storage through a lock takes a detached handle, releases the lock, and then reads.
-    pub fn detached_handle(&self) -> StoragePostgres {
-        StoragePostgres {
-            db_config: self.db_config.clone(),
-            config: self.config.clone(),
-            pool: self.pool.clone(),
-            #[cfg(feature = "postgresql_embedded")]
-            pg_inst: None,
-        }
-    }
-
     /// Public mirror of the `Storage::count_pipelines_needing_compilation`
     /// trait method: the enterprise runner derives compiler autoscaling demand
     /// from it but cannot name the crate-private `Storage` trait.

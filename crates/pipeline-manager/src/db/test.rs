@@ -11745,20 +11745,3 @@ async fn start_and_stop_do_not_read_the_program_information() {
         );
     }
 }
-
-/// A detached handle reads what the storage it comes from wrote.
-#[tokio::test]
-async fn detached_handle_reads_the_same_database() {
-    let handle = test_setup().await;
-    let db = &handle.db;
-    let tenant_id = TenantRecord::default().id;
-    db.new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
-        .await
-        .unwrap();
-
-    let detached = db.detached_handle();
-    assert_eq!(
-        detached.get_pipeline(tenant_id, "p").await.unwrap(),
-        db.get_pipeline(tenant_id, "p").await.unwrap()
-    );
-}

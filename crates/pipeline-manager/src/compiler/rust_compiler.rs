@@ -40,7 +40,6 @@ use tokio::{
     fs,
     io::AsyncReadExt,
     process::Command,
-    sync::Mutex,
     time::{Duration, sleep},
 };
 use tracing::{debug, error, info, trace, warn};
@@ -99,7 +98,7 @@ pub async fn rust_compiler_task(
     total_workers: usize,
     common_config: CommonConfig,
     config: CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     allow_exit_upon_target_cleared: bool,
 ) -> Result<(), ()> {
     let mut last_cleanup: Option<Instant> = None;
@@ -218,27 +217,23 @@ async fn attempt_end_to_end_rust_compilation(
     total_workers: usize,
     common_config: &CommonConfig,
     config: &CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 ) -> Result<bool, DBError> {
     trace!("Rust worker {worker_id}: Performing Rust compilation...");
 
     // (1) Reset any pipeline which is `CompilingRust` back to `SqlCompiled`
     // Only the owner worker (by modulo) resets stuck CompilingRust pipelines to SqlCompiled
     // This ensures that only the assigned worker for a pipeline can reset its status
-    db.lock()
-        .await
-        .clear_ongoing_rust_compilation_for_worker(
-            &common_config.platform_version,
-            worker_id,
-            total_workers,
-        )
-        .await?;
+    db.clear_ongoing_rust_compilation_for_worker(
+        &common_config.platform_version,
+        worker_id,
+        total_workers,
+    )
+    .await?;
 
     // (2) Find pipeline which needs Rust compilation
     // Atomically claim the next pipeline for Rust compilation using modulo sharding
     let Some((tenant_id, pipeline)) = db
-        .lock()
-        .await
         .get_next_rust_compilation(&common_config.platform_version, worker_id, total_workers)
         .await?
     else {
@@ -247,9 +242,7 @@ async fn attempt_end_to_end_rust_compilation(
     };
 
     // (3) Update database that Rust compilation is ongoing
-    db.lock()
-        .await
-        .transit_program_status_to_compiling_rust(tenant_id, pipeline.id, pipeline.program_version)
+    db.transit_program_status_to_compiling_rust(tenant_id, pipeline.id, pipeline.program_version)
         .await?;
 
     // (4) Perform Rust compilation
@@ -293,18 +286,16 @@ async fn attempt_end_to_end_rust_compilation(
                 truncate_sha256_checksum(&program_info_integrity_checksum),
                 profile
             );
-            db.lock()
-                .await
-                .transit_program_status_to_success(
-                    tenant_id,
-                    pipeline.id,
-                    pipeline.program_version,
-                    &rustc_result,
-                    &source_checksum,
-                    &binary_integrity_checksum,
-                    &program_info_integrity_checksum,
-                )
-                .await?;
+            db.transit_program_status_to_success(
+                tenant_id,
+                pipeline.id,
+                pipeline.program_version,
+                &rustc_result,
+                &source_checksum,
+                &binary_integrity_checksum,
+                &program_info_integrity_checksum,
+            )
+            .await?;
         }
         Err(e) => match e {
             RustCompilationError::NoLongerExists => {
@@ -331,15 +322,13 @@ async fn attempt_end_to_end_rust_compilation(
                 );
             }
             RustCompilationError::RustError(compilation_info) => {
-                db.lock()
-                    .await
-                    .transit_program_status_to_rust_error(
-                        tenant_id,
-                        pipeline.id,
-                        pipeline.program_version,
-                        &compilation_info,
-                    )
-                    .await?;
+                db.transit_program_status_to_rust_error(
+                    tenant_id,
+                    pipeline.id,
+                    pipeline.program_version,
+                    &compilation_info,
+                )
+                .await?;
                 info!(
                     pipeline_id = %pipeline.id,
                     pipeline = %pipeline.name,
@@ -357,15 +346,13 @@ async fn attempt_end_to_end_rust_compilation(
                 }
             }
             RustCompilationError::SystemError(internal_system_error) => {
-                db.lock()
-                    .await
-                    .transit_program_status_to_system_error(
-                        tenant_id,
-                        pipeline.id,
-                        pipeline.program_version,
-                        &internal_system_error,
-                    )
-                    .await?;
+                db.transit_program_status_to_system_error(
+                    tenant_id,
+                    pipeline.id,
+                    pipeline.program_version,
+                    &internal_system_error,
+                )
+                .await?;
                 error!(
                     pipeline_id = %pipeline.id,
                     pipeline = %pipeline.name,
@@ -377,15 +364,13 @@ async fn attempt_end_to_end_rust_compilation(
                 // The in-cycle retry budget already absorbed transient blips, so a
                 // failure here (endpoint down for long, disk full) needs an operator;
                 // a terminal status tells the user why their compile failed.
-                db.lock()
-                    .await
-                    .transit_program_status_to_system_error(
-                        tenant_id,
-                        pipeline.id,
-                        pipeline.program_version,
-                        &upload_error,
-                    )
-                    .await?;
+                db.transit_program_status_to_system_error(
+                    tenant_id,
+                    pipeline.id,
+                    pipeline.program_version,
+                    &upload_error,
+                )
+                .await?;
                 error!(
                     pipeline_id = %pipeline.id,
                     pipeline = %pipeline.name,
@@ -1057,7 +1042,7 @@ pub(super) struct RustCompilationResult {
 pub async fn perform_rust_compilation(
     common_config: &CommonConfig,
     config: &CompilerConfig,
-    db: Option<Arc<Mutex<StoragePostgres>>>,
+    db: Option<Arc<StoragePostgres>>,
     tenant_id: TenantId,
     pipeline_id: PipelineId,
     pipeline_name: Option<String>,
@@ -1767,7 +1752,7 @@ async fn pipeline_cargo_features(
 #[allow(clippy::too_many_arguments)]
 async fn call_compiler(
     common_config: &CommonConfig,
-    db: Option<Arc<Mutex<StoragePostgres>>>,
+    db: Option<Arc<StoragePostgres>>,
     tenant_id: TenantId,
     pipeline_id: PipelineId,
     pipeline_name: Option<String>,
@@ -2005,7 +1990,7 @@ pub(super) async fn run_cargo_build(
     mut command: Command,
     stdout_file_path: &Path,
     stderr_file_path: &Path,
-    db: Option<Arc<Mutex<StoragePostgres>>>,
+    db: Option<Arc<StoragePostgres>>,
     tenant_id: TenantId,
     pipeline_id: PipelineId,
     pipeline_name_for_log: &str,
@@ -2045,8 +2030,6 @@ pub(super) async fn run_cargo_build(
                 None => {
                     if let Some(db) = db.clone() {
                         match db
-                            .lock()
-                            .await
                             .get_pipeline_by_id_for_monitoring(tenant_id, pipeline_id)
                             .await
                         {
@@ -2491,7 +2474,7 @@ fn decide_pipeline_binary_cleanup(
 /// are matched on a checksum-less prefix and retained.
 pub(crate) async fn cleanup_pipeline_binaries(
     config: &CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 ) -> Result<(), RustCompilationCleanupError> {
     let pipeline_binaries_dir = config
         .working_dir()
@@ -2503,11 +2486,7 @@ pub(crate) async fn cleanup_pipeline_binaries(
 
     // Retrieve existing pipeline programs
     // (pipeline_id, program_version, program_binary_source_checksum, program_binary_integrity_checksum, program_info_integrity_checksum)
-    let existing_pipeline_programs = db
-        .lock()
-        .await
-        .list_pipeline_programs_across_all_tenants()
-        .await?;
+    let existing_pipeline_programs = db.list_pipeline_programs_across_all_tenants().await?;
 
     // Clean up pipeline binaries
     // These are not subject to the retention period.
@@ -2540,7 +2519,7 @@ pub(crate) async fn cleanup_pipeline_binaries(
 /// programs that no longer exist.
 async fn cleanup_rust_compilation(
     config: &CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 ) -> Result<(), RustCompilationCleanupError> {
     trace!("Performing Rust cleanup...");
 
@@ -2565,8 +2544,6 @@ async fn cleanup_rust_compilation(
 
     // Retrieve all existing pipeline identifiers
     let existing_pipeline_ids: Vec<PipelineId> = db
-        .lock()
-        .await
         .list_pipeline_ids_across_all_tenants()
         .await?
         .into_iter()

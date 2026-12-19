@@ -964,10 +964,8 @@ pub(crate) async fn list_pipelines(
 ) -> Result<HttpResponse, DBError> {
     let returned_pipelines: Vec<PipelineSelectedInfoInternal> = match &query.selector {
         PipelineFieldSelector::All => {
-            // A detached handle reads without the storage lock, which a large read would
-            // hold for seconds.
-            let db = state.db.lock().await.detached_handle();
-            let pipelines = db
+            let pipelines = state
+                .db
                 .list_pipelines_without_large_program_fields(*tenant_id)
                 .await?;
             pipelines
@@ -976,24 +974,14 @@ pub(crate) async fn list_pipelines(
                 .collect()
         }
         PipelineFieldSelector::Status => {
-            let pipelines = state
-                .db
-                .lock()
-                .await
-                .list_pipelines_for_monitoring(*tenant_id)
-                .await?;
+            let pipelines = state.db.list_pipelines_for_monitoring(*tenant_id).await?;
             pipelines
                 .into_iter()
                 .map(PipelineSelectedInfoInternal::new_status)
                 .collect()
         }
         PipelineFieldSelector::StatusWithConnectors => {
-            let pipelines = state
-                .db
-                .lock()
-                .await
-                .list_pipelines_for_monitoring(*tenant_id)
-                .await?;
+            let pipelines = state.db.list_pipelines_for_monitoring(*tenant_id).await?;
 
             // Fetch connector stats for all pipelines in parallel
             let stats_futures: Vec<_> = pipelines
@@ -1168,8 +1156,8 @@ pub(crate) async fn get_pipeline(
     let pipeline_name = path.into_inner();
     let returned_pipeline = match &query.selector {
         PipelineFieldSelector::All => {
-            let db = state.db.lock().await.detached_handle();
-            let pipeline = db
+            let pipeline = state
+                .db
                 .get_pipeline_without_large_program_fields(*tenant_id, &pipeline_name)
                 .await?;
             PipelineSelectedInfoInternal::new_all(pipeline)
@@ -1177,8 +1165,6 @@ pub(crate) async fn get_pipeline(
         PipelineFieldSelector::Status => {
             let pipeline = state
                 .db
-                .lock()
-                .await
                 .get_pipeline_for_monitoring(*tenant_id, &pipeline_name)
                 .await?;
             PipelineSelectedInfoInternal::new_status(pipeline)
@@ -1186,8 +1172,6 @@ pub(crate) async fn get_pipeline(
         PipelineFieldSelector::StatusWithConnectors => {
             let pipeline = state
                 .db
-                .lock()
-                .await
                 .get_pipeline_for_monitoring(*tenant_id, &pipeline_name)
                 .await?;
             let connector_stats =
@@ -1243,8 +1227,6 @@ pub(crate) async fn post_pipeline(
     let pipeline_descr: PipelineDescr = body.into();
     let pipeline = state
         .db
-        .lock()
-        .await
         .new_pipeline(
             *tenant_id,
             Uuid::now_v7(),
@@ -1312,7 +1294,7 @@ pub(crate) async fn put_pipeline(
     let pipeline_name = path.into_inner();
     let body = body.into_inner();
     check_rust_udfs_allowed(&state.common_config, &body.udf_rust, &body.udf_toml)?;
-    let db = state.db.lock().await;
+    let db = &state.db;
     if let Some(deployment_config) = &body.deployment_config {
         let stored = match db.get_pipeline(*tenant_id, &pipeline_name).await {
             Ok(pipeline) => pipeline.deployment_config,
@@ -1427,8 +1409,6 @@ pub(crate) async fn patch_pipeline(
     check_runtime_config_limits(&state, body.runtime_config.as_ref())?;
     let pipeline = state
         .db
-        .lock()
-        .await
         .update_pipeline(
             *tenant_id,
             &pipeline_name,
@@ -1518,8 +1498,6 @@ pub(crate) async fn patch_staged_program(
     check_rust_udfs_allowed(&state.common_config, &body.udf_rust, &body.udf_toml)?;
     let pipeline = state
         .db
-        .lock()
-        .await
         .stage_program(
             *tenant_id,
             &pipeline_name,
@@ -1571,8 +1549,6 @@ pub(crate) async fn delete_staged_program(
     let pipeline_name = path.into_inner();
     let pipeline = state
         .db
-        .lock()
-        .await
         .discard_staged_program(*tenant_id, &pipeline_name)
         .await?;
     info!(
@@ -1621,12 +1597,7 @@ pub(crate) async fn get_staged_program_diff(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ManagerError> {
     let pipeline_name = path.into_inner();
-    let pipeline = state
-        .db
-        .lock()
-        .await
-        .get_pipeline(*tenant_id, &pipeline_name)
-        .await?;
+    let pipeline = state.db.get_pipeline(*tenant_id, &pipeline_name).await?;
     let Some(staged) = &pipeline.staged_program else {
         return Err(DBError::StagedProgramNotFound.into());
     };
@@ -1751,8 +1722,6 @@ async fn patch_deployment_config(
         .map_err(|reason| DBError::InvalidDeploymentPatch { reason })?;
     let pipeline = state
         .db
-        .lock()
-        .await
         .patch_pipeline_deployment(tenant_id, pipeline_name, &patch)
         .await?;
     info!(
@@ -1824,8 +1793,6 @@ pub(crate) async fn post_update_runtime(
     let pipeline_name = path.into_inner();
     let pipeline = state
         .db
-        .lock()
-        .await
         .update_pipeline(
             *tenant_id,
             &pipeline_name,
@@ -1973,12 +1940,7 @@ pub(crate) async fn post_pipeline_diff(
     let request = body.into_inner();
 
     // Load the pipeline together with its compiled program info.
-    let pipeline = state
-        .db
-        .lock()
-        .await
-        .get_pipeline(*tenant_id, &pipeline_name)
-        .await?;
+    let pipeline = state.db.get_pipeline(*tenant_id, &pipeline_name).await?;
 
     // The current program must be successfully compiled and carry a dataflow IR.
     if pipeline.program_status != ProgramStatus::Success {
@@ -2176,12 +2138,7 @@ pub(crate) async fn delete_pipeline(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ManagerError> {
     let pipeline_name = path.into_inner();
-    let pipeline_id = state
-        .db
-        .lock()
-        .await
-        .delete_pipeline(*tenant_id, &pipeline_name)
-        .await?;
+    let pipeline_id = state.db.delete_pipeline(*tenant_id, &pipeline_name).await?;
 
     info!(
         pipeline = %pipeline_name,
@@ -2272,7 +2229,7 @@ pub(crate) async fn post_pipeline_start(
             reason: format!("unknown initial runtime desired status: {initial}"),
         }))?,
     };
-    let db = state.db.lock().await;
+    let db = &state.db;
     let pipeline_id = match staged_program_version {
         None => {
             db.set_deployment_resources_desired_status_provisioned(
@@ -2296,7 +2253,6 @@ pub(crate) async fn post_pipeline_start(
             .await?
         }
     };
-    drop(db);
 
     info!(
         pipeline_id = %pipeline_id,
@@ -2384,8 +2340,6 @@ pub(crate) async fn post_pipeline_stop(
     if query.force {
         let pipeline_id = state
             .db
-            .lock()
-            .await
             .set_deployment_resources_desired_status_stopped(*tenant_id, &pipeline_name)
             .await?;
         info!(
@@ -2406,8 +2360,6 @@ pub(crate) async fn post_pipeline_stop(
         {
             let (was_set, pipeline_id) = state
                 .db
-                .lock()
-                .await
                 .set_deployment_resources_desired_status_stopped_if_not_provisioned(
                     *tenant_id,
                     &pipeline_name,
@@ -2437,8 +2389,6 @@ pub(crate) async fn post_pipeline_stop(
                     .await;
                 state
                     .db
-                    .lock()
-                    .await
                     .increment_notify_counter(*tenant_id, &pipeline_name)
                     .await?;
                 if response
@@ -2493,8 +2443,6 @@ pub(crate) async fn post_pipeline_dismiss_error(
     let pipeline_name = path.into_inner();
     state
         .db
-        .lock()
-        .await
         .dismiss_deployment_error(*tenant_id, &pipeline_name)
         .await?;
     Ok(HttpResponse::Ok().json(json!("Pipeline deployment error has been dismissed")))
@@ -2543,8 +2491,6 @@ pub(crate) async fn post_pipeline_clear(
     let pipeline_name = path.into_inner();
     let pipeline_id = state
         .db
-        .lock()
-        .await
         .transit_storage_status_to_clearing_if_not_cleared(*tenant_id, &pipeline_name)
         .await?;
 
@@ -2756,8 +2702,6 @@ pub(crate) async fn post_pipeline_testing(
     if let Some(platform_version) = &query.set_platform_version {
         state
             .db
-            .lock()
-            .await
             .testing_force_update_platform_version(*tenant_id, &pipeline_name, platform_version)
             .await?;
     }
@@ -2784,12 +2728,12 @@ mod tests {
         use crate::db::types::tenant::TenantId;
         use actix_web::{App, HttpMessage, test, web};
         use std::sync::Arc;
-        use tokio::sync::Mutex;
+
         use uuid::Uuid;
 
         crate::ensure_default_crypto_provider();
         let (db, _temp) = setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
         let resize = json!({"resources": {"cpu_cores_min": 1.0}});
         let unset = json!({"resources": {
             "cpu_cores_min": null, "cpu_cores_max": null,
@@ -2909,13 +2853,13 @@ mod tests {
         use crate::db::types::tenant::TenantId;
         use actix_web::{App, HttpMessage, test, web};
         use std::sync::Arc;
-        use tokio::sync::Mutex;
+
         use uuid::Uuid;
 
         crate::ensure_default_crypto_provider();
         assert!(!crate::has_unstable_feature("staged_program"));
         let (db, _temp) = setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
         let cases = [
             // (method, uri, body, expected status, expected error code)
             (
@@ -2986,12 +2930,12 @@ mod tests {
         use crate::db::types::tenant::TenantId;
         use actix_web::{App, HttpMessage, test, web};
         use std::sync::Arc;
-        use tokio::sync::Mutex;
+
         use uuid::Uuid;
 
         crate::ensure_default_crypto_provider();
         let (db, _temp) = setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
         let pipeline = |name: &str, resources: serde_json::Value| json!({"name": name, "program_code": "", "runtime_config": {"resources": resources}});
         let patch =
             |resources: serde_json::Value| json!({"runtime_config": {"resources": resources}});

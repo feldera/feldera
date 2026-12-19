@@ -145,8 +145,6 @@ pub(crate) async fn list_cluster_events(
 ) -> Result<HttpResponse, ManagerError> {
     let events: Vec<ClusterMonitorEventSelectedInfo> = state
         .db
-        .lock()
-        .await
         .list_cluster_monitor_events()
         .await?
         .into_iter()
@@ -193,22 +191,12 @@ pub(crate) async fn get_cluster_event(
         let now = Some(Utc::now());
         match selector {
             ClusterMonitorEventFieldSelector::All => ClusterMonitorEventSelectedInfo::new_all(
-                state
-                    .db
-                    .lock()
-                    .await
-                    .get_latest_cluster_monitor_event_extended()
-                    .await?,
+                state.db.get_latest_cluster_monitor_event_extended().await?,
                 now,
             ),
             ClusterMonitorEventFieldSelector::Status => {
                 ClusterMonitorEventSelectedInfo::new_status(
-                    state
-                        .db
-                        .lock()
-                        .await
-                        .get_latest_cluster_monitor_event_short()
-                        .await?,
+                    state.db.get_latest_cluster_monitor_event_short().await?,
                     now,
                 )
             }
@@ -224,20 +212,13 @@ pub(crate) async fn get_cluster_event(
             ClusterMonitorEventFieldSelector::All => ClusterMonitorEventSelectedInfo::new_all(
                 state
                     .db
-                    .lock()
-                    .await
                     .get_cluster_monitor_event_extended(event_id)
                     .await?,
                 None,
             ),
             ClusterMonitorEventFieldSelector::Status => {
                 ClusterMonitorEventSelectedInfo::new_status(
-                    state
-                        .db
-                        .lock()
-                        .await
-                        .get_cluster_monitor_event_short(event_id)
-                        .await?,
+                    state.db.get_cluster_monitor_event_short(event_id).await?,
                     None,
                 )
             }
@@ -359,10 +340,9 @@ fn service_unchanged_since(
 pub(crate) async fn get_cluster_health(
     state: WebData<ServerState>,
 ) -> Result<HttpResponse, ManagerError> {
-    let db = state.db.lock().await;
+    let db = &state.db;
     let latest_event = db.get_latest_cluster_monitor_event_extended().await?;
     let events = db.list_cluster_monitor_events().await?;
-    drop(db);
     Ok(health_response(health_status(
         latest_event,
         &events,
