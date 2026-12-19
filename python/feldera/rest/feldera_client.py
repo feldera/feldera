@@ -1607,6 +1607,7 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         wait: bool = True,
         wait_timeout_s: Optional[float] = None,
         connector_metadata: Optional[Mapping[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> str:
         """
         Insert data into a pipeline
@@ -1630,6 +1631,16 @@ Reason: The pipeline is in a STOPPED state due to the following error:
         :param connector_metadata: Connector metadata for every record of this request,
             as a dict of attribute names to values. ``CONNECTOR_METADATA()`` returns it
             for the records. None by default.
+        :param idempotency_key: A key that is unique for this data, for example
+            ``str(uuid.uuid4())``. The pipeline applies the data of a key at most
+            once, so the client can send the request again after a timeout, a
+            lost connection, or a 409 for a key that is still in use, and does
+            so as for any idempotent request. Use the
+            same key to send the same data again later. Requires a pipeline
+            runtime that supports the ``Idempotency-Key`` header: an older one
+            ignores it, and a retry can then apply the data twice. None by
+            default: the client sends the request again only when it is sure
+            that the pipeline did not apply it.
 
         :returns: The completion token to this input.
         """
@@ -1703,6 +1714,12 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             content_type=content_type,
             body=data,
             serialize=serialize,
+            idempotent=idempotency_key is not None,
+            headers=(
+                {"Idempotency-Key": idempotency_key}
+                if idempotency_key is not None
+                else None
+            ),
         )
 
         token = resp.get("token")

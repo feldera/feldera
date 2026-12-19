@@ -71,6 +71,13 @@ const _: () = assert!(INGRESS_IDLE_TIMEOUT.as_secs() >= HTTP_INPUT_MAX_PAUSED_WA
 /// `503 Service Unavailable` with the error code
 /// `PipelineInteractionUnreachable`.  After this answer the outcome is
 /// unknown: the pipeline can have applied part or all of the request.
+///
+/// A request that fails with this `503`, a timeout, or a lost connection can
+/// have been applied.  To send such a request again safely, give each request an
+/// `Idempotency-Key` header.  The pipeline applies the data of a key at most
+/// once for each table and format, and answers a second request with the same
+/// key with the outcome of the first.  It applies all of the data of a request
+/// with a key, or none of it.
 // TODO: implement chunked and batch modes.
 #[utoipa::path(
     context_path = "/v0",
@@ -84,6 +91,7 @@ const _: () = assert!(INGRESS_IDLE_TIMEOUT.as_secs() >= HTTP_INPUT_MAX_PAUSED_WA
         ("array" = Option<bool>, Query, description = "Set to `true` if updates in this stream are packaged into JSON arrays (used in conjunction with `format=json`). The default values is `false`."),
         ("update_format" = Option<JsonUpdateFormat>, Query, description = "JSON data change event format (used in conjunction with `format=json`).  The default value is 'insert_delete'."),
         ("connector_metadata" = Option<String>, Query, description = "Connector metadata for every record of this request, as a JSON object.  `CONNECTOR_METADATA()` returns the object for the records, so a column declared with `DEFAULT CAST(CONNECTOR_METADATA()['name'] AS type)` takes its value from the object's `name` attribute.  Works with every input format."),
+        ("Idempotency-Key" = Option<String>, Header, nullable = false, description = "A key that the client makes unique for each set of data, for example a UUID: 1 to 255 visible ASCII characters, with or without double quotes.  The pipeline applies the data of a key at most once for each table and format, all of it or none of it, and keeps the outcome for 24 hours.  A request with the key of a request that is still running gets 409, with a `Retry-After` header.  A request with the key of an applied request is not applied again: it gets the answer of the first request, with a new completion token."),
     ),
     request_body(
         content = String,
@@ -95,6 +103,14 @@ const _: () = assert!(INGRESS_IDLE_TIMEOUT.as_secs() >= HTTP_INPUT_MAX_PAUSED_WA
             , description = "Data successfully delivered to the pipeline. The body of the response contains a completion token that can be passed to the '/completion_status' endpoint to check whether the pipeline has fully processed the data."
             , content_type = "application/json"
             , body = CompletionTokenResponse),
+        (status = CONFLICT
+            , body = ErrorResponse
+            , description = "A request with the same `Idempotency-Key` is still running (error code `IdempotencyKeyInProgress`). The pipeline did not apply this request. Send it again after the time in the `Retry-After` header."
+        ),
+        (status = UNPROCESSABLE_ENTITY
+            , body = ErrorResponse
+            , description = "An earlier request with the same `Idempotency-Key` had other data or other connector metadata (error code `IdempotencyKeyMismatch`). The pipeline does not apply the data of this request."
+        ),
         (status = NOT_FOUND
             , body = ErrorResponse
             , description = "Pipeline and/or table with that name does not exist"
