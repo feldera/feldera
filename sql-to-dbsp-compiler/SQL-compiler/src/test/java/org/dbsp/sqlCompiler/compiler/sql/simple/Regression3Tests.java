@@ -1506,4 +1506,24 @@ public class Regression3Tests extends SqlIoTest {
                 CREATE TABLE r(p ROW(x INT, q ROW(a VARCHAR, b INT NULL)));
                 CREATE VIEW v AS SELECT p FROM r UNION ALL SELECT p FROM r;""");
     }
+
+    @Test
+    public void issue8426() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, b BOOLEAN);
+                CREATE VIEW v AS SELECT k FROM t
+                WHERE (((TIMESTAMP '2000-02-29 23:59:59' IS NULL) IS NOT FALSE) <> b) IS TRUE;
+                CREATE VIEW w AS SELECT k FROM t
+                WHERE (((TIMESTAMP '2000-02-29 23:59:59' IS NULL) IS NOT TRUE) <> b) IS TRUE;""");
+        ccs.stepMultiView("INSERT INTO t VALUES (1, TRUE), (2, FALSE);", Map.of(
+                "v", """
+                 k | weight
+                ------------
+                 1 | 1""",
+                "w", """
+                 k | weight
+                ------------
+                 2 | 1"""));
+    }
 }
