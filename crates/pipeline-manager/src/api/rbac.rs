@@ -88,6 +88,7 @@ static ROUTE_MIN_ROLE: &[(&str, &str, Role)] = &[
     ("GET", "/v0/pipelines/{pipeline_name}/stats", Role::Read), // get_pipeline_stats
     ("POST", "/v0/pipelines/{pipeline_name}/stop", Role::Write), // post_pipeline_stop
     ("GET", "/v0/pipelines/{pipeline_name}/support_bundle", Role::Read), // get_pipeline_support_bundle
+    ("POST", "/v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/command", Role::Write), // post_pipeline_input_connector_command
     ("GET", "/v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/completion_token", Role::Write), // completion_token
     ("GET", "/v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/stats", Role::Read), // get_pipeline_input_connector_status
     ("POST", "/v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/{action}", Role::Write), // post_pipeline_input_connector_action
@@ -458,6 +459,13 @@ mod test {
             classify("POST", &format!("{base}/start")),
             Some((
                 "/v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/{action}",
+                Role::Write
+            ))
+        );
+        assert_eq!(
+            classify("POST", &format!("{base}/command")),
+            Some((
+                "/v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/command",
                 Role::Write
             ))
         );
