@@ -137,7 +137,7 @@ public final class DBSPFlatmap extends DBSPExpression {
         // Remove the left passthrough indexes which are not used by the output shuffle
         for (shuffleIndex = 0; shuffleIndex < this.passthroughIndexes.size(); shuffleIndex++) {
             int li = this.passthroughIndexes.get(shuffleIndex);
-            if (shuffle.emitsIndex(li))
+            if (shuffle.emitsIndex(shuffleIndex))
                 passthroughIndexes.add(li);
             else
                 removeFromShuffle.add(shuffleIndex);
