@@ -19,7 +19,7 @@ pub struct DbProbe {
 impl DbProbe {
     /// Creates a new database probe that runs in the background.
     /// The background thread regularly updates the returned shared mutex.
-    pub async fn new(db: Arc<Mutex<StoragePostgres>>) -> Arc<Mutex<DbProbe>> {
+    pub async fn new(db: Arc<StoragePostgres>) -> Arc<Mutex<DbProbe>> {
         let probe = DbProbe {
             last_checked: Utc::now(),
             last_error: None,
@@ -51,13 +51,13 @@ impl DbProbe {
 /// Each time the result is used to update the shared mutex.
 async fn regular_database_probe(
     probe: Arc<Mutex<DbProbe>>,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     interval: Duration,
 ) {
     loop {
         // Perform probe
         let probe_at = Utc::now();
-        let probe_error = match db.lock().await.check_connection().await {
+        let probe_error = match db.check_connection().await {
             Ok(()) => None,
             Err(e) => {
                 error!(

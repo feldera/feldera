@@ -1486,6 +1486,63 @@ async fn deleting_a_tenant_requires_it_to_be_empty() {
     ));
 }
 
+/// A tenant delete that overlaps the creation of a pipeline in the tenant keeps both.
+#[tokio::test]
+async fn delete_tenant_counts_a_concurrent_pipeline_creation() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant = db
+        .get_or_create_tenant_id(Uuid::now_v7(), "acme".to_string(), "p".to_string())
+        .await
+        .unwrap();
+
+    // An open transaction creates a pipeline in the tenant.
+    let mut creator = db.pool.get().await.unwrap();
+    let creation = transaction::begin(&mut creator).await.unwrap();
+    crate::db::operations::pipeline::new_pipeline(
+        &creation,
+        tenant,
+        Uuid::now_v7(),
+        "v0",
+        staged_test_descr("p", ""),
+    )
+    .await
+    .unwrap();
+    let creator_pid: i32 = creation
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    // The creation commits only after Postgres reports that the delete waits for it.
+    let observer = db.pool.get().await.unwrap();
+    let count_backends_waiting_for_creator =
+        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
+    let delete = db.delete_tenant(tenant);
+    tokio::pin!(delete);
+    loop {
+        let is_delete_waiting = async {
+            let row = observer
+                .query_one(count_backends_waiting_for_creator, &[&creator_pid])
+                .await
+                .unwrap();
+            row.get::<_, i64>(0) > 0
+        };
+        tokio::select! {
+            biased;
+            deleted = &mut delete => panic!("the delete did not wait for the creation: {deleted:?}"),
+            is_waiting = is_delete_waiting => if is_waiting { break },
+        }
+    }
+    creation.commit().await.unwrap();
+
+    assert!(matches!(
+        delete.await.unwrap_err(),
+        DBError::TenantNotEmpty { pipelines: 1, .. }
+    ));
+    db.get_pipeline(tenant, "p").await.unwrap();
+}
+
 /// A profile refresh is claimed once per span, and again once the token says
 /// the user authenticated anew.
 #[tokio::test]
@@ -11687,21 +11744,4 @@ async fn start_and_stop_do_not_read_the_program_information() {
             LARGE_CIRCUIT_IR_BYTES / MIB
         );
     }
-}
-
-/// A detached handle reads what the storage it comes from wrote.
-#[tokio::test]
-async fn detached_handle_reads_the_same_database() {
-    let handle = test_setup().await;
-    let db = &handle.db;
-    let tenant_id = TenantRecord::default().id;
-    db.new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
-        .await
-        .unwrap();
-
-    let detached = db.detached_handle();
-    assert_eq!(
-        detached.get_pipeline(tenant_id, "p").await.unwrap(),
-        db.get_pipeline(tenant_id, "p").await.unwrap()
-    );
 }

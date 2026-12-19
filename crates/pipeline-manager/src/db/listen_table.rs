@@ -74,7 +74,7 @@ enum NotificationError {
 /// In practice, it generally does work, and can be used to more quickly detect pipeline table
 /// changes. It should be used as a supplement to preempt regular polling at an interval.
 pub async fn listen_table(
-    db: Arc<tokio::sync::Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     notification_sender: tokio::sync::mpsc::Sender<PipelineNotification>,
 ) {
     loop {
@@ -99,17 +99,15 @@ pub async fn listen_table(
 /// Attempts to listen for changes (add, update, delete) to the pipeline table, and send
 /// notifications using the provided channel provider. Returns an error if it failed.
 async fn attempt_listen_table(
-    db: Arc<tokio::sync::Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     notification_sender: tokio::sync::mpsc::Sender<PipelineNotification>,
 ) -> Result<(), ListenError> {
     // Create a new connection to the database using the existing configuration
-    let db_config = db.lock().await.db_config.clone();
+    let db_config = db.db_config.clone();
     let connector = db_config
         .tls_connector()
         .map_err(|error| ListenError::CannotMakeTlsConnector { error })?;
     let (client, mut connection) = db
-        .lock()
-        .await
         .config
         .connect(connector)
         .await
@@ -368,7 +366,7 @@ mod test {
         let (db, _temp) = crate::db::test::setup_pg().await;
         let (notification_sender, mut notification_receiver) =
             tokio::sync::mpsc::channel(PIPELINE_NOTIFY_CHANNEL_CAPACITY);
-        let db = Arc::new(tokio::sync::Mutex::new(db));
+        let db = Arc::new(db);
         tokio::spawn(listen_table(db.clone(), notification_sender));
         let tenant_id = TenantRecord::default().id;
 
@@ -379,8 +377,6 @@ mod test {
         // Create (add)
         let pipeline_id = PipelineId(Uuid::now_v7());
         let _ = db
-            .lock()
-            .await
             .new_pipeline(
                 tenant_id,
                 pipeline_id.0,
@@ -412,8 +408,6 @@ mod test {
 
         // Update
         let _ = db
-            .lock()
-            .await
             .update_pipeline(
                 tenant_id,
                 "example",
@@ -444,9 +438,7 @@ mod test {
         );
 
         // Delete
-        db.lock()
-            .await
-            .delete_pipeline(tenant_id, "example-renamed")
+        db.delete_pipeline(tenant_id, "example-renamed")
             .await
             .unwrap();
         assert_eq!(

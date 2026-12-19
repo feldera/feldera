@@ -252,7 +252,7 @@ impl SessionInfo {
         memberships: Vec<UserMembership>,
         user_created_at: Option<DateTime<Utc>>,
     ) -> Result<Self, ManagerError> {
-        let tenant_name = state.db.lock().await.get_tenant_name(tenant_id).await?;
+        let tenant_name = state.db.get_tenant_name(tenant_id).await?;
         Ok(SessionInfo {
             tenant_id: Some(tenant_id),
             tenant_name: Some(tenant_name),
@@ -299,8 +299,6 @@ pub(crate) async fn get_config_session(
         Some(identity) => {
             state
                 .db
-                .lock()
-                .await
                 .list_user_memberships(&identity.provider, &identity.subject)
                 .await?
         }

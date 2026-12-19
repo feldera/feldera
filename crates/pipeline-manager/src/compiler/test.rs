@@ -10,7 +10,6 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
-use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Structure to help with creating compiler tests, avoiding repeating
@@ -19,7 +18,7 @@ use uuid::Uuid;
 pub(crate) struct CompilerTest {
     pub(crate) common_config: CommonConfig,
     pub(crate) compiler_config: CompilerConfig,
-    pub(crate) db: Arc<Mutex<StoragePostgres>>,
+    pub(crate) db: Arc<StoragePostgres>,
     pub(crate) sql_workdir: PathBuf,
     pub(crate) rust_workdir: PathBuf,
     _compiler_tempdir: TempDir,
@@ -79,7 +78,7 @@ impl CompilerTest {
 
         // Test in-memory database
         let (db, _db_tempdir) = crate::db::test::setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
 
         // Path of the SQL compiler working directory
         let sql_workdir = Path::new(&compiler_config.compiler_working_directory)
@@ -159,8 +158,6 @@ impl CompilerTest {
     ) -> PipelineId {
         let pipeline_id = PipelineId(Uuid::now_v7());
         self.db
-            .lock()
-            .await
             .new_pipeline(
                 tenant_id,
                 pipeline_id.0,
@@ -191,8 +188,6 @@ impl CompilerTest {
     ) {
         assert_eq!(
             self.db
-                .lock()
-                .await
                 .delete_pipeline(tenant_id, pipeline_name)
                 .await
                 .unwrap(),
@@ -207,8 +202,6 @@ impl CompilerTest {
         pipeline_id: PipelineId,
     ) -> ExtendedPipelineDescr {
         self.db
-            .lock()
-            .await
             .get_pipeline_by_id(tenant_id, pipeline_id)
             .await
             .unwrap()

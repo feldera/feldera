@@ -34,7 +34,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::{
     fs,
     process::Command,
-    sync::Mutex,
     time::{Duration, sleep},
 };
 use tracing::{debug, error, info, trace, warn};
@@ -71,7 +70,7 @@ pub async fn sql_compiler_task(
     total_workers: usize,
     common_config: CommonConfig,
     config: CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 ) -> Result<(), ()> {
     let mut last_cleanup: Option<Instant> = None;
     loop {
@@ -181,24 +180,20 @@ pub(crate) async fn attempt_end_to_end_sql_compilation(
     total_workers: usize,
     common_config: &CommonConfig,
     config: &CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 ) -> Result<bool, DBError> {
     trace!("SQL worker {worker_id}: Performing SQL compilation...");
 
     // (1) Reset any pipeline which is `CompilingSql` back to `Pending`
-    db.lock()
-        .await
-        .clear_ongoing_sql_compilation_for_worker(
-            &common_config.platform_version,
-            worker_id,
-            total_workers,
-        )
-        .await?;
+    db.clear_ongoing_sql_compilation_for_worker(
+        &common_config.platform_version,
+        worker_id,
+        total_workers,
+    )
+    .await?;
 
     // (2) Find pipeline which needs SQL compilation
     let Some((tenant_id, pipeline)) = db
-        .lock()
-        .await
         .get_next_sql_compilation(&common_config.platform_version, worker_id, total_workers)
         .await?
     else {
@@ -207,9 +202,7 @@ pub(crate) async fn attempt_end_to_end_sql_compilation(
     };
 
     // (3) Update database that SQL compilation is ongoing
-    db.lock()
-        .await
-        .transit_program_status_to_compiling_sql(tenant_id, pipeline.id, pipeline.program_version)
+    db.transit_program_status_to_compiling_sql(tenant_id, pipeline.id, pipeline.program_version)
         .await?;
 
     // (4) Perform SQL compilation
@@ -263,17 +256,15 @@ pub(crate) async fn attempt_end_to_end_sql_compilation(
                 };
                 match delivery {
                     Ok(program_info_integrity_checksum) => {
-                        db.lock()
-                            .await
-                            .transit_program_status_to_success_no_binary(
-                                tenant_id,
-                                pipeline.id,
-                                pipeline.program_version,
-                                &compilation_info,
-                                &program_info,
-                                &program_info_integrity_checksum,
-                            )
-                            .await?;
+                        db.transit_program_status_to_success_no_binary(
+                            tenant_id,
+                            pipeline.id,
+                            pipeline.program_version,
+                            &compilation_info,
+                            &program_info,
+                            &program_info_integrity_checksum,
+                        )
+                        .await?;
                     }
                     Err(error) => {
                         error!(
@@ -282,28 +273,24 @@ pub(crate) async fn attempt_end_to_end_sql_compilation(
                             "Gen-2 program info delivery failed (program version: {}): {error}",
                             pipeline.program_version
                         );
-                        db.lock()
-                            .await
-                            .transit_program_status_to_system_error(
-                                tenant_id,
-                                pipeline.id,
-                                pipeline.program_version,
-                                &error,
-                            )
-                            .await?;
+                        db.transit_program_status_to_system_error(
+                            tenant_id,
+                            pipeline.id,
+                            pipeline.program_version,
+                            &error,
+                        )
+                        .await?;
                     }
                 }
             } else {
-                db.lock()
-                    .await
-                    .transit_program_status_to_sql_compiled(
-                        tenant_id,
-                        pipeline.id,
-                        pipeline.program_version,
-                        &compilation_info,
-                        &program_info,
-                    )
-                    .await?;
+                db.transit_program_status_to_sql_compiled(
+                    tenant_id,
+                    pipeline.id,
+                    pipeline.program_version,
+                    &compilation_info,
+                    &program_info,
+                )
+                .await?;
             }
         }
         Err(e) => match e {
@@ -331,15 +318,13 @@ pub(crate) async fn attempt_end_to_end_sql_compilation(
                 );
             }
             SqlCompilationError::SqlError(compilation_info) => {
-                db.lock()
-                    .await
-                    .transit_program_status_to_sql_error(
-                        tenant_id,
-                        pipeline.id,
-                        pipeline.program_version,
-                        &compilation_info,
-                    )
-                    .await?;
+                db.transit_program_status_to_sql_error(
+                    tenant_id,
+                    pipeline.id,
+                    pipeline.program_version,
+                    &compilation_info,
+                )
+                .await?;
                 info!(
                     pipeline_id = %pipeline.id,
                     pipeline = %pipeline.name,
@@ -348,15 +333,13 @@ pub(crate) async fn attempt_end_to_end_sql_compilation(
                 );
             }
             SqlCompilationError::SystemError(internal_system_error) => {
-                db.lock()
-                    .await
-                    .transit_program_status_to_system_error(
-                        tenant_id,
-                        pipeline.id,
-                        pipeline.program_version,
-                        &internal_system_error,
-                    )
-                    .await?;
+                db.transit_program_status_to_system_error(
+                    tenant_id,
+                    pipeline.id,
+                    pipeline.program_version,
+                    &internal_system_error,
+                )
+                .await?;
                 error!(
                     pipeline_id = %pipeline.id,
                     pipeline = %pipeline.name,
@@ -672,7 +655,7 @@ pub(crate) fn gen2_has_rust_udfs(udf_rust: &str) -> bool {
 pub(crate) async fn perform_sql_compilation(
     common_config: &CommonConfig,
     config: &CompilerConfig,
-    db: Option<Arc<Mutex<StoragePostgres>>>,
+    db: Option<Arc<StoragePostgres>>,
     tenant_id: TenantId,
     pipeline_id: PipelineId,
     pipeline_name: Option<String>,
@@ -877,8 +860,6 @@ pub(crate) async fn perform_sql_compilation(
                 None => {
                     if let Some(db) = db.clone() {
                         match db
-                            .lock()
-                            .await
                             .get_pipeline_by_id_for_monitoring(tenant_id, pipeline_id)
                             .await
                         {
@@ -1200,14 +1181,12 @@ impl From<UtilError> for SqlCompilationCleanupError {
 /// pipelines that no longer exist.
 pub(crate) async fn cleanup_sql_compilation(
     config: &CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 ) -> Result<(), SqlCompilationCleanupError> {
     trace!("Performing SQL cleanup...");
 
     // (1) Retrieve identifiers of all existing pipelines
     let existing_pipeline_ids: Vec<PipelineId> = db
-        .lock()
-        .await
         .list_pipeline_ids_across_all_tenants()
         .await?
         .iter()

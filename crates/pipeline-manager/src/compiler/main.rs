@@ -992,7 +992,7 @@ async fn precompile_program(
 pub async fn compiler_main(
     common_config: CommonConfig,
     config: CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     worker_id: usize,
     total_workers: usize,
     allow_exit_upon_target_cleared: bool,
@@ -1042,7 +1042,7 @@ pub async fn compiler_main(
 pub async fn artifact_server_main(
     common_config: CommonConfig,
     config: CompilerConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 ) -> Result<(), ManagerError> {
     create_working_directory_if_not_exists(&config).await?;
 
@@ -1094,7 +1094,7 @@ async fn authorize_compiler_caller(
 async fn spawn_compiler_http_server(
     common_config: &CommonConfig,
     config: &CompilerConfig,
-    db: &Arc<Mutex<StoragePostgres>>,
+    db: &Arc<StoragePostgres>,
 ) -> JoinHandle<Result<(), std::io::Error>> {
     let require_client_certificates = common_config.require_client_certificates;
     let server_config = common_config.internal_https_server_config();
@@ -1191,7 +1191,7 @@ fn decide_orphaned_ephemeral_dir(
 /// deleted or recompiled pipelines, ephemeral validation directories orphaned
 /// by crashed validations, and stale SQL compiler jars. Errors within a pass
 /// are logged and the loop continues.
-async fn artifact_server_janitor_task(config: CompilerConfig, db: Arc<Mutex<StoragePostgres>>) {
+async fn artifact_server_janitor_task(config: CompilerConfig, db: Arc<StoragePostgres>) {
     loop {
         if let Err(e) = cleanup_pipeline_binaries(&config, db.clone()).await {
             error!("Artifact server janitor: pipeline binaries cleanup failed: {e}");
