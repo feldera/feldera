@@ -2627,14 +2627,17 @@ pub(crate) async fn post_pipeline_clear(
         ("follow" = Option<bool>, Query, description = "Set to `false` to end the response \
             after the retained buffer instead of streaming new lines. Default: `true`. \
             Cannot be combined with `cursor`."),
+        ("no_user_data" = Option<bool>, Query, description = "Set to true to remove the pipeline log lines with the target `feldera_user_data`. \
+            Use `follow=false` for this snapshot. For a runtime without known support, the snapshot contains only manager lines. The default is false."),
     ),
     responses(
         (status = OK
             , description = "Pipeline logs retrieved successfully"
+            , headers(("feldera-no-user-data" = bool, description = "The runner sends true when it filters the snapshot."))
             , content_type = "text/plain"
             , body = Vec<u8>),
         (status = BAD_REQUEST
-            , description = "Cursor is malformed, or is combined with `follow=false`"
+            , description = "Invalid log query. Check the cursor and snapshot options."
             , body = ErrorResponse),
         (status = NOT_FOUND
             , description = "Pipeline with that name does not exist"
@@ -2661,12 +2664,7 @@ pub(crate) async fn get_pipeline_logs(
     let pipeline_name = path.into_inner();
     // Validated here rather than forwarded verbatim, so a malformed cursor is answered
     // without a runner round-trip and the runner's URL is built from a parsed value.
-    let mode = query.follow_mode().map_err(|error| {
-        ManagerError::from(ApiError::InvalidLogCursorParam {
-            value: query.cursor.clone().unwrap_or_default(),
-            error,
-        })
-    })?;
+    let mode = query.request_mode()?;
     state
         .runner
         .http_streaming_logs_from_pipeline_by_name(&client, *tenant_id, &pipeline_name, mode)

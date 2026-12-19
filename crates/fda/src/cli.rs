@@ -1036,7 +1036,15 @@ pub enum PipelineAction {
         /// Remove the program source code from the pipeline configuration.
         #[arg(long)]
         no_source_code: bool,
-        /// Replace connector error messages that can quote data records with a fixed text, and leave out the log.
+        /// Replace connector error messages that can quote data records with a fixed text.
+        ///
+        /// The manager removes the pipeline log lines that have the target
+        /// `feldera_user_data`. The pipeline gives this target to the debug lines that give
+        /// the text of an error or of a panic message, which can quote pipeline data. For a
+        /// runtime older than 0.399.0 or a runtime without known support, the manager
+        /// removes all pipeline lines and keeps the manager lines. The pipeline does not
+        /// mark output of user-defined functions, other debug log lines that quote rows, or
+        /// messages from third-party libraries. These lines can still contain data records.
         #[arg(long)]
         no_user_data: bool,
         /// Skip system configuration collection.

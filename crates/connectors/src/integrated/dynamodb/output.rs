@@ -432,8 +432,13 @@ impl DynamoDBWorker {
                         );
                     } else {
                         warn!(
-                            endpoint = %self.endpoint_name,
-                            "dynamodb: skipping non-unique output key: {}", self.redactor.redact(&format!("{e:#}"))
+                            "Duplicate key on output endpoint '{}'. The debug log has the error text.",
+                            self.endpoint_name
+                        );
+                        feldera_types::log_debug_data!(
+                            tracing,
+                            "{}",
+                            self.redactor.redact(&format!("{e:#}"))
                         );
                     }
                     None

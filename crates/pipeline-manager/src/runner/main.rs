@@ -206,12 +206,7 @@ async fn get_logs(
     // Parse what the follower asks to receive. The API server validates the cursor too;
     // the runner repeats it because it also serves callers that do not pass through the
     // API server.
-    let mode = query.follow_mode().map_err(|e| {
-        ManagerError::from(ApiError::InvalidLogCursorParam {
-            value: query.cursor.clone().unwrap_or_default(),
-            error: e,
-        })
-    })?;
+    let mode = query.request_mode()?;
     // A snapshot ends by design, so it gets no "Logs have ended" notice.
     let emit_end_notice = matches!(mode, FollowMode::Full);
     // A resuming follower is answered with its position, which the logs thread sends ahead
@@ -238,6 +233,9 @@ async fn get_logs(
             builder
                 .content_type("text/plain; charset=utf-8")
                 .append_header(("X-Content-Type-Options", "nosniff"));
+            if mode == FollowMode::SnapshotNoUserData {
+                builder.insert_header((feldera_types::constants::NO_USER_DATA_HEADER, "true"));
+            }
             if resolves_position {
                 apply_resume_position(
                     &mut builder,
@@ -900,6 +898,43 @@ mod test {
         let uri = format!("/logs/{}?cursor=nonsense", fixture.pipeline_id);
         let (status, _, _) = response_at(fixture, uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn get_logs_confirms_a_filtered_snapshot() {
+        let fixture = logs_fixture(&["old runtime line"]).await;
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(web::Data::new(fixture.pipelines.clone()))
+                .service(get_logs),
+        )
+        .await;
+        let uri = format!(
+            "/logs/{}?follow=false&no_user_data=true",
+            fixture.pipeline_id
+        );
+        let response =
+            actix_test::call_service(&app, actix_test::TestRequest::get().uri(&uri).to_request())
+                .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get("feldera-no-user-data").unwrap(),
+            "true"
+        );
+        let body = actix_test::read_body(response).await;
+        let lines: Vec<_> = std::str::from_utf8(&body).unwrap().lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("Fresh start of pipeline logs"));
+        fixture.close();
+    }
+
+    #[tokio::test]
+    async fn get_logs_rejects_no_user_data_when_following() {
+        let fixture = logs_fixture(&[]).await;
+        let uri = format!("/logs/{}?no_user_data=true", fixture.pipeline_id);
+        let (status, _, body) = response_at(fixture, uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Set `follow=false`"));
     }
 
     /// `follow=false` ends the body after the buffer, with no closing notice.

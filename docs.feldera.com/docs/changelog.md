@@ -10,6 +10,11 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- The pipeline log lines at the debug level that give the text of an error or
+  of a panic message now have the target `feldera_user_data`. This text can
+  quote pipeline data. A support bundle with `no_user_data` leaves out these
+  lines.
+
 - Delta Lake input connector: the connector can now read a table from a
   [Delta Sharing](/connectors/sources/delta#delta-sharing) server that offers
   the directory-based access mode.  Set `uri` to
@@ -75,7 +80,11 @@ Source edition can be found on github.
   that quotes a record. It removes the `record` field from each error whose
   message it replaces. Other transport errors, fatal errors, and health
   descriptions keep their text. They can contain values that an external system
-  reports, such as a database error. The option leaves out the log. The manifests
+  reports, such as a database error. In `logs.txt`, the option removes the
+  lines with the target `feldera_user_data`. For a pipeline whose runtime is
+  older than v0.399.0, it removes all lines of the pipeline and keeps the lines
+  of the manager. The logs endpoint has the same filter for a snapshot
+  (`follow=false&no_user_data=true`). The manifests
   keep only the HTTP status of a failed step. The option applies to the data
   that this download collects and the data that the manager collected earlier.
   An older Feldera instance ignores the option. `fda` and the Python SDK then

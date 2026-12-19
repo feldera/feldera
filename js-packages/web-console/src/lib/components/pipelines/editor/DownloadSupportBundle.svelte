@@ -45,11 +45,7 @@
     progress.reset()
     cancelDownload = null
 
-    const result = api.downloadPipelineSupportBundle(
-      pipelineName,
-      { ...downloadData, logs: downloadData.logs && !downloadData.no_user_data },
-      progress.onProgress
-    )
+    const result = api.downloadPipelineSupportBundle(pipelineName, downloadData, progress.onProgress)
     cancelDownload = () => {
       result.cancel()
       isDownloading = false
@@ -132,15 +128,11 @@
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <form class="flex flex-col gap-3">
     {#each Object.entries(fields) as [key, { label }]}
-      {@const disabled = key === 'logs' && downloadData.no_user_data}
       <div class="flex items-center gap-4">
         <input
           type="checkbox"
           id={key}
-          {disabled}
-          checked={!disabled && downloadData[key as keyof BundleToggles]}
-          onchange={(event) =>
-            (downloadData[key as keyof BundleToggles] = event.currentTarget.checked)}
+          bind:checked={downloadData[key as keyof BundleToggles]}
           class="checkbox"
         />
         <label for={key} class="cursor-pointer font-medium">{label}</label>
@@ -158,8 +150,8 @@
         <label for="no_user_data" class="cursor-pointer font-medium">No user data</label>
         <p id="no_user_data_help" class="text-sm text-surface-600-400">
           Replaces connector error messages that can quote data records with a fixed text, and
-          leaves out the logs. Use it when the bundle must not contain data that the pipeline
-          processed.
+          removes the log lines that quote them. Use it when the bundle must not contain data that
+          the pipeline processed.
         </p>
       </div>
     </div>

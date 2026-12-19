@@ -19276,7 +19276,7 @@ mod step_output_tests {
 /// reach a log line at the `info` level and above, from any thread. The
 /// status of the connector (the API) still has them, and the `debug` level
 /// has only the start of each text: a marker after byte 512 of a text is
-/// in no line.
+/// in no line. The filtered log must have no marker at any level.
 ///
 /// The case runs again in a process of its own, whose global log writer is
 /// set before the pipeline starts, so that the log of each thread (workers,
@@ -19288,6 +19288,9 @@ mod step_output_tests {
 pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
     use crate::server::error::{ErrorResponse, PipelineError};
     use crate::server::log_controller_error;
+    use colored::Colorize;
+    use feldera_types::constants::USER_DATA_LOG_TARGET;
+    use feldera_types::secret_redaction::secret_redactor;
     use std::sync::Mutex as StdMutex;
 
     // Each bad record holds a marker: a wrong type, a JSON fragment that does
@@ -19304,6 +19307,7 @@ pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
     // A valid record holds this one: the error of the output postprocessor
     // quotes the record.
     const OUTPUT_MARKER: &str = "canary-post-2136";
+    const HTTP_MARKER: &str = "canary-http-2136";
     const CHILD: &str = "FELDERA_CANARY_LOG_CHILD";
 
     // The text format, then the JSON format of the pipeline log.
@@ -19319,6 +19323,7 @@ pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
             )
             .env(CHILD, "1")
             .env(JSON, if json { "1" } else { "0" })
+            .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
             .stdin(std::process::Stdio::null())
             .output()
@@ -19331,37 +19336,50 @@ pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
         let mut level = String::new();
         let mut debug_markers = 0;
         for line in log.lines() {
+            let mut marked_target = false;
             if json {
                 // Each event is one JSON object with its level.
                 if let Ok(event) = serde_json::from_str::<serde_json::Value>(line)
                     && let Some(event_level) = event["level"].as_str()
                 {
                     level = event_level.to_string();
+                    marked_target = event["target"] == USER_DATA_LOG_TARGET;
                 }
-            } else if let Some(first) = line.split_whitespace().next()
+            } else if let Some(first) = line
+                .strip_prefix("canary ")
+                .and_then(|event| event.split_whitespace().nth(1))
                 && ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&first)
             {
                 level = first.to_string();
+                marked_target = line.contains(&format!("{USER_DATA_LOG_TARGET}:"));
             }
-            for marker in MARKERS.into_iter().chain([OUTPUT_MARKER]) {
+            for marker in MARKERS.into_iter().chain([OUTPUT_MARKER, HTTP_MARKER]) {
                 if line.contains(marker) {
                     assert!(
                         level == "DEBUG" || level == "TRACE",
                         "{marker} is in a log line at {level}: {line}"
                     );
                     assert_ne!(marker, TAIL, "a debug line is not cut: {line}");
-                    debug_markers += 1;
+                    assert!(
+                        line.contains(USER_DATA_LOG_TARGET),
+                        "filtered log contains {marker}: {line}"
+                    );
+                    assert!(marked_target, "wrong target for {marker}: {line}");
+                    if marker != HTTP_MARKER {
+                        debug_markers += 1;
+                    }
                 }
             }
             assert!(line.len() < 2048, "{line}");
         }
+        assert!(log.contains(HTTP_MARKER), "missing log crate event: {log}");
         assert!(log.contains("test_input1.json"), "{log}");
         assert!(debug_markers > 0, "the debug level has no detail: {log}");
         assert!(
             log.contains("error on output endpoint 'test_output1'"),
             "{log}"
         );
-        for marker in MARKERS.into_iter().chain([OUTPUT_MARKER]) {
+        for marker in MARKERS.into_iter().chain([OUTPUT_MARKER, HTTP_MARKER]) {
             assert!(!stderr.contains(marker), "{marker} is in stderr: {stderr}");
         }
         assert!(level == "DEBUG" || level == "INFO", "no level in: {log}");
@@ -19370,25 +19388,20 @@ pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
         return;
     }
 
-    // The child: a global log writer for all threads, at the `debug` level. The JSON
-    // format is the one of a pipeline, with its redaction.
-    if feldera_observability::json_logging::use_json_log_format() {
-        use colored::Colorize;
-        feldera_observability::json_logging::init_pipeline_logging_with_redaction(
-            "canary".normal(),
-            None,
-            tracing_subscriber::EnvFilter::new("debug"),
-            crate::server::SecretLineRedactor,
-        )
-        .unwrap();
-    } else {
-        tracing_subscriber::fmt()
-            .with_ansi(false)
-            .without_time()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(std::io::stdout)
-            .init();
-    }
+    // Capture every thread with the pipeline formatter and its global subscriber.
+    feldera_observability::json_logging::init_pipeline_logging_with_redaction(
+        "canary".normal(),
+        None,
+        tracing_subscriber::EnvFilter::new("debug"),
+        crate::server::SecretLineRedactor(secret_redactor()),
+    )
+    .unwrap();
+
+    // This HTTP error goes through the log crate and the tracing bridge.
+    feldera_types::error::ErrorResponse::from_error(&PipelineError::AdHocQueryError {
+        error: HTTP_MARKER.to_string(),
+        df: None,
+    });
 
     let long_value = format!("{}{}{TAIL}", MARKERS[3], "x".repeat(600));
     let json_input = NamedTempFile::new().unwrap();

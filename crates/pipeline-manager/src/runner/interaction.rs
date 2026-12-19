@@ -7,7 +7,8 @@ use crate::db::types::tenant::TenantId;
 use crate::error::ManagerError;
 use crate::runner::error::RunnerError;
 use crate::runner::pipeline_logs::FollowMode;
-use actix_web::http::header::{self, HeaderValue};
+use actix_web::http::StatusCode;
+use actix_web::http::header::{self, HeaderMap, HeaderValue};
 use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder, http::Method, web::Payload};
 use actix_ws::{CloseCode, CloseReason};
 use awc::error::{ConnectError, PayloadError, SendRequestError};
@@ -635,6 +636,7 @@ impl RunnerInteraction {
                 },
             })?;
 
+        check_log_filter_applied(mode, response.status(), response.headers())?;
         Ok(response)
     }
 
@@ -852,6 +854,24 @@ pub(crate) async fn streaming_proxy(
     Ok(builder.streaming(body))
 }
 
+/// An older runner ignores `no_user_data=true` and sends the full log, so a filtered
+/// snapshot must carry the runner's confirmation header.
+fn check_log_filter_applied(
+    mode: FollowMode,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Result<(), RunnerError> {
+    if mode == FollowMode::SnapshotNoUserData
+        && status.is_success()
+        && headers
+            .get(feldera_types::constants::NO_USER_DATA_HEADER)
+            .is_none_or(|value| value != "true")
+    {
+        return Err(RunnerError::RunnerInteractionLogFilterUnsupported);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,6 +880,46 @@ mod tests {
     use feldera_types::error::DetailedError;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A filtered snapshot fails when the runner does not confirm the filter.
+    #[test]
+    fn log_filter_needs_runner_confirmation() {
+        let confirmed = {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::HeaderName::from_static(feldera_types::constants::NO_USER_DATA_HEADER),
+                HeaderValue::from_static("true"),
+            );
+            headers
+        };
+        let none = HeaderMap::new();
+        let unsupported = |mode, status, headers| {
+            matches!(
+                check_log_filter_applied(mode, status, headers),
+                Err(RunnerError::RunnerInteractionLogFilterUnsupported)
+            )
+        };
+        // An older runner answers 200 without the header.
+        assert!(unsupported(
+            FollowMode::SnapshotNoUserData,
+            StatusCode::OK,
+            &none
+        ));
+        assert!(
+            check_log_filter_applied(FollowMode::SnapshotNoUserData, StatusCode::OK, &confirmed)
+                .is_ok()
+        );
+        // An error status goes back to the caller as it is.
+        assert!(
+            check_log_filter_applied(
+                FollowMode::SnapshotNoUserData,
+                StatusCode::BAD_REQUEST,
+                &none
+            )
+            .is_ok()
+        );
+        assert!(check_log_filter_applied(FollowMode::Snapshot, StatusCode::OK, &none).is_ok());
+    }
 
     /// Only a failure to open the connection gets the retryable error code.
     #[test]

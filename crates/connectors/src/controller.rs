@@ -102,6 +102,7 @@ use feldera_types::coordination::{
 };
 use feldera_types::error::{DetailedError, log_debug_detail};
 use feldera_types::format::json::JsonLines;
+use feldera_types::log_debug_data;
 use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::pipeline_diff::PipelineDiff;
 use feldera_types::runtime_status::BootstrapPolicy;
@@ -2717,7 +2718,7 @@ impl Controller {
                     coordination_request.seq,
                     last.as_ref().and_then(|last| last.seq)
                 );
-                debug!("{}", feldera_types::error::debug_detail(&warning));
+                log_debug_data!(tracing, "{warning}");
             }
             *last = Some(coordination_request.clone());
         }
@@ -11459,7 +11460,10 @@ impl ControllerInner {
             // stop of a busy sink.  A genuine error that arrives in the same
             // window is lost, which costs nothing on the way down.
             if controller.shutdown_token().is_cancelled() {
-                debug!("{endpoint_name}: encoder gave up on the shutdown: {e}");
+                log_debug_data!(
+                    tracing,
+                    "{endpoint_name}: encoder gave up on the shutdown: {e}"
+                );
             } else {
                 controller.encode_error(endpoint_id, endpoint_name, e, Some("encoder_error"));
             }

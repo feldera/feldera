@@ -116,8 +116,17 @@ pub struct SupportBundleParameters {
     /// descriptions keep their text. They can contain values that an external
     /// system reports, such as a database error.
     ///
-    /// The manager leaves out `logs.txt`. The manifests keep only the HTTP
-    /// status of a failed step. Other files can still contain records. The
+    /// The manager removes the pipeline log lines that have the target
+    /// `feldera_user_data`. The pipeline gives this target to the debug lines
+    /// that give the text of an error or of a panic message, which can quote
+    /// pipeline data. For a runtime older than 0.399.0 or a runtime without
+    /// known support, the manager removes all pipeline lines and keeps the
+    /// manager lines. The pipeline does not mark output of user-defined
+    /// functions, other debug log lines that quote rows, or messages from
+    /// third-party libraries. These lines can still contain data records.
+    ///
+    /// The manifests keep only the HTTP status of a failed step.
+    /// Other files can still contain records. The
     /// option applies to the data that this download collects and the data that
     /// the manager collected earlier. The default is false.
     ///
@@ -223,12 +232,26 @@ async fn collect_pipeline_logs(
     client: &awc::Client,
     tenant_id: TenantId,
     pipeline_name: &str,
-) -> Result<String, ManagerError> {
-    let response = state
+    mode: FollowMode,
+) -> BundleResult<String> {
+    let mut response = state
         .runner
-        // The bundle wants the whole retained buffer every time, and nothing after it.
-        .get_logs_from_pipeline(client, tenant_id, pipeline_name, FollowMode::Snapshot)
-        .await?;
+        .get_logs_from_pipeline(client, tenant_id, pipeline_name, mode)
+        .await
+        .map_err(|error| error.to_string())?;
+    if mode == FollowMode::SnapshotNoUserData {
+        if !response.status().is_success() {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        let bytes = timeout(
+            COLLECTION_TIMEOUT,
+            response.body().limit(EXTENDED_RESPONSE_SIZE_LIMIT),
+        )
+        .await
+        .map_err(|_| "The log request timed out.".to_string())?
+        .map_err(|error| error.to_string())?;
+        return String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string());
+    }
 
     Ok(drain_logs(response, Duration::from_millis(500), COLLECTION_TIMEOUT).await)
 }
@@ -654,6 +677,7 @@ pub struct SupportBundleData {
     pub system_config: BundleResult<Vec<u8>>,
     pub dataflow_graph: BundleResult<Vec<u8>>,
     pub pipeline_events: BundleResult<Vec<u8>>,
+    pub logs_no_user_data: BundleResult<String>,
 }
 
 impl SupportBundleData {
@@ -676,6 +700,7 @@ impl SupportBundleData {
             heap_profile: Ok(vec![4, 5, 6]),
             metrics: Ok(vec![7, 8, 9]),
             logs: Ok("test logs".to_string()),
+            logs_no_user_data: Ok("filtered logs".to_string()),
             // Diagnostics are decoded for redaction, so they hold JSON.
             stats: Ok(b"{}".to_vec()),
             pipeline_config: gz_compress(b"{}".to_vec()),
@@ -721,6 +746,8 @@ impl<'de> serde::Deserialize<'de> for SupportBundleData {
             dataflow_graph: Option<BundleResult<Vec<u8>>>,
             #[serde(default)]
             pipeline_events: Option<BundleResult<Vec<u8>>>,
+            #[serde(default)]
+            logs_no_user_data: Option<BundleResult<String>>,
         }
 
         let helper = Helper::deserialize(deserializer)?;
@@ -737,6 +764,7 @@ impl<'de> serde::Deserialize<'de> for SupportBundleData {
             heap_profile: helper.heap_profile.unwrap_or_else(missing_field_error),
             metrics: helper.metrics.unwrap_or_else(missing_field_error),
             logs: helper.logs.unwrap_or_else(missing_field_error),
+            logs_no_user_data: helper.logs_no_user_data.unwrap_or_else(missing_field_error),
             stats: helper.stats.unwrap_or_else(missing_field_error),
             pipeline_config: helper.pipeline_config.unwrap_or_else(missing_field_error),
             system_config: helper.system_config.unwrap_or_else(missing_field_error),
@@ -754,6 +782,25 @@ impl SupportBundleData {
         pipeline_name: &str,
         params: &SupportBundleParameters,
     ) -> Result<Self, ManagerError> {
+        Self::collect_snapshot(state, client, tenant_id, pipeline_name, Some(params)).await
+    }
+
+    /// Collect both logs for storage or the log that the download requests.
+    async fn collect_snapshot(
+        state: &ServerState,
+        client: &awc::Client,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+        download: Option<&SupportBundleParameters>,
+    ) -> Result<Self, ManagerError> {
+        let params = download.copied().unwrap_or_default();
+        let logs_snapshot = |mode| {
+            Self::collect_logs(
+                download,
+                mode == FollowMode::SnapshotNoUserData,
+                collect_pipeline_logs(state, client, tenant_id, pipeline_name, mode),
+            )
+        };
         // Helper function to create skipped result
         fn skipped<T>() -> BundleResult<T> {
             Err(SKIPPED_BY_USER.to_string())
@@ -763,6 +810,7 @@ impl SupportBundleData {
             (json_circuit_profile, heap_profile),
             metrics,
             logs,
+            logs_no_user_data,
             stats,
             pipeline_config,
             system_config,
@@ -792,10 +840,8 @@ impl SupportBundleData {
                     skipped()
                 }
             },
-            Self::collect_logs(
-                params,
-                collect_pipeline_logs(state, client, tenant_id, pipeline_name)
-            ),
+            logs_snapshot(FollowMode::Snapshot),
+            logs_snapshot(FollowMode::SnapshotNoUserData),
             async {
                 if params.stats {
                     Self::collect_stats(state, client, tenant_id, pipeline_name).await
@@ -841,6 +887,7 @@ impl SupportBundleData {
             heap_profile,
             metrics,
             logs,
+            logs_no_user_data,
             stats,
             pipeline_config,
             system_config,
@@ -872,7 +919,6 @@ impl SupportBundleData {
         ] {
             redact_failure_reason(result);
         }
-        redact_failure_reason(&mut self.logs);
         if let Ok(content) = &self.pipeline_config {
             self.pipeline_config = redact_pipeline_record(content);
         }
@@ -882,10 +928,13 @@ impl SupportBundleData {
         if let Ok(content) = &self.stats {
             self.stats = redact_json_document(content, "stats");
         }
-        if let Ok(content) = &self.logs
-            && let Cow::Owned(redacted) = redact_connection_credentials(content)
-        {
-            self.logs = Ok(redacted);
+        for logs in [&mut self.logs, &mut self.logs_no_user_data] {
+            redact_failure_reason(logs);
+            if let Ok(content) = logs
+                && let Cow::Owned(redacted) = redact_connection_credentials(content)
+            {
+                *logs = Ok(redacted);
+            }
         }
         self
     }
@@ -957,11 +1006,12 @@ impl SupportBundleData {
     }
 
     async fn collect_logs(
-        params: &SupportBundleParameters,
-        fetch: impl Future<Output = Result<String, ManagerError>>,
+        download: Option<&SupportBundleParameters>,
+        no_user_data: bool,
+        fetch: impl Future<Output = BundleResult<String>>,
     ) -> BundleResult<String> {
-        if params.logs && !params.no_user_data {
-            fetch.await.map_err(|e| e.to_string())
+        if download.is_none_or(|params| params.logs && params.no_user_data == no_user_data) {
+            fetch.await
         } else {
             Err(SKIPPED_BY_USER.to_owned())
         }
@@ -1108,13 +1158,15 @@ impl SupportBundleData {
             summary.skipped("metrics.txt");
         }
 
-        // Add logs. `no_user_data` leaves them out, because the log is not filtered.
-        if params.no_user_data {
-            summary.skipped("logs.txt");
-        } else if params.logs {
-            match &self.logs {
+        if params.logs {
+            let logs = if params.no_user_data {
+                &self.logs_no_user_data
+            } else {
+                &self.logs
+            };
+            match logs {
                 Ok(content) => {
-                    let _ = add_to_zip("logs.txt", Bytes(content.as_bytes(), Deflated));
+                    add_to_zip("logs.txt", Bytes(content.as_bytes(), Deflated))?;
                     summary.collected("logs.txt");
                 }
                 Err(e) => summary.collection_failed("logs.txt", e),
@@ -1751,13 +1803,12 @@ impl SupportDataCollector {
         tenant_id: TenantId,
         pipeline: &crate::db::types::pipeline::ExtendedPipelineDescrMonitoring,
     ) -> Result<SupportBundleData, Box<dyn std::error::Error + Send + Sync>> {
-        let params = SupportBundleParameters::default();
-        SupportBundleData::collect(
+        SupportBundleData::collect_snapshot(
             &self.state,
             &self.http_client,
             tenant_id,
             pipeline.name.as_str(),
-            &params,
+            None,
         )
         .await
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
@@ -1828,6 +1879,7 @@ mod tests {
             heap_profile: Err("test error".to_string()),
             metrics: Ok(vec![4, 5, 6]),
             logs: Ok("test logs".to_string()),
+            logs_no_user_data: Ok("filtered logs".to_string()),
             stats: Err("stats error".to_string()),
             pipeline_config: Ok(vec![7, 8, 9]),
             system_config: Ok(vec![10, 11, 12]),
@@ -2215,6 +2267,7 @@ mod tests {
             heap_profile: Ok(vec![4, 5, 6]),
             metrics: Ok(vec![7, 8, 9]),
             logs: Ok("test logs".to_string()),
+            logs_no_user_data: Ok("filtered logs".to_string()),
             stats: Ok(vec![10, 11, 12]),
             pipeline_config: Ok(vec![
                 31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 171, 174, 5, 0, 67, 191, 166, 163, 2, 0, 0, 0,
@@ -2295,16 +2348,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_user_data_skips_the_log_request() {
+    async fn collector_requests_only_the_selected_logs() {
+        for (download, full, filtered) in [
+            (None, true, true),
+            (Some(SupportBundleParameters::default()), true, false),
+            (
+                Some(SupportBundleParameters {
+                    no_user_data: true,
+                    ..Default::default()
+                }),
+                false,
+                true,
+            ),
+            (
+                Some(SupportBundleParameters {
+                    logs: false,
+                    ..Default::default()
+                }),
+                false,
+                false,
+            ),
+        ] {
+            for (no_user_data, expected) in [(false, full), (true, filtered)] {
+                let mut requested = false;
+                let result =
+                    SupportBundleData::collect_logs(download.as_ref(), no_user_data, async {
+                        requested = true;
+                        Ok(String::new())
+                    })
+                    .await;
+                assert_eq!(requested, expected);
+                assert_eq!(result.is_ok(), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn old_collection_reports_the_missing_filtered_log() {
+        let data = SupportBundleData::test_data();
+        // An older collection ends after the pipeline events.
+        let stored = rmp_serde::to_vec(&(
+            data.version,
+            data.time,
+            data.legacy_dot_profile,
+            data.json_circuit_profile,
+            data.heap_profile,
+            data.metrics,
+            data.logs,
+            data.stats,
+            data.pipeline_config,
+            data.system_config,
+            data.dataflow_graph,
+            data.pipeline_events,
+        ))
+        .unwrap();
+        let data = rmp_serde::from_slice(&stored).unwrap();
         let params = SupportBundleParameters {
-            logs: true,
             no_user_data: true,
             ..Default::default()
         };
-        let logs =
-            SupportBundleData::collect_logs(&params, async { panic!("Unexpected log request") })
-                .await;
-        assert_eq!(logs.unwrap_err(), SKIPPED_BY_USER);
+        let (files, summary) = export_stats_and_logs(&data, &params).await;
+        assert!(!files.contains_key("logs.txt"));
+        assert!(
+            summary["failed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"file":"logs.txt","reason":MISSING_FROM_DATA_SOURCE}))
+        );
     }
 
     #[test]
@@ -2408,9 +2518,9 @@ mod tests {
             ..Default::default()
         };
         let (files, summary) = export_stats_and_logs(&restored, &params).await;
-        assert!(!files.contains_key("logs.txt"));
+        assert_eq!(files["logs.txt"], b"filtered logs");
         assert!(
-            summary["skipped"]
+            summary["collected"]
                 .as_array()
                 .unwrap()
                 .contains(&json!("logs.txt"))

@@ -108,7 +108,13 @@ pub fn slow(x: i64) -> Result<i64, Box<dyn std::error::Error>> {{
 @gen_pipeline_name
 def test_support_bundle_no_user_data(pipeline_name):
     sql = "CREATE TABLE t (x INT); CREATE MATERIALIZED VIEW v AS SELECT * FROM t;"
-    pipeline = PipelineBuilder(TEST_CLIENT, pipeline_name, sql).create_or_replace()
+    # The pipeline log has the text of a parse error only at the debug level.
+    pipeline = PipelineBuilder(
+        TEST_CLIENT,
+        pipeline_name,
+        sql,
+        runtime_config=RuntimeConfig(logging="debug"),
+    ).create_or_replace()
     pipeline.start()
     try:
         bad_value = "support_bundle_invalid_integer"
@@ -131,10 +137,23 @@ def test_support_bundle_no_user_data(pipeline_name):
             poll_interval_s=1.0,
         )
 
+        wait_for_condition(
+            "the pipeline log contains the bad value",
+            lambda: any(bad_value in line for line in pipeline.logs(follow=False)),
+            timeout_s=60.0,
+            poll_interval_s=1.0,
+        )
+        with zipfile.ZipFile(io.BytesIO(pipeline.support_bundle(limit=1))) as archive:
+            (logs_path,) = [
+                name for name in archive.namelist() if name.endswith("/logs.txt")
+            ]
+            assert bad_value.encode() in archive.read(logs_path)
+
         bundle = pipeline.support_bundle(no_user_data=True, limit=1)
         with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
             names = archive.namelist()
-            assert not any(name.endswith("/logs.txt") for name in names)
+            (logs_path,) = [name for name in names if name.endswith("/logs.txt")]
+            assert b"parse error on input endpoint" in archive.read(logs_path)
             (stats_path,) = [name for name in names if name.endswith("/stats.json")]
             stats_bytes = archive.read(stats_path)
             for name in names:

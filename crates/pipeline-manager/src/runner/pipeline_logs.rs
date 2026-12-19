@@ -1,5 +1,6 @@
 use chrono::{SecondsFormat, Utc};
 use feldera_observability::json_logging::use_json_log_format;
+use feldera_types::constants::USER_DATA_LOG_TARGET;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -92,6 +93,8 @@ pub enum FollowMode {
     Resume(Option<LogCursor>),
     /// Same as `Full`, but the stream ends after the buffer instead of following new lines.
     Snapshot,
+    /// A snapshot that leaves out lines that can contain user data.
+    SnapshotNoUserData,
 }
 
 impl FollowMode {
@@ -107,6 +110,7 @@ impl FollowMode {
             FollowMode::Resume(None) => format!("{LOGS_CURSOR_PARAM}="),
             FollowMode::Resume(Some(cursor)) => format!("{LOGS_CURSOR_PARAM}={cursor}"),
             FollowMode::Snapshot => "follow=false".to_string(),
+            FollowMode::SnapshotNoUserData => "follow=false&no_user_data=true".to_string(),
         }
     }
 }
@@ -122,20 +126,41 @@ pub struct LogsQuery {
     pub cursor: Option<String>,
     /// `false` ends the stream after the retained buffer. Absent means `true`.
     pub follow: Option<bool>,
+    /// Set to true to remove lines that can contain user data. Requires `follow=false`.
+    #[serde(default)]
+    pub no_user_data: bool,
 }
 
 impl LogsQuery {
+    pub(crate) fn request_mode(&self) -> Result<FollowMode, crate::api::error::ApiError> {
+        use crate::api::error::ApiError;
+        self.follow_mode().map_err(|error| {
+            if self.no_user_data {
+                ApiError::InvalidLogQuery { error }
+            } else {
+                ApiError::InvalidLogCursorParam {
+                    value: self.cursor.clone().unwrap_or_default(),
+                    error,
+                }
+            }
+        })
+    }
+
     /// Resolves what the follower asks to receive.
     ///
     /// Malformed syntax is an error rather than something to ignore: it can only come from
     /// a broken client, whereas a cursor that is merely stale is resolved by the logs
     /// thread and degrades to a full catch-up.
     pub fn follow_mode(&self) -> Result<FollowMode, String> {
+        if self.no_user_data && self.follow != Some(false) {
+            return Err("Set `follow=false` to use `no_user_data=true`.".to_string());
+        }
         match (&self.cursor, self.follow.unwrap_or(true)) {
             (None, true) => Ok(FollowMode::Full),
+            (None, false) if self.no_user_data => Ok(FollowMode::SnapshotNoUserData),
             (None, false) => Ok(FollowMode::Snapshot),
             (Some(_), false) => {
-                Err("`follow=false` cannot be combined with `cursor`; omit one of them".to_string())
+                Err("Omit `cursor` to get a snapshot with `follow=false`.".to_string())
             }
             (Some(cursor), true) if cursor.is_empty() => Ok(FollowMode::Resume(None)),
             (Some(cursor), true) => Ok(FollowMode::Resume(Some(LogCursor::from_str(cursor)?))),
@@ -194,6 +219,7 @@ pub struct Resume {
 
 #[derive(Clone)]
 pub enum LogMessage {
+    RuntimeMarksUserData(bool),
     Pipeline {
         line: String,
     },
@@ -264,6 +290,8 @@ pub fn start_thread_pipeline_logs(
         // Buffer with the latest lines
         let mut logs = LogsBuffer::new(LOGS_BUFFER_LIMIT_BYTE, LOGS_BUFFER_LIMIT_NUM_LINES);
 
+        let mut runtime_marks_user_data = false;
+
         // First line
         logs.append(format_log_line(&LogMessage::new_from_control_plane(
             module_path!(),
@@ -312,12 +340,15 @@ pub fn start_thread_pipeline_logs(
                 // Log message
                 message = logs_receiver.recv() => {
                     match message {
+                        Some(LogMessage::RuntimeMarksUserData(marks)) => runtime_marks_user_data = marks,
                         Some(message) => {
+                            let can_contain_user_data = matches!(&message, LogMessage::Pipeline { line } if !runtime_marks_user_data || line.contains(USER_DATA_LOG_TARGET));
                             let line = format_log_line(&message);
                             process_log_line_with_followers(
                                 &mut logs,
                                 &mut log_followers,
-                                line
+                                line,
+                                can_contain_user_data,
                             ).await;
                         },
                         None => {
@@ -359,7 +390,7 @@ async fn catch_up_and_add_follower(
 
     // How much of the buffer the follower still needs, and what to tell it first.
     let (skip, opening_message) = match mode {
-        FollowMode::Full | FollowMode::Snapshot => {
+        FollowMode::Full | FollowMode::Snapshot | FollowMode::SnapshotNoUserData => {
             // The notice names the number of lines discarded due to the circular buffer.
             // Tag as control-plane metadata so it is formatted (text or JSON) consistently
             // with other runner messages.
@@ -411,8 +442,11 @@ async fn catch_up_and_add_follower(
 
     // Feed the lines the follower is missing from the circular buffer
     if !failed {
-        for line in logs.lines().iter().skip(skip) {
-            if let Err(e) = new_follower.try_send(FollowerMessage::Line(line.clone())) {
+        for line in logs.buffer.iter().skip(skip) {
+            if mode == FollowMode::SnapshotNoUserData && line.can_contain_user_data {
+                continue;
+            }
+            if let Err(e) = new_follower.try_send(FollowerMessage::Line(line.text.clone())) {
                 match e {
                     TrySendError::Full(_) => {
                         error!(
@@ -431,7 +465,7 @@ async fn catch_up_and_add_follower(
     // to the list, and thus going out of scope and being dropped.
     // The Receiver in that case will be notified no Sender exists anymore.
     // A snapshot follower is dropped the same way, which ends its stream.
-    if !failed && mode != FollowMode::Snapshot {
+    if !failed && matches!(mode, FollowMode::Full | FollowMode::Resume(_)) {
         log_followers.push(LineSender(new_follower));
     }
 }
@@ -443,9 +477,10 @@ async fn process_log_line_with_followers(
     logs: &mut LogsBuffer,
     log_followers: &mut Vec<LineSender>,
     line: String,
+    can_contain_user_data: bool,
 ) {
     // Add copy of line to buffer
-    logs.append(line.clone());
+    logs.append_flagged(line.clone(), can_contain_user_data);
 
     // Send to all followers the new line
     let mut retain_indexes = vec![];
@@ -483,18 +518,19 @@ async fn process_log_line_with_followers(
 }
 
 fn format_log_line(message: &LogMessage) -> String {
-    if !use_json_log_format() {
-        return match message {
-            LogMessage::Pipeline { line } => line.clone(),
-            LogMessage::ControlPlane {
-                target,
-                service: _,
-                pipeline_name,
-                pipeline_id,
-                level,
-                line,
-                timestamp,
-            } => {
+    match message {
+        LogMessage::Pipeline { line } => line.clone(),
+        LogMessage::RuntimeMarksUserData(_) => unreachable!("Only log lines have a text format"),
+        LogMessage::ControlPlane {
+            target,
+            service,
+            pipeline_name,
+            pipeline_id,
+            level,
+            line,
+            timestamp,
+        } => {
+            if !use_json_log_format() {
                 let mut output = format!("[manager] {timestamp} {level:>5} {target}: {line}");
                 if !pipeline_id.is_empty() {
                     let _ = write!(&mut output, " pipeline-id={pipeline_id:?}");
@@ -505,32 +541,19 @@ fn format_log_line(message: &LogMessage) -> String {
                     pipeline_name.as_str()
                 };
                 let _ = write!(&mut output, " pipeline-name={display_name:?}");
-                output
+                return output;
             }
-        };
-    }
-
-    match message {
-        // Pipeline lines are already formatted, forward as-is
-        LogMessage::Pipeline { line } => line.clone(),
-        LogMessage::ControlPlane {
-            target,
-            service,
-            pipeline_name,
-            pipeline_id,
-            level,
-            line,
-            timestamp,
-        } => json!({
-            "timestamp": timestamp,
-            "level": level.as_str(),
-            "target": target,
-            "feldera-service": service,
-            "pipeline-name": pipeline_name,
-            "pipeline-id": pipeline_id,
-            "fields": { "line": line },
-        })
-        .to_string(),
+            json!({
+                "timestamp": timestamp,
+                "level": level.as_str(),
+                "target": target,
+                "feldera-service": service,
+                "pipeline-name": pipeline_name,
+                "pipeline-id": pipeline_id,
+                "fields": { "line": line },
+            })
+            .to_string()
+        }
     }
 }
 
@@ -546,6 +569,11 @@ impl LogsSender {
     }
 
     pub async fn send(&mut self, mut message: LogMessage) {
+        if matches!(message, LogMessage::RuntimeMarksUserData(_)) {
+            // A deployment must queue its setting before it can send a line.
+            let _ = self.sender.send(message).await;
+            return;
+        }
         // This will momentarily block when the receiver buffer is full. This should generally not
         // happen as the receiving thread continuously listens for new log messages and puts them
         // into a circular buffer. It retries a set amount of times with a timeout inbetween before
@@ -586,6 +614,12 @@ impl LogsSender {
     }
 }
 
+/// A buffered log line and whether a `no_user_data` snapshot leaves it out.
+struct BufferedLine {
+    text: String,
+    can_contain_user_data: bool,
+}
+
 /// The LogsBuffer maintains internally a circular buffer of Strings whose
 /// size in byte and number of elements does not exceed the limits.
 /// When appending new log lines (Strings) to the buffer, the limits are
@@ -596,7 +630,7 @@ pub struct LogsBuffer {
     /// Buffer size limit in number of lines.
     size_limit_num_lines: usize,
     /// The lines buffer.
-    buffer: VecDeque<String>,
+    buffer: VecDeque<BufferedLine>,
     /// Current lines buffer size.
     size_byte: usize,
     /// Number of lines that have been discarded to enforce size limit.
@@ -630,12 +664,16 @@ impl LogsBuffer {
     /// Control-plane messages interpolate arbitrary `Display` values, notably error chains,
     /// which is where multi-line messages come from.
     pub fn append(&mut self, line: String) {
+        self.append_flagged(line, false);
+    }
+
+    fn append_flagged(&mut self, line: String, can_contain_user_data: bool) {
         if line.contains('\n') {
             for single_line in line.split('\n') {
-                self.append_single_line(single_line.to_string());
+                self.append_single_line(single_line.to_string(), can_contain_user_data);
             }
         } else {
-            self.append_single_line(line);
+            self.append_single_line(line, can_contain_user_data);
         }
     }
 
@@ -644,7 +682,7 @@ impl LogsBuffer {
     ///   the new line are discarded, leaving an empty buffer.
     /// - Otherwise, lines are removed from the buffer until the new line will fit. Once there
     ///   is sufficient space, the line is added to the buffer.
-    fn append_single_line(&mut self, line: String) {
+    fn append_single_line(&mut self, line: String, can_contain_user_data: bool) {
         debug_assert!(!line.contains('\n'));
         // Counted on every path, including the ones that drop the line, so that a line's
         // sequence number is fixed the moment it arrives and stays valid after eviction.
@@ -661,7 +699,7 @@ impl LogsBuffer {
                     .buffer
                     .pop_front()
                     .expect("Cannot remove log line even though size is non-zero");
-                self.size_byte -= popped_line.len();
+                self.size_byte -= popped_line.text.len();
                 self.num_discarded_lines += 1;
             }
 
@@ -672,18 +710,22 @@ impl LogsBuffer {
                         .buffer
                         .pop_front()
                         .expect("Cannot remove log line even though length is non-zero");
-                    self.size_byte -= popped_line.len();
+                    self.size_byte -= popped_line.text.len();
                     self.num_discarded_lines += 1;
                 }
                 self.size_byte += line.len();
-                self.buffer.push_back(line);
+                self.buffer.push_back(BufferedLine {
+                    text: line,
+                    can_contain_user_data,
+                });
             }
         }
     }
 
     /// Retrieves the lines in the buffer.
-    pub fn lines(&self) -> &VecDeque<String> {
-        &self.buffer
+    #[cfg(test)]
+    pub fn lines(&self) -> VecDeque<String> {
+        self.buffer.iter().map(|line| line.text.clone()).collect()
     }
 
     /// Retrieves the number of lines in the buffer.
@@ -814,6 +856,10 @@ mod test {
                 "cursor=0199c3f1-2d0a-7e84-b711-6f2c9a1d4e08:41272",
             ),
             (FollowMode::Snapshot, "follow=false"),
+            (
+                FollowMode::SnapshotNoUserData,
+                "follow=false&no_user_data=true",
+            ),
         ] {
             let query = mode.to_query_string();
             assert_eq!(query, expected);
@@ -830,6 +876,7 @@ mod test {
         let query = LogsQuery {
             cursor: Some("nonsense".to_string()),
             follow: None,
+            ..Default::default()
         };
         assert!(query.follow_mode().is_err());
     }
@@ -840,6 +887,7 @@ mod test {
         let query = LogsQuery {
             cursor: Some(String::new()),
             follow: Some(false),
+            ..Default::default()
         };
         assert!(query.follow_mode().is_err());
     }
@@ -1018,7 +1066,7 @@ mod test {
 
         assert_eq!(
             buffer.lines(),
-            &VecDeque::from([
+            VecDeque::from([
                 "first".to_string(),
                 "panicked at src/lib.rs:1:".to_string(),
                 "stack backtrace:".to_string(),
@@ -1275,6 +1323,48 @@ mod test {
         assert_no_more_lines(&mut full).await;
     }
 
+    #[tokio::test]
+    async fn snapshot_keeps_only_lines_without_user_data() {
+        let (_terminate, followers, sender, _epoch, mut live) = logs_thread_with_lines(1).await;
+        for message in [
+            LogMessage::RuntimeMarksUserData(true),
+            LogMessage::new_from_pipeline("parse error on input endpoint 'orders'"),
+            LogMessage::new_from_pipeline("ERROR feldera_user_data: first"),
+            LogMessage::new_from_pipeline(r#"{"target":"feldera_user_data","message":"second"}"#),
+            LogMessage::RuntimeMarksUserData(false),
+            LogMessage::new_from_pipeline("old runtime"),
+            LogMessage::new_from_control_plane(
+                "runner",
+                "runner",
+                "p",
+                "id",
+                tracing::Level::INFO,
+                "manager feldera_user_data",
+            ),
+        ] {
+            sender.send(message).await.ok().unwrap();
+        }
+        for _ in 0..5 {
+            recv_line(&mut live).await;
+        }
+        let mut snapshot = follow(&followers, FollowMode::SnapshotNoUserData);
+        assert!(
+            recv_line(&mut snapshot)
+                .await
+                .contains("Fresh start of pipeline logs")
+        );
+        assert_eq!(
+            recv_line(&mut snapshot).await,
+            "parse error on input endpoint 'orders'"
+        );
+        assert!(
+            recv_line(&mut snapshot)
+                .await
+                .contains("manager feldera_user_data")
+        );
+        assert!(snapshot.recv().await.is_none());
+    }
+
     /// A snapshot follower gets what `Full` sends, then its channel closes.
     #[tokio::test]
     async fn snapshot_mode_ends_after_the_buffer() {
@@ -1351,15 +1441,43 @@ mod test {
             for s in &output {
                 expected.push_back(s.to_string());
             }
-            assert_eq!(buffer.lines(), &expected, "Failed for test case (lb={}, ln={}, i={:?}) -> o={:?}", limit_byte, limit_num_lines, input, output);
+            assert_eq!(buffer.lines(), expected, "Failed for test case (lb={}, ln={}, i={:?}) -> o={:?}", limit_byte, limit_num_lines, input, output);
         }
+    }
+
+    /// Eviction keeps each line with its user-data flag.
+    #[test]
+    fn logs_buffer_eviction_keeps_flags_aligned() {
+        let flagged_lines = |buffer: &LogsBuffer| -> Vec<(String, bool)> {
+            buffer
+                .buffer
+                .iter()
+                .map(|line| (line.text.clone(), line.can_contain_user_data))
+                .collect()
+        };
+        let mut buffer = LogsBuffer::new(20, 3);
+        for (line, flagged) in [("a", true), ("b", false), ("c", true), ("d", false)] {
+            buffer.append_flagged(line.to_string(), flagged);
+        }
+        assert_eq!(
+            flagged_lines(&buffer),
+            [
+                ("b".to_string(), false),
+                ("c".to_string(), true),
+                ("d".to_string(), false)
+            ]
+        );
+        buffer.append_flagged("x\ny".repeat(6), true);
+        assert!(flagged_lines(&buffer).iter().all(|(_, flagged)| *flagged));
+        buffer.append_flagged("z".repeat(21), true);
+        assert!(buffer.lines().is_empty());
     }
 
     #[test]
     fn logs_buffer_normal() {
         // Buffer with 20 byte and 5 lines limit
         let mut buffer = LogsBuffer::new(20, 5);
-        assert_eq!(buffer.lines(), &VecDeque::from([]));
+        assert!(buffer.lines().is_empty());
         assert_eq!(buffer.num_lines(), 0);
         assert_eq!(buffer.num_discarded_lines(), 0);
         assert_eq!(buffer.size_byte(), 0);
@@ -1375,7 +1493,7 @@ mod test {
         buffer.append("uvwxyz1".to_string());
         assert_eq!(
             buffer.lines(),
-            &VecDeque::from([
+            VecDeque::from([
                 "klmno".to_string(),
                 "pqrst".to_string(),
                 "uvwxyz1".to_string()
@@ -1394,7 +1512,7 @@ mod test {
         buffer.append("4".to_string());
         assert_eq!(
             buffer.lines(),
-            &VecDeque::from([
+            VecDeque::from([
                 "pqrst".to_string(),
                 "uvwxyz1".to_string(),
                 "2".to_string(),
