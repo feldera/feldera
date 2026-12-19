@@ -391,6 +391,40 @@ impl KafkaFtInputReaderInner {
         )
     }
 
+    /// Returns the offsets at which to resume from checkpoint `metadata`.
+    fn resume_offsets(
+        &self,
+        config: &KafkaInputConfig,
+        metadata: Metadata,
+        n_partitions: usize,
+        shard: Option<&InputShard>,
+        persisted_partitions: &mut Option<usize>,
+        deadline: StartDeadline,
+    ) -> AnyResult<Vec<Offset>> {
+        let topic = &config.topic;
+        let offsets = metadata
+            .parse(n_partitions, shard, persisted_partitions)?
+            .into_iter()
+            .map(|range| range.end)
+            .collect::<Vec<_>>();
+        // Check the offsets in all cases: librdkafka resets an offset that is
+        // out of range to the end of the partition, which skips data without
+        // an error.
+        match self.check_offsets(config, &offsets, deadline) {
+            Ok(offsets) => Ok(offsets),
+            Err(OffsetError::FetchError(error)) => Err(error),
+            Err(OffsetError::MissingOffset(_error)) if config.resume_earliest_if_data_expires => {
+                warn!(
+                    "Checkpoint for topic {topic} refers to offsets that no longer exist in the topic; as configured, the connector will resume from the earliest offsets now in the topic (checkpointed offsets were {offsets:?})"
+                );
+                Ok(iter::repeat_n(Offset::Beginning, n_partitions).collect())
+            }
+            Err(OffsetError::MissingOffset(error)) => Err(error.context(format!(
+                "checkpoint for topic {topic} refers to offsets that no longer exist in the topic (checkpointed offsets were {offsets:?}); set 'resume_earliest_if_data_expires' to resume from the earliest offsets now in the topic"
+            ))),
+        }
+    }
+
     fn check_offsets(
         &self,
         config: &KafkaInputConfig,
@@ -468,8 +502,8 @@ impl KafkaFtInputReaderInner {
         n_partitions: usize,
         shard: Option<InputShard>,
         command_receiver: UnboundedReceiver<InputReaderCommand>,
-        resume_info: Option<Metadata>,
-        latest_offsets: Option<Vec<Offset>>,
+        initial_offsets: Option<Vec<Offset>>,
+        mut persisted_partitions: Option<usize>,
         start_deadline: StartDeadline,
     ) -> AnyResult<()> {
         let topic = &config.topic;
@@ -485,35 +519,15 @@ impl KafkaFtInputReaderInner {
         // Start reading the partitions either at the resume point or at the
         // beginning.
         let mut command_receiver = InputCommandReceiver::<Metadata, ()>::new(command_receiver);
-        let mut persisted_partitions = None;
-        let initial_offsets = match resume_info {
-            Some(metadata) => {
-                let offsets = metadata
-                    .parse(n_partitions, shard.as_ref(), &mut persisted_partitions)?
-                    .into_iter()
-                    .map(|range| range.end)
-                    .collect::<Vec<_>>();
-                if config.resume_earliest_if_data_expires {
-                    match self.check_offsets(&config, &offsets, start_deadline) {
-                        Ok(offsets) => offsets,
-                        Err(OffsetError::FetchError(error)) => return Err(error),
-                        Err(OffsetError::MissingOffset(_error)) => {
-                            warn!(
-                                "Checkpoint for topic {topic} refers to offsets that no longer exist in the topic; as configured, the connector will resume from the earliest offsets now in the topic (checkpointed offsets were {offsets:?})"
-                            );
-                            iter::repeat_n(Offset::Beginning, n_partitions).collect()
-                        }
-                    }
-                } else {
-                    offsets.into_iter().map(Offset::Offset).collect()
-                }
-            }
+        let initial_offsets = match initial_offsets {
+            Some(offsets) => offsets,
             None => match &config.start_from {
                 KafkaStartFromConfig::Earliest => {
                     iter::repeat_n(Offset::Beginning, n_partitions).collect()
                 }
-                KafkaStartFromConfig::Latest => latest_offsets
-                    .expect("latest start offsets are resolved in KafkaFtInputReader::new"),
+                KafkaStartFromConfig::Latest => {
+                    unreachable!("latest start offsets are resolved in KafkaFtInputReader::new")
+                }
                 KafkaStartFromConfig::Offsets(offsets) => {
                     if n_partitions != offsets.len() {
                         bail!(
@@ -1311,12 +1325,21 @@ impl KafkaFtInputReader {
         // thread, so the position is fixed before the poller thread runs and
         // before any records a producer may append once `open()` returns.  A
         // checkpoint (`resume_info`) supersedes `start_from`, so skip it then.
-        let latest_offsets =
-            if resume_info.is_none() && matches!(config.start_from, KafkaStartFromConfig::Latest) {
+        let mut persisted_partitions = None;
+        let initial_offsets = match resume_info {
+            Some(metadata) => Some(inner.resume_offsets(
+                &config,
+                metadata,
+                n_partitions,
+                shard,
+                &mut persisted_partitions,
+                start_deadline,
+            )?),
+            None if matches!(config.start_from, KafkaStartFromConfig::Latest) => {
                 Some(inner.fetch_latest_offsets(&config, n_partitions, start_deadline)?)
-            } else {
-                None
-            };
+            }
+            None => None,
+        };
 
         let (command_sender, command_receiver) = unbounded_channel();
         let poller_handle = thread::Builder::new()
@@ -1333,8 +1356,8 @@ impl KafkaFtInputReader {
                         n_partitions,
                         shard,
                         command_receiver,
-                        resume_info,
-                        latest_offsets,
+                        initial_offsets,
+                        persisted_partitions,
                         start_deadline,
                     ) {
                         consumer.report_diagnostic(
