@@ -1036,6 +1036,7 @@ export type ConnectorConfig = OutputBufferConfig & {
    * Optional preprocessor configuration
    */
   preprocessor?: Array<PreprocessorConfig> | null
+  process?: ProcessConfig | null
   /**
    * Send a full snapshot of a materialized view when the connector first
    * starts. Valid for output connectors only.
@@ -5640,6 +5641,31 @@ export type PreprocessorConfig = {
    * All preprocessors with the same name will perform the same task.
    */
   name: string
+}
+
+/**
+ * Settings for a connector that runs in a process of its own, apart from the pipeline: the
+ * `process` field of its configuration.  The process reads or writes the connector's data and
+ * resolves the connector's secret references, so the pipeline never holds the connector's
+ * secrets.  Every field is optional, so `{}` is a valid value.
+ *
+ * Not every pipeline supports this setting.  A pipeline that does not support it refuses the
+ * connector with an error.
+ */
+export type ProcessConfig = {
+  /**
+   * The address of the process's HTTP server, such as `https://orders-kafka-0:8443`.
+   * When unset, the pipeline starts the process on its own host, and restarts it when it
+   * exits.
+   */
+  address?: string | null
+  /**
+   * The time between two commits of the process.  A shorter interval loses less work
+   * at a crash; a longer one makes fewer requests to the store.  When unset, the
+   * process chooses.
+   * An output connector cannot set it.
+   */
+  commit_interval?: string | null
 }
 
 /**

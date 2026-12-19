@@ -39,7 +39,7 @@ pub mod adhoc;
 mod empty;
 pub(crate) mod file;
 pub mod http;
-mod null;
+pub(crate) mod null;
 
 pub mod url;
 

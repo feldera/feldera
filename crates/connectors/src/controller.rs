@@ -40,6 +40,7 @@ use crate::server::metrics::{HistogramDiv, LabelStack, MetricsFormatter, Metrics
 use crate::server::{InitializationState, ServerState};
 use crate::transport::Step;
 use crate::transport::clock::now_endpoint_config;
+use crate::transport::null::NullOutputEndpoint;
 use crate::transport::{
     input_transport_config_to_endpoint, output_transport_config_to_endpoint,
     transport_error_text_in_log,
@@ -73,7 +74,7 @@ use feldera_adapterlib::preprocess::PreprocessorWatchdog;
 use feldera_adapterlib::soft_delete::SoftDeleteHandle;
 use feldera_adapterlib::transport::{
     CommandHandler, InputEndpoint, InputReader, OutputBatchType, OutputEndpointCallbacks, Resume,
-    Watermark, take_resume_features,
+    TransmittedTotals, Watermark, take_resume_features,
 };
 use feldera_adapterlib::utils::datafusion::{create_runtime_env, create_session_context};
 use feldera_ir::LirCircuit;
@@ -894,9 +895,10 @@ fn refused_by(value: Option<String>) -> bool {
     value.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "false"))
 }
 
-/// Resolves secret references in `config`, then refuses local paths if `refuse_local`.
-/// The error names only the property, because the value can come from a secret.
-/// It also names what to configure in place of the property.
+/// Checks `config`'s queue limits, then resolves its secret references and refuses local
+/// paths if `refuse_local`. The error names only the property, because the value can come
+/// from a secret, and names what to configure in place of the property. A connector that sets
+/// `process` keeps its references, because its process resolves them.
 fn resolve_connector_config(
     secrets_dir: &Path,
     endpoint_name: &str,
@@ -907,6 +909,9 @@ fn resolve_connector_config(
     config
         .validate_queue_limits()
         .map_err(|e| ControllerError::invalid_queue_limits(endpoint_name, &e))?;
+    if config.process.is_some() {
+        return Ok(config.clone());
+    }
     let resolved =
         resolve_secret_references_in_connector_config_with(secrets_dir, config, redactor)
             .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
@@ -924,6 +929,78 @@ fn resolve_connector_config(
         ));
     }
     Ok(resolved)
+}
+
+/// Refuses what an input connector that runs in a process of its own does not support:
+/// distribution over the hosts, soft deletes, and a preprocessor, which would run in the
+/// pipeline while the process parses.
+///
+/// # Arguments
+///
+/// * `endpoint_name` - The connector's name.
+/// * `config` - The connector's configuration, which sets `process`.
+///
+/// # Returns
+///
+/// `Ok(())`, or an error that names the first setting refused.
+fn check_process_input(
+    endpoint_name: &str,
+    config: &ConnectorConfig,
+) -> Result<(), ControllerError> {
+    let refused = [
+        (config.distributed, "'distributed'"),
+        (config.soft_delete, "'soft_delete'"),
+        (config.preprocessor.is_some(), "'preprocessor'"),
+    ];
+    match refused.into_iter().find(|(set, _)| *set) {
+        Some((_, refused)) => Err(ControllerError::invalid_transport_configuration(
+            endpoint_name,
+            &format!("an input connector that sets 'process' cannot set {refused}"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Refuses what an output connector that runs in a process of its own does not support:
+/// what the controller does for a connector in the pipeline, between the circuit and the
+/// transport, and a commit interval, which only an input's process has.
+///
+/// # Arguments
+///
+/// * `endpoint_name` - The connector's name, for the error.
+/// * `config` - The connector's configuration, which sets `process`.
+///
+/// # Returns
+///
+/// The error that names the first setting refused.
+fn check_process_output(
+    endpoint_name: &str,
+    config: &ConnectorConfig,
+) -> Result<(), ControllerError> {
+    let refused = [
+        (config.distributed, "'distributed'"),
+        (config.index.is_some(), "'index'"),
+        (config.send_snapshot, "'send_snapshot'"),
+        (
+            config.output_buffer_config.enable_output_buffer,
+            "'enable_output_buffer'",
+        ),
+        (config.postprocessor.is_some(), "'postprocessor'"),
+        (
+            config
+                .process
+                .as_ref()
+                .is_some_and(|process| process.commit_interval.is_some()),
+            "'commit_interval' in 'process'",
+        ),
+    ];
+    match refused.into_iter().find(|(set, _)| *set) {
+        Some((_, refused)) => Err(ControllerError::invalid_transport_configuration(
+            endpoint_name,
+            &format!("an output connector that sets 'process' cannot set {refused}"),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Returns a copy of `input_handle` that ingests deletions as insertions.
@@ -10343,17 +10420,23 @@ impl ControllerInner {
                 .or_insert_with(|| name.clone());
         }
         let redactor = Arc::new(SecretRedactor::new());
-        let endpoint = input_transport_config_to_endpoint(
-            &transport_config,
-            endpoint_name,
-            &self.secrets_dir,
-            shard,
-            &redactor,
-        )
-        .map_err(|e| {
-            ControllerError::input_transport_error(endpoint_name, true, e)
-                .with_text_in_log(transport_error_text_in_log(&transport_config))
-        })?;
+        // A connector in a process of its own has no transport in the pipeline: the engine
+        // makes its endpoint, as for an integrated connector.
+        let endpoint = if endpoint_config.connector_config.process.is_some() {
+            None
+        } else {
+            input_transport_config_to_endpoint(
+                &transport_config,
+                endpoint_name,
+                &self.secrets_dir,
+                shard,
+                &redactor,
+            )
+            .map_err(|e| {
+                ControllerError::input_transport_error(endpoint_name, true, e)
+                    .with_text_in_log(transport_error_text_in_log(&transport_config))
+            })?
+        };
 
         // If `endpoint` is `None`, it means that the endpoint config specifies an integrated
         // input connector.  Such endpoints are instantiated inside `add_input_endpoint`.
@@ -10527,6 +10610,10 @@ impl ControllerInner {
 
         debug!("Adding input endpoint '{endpoint_name}'; config: {endpoint_config:?}");
 
+        let in_process = endpoint_config.connector_config.process.is_some();
+        if in_process {
+            check_process_input(endpoint_name, &endpoint_config.connector_config)?;
+        }
         let resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
@@ -10701,15 +10788,30 @@ impl ControllerInner {
                             .to_string(),
                     });
                 }
-                let endpoint = create_integrated_input_endpoint(
-                    endpoint_name,
-                    &resolved_connector_config,
-                    &self.status.pipeline_config,
-                    self.datafusion_runtime_env.clone(),
-                    probe,
-                    distributed,
-                    redactor.clone(),
-                )?;
+                let endpoint = if in_process {
+                    input_handle
+                        .handle
+                        .process_endpoint(endpoint_name, &resolved_connector_config, probe)
+                        .ok_or_else(|| {
+                            ControllerError::invalid_transport_configuration(
+                                endpoint_name,
+                                "'process' is set, but this pipeline runs no input connector in a process of its own; \
+                                 remove 'process' from the connector's configuration to run the connector in the \
+                                 pipeline",
+                            )
+                        })?
+                        .map_err(|e| ControllerError::input_transport_error(endpoint_name, true, e))?
+                } else {
+                    create_integrated_input_endpoint(
+                        endpoint_name,
+                        &resolved_connector_config,
+                        &self.status.pipeline_config,
+                        self.datafusion_runtime_env.clone(),
+                        probe,
+                        distributed,
+                        redactor.clone(),
+                    )?
+                };
                 let seek = check_features(seek, endpoint.as_ref())?;
 
                 (
@@ -10807,20 +10909,28 @@ impl ControllerInner {
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
     ) -> Result<EndpointId, ControllerError> {
         let redactor = Arc::new(SecretRedactor::new());
-        let endpoint = output_transport_config_to_endpoint(
-            &endpoint_config.connector_config.transport,
-            endpoint_name,
-            self.fault_tolerance == Some(FtModel::ExactlyOnce),
-            &self.secrets_dir,
-            self.storage_path.as_deref(),
-            self.shutdown_token().clone(),
-            &redactor,
-        )
-        .map_err(|e| {
-            ControllerError::output_transport_error(endpoint_name, true, e).with_text_in_log(
-                transport_error_text_in_log(&endpoint_config.connector_config.transport),
-            )
-        })?;
+        // A connector in a process of its own has no transport in the pipeline: the engine's
+        // source drives the process, and the endpoint receives nothing.
+        let endpoint: Option<Box<dyn OutputEndpoint>> =
+            if endpoint_config.connector_config.process.is_some() {
+                Some(Box::new(NullOutputEndpoint))
+            } else {
+                output_transport_config_to_endpoint(
+                    &endpoint_config.connector_config.transport,
+                    endpoint_name,
+                    self.fault_tolerance == Some(FtModel::ExactlyOnce),
+                    &self.secrets_dir,
+                    self.storage_path.as_deref(),
+                    self.shutdown_token().clone(),
+                    &redactor,
+                )
+                .map_err(|e| {
+                    ControllerError::output_transport_error(endpoint_name, true, e)
+                        .with_text_in_log(transport_error_text_in_log(
+                            &endpoint_config.connector_config.transport,
+                        ))
+                })?
+            };
 
         // If `endpoint` is `None`, it means that the endpoint config specifies an integrated
         // output connector.  Such endpoints are instantiated inside `add_output_endpoint`.
@@ -10921,6 +11031,10 @@ impl ControllerInner {
         initial_statistics: Option<&CheckpointOutputEndpointMetrics>,
         redactor: Arc<SecretRedactor>,
     ) -> Result<EndpointId, ControllerError> {
+        let in_process = endpoint_config.connector_config.process.is_some();
+        if in_process {
+            check_process_output(endpoint_name, &endpoint_config.connector_config)?;
+        }
         let resolved_connector_config = resolve_connector_config(
             &self.secrets_dir,
             endpoint_name,
@@ -11024,11 +11138,20 @@ impl ControllerInner {
             ));
         }
         // The engine's source of an endpoint sends no initial snapshot.
+        let endpoint_id = self.next_output_id.fetch_add(1, Ordering::AcqRel);
+        let endpoint_name_str = endpoint_name.to_string();
+        let self_weak = Arc::downgrade(self);
         let parker = Parker::new();
         let mut engine_source = SourceToStart(self.runtime.output_source(&OutputConnector {
             endpoint_name,
             stream: &canonical_identifier(&stream_name),
             wake: parker.unparker().clone(),
+            config: &endpoint_config.connector_config,
+            callbacks: Arc::new(OutputCallbacks {
+                controller: self_weak.clone(),
+                endpoint_id,
+                endpoint_name: endpoint_name_str.clone(),
+            }),
         })?);
         if engine_source.0.is_some() && endpoint_config.connector_config.send_snapshot {
             return Err(ControllerError::invalid_transport_configuration(
@@ -11036,10 +11159,14 @@ impl ControllerInner {
                 "'send_snapshot: true' is not supported by this pipeline's engine",
             ));
         }
-        let endpoint_id = self.next_output_id.fetch_add(1, Ordering::AcqRel);
-        let endpoint_name_str = endpoint_name.to_string();
-
-        let self_weak = Arc::downgrade(self);
+        if in_process && engine_source.0.is_none() {
+            return Err(ControllerError::invalid_transport_configuration(
+                endpoint_name,
+                "'process' is set, but this pipeline runs no output connector in a process of its own; \
+                 remove 'process' from the connector's configuration to run the connector in the \
+                 pipeline",
+            ));
+        }
 
         // `connector_definition_changed` is true when the endpoint's config or
         // associated relation changed across this checkpoint restart. It feeds
@@ -11209,14 +11336,19 @@ impl ControllerInner {
                 probe
             };
 
-            let encoder = format.new_encoder(
-                endpoint_name,
-                &resolved_connector_config,
-                &handles.key_schema,
-                &handles.value_schema,
-                consumer,
-                endpoint_config.connector_config.index.is_some(),
-            )?;
+            // A connector in a process of its own encodes there, from its own configuration.
+            let encoder: Box<dyn Encoder> = if in_process {
+                Box::new(UnencodedOutput { consumer })
+            } else {
+                format.new_encoder(
+                    endpoint_name,
+                    &resolved_connector_config,
+                    &handles.key_schema,
+                    &handles.value_schema,
+                    consumer,
+                    endpoint_config.connector_config.index.is_some(),
+                )?
+            };
 
             (encoder, command_handler)
         } else {
@@ -12902,6 +13034,37 @@ impl OutputEndpointCallbacks for OutputCallbacks {
             .upgrade()
             .and_then(|controller| controller.last_replay_transaction_id())
             .map(|tid| tid as u64)
+    }
+
+    fn transmitted(&self, num_bytes: usize, num_records: usize) {
+        if let Some(controller) = self.controller.upgrade() {
+            controller
+                .status
+                .output_buffer(self.endpoint_id, num_bytes, num_records);
+        }
+    }
+
+    fn total_transmitted(&self) -> Option<TransmittedTotals> {
+        let controller = self.controller.upgrade()?;
+        let outputs = controller.status.output_status();
+        Some(outputs.get(&self.endpoint_id)?.transmitted_totals())
+    }
+}
+
+/// The encoder of an output connector that runs in a process of its own: the process
+/// encodes, so the pipeline encodes nothing, and the batches reach the consumer empty.
+struct UnencodedOutput {
+    /// The endpoint's consumer.
+    consumer: Box<dyn OutputConsumer>,
+}
+
+impl Encoder for UnencodedOutput {
+    fn consumer(&mut self) -> &mut dyn OutputConsumer {
+        self.consumer.as_mut()
+    }
+
+    fn encode(&mut self, _batch: Arc<dyn SerBatchReader>) -> Result<(), AnyError> {
+        Ok(())
     }
 }
 

@@ -3931,6 +3931,30 @@ where
     }
 }
 
+/// Settings for a connector that runs in a process of its own, apart from the pipeline: the
+/// `process` field of its configuration.  The process reads or writes the connector's data and
+/// resolves the connector's secret references, so the pipeline never holds the connector's
+/// secrets.  Every field is optional, so `{}` is a valid value.
+///
+/// Not every pipeline supports this setting.  A pipeline that does not support it refuses the
+/// connector with an error.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProcessConfig {
+    /// The address of the process's HTTP server, such as `https://orders-kafka-0:8443`.
+    /// When unset, the pipeline starts the process on its own host, and restarts it when it
+    /// exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+
+    /// The time between two commits of the process.  A shorter interval loses less work
+    /// at a crash; a longer one makes fewer requests to the store.  When unset, the
+    /// process chooses.
+    /// An output connector cannot set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub commit_interval: Option<ConfigDuration>,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ConnectorConfig {
     /// Send a full snapshot of a materialized view when the connector first
@@ -4147,6 +4171,16 @@ pub struct ConnectorConfig {
     /// Versions of Feldera that predate this option ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub distributed: bool,
+
+    /// Runs the connector in a process of its own, apart from the pipeline.  The process
+    /// reads or writes the connector's data and resolves the connector's secret references,
+    /// so the pipeline never holds the connector's secrets.  When unset, the default, the
+    /// connector runs in the pipeline.
+    ///
+    /// Not every pipeline supports this setting.  A pipeline that does not support it
+    /// refuses the connector with an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ProcessConfig>,
 }
 
 impl ConnectorConfig {
@@ -4210,6 +4244,7 @@ impl ConnectorConfig {
             labels: Vec::new(),
             start_after: None,
             distributed: false,
+            process: None,
         }
     }
 
@@ -5188,6 +5223,32 @@ mod queue_limit_tests {
         connector(json!({"max_queued_records": 1, "max_queued_size": 1}))
             .validate_queue_limits()
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::{ConnectorConfig, ProcessConfig};
+    use serde_json::json;
+
+    /// A `process` with no address asks the pipeline to run the process, and its JSON form
+    /// stays without one.
+    #[test]
+    fn a_process_may_omit_its_address() {
+        let config: ConnectorConfig = serde_json::from_value(json!({
+            "transport": {"name": "datagen", "config": {}},
+            "process": {},
+        }))
+        .unwrap();
+        let process = config.process.unwrap();
+        assert_eq!(
+            process,
+            ProcessConfig {
+                address: None,
+                commit_interval: None
+            }
+        );
+        assert_eq!(serde_json::to_value(&process).unwrap(), json!({}));
     }
 }
 

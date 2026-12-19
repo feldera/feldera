@@ -3600,12 +3600,7 @@ pub struct OutputEndpointStatus {
     queued_nonempty_batches: AtomicU64,
 }
 
-/// What an output endpoint had put on the transport at a particular moment.
-#[derive(Clone, Copy, Debug)]
-pub struct TransmittedTotals {
-    pub records: u64,
-    pub bytes: u64,
-}
+pub use feldera_adapterlib::transport::TransmittedTotals;
 
 /// A checkpoint waiting for an output endpoint to catch up with it.
 struct CheckpointLatch {
@@ -3705,7 +3700,7 @@ impl OutputEndpointStatus {
     }
 
     /// What this endpoint has put on the transport so far.
-    fn transmitted_totals(&self) -> TransmittedTotals {
+    pub(crate) fn transmitted_totals(&self) -> TransmittedTotals {
         TransmittedTotals {
             records: self.metrics.transmitted_records.load(Ordering::Acquire),
             bytes: self.metrics.transmitted_bytes.load(Ordering::Acquire),
