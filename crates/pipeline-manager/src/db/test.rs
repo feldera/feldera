@@ -727,7 +727,7 @@ fn limited_pipeline_config() -> impl Strategy<Value = serde_json::Value> {
                 secrets_dir: None,
                 inputs: program_info.input_connectors,
                 outputs: program_info.output_connectors,
-                program_ir: Some(ProgramIr {
+                program_ir: Some(Arc::new(ProgramIr {
                     mir: program_info
                         .dataflow
                         .as_ref()
@@ -736,7 +736,7 @@ fn limited_pipeline_config() -> impl Strategy<Value = serde_json::Value> {
                     program_schema: program_info.schema.clone(),
                     circuit_ir: None,
                     udf_library: None,
-                }),
+                })),
             })
             .unwrap()
         }

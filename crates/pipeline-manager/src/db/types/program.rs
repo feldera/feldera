@@ -23,6 +23,7 @@ use std::fmt::{Display, Formatter};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::string::ParseError;
+use std::sync::Arc;
 use thiserror::Error as ThisError;
 use tracing::warn;
 use utoipa::ToSchema;
@@ -833,8 +834,8 @@ impl ProgramInfo {
         // would make the circuit IR a passenger of an unrelated optional field: dropping
         // `--dataflow` for the Gen-2 engine (the dataflow graph is large and the engine
         // ignores it) would then start pipelines with no circuit and nothing to point at.
-        let program_ir =
-            (self.dataflow.is_some() || self.circuit_ir.is_some()).then(|| ProgramIr {
+        let program_ir = (self.dataflow.is_some() || self.circuit_ir.is_some()).then(|| {
+            Arc::new(ProgramIr {
                 mir: self
                     .dataflow
                     .as_ref()
@@ -843,7 +844,8 @@ impl ProgramInfo {
                 program_schema: self.schema.clone(),
                 circuit_ir: self.circuit_ir.clone(),
                 udf_library: None,
-            });
+            })
+        });
 
         PipelineConfigProgramInfo {
             inputs: self.input_connectors.clone(),

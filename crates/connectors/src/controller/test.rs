@@ -2525,12 +2525,12 @@ fn start_commit_state_test(
     }
     let mut config: PipelineConfig = serde_json::from_value(config).unwrap();
     // A program IR, which the state of a commit leaves out.
-    config.program_ir = Some(feldera_types::config::ProgramIr {
+    config.program_ir = Some(Arc::new(feldera_types::config::ProgramIr {
         mir: Default::default(),
         program_schema: json!({ "inputs": [], "outputs": [] }),
         circuit_ir: None,
         udf_library: None,
-    });
+    }));
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
@@ -6653,7 +6653,7 @@ pub fn input_disconnected_before_checkpoint_is_not_restored(engine: &dyn Pipelin
     // The same program information in both runs tells the restart that the
     // program is unchanged, which is the case that restores the checkpoint's
     // input endpoints.
-    config.program_ir = Some(feldera_types::config::ProgramIr {
+    config.program_ir = Some(Arc::new(feldera_types::config::ProgramIr {
         mir: serde_json::from_value(json!({
             "0": { "operation": "source", "table": "test_input1", "persistent_id": "test_input1" },
             "1": { "operation": "sink", "view": "test_output1", "persistent_id": "output" },
@@ -6662,7 +6662,7 @@ pub fn input_disconnected_before_checkpoint_is_not_restored(engine: &dyn Pipelin
         program_schema: json!({ "inputs": [], "outputs": [] }),
         circuit_ir: None,
         udf_library: None,
-    });
+    }));
 
     let controller = engine
         .controller(
@@ -7374,7 +7374,7 @@ fn restored_adhoc_insert(engine: &dyn PipelineTestEngine, fault_tolerance: bool,
     // The same program information in both runs tells the restart that the
     // program is unchanged, which is the case that restores the checkpoint's
     // input endpoints.
-    config.program_ir = Some(feldera_types::config::ProgramIr {
+    config.program_ir = Some(Arc::new(feldera_types::config::ProgramIr {
         mir: serde_json::from_value(json!({
             "0": { "operation": "source", "table": "test_input1", "persistent_id": "test_input1" },
             "1": { "operation": "sink", "view": "test_output1", "persistent_id": "output" },
@@ -7383,7 +7383,7 @@ fn restored_adhoc_insert(engine: &dyn PipelineTestEngine, fault_tolerance: bool,
         program_schema: json!({ "inputs": [], "outputs": [] }),
         circuit_ir: None,
         udf_library: None,
-    });
+    }));
     let circuit = identity(&[Some("output")]);
 
     let controller = engine
@@ -9582,7 +9582,9 @@ pub(crate) fn checkpoint_buffered_output(
         false,
     );
     config.outputs.remove("test_output2");
-    config.program_ir = Some(crate::server::test_http_helpers::test_program_ir("output"));
+    config.program_ir = Some(Arc::new(crate::server::test_http_helpers::test_program_ir(
+        "output",
+    )));
     let buffer = &mut config
         .outputs
         .get_mut("test_output1")
