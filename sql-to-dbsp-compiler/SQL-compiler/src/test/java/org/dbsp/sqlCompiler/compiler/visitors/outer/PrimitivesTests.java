@@ -11,8 +11,10 @@ import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
@@ -28,6 +30,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAsofJoinKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPConsolidateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayInputOperator;
@@ -991,6 +994,50 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertTrue(masks.contains(List.of()));
     }
 
+    /** A left ASOF join becomes, for each input, a Reorder that puts the time first and its
+     * collections, and a kernel that reads the changes of both inputs and both integrals before
+     * the step.  A Reorder makes a NOT NULL time nullable. */
+    @Test
+    public void asofJoinBecomesKernel() {
+        DBSPCompiler compiler = this.gen2Compiler("""
+                CREATE TABLE t(id INT NOT NULL, x INT, ts TIMESTAMP NOT NULL);
+                CREATE TABLE u(id INT NOT NULL, y INT, ts TIMESTAMP);
+                CREATE VIEW v AS SELECT t.id, t.x, u.y FROM t
+                    LEFT ASOF JOIN u MATCH_CONDITION (t.ts >= u.ts) ON t.id = u.id;""");
+        DBSPCircuit unlowered = finalCircuit(compiler);
+        Assert.assertTrue(all(unlowered, DBSPConcreteAsofJoinOperator.class).isEmpty());
+        DBSPAsofJoinOperator join = single(unlowered, DBSPAsofJoinOperator.class);
+        DBSPCircuit circuit = new Gen2Lowering(compiler).apply(unlowered);
+        new TestSerialize(compiler).apply(circuit);
+        Assert.assertTrue(all(circuit, DBSPAsofJoinOperator.class).isEmpty());
+        Assert.assertEquals(2, all(circuit, DBSPReorderOperator.class).size());
+        DBSPAsofJoinKernelOperator kernel = single(circuit, DBSPAsofJoinKernelOperator.class);
+        int[] times = { join.leftTimestampIndex, join.rightTimestampIndex };
+        // The left time is NOT NULL, the right time is nullable
+        List<List<Integer>> nullable = List.of(List.of(0), List.of());
+        for (int side = 0; side < 2; side++) {
+            OutputPort changes = kernel.inputs.get(side);
+            DBSPAccumulatorOperator accumulator = changes.node().to(DBSPAccumulatorOperator.class);
+            Assert.assertEquals(accumulator.getOutput(1), changes);
+            DBSPIntegralInputOperator integral = Linq.where(all(circuit, DBSPIntegralInputOperator.class),
+                    i -> i.input().equals(accumulator.getOutput(0))).get(0);
+            Assert.assertEquals(integral.output.outputPort(), kernel.inputs.get(side + 2));
+            DBSPReorderOperator reorder = accumulator.inputs.get(0).node().to(DBSPReorderOperator.class);
+            Assert.assertEquals(times[side], (int) reorder.columns().get(0));
+            Assert.assertEquals(nullable.get(side), reorder.nullable);
+        }
+        // The output of the ASOF join keeps the id of the ASOF join
+        Assert.assertEquals(hash(join), hash(kernel));
+        Assert.assertTrue(kernel.leftTimestamp.getResultType().mayBeNull);
+        // A transform that builds every expression again also builds the closures of the kernel
+        InnerRewriteVisitor rebuild = new InnerRewriteVisitor(compiler, true) {};
+        DBSPCircuit rewritten = rebuild.circuitRewriter(false).apply(circuit);
+        DBSPAsofJoinKernelOperator newKernel = single(rewritten, DBSPAsofJoinKernelOperator.class);
+        Assert.assertNotSame(kernel.leftTimestamp, newKernel.leftTimestamp);
+        Assert.assertNotSame(kernel.rightTimestamp, newKernel.rightTimestamp);
+        Assert.assertNotSame(kernel.comparator, newKernel.comparator);
+    }
+
     /** NOW() is a chain aggregate; a join reads its output. */
     static final String ISSUE_8088 = """
                 CREATE TABLE t(k INT, d DATE);
@@ -1107,7 +1154,8 @@ public class PrimitivesTests extends SqlIoTest {
                 CREATE VIEW g AS SELECT MAX(v) FROM u;
                 CREATE VIEW o AS SELECT * FROM (SELECT k, v FROM u ORDER BY v LIMIT 5 OFFSET 2);
                 CREATE VIEW tk AS SELECT * FROM (SELECT k, v FROM u ORDER BY v DESC LIMIT 2);
-                CREATE VIEW lf AS SELECT t.k, t.v, u.v AS w FROM t LEFT JOIN u ON t.k = u.k AND t.v > u.v;""");
+                CREATE VIEW lf AS SELECT t.k, t.v, u.v AS w FROM t LEFT JOIN u ON t.k = u.k AND t.v > u.v;
+                CREATE VIEW aj AS SELECT t.k, u.v FROM t LEFT ASOF JOIN u MATCH_CONDITION (t.v >= u.v) ON t.k = u.k;""");
         DBSPCircuit circuit = finalCircuit(compiler);
         Set<String> beforeLowering = persistentIds(circuit);
         Set<String> afterLowering = persistentIds(new Gen2Lowering(compiler).apply(circuit));

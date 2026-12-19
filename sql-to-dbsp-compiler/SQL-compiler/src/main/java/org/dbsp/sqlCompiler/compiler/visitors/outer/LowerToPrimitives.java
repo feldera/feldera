@@ -6,6 +6,7 @@ import org.dbsp.sqlCompiler.circuit.annotation.RegionAnnotation;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
@@ -23,6 +24,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IPrimitive;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAsofJoinKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPConsolidateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDistinctKernelOperator;
@@ -36,10 +38,14 @@ import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPComparatorExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPNoComparatorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
+import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.StreamKind;
 import org.dbsp.util.HashString;
@@ -519,6 +525,45 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         this.map(operator.outputPort(), difference.outputPort(), true);
     }
 
+    /** The changes of a Reorder in this step, and its integral before the step. */
+    record Ordered(OutputPort changes, OutputPort before) {}
+
+    /** Adds a Reorder of {@code input} by {@code comparator}, which makes the output value columns
+     * in {@code nullable} nullable, with the persistent id {@code id}; then the accumulator of the
+     * Reorder and the two halves of its integral.
+     * <pre>{@code
+     *              input
+     *                |
+     *                v
+     *           [ Reorder ]
+     *                |
+     *                v
+     *         [ Accumulator ]
+     * 0: spine  |         | 1: changes
+     *           v         |
+     *   [ IntegralInput ] |
+     *           :         |
+     *           v         |
+     *  [ IntegralOutput ] |
+     *           |         |
+     *           v         v
+     *        before    changes
+     * }</pre> */
+    Ordered addOrdered(DBSPSimpleOperator parent, RegionAnnotation region, OutputPort input,
+                       DBSPComparatorExpression comparator, List<Integer> nullable, @Nullable String id) {
+        CalciteRelNode node = parent.getRelNode();
+        var reorder = this.inheritAnnotations(parent, region,
+                new DBSPReorderOperator(node, comparator, nullable, input), id);
+        this.addOperator(reorder);
+        @Nullable String ordered = streamId(reorder.outputPort());
+        var accumulator = this.inheritAnnotations(parent, region,
+                new DBSPAccumulatorOperator(node, reorder.outputPort()), extend(ordered, ".accumulator"));
+        this.addOperator(accumulator);
+        var integral = this.addIntegral(
+                parent, region, accumulator.getOutput(0), extend(ordered, ".shard_accintegral"));
+        return new Ordered(accumulator.getOutput(1), integral.output.outputPort());
+    }
+
     /** The incremental top-k: a Reorder orders the values of each key by the comparator of the
      * top-k, and the kernel reads the changes of the ordered stream and its integral before the
      * step.  Top-ks of one stream with one comparator share the Reorder and its integral.
@@ -550,21 +595,88 @@ public class LowerToPrimitives extends CircuitCloneVisitor {
         RegionAnnotation region = this.newRegion(operator);
         @Nullable String topK = streamId(operator.outputPort());
         DBSPComparatorExpression comparator = operator.getFunction().to(DBSPComparatorExpression.class);
-        var reorder = this.inheritAnnotations(operator, region,
-                new DBSPReorderOperator(node, comparator, List.of(), input), extend(topK, ".reorder"));
-        this.addOperator(reorder);
-        @Nullable String ordered = streamId(reorder.outputPort());
-        var changes = this.inheritAnnotations(operator, region,
-                new DBSPAccumulatorOperator(node, reorder.outputPort()), extend(ordered, ".accumulator"));
-        this.addOperator(changes);
-        var integral = this.addIntegral(
-                operator, region, changes.getOutput(0), extend(ordered, ".shard_accintegral"));
+        Ordered ordered = this.addOrdered(operator, region, input, comparator, List.of(), extend(topK, ".reorder"));
         // The output of the top-k keeps the id of the top-k
         var kernel = this.inheritAnnotations(operator, region,
                 new DBSPTopKKernelOperator(node, operator.numbering, operator.getFunction(), operator.limit,
                         operator.outputProducer, operator.getOutputIndexedZSetType(),
-                        changes.getOutput(1), integral.output.outputPort()),
+                        ordered.changes(), ordered.before()),
                 topK);
+        this.map(operator.outputPort(), kernel.outputPort(), true);
+    }
+
+    /** Adds the Reorder of one input of an ASOF join and its collections: value column
+     * {@code time} first, ascending with NULL first, and nullable. */
+    Ordered addOrderedByTime(DBSPAsofJoinOperator join, RegionAnnotation region, OutputPort input,
+                             int time, @Nullable String id) {
+        DBSPTypeTupleBase value = input.getOutputIndexedZSetType().elementType.to(DBSPTypeTupleBase.class);
+        DBSPComparatorExpression byTime = new DBSPNoComparatorExpression(join.getRelNode(), value)
+                .field(time, true, true);
+        // The time is output value column 0
+        List<Integer> nullable = value.getFieldType(time).mayBeNull ? List.of() : List.of(0);
+        return this.addOrdered(join, region, input, byTime, nullable, id);
+    }
+
+    /** The time of a row of {@code input}: value column {@code time}, of type {@code type}. */
+    DBSPClosureExpression timestamp(OutputPort input, int time, DBSPType type) {
+        DBSPTypeTupleBase value = input.getOutputIndexedZSetType().elementType.to(DBSPTypeTupleBase.class);
+        DBSPVariablePath row = value.ref().var();
+        DBSPExpression field = row.deref().field(time).applyCloneIfNeeded();
+        if (!field.getType().sameType(type))
+            field = field.some();
+        return field.closure(row);
+    }
+
+    /** The incremental ASOF join: for each input a Reorder that puts the time first, and its
+     * collections; the kernel reads the changes of both inputs and both integrals before the
+     * step.  Each integral is the pair of halves.
+     * <pre>{@code
+     *          left                          right
+     *            |                             |
+     *            v                             v
+     *       [ Reorder ]                   [ Reorder ]
+     *            |                             |
+     *            v                             v
+     *     [ Accumulator ]               [ Accumulator ]
+     *   1: changes |  | 0: spine      0: spine |  | 1: changes
+     *              |  v                        v  |
+     *              | [ Integral ]   [ Integral ]  |
+     *              |  | before          before |  |
+     *              v  v                        v  v
+     *     in 0 ----+  +--- in 2        in 3 ---+  +---- in 1
+     *            [            AsofJoinKernel            ] --> output
+     * }</pre> */
+    @Override
+    public void postorder(DBSPAsofJoinOperator operator) {
+        OutputPort left = this.mapped(operator.left());
+        OutputPort right = this.mapped(operator.right());
+        // The ASOF join is IIncremental, so its inputs are streams of changes
+        Utilities.enforce(left.kind() == StreamKind.DELTA && right.kind() == StreamKind.DELTA,
+                () -> "ASOF join " + operator + " reads " + left.kind() + " and " + right.kind());
+        Utilities.enforce(operator.isLeft, () -> "ASOF join " + operator + " is not a left join");
+        CalciteRelNode node = operator.getRelNode();
+        RegionAnnotation region = this.newRegion(operator);
+        @Nullable String join = streamId(operator.outputPort());
+        Ordered leftOrdered = this.addOrderedByTime(
+                operator, region, left, operator.leftTimestampIndex, extend(join, ".left_reorder"));
+        Ordered rightOrdered = this.addOrderedByTime(
+                operator, region, right, operator.rightTimestampIndex, extend(join, ".right_reorder"));
+        // Both times have one type, nullable when either input's time is
+        DBSPType leftTime = left.getOutputIndexedZSetType().elementType.to(DBSPTypeTupleBase.class)
+                .getFieldType(operator.leftTimestampIndex);
+        DBSPType rightTime = right.getOutputIndexedZSetType().elementType.to(DBSPTypeTupleBase.class)
+                .getFieldType(operator.rightTimestampIndex);
+        DBSPType time = leftTime.withMayBeNull(leftTime.mayBeNull || rightTime.mayBeNull);
+        Utilities.enforce(time.sameType(rightTime.withMayBeNull(time.mayBeNull)),
+                () -> "ASOF join " + operator + " compares times of types " + leftTime + " and " + rightTime);
+        // The output of the ASOF join keeps the id of the ASOF join
+        var kernel = this.inheritAnnotations(operator, region,
+                new DBSPAsofJoinKernelOperator(node, operator.getOutputZSetType(), operator.getFunction(),
+                        this.timestamp(left, operator.leftTimestampIndex, time),
+                        this.timestamp(right, operator.rightTimestampIndex, time),
+                        operator.comparator, operator.isLeft,
+                        leftOrdered.changes(), rightOrdered.changes(), leftOrdered.before(), rightOrdered.before()),
+                join);
         this.map(operator.outputPort(), kernel.outputPort(), true);
     }
 }
