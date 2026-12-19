@@ -2,7 +2,6 @@ package org.dbsp.sqlCompiler.compiler.sql.postgres;
 
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
-import org.junit.Ignore;
 import org.junit.Test;
 
 // https://github.com/postgres/postgres/blob/master/src/test/regress/expected/interval.out
@@ -213,15 +212,16 @@ public class PostgresIntervalTests extends SqlIoTest {
                 (5 rows)""");
     }
 
-    @Test @Ignore("Calcite simplification bugs")
+    @Test
     public void testLimits() {
         this.qf("SELECT -(INTERVAL -2147483648 months)",
-                "Overflow during LongInterval negation");
+                "overflow in INTERVAL negation -(-178956970-08)");
         this.qf("SELECT -(INTERVAL -9223372036854775.808 SECONDS)",
-                "overflow in short interval multiplication: result too large: OutOfRange");
-        this.qf("SELECT -(INTERVAL -2147483648 days)", "attempt to multiply with overflow");
-        // Last one is simplified to -1 by Calcite
-        this.qf("SELECT INTERVAL 2147483647 years", "attempt to multiply with overflow");
+                "overflow in INTERVAL multiplication +0 00:00:01 * -9223372036854775.808");
+        this.qf("SELECT -(INTERVAL -2147483648 days)",
+                "overflow in INTERVAL multiplication +1 00:00:00 * -2147483648");
+        this.qf("SELECT INTERVAL 2147483647 years",
+                "overflow in INTERVAL multiplication +1-00 * 2147483647");
     }
 
     @Test
@@ -261,12 +261,12 @@ public class PostgresIntervalTests extends SqlIoTest {
                 (5 rows)""");
     }
 
-    @Test @Ignore("Calcite simplification bugs")
+    @Test
     public void testOverflows() {
         this.qf("SELECT INTERVAL 3000000 months * 1000",
-                "Overflow in LongInterval multiplication");
+                "overflow in INTERVAL multiplication +250000-00 * 1000");
         this.qf("SELECT INTERVAL 3000000 months / .0001",
-                "Overflow in LongInterval division");
+                "overflow in INTERVAL division +250000-00 / 0.0001");
     }
     
     @Test
