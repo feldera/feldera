@@ -7,6 +7,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPBinaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAsofJoinKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPDelayOutputOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPTopKKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.ISplitInput;
@@ -355,6 +356,15 @@ public class ToJsonOuterVisitor extends CircuitVisitor {
     @Override
     public VisitDecision preorder(DBSPConcreteAsofJoinOperator operator) {
         if (this.preorder(operator.to(DBSPJoinBaseOperator.class)).stop())
+            return VisitDecision.STOP;
+        this.property("isLeft");
+        this.stream.append(operator.isLeft);
+        return VisitDecision.CONTINUE;
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPAsofJoinKernelOperator operator) {
+        if (this.preorder(operator.to(DBSPSimpleOperator.class)).stop())
             return VisitDecision.STOP;
         this.property("isLeft");
         this.stream.append(operator.isLeft);

@@ -228,7 +228,7 @@ public class CircuitOptimizer extends Passes {
         this.add(new Simplify(compiler).circuitRewriter(true));
         this.add(new CSE(compiler));
         this.add(new ValidateRecursiveOperators(compiler));
-        this.add(new LowerAsof(compiler));
+        this.add(new Conditional(compiler, new LowerAsof(compiler), () -> !options.ioOptions.gen2));
         this.add(new LowerCircuitVisitor(compiler));
         this.add(new AdjustSqlIndex(compiler).circuitRewriter(true));
         this.add(new OptimizeWithGraph(compiler, g -> new BalancedJoins(compiler, g), 1));

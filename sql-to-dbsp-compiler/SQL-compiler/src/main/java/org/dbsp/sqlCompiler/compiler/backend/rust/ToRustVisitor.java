@@ -2281,6 +2281,11 @@ public class ToRustVisitor extends CircuitVisitor {
     }
 
     @Override
+    public VisitDecision preorder(DBSPAsofJoinKernelOperator operator) {
+        return this.noRustImplementation(operator);
+    }
+
+    @Override
     public VisitDecision preorder(DBSPLinearAggregateKernelOperator operator) {
         return this.noRustImplementation(operator);
     }
