@@ -3,6 +3,7 @@ mod column_mapping;
 mod deletion_vector;
 mod field_id_adapter;
 pub(crate) mod input;
+mod manual;
 pub(crate) mod merge;
 pub(crate) mod output;
 mod sharing;

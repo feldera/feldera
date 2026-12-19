@@ -9,6 +9,9 @@ use crate::integrated::delta_table::deletion_vector::{
     MaskedFile, ReadMode, filtered_parquet_table, read_deletion_vector,
 };
 use crate::integrated::delta_table::field_id_adapter::FieldIdAdapterFactory;
+use crate::integrated::delta_table::manual::{
+    DeltaInputCommand, ManualPhase, ManualTargets, ManualWindow, TargetDecision,
+};
 use crate::integrated::delta_table::sharing::{SharedTableStorage, SharingClient, open_storage};
 use crate::integrated::delta_table::table_error_text;
 use crate::integrated::delta_table::{
@@ -82,7 +85,8 @@ use feldera_adapterlib::diagnostic::{ConnectorDiagnostic, redact_controller_erro
 use feldera_adapterlib::format::{ParseError, StagedInputBuffer};
 use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
 use feldera_adapterlib::transport::{
-    InputQueueEntry, Resume, Watermark, parse_resume_info, require_resume_features,
+    InputCommandError, InputQueueEntry, Resume, Watermark, parse_resume_info,
+    require_resume_features,
 };
 use feldera_adapterlib::utils::arrow_layout::order_columns;
 use feldera_adapterlib::utils::arrow_timestamps::{check_timestamp_columns, timestamps_to_micros};
@@ -110,7 +114,7 @@ use feldera_types::transport::delta_table::{
 use futures_util::{StreamExt, TryStreamExt};
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use std::cmp::min;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
@@ -123,11 +127,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::select;
 use tokio::sync::watch::{Receiver, Sender, channel};
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 use tracing::{debug, info, trace, warn};
 
 /// Polling interval when following a delta table.
 const POLL_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// How long the `set_target_version` command waits for the pipeline to put
+/// the connector in a transaction.  A single-host pipeline does it at once.
+/// In a multihost pipeline the coordinator does it between steps.
+const MANUAL_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the `set_target_version` command waits for a connector that is
+/// still starting.
+const MANUAL_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a connector in the manual transaction mode checks whether the
+/// pipeline has put it in a transaction.
+const MANUAL_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Default object store timeout. When not explicitly set by the user,
 /// we use a large timeout value to avoid this issue:
@@ -1123,6 +1140,10 @@ impl DeltaTableInputReader {
                 .metrics
                 .phase
                 .store(DeltaPhase::Completed, Ordering::Relaxed);
+            endpoint.manual.finish(
+                resume_info.as_ref().and_then(|status| status.version),
+                endpoint.config.follow(),
+            );
             endpoint.consumer.eoi();
         } else {
             let endpoint_clone = endpoint.clone();
@@ -1177,6 +1198,27 @@ impl InputReader for DeltaTableInputReader {
 
     fn set_input_floor(&self, floor: InputFloor) {
         self.inner.queue.set_input_floor(floor);
+    }
+
+    fn command(
+        &self,
+        command: JsonValue,
+    ) -> futures::future::BoxFuture<'static, Result<JsonValue, InputCommandError>> {
+        let inner = Arc::clone(&self.inner);
+        // The command runs as a task of its own, on the runtime of the
+        // connector's other I/O, so that it finishes what it starts even if
+        // the client goes away.
+        let task = TOKIO.spawn(async move {
+            let DeltaInputCommand::SetTargetVersion(target) = DeltaInputCommand::parse(command)?;
+            inner.set_target_version(target).await
+        });
+        Box::pin(async move {
+            task.await.unwrap_or_else(|error| {
+                Err(InputCommandError::Unavailable(format!(
+                    "the connector did not finish the command: {error}"
+                )))
+            })
+        })
     }
 
     fn request(&self, command: InputReaderCommand) {
@@ -1906,6 +1948,10 @@ struct DeltaTableInputEndpointInner {
     /// The label of the last snapshot transaction that the metric
     /// `snapshot_transaction_starts` counted.
     counted_snapshot_transaction: Mutex<Option<Option<String>>>,
+
+    /// In the manual transaction mode, the targets that the client sets with
+    /// the `set_target_version` command.
+    manual: ManualTargets,
 }
 
 #[derive(Debug, Clone)]
@@ -1918,8 +1964,9 @@ enum QueueEntry {
     /// between retries.
     ///
     /// Note: this is not the actual transaction rollback: the current transaction,
-    /// if any, will be committed, except for a distributed snapshot's
-    /// transaction, which stays open.
+    /// if any, will be committed, except for a transaction that must hold all
+    /// of its input, which stays open (see
+    /// [`DeltaTableInputEndpointInner::commits_transaction_on_error`]).
     Rollback,
 }
 
@@ -1977,6 +2024,7 @@ impl DeltaTableInputEndpointInner {
             startup_choice: Mutex::new(None),
             started_snapshot_transaction: Mutex::new(None),
             counted_snapshot_transaction: Mutex::new(None),
+            manual: ManualTargets::new(),
         };
         // In a statement of its own, so that the lock is released before the window is
         // continued.
@@ -2072,7 +2120,7 @@ impl DeltaTableInputEndpointInner {
     /// The catch-up window that the connector reads as a transaction of its own, if one is
     /// open.
     fn open_catchup_window(&self) -> Option<CatchupWindow> {
-        if self.config.transaction_mode != DeltaTableTransactionMode::Catchup {
+        if !self.reads_windows() {
             return None;
         }
         let state = self.catchup_follow_state.lock().unwrap();
@@ -2096,7 +2144,7 @@ impl DeltaTableInputEndpointInner {
     ///
     /// * `window` - The window that the position of the connector names.
     fn continue_catchup_window(&self, window: CatchupWindow) {
-        let continues = self.config.transaction_mode == DeltaTableTransactionMode::Catchup
+        let continues = self.reads_windows()
             && self.distributed.is_none()
             && self.queue.resume_transaction(window.label.as_deref());
         if !continues {
@@ -2124,6 +2172,23 @@ impl DeltaTableInputEndpointInner {
         if let Some(label) = window.label.as_deref() {
             self.reserve_transaction_index(label);
         }
+    }
+
+    /// Returns true in the manual transaction mode, in which the client sets
+    /// the table version that the connector reads up to.
+    fn is_manual(&self) -> bool {
+        self.config.transaction_mode == DeltaTableTransactionMode::Manual
+    }
+
+    /// Returns true if the connector reads the table's log in windows: each
+    /// window is the versions up to a target, in one transaction.  The
+    /// `catchup` mode takes the table's latest version as the target, and the
+    /// `manual` mode takes the target from the client.
+    fn reads_windows(&self) -> bool {
+        matches!(
+            self.config.transaction_mode,
+            DeltaTableTransactionMode::Catchup | DeltaTableTransactionMode::Manual
+        )
     }
 
     /// Flushes queued input to the circuit, for [InputReaderCommand::Queue].
@@ -2282,7 +2347,7 @@ impl DeltaTableInputEndpointInner {
         match self.config.transaction_mode {
             // Snapshot ingest passes a `snapshot-*` label via `fallback`; follow/CDC use catchup
             // state to batch Delta log versions.
-            DeltaTableTransactionMode::Catchup => {
+            DeltaTableTransactionMode::Catchup | DeltaTableTransactionMode::Manual => {
                 if Self::is_snapshot_transaction_label(fallback) {
                     self.count_snapshot_transaction_start(fallback);
                     fallback.clone()
@@ -2439,7 +2504,10 @@ impl DeltaTableInputEndpointInner {
     /// [`Self::snapshot_transaction_label`]), and the snapshot's final queue
     /// entry commits the transaction as usual.
     async fn start_distributed_snapshot_transaction(&self, receiver: &mut Receiver<PipelineState>) {
+        // In the manual transaction mode, the command that sets the first
+        // target requests the transaction.
         if self.distributed.is_none()
+            || self.is_manual()
             || std::env::var_os(PER_HOST_SNAPSHOT_TRANSACTIONS_ENV).is_some()
             || !self.config.snapshot()
             || !Self::snapshot_incomplete(&self.last_resume_status.lock().unwrap())
@@ -2456,20 +2524,7 @@ impl DeltaTableInputEndpointInner {
         let Some(label) = self.allocate_snapshot_transaction_label() else {
             return;
         };
-        // A checkpoint taken after the transaction commits without this
-        // host's share records that this host started it.  Both copies of the
-        // status get the flag: a flush that consumes nothing, because the
-        // queue holds this request until the host joins the transaction,
-        // copies the last status over the checkpointable one.
-        let mark_started = |status: &mut DeltaResumeInfo| {
-            if status.snapshot_pending {
-                status.snapshot_started = true;
-            }
-        };
-        mark_started(&mut self.last_checkpointable_status.lock().unwrap());
-        if let Some(status) = self.last_resume_status.lock().unwrap().as_mut() {
-            mark_started(status);
-        }
+        self.mark_snapshot_started();
         // Every host makes this request, so the coordinator keeps the
         // transaction open until every host has committed its part.  During a
         // snapshot, every queue entry's resume info is `None`.
@@ -2479,6 +2534,26 @@ impl DeltaTableInputEndpointInner {
             Vec::new(),
         );
         *self.started_snapshot_transaction.lock().unwrap() = Some(Some(label));
+    }
+
+    /// Records in the position of a distributed connector that this host
+    /// requested the snapshot's transaction.
+    ///
+    /// A checkpoint taken after the transaction commits without this host's
+    /// share records that this host started it.  Both copies of the status get
+    /// the flag: a flush that consumes nothing, because the queue holds the
+    /// request until the host joins the transaction, copies the last status
+    /// over the checkpointable one.
+    fn mark_snapshot_started(&self) {
+        let mark_started = |status: &mut DeltaResumeInfo| {
+            if status.snapshot_pending {
+                status.snapshot_started = true;
+            }
+        };
+        mark_started(&mut self.last_checkpointable_status.lock().unwrap());
+        if let Some(status) = self.last_resume_status.lock().unwrap().as_mut() {
+            mark_started(status);
+        }
     }
 
     /// Returns the label of the transaction for the snapshot query: the one
@@ -2498,6 +2573,7 @@ impl DeltaTableInputEndpointInner {
             DeltaTableTransactionMode::Always
                 | DeltaTableTransactionMode::Snapshot
                 | DeltaTableTransactionMode::Catchup
+                | DeltaTableTransactionMode::Manual
         ) {
             // The metric is incremented in `follow_start_transaction` when the label is actually
             // propagated, not here where it is merely allocated.
@@ -2564,6 +2640,8 @@ impl DeltaTableInputEndpointInner {
                 );
             }
         }
+        // No worker is left to read a target.
+        self.manual.stop();
     }
 
     /// SQL columns the connector reads, matched case-insensitively against Delta
@@ -3496,8 +3574,14 @@ impl DeltaTableInputEndpointInner {
             Ok(table) => table,
         };
 
-        let table = Arc::new(table);
-        self.record_snapshot_version(&table);
+        let mut table = Arc::new(table);
+        // In the manual transaction mode, the first target names the version
+        // of the snapshot, so the table that is open now only serves the
+        // checks of the configuration below.
+        let awaits_snapshot_target = self.awaits_snapshot_target();
+        if !awaits_snapshot_target {
+            self.record_snapshot_version(&table);
+        }
 
         if let Some(distributed) = &self.distributed
             && distributed.shard.is_leader()
@@ -3520,7 +3604,7 @@ impl DeltaTableInputEndpointInner {
             return;
         }
 
-        if let Err(e) = self.prepare_snapshot_query(&table).await {
+        if !awaits_snapshot_target && let Err(e) = self.prepare_snapshot_query(&table).await {
             let _ = init_status_sender.send(Err(e)).await;
             return;
         };
@@ -3538,8 +3622,36 @@ impl DeltaTableInputEndpointInner {
         self.start_distributed_snapshot_transaction(&mut receiver)
             .await;
 
-        // Wait for the pipeline to start before reading.
-        wait_running(&mut receiver).await;
+        // The connector takes a target also while it does not run, and reads
+        // up to it when it runs.
+        let snapshot_window = if awaits_snapshot_target {
+            Some(self.manual.next_window(None).await)
+        } else {
+            None
+        };
+
+        // Wait for the pipeline to start before reading.  In the manual
+        // transaction mode, a connector that has no snapshot to read waits
+        // for a target first, which it takes also while it does not run.
+        let reads_snapshot = self.config.snapshot()
+            && Self::snapshot_incomplete(&self.last_resume_status.lock().unwrap());
+        if !self.is_manual() || reads_snapshot {
+            wait_running(&mut receiver).await;
+        }
+
+        if let Some(window) = snapshot_window {
+            table = match self.open_manual_snapshot(&window).await {
+                Ok(table) => table,
+                Err(e) => {
+                    self.consumer.report_diagnostic(
+                        true,
+                        ConnectorDiagnostic::from_anyhow(anyhow!(e), &self.redactor),
+                        None,
+                    );
+                    return;
+                }
+            };
+        }
 
         let last_resume_status = self.last_resume_status.lock().unwrap().clone();
 
@@ -3643,6 +3755,10 @@ impl DeltaTableInputEndpointInner {
             }
 
             loop {
+                // The connector takes a target also while it does not run.
+                if self.is_manual() {
+                    self.next_manual_window(version).await;
+                }
                 wait_running(&mut receiver).await;
                 let new_version = version + 1;
 
@@ -3670,6 +3786,23 @@ impl DeltaTableInputEndpointInner {
                 };
 
                 match entry {
+                    // The command checked that the table has the target
+                    // version, so the log has every entry of the window,
+                    // unless something removed it.
+                    None if self.is_manual() => {
+                        self.reset_catchup_follow_state();
+                        self.consumer.report_diagnostic(
+                            true,
+                            ConnectorDiagnostic::from_anyhow(
+                                anyhow!(
+                                    "the log of the table has no entry for version {new_version}, which the target version includes; the log may have been cleaned up"
+                                ),
+                                &self.redactor,
+                            ),
+                            None,
+                        );
+                        break;
+                    }
                     None => sleep(POLL_INTERVAL).await,
                     Some(bytes)
                         if self.config.end_version.is_none()
@@ -3724,6 +3857,14 @@ impl DeltaTableInputEndpointInner {
                                     new_version >= target,
                                 )
                             }
+                            // The loop opened the window before it read this entry.
+                            DeltaTableTransactionMode::Manual => {
+                                let target = self.catchup_target().unwrap();
+                                (
+                                    self.catchup_follow_start_transaction(),
+                                    new_version >= target,
+                                )
+                            }
                             _ => (None, false),
                         };
 
@@ -3741,7 +3882,7 @@ impl DeltaTableInputEndpointInner {
                             )
                             .await
                         {
-                            if self.config.transaction_mode == DeltaTableTransactionMode::Catchup {
+                            if self.reads_windows() {
                                 self.reset_catchup_follow_state();
                             }
                             self.consumer.report_diagnostic(
@@ -3752,9 +3893,7 @@ impl DeltaTableInputEndpointInner {
                             break;
                         };
 
-                        if self.config.transaction_mode == DeltaTableTransactionMode::Catchup
-                            && commit_transaction
-                        {
+                        if self.reads_windows() && commit_transaction {
                             self.reset_catchup_follow_state();
                         }
 
@@ -3804,6 +3943,7 @@ impl DeltaTableInputEndpointInner {
             self.metrics
                 .phase
                 .store(DeltaPhase::Completed, Ordering::Relaxed);
+            self.manual.finish(Some(version), self.config.follow());
             self.consumer.eoi();
         }
     }
@@ -3863,8 +4003,294 @@ impl DeltaTableInputEndpointInner {
         })
     }
 
-    /// Open existing delta table.  Use version or timestamp specified in the configuration, if any.
+    /// Returns true if the connector, in the manual transaction mode, must
+    /// read a snapshot and has no version to read it at yet: the first target
+    /// names the version.
+    fn awaits_snapshot_target(&self) -> bool {
+        self.is_manual()
+            && self.config.snapshot()
+            && self
+                .last_resume_status
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|status| status.version.is_none())
+    }
+
+    /// Executes the `set_target_version` command: has the connector ingest
+    /// the table up to and including version `target` in one transaction.
+    ///
+    /// The command opens a window only if the connector is idle: the user
+    /// has not paused it, it reads no window, and the transaction of its last
+    /// window has committed.
+    /// The command then starts a transaction for the window, or joins the
+    /// one that is open, and returns when the connector is in it.  The
+    /// connector's worker reads the window and commits its part of the
+    /// transaction.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The table version to read up to.
+    ///
+    /// # Returns
+    ///
+    /// The answer to the client: `status` is `accepted` if the connector is in
+    /// a transaction with a window up to `target`, and `unchanged` if the
+    /// command has no effect, because the connector is at `target` already or
+    /// because this host leaves the table's log to another host.  An error if
+    /// the connector refuses the target, or if the pipeline did not put the
+    /// connector in a transaction in time.
+    async fn set_target_version(&self, target: i64) -> Result<JsonValue, InputCommandError> {
+        if !self.is_manual() {
+            return Err(InputCommandError::Invalid(
+                "the connector accepts 'set_target_version' only if its 'transaction_mode' is 'manual'"
+                    .to_string(),
+            ));
+        }
+        let answer = |status: &str| json!({"target_version": target, "status": status});
+
+        let deciding = self.manual.deciding.lock().await;
+        let phase = self.manual.started_phase(MANUAL_START_TIMEOUT).await;
+        match phase.decide(target) {
+            TargetDecision::Refuse(error) => return Err(error),
+            TargetDecision::Reached => return Ok(answer("unchanged")),
+            TargetDecision::Open => {}
+            TargetDecision::Accept => self.open_manual_window(target).await?,
+        }
+        // Another command with the same target can wait at the same time.
+        drop(deciding);
+
+        self.wait_for_join(target).await?;
+        Ok(answer("accepted"))
+    }
+
+    /// Opens the window up to version `target` for the `set_target_version`
+    /// command, if the connector can start the window's transaction now and
+    /// the table has that version.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - The table version to read up to.
+    ///
+    /// # Returns
+    ///
+    /// An error, with nothing done, if the connector cannot open the window.
+    async fn open_manual_window(&self, target: i64) -> Result<(), InputCommandError> {
+        // The worker has read the last window, but the pipeline has not taken
+        // all of it from the queue.
+        if self.queue.transaction_in_progress.load(Ordering::Acquire) {
+            return Err(InputCommandError::Conflict(
+                "the pipeline has not ingested the connector's previous target version completely"
+                    .to_string(),
+            ));
+        }
+        // A connector that the user paused would keep the transaction open
+        // until the user starts it.  The controller also stops the connector
+        // for a short time for reasons of its own, as
+        // `InputConsumer::paused_by_user` describes: the connector then takes
+        // the target and reads up to it when it runs again.
+        if self.consumer.paused_by_user() {
+            return Err(Self::paused_error());
+        }
+
+        let latest = self.latest_table_version().await?;
+        if target > latest {
+            return Err(InputCommandError::Invalid(format!(
+                "the table has no version {target}: its latest version is {latest}"
+            )));
+        }
+
+        let snapshot = matches!(self.manual.phase(), ManualPhase::Idle { version: None });
+        let index = self.transaction_index.fetch_add(1, Ordering::Release);
+        let label = if snapshot {
+            format!("snapshot-{index}")
+        } else {
+            format!("follow-{index}")
+        };
+        // Every host of a distributed connector reads its share of the
+        // snapshot in the transaction.  After that, one host follows the log.
+        let on_all_hosts = snapshot && self.distributed.is_some();
+        self.queue
+            .try_start_transaction(Some(&label), on_all_hosts)
+            .map_err(|error| {
+                InputCommandError::Conflict(format!(
+                    "the connector cannot start a transaction for target version {target} now, because the transaction that holds its previous target version has not committed ({error})"
+                ))
+            })?;
+        if !snapshot {
+            self.metrics
+                .follow_transaction_starts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        info!(
+            "delta_table {}: accepted target version {target} (transaction '{label}')",
+            &self.endpoint_name
+        );
+        self.manual.open_window(ManualWindow { target, label });
+        Ok(())
+    }
+
+    /// The answer of the `set_target_version` command to a connector that
+    /// the user paused.
+    fn paused_error() -> InputCommandError {
+        InputCommandError::Conflict(
+            "the connector is paused; start it before you set a target version".to_string(),
+        )
+    }
+
+    /// Reads the latest version of the table, in one attempt, for the
+    /// `set_target_version` command.
+    async fn latest_table_version(&self) -> Result<i64, InputCommandError> {
+        let table = self.schema_snapshot();
+        match table.get_latest_version().await {
+            Ok(latest) => Ok(latest as i64),
+            Err(error) => {
+                let message = format!(
+                    "the connector did not accept the target version, because it could not read the latest version of the table: {error}"
+                );
+                Err(InputCommandError::Unavailable(
+                    self.redactor.redact(&message).into_owned(),
+                ))
+            }
+        }
+    }
+
+    /// Returns true if the pipeline counts the connector in the transaction
+    /// that is open.  A single-host pipeline does so as soon as the connector
+    /// starts a transaction.
+    fn in_transaction(&self) -> bool {
+        self.consumer
+            .joined_transaction()
+            .is_none_or(|joined| joined.is_some())
+    }
+
+    /// For the `set_target_version` command: waits, for at most
+    /// [`MANUAL_JOIN_TIMEOUT`], until the connector is in a transaction with
+    /// its window up to version `target`.
+    ///
+    /// # Returns
+    ///
+    /// An error if the wait ends first, or if the connector stops.  The
+    /// window stays open then.
+    async fn wait_for_join(&self, target: i64) -> Result<(), InputCommandError> {
+        let deadline = Instant::now() + MANUAL_JOIN_TIMEOUT;
+        loop {
+            if self.in_transaction() {
+                return Ok(());
+            }
+            match self.manual.phase() {
+                ManualPhase::Window(window) if window.target == target => {}
+                ManualPhase::Stopped => {
+                    return Err(InputCommandError::Conflict(format!(
+                        "the connector stopped before it ingested target version {target}"
+                    )));
+                }
+                // The worker has read the window, which it does only in the
+                // window's transaction.
+                _ => return Ok(()),
+            }
+            if Instant::now() >= deadline {
+                return Err(InputCommandError::Unavailable(format!(
+                    "the connector accepted target version {target}, but the pipeline did not put it in a transaction within {} seconds; the target version stays in effect, and the same command waits for the transaction again",
+                    MANUAL_JOIN_TIMEOUT.as_secs()
+                )));
+            }
+            sleep(MANUAL_JOIN_POLL_INTERVAL).await;
+        }
+    }
+
+    /// For the worker: waits until the connector is in the transaction of
+    /// the window that a command opened.
+    ///
+    /// The worker reads nothing of a window before that.  In a multihost
+    /// pipeline, the coordinator opens the transaction some time after the
+    /// command, and the pipeline can checkpoint until then.  A position
+    /// inside the window must not reach that checkpoint, because a pipeline
+    /// that restarts from it has no transaction for the rest of the window.
+    async fn wait_until_in_transaction(&self) {
+        while !self.in_transaction() {
+            sleep(MANUAL_JOIN_POLL_INTERVAL).await;
+        }
+    }
+
+    /// In the manual transaction mode, prepares the snapshot that the
+    /// connector's first window starts with: opens the table at the window's
+    /// target version, and has the snapshot query read into the window's
+    /// transaction.
+    ///
+    /// # Arguments
+    ///
+    /// * `window` - The window that the first `set_target_version` command
+    ///   opened.
+    ///
+    /// # Returns
+    ///
+    /// The table at the target version.  An error if the connector cannot
+    /// open that version.
+    async fn open_manual_snapshot(
+        &self,
+        window: &ManualWindow,
+    ) -> Result<Arc<DeltaTable>, ControllerError> {
+        self.wait_until_in_transaction().await;
+
+        let table = Arc::new(self.open_table_at(Some(window.target)).await?);
+        *self.schema_table.lock().unwrap() = Some(Arc::clone(&table));
+        self.validate_change_data_feed(&table)?;
+        // The command requested the transaction on every host of a
+        // distributed connector.
+        self.record_snapshot_version(&table);
+        self.mark_snapshot_started();
+        *self.started_snapshot_transaction.lock().unwrap() = Some(Some(Some(window.label.clone())));
+        self.prepare_snapshot_query(&table).await?;
+        Ok(table)
+    }
+
+    /// In the manual transaction mode, makes sure that the follow loop has a
+    /// window to read: waits for the `set_target_version` command to open
+    /// one, unless the connector continues the window that it was reading
+    /// when the pipeline stopped.
+    ///
+    /// # Arguments
+    ///
+    /// * `version` - The table version that the connector has ingested up to.
+    async fn next_manual_window(&self, version: i64) {
+        if let Some(window) = self.open_catchup_window() {
+            // A window that the connector continues after a restart.  A
+            // command with the same target then waits for nothing.
+            let window = ManualWindow {
+                target: window.target,
+                label: window.label.unwrap_or_default(),
+            };
+            if self.manual.phase() != ManualPhase::Window(window.clone()) {
+                self.manual.open_window(window);
+            }
+            return;
+        }
+        let window = self.manual.next_window(Some(version)).await;
+        self.wait_until_in_transaction().await;
+        debug!(
+            "delta_table {}: starting manual transaction (current version: {version}, target version: {})",
+            &self.endpoint_name, window.target
+        );
+        let mut state = self.catchup_follow_state.lock().unwrap();
+        state.target = Some(window.target);
+        state.transaction = Some(Some(window.label));
+        self.metrics.set_catchup_target_version(window.target);
+    }
+
+    /// Open existing delta table.  Use the version that the connector resumes from, or else
+    /// the version or timestamp specified in the configuration, if any.
     async fn open_table(&self) -> Result<DeltaTable, ControllerError> {
+        self.open_table_at(None).await
+    }
+
+    /// Open existing delta table.
+    ///
+    /// # Arguments
+    ///
+    /// * `version` - The table version to open.  With `None`, the connector
+    ///   opens the version that [`Self::open_table`] describes.
+    async fn open_table_at(&self, version: Option<i64>) -> Result<DeltaTable, ControllerError> {
         debug!(
             "delta_table {}: opening delta table '{}'",
             &self.endpoint_name,
@@ -3898,7 +4324,9 @@ impl DeltaTableInputEndpointInner {
                     )
                 })?;
 
-                let table_builder = if let Some(DeltaResumeInfo {
+                let table_builder = if let Some(version) = version {
+                    table_builder.with_version(version as u64)
+                } else if let Some(DeltaResumeInfo {
                     version: Some(version),
                     ..
                 }) = self.last_resume_status.lock().unwrap().clone()
@@ -4639,8 +5067,9 @@ impl DeltaTableInputEndpointInner {
     /// number of retries. Note that errors parsing table records are not reported here; they are
     /// reported by calling `consumer.error`.
     ///
-    /// On error, the function commits the current transaction if any. It is possible that some of the
-    /// records have been processed and pushed to the circuit before the error.
+    /// On error, the function commits the current transaction if any, unless the transaction must
+    /// hold all of its input (see [`Self::commits_transaction_on_error`]). It is possible that some
+    /// of the records have been processed and pushed to the circuit before the error.
     ///
     /// If `max_retries` is >0, the function can push duplicate inputs to the circuit as part of the
     /// retry loop.
@@ -4762,6 +5191,29 @@ impl DeltaTableInputEndpointInner {
         execute_stream(plan, state.task_ctx())
     }
 
+    /// Returns true if a read that fails commits the transaction that it reads
+    /// into, so that the transaction does not stay open until the read
+    /// succeeds.
+    ///
+    /// Two kinds of transaction stay open instead, and the retry reads into
+    /// them again:
+    ///
+    /// - A distributed snapshot's transaction must contain every host's whole
+    ///   part of the snapshot, so that the home host's changes to the table
+    ///   cannot reach the circuit before rows that this host reads again
+    ///   after an error.
+    /// - In the manual transaction mode, the transaction must contain all of
+    ///   the table versions up to the target that the client set.
+    ///
+    /// # Arguments
+    ///
+    /// * `transaction` - The label of the transaction that the read starts or
+    ///   continues, if any.
+    fn commits_transaction_on_error(&self, transaction: &Option<Option<String>>) -> bool {
+        !self.is_manual()
+            && !(self.distributed.is_some() && Self::is_snapshot_transaction_label(transaction))
+    }
+
     // A single attempt of the `execute_df` retry loop.
     #[allow(clippy::too_many_arguments)]
     async fn execute_df_inner(
@@ -4776,13 +5228,7 @@ impl DeltaTableInputEndpointInner {
         wait_running(receiver).await;
         let transaction = self.follow_start_transaction(transaction);
 
-        // A distributed snapshot's transaction must contain every host's whole
-        // part of the snapshot, so that the home host's changes to the table
-        // cannot reach the circuit before rows that this host reads again
-        // after an error.  So an error keeps the transaction open, and the
-        // retry reads into it again.
-        let commit_on_error =
-            !(self.distributed.is_some() && Self::is_snapshot_transaction_label(&transaction));
+        let commit_on_error = self.commits_transaction_on_error(&transaction);
 
         // Limit the number of connectors simultaneously reading from Delta Lake.
         let mut token = Some(DELTA_READER_SEMAPHORE.acquire().await.unwrap());
@@ -4969,8 +5415,9 @@ impl DeltaTableInputEndpointInner {
     /// number of retries. Note that errors parsing table records are not reported here; they are
     /// reported in the `execute_df` method by calling `consumer.error`.
     ///
-    /// On error, the function commits the current transaction if any. It is possible that some of the
-    /// records have been processed and pushed to the circuit before the error.
+    /// On error, the function commits the current transaction if any, unless the transaction must
+    /// hold all of its input (see [`Self::commits_transaction_on_error`]). It is possible that some
+    /// of the records have been processed and pushed to the circuit before the error.
     ///
     /// If `self.config.max_retries` is >0, the function can push duplicate inputs to the circuit as part of the
     /// retry loop.
@@ -8355,6 +8802,35 @@ pub mod distributed_snapshot_tests {
         InputShard::new(host, 3, InputDistribution { home: 1 }).unwrap()
     }
 
+    /// A read that fails leaves the transaction open only if the transaction
+    /// must hold all of its input: every transaction of the manual mode, and
+    /// the snapshot transaction of a distributed connector.
+    #[test]
+    fn failed_read_keeps_a_whole_transaction_open() {
+        let endpoint = |transaction_mode: &str, shard| {
+            endpoint_with_config(
+                json!({
+                    "uri": "/tmp/t",
+                    "mode": "snapshot_and_follow",
+                    "transaction_mode": transaction_mode,
+                }),
+                shard,
+                None,
+            )
+        };
+        let label = |label: &str| Some(Some(label.to_string()));
+        let commits = |endpoint: &DeltaTableInputEndpointInner| {
+            ["snapshot-0", "follow-1"]
+                .map(|transaction| endpoint.commits_transaction_on_error(&label(transaction)))
+        };
+
+        assert_eq!(commits(&endpoint("manual", None)), [false, false]);
+        assert_eq!(commits(&endpoint("manual", Some(shard(0)))), [false, false]);
+        assert_eq!(commits(&endpoint("catchup", None)), [true, true]);
+        assert_eq!(commits(&endpoint("catchup", Some(shard(0)))), [false, true]);
+        assert!(endpoint("always", None).commits_transaction_on_error(&None));
+    }
+
     /// A distributed connector refuses a checkpoint taken between two groups
     /// of snapshot files, and accepts one taken before the snapshot.
     #[test]
@@ -9949,6 +10425,218 @@ pub mod distributed_snapshot_tests {
                 .get("snapshot_pending")
                 .is_none()
         );
+    }
+}
+
+/// Tests of the `set_target_version` command on a connector that has no
+/// worker: each case takes the worker's part, which is to wait for a window.
+#[cfg(test)]
+mod manual_command_tests {
+    use super::distributed_snapshot_tests::{endpoint_with_consumer, shard, write_table};
+    use super::*;
+    use feldera_adapterlib::test::MockInputConsumer;
+    use feldera_types::coordination::InputShard;
+    use std::path::Path;
+
+    /// The table version that each case's table has: the version that creates
+    /// the table, and one version for each write.
+    const LATEST_VERSION: i64 = 3;
+
+    /// Returns a connector in the manual transaction mode whose worker waits
+    /// for a target.
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - Where to write the connector's table.
+    /// * `shard` - The host's part of a distributed connector, if it is one.
+    /// * `consumer` - The pipeline that the connector feeds.
+    /// * `version` - The table version that the worker has read up to, or
+    ///   `None` if it waits for the first target.
+    async fn waiting_endpoint(
+        dir: &Path,
+        shard: Option<InputShard>,
+        consumer: &MockInputConsumer,
+        version: Option<i64>,
+    ) -> Arc<DeltaTableInputEndpointInner> {
+        let (table, uri) = write_table(dir, 6, LATEST_VERSION).await;
+        assert_eq!(table.version(), Some(LATEST_VERSION as u64));
+        let endpoint = Arc::new(endpoint_with_consumer(
+            json!({"uri": uri, "mode": "snapshot_and_follow", "transaction_mode": "manual"}),
+            shard,
+            None,
+            consumer.clone(),
+        ));
+        *endpoint.schema_table.lock().unwrap() = Some(Arc::new(table));
+        tokio::spawn({
+            let endpoint = Arc::clone(&endpoint);
+            async move {
+                endpoint.manual.next_window(version).await;
+            }
+        });
+        let phase = endpoint.manual.started_phase(Duration::from_secs(30)).await;
+        assert_eq!(phase, ManualPhase::Idle { version });
+        endpoint
+    }
+
+    /// Returns a consumer that acts like a host of a multihost pipeline with
+    /// no transaction open.
+    fn multihost_consumer() -> MockInputConsumer {
+        let consumer = MockInputConsumer::new();
+        consumer.state().open_transaction = Some(None);
+        consumer
+    }
+
+    /// Sends the command with `target` in a task of its own, and returns the
+    /// task once the connector has requested a transaction.
+    async fn send_target(
+        endpoint: &Arc<DeltaTableInputEndpointInner>,
+        consumer: &MockInputConsumer,
+        target: i64,
+    ) -> tokio::task::JoinHandle<Result<JsonValue, InputCommandError>> {
+        let command = tokio::spawn({
+            let endpoint = Arc::clone(endpoint);
+            async move { endpoint.set_target_version(target).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !consumer.state().transaction_in_progress {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the connector should request a transaction");
+        command
+    }
+
+    /// Returns the target and the transaction label of the window that the
+    /// connector reads.
+    fn window(endpoint: &DeltaTableInputEndpointInner) -> (i64, String) {
+        match endpoint.manual.phase() {
+            ManualPhase::Window(window) => (window.target, window.label),
+            phase => panic!("the connector should read a window, not be {phase:?}"),
+        }
+    }
+
+    fn accepted(target: i64) -> JsonValue {
+        json!({"target_version": target, "status": "accepted"})
+    }
+
+    /// The first target of a distributed connector requests a transaction on
+    /// every host, for the snapshot, and the command returns only when the
+    /// pipeline has put the connector in the transaction.
+    #[tokio::test]
+    async fn first_target_waits_for_a_transaction_on_every_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let consumer = multihost_consumer();
+        let endpoint = waiting_endpoint(dir.path(), Some(shard(0)), &consumer, None).await;
+
+        let command = send_target(&endpoint, &consumer, 2).await;
+        assert!(consumer.state().transaction_on_all_hosts);
+        let (target, label) = window(&endpoint);
+        assert_eq!(target, 2);
+        assert!(label.starts_with("snapshot-"), "{label}");
+        // No transaction is open, so the command cannot return.
+        assert!(!command.is_finished());
+
+        consumer.state().open_transaction = Some(Some(1));
+        assert_eq!(command.await.unwrap().unwrap(), accepted(2));
+    }
+
+    /// A later target requests a transaction for this host alone, because one
+    /// host follows the table's log.
+    #[tokio::test]
+    async fn later_target_requests_a_transaction_for_one_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let consumer = multihost_consumer();
+        let endpoint = waiting_endpoint(dir.path(), Some(shard(1)), &consumer, Some(1)).await;
+
+        let command = send_target(&endpoint, &consumer, LATEST_VERSION).await;
+        assert!(!consumer.state().transaction_on_all_hosts);
+        let (target, label) = window(&endpoint);
+        assert_eq!(target, LATEST_VERSION);
+        assert!(label.starts_with("follow-"), "{label}");
+        assert!(!command.is_finished());
+
+        consumer.state().open_transaction = Some(Some(1));
+        assert_eq!(command.await.unwrap().unwrap(), accepted(LATEST_VERSION));
+    }
+
+    /// In a single-host pipeline, the connector is in a transaction as soon as
+    /// it starts one, so the command does not wait.
+    #[tokio::test]
+    async fn single_host_command_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let consumer = MockInputConsumer::new();
+        let endpoint = waiting_endpoint(dir.path(), None, &consumer, None).await;
+
+        let command = send_target(&endpoint, &consumer, 2).await;
+        assert_eq!(command.await.unwrap().unwrap(), accepted(2));
+        assert!(!consumer.state().transaction_on_all_hosts);
+    }
+
+    /// A command that the connector refuses requests no transaction.
+    #[tokio::test]
+    async fn refused_target_requests_no_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let consumer = multihost_consumer();
+        let endpoint = waiting_endpoint(dir.path(), Some(shard(1)), &consumer, Some(2)).await;
+
+        let missing = endpoint.set_target_version(LATEST_VERSION + 1).await;
+        assert!(
+            matches!(missing, Err(InputCommandError::Invalid(_))),
+            "{missing:?}"
+        );
+        let lower = endpoint.set_target_version(1).await;
+        assert!(
+            matches!(lower, Err(InputCommandError::Invalid(_))),
+            "{lower:?}"
+        );
+        consumer.state().paused_by_user = true;
+        let paused = endpoint.set_target_version(LATEST_VERSION).await;
+        assert!(
+            matches!(paused, Err(InputCommandError::Conflict(_))),
+            "{paused:?}"
+        );
+
+        assert!(!consumer.state().transaction_in_progress);
+        assert_eq!(
+            endpoint.manual.phase(),
+            ManualPhase::Idle { version: Some(2) }
+        );
+        assert_eq!(
+            endpoint.set_target_version(2).await.unwrap(),
+            json!({"target_version": 2, "status": "unchanged"})
+        );
+
+        // The connector takes the target when the user has started it.
+        consumer.state().paused_by_user = false;
+        let command = send_target(&endpoint, &consumer, LATEST_VERSION).await;
+        consumer.state().open_transaction = Some(Some(1));
+        assert_eq!(command.await.unwrap().unwrap(), accepted(LATEST_VERSION));
+    }
+
+    /// If the pipeline does not put the connector in a transaction in time,
+    /// the command fails and the target stays in effect: the same command
+    /// waits again, and another target is refused.
+    #[tokio::test(start_paused = true)]
+    async fn command_stops_waiting_for_the_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let consumer = multihost_consumer();
+        let endpoint = waiting_endpoint(dir.path(), Some(shard(0)), &consumer, None).await;
+
+        let late = endpoint.set_target_version(2).await;
+        assert!(
+            matches!(late, Err(InputCommandError::Unavailable(_))),
+            "{late:?}"
+        );
+        assert_eq!(window(&endpoint).0, 2);
+        let other = endpoint.set_target_version(3).await;
+        assert!(
+            matches!(other, Err(InputCommandError::Conflict(_))),
+            "{other:?}"
+        );
+
+        consumer.state().open_transaction = Some(Some(1));
+        assert_eq!(endpoint.set_target_version(2).await.unwrap(), accepted(2));
     }
 }
 

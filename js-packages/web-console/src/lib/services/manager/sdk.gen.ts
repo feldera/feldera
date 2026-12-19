@@ -199,6 +199,9 @@ import type {
   PostPipelineInputConnectorActionData,
   PostPipelineInputConnectorActionErrors,
   PostPipelineInputConnectorActionResponses,
+  PostPipelineInputConnectorCommandData,
+  PostPipelineInputConnectorCommandErrors,
+  PostPipelineInputConnectorCommandResponses,
   PostPipelineOutputConnectorActionData,
   PostPipelineOutputConnectorActionErrors,
   PostPipelineOutputConnectorActionResponses,
@@ -1928,6 +1931,40 @@ export const getPipelineSupportBundle = <ThrowOnError extends boolean = true>(
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/v0/pipelines/{pipeline_name}/support_bundle',
     ...options
+  })
+
+/**
+ * Send Command to Input Connector
+ *
+ * Required role: `write` or higher.
+ *
+ * Send a command to an input connector. The request body is a JSON document
+ * that the connector interprets, and the response is the result of the
+ * command. The documentation of each connector lists the commands that it
+ * supports.
+ */
+export const postPipelineInputConnectorCommand = <ThrowOnError extends boolean = true>(
+  options: Options<PostPipelineInputConnectorCommandData, ThrowOnError>
+): RequestResult<
+  PostPipelineInputConnectorCommandResponses,
+  PostPipelineInputConnectorCommandErrors,
+  ThrowOnError,
+  'data'
+> =>
+  (options.client ?? client).post<
+    PostPipelineInputConnectorCommandResponses,
+    PostPipelineInputConnectorCommandErrors,
+    ThrowOnError,
+    'data'
+  >({
+    responseStyle: 'data',
+    security: [{ scheme: 'bearer', type: 'http' }],
+    url: '/v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/command',
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...options.headers
+    }
   })
 
 /**
