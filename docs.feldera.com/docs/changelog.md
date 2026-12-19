@@ -10,6 +10,19 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Connectors: the Delta Lake input connector has a new transaction mode,
+  `transaction_mode: manual`, in which a client sets the table version that
+  the connector ingests up to.  The client sends the `set_target_version`
+  command to the new endpoint
+  `POST /v0/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/command`,
+  and the connector ingests the table up to that version in one transaction.
+  A client that sends the commands for several connectors in one
+  [transaction](/pipelines/transactions#transaction-api) ingests versions of
+  several tables as one change.  The Python SDK has
+  `Pipeline.set_delta_target_version` and `Pipeline.advance_delta_tables` for
+  this.  See
+  [setting the table version from a client](/connectors/sources/delta#setting-the-table-version-from-a-client).
+
 - Iceberg input connector: after a restart during the initial snapshot, the
   connector continues after the last group of data files that it read. See
   `snapshot_chunk_size`. An older version refuses such a checkpoint. A version

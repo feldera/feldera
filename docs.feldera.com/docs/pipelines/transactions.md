@@ -277,10 +277,14 @@ The following input connectors support automatic transaction
 orchestration:
 
 - Delta Lake (see [Delta Lake transactions]).  This connector starts
-  transactions by default.
+  transactions by default.  In its `manual` transaction mode, a client
+  sets the table version that the connector reads up to, and the
+  connector joins the transaction that the client started (see
+  [setting the table version from a client]).
 - Data generator (see [Datagen input connector config parameters])
 
 [Delta Lake transactions]: /connectors/sources/delta#transactions
+[setting the table version from a client]: /connectors/sources/delta#setting-the-table-version-from-a-client
 [Datagen input connector config parameters]: /connectors/sources/datagen#config-parameters
 
 ## Limitations
