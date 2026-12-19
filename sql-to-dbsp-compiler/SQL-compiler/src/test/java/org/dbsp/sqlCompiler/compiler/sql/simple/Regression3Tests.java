@@ -1526,4 +1526,30 @@ public class Regression3Tests extends SqlIoTest {
                 ------------
                  2 | 1"""));
     }
+
+    @Test
+    public void issue8431() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, s VARCHAR, a BIGINT ARRAY);
+                CREATE VIEW v AS SELECT DISTINCT t.s FROM t, UNNEST(t.a) AS u(e);""");
+        ccs.step("""
+                INSERT INTO t VALUES (1, 'x', ARRAY[1, 2]), (2, 'y', ARRAY()), (3, 'z', NULL),
+                                     (4, 'x', ARRAY[3]), (5, 'w', ARRAY[4]);""", """
+                 s | weight
+                ------------
+                 w| 1
+                 x| 1""");
+        ccs = this.getCCS("""
+                CREATE TABLE t0 (k BIGINT, v BIGINT NOT NULL, s VARCHAR NOT NULL, x5 BIGINT ARRAY NOT NULL);
+                CREATE VIEW v AS
+                SELECT a0.k FROM (SELECT t.k, t.s FROM t0 AS t, UNNEST(t.x5) AS u(e)) AS a0 GROUP BY a0.k, a0.s;""");
+        ccs.step("""
+                INSERT INTO t0 VALUES (1, 1, 'x', ARRAY[1, 2]), (1, 2, 'y', ARRAY[3]),
+                                      (2, 3, 'x', ARRAY()), (3, 4, 'z', ARRAY[5]);""", """
+                 k | weight
+                ------------
+                 1 | 2
+                 3 | 1""");
+    }
 }
