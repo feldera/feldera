@@ -1568,4 +1568,30 @@ public class Regression3Tests extends SqlIoTest {
                 -----------------------------------------
                  1 | 0.25 | 1970-01-01 00:00:00 | 1""");
     }
+
+    @Test
+    public void lagConstantValue() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, v BIGINT NOT NULL, x INT);
+                CREATE VIEW v AS
+                SELECT k, v, x, LAG(5, 2, 7) OVER (PARTITION BY k ORDER BY v) AS w,
+                       LAG(6) OVER (ORDER BY v, x) AS z
+                FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES (1, 0, 10), (1, 0, 20), (2, 0, 30), (1, 1, 10), (1, 1, 20),
+                                     (2, 1, 30), (1, 2, 10), (1, 2, 20), (1, 2, 30), (2, 2, 40);""", """
+                 k | v | x  | w | z    | weight
+                -------------------------------
+                 1 | 0 | 10 | 7 |NULL  | 1
+                 1 | 0 | 20 | 7 | 6    | 1
+                 1 | 1 | 10 | 5 | 6    | 1
+                 1 | 1 | 20 | 5 | 6    | 1
+                 1 | 2 | 10 | 5 | 6    | 1
+                 1 | 2 | 20 | 5 | 6    | 1
+                 1 | 2 | 30 | 5 | 6    | 1
+                 2 | 0 | 30 | 7 | 6    | 1
+                 2 | 1 | 30 | 7 | 6    | 1
+                 2 | 2 | 40 | 5 | 6    | 1""");
+    }
 }
