@@ -1178,4 +1178,36 @@ public class IncrementalRegression2Tests extends SqlIoTest {
                  2 | 10 | 100 | -1
                  2 | 5  | 50  | 1""");
     }
+
+    @Test
+    public void issue8437() {
+        // The first join is indexed by a nullable key, the second join by a key that is not nullable
+        var ccs = this.getCCS("""
+                CREATE TABLE a (k BIGINT);
+                CREATE TABLE b (k BIGINT);
+                CREATE TABLE c (k BIGINT);
+                CREATE VIEW v AS
+                SELECT a.k, g.n
+                FROM a
+                INNER JOIN b ON a.k IS NOT DISTINCT FROM b.k
+                INNER JOIN (SELECT k, COUNT(*) AS n FROM c GROUP BY k) AS g ON b.k = g.k;""");
+        // Validated on Postgres
+        ccs.step("""
+                INSERT INTO a VALUES (1), (NULL), (2), (3);
+                INSERT INTO b VALUES (1), (NULL), (2);
+                INSERT INTO c VALUES (1), (1), (NULL), (NULL), (2), (4);""", """
+                 k | n | weight
+                ----------------
+                 1 | 2 | 1
+                 2 | 1 | 1""");
+        ccs.step("INSERT INTO c VALUES (2);", """
+                 k | n | weight
+                ----------------
+                 2 | 1 | -1
+                 2 | 2 | 1""");
+        ccs.step("INSERT INTO b VALUES (1);", """
+                 k | n | weight
+                ----------------
+                 1 | 2 | 1""");
+    }
 }
