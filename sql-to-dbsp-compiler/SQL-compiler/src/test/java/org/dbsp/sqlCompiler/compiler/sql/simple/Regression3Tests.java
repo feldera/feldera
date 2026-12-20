@@ -12,6 +12,8 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.util.Map;
 
 public class Regression3Tests extends SqlIoTest {
@@ -1626,5 +1628,29 @@ public class Regression3Tests extends SqlIoTest {
                 ------------------
                  2 |NULL | 2
                  2 | 2   | 2"""));
+    }
+
+    @Test
+    public void unknownHint() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        // Calcite logs unknown hints to stderr, unless its logger is off
+        ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+        PrintStream save = System.err;
+        System.setErr(new PrintStream(stderr));
+        try {
+            compiler.submitStatementsForCompilation("""
+                    CREATE TABLE t (k BIGINT);
+                    CREATE TABLE u (k BIGINT);
+                    CREATE VIEW v AS SELECT /*+ brodcast(u) */ t.k FROM t JOIN u ON t.k = u.k;""");
+            compiler.getFinalCircuit(true);
+        } finally {
+            System.setErr(save);
+        }
+        Assert.assertEquals("", stderr.toString());
+        TestUtil.assertMessagesContain(compiler.messages, """
+                warning: Unknown hint: Hint 'brodcast' is ignored; the supported hints are 'balance', 'broadcast', 'shard'
+                    2|CREATE TABLE u (k BIGINT);
+                    3|CREATE VIEW v AS SELECT /*+ brodcast(u) */ t.k FROM t JOIN u ON t.k = u.k;
+                                                  ^^^^^^^^""");
     }
 }
