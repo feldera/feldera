@@ -284,7 +284,8 @@ public class WaterlineTransferFunctions extends TranslateVisitor<WaterlineExpres
                     if (tuple.getFieldType(1).mayHaveWaterline()) {
                         parameterFieldsToKeep.add(applyParameter.asVariable().deref().field(index).borrow());
                     }
-                    Utilities.enforce(!parameterFieldsToKeep.isEmpty());
+                    // parameterFieldsToKeep may be empty: the body can have a waterline that does
+                    // not depend on the key or value at all, e.g., when it is a constant.
                     applyBody = new DBSPBlockExpression(
                             Linq.list(
                                     new DBSPLetStatement(expression.parameters[0].getName(),
