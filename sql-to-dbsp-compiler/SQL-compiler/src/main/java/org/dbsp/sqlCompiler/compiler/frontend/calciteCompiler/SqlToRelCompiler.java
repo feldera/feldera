@@ -84,6 +84,7 @@ import org.apache.calcite.sql.SqlCollectionTypeNameSpec;
 import org.apache.calcite.sql.SqlDataTypeSpec;
 import org.apache.calcite.sql.SqlExplainLevel;
 import org.apache.calcite.sql.SqlFunction;
+import org.apache.calcite.sql.SqlHint;
 import org.apache.calcite.sql.SqlIdentifier;
 import org.apache.calcite.sql.SqlInsert;
 import org.apache.calcite.sql.SqlIntervalQualifier;
@@ -209,6 +210,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -314,6 +316,15 @@ public class SqlToRelCompiler implements IWritesLogs {
         add(HINT_SHARD);
     }};
 
+    /** Names of the hints that the HintStrategyTable registers */
+    static final Set<String> KNOWN_HINTS = new HashSet<>() {{
+        addAll(JOIN_HINTS);
+        add(HINT_ALIAS);
+    }};
+
+    /** Name of the warning; silenced by {@code SET FELDERA_IGNORE_WARNING_UNKNOWN_HINT = ON} */
+    public static final String UNKNOWN_HINT = "Unknown hint";
+
     public static boolean isJoinHint(RelHint hint) {
         return JOIN_HINTS.contains(hint.hintName);
     }
@@ -362,20 +373,15 @@ public class SqlToRelCompiler implements IWritesLogs {
         // We use a series of planner stages later to perform the real optimizations.
         RelOptPlanner planner = new HepPlanner(new HepProgramBuilder().build());
         planner.setExecutor(FelderaRexExecutor.INSTANCE);
-        HintStrategyTable hints = HintStrategyTable.builder()
-                .hintStrategy(HINT_BROADCAST, HintStrategy.builder(HintPredicates.JOIN)
-                        .optionChecker(this::checkHintHasArgument)
-                        .build())
-                .hintStrategy(HINT_SHARD, HintStrategy.builder(HintPredicates.JOIN)
-                        .optionChecker(this::checkHintHasArgument)
-                        .build())
-                .hintStrategy(HINT_BALANCE, HintStrategy.builder(HintPredicates.JOIN)
-                        .optionChecker(this::checkHintHasArgument)
-                        .build())
-                // Alias is an internal hint used by the compiler, not exposed to users
-                // It is really an annotation attached to a rel node remembering the original AS alias
-                .hintStrategy(HINT_ALIAS, HintStrategy.builder(HintPredicates.JOIN).build())
-                .build();
+        HintStrategyTable.Builder hintsBuilder = HintStrategyTable.builder();
+        for (String hint : JOIN_HINTS)
+            hintsBuilder.hintStrategy(hint, HintStrategy.builder(HintPredicates.JOIN)
+                    .optionChecker(this::checkHintHasArgument)
+                    .build());
+        // Alias is an internal hint used by the compiler, not exposed to users
+        // It is really an annotation attached to a rel node remembering the original AS alias
+        hintsBuilder.hintStrategy(HINT_ALIAS, HintStrategy.builder(HintPredicates.JOIN).build());
+        HintStrategyTable hints = hintsBuilder.build();
         this.cluster = RelOptCluster.create(planner, new FelderaRexBuilder(this.typeFactory));
         this.cluster.setHintStrategies(hints);
         var metadataProvider = ChainedRelMetadataProvider.of(List.of(RelMdRowCount.SOURCE,
@@ -941,6 +947,25 @@ public class SqlToRelCompiler implements IWritesLogs {
                     throw new CompilationError(new SourcePositionRange(position), "Illegal expression",
                             "FILTER cannot be applied to " + function.getName());
                 }
+            }
+            return super.visit(call);
+        }
+    }
+
+    /** Warns about the hints that the HintStrategyTable does not register; Calcite ignores them */
+    private class WarnUnknownHints extends SqlBasicVisitor<Void> {
+        @Override
+        public Void visit(SqlCall call) {
+            if (call instanceof SqlHint hint
+                    && !KNOWN_HINTS.contains(hint.getName().toLowerCase(Locale.ROOT))) {
+                SqlNode name = hint.operand(0);
+                SqlParserPos position = SqlToRelCompiler.this.sourcePositionRemap.apply(name.getParserPosition());
+                String supported = JOIN_HINTS.stream().sorted()
+                        .map(Utilities::singleQuote)
+                        .collect(Collectors.joining(", "));
+                SqlToRelCompiler.this.errorReporter.reportWarning(new SourcePositionRange(position), UNKNOWN_HINT,
+                        "Hint " + Utilities.singleQuote(hint.getName()) + " is ignored; the supported hints are "
+                                + supported);
             }
             return super.visit(call);
         }
@@ -2236,6 +2261,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         validated.accept(new WarnFloatingPointEquality(
                 this.getValidator(), this.errorReporter, this.sourcePositionRemap));
         validated.accept(new RejectFilter());
+        validated.accept(new WarnUnknownHints());
         validated.accept(this.usedDeclarations.recordCalls());
         return DBSPCompiler.timed("Calcite.toRel", () -> converter.convertQuery(validated, false, true));
     }
