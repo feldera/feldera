@@ -18,9 +18,9 @@ import java.util.List;
 public class DecomposeExpensiveFiltersTests extends SqlIoTest {
     /** Counts the calls to a function in the whole circuit.
      * Matches by prefix. */
-    static class CountCalls extends InnerVisitor {
+    public static class CountCalls extends InnerVisitor {
         final String function;
-        int count = 0;
+        public int count = 0;
 
         public CountCalls(DBSPCompiler compiler, String function) {
             super(compiler);

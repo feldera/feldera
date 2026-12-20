@@ -389,8 +389,8 @@ public class SqlToRelCompiler implements IWritesLogs {
         this.cluster.setMetadataProvider(metadataProvider);
         this.converterConfig = SqlToRelConverter.config()
                 .withExpand(false)
-                // IN lists with up to 50 constants stay filter predicates instead of joins with VALUES
-                .withInSubQueryThreshold(50)
+                // IN lists stay predicates instead of joins with VALUES
+                .withInSubQueryThreshold(Integer.MAX_VALUE)
                 .withTrimUnusedFields(true)
                 .withRelBuilderConfigTransform(t -> t.withSimplify(false))
                 .withHintStrategyTable(hints)
