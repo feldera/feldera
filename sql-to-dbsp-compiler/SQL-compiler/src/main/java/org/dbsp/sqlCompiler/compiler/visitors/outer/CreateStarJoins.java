@@ -365,19 +365,22 @@ public class CreateStarJoins extends Passes {
         void processJoin(DBSPJoinBaseOperator operator) {
             StarJoinResult left = this.asStarJoinResult(operator, 0);
             StarJoinResult right = this.asStarJoinResult(operator, 1);
+            DBSPType keyType = operator.getKeyType();
             if (!left.keyType().sameType(right.keyType())) {
                 // Keep the collections whose inputs are indexed by the key of the join
-                if (!left.keyType().sameType(operator.getKeyType()))
+                if (!left.keyType().sameType(keyType))
                     left = StarJoinResult.ofInput(operator.left());
-                if (!right.keyType().sameType(operator.getKeyType()))
+                if (!right.keyType().sameType(keyType))
                     right = StarJoinResult.ofInput(operator.right());
             }
             // A filter moves after the star join only if the join key is a key of each input: the star join
-            // then computes at most one combination of rows for a key that the filter rejects
+            // then computes at most one combination of rows for a key that the filter rejects.  A collection
+            // with a filter becomes the input of the join, which is indexed by the key of the join, so the
+            // other collection must also be indexed by the key of the join
             if ((left.filter != null || right.filter != null) && !this.joinKeyIsKey(left, right)) {
-                if (left.filter != null)
+                if (left.filter != null || !left.keyType().sameType(keyType))
                     left = StarJoinResult.ofInput(operator.left());
-                if (right.filter != null)
+                if (right.filter != null || !right.keyType().sameType(keyType))
                     right = StarJoinResult.ofInput(operator.right());
             }
             JoinTree tree = JoinTree.create(this.compiler, operator, left, right);
