@@ -161,7 +161,7 @@ public class CircuitOptimizer extends Passes {
         this.add(new Conditional(compiler, new RemoveStarJoins(compiler), this.compiler.metadata::noStarJoins));
         this.add(new DeadCode(compiler, true));
         this.add(new PropagateEmptySources(compiler));
-        this.addWithMultisets(multisets -> new OptimizeDistinctVisitor(compiler, multisets));
+        this.add(new OptimizeDistinct(compiler));
         // This is useful even without incrementalization if we have recursion
         this.add(new OptimizeIncrementalVisitor(compiler));
         this.add(new DeadCode(compiler, true));
