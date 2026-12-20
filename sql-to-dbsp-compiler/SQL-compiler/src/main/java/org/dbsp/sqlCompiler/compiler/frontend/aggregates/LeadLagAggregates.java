@@ -2,7 +2,6 @@ package org.dbsp.sqlCompiler.compiler.frontend.aggregates;
 
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Window;
-import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexWindowExclusion;
 import org.apache.calcite.sql.SqlKind;
@@ -42,21 +41,29 @@ public class LeadLagAggregates extends WindowAggregates {
             throw new UnimplementedException("EXCLUDE in OVER", 457, node);
     }
 
+    /** The constant that a window argument refers to, or null if the argument is an input field.
+     * The window numbers its constants after the input fields. */
+    @Nullable
+    RexLiteral constantArgument(int argIndex) {
+        int constantIndex = argIndex - this.window.getInput().getRowType().getFieldCount();
+        if (constantIndex < 0)
+            return null;
+        return this.window.constants.get(constantIndex);
+    }
+
     int getLeadLagAmount(AggregateCall call) {
         List<Integer> operands = call.getArgList();
         if (operands.size() <= 1)
             // Default LAG amount is 1
             return 1;
 
-        int amountIndex = operands.get(1);
-        RexInputRef ri = new RexInputRef(
-                amountIndex, this.window.getRowType().getFieldList().get(amountIndex).getType());
-        DBSPExpression amount = this.eComp.compile(ri);
-        if (!amount.is(DBSPI32Literal.class)) {
-            throw new UnimplementedException("Currently LAG/LEAD amount must be a compile-time constant", 457, node);
+        RexLiteral constant = this.constantArgument(operands.get(1));
+        if (constant != null) {
+            DBSPExpression amount = this.eComp.compile(constant);
+            if (amount.is(DBSPI32Literal.class))
+                return Objects.requireNonNull(amount.to(DBSPI32Literal.class).value);
         }
-        Utilities.enforce(amount.is(DBSPI32Literal.class));
-        return Objects.requireNonNull(amount.to(DBSPI32Literal.class).value);
+        throw new UnimplementedException("Currently LAG/LEAD amount must be a compile-time constant", 457, node);
     }
 
     @Override
@@ -102,13 +109,20 @@ public class LeadLagAggregates extends WindowAggregates {
         List<DBSPExpression> lagColumnExpressions = new ArrayList<>();
         for (int i = 0; i < lagColumns.size(); i++) {
             int field = lagColumns.get(i);
-            DBSPExpression expression = var.unwrap(this.node, "LAG value should never be NULL")
-                    .deref()
-                    .field(field)
-                    // cast the results to whatever Calcite says they will be.
-                    .applyCloneIfNeeded()
-                    .cast(this.node, this.windowResultType.getFieldType(this.windowFieldIndex + i),
-                            DBSPCastExpression.CastType.SqlUnsafe);
+            RexLiteral constant = this.constantArgument(field);
+            DBSPExpression value;
+            if (constant != null) {
+                value = this.eComp.compile(constant);
+            } else {
+                value = var.unwrap(this.node, "LAG value should never be NULL")
+                        .deref()
+                        .field(field)
+                        .applyCloneIfNeeded();
+            }
+            // cast the results to whatever Calcite says they will be.
+            DBSPExpression expression = value.cast(
+                    this.node, this.windowResultType.getFieldType(this.windowFieldIndex + i),
+                    DBSPCastExpression.CastType.SqlUnsafe);
             lagColumnExpressions.add(expression);
         }
         DBSPTupleExpression lagTuple = new DBSPTupleExpression(
@@ -121,14 +135,12 @@ public class LeadLagAggregates extends WindowAggregates {
             Utilities.enforce(lagTuple.fields != null);
             DBSPType resultType = lagTuple.fields[i].getType();
             if (args.size() > 2) {
-                // The window numbers its constants after the input fields
-                int constantIndex = args.get(2) - this.window.getInput().getRowType().getFieldCount();
-                if (constantIndex < 0) {
+                RexLiteral defaultValue = this.constantArgument(args.get(2));
+                if (defaultValue == null) {
                     String agg = Utilities.singleQuote(call.getAggregation().getKind().toString());
                     throw new UnimplementedException(
                             agg + " with a default value that is not a constant", 7392, this.node);
                 }
-                RexLiteral defaultValue = this.window.constants.get(constantIndex);
                 defaultValues[i] = eComp.compile(defaultValue)
                         .cast(this.node, resultType, DBSPCastExpression.CastType.SqlUnsafe);
             } else {
