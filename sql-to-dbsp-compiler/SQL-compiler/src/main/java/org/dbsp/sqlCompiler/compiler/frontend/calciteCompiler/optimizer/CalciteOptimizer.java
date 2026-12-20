@@ -5,6 +5,7 @@ import org.apache.calcite.plan.hep.HepMatchOrder;
 import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgram;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
+import org.apache.calcite.rel.RelHomogeneousShuttle;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.Correlate;
@@ -15,6 +16,7 @@ import org.apache.calcite.rel.hint.RelHint;
 import org.apache.calcite.rel.rules.CoreRules;
 import org.apache.calcite.rel.rules.PruneEmptyRules;
 import org.apache.calcite.rel.rules.SingleValuesOptimizationRules;
+import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql2rel.CorrelateProjectExtractor;
 import org.apache.calcite.sql2rel.RelDecorrelator;
 import org.apache.calcite.tools.RelBuilder;
@@ -121,6 +123,32 @@ public class CalciteOptimizer implements IWritesLogs {
             planner.setLargePlanMode(true);
             planner.setRoot(rel);
             return planner.findBestExp();
+        }
+    }
+
+    /** Applies a RexShuttle to the expressions of every node */
+    public static class RexShuttleStep implements CalciteOptimizerStep {
+        final String name;
+        final RexShuttle shuttle;
+
+        public RexShuttleStep(String name, RexShuttle shuttle) {
+            this.name = name;
+            this.shuttle = shuttle;
+        }
+
+        @Override
+        public String getName() {
+            return this.name;
+        }
+
+        @Override
+        public RelNode optimize(RelNode rel, int level) {
+            return rel.accept(new RelHomogeneousShuttle() {
+                @Override
+                public RelNode visit(RelNode other) {
+                    return super.visit(other).accept(RexShuttleStep.this.shuttle);
+                }
+            });
         }
     }
 
@@ -572,6 +600,8 @@ public class CalciteOptimizer implements IWritesLogs {
                 CoreRules.PROJECT_JOIN_JOIN_REMOVE,
                 CoreRules.PROJECT_JOIN_REMOVE
         ));
+        this.addStep(new RexShuttleStep("SEARCH to ARRAY_CONTAINS",
+                new SearchToArrayContains(this.builder.getRexBuilder())));
         /*
         return Linq.list(
             CoreRules.AGGREGATE_PROJECT_PULL_UP_CONSTANTS,
