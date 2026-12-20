@@ -1594,4 +1594,37 @@ public class Regression3Tests extends SqlIoTest {
                  2 | 1 | 30 | 7 | 6    | 1
                  2 | 2 | 40 | 5 | 6    | 1""");
     }
+
+    @Test
+    public void issue8428() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, v BIGINT NOT NULL, x INT);
+                CREATE VIEW range_max AS
+                SELECT k, v, MAX(v) OVER (PARTITION BY k ORDER BY v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS w
+                FROM t WHERE v = 0;
+                CREATE VIEW lag1 AS
+                SELECT k, v, LAG(v) OVER (PARTITION BY k ORDER BY v) AS w FROM t WHERE v = 1;
+                CREATE VIEW lag2 AS
+                SELECT v, LAG(v, 2) OVER (ORDER BY v) AS w FROM t WHERE v = 2;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (1, 0, 10), (1, 0, 20), (2, 0, 30), (1, 1, 10), (1, 1, 20),
+                                     (2, 1, 30), (1, 2, 10), (1, 2, 20), (1, 2, 30), (2, 2, 40);""", Map.of(
+                "range_max", """
+                 k | v | w | weight
+                --------------------
+                 1 | 0 | 0 | 2
+                 2 | 0 | 0 | 1""",
+                "lag1", """
+                 k | v | w   | weight
+                ----------------------
+                 1 | 1 |NULL | 1
+                 1 | 1 | 1   | 1
+                 2 | 1 |NULL | 1""",
+                "lag2", """
+                 v | w   | weight
+                ------------------
+                 2 |NULL | 2
+                 2 | 2   | 2"""));
+    }
 }
