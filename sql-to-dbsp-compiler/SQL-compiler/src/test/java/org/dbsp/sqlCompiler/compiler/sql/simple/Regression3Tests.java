@@ -10,6 +10,7 @@ import org.dbsp.sqlCompiler.compiler.TestUtil;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
+import org.junit.Ignore;
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -1527,6 +1528,189 @@ public class Regression3Tests extends SqlIoTest {
                  k | weight
                 ------------
                  2 | 1"""));
+    }
+
+    @Test
+    public void issue8423() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t1 (id BIGINT NOT NULL PRIMARY KEY, k BIGINT, x INTEGER);
+                CREATE TABLE t2 (id BIGINT NOT NULL PRIMARY KEY, k BIGINT);
+                CREATE TABLE t (id BIGINT NOT NULL, x INTEGER);
+                CREATE VIEW v AS
+                SELECT a.id, b.x FROM t2 AS a LEFT JOIN t1 AS b ON a.k = b.k
+                WHERE (a.id BETWEEN -1 AND 2) AND ((b.x = b.x) IS DISTINCT FROM FALSE);
+                CREATE VIEW ok AS
+                SELECT a.id, b.x FROM t2 AS a LEFT JOIN t1 AS b ON a.k = b.k
+                WHERE (a.id <= 2) AND ((b.x = b.x) IS DISTINCT FROM FALSE);
+                CREATE VIEW w AS
+                SELECT id, x FROM t WHERE (id BETWEEN -1 AND 2) AND ((x = x) IS DISTINCT FROM FALSE);""");
+        String row = """
+                 id | x    | weight
+                --------------------
+                 2  |NULL  | 1""";
+        ccs.stepMultiView("""
+                INSERT INTO t2 VALUES (2, 1);
+                INSERT INTO t VALUES (2, NULL), (1, 5), (7, NULL);""", Map.of(
+                "v", row,
+                "ok", row,
+                "w", """
+                 id | x    | weight
+                --------------------
+                 1  | 5    | 1
+                 2  |NULL  | 1"""));
+    }
+
+    @Test
+    public void issue8427() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, s VARCHAR);
+                CREATE VIEW v_all AS
+                SELECT a0.k FROM t AS a0 INNER JOIN t AS a1 ON a0.k = a1.k;
+                CREATE VIEW v_p AS
+                SELECT a0.k FROM t AS a0 INNER JOIN t AS a1 ON a0.k = a1.k
+                  AND ((ARRAY[0][1] >= 2147483647) OR ((a0.s NOT LIKE '%') IS NOT DISTINCT FROM FALSE));
+                CREATE VIEW v_not_p AS
+                SELECT a0.k FROM t AS a0 INNER JOIN t AS a1 ON a0.k = a1.k
+                  AND (NOT ((ARRAY[0][1] >= 2147483647) OR ((a0.s NOT LIKE '%') IS NOT DISTINCT FROM FALSE)));
+                CREATE VIEW v_p_null AS
+                SELECT a0.k FROM t AS a0 INNER JOIN t AS a1 ON a0.k = a1.k
+                  AND (((ARRAY[0][1] >= 2147483647) OR ((a0.s NOT LIKE '%') IS NOT DISTINCT FROM FALSE)) IS NULL);
+                CREATE VIEW v_not_p_const AS
+                SELECT a0.k FROM t AS a0 INNER JOIN t AS a1 ON a0.k = a1.k
+                  AND (NOT ((0 >= 2147483647) OR ((a0.s NOT LIKE '%') IS NOT DISTINCT FROM FALSE)));
+                CREATE VIEW w_false AS
+                SELECT k FROM t WHERE NOT (FALSE OR ((s NOT LIKE '%') IS NOT DISTINCT FROM FALSE));
+                CREATE VIEW w_const AS
+                SELECT k FROM t WHERE NOT ((0 >= 2147483647) OR ((s NOT LIKE '%') IS NOT DISTINCT FROM FALSE));""");
+        String one = """
+                 k | weight
+                ------------
+                 1 | 1""";
+        String two = """
+                 k | weight
+                ------------
+                 2 | 1""";
+        ccs.stepMultiView("INSERT INTO t VALUES (1, NULL), (2, 'a');", Map.of(
+                "v_all", """
+                 k | weight
+                ------------
+                 1 | 1
+                 2 | 1""",
+                "v_p", two,
+                "v_not_p", one,
+                "v_p_null", """
+                 k | weight
+                ------------""",
+                "v_not_p_const", one,
+                "w_false", one,
+                "w_const", one));
+    }
+
+    @Test @Ignore("https://issues.apache.org/jira/browse/CALCITE-8047")
+    public void issue8421() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (b BOOLEAN, v BIGINT NOT NULL);
+                CREATE VIEW v AS
+                SELECT v FROM t
+                WHERE (CASE WHEN v < 0 THEN CASE WHEN b THEN v ELSE 0 END ELSE 0 END) < 0;
+                CREATE VIEW w AS
+                SELECT v, (CASE WHEN (CASE WHEN v < 0 THEN CASE WHEN b THEN v ELSE 0 END ELSE 0 END) < 0
+                           THEN 1 ELSE NULL END) IS NOT NULL AS r
+                FROM t;""");
+        ccs.stepMultiView("INSERT INTO t VALUES (NULL, -1), (TRUE, -2), (FALSE, -3), (TRUE, 4);", Map.of(
+                "v", """
+                 v  | weight
+                -------------
+                 -2 | 1""",
+                "w", """
+                 v  | r     | weight
+                ---------------------
+                 -3 | false | 1
+                 -2 | true  | 1
+                 -1 | false | 1
+                 4  | false | 1"""));
+    }
+
+    @Test
+    public void issue8422() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (v BIGINT NOT NULL);
+                CREATE TABLE t1 (k BIGINT);
+                CREATE VIEW v AS
+                SELECT v FROM t0 WHERE NOT ((v IN (SELECT k FROM t1)) <> TRUE);""");
+        ccs.step("""
+                INSERT INTO t0 VALUES (5), (1);
+                INSERT INTO t1 VALUES (NULL), (1);""", """
+                 v | weight
+                ------------
+                 1 | 1""");
+    }
+
+    @Test
+    public void issue8429() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, s VARCHAR);
+                CREATE TABLE u (k BIGINT, s VARCHAR);
+                CREATE VIEW v1 AS
+                SELECT DISTINCT s FROM (
+                  SELECT k, s FROM t WHERE (SELECT COUNT(*) FROM u) > 1
+                  INTERSECT
+                  SELECT k, s FROM u WHERE k IS NOT DISTINCT FROM 0) AS n;
+                CREATE VIEW v2 AS
+                SELECT DISTINCT s FROM (
+                  SELECT k, s FROM t WHERE EXISTS (SELECT 1 FROM u) AND k > 1
+                  INTERSECT
+                  SELECT k, s FROM u) AS n;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (0, 'a'), (1, 'b'), (NULL, 'c'), (2, 'x'), (3, 'y');
+                INSERT INTO u VALUES (0, 'a'), (1, 'b'), (2, 'x');""", Map.of(
+                "v1", """
+                 s | weight
+                ------------
+                 a| 1""",
+                "v2", """
+                 s | weight
+                ------------
+                 x| 1"""));
+    }
+
+    @Test @Ignore("https://issues.apache.org/jira/browse/CALCITE-8042")
+    public void issue8429a() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id BIGINT NOT NULL, k BIGINT, s VARCHAR);
+                CREATE VIEW v AS
+                SELECT s FROM (
+                  SELECT k, s FROM t WHERE ((2 / NULLIF(-1, 0)) NOT BETWEEN 1 AND k) IS NOT FALSE
+                  INTERSECT
+                  SELECT k, s FROM t WHERE SAFE_CAST(s AS BIGINT) NOT IN (id, 2)) AS n;""");
+        ccs.step("INSERT INTO t VALUES (1, 10, '5'), (2, 20, '2'), (3, 30, 'x'), (4, NULL, '7');", """
+                 s | weight
+                ------------
+                 5| 1
+                 7| 1""");
+    }
+
+    @Test
+    public void issue8430() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (k BIGINT);
+                CREATE TABLE t1 (v BIGINT);
+                CREATE VIEW v AS
+                SELECT COUNT(*) AS n FROM t0
+                WHERE (CASE WHEN (-1 BETWEEN 1 AND t0.k) THEN MOD(0, 3) END) < (SELECT COUNT(t1.v) FROM t1);""");
+        ccs.step("""
+                INSERT INTO t0 VALUES (1), (NULL), (5);
+                INSERT INTO t1 VALUES (1), (2);""", """
+                 n | weight
+                ------------
+                 0 | 1""");
     }
 
     @Test

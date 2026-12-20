@@ -1217,6 +1217,10 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             RexNode exists = this.quantifiedToArrayExists(call, quantified);
             return exists.accept(this);
         }
+        if (call.getKind() == SqlKind.SEARCH) {
+            RexNode expanded = RexUtil.expandSearch(this.rexBuilder, null, call);
+            return expanded.accept(this);
+        }
         CalciteObject node = CalciteObject.create(this.context, call);
         DBSPType type = this.typeCompiler.convertType(node.getPositionRange(), call.getType(), false);
         // If type is NULL we can skip the call altogether...
