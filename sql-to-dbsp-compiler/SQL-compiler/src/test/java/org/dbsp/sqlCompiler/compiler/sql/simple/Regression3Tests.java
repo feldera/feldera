@@ -1,12 +1,15 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.TestUtil;
+import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuit;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
@@ -1652,5 +1655,61 @@ public class Regression3Tests extends SqlIoTest {
                     2|CREATE TABLE u (k BIGINT);
                     3|CREATE VIEW v AS SELECT /*+ brodcast(u) */ t.k FROM t JOIN u ON t.k = u.k;
                                                   ^^^^^^^^""");
+    }
+
+    @Test
+    public void issue8424() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE a (k BIGINT, v BIGINT);
+                CREATE TABLE b (k BIGINT, v BIGINT);
+                CREATE VIEW v AS
+                SELECT k FROM (SELECT k, v FROM a EXCEPT SELECT k, v FROM b) AS x GROUP BY k;
+                CREATE VIEW ok AS
+                SELECT k FROM (SELECT k, v FROM a EXCEPT SELECT k, v FROM b) AS x;""");
+        String expected = """
+                 k | weight
+                ------------
+                 0 | 1
+                 2 | 1""";
+        ccs.stepMultiView("""
+                INSERT INTO a VALUES (0, 1), (1, 1), (2, 5);
+                INSERT INTO b VALUES (0, 2), (1, 1), (3, 7);""", Map.of("v", expected, "ok", expected));
+    }
+
+    /** The number of distinct operators in the circuit of {@code cc} */
+    static int distinctCount(CompilerCircuit cc) {
+        int[] distincts = new int[1];
+        cc.visit(new CircuitVisitor(cc.compiler) {
+            @Override
+            public void postorder(DBSPStreamDistinctOperator operator) {
+                distincts[0]++;
+            }
+
+            @Override
+            public void postorder(DBSPDistinctOperator operator) {
+                distincts[0]++;
+            }
+        });
+        return distincts[0];
+    }
+
+    @Test
+    public void issue8424a() {
+        var cc = this.getCC("""
+                CREATE TABLE a (k BIGINT, v BIGINT);
+                CREATE VIEW v AS SELECT k FROM (SELECT DISTINCT k, v FROM a) AS x GROUP BY k;""");
+        Assert.assertEquals(1, distinctCount(cc));
+    }
+
+    @Test
+    public void issue8424b() {
+        // The integral of a LAG over a table is positive, so the inner distinct is removed
+        var cc = this.getCC("""
+                CREATE TABLE t (k BIGINT, v BIGINT);
+                CREATE VIEW v AS SELECT k FROM (
+                    SELECT DISTINCT k, l FROM (SELECT k, LAG(v) OVER (PARTITION BY k ORDER BY v) AS l FROM t) AS x) AS y
+                GROUP BY k;""");
+        Assert.assertEquals(1, distinctCount(cc));
     }
 }
