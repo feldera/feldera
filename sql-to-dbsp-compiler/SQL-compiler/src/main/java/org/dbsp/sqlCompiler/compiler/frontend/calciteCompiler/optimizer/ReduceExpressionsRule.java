@@ -23,8 +23,6 @@ import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.RelRule;
 import org.apache.calcite.rel.RelCollation;
-import org.apache.calcite.rel.RelCollations;
-import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Calc;
 import org.apache.calcite.rel.core.Filter;
@@ -44,6 +42,7 @@ import org.apache.calcite.rex.RexCorrelVariable;
 import org.apache.calcite.rex.RexDynamicParam;
 import org.apache.calcite.rex.RexExecutor;
 import org.apache.calcite.rex.RexFieldAccess;
+import org.apache.calcite.rex.RexFieldCollation;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLambda;
 import org.apache.calcite.rex.RexLambdaRef;
@@ -84,7 +83,6 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 /**
  * Clone of Calcite {@link org.apache.calcite.rel.rules.ReduceExpressionsRule}
@@ -461,20 +459,22 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
                 final ImmutableBitSet keys = keyBuilder.build();
                 reduced |= keys.cardinality() != group.keys.cardinality();
 
-                final List<RelFieldCollation> collationsList = group.orderKeys
-                        .getFieldCollations().stream()
-                        .filter(fc ->
-                                !predicates.constantMap.containsKey(
-                                        rexBuilder.makeInputRef(window.getInput(),
-                                                fc.getFieldIndex())))
-                        .collect(Collectors.toList());
-
-                boolean collationReduced =
-                        group.orderKeys.getFieldCollations().size() != collationsList.size();
-                reduced |= collationReduced;
-                RelCollation relCollation = collationReduced
-                        ? RelCollations.of(collationsList)
-                        : group.orderKeys;
+                // Keeps the ORDER BY keys even if they are constant; a RANGE frame needs them (CALCITE-8046)
+                // final List<RelFieldCollation> collationsList = group.orderKeys
+                //         .getFieldCollations().stream()
+                //         .filter(fc ->
+                //                 !predicates.constantMap.containsKey(
+                //                         rexBuilder.makeInputRef(window.getInput(),
+                //                                 fc.getFieldIndex())))
+                //         .collect(Collectors.toList());
+                //
+                // boolean collationReduced =
+                //         group.orderKeys.getFieldCollations().size() != collationsList.size();
+                // reduced |= collationReduced;
+                // RelCollation relCollation = collationReduced
+                //         ? RelCollations.of(collationsList)
+                //         : group.orderKeys;
+                RelCollation relCollation = group.orderKeys;
                 groups.add(
                         new Window.Group(keys, group.isRows, group.lowerBound,
                                 group.upperBound, group.exclude, relCollation, aggCalls));
@@ -779,6 +779,13 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
             }
             node = super.visitCall(call);
             return node;
+        }
+
+        // Keeps the window ORDER BY keys: LogicalWindow drops a constant ORDER BY key,
+        // and a RANGE frame needs the key
+        @Override protected List<RexFieldCollation> visitFieldCollations(
+                List<RexFieldCollation> collations, boolean @Nullable [] update) {
+            return collations;
         }
 
         private @Nullable RexNode visit(final RexNode call) {
