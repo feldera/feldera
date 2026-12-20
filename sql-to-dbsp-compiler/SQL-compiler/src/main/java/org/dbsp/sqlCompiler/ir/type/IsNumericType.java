@@ -36,7 +36,8 @@ public interface IsNumericType extends IHasZero, IsBoundedType {
     /** Expressed in decimal digits */
     int getPrecision();
     /** Optimize the expression if it has a constant value.
-        Returns a new expression or the original one unmodified. */
+        Returns a new expression or the original one unmodified.
+        @throws ArithmeticException if the value is out of range, or for a division by zero. */
     default DBSPExpression fold(DBSPBinaryExpression expression) {
         return expression;
     }

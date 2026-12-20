@@ -542,6 +542,16 @@ public class Simplify extends ExpressionTranslator {
         return currentResult;
     }
 
+    /** Name of the warning; silenced by {@code SET FELDERA_IGNORE_WARNING_ARITHMETIC_OVERFLOW = ON} */
+    public static final String ARITHMETIC_OVERFLOW = "Arithmetic overflow";
+
+    /** Warns that the value of the constant {@code expression} is out of range,
+     * so that evaluating it fails at runtime */
+    private void warnOverflow(DBSPExpression expression) {
+        this.compiler.reportWarning(expression.getSourcePosition(), ARITHMETIC_OVERFLOW,
+                "The value of this constant expression is out of range; evaluating it fails at runtime");
+    }
+
     @SuppressWarnings("ReplaceNullCheck")
     @Override
     public void postorder(DBSPUnaryExpression expression) {
@@ -559,6 +569,7 @@ public class Simplify extends ExpressionTranslator {
                         result = lit.to(IsNumericLiteral.class).negate().to(DBSPExpression.class);
                     } catch (ArithmeticException ex) {
                         // leave unchanged
+                        this.warnOverflow(expression);
                     }
                 }
             } else {
@@ -885,7 +896,13 @@ public class Simplify extends ExpressionTranslator {
                 }
             }
         } catch (ArithmeticException unused) {
-            // ignore, defer to runtime
+            // leave unchanged; a division by a constant zero has its own warning
+            boolean byZero = (opcode == DBSPOpcode.DIV || opcode == DBSPOpcode.DIV_INTERVAL || opcode == DBSPOpcode.MOD)
+                    && right.is(DBSPLiteral.class)
+                    && rightType.is(IsNumericType.class)
+                    && rightType.to(IsNumericType.class).isZero(right.to(DBSPLiteral.class));
+            if (!byZero)
+                this.warnOverflow(expression);
         }
         this.map(expression, castResult(expression.getNode(), result, expression.getType()));
     }

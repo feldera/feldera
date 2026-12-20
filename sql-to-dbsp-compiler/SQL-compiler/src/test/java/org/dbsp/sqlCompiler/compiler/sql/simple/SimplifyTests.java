@@ -1,6 +1,9 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
+import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.TestUtil;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 /** Tests for constant folds performed by the Simplify visitor. */
@@ -34,5 +37,27 @@ public class SimplifyTests extends SqlIoTest {
                  p
                 -----
                  NaN""");
+    }
+
+    @Test
+    public void overflowWarning() {
+        // A constant expression whose value is out of range is not folded, and fails at runtime;
+        // a division by zero has only the division warning
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE VIEW v1 AS SELECT CAST(INTERVAL 2147483647 years AS VARCHAR) AS i;
+                CREATE VIEW v2 AS SELECT CAST(-(INTERVAL -2147483648 months) AS VARCHAR) AS i;
+                CREATE VIEW v3 AS SELECT CAST(9223372036854775807 AS BIGINT) * CAST(2 AS BIGINT) AS i;
+                CREATE VIEW v4 AS SELECT 1 / 0 AS i;""");
+        TestUtil.assertMessagesContain(compiler, """
+                warning: Arithmetic overflow: The value of this constant expression is out of range; evaluating it fails at runtime
+                    1|CREATE VIEW v1 AS SELECT CAST(INTERVAL 2147483647 years AS VARCHAR) AS i;
+                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^""");
+        TestUtil.assertMessagesContain(compiler.messages, """
+                warning: Arithmetic overflow: The value of this constant expression is out of range; evaluating it fails at runtime
+                    3|CREATE VIEW v3 AS SELECT CAST(9223372036854775807 AS BIGINT) * CAST(2 AS BIGINT) AS i;
+                                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^""");
+        String messages = compiler.messages.toString();
+        Assert.assertEquals(3, messages.split("warning: Arithmetic overflow", -1).length - 1);
     }
 }
