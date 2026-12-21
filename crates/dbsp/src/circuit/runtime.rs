@@ -6,6 +6,8 @@ use super::dbsp_handle::{Layout, Mode};
 use crate::SchedulerError;
 use crate::circuit::checkpointer::Checkpointer;
 use crate::circuit::dbsp_handle::StepSize;
+use crate::circuit::fd_growth::{FdGrowth, max_fds, open_fds};
+use crate::circuit::metrics::FILES_OPEN;
 use crate::error::Error as DbspError;
 use crate::operator::communication::{Exchange, ExchangeActivity, ExchangeTls};
 use crate::storage::backend::StorageBackend;
@@ -1257,7 +1259,30 @@ impl Runtime {
 
             let mut pressure_span = None;
             let mut bloom_hold = None;
+            let mut fd_growth = FdGrowth::new(Instant::now());
+            let mut next_fd_check = Instant::now();
             while !Runtime::kill_in_progress() {
+                // Counting the open fds reads a directory with an entry for
+                // each one, so do it less often than the rest.
+                let now = Instant::now();
+                if now >= next_fd_check {
+                    next_fd_check = now + Duration::from_secs(10);
+                    if let Some(open) = open_fds()
+                        && let Some(line) = fd_growth.observe(
+                            now,
+                            open,
+                            FILES_OPEN.load(Ordering::Relaxed),
+                            max_fds(),
+                        )
+                    {
+                        if line.is_warning() {
+                            warn!("{line}");
+                        } else {
+                            info!("{line}");
+                        }
+                    }
+                }
+
                 runtime.inner().update_max_rss(available_memory_bytes());
                 let process_rss = process_rss_bytes().unwrap_or_default();
                 runtime
