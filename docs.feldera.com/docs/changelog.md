@@ -10,6 +10,8 @@ Source edition can be found on github.
 
 ## Unreleased
 
+## v0.399.0
+
 - Delta Lake input connector: the connector can now read a table from a
   [Delta Sharing](/connectors/sources/delta#delta-sharing) server that offers
   the directory-based access mode.  Set `uri` to
