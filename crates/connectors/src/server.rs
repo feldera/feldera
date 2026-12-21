@@ -5023,10 +5023,22 @@ struct LoadProgramArgs {
 async fn load_program(
     state: WebData<ServerState>,
     args: Query<LoadProgramArgs>,
-    body: web::Bytes,
+    body: web::Payload,
 ) -> Result<HttpResponse, PipelineError> {
+    // A pipeline configuration can exceed actix's 256 KiB limit for a body.
+    const MAX_CONFIG_BYTES: usize = 64 << 20;
     let program_load = state.program_load.get().ok_or_else(|| {
         ControllerError::not_supported("this pipeline does not load programs at run time")
+    })?;
+    let Ok(body) = body.to_bytes_limited(MAX_CONFIG_BYTES).await else {
+        return Ok(HttpResponse::PayloadTooLarge().body(format!(
+            "a pipeline configuration may have at most {MAX_CONFIG_BYTES} bytes"
+        )));
+    };
+    let body = body.map_err(|e| {
+        ControllerError::pipeline_config_parse_error(&format!(
+            "cannot read the pipeline configuration: {e}"
+        ))
     })?;
     let config: PipelineConfig = serde_json::from_slice(&body).map_err(|e| {
         ControllerError::pipeline_config_parse_error(&format!(
