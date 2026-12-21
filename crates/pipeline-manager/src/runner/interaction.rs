@@ -1403,7 +1403,8 @@ mod tests {
             Ok(res)
         }
 
-        let srv = actix_test::start(|| App::new().route("/query", web::get().to(handler)));
+        let srv =
+            feldera_test_http_server::start(|| App::new().route("/query", web::get().to(handler)));
 
         let (with_offer, _framed) = awc::Client::new()
             .ws(srv.url("/query"))

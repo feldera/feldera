@@ -845,7 +845,7 @@ mod test {
         crate::ensure_default_crypto_provider(); // awc's connector wants one installed.
         let fixture = logs_fixture(&["one"]).await;
         let pipelines = fixture.pipelines.clone();
-        let server = ::actix_test::start(move || {
+        let server = feldera_test_http_server::start(move || {
             App::new()
                 .app_data(web::Data::new(pipelines.clone()))
                 .service(get_logs)

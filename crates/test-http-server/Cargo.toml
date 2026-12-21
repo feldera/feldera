@@ -1,0 +1,17 @@
+[package]
+name = "feldera-test-http-server"
+description = "An HTTP server for tests that serves an actix-web App on a free local port"
+authors.workspace = true
+version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+actix-web = { workspace = true }
+awc = { workspace = true }

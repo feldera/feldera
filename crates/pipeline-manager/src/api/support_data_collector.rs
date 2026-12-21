@@ -2131,7 +2131,7 @@ mod tests {
         use futures_util::stream;
 
         crate::ensure_default_crypto_provider();
-        let server = actix_test::start(|| {
+        let server = feldera_test_http_server::start(|| {
             App::new().route(
                 "/slow",
                 web::get().to(|| async {
