@@ -15521,7 +15521,7 @@
       },
       "ProcessConfig": {
         "type": "object",
-        "description": "Settings for a connector that runs in a process of its own, apart from the pipeline: the\n`process` field of its configuration.  The process reads or writes the connector's data and\nresolves the connector's secret references, so the pipeline never holds the connector's\nsecrets.  Every field is optional, so `{}` is a valid value.\n\nNot every pipeline supports this setting.  A pipeline that does not support it refuses the\nconnector with an error.",
+        "description": "Settings for a connector that runs in a process of its own, apart from the pipeline: the\n`process` field of its configuration.  The process reads or writes the connector's data and\nresolves the connector's secret references, so the pipeline never holds the connector's\nsecrets.  Every field is optional, so `{}` is a valid value.\n\nOpen-source Feldera pipelines do not support this setting: they refuse the connector with\nan error.  Versions of Feldera that predate this setting ignore it: they run the connector\nin the pipeline, which then resolves the connector's secret references.",
         "properties": {
           "address": {
             "type": "string",
