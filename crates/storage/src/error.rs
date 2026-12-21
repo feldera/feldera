@@ -161,11 +161,70 @@ impl StorageError {
         }
     }
 
+    /// The text of this error for a log line at the `info` level and above.
+    ///
+    /// | Variant | Text |
+    /// |---|---|
+    /// | Object store | The kind only: the message of the store can quote an object path, which can hold partition values |
+    /// | URL | Withheld: a URL can hold credentials |
+    /// | JSON | Withheld: the decoder can quote stored state |
+    /// | Others | The full text: a storage file, a PID, a checkpoint ID, configuration |
+    ///
+    /// The match lists all variants, so a new variant needs a decision here.
+    pub fn log_message(&self) -> String {
+        match self {
+            StorageError::ObjectStore { kind, .. } => {
+                format!(
+                    "Error accessing object store: {kind} (the message is in the log at the debug level)"
+                )
+            }
+            StorageError::InvalidURL(_) => {
+                "Unable to parse URL (the URL is in the log at the debug level)".to_string()
+            }
+            StorageError::JsonError(_) => {
+                "Error deserializing JSON (the error text is in the log at the debug level)"
+                    .to_string()
+            }
+            StorageError::StdIo { .. }
+            | StorageError::StorageLocked(..)
+            | StorageError::CheckpointNotFound(_)
+            | StorageError::NoPersistentId(_)
+            | StorageError::StorageDisabled
+            | StorageError::BloomFilter
+            | StorageError::RoaringBitmapFilter
+            | StorageError::InvalidPath(_)
+            | StorageError::BackendNotSupported(_)
+            | StorageError::InvalidBackendConfig { .. } => self.to_string(),
+        }
+    }
+
     pub fn ignore_notfound<T>(result: Result<T, Self>) -> Result<(), Self> {
         match result {
             Ok(_) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod log_message_test {
+    use super::StorageError;
+    use std::io::ErrorKind;
+
+    /// The log text of an object store error keeps the kind and leaves out
+    /// the message, which can quote an object path.
+    #[test]
+    fn the_log_text_has_no_object_path() {
+        let error = StorageError::ObjectStore {
+            kind: ErrorKind::PermissionDenied,
+            message: "denied: s3://bucket/customer=42/checkpoint".to_string(),
+        };
+        assert!(error.to_string().contains("customer=42"));
+        let log = error.log_message();
+        assert!(!log.contains("customer=42"), "{log}");
+        assert!(log.contains("permission denied"), "{log}");
+        let error = StorageError::JsonError("expected `,` at 'value-2136'".to_string());
+        assert!(!error.log_message().contains("value-2136"));
     }
 }

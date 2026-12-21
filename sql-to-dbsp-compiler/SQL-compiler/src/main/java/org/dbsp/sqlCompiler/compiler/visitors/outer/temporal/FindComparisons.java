@@ -2,10 +2,9 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.temporal;
 
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneExpression;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneTransferFunctions;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.NonMonotoneType;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineTransferFunctions;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.NoWaterline;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBinaryExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
@@ -17,25 +16,36 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Break a Boolean expression into a series of conjunctions, some of which
- * may be implemented as temporal filters.
+ * may be implemented as temporal filters.  A temporal filter compares an expression
+ * over the data row with an expression over a clock: a value that never decreases.
  */
 class FindComparisons {
+    /** Parameter of the predicate that holds the data row */
     final DBSPParameter parameter;
     /**
      * List of Boolean expressions; a NonTemporalComparison may appear in the last position only
      */
     final List<BooleanExpression> comparisons;
-    final MonotoneTransferFunctions mono;
-    final ContainsNow containsNow;
+    final WaterlineTransferFunctions mono;
+    /** True for an expression that reads the clock */
+    final Predicate<DBSPExpression> readsClock;
     final Set<DBSPOpcode> compOpcodes;
 
-    FindComparisons(DBSPClosureExpression closure, MonotoneTransferFunctions mono) {
+    /** Decomposes a predicate.
+     * @param parameter  Parameter of the predicate that holds the data row.
+     * @param predicate  Predicate to decompose; a tree.
+     * @param readsClock True for an expression that reads the clock.
+     * @param mono       The waterline analysis of the subexpressions of {@code predicate}. */
+    FindComparisons(DBSPParameter parameter, DBSPExpression predicate,
+                    Predicate<DBSPExpression> readsClock, WaterlineTransferFunctions mono) {
+        this.parameter = parameter;
         this.mono = mono;
         this.comparisons = new ArrayList<>();
-        this.containsNow = new ContainsNow(mono.compiler, true);
+        this.readsClock = readsClock;
         this.compOpcodes = new HashSet<>() {{
             add(DBSPOpcode.LT);
             add(DBSPOpcode.LTE);
@@ -44,13 +54,8 @@ class FindComparisons {
             // EQ is desugared by DesugarNowEquality
         }};
 
-        DBSPClosureExpression clo = closure.to(DBSPClosureExpression.class);
-        Utilities.enforce(clo.parameters.length == 1);
-        this.parameter = clo.parameters[0];
-
         // If the filter is wrap_bool(expression), analyze expression
-        DBSPExpression expression = clo.body.stripWrapBool();
-        this.analyzeConjunction(expression);
+        this.analyzeConjunction(predicate.stripWrapBool());
     }
 
     /** Analyze a filter expression from a filter operator.
@@ -61,18 +66,18 @@ class FindComparisons {
             DBSPCompiler compiler, DBSPFilterOperator operator, DBSPClosureExpression function) {
         Utilities.enforce(function.parameters.length == 1);
         DBSPParameter param = function.parameters[0];
-        IMaybeMonotoneType nonMonotone = NonMonotoneType.nonMonotone(param.getType().deref());
-        MonotoneTransferFunctions mono = new MonotoneTransferFunctions(
-                compiler, operator, MonotoneTransferFunctions.ArgumentKind.ZSet, nonMonotone);
+        IMaybeHasWaterline noWaterline = NoWaterline.noWaterline(param.getType().deref());
+        WaterlineTransferFunctions mono = new WaterlineTransferFunctions(
+                compiler, operator, WaterlineTransferFunctions.ArgumentKind.ZSet, noWaterline);
         mono.apply(function);
 
-        FindComparisons analyzer = new FindComparisons(function, mono);
+        FindComparisons analyzer = new FindComparisons(
+                param, function.body, e -> ContainsNow.find(compiler, e), mono);
         return analyzer.comparisons;
     }
 
     BooleanExpression nonTemporal(DBSPExpression expression) {
-        this.containsNow.apply(expression);
-        if (this.containsNow.found)
+        if (this.readsClock.test(expression))
             return new NonTemporalFilter(expression);
         return new NoNow(expression);
     }
@@ -119,8 +124,7 @@ class FindComparisons {
      * If it returns 'true', the expression is added to this.comparisons.
      */
     boolean findComparison(DBSPBinaryExpression binary) {
-        this.containsNow.apply(binary);
-        if (!this.containsNow.found) {
+        if (!this.readsClock.test(binary)) {
             NoNow expression = new NoNow(binary);
             this.comparisons.add(expression);
             return true;
@@ -128,10 +132,8 @@ class FindComparisons {
 
         if (!this.compOpcodes.contains(binary.opcode))
             return false;
-        this.containsNow.apply(binary.left);
-        boolean leftHasNow = this.containsNow.found;
-        this.containsNow.apply(binary.right);
-        boolean rightHasNow = this.containsNow.found;
+        boolean leftHasNow = this.readsClock.test(binary.left);
+        boolean rightHasNow = this.readsClock.test(binary.right);
         if (leftHasNow == rightHasNow) {
             // Both true or both false
             return false;
@@ -140,9 +142,8 @@ class FindComparisons {
         DBSPExpression withNow = leftHasNow ? binary.left : binary.right;
         DBSPExpression withoutNow = leftHasNow ? binary.right : binary.left;
 
-        // The expression containing now() must be monotone
-        MonotoneExpression me = this.mono.maybeGet(withNow);
-        if (me == null || !me.mayBeMonotone())
+        // A window bound must never decrease, so it must be equal to its own waterline
+        if (!IsOwnWaterline.check(this.mono, withNow))
             return false;
 
         DBSPOpcode opcode = leftHasNow ? RewriteNow.swappedOpcode(binary.opcode) : binary.opcode;

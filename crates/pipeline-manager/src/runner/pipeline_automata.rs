@@ -28,7 +28,8 @@ use crate::runner::pipeline_logs::{
 use chrono::{DateTime, Utc};
 use feldera_types::config::LegacySpelling;
 use feldera_types::config::{DynamicConfig, DynamicResources, PipelineConfig};
-use feldera_types::error::ErrorResponse;
+use feldera_types::error::DetailedError;
+use feldera_types::error::{ErrorResponse, debug_detail};
 use feldera_types::runtime_status::{
     ExtendedRuntimeStatus, RuntimeDesiredStatus, RuntimeStatus, RuntimeStatusDetails,
     StorageStatusDetails,
@@ -40,8 +41,8 @@ use std::sync::Arc;
 use thiserror::Error as ThisError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Duration;
 use tokio::time::Instant;
-use tokio::{sync::Mutex, time::Duration};
 use tokio::{sync::Notify, time::timeout};
 use tracing::{Level, debug, error, info, warn};
 use uuid::Uuid;
@@ -211,7 +212,7 @@ where
     pipeline_handle: T,
 
     /// Database connection.
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
 
     /// Notifier which notifies when the table row in the pipeline table corresponding to this
     /// pipeline was added, updated or deleted.
@@ -319,7 +320,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
         pipeline_id: PipelineId,
         pipeline_name: Option<String>,
         tenant_id: TenantId,
-        db: Arc<Mutex<StoragePostgres>>,
+        db: Arc<StoragePostgres>,
         notifier: Arc<Notify>,
         client: reqwest::Client,
         pipeline_handle: T,
@@ -428,10 +429,11 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                             error!(
                                 pipeline_id = %pipeline_id,
                                 pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                                "Automaton encountered a database error after {:.1}s, retrying in {} seconds (retry no. {})... Error was: {e}",
+                                "Automaton encountered a database error after {:.1}s, retrying in {} seconds (retry no. {})... Error was: {}",
                                 cycle_start.elapsed().as_secs_f64(),
                                 backoff_timeout.as_secs(),
-                                self.database_error_counter
+                                self.database_error_counter,
+                                e.log_message()
                             );
                             poll_timeout = backoff_timeout;
                         }
@@ -463,8 +465,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
         let cycle_start = Instant::now();
         let pipeline_monitoring_or_complete = &self
             .db
-            .lock()
-            .await
             .get_pipeline_by_id_for_runner(
                 self.tenant_id,
                 self.pipeline_id,
@@ -582,8 +582,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                 } => {
                     match self
                         .db
-                        .lock()
-                        .await
                         .transit_deployment_resources_status_to_provisioning(
                             self.tenant_id,
                             pipeline.id,
@@ -653,8 +651,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                     deployment_resources_status_details,
                 } => {
                     self.db
-                        .lock()
-                        .await
                         .remain_deployment_resources_status_provisioning(
                             self.tenant_id,
                             pipeline.id,
@@ -674,8 +670,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                     extended_runtime_status,
                 } => {
                     self.db
-                        .lock()
-                        .await
                         .transit_deployment_resources_status_to_provisioned(
                             self.tenant_id,
                             pipeline.id,
@@ -701,8 +695,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                     storage_status_details,
                 } => {
                     self.db
-                        .lock()
-                        .await
                         .remain_deployment_resources_status_provisioned(
                             self.tenant_id,
                             pipeline.id,
@@ -732,8 +724,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                 } => {
                     if let Err(e) = self
                         .db
-                        .lock()
-                        .await
                         .transit_deployment_resources_status_to_stopping(
                             self.tenant_id,
                             pipeline.id,
@@ -761,8 +751,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                     deployment_resources_status_details,
                 } => {
                     self.db
-                        .lock()
-                        .await
                         .remain_deployment_resources_status_stopping(
                             self.tenant_id,
                             pipeline.id,
@@ -774,8 +762,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                 }
                 Action::TransitionToStopped => {
                     self.db
-                        .lock()
-                        .await
                         .transit_deployment_resources_status_to_stopped(
                             self.tenant_id,
                             pipeline.id,
@@ -786,8 +772,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                 }
                 Action::RemainStoppedUpdateError { error } => {
                     self.db
-                        .lock()
-                        .await
                         .remain_deployment_resources_status_stopped(
                             self.tenant_id,
                             pipeline.id,
@@ -799,8 +783,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                 }
                 Action::StorageTransitionToCleared => {
                     self.db
-                        .lock()
-                        .await
                         .transit_storage_status_to_cleared(self.tenant_id, pipeline.id)
                         .await?;
                     (
@@ -1342,8 +1324,6 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                         // version to the current platform and recompile.
                         match self
                             .db
-                            .lock()
-                            .await
                             .transit_program_status_to_pending(
                                 self.tenant_id,
                                 self.pipeline_id,
@@ -1369,8 +1349,9 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                                 warn!(message)
                             }
                             Err(e) => error!(
-                                "Failed to set program status to Pending for pipeline {}: {e}",
-                                self.pipeline_id
+                                "Failed to set program status to Pending for pipeline {}: {}",
+                                self.pipeline_id,
+                                e.log_message()
                             ),
                         }
 
@@ -1820,11 +1801,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                                     storage_status_details: None,
                                 }),
                                 _ => {
-                                    warn!(
-                                        pipeline_id = %pipeline_id,
-                                        pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                                        "Pipeline status is unavailable because the endpoint responded with 503 Service Unavailable: {error_response:?}"
-                                    );
+                                    log_unavailable_status(pipeline_id, self.pipeline_name.as_deref(), &error_response);
                                     Ok(ExtendedRuntimeStatus {
                                         runtime_status: RuntimeStatus::Unavailable,
                                         runtime_status_details: RuntimeStatusDetails::new_only_reason(&format!("Pipeline status response (503 Service Unavailable) is an error:\n{error_response:?}")).serialize_guaranteed(),
@@ -1850,10 +1827,10 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                             error: format!("Error response cannot be deserialized due to: {e}. Response was:\n{body:#}"),
                         })
                     });
-                    error!(
-                        pipeline_id = %pipeline_id,
-                        pipeline = self.pipeline_name.as_deref().unwrap_or("N/A"),
-                        "Pipeline has fatal runtime error and will be stopped. Error: {error_response:?}"
+                    log_fatal_runtime_error(
+                        pipeline_id,
+                        self.pipeline_name.as_deref(),
+                        &error_response,
                     );
                     Err(error_response)
                 }
@@ -2121,6 +2098,88 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
     }
 }
 
+/// Logs a 503 answer of the pipeline to a status request. The message and the
+/// details can quote a value of the data, so only the `debug` level has them:
+/// the pipeline status has them in full.
+fn log_unavailable_status(
+    pipeline_id: PipelineId,
+    pipeline_name: Option<&str>,
+    error_response: &ErrorResponse,
+) {
+    warn!(
+        pipeline_id = %pipeline_id,
+        pipeline = pipeline_name.unwrap_or("N/A"),
+        "Pipeline status is unavailable because the endpoint responded with 503 Service Unavailable. Error code: {} (message withheld, see the debug level)",
+        error_response.error_code
+    );
+    debug!(
+        pipeline_id = %pipeline_id,
+        "503 Service Unavailable from the pipeline: {}",
+        debug_detail(&format!("{error_response:?}"))
+    );
+}
+
+/// Logs the fatal error of the pipeline. Its message can quote a value of the
+/// data, so only the `debug` level has it: the pipeline status has it in full.
+fn log_fatal_runtime_error(
+    pipeline_id: PipelineId,
+    pipeline_name: Option<&str>,
+    error_response: &ErrorResponse,
+) {
+    error!(
+        pipeline_id = %pipeline_id,
+        pipeline = pipeline_name.unwrap_or("N/A"),
+        "Pipeline has fatal runtime error and will be stopped. Error code: {}. \
+         The pipeline status has the message",
+        error_response.error_code
+    );
+    debug!(
+        pipeline_id = %pipeline_id,
+        "Fatal runtime error of the pipeline: {}",
+        debug_detail(&error_response.message)
+    );
+}
+
+/// The log of an error answer of the pipeline has its error code at the
+/// `info` level and above, and the start of its text at `debug`.
+#[cfg(test)]
+mod log_test {
+    use super::{log_fatal_runtime_error, log_unavailable_status};
+    use crate::db::types::pipeline::PipelineId;
+    use crate::test_log_capture::Capture;
+    use feldera_types::error::ErrorResponse;
+    use uuid::Uuid;
+
+    fn error_response() -> ErrorResponse {
+        ErrorResponse {
+            message: "cannot cast 'record-2136' to INTEGER".to_string(),
+            error_code: "RuntimeError".into(),
+            details: serde_json::json!({ "row": "detail-2136" }),
+        }
+    }
+
+    #[test]
+    fn an_unavailable_status_is_logged_by_its_code() {
+        let log = Capture::start();
+        log_unavailable_status(PipelineId(Uuid::nil()), Some("p1"), &error_response());
+        let other = log.info_and_above();
+        assert!(other.contains("Error code: RuntimeError"), "{other}");
+        assert!(other.contains("message withheld"), "{other}");
+        assert!(!other.contains("2136"), "{other}");
+        assert!(log.debug().contains("record-2136"), "{}", log.debug());
+    }
+
+    #[test]
+    fn a_fatal_runtime_error_is_logged_by_its_code() {
+        let log = Capture::start();
+        log_fatal_runtime_error(PipelineId(Uuid::nil()), Some("p1"), &error_response());
+        let other = log.info_and_above();
+        assert!(other.contains("Error code: RuntimeError"), "{other}");
+        assert!(!other.contains("2136"), "{other}");
+        assert!(log.debug().contains("record-2136"), "{}", log.debug());
+    }
+}
+
 #[cfg(test)]
 mod test {
     use crate::auth::TenantRecord;
@@ -2153,8 +2212,8 @@ mod test {
     use std::str::FromStr;
     use std::sync::Arc;
     use std::time::Duration;
+    use tokio::sync::Notify;
     use tokio::sync::mpsc::{Receiver, Sender, channel};
-    use tokio::sync::{Mutex, Notify};
     use uuid::Uuid;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate, http};
@@ -2366,7 +2425,7 @@ mod test {
     }
 
     struct AutomatonTest {
-        db: Arc<Mutex<StoragePostgres>>,
+        db: Arc<StoragePostgres>,
         automaton: PipelineAutomaton<MockRunner>,
         _follow_request_sender: Sender<FollowRequest>,
         received: Arc<std::sync::Mutex<Vec<(&'static str, serde_json::Value)>>>,
@@ -2378,14 +2437,10 @@ mod test {
             let automaton = &self.automaton;
             let pipeline = self
                 .db
-                .lock()
-                .await
                 .get_pipeline_by_id(automaton.tenant_id, automaton.pipeline_id)
                 .await
                 .unwrap();
             self.db
-                .lock()
-                .await
                 .set_deployment_resources_desired_status_provisioned(
                     automaton.tenant_id,
                     &pipeline.name,
@@ -2401,14 +2456,10 @@ mod test {
             let automaton = &self.automaton;
             let pipeline = self
                 .db
-                .lock()
-                .await
                 .get_pipeline_by_id(automaton.tenant_id, automaton.pipeline_id)
                 .await
                 .unwrap();
             self.db
-                .lock()
-                .await
                 .set_deployment_resources_desired_status_stopped(
                     automaton.tenant_id,
                     &pipeline.name,
@@ -2420,8 +2471,6 @@ mod test {
         async fn resources_status(&self) -> ResourcesStatus {
             let automaton = &self.automaton;
             self.db
-                .lock()
-                .await
                 .get_pipeline_by_id(automaton.tenant_id, automaton.pipeline_id)
                 .await
                 .unwrap()
@@ -2431,8 +2480,6 @@ mod test {
         async fn runtime_status(&self) -> Option<RuntimeStatus> {
             let automaton = &self.automaton;
             self.db
-                .lock()
-                .await
                 .get_pipeline_by_id(automaton.tenant_id, automaton.pipeline_id)
                 .await
                 .unwrap()
@@ -2442,8 +2489,6 @@ mod test {
         async fn program_status(&self) -> ProgramStatus {
             let automaton = &self.automaton;
             self.db
-                .lock()
-                .await
                 .get_pipeline_by_id(automaton.tenant_id, automaton.pipeline_id)
                 .await
                 .unwrap()
@@ -2453,8 +2498,6 @@ mod test {
         async fn deployment_error(&self) -> Option<ErrorResponse> {
             let automaton = &self.automaton;
             self.db
-                .lock()
-                .await
                 .get_pipeline_by_id(automaton.tenant_id, automaton.pipeline_id)
                 .await
                 .unwrap()
@@ -2481,8 +2524,6 @@ mod test {
         async fn pipeline(&self) -> ExtendedPipelineDescr {
             let automaton = &self.automaton;
             self.db
-                .lock()
-                .await
                 .get_pipeline_by_id(automaton.tenant_id, automaton.pipeline_id)
                 .await
                 .unwrap()
@@ -2512,8 +2553,6 @@ mod test {
                 "UPDATE pipeline SET {column} = jsonb_set({column}::jsonb, '{{env}}', '{{\"RUST_LOG\": \"debug\"}}')::varchar WHERE id = $1"
             );
             self.db
-                .lock()
-                .await
                 .pool
                 .get()
                 .await
@@ -2527,8 +2566,6 @@ mod test {
             let automaton = &self.automaton;
             let name = self.pipeline().await.name;
             self.db
-                .lock()
-                .await
                 .transit_storage_status_to_clearing_if_not_cleared(automaton.tenant_id, &name)
                 .await
                 .unwrap();
@@ -2536,7 +2573,7 @@ mod test {
     }
 
     async fn setup(
-        db: Arc<Mutex<StoragePostgres>>,
+        db: Arc<StoragePostgres>,
         deployment_location: String,
         runtime_config: serde_json::Value,
         program_config: serde_json::Value,
@@ -2546,8 +2583,6 @@ mod test {
         let tenant_id = TenantRecord::default().id;
         let pipeline_id = PipelineId(Uuid::now_v7());
         let _ = db
-            .lock()
-            .await
             .new_pipeline(
                 tenant_id,
                 pipeline_id.0,
@@ -2567,60 +2602,48 @@ mod test {
             .unwrap();
 
         // Transition the pipeline program to success
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
+        db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_sql_compiled(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &SqlCompilationInfo {
-                    exit_code: 0,
-                    messages: vec![],
-                },
-                &serde_json::to_value(ProgramInfo {
-                    schema: serde_json::to_value(ProgramSchema {
-                        inputs: vec![],
-                        outputs: vec![],
-                    })
-                    .unwrap(),
-                    main_rust: "".to_string(),
-                    udf_stubs: "".to_string(),
-                    input_connectors: Default::default(),
-                    output_connectors: Default::default(),
-                    circuit_ir: None,
-                    dataflow: None,
+        db.transit_program_status_to_sql_compiled(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &SqlCompilationInfo {
+                exit_code: 0,
+                messages: vec![],
+            },
+            &serde_json::to_value(ProgramInfo {
+                schema: serde_json::to_value(ProgramSchema {
+                    inputs: vec![],
+                    outputs: vec![],
                 })
                 .unwrap(),
-            )
+                main_rust: "".to_string(),
+                udf_stubs: "".to_string(),
+                input_connectors: Default::default(),
+                output_connectors: Default::default(),
+                circuit_ir: None,
+                dataflow: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        db.transit_program_status_to_compiling_rust(tenant_id, pipeline_id, Version(1))
             .await
             .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_compiling_rust(tenant_id, pipeline_id, Version(1))
-            .await
-            .unwrap();
-        db.lock()
-            .await
-            .transit_program_status_to_success(
-                tenant_id,
-                pipeline_id,
-                Version(1),
-                &RustCompilationInfo::from_process_output_streams(
-                    0,
-                    "".to_string(),
-                    "".to_string(),
-                ),
-                "not-used-program-binary-source-checksum",
-                "not-used-program-binary-integrity-checksum",
-                "not-used-program-info-integrity-checksum",
-            )
-            .await
-            .unwrap();
+        db.transit_program_status_to_success(
+            tenant_id,
+            pipeline_id,
+            Version(1),
+            &RustCompilationInfo::from_process_output_streams(0, "".to_string(), "".to_string()),
+            "not-used-program-binary-source-checksum",
+            "not-used-program-binary-integrity-checksum",
+            "not-used-program-info-integrity-checksum",
+        )
+        .await
+        .unwrap();
 
         // Construct the automaton
         let (_follow_request_sender, follow_request_receiver) =
@@ -2750,7 +2773,7 @@ mod test {
     ) -> SetupResult {
         logging::init_logging("foo".into());
         let (db, temp_dir) = crate::db::test::setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
         // Start a background HTTP server on a random local port
         let mock_server = MockServer::start().await;
         let addr = mock_server.address().to_string();
@@ -2818,7 +2841,7 @@ mod test {
     async fn rust_udfs_refused_before_provisioning() {
         logging::init_logging("foo".into());
         let (db, _temp_dir) = crate::db::test::setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
         let mut server = MockServer::start().await;
         let mut test = setup(
             db, server.address().to_string(), json!({}),
@@ -3027,17 +3050,10 @@ mod test {
         let resize = |field: &'static str, value: serde_json::Value| {
             let db = db.clone();
             async move {
-                let pipeline = db
-                    .lock()
-                    .await
-                    .get_pipeline_by_id(tenant_id, pipeline_id)
-                    .await
-                    .unwrap();
+                let pipeline = db.get_pipeline_by_id(tenant_id, pipeline_id).await.unwrap();
                 let mut resized = pipeline.deployment_config.unwrap();
                 resized["resources"][field] = value;
-                db.lock()
-                    .await
-                    .pool
+                db.pool
                     .get()
                     .await
                     .unwrap()
@@ -3132,8 +3148,6 @@ mod test {
         let mut resized = test.pipeline().await.deployment_config.unwrap();
         resized["resources"]["cpu_cores_min"] = json!(0.25);
         test.db
-            .lock()
-            .await
             .pool
             .get()
             .await
@@ -3180,8 +3194,6 @@ mod test {
         test.tick_until(ResourcesStatus::Provisioning, StorageStatus::InUse)
             .await;
         test.db
-            .lock()
-            .await
             .pool
             .get()
             .await

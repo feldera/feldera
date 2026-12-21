@@ -32,6 +32,7 @@ use uuid::Uuid;
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ExtendedPipelineDescrRunner {
     Monitoring(ExtendedPipelineDescrMonitoring),
+    /// The program information lacks its large fields until the pipeline is `Provisioning`.
     Complete(ExtendedPipelineDescr),
 }
 
@@ -332,8 +333,9 @@ pub(crate) trait Storage {
         audiences: &[String],
     ) -> Result<Vec<(TenantId, Role)>, DBError>;
 
-    /// Retrieves a list of pipelines as extended descriptors.
-    async fn list_pipelines(
+    /// Retrieves a list of pipelines as extended descriptors. The program information of each
+    /// lacks the generated Rust, the dataflow graph and the circuit IR.
+    async fn list_pipelines_without_large_program_fields(
         &self,
         tenant_id: TenantId,
     ) -> Result<Vec<ExtendedPipelineDescr>, DBError>;
@@ -346,6 +348,14 @@ pub(crate) trait Storage {
 
     /// Retrieves a pipeline as extended descriptor.
     async fn get_pipeline(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Result<ExtendedPipelineDescr, DBError>;
+
+    /// Retrieves a pipeline as extended descriptor. Its program information lacks the
+    /// generated Rust, the dataflow graph and the circuit IR.
+    async fn get_pipeline_without_large_program_fields(
         &self,
         tenant_id: TenantId,
         name: &str,
@@ -397,6 +407,8 @@ pub(crate) trait Storage {
     /// Creates a new pipeline if one with that name does not exist yet.
     /// If it already exists, update the existing one.
     /// The boolean returned is true iff the pipeline was newly created.
+    /// Refuses a `deployment_config` that differs from the stored one.
+    #[allow(clippy::too_many_arguments)]
     async fn new_or_update_pipeline(
         &self,
         tenant_id: TenantId,
@@ -405,6 +417,7 @@ pub(crate) trait Storage {
         platform_version: &str,
         bump_platform_version: bool,
         pipeline: PipelineDescr,
+        deployment_config: Option<&serde_json::Value>,
     ) -> Result<(bool, ExtendedPipelineDescr), DBError>;
 
     /// Testing only: update the platform_version field of a pipeline.

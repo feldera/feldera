@@ -148,12 +148,7 @@ pub(crate) async fn list_tenant_users(
     state: WebData<ServerState>,
     tenant_id: ReqData<TenantId>,
 ) -> Result<HttpResponse, ManagerError> {
-    let members = state
-        .db
-        .lock()
-        .await
-        .list_tenant_members(*tenant_id)
-        .await?;
+    let members = state.db.list_tenant_members(*tenant_id).await?;
     Ok(HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoCache]))
         .json(&members))
@@ -190,8 +185,6 @@ pub(crate) async fn put_tenant_user(
 
     state
         .db
-        .lock()
-        .await
         .upsert_member_role(*tenant_id, user_id, requested, MembershipOrigin::Api)
         .await?;
     info!(
@@ -226,12 +219,7 @@ pub(crate) async fn delete_tenant_user(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ManagerError> {
     let user_id = parse_user_id(&path)?;
-    state
-        .db
-        .lock()
-        .await
-        .remove_member(*tenant_id, user_id)
-        .await?;
+    state.db.remove_member(*tenant_id, user_id).await?;
     info!("Removed user {user_id} from tenant {}", *tenant_id);
     Ok(HttpResponse::Ok().finish())
 }
@@ -275,8 +263,6 @@ pub(crate) async fn add_tenant_user(
         .unwrap_or_else(|| "manual".to_string());
     let user_id = state
         .db
-        .lock()
-        .await
         .preprovision_member(
             Uuid::now_v7(),
             *tenant_id,
@@ -329,8 +315,6 @@ pub(crate) async fn patch_tenant(
     let body = body.into_inner();
     let displaced = state
         .db
-        .lock()
-        .await
         .rename_tenant(tenant_id, &body.name, body.displace_existing)
         .await?;
     match &displaced {
@@ -374,7 +358,7 @@ pub(crate) async fn delete_tenant(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ManagerError> {
     let tenant_id = parse_tenant_id(&path)?;
-    state.db.lock().await.delete_tenant(tenant_id).await?;
+    state.db.delete_tenant(tenant_id).await?;
     info!("Deleted tenant {tenant_id}");
     Ok(HttpResponse::Ok().finish())
 }
@@ -396,7 +380,7 @@ pub(crate) async fn delete_tenant(
 pub(crate) async fn list_tenants(
     state: WebData<ServerState>,
 ) -> Result<HttpResponse, ManagerError> {
-    let tenants = state.db.lock().await.list_tenants().await?;
+    let tenants = state.db.list_tenants().await?;
     Ok(HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoCache]))
         .json(&tenants))
@@ -424,7 +408,7 @@ pub(crate) async fn get_tenant(
     path: web::Path<String>,
 ) -> Result<HttpResponse, ManagerError> {
     let selector = path.into_inner();
-    let tenant = state.db.lock().await.get_tenant(&selector).await?;
+    let tenant = state.db.get_tenant(&selector).await?;
     Ok(HttpResponse::Ok()
         .insert_header(CacheControl(vec![CacheDirective::NoCache]))
         .json(&tenant))
@@ -464,8 +448,6 @@ pub(crate) async fn create_tenant(
         .unwrap_or_else(|| "manual".to_string());
     let (tenant, created) = state
         .db
-        .lock()
-        .await
         .get_or_create_tenant(Uuid::now_v7(), &body.name, &provider)
         .await?;
     let mut response = if created {

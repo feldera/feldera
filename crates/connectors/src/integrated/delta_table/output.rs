@@ -39,6 +39,8 @@ use deltalake::protocol::{DeltaOperation, SaveMode};
 use deltalake::{DeltaTable, DeltaTableError};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::OutputBatchType;
+use feldera_types::display_url::url_without_credentials;
+use feldera_types::error::debug_detail;
 use feldera_types::program_schema::{ColumnType, SqlType};
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::serde_with_context::serde_config::{
@@ -668,8 +670,17 @@ macro_rules! retry {
                         );
 
                         $self.inner.set_health($self.inner.retry_health(&message));
-                        let message = $self.inner.redactor.redact(&message);
-                        warn!("delta_table {}: {message}", &$self.inner.endpoint_name);
+                        // The error text can quote a data file path, so it goes to `debug`.
+                        warn!(
+                            "delta_table {}: {description} failed after {retry_count} attempts (retrying in {backoff:?}); the error text is in the log at the debug level",
+                            &$self.inner.endpoint_name,
+                            description = $description
+                        );
+                        debug!(
+                            "delta_table {}: {}",
+                            &$self.inner.endpoint_name,
+                            debug_detail(&$self.inner.redactor.redact(&message))
+                        );
 
                         sleep(backoff).await;
                         backoff = std::cmp::min(backoff * 2, max_backoff);
@@ -855,9 +866,15 @@ impl WriterTask {
         let inner = &self.inner;
         let url = deltalake::table::builder::ensure_table_uri(&inner.config.uri)?;
         let storage_options = inner.config.object_store_config.clone();
+        // The path of a table can hold partition values: the URI goes to `debug` only.
         info!(
-            "delta_table {}: opening delta table '{}', which the connector's leader creates",
-            &inner.endpoint_name, &inner.config.uri,
+            "delta_table {}: opening the delta table (URI withheld, see the debug level), which the connector's leader creates",
+            &inner.endpoint_name,
+        );
+        debug!(
+            "delta_table {}: table URI '{}'",
+            &inner.endpoint_name,
+            debug_detail(&url_without_credentials(&inner.config.uri)),
         );
         // The leader creates the table soon, so a small `max_retries` must not make this part
         // give up before the table exists.
@@ -1073,7 +1090,7 @@ impl WriterTask {
                     // delta-rs only logs a failed checkpoint, so a due one that is missing failed.
                     let message = checkpoint_failure_message(
                         version,
-                        "the delta-rs warning logged with it has the cause",
+                        "delta-rs does not give the cause to the connector",
                     );
                     warn!("delta_table {}: {message}", &self.inner.endpoint_name);
                     self.checkpoint_owed = Some(message);
@@ -1082,21 +1099,36 @@ impl WriterTask {
                 }
             }
             Err(e) if checkpoint_due(&self.delta_table, version) => {
-                let message = checkpoint_failure_message(version, &format!("{e:?}"));
+                let cause = format!("{e:?}");
+                // The error text can quote a data file path, so it goes to `debug`.
                 warn!(
                     "delta_table {}: {}",
                     &self.inner.endpoint_name,
-                    self.inner.redactor.redact(&message)
+                    checkpoint_failure_message(
+                        version,
+                        "the error text is in the log at the debug level"
+                    )
                 );
-                self.checkpoint_owed = Some(message);
+                debug!(
+                    "delta_table {}: post-commit hook error at table version {version}: {}",
+                    &self.inner.endpoint_name,
+                    debug_detail(&self.inner.redactor.redact(&cause))
+                );
+                self.checkpoint_owed = Some(checkpoint_failure_message(version, &cause));
             }
             // A short read or cleanup error: the next commit reloads the table, and
             // the next cleanup removes what this one left.
-            Err(e) => warn!(
-                "delta_table {}: committed table version {version}, but its post-commit hook failed (no checkpoint was due: reloading or cleaning up the log failed): {}",
-                &self.inner.endpoint_name,
-                self.inner.redactor.redact(&format!("{e:?}"))
-            ),
+            Err(e) => {
+                warn!(
+                    "delta_table {}: committed table version {version}, but its post-commit hook failed (no checkpoint was due: reloading or cleaning up the log failed); the error text is in the log at the debug level",
+                    &self.inner.endpoint_name,
+                );
+                debug!(
+                    "delta_table {}: post-commit hook error at table version {version}: {}",
+                    &self.inner.endpoint_name,
+                    debug_detail(&self.inner.redactor.redact(&format!("{e:?}")))
+                );
+            }
         }
 
         Ok(())
@@ -1117,12 +1149,18 @@ impl WriterTask {
                 );
                 self.checkpoint_owed = None;
             }
-            Err(e) => warn!(
-                "delta_table {}: error writing the owed checkpoint at table version {}: {}",
-                &self.inner.endpoint_name,
-                self.current_version(),
-                self.inner.redactor.redact(&format!("{e:?}"))
-            ),
+            Err(e) => {
+                warn!(
+                    "delta_table {}: error writing the owed checkpoint at table version {}; the error text is in the log at the debug level",
+                    &self.inner.endpoint_name,
+                    self.current_version(),
+                );
+                debug!(
+                    "delta_table {}: owed checkpoint error: {}",
+                    &self.inner.endpoint_name,
+                    debug_detail(&self.inner.redactor.redact(&format!("{e:?}")))
+                );
+            }
         }
     }
 
@@ -1243,9 +1281,18 @@ where
             if retry_count > max_retries {
                 return Err(anyhow!("failed after {retry_count} attempts: {error}"));
             }
+            // The error text can quote a data file path, so it goes to `debug`.
+            // The URI and the error text can hold a data path, so they go to `debug`.
             warn!(
-                "delta_table {endpoint_name}: {} after {retry_count} attempts (retrying in {backoff:?})",
-                table_error_text("error creating or opening delta table", uri, &error),
+                "delta_table {endpoint_name}: error creating or opening the delta table after {retry_count} attempts (retrying in {backoff:?}); the table URI and the error text are in the log at the debug level",
+            );
+            debug!(
+                "delta_table {endpoint_name}: {}",
+                debug_detail(&table_error_text(
+                    "error creating or opening delta table",
+                    uri,
+                    &error
+                )),
             );
             sleep(backoff).await;
             backoff = min(backoff * 2, Duration::from_secs(10));
@@ -1314,8 +1361,16 @@ async fn encode_and_write_range(
                         "Delta table write failed (attempt {retry_count}, retrying in {backoff:?}): {e:?}"
                     );
                     inner.set_health(inner.retry_health(&message));
-                    let message = inner.redactor.redact(&message);
-                    warn!("delta_table {}: {message}", inner.endpoint_name);
+                    // The error text can quote a data file path, so it goes to `debug`.
+                    warn!(
+                        "delta_table {}: Delta table write failed (attempt {retry_count}, retrying in {backoff:?}); the error text is in the log at the debug level",
+                        inner.endpoint_name
+                    );
+                    debug!(
+                        "delta_table {}: {}",
+                        inner.endpoint_name,
+                        debug_detail(&inner.redactor.redact(&message))
+                    );
 
                     sleep(backoff).await;
                     backoff = std::cmp::min(backoff * 2, max_backoff);
@@ -1634,10 +1689,15 @@ impl OutputConsumer for DeltaTableWriter {
             // endpoint fault, and the batch is discarded either way.  The
             // Parquet files it wrote are orphans that `VACUUM` collects.
             if self.inner.shutdown.is_cancelled() {
+                // The error text can quote a data file path, so it goes to `debug`.
                 info!(
+                    "delta_table {}: the shutdown stopped the commit of the batch; the batch is discarded",
+                    &self.inner.endpoint_name,
+                );
+                debug!(
                     "delta_table {}: {}",
                     &self.inner.endpoint_name,
-                    self.inner.redactor.redact(&e.to_string())
+                    debug_detail(&self.inner.redactor.redact(&e.to_string()))
                 );
                 return;
             }
@@ -1739,11 +1799,16 @@ impl OutputConsumer for DeltaTableWriter {
             // The Parquet files of an uncommitted transaction are orphans that `VACUUM`
             // collects.
             Err(e) if self.inner.shutdown.is_cancelled() => {
+                // The error text can quote a data file path, so it goes to `debug`.
                 info!(
+                    "delta_table {}: the shutdown stopped the commit of the transaction; the transaction is discarded",
+                    &self.inner.endpoint_name,
+                );
+                debug!(
                     "delta_table {}: {}",
                     &self.inner.endpoint_name,
-                    self.inner.redactor.redact(&format!("{e:#}"))
-                )
+                    debug_detail(&self.inner.redactor.redact(&format!("{e:#}")))
+                );
             }
             Err(e) => {
                 // The connector no longer retries the transaction.  The loss is an error, and
@@ -2008,7 +2073,8 @@ impl DeltaTableWriter {
                             if checkpoint_due {
                                 task.checkpoint_owed = Some(checkpoint_failure_message(
                                     version,
-                                    "the warning logged with it has the cause",
+                                    "if delta-rs gave the cause, it is in the log at the \
+                                     debug level",
                                 ));
                             }
                         }
@@ -2070,8 +2136,19 @@ impl DeltaTableWriter {
                          retrying in {backoff:?}): {e:?}"
                     );
                     inner.set_health(inner.retry_health(&message));
-                    let message = inner.redactor.redact(&message);
-                    warn!("delta_table {}: {message}", inner.endpoint_name);
+                    // The error text can quote a data file path or a key, so it goes to
+                    // `debug`.
+                    warn!(
+                        "delta_table {}: merging a batch into the Delta table failed (attempt \
+                         {retry_count}, retrying in {backoff:?}); the error text is in the log at \
+                         the debug level",
+                        inner.endpoint_name
+                    );
+                    debug!(
+                        "delta_table {}: {}",
+                        inner.endpoint_name,
+                        debug_detail(&inner.redactor.redact(&message))
+                    );
                     let shutdown = inner.shutdown.clone();
                     // Constructed inside the runtime, which `sleep` requires.
                     let slept = TOKIO
@@ -2109,7 +2186,7 @@ impl DeltaTableWriter {
         if let Err(e) = TOKIO.block_on(self.task.open_leaders_table()) {
             let e = anyhow!(
                 "error opening delta table '{}': {e:#}",
-                self.inner.config.uri
+                url_without_credentials(&self.inner.config.uri)
             );
             // This part tries to open the table again for its next batch.  Meanwhile, its report
             // fails each step on every part (see `part_error`).  The caller reports the error.
@@ -6808,6 +6885,30 @@ mod open_retry_tests {
         .await
         .unwrap_err();
         assert_eq!(attempts, 1);
+    }
+
+    /// The error text can quote a data file path, so it goes to `debug` only.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_logs_the_error_text_at_debug_only() {
+        let log = crate::test::log_capture::Log::default();
+        let _guard = log.set_default();
+        open_with_retry::<(), _, _, _>(
+            "output",
+            "s3://bucket/table",
+            Some(1),
+            &CancellationToken::new(),
+            |_| None,
+            || async { Err(error("cannot read year=2026/customer=42/part-0.parquet")) },
+        )
+        .await
+        .unwrap_err();
+        let (info, debug) = (log.info_and_above(), log.debug());
+        // The URI can hold partition values too: `debug` only.
+        assert!(info.contains("output: error creating or opening"), "{info}");
+        assert!(!info.contains("s3://bucket/table"), "{info}");
+        assert!(!info.contains("customer=42"), "{info}");
+        assert!(debug.contains("s3://bucket/table"), "{debug}");
+        assert!(debug.contains("customer=42"), "{debug}");
     }
 
     /// A large `max_retries` keeps the backoff at its cap, rather than overflowing it.

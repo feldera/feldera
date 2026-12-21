@@ -10,7 +10,7 @@
     "license": {
       "name": "MIT OR Apache-2.0"
     },
-    "version": "0.399.0"
+    "version": "0.400.0"
   },
   "paths": {
     "/config/authentication": {
@@ -10810,6 +10810,41 @@
             "description": "Optional timestamp for the snapshot in the ISO-8601/RFC-3339 format, e.g.,\n\"2024-12-09T16:09:53+00:00\".\n\nWhen this option is set, the connector finds and opens the version of the table as of the\nspecified point in time (based on the server time recorded in the transaction log, not the\nevent time encoded in the data).  In the snapshot-taking modes it retrieves the snapshot\nof this version of the table.  In the log-following modes (`follow`,\n`snapshot_and_follow`, `cdc`) it follows transaction log records **after** this version.\n\nNote: at most one of `version` and `datetime` options can be specified.\nWhen neither of the two options is specified, the latest committed version of the table\nis used.",
             "nullable": true
           },
+          "delta_sharing_bearer_token": {
+            "type": "string",
+            "description": "Bearer token for the Delta Sharing server.\n\nThe connector sends this token with each request to the server and\ncannot renew it. Set exactly one of `delta_sharing_bearer_token`,\n`delta_sharing_token_file`, and `delta_sharing_token_endpoint`.",
+            "nullable": true
+          },
+          "delta_sharing_client_id": {
+            "type": "string",
+            "description": "OAuth client ID that the connector sends to\n`delta_sharing_token_endpoint`.",
+            "nullable": true
+          },
+          "delta_sharing_client_key": {
+            "type": "string",
+            "description": "Private key of the client certificate in PEM format, not encrypted.",
+            "nullable": true
+          },
+          "delta_sharing_client_pem": {
+            "type": "string",
+            "description": "Client certificate in PEM format, followed by its intermediate\ncertificates, if any.",
+            "nullable": true
+          },
+          "delta_sharing_endpoint": {
+            "type": "string",
+            "description": "URL of the Delta Sharing server.\n\nRequired when `uri` has the form\n`delta-sharing://<share>.<schema>.<table>`, and not valid otherwise.\nThis is the `endpoint` field of a sharing profile file. The URL must\nstart with `https://`.",
+            "nullable": true
+          },
+          "delta_sharing_token_endpoint": {
+            "type": "string",
+            "description": "URL of the OAuth token endpoint that issues access tokens for the\nDelta Sharing server.\n\nThe connector authenticates to this endpoint with the client\ncertificate in `delta_sharing_client_pem` (OAuth client credentials\nwith mutual TLS, RFC 8705), and sends the access token to the Delta\nSharing server as the bearer token. Requires `delta_sharing_client_id`,\n`delta_sharing_client_pem`, and `delta_sharing_client_key`. The URL\nmust start with `https://`.",
+            "nullable": true
+          },
+          "delta_sharing_token_file": {
+            "type": "string",
+            "description": "Path of a file that contains an OIDC token for the Delta Sharing\nserver, for example a projected Kubernetes service account token.\n\nThe connector reads the file again before each request to the server,\nand sends its contents as the bearer token.",
+            "nullable": true
+          },
           "end_version": {
             "type": "integer",
             "format": "int64",
@@ -10881,7 +10916,7 @@
           "verbose": {
             "type": "integer",
             "format": "int32",
-            "description": "Enable verbose logging.\n\nWhen enabled, the connector will log detailed information at INFO level.\n\nSupported values:\n* 0 - no verbose logging\n* 1 - log all Delta log entries in the log-following modes.\n* >1 - reserved for future use",
+            "description": "Enable verbose logging.\n\nSupported values:\n* 0 - no verbose logging\n* 1 - log all Delta log entries in the log-following modes: the table\nversion and the number of actions at INFO level, and the start of\neach action at DEBUG level. An action names a data file and holds\nits statistics, which are data of the table.\n* >1 - reserved for future use",
             "minimum": 0
           },
           "version": {
@@ -15183,6 +15218,52 @@
         ],
         "description": "Postgres CDC input connector configuration.\n\nUses logical replication to capture ongoing changes from a Postgres database.\nRequires a pre-created publication. Automatic source migrations require a\nsuperuser; with administrator-installed source objects and\n`run_source_migrations = false`, a replication role with the documented\nsource-table and etl state-store privileges can be used instead.\nTables must have primary keys and `REPLICA IDENTITY FULL` is recommended\nfor UPDATE/DELETE support."
       },
+      "PostgresColumnInsert": {
+        "type": "string",
+        "description": "The value of an extra column in a row that the connector inserts.",
+        "enum": [
+          "default"
+        ]
+      },
+      "PostgresColumnUpdate": {
+        "type": "string",
+        "description": "The value of an extra column in a row that the connector updates.",
+        "enum": [
+          "default"
+        ]
+      },
+      "PostgresExtraColumn": {
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "A column whose value is supplied by the `set_extra_columns` command."
+          },
+          {
+            "$ref": "#/components/schemas/PostgresExtraColumnPolicy"
+          }
+        ],
+        "description": "A PostgreSQL column that is not part of the output view.\n\nThe configuration accepts two forms:\n\n- A string, such as `\"batch_label\"`, names a column whose value the\n`set_extra_columns` connector command supplies while the pipeline runs.\n- An object, such as `{\"name\": \"updated_at\", \"on_update\": \"default\"}`,\nnames a column that PostgreSQL populates according to a fixed policy."
+      },
+      "PostgresExtraColumnPolicy": {
+        "type": "object",
+        "description": "How PostgreSQL populates a column that is not part of the output view.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name of the PostgreSQL column."
+          },
+          "on_insert": {
+            "$ref": "#/components/schemas/PostgresColumnInsert"
+          },
+          "on_update": {
+            "$ref": "#/components/schemas/PostgresColumnUpdate"
+          }
+        },
+        "additionalProperties": false
+      },
       "PostgresReaderConfig": {
         "allOf": [
           {
@@ -15327,9 +15408,9 @@
               "extra_columns": {
                 "type": "array",
                 "items": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/PostgresExtraColumn"
                 },
-                "description": "The names of the extra columns in the Postgres table that are not part of the view schema.\n\nThese connector can write user-defined values, configured using the `set_extra_columns` connector command,\nto these columns."
+                "description": "The columns of the PostgreSQL table that are not part of the view schema.\n\nA string names a column to which the connector writes a user-defined\nvalue, configured using the `set_extra_columns` connector command.\n\nAn object names a column that PostgreSQL populates. For example,\n`{\"name\": \"updated_at\", \"on_update\": \"default\"}` omits `updated_at`\nfrom every insert and sets it to `DEFAULT` on every update, so that\nPostgreSQL evaluates the column's default in both cases. Objects are\nsupported only in `materialized` mode."
               },
               "max_buffer_size": {
                 "type": "string",

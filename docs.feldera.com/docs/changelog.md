@@ -10,6 +10,23 @@ Source edition can be found on github.
 
 ## Unreleased
 
+## v0.399.0
+
+- Delta Lake input connector: the connector can now read a table from a
+  [Delta Sharing](/connectors/sources/delta#delta-sharing) server that offers
+  the directory-based access mode.  Set `uri` to
+  `delta-sharing://<share>.<schema>.<table>` and `delta_sharing_endpoint` to
+  the URL of the server.  The connector authenticates with a bearer token,
+  with an OIDC token that it reads from a file, or with a client certificate
+  (OAuth with mutual TLS, RFC 8705).  The table can be in Amazon S3, Azure
+  Blob Storage, or Google Cloud Storage.
+
+- Behavior change (logs, pipeline manager): the log of the pipeline manager
+  no longer holds the content of records at the `info` level and above. A
+  failed request to a pipeline shows the URL without its query string, which
+  can hold an ad hoc query. A fatal error of a pipeline shows its error code.
+  The API does not change: the status of a pipeline has its fatal error.
+
 - Output connectors: a pipeline that stops while a checkpoint waits for an
   output connector no longer completes that checkpoint if the stop cuts the
   output short. Before, an output connector that gave up a write because of
@@ -21,6 +38,25 @@ Source edition can be found on github.
   completed checkpoint, if there is one, and produces the output since then
   again. This also applies to a distributed Delta Lake output connector in a
   multihost pipeline when the host of its leader stops first.
+
+- Behavior change (logs): the log of a pipeline no longer holds the content
+  of records at the `info` level and above.
+
+  | Log line | Before | Now |
+  |---|---|---|
+  | Parse error of an input connector | The text of the parser, the field and the invalid input | The connector and the event number |
+  | Encode error of an output connector | The text of the encoder | The connector |
+  | Error of a file, URL, Redis, S3, Delta Lake, Iceberg, Postgres or DynamoDB connector, of an output postprocessor, or of an ad hoc query | The error text | The connector, what failed and the kind of an I/O error. The error texts of Kafka, NATS, S2, Pub/Sub, HTTP, clock, datagen and Nexmark connectors stay |
+  | Error of checkpoint storage or of an object store | The error text | The kind of the error |
+  | Panic, for example a SQL runtime error | The panic message, which can quote a value | The location in the Rust code. For a SQL runtime error, also the SQL position and the error without its values, for example `line 3 column 12: Cannot convert [value withheld] to INTEGER` |
+  | Error response of `/ingress`, of an ad hoc query, of a connector command, or for an invalid parameter | The full text | The number of parse errors, or the kind of the error |
+  | Resume from a checkpoint | The recent error texts and the stored position of each connector | The numbers of the errors, and the names of the connectors with a position |
+
+  The API does not change. The status of a connector has its most recent
+  errors, and the response of a request has its error. At the `debug` level
+  (for example `"logging": "debug"` in the runtime configuration), the log
+  also has the start of each of these texts, cut to 512 bytes. Set this level
+  only where the log can hold pipeline data.
 
 - Bug fix (Python SDK): `listen(...).to_pandas()` and `foreach_chunk` failed with
   `OutOfBoundsDatetime` for a `DATE` or `TIMESTAMP` value before 1677 or after
@@ -53,6 +89,23 @@ Source edition can be found on github.
   An older Feldera instance ignores the option. `fda` and the Python SDK then
   stop with an error and do not save the bundle.
 
+- HTTP ingress no longer stops at 100 tables. Before, the first push to a
+  table, for each format, took one of the pipeline's 100 API connection slots
+  and kept it until the pipeline stopped. The first push to the 101st table
+  then failed with `429 ApiConnectionLimit`, and so did each new `/egress`
+  request. HTTP ingress now takes no slot.
+
+- Behavior change (logs, connectors): the log lines of the Delta Lake,
+  Iceberg, S3, HTTP output, Postgres and DynamoDB connectors at the `info`
+  level and above no longer show values of the data: timestamp bounds, data
+  file paths, query plans, rejected rows and keys. A Postgres error shows its
+  SQLSTATE code. The `debug` level has the detail, cut to 512 bytes. The
+  Delta Lake connector also no longer shows the credentials of its `uri` in
+  the log. With `verbose: 1`, the Delta Lake input connector logs the table
+  version and the number of actions of each log entry at `info`, and the
+  start of each action at `debug`. Before, it logged the full entry at
+  `info`.
+
 ## v0.398.0
 
 - Behavior change (output connectors): when a pipeline with the
@@ -74,6 +127,13 @@ Source edition can be found on github.
   query, as before. A runtime
   older than v0.393.0 does not resume from such a checkpoint correctly: it
   skips the rest of the snapshot.
+
+- The [PostgreSQL sink](/connectors/sinks/postgresql#postgresql-defaults-on-update)
+  can now reset an extra column to its database default on update. For example,
+  add `{"name": "updated_at", "on_update": "default"}` to `extra_columns` to
+  track writes without putting `NOW()` in the view. Existing string entries
+  still work. The Rust field now takes `Vec<PostgresExtraColumn>` instead of
+  `Vec<String>`, and OpenAPI accepts strings or objects in the array.
 
 - A Kafka input or output connector that starts while the broker is not
   reachable for a short time now retries until `initialization_timeout`

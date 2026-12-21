@@ -77,6 +77,7 @@ use feldera_types::coordination::{
     CoordinationCapabilities, CoordinationStatus, CoordinationStatusQuery, DistributableOutput,
     InputChoices, Labels, OutputPartReport, RestartArgs, Step, StepRequest,
 };
+use feldera_types::error::{DetailedError, debug_detail, log_debug_detail};
 use feldera_types::format::json::JsonEncoderConfig;
 use feldera_types::pipeline_diff::PipelineDiff;
 use feldera_types::query_params::{
@@ -840,10 +841,8 @@ pub fn server_main<E: Engine>(engine: E) -> Result<(), ControllerError> {
     let make_factory: MakeCircuitFactory =
         Box::new(move |config| engine.circuit_factory(config, &engine_args));
 
-    run_server(args.server, make_factory, open_storage, program_loader).map_err(|e| {
-        error!("{e}");
-        e
-    })
+    run_server(args.server, make_factory, open_storage, program_loader)
+        .inspect_err(log_controller_error)
 }
 
 /// The time limit for the server to receive the first request from a new client.
@@ -883,7 +882,7 @@ impl Drop for DeferredLogging {
 }
 
 /// Shows a resolved secret value in a log line as its reference.
-struct SecretLineRedactor;
+pub(crate) struct SecretLineRedactor;
 
 impl LineRedactor for SecretLineRedactor {
     fn redact<'a>(&self, line: &'a [u8]) -> Cow<'a, [u8]> {
@@ -957,6 +956,7 @@ pub fn run_server(
         // This happens in unit tests when another test has initialized logging.
         deferred_logging.push(Level::WARN, format!("Failed to initialize logging: {e}."));
     });
+    crate::panic::note_log_level();
     drop(deferred_logging);
     if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
         observability::fips::log_rustls_provider_fips_status(
@@ -1378,7 +1378,10 @@ async fn checkpoint_on_sigterm(
         Ok(false) => info!(
             "pipeline has no circuit, no fault tolerance, or more than one host, exiting without a checkpoint"
         ),
-        Err(error) => error!("checkpoint failed ({error}), exiting"),
+        Err(error) => {
+            error!("checkpoint failed ({}), exiting", error.log_message());
+            log_debug_detail(&*error);
+        }
     }
     // Does not return: if raising SIGTERM fails, it aborts.
     let _ = emulate_default_handler(SIGTERM);
@@ -1518,7 +1521,8 @@ fn bootstrap(
     do_bootstrap(builder, circuit_factory, &state).unwrap_or_else(|e| {
         // Store error in `state.phase`, so that it can be
         // reported by the server.
-        error!("Error initializing the pipeline: {e}.");
+        error!("Error initializing the pipeline: {}.", e.log_message());
+        log_debug_detail(&e);
         state.set_phase(PipelinePhase::InitializationError(Arc::new(e)));
     })
 }
@@ -1531,6 +1535,19 @@ fn is_fatal_controller_error(error: &ControllerError) -> bool {
             | ControllerError::DbspPanic
             | ControllerError::ControllerPanic
     )
+}
+
+/// Logs an error of the controller: the text without pipeline data at the
+/// `error` level, and the full text at the `debug` level if it has more.
+pub(crate) fn log_controller_error(error: &ControllerError) {
+    let log_message = error.log_message();
+    error!("{log_message}");
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let full = error.to_string();
+        if full != log_message {
+            debug!("{}", debug_detail(&full));
+        }
+    }
 }
 
 /// Handle errors from the controller.
@@ -1547,7 +1564,7 @@ fn error_handler(
         None => {
             // if we fail to upgrade state,
             // log the error anyways without checking for rate limiter
-            error!("{error}");
+            log_controller_error(&error);
             return;
         }
         Some(state) => state,
@@ -1555,7 +1572,11 @@ fn error_handler(
     // Keeps a replaced program's errors out of the log; `fail` makes the
     // decision that counts, under the lock a program load also holds.
     if state.program_generation() != generation {
-        info!("Ignoring an error from a replaced program: {error}");
+        info!(
+            "Ignoring an error from a replaced program: {}",
+            error.log_message()
+        );
+        log_debug_detail(&*error);
         return;
     }
 
@@ -1578,7 +1599,7 @@ fn error_handler(
     });
 
     if should_log {
-        error!("{error}");
+        log_controller_error(&error);
     }
 
     if is_fatal_controller_error(&error)
@@ -1589,6 +1610,12 @@ fn error_handler(
 }
 
 /// Get the log filtering configuration.
+/// The log filter when neither `RUST_LOG` nor the pipeline sets one. The transaction module of
+/// delta-rs logs the error of a failed table maintenance at `warn`, and that error can quote a
+/// data file path, so its warnings stay out of the default log.
+pub(crate) const DEFAULT_LOG_FILTER: &str =
+    "object_store=warn,buoyant_kernel=warn,deltalake_core::kernel::transaction=error,info";
+
 fn get_env_filter(config: &PipelineConfig, deferred_logging: &mut DeferredLogging) -> EnvFilter {
     // The `RUST_LOG` environment variable takes precedence.  It isn't usually
     // set.
@@ -1610,7 +1637,7 @@ fn get_env_filter(config: &PipelineConfig, deferred_logging: &mut DeferredLoggin
     }
 
     // Otherwise, fall back to `INFO`
-    EnvFilter::try_new("object_store=warn,buoyant_kernel=warn,info").unwrap()
+    EnvFilter::try_new(DEFAULT_LOG_FILTER).unwrap()
 }
 
 fn do_bootstrap(
@@ -3747,7 +3774,7 @@ pub mod test_http_helpers {
 
         let mut config = parse_config(&args.config_file).unwrap();
         if let Some(program_ir) = program_ir {
-            config.program_ir = Some(program_ir);
+            config.program_ir = Some(Arc::new(program_ir));
         }
         let builder = ControllerBuilder::new(&config, &engine.open_storage()).unwrap();
         // The state reads the storage of the pipeline through the builder, as a server does.
@@ -4918,7 +4945,8 @@ async fn suspend(state: WebData<ServerState>) -> Result<impl Responder, Pipeline
                 loop {
                     if let Ok(controller) = state.controller() {
                         if let Err(error) = controller.async_suspend().await {
-                            error!("controller suspend failed ({error})");
+                            error!("controller suspend failed ({})", error.log_message());
+                            log_debug_detail(&*error);
                             suspend_error = Some(error);
                         }
                         break;
@@ -4942,7 +4970,8 @@ async fn suspend(state: WebData<ServerState>) -> Result<impl Responder, Pipeline
                 if let Some(controller) = state.suspended(suspend_error)
                     && let Err(error) = controller.async_stop().await
                 {
-                    error!("stopping controller failed ({error})");
+                    error!("stopping controller failed ({})", error.log_message());
+                    log_debug_detail(&error);
                 }
             }
 
@@ -5002,10 +5031,22 @@ struct LoadProgramArgs {
 async fn load_program(
     state: WebData<ServerState>,
     args: Query<LoadProgramArgs>,
-    body: web::Bytes,
+    body: web::Payload,
 ) -> Result<HttpResponse, PipelineError> {
+    // A pipeline configuration can exceed actix's 256 KiB limit for a body.
+    const MAX_CONFIG_BYTES: usize = 64 << 20;
     let program_load = state.program_load.get().ok_or_else(|| {
         ControllerError::not_supported("this pipeline does not load programs at run time")
+    })?;
+    let Ok(body) = body.to_bytes_limited(MAX_CONFIG_BYTES).await else {
+        return Ok(HttpResponse::PayloadTooLarge().body(format!(
+            "a pipeline configuration may have at most {MAX_CONFIG_BYTES} bytes"
+        )));
+    };
+    let body = body.map_err(|e| {
+        ControllerError::pipeline_config_parse_error(&format!(
+            "cannot read the pipeline configuration: {e}"
+        ))
     })?;
     let config: PipelineConfig = serde_json::from_slice(&body).map_err(|e| {
         ControllerError::pipeline_config_parse_error(&format!(
@@ -5021,7 +5062,11 @@ async fn load_program(
     if let Some(controller) = state.reset_for_program_load()?
         && let Err(error) = controller.async_stop().await
     {
-        warn!("Stopping the replaced program failed ({error})");
+        warn!(
+            "Stopping the replaced program failed ({})",
+            error.log_message()
+        );
+        log_debug_detail(&error);
     }
     let generation = state.program_generation();
     info!(
@@ -5227,9 +5272,9 @@ fn get_or_create_http_input_endpoint(
         name: endpoint_name.clone(),
     };
 
-    let guard = controller.register_api_connection()?;
-    let endpoint = HttpInputEndpoint::with_redactor(config.clone(), Arc::default())
-        .with_api_connection_guard(guard);
+    // The endpoint takes no API connection slot. It stays until the pipeline
+    // stops, so a slot would put a limit on the number of tables.
+    let endpoint = HttpInputEndpoint::with_redactor(config.clone(), Arc::default());
     // Create endpoint config.
     let config = InputEndpointConfig::new(
         table_name,
@@ -5532,7 +5577,8 @@ async fn output_endpoint(
     // than racing the streaming body that drains it.
     let response_receiver = endpoint.connect_stream();
 
-    // Connect endpoint.
+    // Connect endpoint.  The slot is given back when this handler returns,
+    // not when the response stream closes.
     let _guard = controller.register_api_connection()?;
 
     let endpoint_id = controller.add_output_endpoint(
@@ -5964,7 +6010,11 @@ async fn coordination_checkpoint_pull(
                 CheckpointPullStatus::Ok
             }
             Err(e) => {
-                error!("coordination checkpoint pull failed: {e:?}");
+                error!("coordination checkpoint pull failed: {}", e.log_message());
+                debug!(
+                    "coordination checkpoint pull: {}",
+                    debug_detail(&e.to_string())
+                );
                 CheckpointPullStatus::Error {
                     error: e.to_string(),
                 }
@@ -6237,8 +6287,9 @@ async fn coordination_adhoc_scan(
             Err(error) => {
                 error!(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): failed to \
-                     create the Arrow stream writer: {error}"
+                     create the Arrow stream writer; the error text is in the log at the debug level"
                 );
+                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
                 yield Err(error.into());
                 return;
             }
@@ -6252,8 +6303,9 @@ async fn coordination_adhoc_scan(
                         "ad-hoc scan of {table} (step {step}, worker {worker}): error \
                          producing a record batch after streaming had already begun; the \
                          response will be truncated and the coordinator will report an \
-                         incomplete Arrow stream: {error}"
+                         incomplete Arrow stream; the error text is in the log at the debug level"
                     );
+                    debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
                     yield Err(error.into());
                     return;
                 }
@@ -6261,8 +6313,9 @@ async fn coordination_adhoc_scan(
             if let Err(error) = writer.write(&batch) {
                 error!(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): error encoding \
-                     a record batch into the Arrow stream: {error}"
+                     a record batch into the Arrow stream; the error text is in the log at the debug level"
                 );
+                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
                 yield Err(error.into());
                 return;
             }
@@ -6274,8 +6327,9 @@ async fn coordination_adhoc_scan(
             Err(error) => {
                 error!(
                     "ad-hoc scan of {table} (step {step}, worker {worker}): error \
-                     finalizing the Arrow stream: {error}"
+                     finalizing the Arrow stream; the error text is in the log at the debug level"
                 );
+                debug!("ad-hoc scan of {table}: {}", debug_detail(&error.to_string()));
                 yield Err(error.into());
             }
         }
@@ -7947,6 +8001,59 @@ pub mod test_http {
                     input.endpoint_name
                 );
             }
+        })
+    }
+
+    /// `/ingress` accepts pushes to more tables than `MAX_API_CONNECTIONS`,
+    /// and `/egress` works after them. Each (table, format) pair keeps its
+    /// ingress endpoint until the pipeline stops, so the endpoints must not
+    /// use API connection slots.
+    #[engine_test]
+    pub fn ingress_to_more_tables_than_api_connections(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            use crate::controller::MAX_API_CONNECTIONS;
+
+            ensure_default_crypto_provider();
+
+            let tables = MAX_API_CONNECTIONS as usize + 1;
+            let server = start_test_server_with_options(
+                engine,
+                &json!({"name": "test", "inputs": {}, "outputs": {}}),
+                Uuid::new_v4(),
+                BootstrapConfig::from(BootstrapPolicy::Allow),
+                &vec![None; tables],
+            )
+            .await;
+            start_pipeline(&server).await;
+
+            for table in 1..=tables {
+                let mut response = server
+                    .post(format!(
+                        "/ingress/test_input{table}?format=json&update_format=raw"
+                    ))
+                    .send_body(format!(
+                        r#"{{"id": {table}, "b": true, "i": null, "s": "a"}}"#
+                    ))
+                    .await
+                    .unwrap();
+                assert!(
+                    response.status().is_success(),
+                    "push to table {table}: {} {:?}",
+                    response.status(),
+                    response.body().await
+                );
+            }
+
+            let ingress_endpoints = get_stats(&server)
+                .await
+                .inputs
+                .iter()
+                .filter(|input| input.endpoint_name.contains(".api-ingress-"))
+                .count();
+            assert_eq!(ingress_endpoints, tables);
+
+            let response = server.post("/egress/test_output1").send().await.unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
         })
     }
 
@@ -10393,7 +10500,7 @@ pub mod test_http {
         let (controller, mut config) = checkpoint_buffered_output(engine, dir.path(), records);
         controller.stop().unwrap();
 
-        config.program_ir = Some(test_program_ir("v1"));
+        config.program_ir = Some(Arc::new(test_program_ir("v1")));
         config.global.dev_tweaks.splitter_chunk_size_records = Some(1);
         let output = &mut config
             .outputs
@@ -10592,7 +10699,7 @@ pub mod test_http {
         // The IR names the table by the persistent id that the test circuit gives its input.
         let config_for = |view: &str| {
             let mut config = parse_config(config_file.path().display().to_string()).unwrap();
-            config.program_ir = Some(program_ir_with_table("input", view));
+            config.program_ir = Some(Arc::new(program_ir_with_table("input", view)));
             config
         };
         let circuit = |view: &str| TestCircuit::Identity {
@@ -11645,7 +11752,7 @@ pub mod test_http {
             "outputs": {},
         }))
         .unwrap();
-        config.program_ir = Some(test_program_ir("v0"));
+        config.program_ir = Some(Arc::new(test_program_ir("v0")));
         std::fs::write(
             tempdir.path().join("config.json"),
             serde_json::to_vec(&config).unwrap(),
@@ -12132,5 +12239,32 @@ mod test_coordination_pull {
         let capabilities = coordination_capabilities(None);
         assert!(!capabilities.pull_resolved_checkpoint);
         assert!(capabilities.synchronized_inputs);
+    }
+}
+
+#[cfg(test)]
+mod default_log_filter_test {
+    use super::DEFAULT_LOG_FILTER;
+    use crate::test::log_capture::Log;
+    use tracing_subscriber::EnvFilter;
+
+    /// The default filter drops the warnings of the delta-rs transaction module, which can quote
+    /// a data file path, and keeps the warnings of other modules.
+    #[test]
+    fn the_default_filter_drops_delta_rs_transaction_warnings() {
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter(EnvFilter::try_new(DEFAULT_LOG_FILTER).unwrap())
+            .with_writer(log.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "deltalake_core::kernel::transaction", "path-2136");
+            tracing::warn!(target: "dbsp_adapters::server", "kept-2136");
+        });
+        let text = log.info_and_above();
+        assert!(!text.contains("path-2136"), "{text}");
+        assert!(text.contains("kept-2136"), "{text}");
     }
 }

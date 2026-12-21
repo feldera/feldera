@@ -148,7 +148,7 @@ public class ArgMinGCIncrementalTests extends StreamingTestBase {
         for (String prefix : TablePair.PREFIXES) {
             List<String> branches = new ArrayList<>();
             for (TablePair<Row> pair : pairs) {
-                // Grouping by g makes the key monotone only when g has LATENESS
+                // Grouping by g gives the key a waterline only when g has LATENESS
                 String[] groupings = pair.schema.hasLateness("g") ? new String[] { "g" } : new String[] { "", "k" };
                 for (String grouping : groupings) {
                     for (Aggregate aggregate : aggregates) {

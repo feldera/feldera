@@ -2,11 +2,13 @@ use crate::db::error::DBError;
 use crate::db::types::program::{ProgramConfig, ProgramInfo};
 use crate::pipeline_env::validate_pipeline_env;
 use feldera_types::config::{FtModel, PipelineConfig, RuntimeConfig};
+use feldera_types::error::debug_detail;
 use feldera_types::runtime_status::StorageStatusDetails;
 use regex::Regex;
 use serde::Serialize;
+use std::fmt::Display;
 use thiserror::Error as ThisError;
-use tracing::error;
+use tracing::{debug, error};
 
 // Utility functions related to types which are stored in the database.
 // The functions center around serialization, deserialization and validation.
@@ -209,9 +211,7 @@ pub(crate) fn validate_runtime_config(
             if runtime_config.fault_tolerance.is_enabled() {
                 let e = ValidationError::EnterpriseFeature("fault tolerance".to_string());
                 if log_if_invalid {
-                    error!(
-                        "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid runtime configuration due to: {e}"
-                    );
+                    log_incompatible_json("runtime configuration", value, &e);
                 }
                 return Err(e);
             }
@@ -232,18 +232,14 @@ pub(crate) fn validate_runtime_config(
             if let Err(e) = validate_pipeline_env(&runtime_config.env) {
                 let e = ValidationError::InvalidPipelineEnv(e);
                 if log_if_invalid {
-                    error!(
-                        "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid runtime configuration due to: {e}"
-                    );
+                    log_incompatible_json("runtime configuration", value, &e);
                 }
                 return Err(e);
             }
             if let Err(e) = runtime_config.dev_tweaks.validate() {
                 let e = ValidationError::InvalidDevTweaks(e);
                 if log_if_invalid {
-                    error!(
-                        "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid runtime configuration due to: {e}"
-                    );
+                    log_incompatible_json("runtime configuration", value, &e);
                 }
                 return Err(e);
             }
@@ -251,13 +247,25 @@ pub(crate) fn validate_runtime_config(
         }
         Err(e) => {
             if log_if_invalid {
-                error!(
-                    "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid runtime configuration due to: {e}"
-                );
+                log_incompatible_json("runtime configuration", value, &e);
             }
             Err(e)
         }
     }
+}
+
+/// Logs that a stored JSON `value` is no longer a valid `what`. The JSON can
+/// hold connector configurations with data file paths, and the error can quote
+/// a value of it, so both go to the `debug` level only.
+pub(crate) fn log_incompatible_json(what: &str, value: &serde_json::Value, error: &impl Display) {
+    error!(
+        "Backward incompatibility detected: a stored JSON is no longer a valid {what} \
+         (the JSON and the error are in the log at the debug level)"
+    );
+    debug!(
+        "The stored JSON is no longer a valid {what}: {}",
+        debug_detail(&format!("{error}; JSON: {value}"))
+    );
 }
 
 /// Deserializes generic JSON value into [`ProgramConfig`] and performs any additional validation.
@@ -271,9 +279,7 @@ pub(crate) fn validate_program_config(
     if let Err(e) = &deserialize_result
         && log_if_invalid
     {
-        error!(
-            "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid program configuration due to: {e}"
-        );
+        log_incompatible_json("program configuration", value, &e);
     }
     deserialize_result
 }
@@ -282,12 +288,11 @@ pub(crate) fn validate_program_config(
 pub(crate) fn validate_program_info(
     value: &serde_json::Value,
 ) -> Result<ProgramInfo, ValidationError> {
-    let deserialize_result = serde_json::from_value(value.clone())
+    // Reads the value in place: a copy of a large program information takes several GiB.
+    let deserialize_result = <ProgramInfo as serde::Deserialize>::deserialize(value)
         .map_err(|e| ValidationError::DeserializationFailed(e.to_string()));
     if let Err(e) = &deserialize_result {
-        error!(
-            "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid program information due to: {e}"
-        );
+        log_incompatible_json("program information", value, &e);
     }
     deserialize_result
 }
@@ -302,18 +307,14 @@ pub(crate) fn validate_deployment_config(
         Ok(deployment_config) => {
             if let Err(e) = validate_pipeline_env(&deployment_config.global.env) {
                 let e = ValidationError::InvalidPipelineEnv(e);
-                error!(
-                    "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid deployment configuration due to: {e}"
-                );
+                log_incompatible_json("deployment configuration", value, &e);
                 Err(e)
             } else {
                 Ok(deployment_config)
             }
         }
         Err(e) => {
-            error!(
-                "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid deployment configuration due to: {e}"
-            );
+            log_incompatible_json("deployment configuration", value, &e);
             Err(e)
         }
     }
@@ -326,9 +327,7 @@ pub(crate) fn validate_storage_status_details(
     let deserialize_result = serde_json::from_value(value.clone())
         .map_err(|e| ValidationError::DeserializationFailed(e.to_string()));
     if let Err(e) = &deserialize_result {
-        error!(
-            "Backward incompatibility detected: the following JSON:\n{value:#}\n\n... is no longer a valid storage status details due to: {e}"
-        );
+        log_incompatible_json("storage status details", value, &e);
     }
     deserialize_result
 }
@@ -776,5 +775,27 @@ mod tests {
             ),
             Err(ValidationError::InvalidPipelineEnv(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod log_test {
+    use super::validate_deployment_config;
+    use crate::test_log_capture::Capture;
+
+    /// A stored configuration that is no longer valid is not in the log at
+    /// the `info` level and above: it can name data files.
+    #[test]
+    fn an_invalid_stored_config_is_logged_at_debug_only() {
+        let value = serde_json::json!({
+            "inputs": {"c": {"path": "/data/customer=record-2136/orders.csv"}},
+            "workers": "not-a-number-2136",
+        });
+        let log = Capture::start();
+        assert!(validate_deployment_config(&value).is_err());
+        let other = log.info_and_above();
+        assert!(other.contains("deployment configuration"), "{other}");
+        assert!(!other.contains("2136"), "{other}");
+        assert!(log.debug().contains("record-2136"), "{}", log.debug());
     }
 }

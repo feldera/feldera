@@ -127,25 +127,48 @@ pub enum ViewIntegrals {
 
 impl Checkpoint {
     pub fn display_summary(&self) -> String {
-        let input_metadata = self
+        // The position of a connector can hold values of the data, for
+        // example an object key with a partition value or a bound of a
+        // timestamp column. The summary names the connectors that have one.
+        let mut input_metadata = self
             .input_metadata
             .0
-            .iter()
-            .map(|(name, value)| format!("    {name}: {}", serde_json::to_string(value).unwrap()))
-            .collect::<Vec<_>>()
-            .join("\n");
+            .keys()
+            .map(|name| format!("    {name}"))
+            .collect::<Vec<_>>();
+        input_metadata.sort();
+        let input_metadata = input_metadata.join("\n");
 
+        // The stored error texts can quote records, so the summary has the
+        // numbers of the errors and not their texts.
         let input_statistics = self
             .input_statistics
             .iter()
-            .map(|(name, value)| format!("    {name}: {}", serde_json::to_string(value).unwrap()))
+            .map(|(name, value)| {
+                let value = serde_json::json!({
+                    "circuit_input_records": value.circuit_input_records,
+                    "circuit_input_bytes": value.circuit_input_bytes,
+                    "num_transport_errors": value.num_transport_errors,
+                    "num_parse_errors": value.num_parse_errors,
+                });
+                format!("    {name}: {value}")
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
         let output_statistics = self
             .output_statistics
             .iter()
-            .map(|(name, value)| format!("    {name}: {}", serde_json::to_string(value).unwrap()))
+            .map(|(name, value)| {
+                let value = serde_json::json!({
+                    "transmitted_records": value.transmitted_records,
+                    "transmitted_bytes": value.transmitted_bytes,
+                    "num_encode_errors": value.num_encode_errors,
+                    "num_transport_errors": value.num_transport_errors,
+                    "snapshot_sent": value.snapshot_sent,
+                });
+                format!("    {name}: {value}")
+            })
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -166,7 +189,7 @@ impl Checkpoint {
   Checkpoint timestamp: {}
   Records processed before the checkpoint: {}
   Checkpoint metadata: {}
-  Checkpointed input connector state:
+  Input connectors with a checkpointed position (positions withheld):
 {}
   Checkpointed input connector metrics:
 {}
@@ -575,5 +598,64 @@ mod tests {
             restored.last().unwrap().index,
             (MAX_CONNECTOR_ERRORS + overflow - 1) as u64
         );
+    }
+}
+
+#[cfg(test)]
+mod summary_test {
+    use super::Checkpoint;
+
+    /// The summary of a checkpoint goes to the log at each resume. The error
+    /// texts that the checkpoint stores can quote records, so the summary has
+    /// the numbers of the errors and not their texts.
+    #[test]
+    fn the_summary_has_no_stored_error_text() {
+        const RECORD: &str = "record-value-2136";
+        let error = serde_json::json!({
+            "timestamp": "2026-12-15T10:00:00.000000Z",
+            "index": 1,
+            "tag": null,
+            "message": format!("Parse error (event #3): invalid value {RECORD}"),
+        });
+        let checkpoint: Checkpoint = serde_json::from_value(serde_json::json!({
+            "circuit": null,
+            "step": 3,
+            "config": { "workers": 4 },
+            "processed_records": 100,
+            "input_metadata": {
+                "orders.s3": { "key": format!("customer={RECORD}/part-0.json") },
+            },
+            "input_statistics": {
+                "orders.kafka": {
+                    "circuit_input_records": 10,
+                    "circuit_input_bytes": 100,
+                    "num_transport_errors": 1,
+                    "num_parse_errors": 5,
+                    "transport_errors": [error],
+                    "parse_errors": [error],
+                },
+            },
+            "output_statistics": {
+                "totals.http": {
+                    "transmitted_records": 10,
+                    "transmitted_bytes": 100,
+                    "num_encode_errors": 6,
+                    "num_transport_errors": 1,
+                    "encode_errors": [error],
+                    "transport_errors": [error],
+                },
+            },
+        }))
+        .unwrap();
+        // The checkpoint has the texts.
+        assert!(serde_json::to_string(&checkpoint).unwrap().contains(RECORD));
+        let summary = checkpoint.display_summary();
+        assert!(!summary.contains(RECORD), "{summary}");
+        assert!(summary.contains("\"num_parse_errors\":5"), "{summary}");
+        assert!(summary.contains("\"num_encode_errors\":6"), "{summary}");
+        assert!(summary.contains("orders.kafka"), "{summary}");
+        // A connector with a stored position is named, without the position.
+        assert!(summary.contains("orders.s3"), "{summary}");
+        assert!(!summary.contains("part-0.json"), "{summary}");
     }
 }

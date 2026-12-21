@@ -143,8 +143,6 @@ pub(crate) async fn list_pipeline_events(
     let events: Vec<PipelineMonitorEventSelectedInfo> = match selector {
         PipelineMonitorEventFieldSelector::All => state
             .db
-            .lock()
-            .await
             .list_pipeline_monitor_events_extended(*tenant_id, pipeline_name)
             .await?
             .into_iter()
@@ -152,8 +150,6 @@ pub(crate) async fn list_pipeline_events(
             .collect(),
         PipelineMonitorEventFieldSelector::Status => state
             .db
-            .lock()
-            .await
             .list_pipeline_monitor_events_short(*tenant_id, pipeline_name)
             .await?
             .into_iter()
@@ -202,8 +198,6 @@ pub(crate) async fn get_pipeline_event(
             PipelineMonitorEventFieldSelector::All => PipelineMonitorEventSelectedInfo::new_all(
                 state
                     .db
-                    .lock()
-                    .await
                     .get_latest_pipeline_monitor_event_extended(*tenant_id, pipeline_name)
                     .await?,
             ),
@@ -211,8 +205,6 @@ pub(crate) async fn get_pipeline_event(
                 PipelineMonitorEventSelectedInfo::new_status(
                     state
                         .db
-                        .lock()
-                        .await
                         .get_latest_pipeline_monitor_event_short(*tenant_id, pipeline_name)
                         .await?,
                 )
@@ -229,8 +221,6 @@ pub(crate) async fn get_pipeline_event(
             PipelineMonitorEventFieldSelector::All => PipelineMonitorEventSelectedInfo::new_all(
                 state
                     .db
-                    .lock()
-                    .await
                     .get_pipeline_monitor_event_extended(*tenant_id, pipeline_name, event_id)
                     .await?,
             ),
@@ -238,8 +228,6 @@ pub(crate) async fn get_pipeline_event(
                 PipelineMonitorEventSelectedInfo::new_status(
                     state
                         .db
-                        .lock()
-                        .await
                         .get_pipeline_monitor_event_short(*tenant_id, pipeline_name, event_id)
                         .await?,
                 )

@@ -44,18 +44,18 @@ import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.ExpressionCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Projection;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneClosureType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneExpression;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.IMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.ClosureMaybeHasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineExpression;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.ResolveReferences;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneTransferFunctions;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.MonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.NonMonotoneType;
-import org.dbsp.sqlCompiler.compiler.visitors.monotone.PartiallyMonotoneTuple;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.WaterlineTransferFunctions;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.HasWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.NoWaterline;
+import org.dbsp.sqlCompiler.compiler.visitors.monotone.TupleMaybeHasWaterline;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
-import org.dbsp.sqlCompiler.circuit.annotation.AlwaysMonotone;
+import org.dbsp.sqlCompiler.circuit.annotation.AlwaysHasWaterline;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBinaryExpression;
 import org.dbsp.sqlCompiler.ir.aggregate.DBSPMinMax;
@@ -100,20 +100,22 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Outer visitor for monotonicity dataflow analysis.
- * Detect almost "monotone" columns.  A column is almost monotone
- * if it is a monotone function applied to almost monotone columns.
- * Monotonicity is computed *on the expanded operator graph*.
+ * Outer visitor for the dataflow analysis of waterlines.
+ * Finds the columns of each stream that have a waterline, and the function that computes each
+ * waterline from the waterlines of the inputs of the operator.
+ * The waterline of a column at a step is a lower bound of the column in every row that the
+ * stream inserts or deletes at a later step.
+ * The analysis is computed *on the expanded operator graph*.
  * See the ExpandOperators class. */
-public class Monotonicity extends CircuitVisitor {
-    public static class MonotonicityInformation {
-        /** For each operator the list of its output monotone columns. */
-        final Map<OutputPort, MonotoneExpression> monotonicity;
+public class WaterlineAnalysis extends CircuitVisitor {
+    public static class WaterlineInformation {
+        /** For each operator the list of its output columns that have a waterline. */
+        final Map<OutputPort, WaterlineExpression> waterlines;
         /** List of operators in the expanded graph. */
         final Set<DBSPOperator> expandedGraph;
 
-        MonotonicityInformation() {
-            this.monotonicity = new HashMap<>();
+        WaterlineInformation() {
+            this.waterlines = new HashMap<>();
             this.expandedGraph = new HashSet<>();
         }
 
@@ -131,50 +133,50 @@ public class Monotonicity extends CircuitVisitor {
             }
         }
 
-        void put(OutputPort operator, MonotoneExpression expression) {
+        void put(OutputPort operator, WaterlineExpression expression) {
             Utilities.enforce(this.expandedGraph.contains(operator.node()));
-            Utilities.putNew(this.monotonicity, operator, expression);
+            Utilities.putNew(this.waterlines, operator, expression);
         }
 
         @Nullable
-        MonotoneExpression get(OutputPort port) {
+        WaterlineExpression get(OutputPort port) {
             if (!this.expandedGraph.contains(port.node()))
                 throw new InternalCompilerError("Querying operator that is not in the expanded graph " + port.node());
-            return this.monotonicity.get(port);
+            return this.waterlines.get(port);
         }
 
         @Nullable
-        MonotoneExpression get(DBSPSimpleOperator operator) {
+        WaterlineExpression get(DBSPSimpleOperator operator) {
             return this.get(operator.outputPort());
         }
     }
 
-    final MonotonicityInformation info;
+    final WaterlineInformation info;
 
     @Nullable
-    public MonotoneExpression getMonotoneExpression(DBSPSimpleOperator operator) {
+    public WaterlineExpression getWaterlineExpression(DBSPSimpleOperator operator) {
         return this.info.get(operator.outputPort());
     }
 
     @Nullable
-    public MonotoneExpression getMonotoneExpression(OutputPort port) {
+    public WaterlineExpression getWaterlineExpression(OutputPort port) {
         if (port.node().is(DBSPSimpleOperator.class))
-            return this.getMonotoneExpression(port.simpleNode());
+            return this.getWaterlineExpression(port.simpleNode());
         return null;
     }
 
-    public Monotonicity(DBSPCompiler compiler) {
+    public WaterlineAnalysis(DBSPCompiler compiler) {
         super(compiler);
-        this.info = new MonotonicityInformation();
+        this.info = new WaterlineInformation();
     }
 
-    void set(DBSPSimpleOperator operator, @Nullable MonotoneExpression value) {
-        if (value == null || !value.mayBeMonotone())
+    void set(DBSPSimpleOperator operator, @Nullable WaterlineExpression value) {
+        if (value == null || !value.mayHaveWaterline())
             return;
         DBSPType bodyType = getBodyType(value).getType();
         DBSPType rowType = operator.outputPort().getOutputRowType();
         Utilities.enforce(bodyType.sameType(rowType),
-                () -> "Monotonicity of " + operator + " has type\n" + bodyType + " but its rows have type\n" + rowType);
+                () -> "Waterline type of " + operator + " is\n" + bodyType + " but its rows have type\n" + rowType);
         Logger.INSTANCE.belowLevel(this, 2)
                 .append(operator.operation)
                 .append(" ")
@@ -186,13 +188,13 @@ public class Monotonicity extends CircuitVisitor {
     }
 
     @Nullable
-    MonotoneExpression identity(DBSPSimpleOperator operator, IMaybeMonotoneType projection, boolean pairOfReferences) {
-        if (!projection.mayBeMonotone())
+    WaterlineExpression identity(DBSPSimpleOperator operator, IMaybeHasWaterline projection, boolean pairOfReferences) {
+        if (!projection.mayHaveWaterline())
             return null;
         DBSPType varType = projection.getType();
         DBSPExpression body;
         DBSPVariablePath var;
-        MonotoneTransferFunctions.ArgumentKind argumentType;
+        WaterlineTransferFunctions.ArgumentKind argumentType;
         if (pairOfReferences) {
             DBSPTypeTupleBase tpl = varType.to(DBSPTypeTupleBase.class);
             DBSPType finalVarType = varType;
@@ -200,25 +202,25 @@ public class Monotonicity extends CircuitVisitor {
             varType = tpl.makeRelatedTupleType(Linq.list(tpl.tupFields[0].ref(), tpl.tupFields[1].ref()));
             var = varType.var();
             body = tpl.makeTuple(var.field(0).deref(), var.deepCopy().field(1).deref());
-            argumentType = MonotoneTransferFunctions.ArgumentKind.IndexedZSet;
+            argumentType = WaterlineTransferFunctions.ArgumentKind.IndexedZSet;
         } else {
             varType = varType.ref();
             var = varType.var();
             body = var.deref();
-            argumentType = MonotoneTransferFunctions.ArgumentKind.ZSet;
+            argumentType = WaterlineTransferFunctions.ArgumentKind.ZSet;
         }
         DBSPClosureExpression closure = body.closure(var);
         // Invoke inner visitor.
-        MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
+        WaterlineTransferFunctions analyzer = new WaterlineTransferFunctions(
                 this.compiler(), operator, argumentType, projection);
         return Objects.requireNonNull(analyzer.applyAnalysis(closure));
     }
 
     @Override
     public void postorder(DBSPDelayedIntegralOperator integral) {
-        // normally this operator is not monotone, but it is when applied to
+        // normally the output of this operator has no waterline, but it has one when applied to
         // the 'NOW' input (or an indexed version of it).
-        boolean monotone = integral.hasAnnotation(a -> a.is(AlwaysMonotone.class));
+        boolean monotone = integral.hasAnnotation(a -> a.is(AlwaysHasWaterline.class));
         if (monotone) {
             this.identity(integral);
         }
@@ -226,12 +228,12 @@ public class Monotonicity extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPHopOperator node) {
-        MonotoneExpression input = this.getMonotoneExpression(node.input());
+        WaterlineExpression input = this.getWaterlineExpression(node.input());
         if (input == null)
             return;
-        if (!input.mayBeMonotone())
+        if (!input.mayHaveWaterline())
             return;
-        IMaybeMonotoneType projection = getBodyType(input);
+        IMaybeHasWaterline projection = getBodyType(input);
         DBSPTypeTuple varType = projection.getType().to(DBSPTypeTuple.class);
 
         DBSPVariablePath var = new DBSPVariablePath(varType.ref());
@@ -249,9 +251,9 @@ public class Monotonicity extends CircuitVisitor {
         fields[varType.size() + 1] = fields[varType.size()].deepCopy();
         DBSPExpression body = new DBSPTupleExpression(fields);
         DBSPClosureExpression closure = body.closure(var);
-        MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
-                this.compiler(), node, MonotoneTransferFunctions.ArgumentKind.ZSet, projection);
-        MonotoneExpression result = analyzer.applyAnalysis(closure);
+        WaterlineTransferFunctions analyzer = new WaterlineTransferFunctions(
+                this.compiler(), node, WaterlineTransferFunctions.ArgumentKind.ZSet, projection);
+        WaterlineExpression result = analyzer.applyAnalysis(closure);
         this.set(node, result);
     }
 
@@ -260,15 +262,15 @@ public class Monotonicity extends CircuitVisitor {
         // A source has no waterline if none of its remaining columns declares LATENESS.
         if (!Linq.any(node.metadata.getColumns(), column -> column.lateness != null))
             return;
-        List<IMaybeMonotoneType> fields = new ArrayList<>();
+        List<IMaybeHasWaterline> fields = new ArrayList<>();
         for (InputColumnMetadata metadata: node.metadata.getColumns()) {
-            IMaybeMonotoneType columnType = NonMonotoneType.nonMonotone(metadata.type);
+            IMaybeHasWaterline columnType = NoWaterline.noWaterline(metadata.type);
             if (metadata.lateness != null)
-                columnType = new MonotoneType(metadata.type);
+                columnType = new HasWaterline(metadata.type);
             fields.add(columnType);
         }
-        IMaybeMonotoneType projection = new PartiallyMonotoneTuple(fields, false, false);
-        MonotoneExpression result = this.identity(node, projection, false);
+        IMaybeHasWaterline projection = new TupleMaybeHasWaterline(fields, false, false);
+        WaterlineExpression result = this.identity(node, projection, false);
         this.set(node, result);
     }
 
@@ -289,101 +291,101 @@ public class Monotonicity extends CircuitVisitor {
             return;
         }
 
-        // A column with a LATENESS declaration is monotone; every other column keeps
-        // the monotonicity of the view's input.  InsertLimiters assembles the matching
+        // A column with a LATENESS declaration has a waterline; every other column keeps
+        // the waterline information of the view's input.  InsertLimiters assembles the matching
         // waterline from the declarations and from the input's waterline.
         Utilities.enforce(node.metadata.columns.size() == tuple.size());
-        MonotoneExpression input = this.getMonotoneExpression(node.input());
-        PartiallyMonotoneTuple inherited = (input == null) ? null :
-                getBodyType(input).to(PartiallyMonotoneTuple.class);
-        List<IMaybeMonotoneType> fields = new ArrayList<>();
+        WaterlineExpression input = this.getWaterlineExpression(node.input());
+        TupleMaybeHasWaterline inherited = (input == null) ? null :
+                getBodyType(input).to(TupleMaybeHasWaterline.class);
+        List<IMaybeHasWaterline> fields = new ArrayList<>();
         for (int index = 0; index < tuple.size(); index++) {
             DBSPType columnType = tuple.getFieldType(index);
-            IMaybeMonotoneType fieldType;
+            IMaybeHasWaterline fieldType;
             if (node.metadata.columns.get(index).lateness != null)
-                fieldType = new MonotoneType(columnType);
+                fieldType = new HasWaterline(columnType);
             else if (inherited != null)
                 fieldType = inherited.getFieldType(index);
             else
-                fieldType = NonMonotoneType.nonMonotone(columnType);
+                fieldType = NoWaterline.noWaterline(columnType);
             fields.add(fieldType);
         }
-        IMaybeMonotoneType projection = new PartiallyMonotoneTuple(fields, false, false);
-        MonotoneExpression result = this.identity(node, projection, false);
+        IMaybeHasWaterline projection = new TupleMaybeHasWaterline(fields, false, false);
+        WaterlineExpression result = this.identity(node, projection, false);
         this.set(node, result);
     }
 
     @Override
     public void postorder(DBSPSourceMapOperator node) {
         // Indexed sources are created by a pass that runs after this analysis
-        throw new InternalCompilerError("Monotonicity analysis reached an indexed source", node);
+        throw new InternalCompilerError("Waterline analysis reached an indexed source", node);
     }
 
     void identity(DBSPUnaryOperator node) {
-        MonotoneExpression input = this.getMonotoneExpression(node.input());
+        WaterlineExpression input = this.getWaterlineExpression(node.input());
         if (input == null)
             return;
         boolean pairOfReferences = node.getType().is(DBSPTypeIndexedZSet.class);
-        MonotoneExpression output = this.identity(node, getBodyType(input), pairOfReferences);
+        WaterlineExpression output = this.identity(node, getBodyType(input), pairOfReferences);
         this.set(node, output);
     }
 
     /** Given an expression that is expected to represent a closure,
-     * get the monotonicity information of its body. */
-    static IMaybeMonotoneType getBodyType(MonotoneExpression expression) {
-        MonotoneClosureType closure = expression.getMonotoneType().to(MonotoneClosureType.class);
+     * get the waterline information of its body. */
+    static IMaybeHasWaterline getBodyType(WaterlineExpression expression) {
+        ClosureMaybeHasWaterline closure = expression.getWaterlineType().to(ClosureMaybeHasWaterline.class);
         return closure.getBodyType();
     }
 
     @Override
     public void postorder(DBSPMapIndexOperator node) {
-        MonotoneExpression inputFunction = this.getMonotoneExpression(node.input());
+        WaterlineExpression inputFunction = this.getWaterlineExpression(node.input());
         if (inputFunction == null)
             return;
 
-        IMaybeMonotoneType sourceType = getBodyType(inputFunction);
+        IMaybeHasWaterline sourceType = getBodyType(inputFunction);
         DBSPExpression function = node.getFunction();
-        MonotoneTransferFunctions mm = new MonotoneTransferFunctions(this
+        WaterlineTransferFunctions mm = new WaterlineTransferFunctions(this
                 .compiler(), node,
-                MonotoneTransferFunctions.ArgumentKind.fromType(node.input().outputType()),
+                WaterlineTransferFunctions.ArgumentKind.fromType(node.input().outputType()),
                 sourceType);
-        MonotoneExpression result = mm.applyAnalysis(function);
+        WaterlineExpression result = mm.applyAnalysis(function);
         if (result == null)
             return;
         this.set(node, result);
     }
 
     public void processJoinBase(DBSPJoinBaseOperator node) {
-        MonotoneExpression left = this.getMonotoneExpression(node.left());
-        MonotoneExpression right = this.getMonotoneExpression(node.right());
+        WaterlineExpression left = this.getWaterlineExpression(node.left());
+        WaterlineExpression right = this.getWaterlineExpression(node.right());
         if (left == null && right == null)
             return;
-        PartiallyMonotoneTuple leftType;
+        TupleMaybeHasWaterline leftType;
         if (left != null) {
-            leftType = getBodyType(left).to(PartiallyMonotoneTuple.class);
+            leftType = getBodyType(left).to(TupleMaybeHasWaterline.class);
         } else {
             DBSPType source = node.left().getOutputIndexedZSetType().getKVType();
-            leftType = NonMonotoneType.nonMonotone(source).to(PartiallyMonotoneTuple.class);
+            leftType = NoWaterline.noWaterline(source).to(TupleMaybeHasWaterline.class);
         }
-        PartiallyMonotoneTuple rightType;
+        TupleMaybeHasWaterline rightType;
         if (right != null) {
-            rightType = getBodyType(right).to(PartiallyMonotoneTuple.class);
+            rightType = getBodyType(right).to(TupleMaybeHasWaterline.class);
         } else {
             DBSPType source = node.right().getOutputIndexedZSetType().getKVType();
-            rightType = NonMonotoneType.nonMonotone(source).to(PartiallyMonotoneTuple.class);
+            rightType = NoWaterline.noWaterline(source).to(TupleMaybeHasWaterline.class);
         }
 
-        IMaybeMonotoneType leftKeyType = leftType.getFieldType(0);
-        IMaybeMonotoneType rightKeyType = rightType.getFieldType(0);
-        IMaybeMonotoneType leftValueType = leftType.getFieldType(1);
-        IMaybeMonotoneType rightValueType = rightType.getFieldType(1);
+        IMaybeHasWaterline leftKeyType = leftType.getFieldType(0);
+        IMaybeHasWaterline rightKeyType = rightType.getFieldType(0);
+        IMaybeHasWaterline leftValueType = leftType.getFieldType(1);
+        IMaybeHasWaterline rightValueType = rightType.getFieldType(1);
 
-        IMaybeMonotoneType keyType = leftKeyType.union(rightKeyType);
-        MonotoneTransferFunctions mm = new MonotoneTransferFunctions(
+        IMaybeHasWaterline keyType = leftKeyType.union(rightKeyType);
+        WaterlineTransferFunctions mm = new WaterlineTransferFunctions(
                 this.compiler(), node,
-                MonotoneTransferFunctions.ArgumentKind.Join,
+                WaterlineTransferFunctions.ArgumentKind.Join,
                 keyType, leftValueType, rightValueType);
-        MonotoneExpression result = mm.applyAnalysis(node.getFunction());
+        WaterlineExpression result = mm.applyAnalysis(node.getFunction());
         if (result == null)
             return;
         this.set(node, result);
@@ -399,56 +401,56 @@ public class Monotonicity extends CircuitVisitor {
         this.processJoinBase(node);
     }
 
-    /** The monotone type of {@code first} restricted to the key fields that are monotone in
-     * {@code second}.  All value fields in the result are non-monotone.
-     * @param first   Monotone type of an indexed Z-set; the result has this type.
-     * @param second  Monotone type of an indexed Z-set with the same key type. */
-    static PartiallyMonotoneTuple commonKey(IMaybeMonotoneType first, IMaybeMonotoneType second) {
-        PartiallyMonotoneTuple firstKeyValue = first.to(PartiallyMonotoneTuple.class);
-        PartiallyMonotoneTuple secondKeyValue = second.to(PartiallyMonotoneTuple.class);
-        IMaybeMonotoneType key = firstKeyValue.getFieldType(0)
+    /** The type of {@code first}, where a key field has a waterline only if it also has one in
+     * {@code second}.  No value field in the result has a waterline.
+     * @param first   Type of an indexed Z-set with waterline information; the result has this type.
+     * @param second  Type of an indexed Z-set with the same key type, with waterline information. */
+    static TupleMaybeHasWaterline commonKey(IMaybeHasWaterline first, IMaybeHasWaterline second) {
+        TupleMaybeHasWaterline firstKeyValue = first.to(TupleMaybeHasWaterline.class);
+        TupleMaybeHasWaterline secondKeyValue = second.to(TupleMaybeHasWaterline.class);
+        IMaybeHasWaterline key = firstKeyValue.getFieldType(0)
             .intersection(secondKeyValue.getFieldType(0));
         DBSPTypeTupleBase valueType = firstKeyValue.getFieldType(1)
             .getType().to(DBSPTypeTupleBase.class);
-        return new PartiallyMonotoneTuple(
-                Linq.list(key, PartiallyMonotoneTuple.noMonotoneFields(valueType)), true, false);
+        return new TupleMaybeHasWaterline(
+                Linq.list(key, TupleMaybeHasWaterline.noWaterlineFields(valueType)), true, false);
     }
 
     /** A right change retracts or re-emits old left rows with the key of the right change,
      * so WL(output[key]) = min(WL(left[key]), WL(right[key])). No value field has a waterline. */
     @Override
     public void postorder(DBSPAntiJoinOperator node) {
-        MonotoneExpression left = this.getMonotoneExpression(node.left());
-        MonotoneExpression right = this.getMonotoneExpression(node.right());
+        WaterlineExpression left = this.getWaterlineExpression(node.left());
+        WaterlineExpression right = this.getWaterlineExpression(node.right());
         if (left == null || right == null)
             return;
-        PartiallyMonotoneTuple outputType = commonKey(getBodyType(left), getBodyType(right));
-        if (!outputType.getFieldType(0).mayBeMonotone())
+        TupleMaybeHasWaterline outputType = commonKey(getBodyType(left), getBodyType(right));
+        if (!outputType.getFieldType(0).mayHaveWaterline())
             return;
-        MonotoneExpression output = this.identity(node, outputType, true);
+        WaterlineExpression output = this.identity(node, outputType, true);
         this.set(node, output);
     }
 
     @Override
     public void postorder(DBSPStreamAntiJoinOperator node) {
-        // Preserve monotonicity of left input
-        MonotoneExpression input = this.getMonotoneExpression(node.left());
+        // Preserve the waterlines of the left input
+        WaterlineExpression input = this.getWaterlineExpression(node.left());
         if (input == null)
             return;
-        MonotoneExpression output = this.identity(node, getBodyType(input), true);
+        WaterlineExpression output = this.identity(node, getBodyType(input), true);
         this.set(node, output);
     }
 
     @Override
     public void postorder(DBSPFlatMapOperator node) {
-        MonotoneExpression inputFunction = this.getMonotoneExpression(node.input());
+        WaterlineExpression inputFunction = this.getWaterlineExpression(node.input());
         if (inputFunction == null)
             return;
-        MonotoneTransferFunctions mm = new MonotoneTransferFunctions(
+        WaterlineTransferFunctions mm = new WaterlineTransferFunctions(
                 this.compiler(), node,
-                MonotoneTransferFunctions.ArgumentKind.fromType(node.input().outputType()),
+                WaterlineTransferFunctions.ArgumentKind.fromType(node.input().outputType()),
                 getBodyType(inputFunction));
-        MonotoneExpression result = mm.applyAnalysis(node.getFunction());
+        WaterlineExpression result = mm.applyAnalysis(node.getFunction());
         if (result == null)
             return;
         this.set(node, result);
@@ -457,36 +459,36 @@ public class Monotonicity extends CircuitVisitor {
     @Override
     public void postorder(DBSPMapOperator node) {
         OutputPort input = node.input();
-        MonotoneExpression inputFunction = this.getMonotoneExpression(input);
+        WaterlineExpression inputFunction = this.getWaterlineExpression(input);
         if (inputFunction == null)
             return;
-        MonotoneTransferFunctions mm = new MonotoneTransferFunctions(
+        WaterlineTransferFunctions mm = new WaterlineTransferFunctions(
                 this.compiler(), node,
-                MonotoneTransferFunctions.ArgumentKind.fromType(input.outputType()),
+                WaterlineTransferFunctions.ArgumentKind.fromType(input.outputType()),
                 getBodyType(inputFunction));
-        MonotoneExpression result = mm.applyAnalysis(node.getFunction());
+        WaterlineExpression result = mm.applyAnalysis(node.getFunction());
         if (result == null)
             return;
         this.set(node, result);
     }
 
     void sumOrDifference(DBSPSimpleOperator node) {
-        List<MonotoneExpression> inputFunctions = Linq.map(node.inputs, this::getMonotoneExpression);
-        // All the inputs must be monotone for the result to have a chance of being monotone
+        List<WaterlineExpression> inputFunctions = Linq.map(node.inputs, this::getWaterlineExpression);
+        // All the inputs must have waterlines for the result to have a chance of having one
         if (inputFunctions.contains(null))
             return;
-        if (Linq.any(inputFunctions, f -> !f.mayBeMonotone()))
+        if (Linq.any(inputFunctions, f -> !f.mayHaveWaterline()))
             return;
 
-        List<IMaybeMonotoneType> types = Linq.map(inputFunctions, Monotonicity::getBodyType);
-        IMaybeMonotoneType resultType = IMaybeMonotoneType.intersection(types);
-        if (!resultType.mayBeMonotone())
+        List<IMaybeHasWaterline> types = Linq.map(inputFunctions, WaterlineAnalysis::getBodyType);
+        IMaybeHasWaterline resultType = IMaybeHasWaterline.intersection(types);
+        if (!resultType.mayHaveWaterline())
             return;
 
         boolean pairOfReferences = node.getType().is(DBSPTypeIndexedZSet.class);
         // This function is not exactly correct, since it has a single input,
         // whereas sum has N inputs, but it will only be used for its result type.
-        MonotoneExpression result = this.identity(node, resultType, pairOfReferences);
+        WaterlineExpression result = this.identity(node, resultType, pairOfReferences);
         this.set(node, result);
     }
 
@@ -507,17 +509,17 @@ public class Monotonicity extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPDeindexOperator node) {
-        MonotoneExpression inputFunction = this.getMonotoneExpression(node.input());
+        WaterlineExpression inputFunction = this.getWaterlineExpression(node.input());
         if (inputFunction == null)
             return;
-        PartiallyMonotoneTuple tuple = getBodyType(inputFunction).to(PartiallyMonotoneTuple.class);
-        IMaybeMonotoneType value = tuple.getFieldType(1);
-        if (!value.mayBeMonotone())
+        TupleMaybeHasWaterline tuple = getBodyType(inputFunction).to(TupleMaybeHasWaterline.class);
+        IMaybeHasWaterline value = tuple.getFieldType(1);
+        if (!value.mayHaveWaterline())
             return;
-        MonotoneTransferFunctions mm = new MonotoneTransferFunctions(
+        WaterlineTransferFunctions mm = new WaterlineTransferFunctions(
                 this.compiler(), node,
-                MonotoneTransferFunctions.ArgumentKind.IndexedZSet, getBodyType(inputFunction));
-        MonotoneExpression result = mm.applyAnalysis(node.getFunction());
+                WaterlineTransferFunctions.ArgumentKind.IndexedZSet, getBodyType(inputFunction));
+        WaterlineExpression result = mm.applyAnalysis(node.getFunction());
         if (result == null)
             return;
         this.set(node, result);
@@ -541,11 +543,11 @@ public class Monotonicity extends CircuitVisitor {
     @Override
     public void postorder(DBSPBinaryDistinctOperator node) {
         // The right input is the delta.
-        MonotoneExpression input = this.getMonotoneExpression(node.right());
+        WaterlineExpression input = this.getWaterlineExpression(node.right());
         if (input == null)
             return;
         boolean pairOfReferences = node.getType().is(DBSPTypeIndexedZSet.class);
-        MonotoneExpression output = this.identity(node, getBodyType(input), pairOfReferences);
+        WaterlineExpression output = this.identity(node, getBodyType(input), pairOfReferences);
         this.set(node, output);
     }
 
@@ -571,24 +573,24 @@ public class Monotonicity extends CircuitVisitor {
         if (node.lowerUnbounded) {
             // Unbounded windows
             // Rows enter the window only through its upper bound, or as new input rows;
-            MonotoneExpression input = this.getMonotoneExpression(node.left());
+            WaterlineExpression input = this.getWaterlineExpression(node.left());
             if (input == null)
                 return;
             // The output key will have a waterline only if the input key does.
             // Without a lower bound, the window admits new input rows with arbitrarily
             // small keys, which are immediately emitted to the output.
-            IMaybeMonotoneType inputKey = getBodyType(input).to(PartiallyMonotoneTuple.class).getFieldType(0);
-            if (!inputKey.mayBeMonotone())
+            IMaybeHasWaterline inputKey = getBodyType(input).to(TupleMaybeHasWaterline.class).getFieldType(0);
+            if (!inputKey.mayHaveWaterline())
                 return;
         }
 
         // All rows the window emits have keys larger than the lower bound of
-        // the previous step, so the key is monotone.
+        // the previous step, so the key has a waterline.
         DBSPTypeIndexedZSet type = node.getOutputIndexedZSetType();
-        PartiallyMonotoneTuple value = PartiallyMonotoneTuple.noMonotoneFields(
+        TupleMaybeHasWaterline value = TupleMaybeHasWaterline.noWaterlineFields(
                 type.elementType.to(DBSPTypeTupleBase.class));
-        PartiallyMonotoneTuple output = new PartiallyMonotoneTuple(
-                Linq.list(new MonotoneType(type.keyType), value), true, false);
+        TupleMaybeHasWaterline output = new TupleMaybeHasWaterline(
+                Linq.list(new HasWaterline(type.keyType), value), true, false);
         this.set(node, this.identity(node, output, true));
     }
 
@@ -634,10 +636,10 @@ public class Monotonicity extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPLagOperator node) {
-        MonotoneExpression input = this.getMonotoneExpression(node.input());
+        WaterlineExpression input = this.getWaterlineExpression(node.input());
         if (input == null)
             return;
-        IMaybeMonotoneType projection = Monotonicity.getBodyType(input);
+        IMaybeHasWaterline projection = WaterlineAnalysis.getBodyType(input);
         // The lag operator function has 2 inputs, although the operator has
         // a single input.  The first parameter is actually fed from the
         // operator's input.  The second parameter is fed from the lagged version of
@@ -668,10 +670,10 @@ public class Monotonicity extends CircuitVisitor {
         DBSPExpression transfer = new DBSPRawTupleExpression(
                 kx.field(0).deref(), dataPart).closure(kx).reduce(this.compiler())
                 .ensureTree(this.compiler());
-        MonotoneTransferFunctions mm = new MonotoneTransferFunctions(
+        WaterlineTransferFunctions mm = new WaterlineTransferFunctions(
                 this.compiler(), node,
-                MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
-        MonotoneExpression result = mm.applyAnalysis(transfer);
+                WaterlineTransferFunctions.ArgumentKind.IndexedZSet, projection);
+        WaterlineExpression result = mm.applyAnalysis(transfer);
         if (result == null)
             return;
         this.set(node, result);
@@ -682,30 +684,30 @@ public class Monotonicity extends CircuitVisitor {
         // The output timestamp has a waterline only when the match condition is >= or >
         if (!node.isLeftAfterRight())
             return;
-        MonotoneExpression left = this.getMonotoneExpression(node.left());
-        MonotoneExpression right = this.getMonotoneExpression(node.right());
+        WaterlineExpression left = this.getWaterlineExpression(node.left());
+        WaterlineExpression right = this.getWaterlineExpression(node.right());
         if (left == null && right == null)
             return;
-        PartiallyMonotoneTuple leftType;
+        TupleMaybeHasWaterline leftType;
         if (left != null) {
-            leftType = getBodyType(left).to(PartiallyMonotoneTuple.class);
+            leftType = getBodyType(left).to(TupleMaybeHasWaterline.class);
         } else {
             DBSPType source = node.left().getOutputIndexedZSetType().getKVType();
-            leftType = NonMonotoneType.nonMonotone(source).to(PartiallyMonotoneTuple.class);
+            leftType = NoWaterline.noWaterline(source).to(TupleMaybeHasWaterline.class);
         }
-        PartiallyMonotoneTuple rightType;
+        TupleMaybeHasWaterline rightType;
         if (right != null) {
-            rightType = getBodyType(right).to(PartiallyMonotoneTuple.class);
+            rightType = getBodyType(right).to(TupleMaybeHasWaterline.class);
         } else {
             DBSPType source = node.right().getOutputIndexedZSetType().getKVType();
-            rightType = NonMonotoneType.nonMonotone(source).to(PartiallyMonotoneTuple.class);
+            rightType = NoWaterline.noWaterline(source).to(TupleMaybeHasWaterline.class);
         }
 
-        IMaybeMonotoneType leftValueMonoType = leftType.getFieldType(1);
-        IMaybeMonotoneType rightValueMonoType = rightType.getFieldType(1);
-        IMaybeMonotoneType leftKeyMonoType = leftType.getFieldType(0);
-        IMaybeMonotoneType rightKeyMonoType = rightType.getFieldType(0);
-        IMaybeMonotoneType keyMonoType = leftKeyMonoType.union(rightKeyMonoType);
+        IMaybeHasWaterline leftValueMonoType = leftType.getFieldType(1);
+        IMaybeHasWaterline rightValueMonoType = rightType.getFieldType(1);
+        IMaybeHasWaterline leftKeyMonoType = leftType.getFieldType(0);
+        IMaybeHasWaterline rightKeyMonoType = rightType.getFieldType(0);
+        IMaybeHasWaterline keyMonoType = leftKeyMonoType.union(rightKeyMonoType);
 
         // We expect ASOF joins to look like projections.
         Projection projection = new Projection(this.compiler(), true, false);
@@ -775,11 +777,11 @@ public class Monotonicity extends CircuitVisitor {
         DBSPTupleExpression tuple = new DBSPTupleExpression(fields, false);
         DBSPClosureExpression closure = tuple.closure(k, l, r);
 
-        MonotoneTransferFunctions mm = new MonotoneTransferFunctions(
+        WaterlineTransferFunctions mm = new WaterlineTransferFunctions(
                 this.compiler(), node,
-                MonotoneTransferFunctions.ArgumentKind.Join,
+                WaterlineTransferFunctions.ArgumentKind.Join,
                 keyMonoType, leftValueMonoType, rightValueMonoType);
-        MonotoneExpression result = mm.applyAnalysis(closure);
+        WaterlineExpression result = mm.applyAnalysis(closure);
         if (result == null)
             return;
         this.set(node, result);
@@ -787,7 +789,7 @@ public class Monotonicity extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPFilterOperator node) {
-        MonotoneExpression input = this.getMonotoneExpression(node.input());
+        WaterlineExpression input = this.getWaterlineExpression(node.input());
         if (input == null)
             return;
         boolean pairOfReferences = node.getType().is(DBSPTypeIndexedZSet.class);
@@ -808,8 +810,8 @@ public class Monotonicity extends CircuitVisitor {
                     .newline();
         }
 
-        IMaybeMonotoneType projection = getBodyType(input);
-        if (!projection.mayBeMonotone())
+        IMaybeHasWaterline projection = getBodyType(input);
+        if (!projection.mayHaveWaterline())
             return;
         DBSPTypeTupleBase tuple = projection.getType().to(DBSPTypeTupleBase.class);
         DBSPVariablePath var = node.getClosureFunction().parameters[0].asVariable();
@@ -824,24 +826,24 @@ public class Monotonicity extends CircuitVisitor {
             fields[i] = field;
         }
         DBSPClosureExpression closure = tuple.makeTuple(fields).closure(var);
-        MonotoneTransferFunctions.ArgumentKind argumentType = MonotoneTransferFunctions.ArgumentKind.ZSet;
-        MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
+        WaterlineTransferFunctions.ArgumentKind argumentType = WaterlineTransferFunctions.ArgumentKind.ZSet;
+        WaterlineTransferFunctions analyzer = new WaterlineTransferFunctions(
                 this.compiler(), node, argumentType, projection);
-        MonotoneExpression output = Objects.requireNonNull(analyzer.applyAnalysis(closure));
+        WaterlineExpression output = Objects.requireNonNull(analyzer.applyAnalysis(closure));
         this.set(node, output);
     }
 
     /** Create a NoExpression with the specified type.
-     * NoExpressions are never monotone, so we can use them as placeholders for
+     * NoExpressions never have a waterline, so we can use them as placeholders for
      * expressions that we do not want to look at.
      * *DOES NOT WORK PROPERLY FOR EMPTY TUPLES. */
     static DBSPExpression makeNoExpression(DBSPType type) {
         if (type.is(DBSPTypeBaseType.class) || type.is(DBSPTypeArray.class) || type.is(DBSPTypeMap.class)) {
             return new NoExpression(type);
         } else if (type.is(DBSPTypeTupleBase.class)) {
-            // Tricky if the tuple is empty, this *will* be monotone!
+            // Tricky if the tuple is empty, this *will* have a waterline!
             DBSPTypeTupleBase tuple = type.to(DBSPTypeTupleBase.class);
-            DBSPExpression[] fields = Linq.map(tuple.tupFields, Monotonicity::makeNoExpression, DBSPExpression.class);
+            DBSPExpression[] fields = Linq.map(tuple.tupFields, WaterlineAnalysis::makeNoExpression, DBSPExpression.class);
             return tuple.makeTuple(fields);
         } else if (type.is(DBSPTypeRef.class)) {
             return makeNoExpression(type.ref()).borrow();
@@ -849,7 +851,7 @@ public class Monotonicity extends CircuitVisitor {
             // Can happen for e.g., user-defined aggregates
             return new NoExpression(type);
         } else {
-            throw new InternalCompilerError("Monotonicity information for type " + type,
+            throw new InternalCompilerError("Waterline information for type " + type,
                     type.getNode());
         }
     }
@@ -857,13 +859,13 @@ public class Monotonicity extends CircuitVisitor {
     public void aggregate(DBSPSimpleOperator node) {
         // Input type is IndexedZSet<key, tuple>
         // Output type is IndexedZSet<key, aggregateType>
-        MonotoneExpression inputValue = this.getMonotoneExpression(node.inputs.get(0));
+        WaterlineExpression inputValue = this.getWaterlineExpression(node.inputs.get(0));
         if (inputValue == null)
             return;
-        IMaybeMonotoneType projection = Monotonicity.getBodyType(inputValue);
-        PartiallyMonotoneTuple tuple = projection.to(PartiallyMonotoneTuple.class);
-        IMaybeMonotoneType tuple0 = tuple.getFieldType(0);
-        if (!tuple0.mayBeMonotone())
+        IMaybeHasWaterline projection = WaterlineAnalysis.getBodyType(inputValue);
+        TupleMaybeHasWaterline tuple = projection.to(TupleMaybeHasWaterline.class);
+        IMaybeHasWaterline tuple0 = tuple.getFieldType(0);
+        if (!tuple0.mayHaveWaterline())
             return;
 
         DBSPTypeIndexedZSet ix = node.getOutputIndexedZSetType();
@@ -881,9 +883,9 @@ public class Monotonicity extends CircuitVisitor {
                 var.field(0).deref(),
                 makeNoExpression(ix.elementType));
         DBSPClosureExpression closure = body.closure(var);
-        MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
-                this.compiler(), node, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
-        MonotoneExpression result = analyzer.applyAnalysis(closure);
+        WaterlineTransferFunctions analyzer = new WaterlineTransferFunctions(
+                this.compiler(), node, WaterlineTransferFunctions.ArgumentKind.IndexedZSet, projection);
+        WaterlineExpression result = analyzer.applyAnalysis(closure);
         this.set(node, Objects.requireNonNull(result));
     }
 
@@ -894,10 +896,10 @@ public class Monotonicity extends CircuitVisitor {
             this.aggregate(node);
     }
 
-    /** Compute the monotonicity of the output of a MIN.  Every change
+    /** Compute the waterlines of the output of a MIN.  Every change
      * (insertion or deletion) to a group's row carries a value at or above the input waterline,
      * so the output will have the exact same waterline.  Returns false when the aggregate is
-     * not a MIN, or when nothing in the output is monotone. */
+     * not a MIN, or when nothing in the output has a waterline. */
     boolean minAggregate(DBSPPrimitiveAggregateOperator node, DBSPMinMax minMax) {
         // The output column (payload) has no waterline.
         // ARG_MIN is not a special case: over a non-nullable compared column it is converted
@@ -906,11 +908,11 @@ public class Monotonicity extends CircuitVisitor {
         if (minMax.aggregation != DBSPMinMax.Aggregation.Min &&
                 minMax.aggregation != DBSPMinMax.Aggregation.MinSome1)
             return false;
-        MonotoneExpression inputValue = this.getMonotoneExpression(node.inputs.get(0));
+        WaterlineExpression inputValue = this.getWaterlineExpression(node.inputs.get(0));
         if (inputValue == null)
             return false;
 
-        IMaybeMonotoneType projection = Monotonicity.getBodyType(inputValue);
+        IMaybeHasWaterline projection = WaterlineAnalysis.getBodyType(inputValue);
         DBSPTypeTupleBase pairType = projection.getType().to(DBSPTypeTupleBase.class);
         if (pairType.size() != 2)
             return false;
@@ -930,10 +932,10 @@ public class Monotonicity extends CircuitVisitor {
         if (!value.getType().sameType(outputType))
             return false;
         DBSPExpression body = new DBSPRawTupleExpression(var.field(0).deref(), value);
-        MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
-                this.compiler(), node, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
-        // Null when neither the key nor the minimized value is monotone
-        MonotoneExpression result = analyzer.applyAnalysis(body.closure(var));
+        WaterlineTransferFunctions analyzer = new WaterlineTransferFunctions(
+                this.compiler(), node, WaterlineTransferFunctions.ArgumentKind.IndexedZSet, projection);
+        // Null when neither the key nor the minimized value has a waterline
+        WaterlineExpression result = analyzer.applyAnalysis(body.closure(var));
         if (result == null)
             return false;
         this.set(node, result);
@@ -947,20 +949,20 @@ public class Monotonicity extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPChainAggregateOperator node) {
-        if (node.annotations.first(AlwaysMonotone.class) != null) {
+        if (node.annotations.first(AlwaysHasWaterline.class) != null) {
             // This is the NOW operator; treat it as if it has a LATENESS of 0
-            List<IMaybeMonotoneType> fields = new ArrayList<>();
+            List<IMaybeHasWaterline> fields = new ArrayList<>();
             DBSPTypeIndexedZSet ix = node.getOutputIndexedZSetType();
 
-            IMaybeMonotoneType key = new PartiallyMonotoneTuple(Linq.list(), false, false);
+            IMaybeHasWaterline key = new TupleMaybeHasWaterline(Linq.list(), false, false);
             DBSPTypeTuple tuple = ix.getElementTypeTuple();
             for (DBSPType fieldType: tuple.tupFields) {
-                IMaybeMonotoneType columnType = new MonotoneType(fieldType);
+                IMaybeHasWaterline columnType = new HasWaterline(fieldType);
                 fields.add(columnType);
             }
-            IMaybeMonotoneType value = new PartiallyMonotoneTuple(fields, false, false);
-            IMaybeMonotoneType pair = new PartiallyMonotoneTuple(Linq.list(key, value), true, false);
-            MonotoneExpression result = this.identity(node, pair, true);
+            IMaybeHasWaterline value = new TupleMaybeHasWaterline(fields, false, false);
+            IMaybeHasWaterline pair = new TupleMaybeHasWaterline(Linq.list(key, value), true, false);
+            WaterlineExpression result = this.identity(node, pair, true);
             this.set(node, result);
             return;
         }
@@ -1055,15 +1057,15 @@ public class Monotonicity extends CircuitVisitor {
         return first.cast(node, tupleType, DBSPCastExpression.CastType.SqlUnsafe);
     }
 
-    /** Output monotonicity of a chain aggregate whose accumulators are all minimums of
+    /** Output waterlines of a chain aggregate whose accumulators are all minimums of
      * the same expression.  Every change to a group's row carries a compared value at or 
-     * above the input waterline.  The accumulator fields holding the compared value are 
-     * monotone with the input's waterline. */
+     * above the input waterline.  The accumulator fields holding the compared value have 
+     * the input's waterline. */
     private void setMinChainMonotonicity(DBSPChainAggregateOperator node, List<DBSPConditionalIncrementExpression> updates) {
-        MonotoneExpression inputValue = this.getMonotoneExpression(node.input());
+        WaterlineExpression inputValue = this.getWaterlineExpression(node.input());
         if (inputValue == null)
             return;
-        IMaybeMonotoneType projection = Monotonicity.getBodyType(inputValue);
+        IMaybeHasWaterline projection = WaterlineAnalysis.getBodyType(inputValue);
         DBSPTypeTupleBase pairType = projection.getType().to(DBSPTypeTupleBase.class);
         if (pairType.size() != 2)
             return;
@@ -1090,10 +1092,10 @@ public class Monotonicity extends CircuitVisitor {
         }
         DBSPExpression body = new DBSPRawTupleExpression(
                 var.field(0).deref(), new DBSPTupleExpression(fields, false));
-        MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
-                this.compiler(), node, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, projection);
-        // Null when neither the key nor the compared expression is monotone
-        MonotoneExpression result = analyzer.applyAnalysis(body.closure(var));
+        WaterlineTransferFunctions analyzer = new WaterlineTransferFunctions(
+                this.compiler(), node, WaterlineTransferFunctions.ArgumentKind.IndexedZSet, projection);
+        // Null when neither the key nor the compared expression has a waterline
+        WaterlineExpression result = analyzer.applyAnalysis(body.closure(var));
         if (result != null)
             this.set(node, result);
     }
@@ -1107,13 +1109,13 @@ public class Monotonicity extends CircuitVisitor {
             return;
         // A new row at t changes only the outputs of the rows at t or later, so
         // WL(output[timestamp]) = WL(input[timestamp])
-        MonotoneExpression inputValue = this.getMonotoneExpression(node.input());
+        WaterlineExpression inputValue = this.getWaterlineExpression(node.input());
         if (inputValue == null)
             return;
-        IMaybeMonotoneType inputProjection = Monotonicity.getBodyType(inputValue);
-        PartiallyMonotoneTuple tuple = inputProjection.to(PartiallyMonotoneTuple.class);
-        IMaybeMonotoneType timestamp = tuple.getFieldType(0);
-        if (!timestamp.mayBeMonotone())
+        IMaybeHasWaterline inputProjection = WaterlineAnalysis.getBodyType(inputValue);
+        TupleMaybeHasWaterline tuple = inputProjection.to(TupleMaybeHasWaterline.class);
+        IMaybeHasWaterline timestamp = tuple.getFieldType(0);
+        if (!timestamp.mayHaveWaterline())
             return;
 
         DBSPType timestampType = timestamp.getType();
@@ -1134,9 +1136,9 @@ public class Monotonicity extends CircuitVisitor {
                                 var.field(0).deref(),
                                 makeNoExpression(outputValueType.tupFields[1]).someIfNeeded()));
         DBSPClosureExpression closure = body.closure(var);
-        MonotoneTransferFunctions analyzer = new MonotoneTransferFunctions(
-                this.compiler(), node, MonotoneTransferFunctions.ArgumentKind.IndexedZSet, inputProjection);
-        MonotoneExpression result = analyzer.applyAnalysis(closure);
+        WaterlineTransferFunctions analyzer = new WaterlineTransferFunctions(
+                this.compiler(), node, WaterlineTransferFunctions.ArgumentKind.IndexedZSet, inputProjection);
+        WaterlineExpression result = analyzer.applyAnalysis(closure);
         this.set(node, Objects.requireNonNull(result));
     }
 
@@ -1151,7 +1153,7 @@ public class Monotonicity extends CircuitVisitor {
      * from a list of conjunctions. */
     private static class ComparisonsAnalyzer {
         /** A comparison between an output column and an expression which
-         * may be monotone */
+         * may have a waterline */
         static class Comparison implements ToIndentableString {
             /** Output column involved in comparison */
             public final int columnIndex;

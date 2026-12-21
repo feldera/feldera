@@ -24,7 +24,10 @@ use feldera_types::{
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
 use super::journal::StepError;
-use crate::{format::ParseError, transport::Step};
+use crate::{
+    format::{DATA_WITHHELD, ParseError},
+    transport::Step,
+};
 pub use feldera_types::display_url::REDACTED;
 
 /// Controller configuration error.
@@ -829,6 +832,10 @@ pub enum ControllerError {
         endpoint_name: String,
         fatal: bool,
         error: AnyError,
+        /// The text of `error` can go to a log at the `info` level and
+        /// above: the transport never puts pipeline data in its errors (see
+        /// [`Self::with_text_in_log`]). Not in the API.
+        text_in_log: bool,
     },
 
     /// Output transport endpoint error.
@@ -837,6 +844,8 @@ pub enum ControllerError {
         endpoint_name: String,
         fatal: bool,
         error: AnyError,
+        /// As for [`Self::InputTransportError`].
+        text_in_log: bool,
     },
 
     CommandError {
@@ -1042,6 +1051,7 @@ fn serialize_input_transport_error<S>(
     endpoint: &String,
     fatal: &bool,
     error: &AnyError,
+    _text_in_log: &bool,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
@@ -1059,6 +1069,7 @@ fn serialize_output_transport_error<S>(
     endpoint: &String,
     fatal: &bool,
     error: &AnyError,
+    _text_in_log: &bool,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
@@ -1073,6 +1084,120 @@ where
 }
 
 impl DetailedError for ControllerError {
+    /// The text for a log at the `info` level and above. Each variant is listed:
+    /// a new variant needs a decision.
+    ///
+    /// | Error | Text for the log |
+    /// |---|---|
+    /// | Parse error | The endpoint and the event number ([`ParseError::log_message`]) |
+    /// | Encode error, command error | The endpoint |
+    /// | Transport error | The endpoint; the text only if the transport allows it ([`Self::with_text_in_log`]) |
+    /// | Circuit error | What the engine gives ([`EngineError::log_message`]) |
+    /// | Errors that decode stored state (checkpoint, step file, JSON in storage) | The kind of error: the decoder can quote the state |
+    /// | Errors of the checkpoint synchronizer, and free texts of unknown origin | The kind of error |
+    /// | Other errors | The full text: names, configuration, program, I/O, states |
+    fn log_message(&self) -> String {
+        let withheld = |what: &str| format!("{what}: {DATA_WITHHELD}");
+        match self {
+            Self::ParseError {
+                endpoint_name,
+                error,
+            } => format!(
+                "parse error on input endpoint '{endpoint_name}': {}. \
+                 The status of the connector has the full text",
+                error.log_message()
+            ),
+            Self::EncodeError { endpoint_name, .. } => format!(
+                "encoder error on output endpoint '{endpoint_name}': {DATA_WITHHELD}. \
+                 The status of the connector has the full text"
+            ),
+            Self::CommandError { endpoint_name, .. } => withheld(&format!(
+                "error executing command on output endpoint '{endpoint_name}'"
+            )),
+            Self::InputTransportError {
+                text_in_log: true, ..
+            }
+            | Self::OutputTransportError {
+                text_in_log: true, ..
+            } => self.to_string(),
+            Self::InputTransportError {
+                endpoint_name,
+                fatal,
+                error,
+                ..
+            } => withheld_transport_error("input", endpoint_name, *fatal, error),
+            Self::OutputTransportError {
+                endpoint_name,
+                fatal,
+                error,
+                ..
+            } => withheld_transport_error("output", endpoint_name, *fatal, error),
+            Self::DbspError { error } => format!("DBSP error: {}", error.log_message()),
+            Self::CheckpointParseError { .. } => withheld("Error parsing checkpoint file"),
+            Self::StepError(error) => match error {
+                StepError::EncodeError { path, .. } => {
+                    withheld(&format!("{path}: error writing step"))
+                }
+                StepError::DecodeError { path, .. } => {
+                    withheld(&format!("{path}: error parsing step"))
+                }
+                StepError::StorageError { path, error, .. } => {
+                    format!(
+                        "Error with persistent input steps: {path}: {}",
+                        error.log_message()
+                    )
+                }
+                StepError::WrongStep { .. } => self.to_string(),
+            },
+            Self::StorageError { context, error, .. } => {
+                format!("I/O error {context}: {}", error.log_message())
+            }
+            Self::CheckpointFetchError { .. } => {
+                withheld("Error fetching checkpoint from object store")
+            }
+            Self::CheckpointPushError { .. } => {
+                withheld("Error pushing checkpoint to object store")
+            }
+            Self::UnexpectedJsonStructure { .. } => withheld("Unexpected JSON structure"),
+            Self::PipelineRestarted { .. } => withheld("The pipeline restarted"),
+            Self::IoError { .. }
+            | Self::SchemaParseError { .. }
+            | Self::SchemaValidationError { .. }
+            | Self::CheckpointDoesNotMatchPipeline
+            | Self::RestoreInProgress
+            | Self::BootstrapInProgress
+            | Self::UnexpectedStep { .. }
+            | Self::ReplayFailure { .. }
+            | Self::NotSupported { .. }
+            | Self::IrParseError { .. }
+            | Self::UdfLibraryError { .. }
+            | Self::CliArgsError { .. }
+            | Self::Config { .. }
+            | Self::UnknownInputEndpoint { .. }
+            | Self::PreprocessorCreateError { .. }
+            | Self::PostprocessorCreateError { .. }
+            | Self::UnknownOutputEndpoint { .. }
+            | Self::PrometheusError { .. }
+            | Self::DbspPanic
+            | Self::ControllerPanic
+            | Self::ControllerExit
+            | Self::EnterpriseFeature(_)
+            | Self::NotImplemented(_)
+            | Self::SuspendError(_)
+            | Self::UnknownEndpointInCompletionToken { .. }
+            | Self::TransactionInProgress
+            | Self::NoTransactionInProgress
+            | Self::TransactionIdMismatch { .. }
+            | Self::InvalidInitialStatus(_)
+            | Self::InvalidStandby(_)
+            | Self::InvalidStartupTransition { .. }
+            | Self::BootstrapRejectedByUser
+            | Self::BootstrapNotAllowed { .. }
+            | Self::UnexpectedBootstrap { .. }
+            | Self::UnexpectedRuntimeVersion { .. } => self.to_string(),
+        }
+    }
+
     // TODO: attempts to cast `AnyError` to `DetailedError`.
     fn error_code(&self) -> Cow<'static, str> {
         match self {
@@ -1219,6 +1344,7 @@ impl Display for ControllerError {
                 endpoint_name,
                 fatal,
                 error,
+                ..
             } => {
                 write!(
                     f,
@@ -1231,6 +1357,7 @@ impl Display for ControllerError {
                 endpoint_name,
                 fatal,
                 error,
+                ..
             } => {
                 write!(
                     f,
@@ -1671,20 +1798,43 @@ impl ControllerError {
         }
     }
 
+    /// The text of `error` is not in a log at the `info` level and above,
+    /// unless [`Self::with_text_in_log`] allows it.
     pub fn input_transport_error(endpoint_name: &str, fatal: bool, error: AnyError) -> Self {
         Self::InputTransportError {
             endpoint_name: endpoint_name.to_owned(),
             fatal,
             error,
+            text_in_log: false,
         }
     }
 
+    /// As [`Self::input_transport_error`].
     pub fn output_transport_error(endpoint_name: &str, fatal: bool, error: AnyError) -> Self {
         Self::OutputTransportError {
             endpoint_name: endpoint_name.to_owned(),
             fatal,
             error,
+            text_in_log: false,
         }
+    }
+
+    /// Allows the text of a transport error in a log at the `info` level and
+    /// above, if `allowed`. Give `true` only for a transport whose errors never
+    /// hold pipeline data. Other errors keep their setting.
+    /// An error that holds a [`QuotesData`] keeps its text out of the log in
+    /// all cases.
+    pub fn with_text_in_log(mut self, allowed: bool) -> Self {
+        if let Self::InputTransportError {
+            text_in_log, error, ..
+        }
+        | Self::OutputTransportError {
+            text_in_log, error, ..
+        } = &mut self
+        {
+            *text_in_log = allowed && !QuotesData::is_in(error);
+        }
+        self
     }
 
     pub fn command_error(endpoint_name: &str, error: &str) -> Self {
@@ -1826,6 +1976,60 @@ impl From<feldera_types::pipeline_diff::PipelineDiffError> for ControllerError {
                 Self::BootstrapNotAllowed { error }
             }
         }
+    }
+}
+
+/// The log text of a transport error whose text can hold pipeline data. It
+/// keeps the kind of an I/O error in the cause, which holds no data. The
+/// full text is in the status of the connector, or in the status of the
+/// pipeline when the connector did not start.
+fn withheld_transport_error(
+    direction: &str,
+    endpoint_name: &str,
+    fatal: bool,
+    error: &AnyError,
+) -> String {
+    let fatal = if fatal { "FATAL " } else { "" };
+    let kind = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(|io| format!(" ({})", io.kind()))
+        .unwrap_or_default();
+    format!(
+        "{fatal}error on {direction} endpoint '{endpoint_name}'{kind}: {DATA_WITHHELD}. \
+         The status of the connector or of the pipeline has the full text"
+    )
+}
+
+/// A transport error whose text can quote pipeline data, for a transport
+/// whose other errors can go to the log: for example a decode error that
+/// quotes a stored position. Its text is the text of the inner error, so the
+/// API and the connector status do not change; the log at the `info` level
+/// and above leaves it out (see [`ControllerError::with_text_in_log`]).
+#[derive(Debug)]
+pub struct QuotesData(pub AnyError);
+
+impl QuotesData {
+    /// Wraps `error`.
+    pub fn wrap(error: impl Into<AnyError>) -> AnyError {
+        AnyError::new(Self(error.into()))
+    }
+
+    /// Whether `error` or one of its causes is a [`QuotesData`].
+    pub fn is_in(error: &AnyError) -> bool {
+        error.chain().any(|cause| cause.is::<QuotesData>())
+    }
+}
+
+impl Display for QuotesData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.0, f)
+    }
+}
+
+impl StdError for QuotesData {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.0.source()
     }
 }
 
@@ -1977,5 +2181,186 @@ mod field_error_tests {
         assert!(text.contains("(field `threads`)"), "{text}");
         assert!(text.contains("expected usize"), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod log_message_test {
+    use super::{ControllerError, QuotesData};
+    use crate::format::ParseError;
+    use anyhow::anyhow;
+    use feldera_types::error::DetailedError;
+
+    /// A value that stands for the content of a record.
+    const RECORD: &str = "record-value-2136";
+
+    /// A parse error whose description, invalid text and field all hold the
+    /// record: the field is read from the text of the parser.
+    fn parse_error() -> ParseError {
+        ParseError::new(
+            format!("invalid type: string \"{RECORD}\", expected i64"),
+            Some(3),
+            Some(format!("price {RECORD}")),
+            Some(&format!("{{\"price\": \"{RECORD}\"}}")),
+            None,
+            Some(std::borrow::Cow::Borrowed("Use the `raw` update format.")),
+            None,
+        )
+    }
+
+    /// The log text of a parse error has the number of its event and a fixed
+    /// suggestion. It has no text of the parser, no invalid input and no
+    /// field, which can all quote the record.
+    #[test]
+    fn the_log_text_of_a_parse_error_has_no_record() {
+        let error = parse_error();
+        assert!(error.to_string().contains(RECORD));
+        let text = error.log_message();
+        assert!(!text.contains(RECORD), "{text}");
+        assert!(text.contains("event #3"), "{text}");
+        assert!(text.contains("debug level"), "{text}");
+        assert!(text.contains("Use the `raw` update format."), "{text}");
+
+        // A suggestion that the code built can quote the input.
+        let built = ParseError::new(
+            "bad input".to_string(),
+            None,
+            None,
+            None,
+            None,
+            Some(std::borrow::Cow::Owned(format!("Did you mean {RECORD}?"))),
+            None,
+        );
+        assert!(!built.log_message().contains(RECORD));
+    }
+
+    #[test]
+    fn the_log_text_of_a_controller_error_has_no_record() {
+        let parse = ControllerError::parse_error("orders.kafka", parse_error());
+        let encode = ControllerError::encode_error(
+            "totals.http",
+            anyhow!("cannot encode the record {RECORD}"),
+        );
+        for (error, endpoint) in [(parse, "orders.kafka"), (encode, "totals.http")] {
+            // The API keeps the full text.
+            assert!(error.to_string().contains(RECORD));
+            let text = error.log_message();
+            assert!(!text.contains(RECORD), "{text}");
+            assert!(text.contains(endpoint), "{text}");
+            assert!(text.contains("status of the connector"), "{text}");
+        }
+
+        // A transport error has no text in the log by default.
+        let transport = ControllerError::input_transport_error(
+            "orders.pg",
+            true,
+            anyhow!("duplicate key ({RECORD})"),
+        );
+        let text = transport.log_message();
+        assert!(!text.contains(RECORD), "{text}");
+        assert!(
+            text.contains("FATAL error on input endpoint 'orders.pg'"),
+            "{text}"
+        );
+        // A transport whose errors have no data allows its text.
+        let transport = ControllerError::output_transport_error(
+            "orders.kafka",
+            false,
+            anyhow!("broker unreachable"),
+        )
+        .with_text_in_log(true);
+        assert_eq!(transport.log_message(), transport.to_string());
+        assert!(transport.log_message().contains("broker unreachable"));
+        // The API keeps the full text and does not show the flag.
+        let json = serde_json::to_value(&transport).unwrap();
+        assert!(json.get("text_in_log").is_none(), "{json}");
+        assert_eq!(json["error"], "broker unreachable");
+    }
+
+    /// The errors whose text decodes stored state or comes from a client
+    /// have no text in the log. Errors of names and states keep their text.
+    #[test]
+    fn other_errors_with_data_have_no_text_in_the_log() {
+        for error in [
+            ControllerError::CommandError {
+                endpoint_name: "totals.pg".to_string(),
+                error: format!("expected a column name, found {RECORD}"),
+            },
+            ControllerError::CheckpointParseError {
+                error: format!("invalid type: string \"{RECORD}\""),
+            },
+            ControllerError::StorageError {
+                context: "reading the catalog".to_string(),
+                error: feldera_storage::error::StorageError::JsonError(RECORD.to_string()),
+                backtrace: Box::new(std::backtrace::Backtrace::disabled()),
+            },
+        ] {
+            assert!(error.to_string().contains(RECORD));
+            let text = error.log_message();
+            assert!(!text.contains(RECORD), "{text}");
+            assert!(text.contains("debug level"), "{text}");
+        }
+        let unknown = ControllerError::UnknownInputEndpoint {
+            endpoint_name: "orders.kafka".to_string(),
+        };
+        assert_eq!(unknown.log_message(), unknown.to_string());
+    }
+
+    /// An engine that lists no error gives its error code only.
+    #[test]
+    fn an_engine_error_has_only_its_code_by_default() {
+        #[derive(Debug, serde::Serialize)]
+        struct Opaque(String);
+        impl std::fmt::Display for Opaque {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for Opaque {}
+        impl feldera_types::error::EngineError for Opaque {
+            fn error_code(&self) -> std::borrow::Cow<'static, str> {
+                "OpaqueEngineError".into()
+            }
+        }
+        let error = ControllerError::dbsp_error(Opaque(RECORD.to_string()));
+        let text = error.log_message();
+        assert!(!text.contains(RECORD), "{text}");
+        assert!(text.contains("OpaqueEngineError"), "{text}");
+    }
+
+    /// A `QuotesData` error keeps its text in the API and out of the log,
+    /// also for a transport whose other errors go to the log.
+    #[test]
+    fn quoted_data_stays_out_of_the_log_on_an_allowed_transport() {
+        let inner = anyhow!("invalid value '{RECORD}' in the stored position");
+        let error = ControllerError::input_transport_error(
+            "kafka_in",
+            true,
+            QuotesData::wrap(inner).context("restoring the position"),
+        )
+        .with_text_in_log(true);
+        assert!(error.to_string().contains(RECORD), "{error}");
+        let log = error.log_message();
+        assert!(!log.contains(RECORD), "{log}");
+        assert!(log.contains("kafka_in"), "{log}");
+    }
+
+    /// The log text of a withheld transport error keeps the kind of an I/O
+    /// error in its causes, and names the statuses that have the full text.
+    #[test]
+    fn a_withheld_transport_error_keeps_the_io_kind() {
+        let io = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("/exports/{RECORD}/orders.csv"),
+        );
+        let error = ControllerError::output_transport_error(
+            "file_out",
+            true,
+            anyhow::Error::from(io).context("creating the output file"),
+        );
+        let log = error.log_message();
+        assert!(!log.contains(RECORD), "{log}");
+        assert!(log.contains("(permission denied)"), "{log}");
+        assert!(log.contains("of the connector or of the pipeline"), "{log}");
     }
 }

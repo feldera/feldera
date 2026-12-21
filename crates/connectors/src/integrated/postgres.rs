@@ -1,5 +1,6 @@
 mod error;
 mod input;
+mod notice;
 pub(crate) mod output;
 mod output_macros;
 mod prepared_statements;

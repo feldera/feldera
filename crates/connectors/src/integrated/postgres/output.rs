@@ -32,6 +32,7 @@ use feldera_adapterlib::transport::{
 };
 use feldera_types::{
     adapter_stats::ConnectorHealth,
+    error::debug_detail,
     format::json::JsonFlavor,
     library_error::LibraryError,
     program_schema::{Relation, SqlIdentifier},
@@ -258,6 +259,20 @@ enum Reconnect {
     GaveUp(Option<anyhow::Error>),
 }
 
+/// The SQLSTATE of the postgres error in `error`, or `none` when the error has
+/// none. A log line at `info` and above can hold the code, but not the text of
+/// the error, which can quote a row.
+// Reads the raw driver error behind the wrapper, for its code only.
+#[allow(clippy::disallowed_types)]
+fn sqlstate(error: &BackoffError) -> String {
+    let (BackoffError::Temporary(error) | BackoffError::Permanent(error)) = error;
+    error
+        .downcast_ref::<LibraryError>()
+        .and_then(|e| e.downcast_ref::<postgres::Error>())
+        .and_then(postgres::Error::code)
+        .map_or_else(|| "none".to_owned(), |code| code.code().to_owned())
+}
+
 /// A failure of [`PostgresWorker::retry_connecting`].
 struct ReconnectError {
     error: BackoffError,
@@ -339,11 +354,14 @@ fn connect(
     phase: ConnectionPhase,
     health: &WorkerHealth,
 ) -> Result<Client, BackoffError> {
-    let pgcnf = postgres::Config::from_str(&config.uri)
+    let mut pgcnf = postgres::Config::from_str(&config.uri)
         .map_err(LibraryError::wrap)
         .map_err(|e| {
             BackoffError::Permanent(anyhow!("error parsing postgres connection string: {e}"))
         })?;
+    // The driver logs the text of a notice at `info`; it can hold record values.
+    let name = endpoint_name.to_string();
+    pgcnf.notice_callback(move |notice| super::notice::log_notice(&name, &notice));
 
     let tls = make_tls_connector(&config.tls, endpoint_name).map_err(|error| match phase {
         ConnectionPhase::Start => BackoffError::Permanent(error),
@@ -466,10 +484,17 @@ impl PostgresWorker {
         // then, the connector is unhealthy.  If `write_batch` gives up, then
         // `batch_end` reports the dropped batch as an error.
         if e.should_retry() {
+            let code = sqlstate(&e);
             let error = e.inner();
             tracing::warn!(
-                "postgres: worker-thread-{} could not run a statement, so it writes the batch again: {error:#}",
+                "postgres: worker-thread-{} could not run a statement (SQLSTATE {code}), so it \
+                 writes the batch again; the error text is in the log at the debug level",
                 self.health.worker
+            );
+            tracing::debug!(
+                "postgres: worker-thread-{} could not run a statement: {}",
+                self.health.worker,
+                debug_detail(&format!("{error:#}"))
             );
             self.report_unhealthy(&error);
             return;
@@ -742,10 +767,18 @@ These statements were successfully prepared before reconnecting. Does the table 
                     // unable to reach postgres.
                     let retry = e.error.should_retry();
                     let server_answered = e.prepare && e.error.session_stays_open();
+                    let code = sqlstate(&e.error);
                     let error = e.error.inner();
                     tracing::warn!(
-                        "postgres: worker-thread-{} could not connect again: {error:#}",
+                        "postgres: worker-thread-{} could not connect again (attempt \
+                         {n_retries}, SQLSTATE {code}); the error text is in the log at the \
+                         debug level",
                         self.health.worker
+                    );
+                    tracing::debug!(
+                        "postgres: worker-thread-{} could not connect again: {}",
+                        self.health.worker,
+                        debug_detail(&format!("{error:#}"))
                     );
                     if !retry {
                         // `batch_end` reports the dropped batch as an error.
@@ -867,9 +900,15 @@ These statements were successfully prepared before reconnecting. Does the table 
         // `write_batch` reports the connector as unhealthy and writes the
         // batch again.
         tracing::warn!(
-            "postgres: worker-thread-{} could not start a transaction, so it writes the batch again: {:#}",
+            "postgres: worker-thread-{} could not start a transaction (SQLSTATE {}), so it \
+             writes the batch again; the error text is in the log at the debug level",
             self.health.worker,
-            error.inner()
+            sqlstate(&error)
+        );
+        tracing::debug!(
+            "postgres: worker-thread-{} could not start a transaction: {}",
+            self.health.worker,
+            debug_detail(&format!("{:#}", error.inner()))
         );
     }
 
@@ -1014,13 +1053,11 @@ These statements were successfully prepared before reconnecting. Does the table 
     /// A failure that is not retryable ends the batch: rewriting it would hit
     /// the same error, so the caller reports it instead.
     ///
-    /// One case stays ambiguous. When the commit itself fails on a lost
-    /// connection, whether the server applied it is unknowable, and this writes
-    /// the batch again. In `materialized` mode that is harmless, since an insert
-    /// resolves conflicts and updates and deletes are idempotent. In `cdc` mode
-    /// the target is append-only, so a batch that did commit gains a duplicate
-    /// set of rows. Duplicates are the lesser evil for an event log, and this
-    /// connector does not claim to be fault tolerant either way.
+    /// If the connection drops during COMMIT, the server may have committed
+    /// the batch even though the worker did not receive the reply. In
+    /// `materialized` mode a retry writes the same view values, but an UPDATE
+    /// (including ON CONFLICT DO UPDATE) evaluates column defaults again.
+    /// In `cdc` mode a retry can append duplicate rows.
     fn write_batch(&mut self) -> AnyResult<(usize, usize)> {
         let Some(pending) = self.pending_batch.take() else {
             return Ok((0, 0));
@@ -1079,10 +1116,17 @@ These statements were successfully prepared before reconnecting. Does the table 
                 match self.batch_start_inner() {
                     Ok(()) => failed_starts = 0,
                     Err(e) if e.should_retry() => {
+                        let code = sqlstate(&e);
                         let error = e.inner();
                         tracing::error!(
-                            "postgres: worker-thread-{} could not start a batch again: {error}",
+                            "postgres: worker-thread-{} could not start a batch again (SQLSTATE \
+                             {code}); the error text is in the log at the debug level",
                             self.health.worker,
+                        );
+                        tracing::debug!(
+                            "postgres: worker-thread-{} could not start a batch again: {}",
+                            self.health.worker,
+                            debug_detail(&format!("{error:#}"))
                         );
                         self.report_unhealthy(&error);
                         last_error = Some(error);
@@ -1097,12 +1141,18 @@ These statements were successfully prepared before reconnecting. Does the table 
             match self.batch_end_inner() {
                 Ok(totals) => return Ok(totals),
                 Err(e) if e.should_retry() => {
+                    let code = sqlstate(&e);
                     let error = e.inner();
                     tracing::error!(
                         "postgres: worker-thread-{} lost its transaction while writing a batch \
-                         ({}): {error}",
+                         ({}, SQLSTATE {code}); the error text is in the log at the debug level",
                         self.health.worker,
                         self.attempt_label(attempt),
+                    );
+                    tracing::debug!(
+                        "postgres: worker-thread-{} lost its transaction while writing a batch: {}",
+                        self.health.worker,
+                        debug_detail(&format!("{error:#}"))
                     );
                     self.report_unhealthy(&error);
                     last_error = Some(error);
@@ -1443,7 +1493,12 @@ impl PostgresOutputEndpointCommandHandler {
     ) -> Self {
         Self {
             extra_columns,
-            allowed_extra_column_names: config.extra_columns.iter().cloned().collect(),
+            allowed_extra_column_names: config
+                .extra_columns
+                .iter()
+                .filter(|column| column.is_runtime_value())
+                .map(|column| column.name().to_owned())
+                .collect(),
         }
     }
 }
@@ -1529,7 +1584,7 @@ impl Drop for PostgresOutputEndpoint {
     }
 }
 
-/// Ensures `config.extra_columns` has no duplicates and no name matches a column in `value_schema`.
+/// Ensures `config.extra_columns` names no column twice and no column of `value_schema`.
 fn validate_extra_columns_against_value_schema(
     endpoint_name: &str,
     config: &PostgresWriterConfig,
@@ -1542,7 +1597,8 @@ fn validate_extra_columns_against_value_schema(
         .collect();
 
     let mut seen = HashSet::new();
-    for name in &config.extra_columns {
+    for column in &config.extra_columns {
+        let name = column.name();
         if !seen.insert(name) {
             return Err(ControllerError::invalid_transport_configuration(
                 endpoint_name,
@@ -1869,6 +1925,21 @@ impl OutputEndpoint for PostgresOutputEndpoint {
     }
 }
 
+#[cfg(test)]
+mod sqlstate_test {
+    use super::{BackoffError, sqlstate};
+    use anyhow::anyhow;
+
+    /// An error that is not from the server has no SQLSTATE: the log line says
+    /// `none`, and does not fall back to the error text.
+    #[test]
+    fn an_error_without_a_code_gives_none() {
+        let text = "cannot insert the row 'record-2136'";
+        assert_eq!(sqlstate(&BackoffError::Temporary(anyhow!(text))), "none");
+        assert_eq!(sqlstate(&BackoffError::Permanent(anyhow!(text))), "none");
+    }
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub mod tests {
     #[cfg(test)]
@@ -2093,6 +2164,199 @@ pub mod tests {
             .expect("failed to drop table");
     }
 
+    /// A config that writes to `table` with one runtime-value column,
+    /// `batch_label`, and `policy_columns` that reset to their defaults on
+    /// update.
+    #[cfg(test)]
+    fn config_with_update_defaults(table: &str, policy_columns: &[&str]) -> PostgresWriterConfig {
+        let mut extra_columns = vec![json!("batch_label")];
+        extra_columns.extend(
+            policy_columns
+                .iter()
+                .map(|name| json!({"name": name, "on_update": "default"})),
+        );
+        let mut config = make_config(table);
+        config.extra_columns = serde_json::from_value(json!(extra_columns)).unwrap();
+        config
+    }
+
+    #[test]
+    fn set_extra_columns_rejects_columns_with_a_policy() {
+        use super::CommandHandler;
+
+        let config = config_with_update_defaults("t", &["updated_at"]);
+        let handler = super::PostgresOutputEndpointCommandHandler::new(Default::default(), &config);
+
+        assert_eq!(
+            handler
+                .command(json!({"set_extra_columns": {"batch_label": "batch1"}}))
+                .unwrap(),
+            json!({"batch_label": "batch1"})
+        );
+        let error = handler
+            .command(json!({"set_extra_columns": {"updated_at": null}}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("updated_at") && error.contains(r#"["batch_label"]"#),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn extra_columns_reject_a_name_listed_in_both_forms() {
+        let mut config = make_config("t");
+        config.extra_columns = serde_json::from_value(json!([
+            "stamp", {"name": "stamp", "on_update": "default"}
+        ]))
+        .unwrap();
+        let error =
+            super::validate_extra_columns_against_value_schema("test", &config, &value_relation())
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("duplicate name"), "{error}");
+    }
+
+    #[test]
+    fn extra_columns_reject_a_policy_for_a_view_column() {
+        let mut config = make_config("t");
+        config.extra_columns =
+            serde_json::from_value(json!([{"name": "id", "on_update": "default"}])).unwrap();
+        let error =
+            super::validate_extra_columns_against_value_schema("test", &config, &value_relation())
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("output view"), "{error}");
+    }
+
+    #[cfg(test)]
+    const STAMPED_TABLE: &str = r#"CREATE TEMP TABLE stamped (
+        id int PRIMARY KEY, s text, batch_label text,
+        updated_at timestamptz NOT NULL DEFAULT now(),
+        "Review""State" text DEFAULT 'pending',
+        created_at timestamptz DEFAULT now()
+    )"#;
+
+    /// Overwrites every column that the connector does not copy from the view,
+    /// so that a later write shows which of them it resets.
+    #[cfg(test)]
+    const STAMPED_MARK: &str = r#"UPDATE stamped SET updated_at = 'epoch', "Review""State" = 'done',
+        created_at = 'epoch', batch_label = 'old'"#;
+
+    /// Counts the rows whose policy columns hold their defaults again, while
+    /// `created_at`, which has no policy, keeps its marked value.
+    #[cfg(test)]
+    const STAMPED_RESET_COUNT: &str = r#"SELECT count(*) FROM stamped
+        WHERE updated_at > 'epoch' AND "Review""State" = 'pending' AND created_at = 'epoch'"#;
+
+    #[cfg(test)]
+    fn stamped_statements(
+        client: &mut postgres::Client,
+        config: &PostgresWriterConfig,
+    ) -> super::PreparedStatements {
+        client.batch_execute(STAMPED_TABLE).unwrap();
+        let value = relation("v", vec![int_field("id"), varchar_field("s")], true);
+        super::PreparedStatements::new(&key_relation(), &value, config, client, || ())
+            .map_err(super::BackoffError::inner)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    fn query_count(client: &mut postgres::Client, query: &str) -> i64 {
+        client.query_one(query, &[]).unwrap().get(0)
+    }
+
+    #[test]
+    fn insert_applies_defaults_to_columns_with_a_policy() {
+        let mut client = postgres_client();
+        let config = config_with_update_defaults("stamped", &["updated_at", "Review\"State"]);
+        let statements = stamped_statements(&mut client, &config);
+
+        // Both the plain insert and the update of a missing row insert the row.
+        let rows = [
+            (
+                &statements.insert,
+                r#"[{"id":1,"s":"a","batch_label":"b"}]"#,
+            ),
+            (
+                &statements.upsert,
+                r#"[{"id":2,"s":"a","batch_label":"b"}]"#,
+            ),
+        ];
+        for (statement, row) in rows {
+            client.execute(statement, &[&row]).unwrap();
+        }
+        let initialized = r#"SELECT count(*) FROM stamped
+            WHERE updated_at = created_at AND "Review""State" = 'pending' AND batch_label = 'b'"#;
+        assert_eq!(query_count(&mut client, initialized), 2);
+    }
+
+    #[test]
+    fn update_and_conflict_reset_columns_to_their_defaults() {
+        let mut client = postgres_client();
+        let config = config_with_update_defaults("stamped", &["updated_at", "Review\"State"]);
+        let statements = stamped_statements(&mut client, &config);
+
+        let row = r#"[{"id":1,"s":"first","batch_label":"current"}]"#;
+        client.execute(&statements.insert, &[&row]).unwrap();
+        for statement in [&statements.insert, &statements.upsert] {
+            client.execute(STAMPED_MARK, &[]).unwrap();
+            client.execute(statement, &[&row]).unwrap();
+            assert_eq!(query_count(&mut client, STAMPED_RESET_COUNT), 1);
+            let label: String = client
+                .query_one("SELECT batch_label FROM stamped", &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(label, "current");
+        }
+    }
+
+    #[test]
+    fn ignored_insert_keeps_columns_but_update_resets_them() {
+        let mut client = postgres_client();
+        let mut config = config_with_update_defaults("stamped", &["updated_at", "Review\"State"]);
+        config.on_conflict_do_nothing = true;
+        let statements = stamped_statements(&mut client, &config);
+
+        let row = r#"[{"id":1,"s":"first","batch_label":"current"}]"#;
+        client.execute(&statements.insert, &[&row]).unwrap();
+
+        client.execute(STAMPED_MARK, &[]).unwrap();
+        client.execute(&statements.insert, &[&row]).unwrap();
+        assert_eq!(query_count(&mut client, STAMPED_RESET_COUNT), 0);
+
+        client.execute(&statements.upsert, &[&row]).unwrap();
+        assert_eq!(query_count(&mut client, STAMPED_RESET_COUNT), 1);
+    }
+
+    // `SET column = DEFAULT` writes NULL when the column declares no default.
+    #[test]
+    fn update_fails_for_a_not_null_column_without_a_default() {
+        let mut client = postgres_client();
+        client
+            .batch_execute(
+                "CREATE TEMP TABLE undefaulted (id int PRIMARY KEY, s text, batch_label text,
+                 stamp timestamptz NOT NULL)",
+            )
+            .unwrap();
+        client
+            .batch_execute("INSERT INTO undefaulted VALUES (1, 'a', NULL, now())")
+            .unwrap();
+        let config = config_with_update_defaults("undefaulted", &["stamp"]);
+        let value = relation("v", vec![int_field("id"), varchar_field("s")], true);
+        let statements =
+            super::PreparedStatements::new(&key_relation(), &value, &config, &mut client, || ())
+                .map_err(super::BackoffError::inner)
+                .unwrap();
+
+        let row = r#"[{"id":1,"s":"b"}]"#;
+        let error = client.execute(&statements.upsert, &[&row]).unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(&postgres::error::SqlState::NOT_NULL_VIOLATION)
+        );
+    }
+
     #[test]
     #[serial_test::serial]
     fn test_postgres_table_name() {
@@ -2297,7 +2561,10 @@ pub mod tests {
                 cdc_op_column: "__feldera_op".to_owned(),
                 cdc_ts_column: "__feldera_ts".to_owned(),
                 threads,
-                extra_columns,
+                extra_columns: extra_columns
+                    .into_iter()
+                    .map(feldera_types::transport::postgres::PostgresExtraColumn::RuntimeValue)
+                    .collect(),
             }
         }
 
@@ -3384,6 +3651,59 @@ pub mod tests {
                 msg.contains("extra_columns") && msg.contains("output view"),
                 "unexpected error: {err:?}"
             );
+        }
+
+        #[engine_test(serial, requires(PostgresRendering), services(Postgres))]
+        pub fn extra_column_defaults_through_writer(engine: &dyn ConnectorTestEngine) {
+            use crate::integrated::postgres::test::{pg::TempPgTable, unique_pg_name};
+
+            let name = unique_pg_name("pg_extra_defaults");
+            let mut client = pg_client();
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE {name} (id int PRIMARY KEY, b bool, i bigint, s text,
+                     batch_label text NOT NULL, stamp text NOT NULL DEFAULT 'fresh')"
+                ))
+                .unwrap();
+            let mut table = TempPgTable {
+                client,
+                name: name.clone(),
+            };
+            let config = serde_json::from_value(json!({
+                "uri": postgres_url(), "table": name,
+                "extra_columns": ["batch_label", {"name": "stamp", "on_update": "default"}]
+            }))
+            .unwrap();
+            let mut endpoint = make_endpoint_from_config(&config, Weak::new());
+            let handler = endpoint.command_handler().unwrap();
+            let old = record(1, true, None, "before");
+            handler
+                .command(json!({"set_extra_columns": {"batch_label": "a"}}))
+                .unwrap();
+            encode_batch(
+                &mut endpoint,
+                &build_insert_batch(engine, std::slice::from_ref(&old)),
+            );
+
+            // Mark the row so the update must reapply the default.
+            let marked = table.client.execute(
+                &format!("UPDATE {name} SET stamp = 'old' WHERE batch_label = 'a' AND stamp = 'fresh'"),
+                &[],
+            ).unwrap();
+            assert_eq!(marked, 1);
+
+            handler
+                .command(json!({"set_extra_columns": {"batch_label": "b"}}))
+                .unwrap();
+            let new = record(1, true, None, "after");
+            encode_batch(&mut endpoint, &build_upsert_batch(engine, &[(old, new)]));
+            let row = table
+                .client
+                .query_one(&format!("SELECT s, batch_label, stamp FROM {name}"), &[])
+                .unwrap();
+            assert_eq!(row.get::<_, &str>(0), "after");
+            assert_eq!(row.get::<_, &str>(1), "b");
+            assert_eq!(row.get::<_, &str>(2), "fresh");
         }
 
         /// A batch uses the extra column values of the time when `encode` took

@@ -40,8 +40,10 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAsofJoinKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPChainAggregateKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPLinearAggregateKernelOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPTopKKernelOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.DBSPDeclaration;
@@ -460,6 +462,30 @@ public class CircuitRewriter extends CircuitCloneVisitor {
     }
 
     @Override
+    public void postorder(DBSPTopKKernelOperator operator) {
+        DBSPType outputType = this.transform(operator.outputType);
+        DBSPExpression function = this.transform(operator.getFunction());
+        DBSPClosureExpression outputProducer = this.transform(operator.outputProducer)
+                .to(DBSPClosureExpression.class);
+        DBSPExpression limit = this.transform(operator.limit);
+        OutputPort changes = this.mapped(operator.left());
+        OutputPort before = this.mapped(operator.right());
+        DBSPSimpleOperator result = operator;
+        if (!outputType.sameType(operator.outputType)
+                || function != operator.function
+                || limit != operator.limit
+                || outputProducer != operator.outputProducer
+                || !changes.equals(operator.left())
+                || !before.equals(operator.right())) {
+            result = new DBSPTopKKernelOperator(operator.getRelNode(), operator.numbering, function, limit,
+                    outputProducer, outputType.to(DBSPTypeIndexedZSet.class),
+                    changes, before)
+                    .copyAnnotations(operator);
+        }
+        this.map(operator, result);
+    }
+
+    @Override
     public void postorder(DBSPChainAggregateKernelOperator operator) {
         DBSPType outputType = this.transform(operator.outputType);
         DBSPExpression function = this.transform(operator.getFunction());
@@ -733,6 +759,30 @@ public class CircuitRewriter extends CircuitCloneVisitor {
                     leftTimestamp, rightTimestamp, comparator,
                     operator.isLeft,
                     sources.get(0), sources.get(1))
+                    .copyAnnotations(operator);
+        }
+        this.map(operator, result);
+    }
+
+    @Override
+    public void postorder(DBSPAsofJoinKernelOperator operator) {
+        DBSPType outputType = this.transform(operator.outputType);
+        DBSPExpression function = this.transform(operator.getFunction());
+        DBSPExpression comparator = this.transform(operator.comparator);
+        DBSPClosureExpression leftTimestamp = this.transform(operator.leftTimestamp).to(DBSPClosureExpression.class);
+        DBSPClosureExpression rightTimestamp = this.transform(operator.rightTimestamp).to(DBSPClosureExpression.class);
+        List<OutputPort> sources = Linq.map(operator.inputs, this::mapped);
+        DBSPSimpleOperator result = operator;
+        if (!outputType.sameType(operator.outputType)
+                || function != operator.function
+                || comparator != operator.comparator
+                || leftTimestamp != operator.leftTimestamp
+                || rightTimestamp != operator.rightTimestamp
+                || Linq.different(sources, operator.inputs)) {
+            result = new DBSPAsofJoinKernelOperator(operator.getRelNode(),
+                    outputType.to(DBSPTypeZSet.class), function,
+                    leftTimestamp, rightTimestamp, comparator, operator.isLeft,
+                    sources.get(0), sources.get(1), sources.get(2), sources.get(3))
                     .copyAnnotations(operator);
         }
         this.map(operator, result);

@@ -908,7 +908,7 @@ impl LocalRunner {
             })?;
 
         let udf_library_file_path = self
-            .retrieve_udf_library(program_info.program_ir.as_ref(), program_version)
+            .retrieve_udf_library(program_info.program_ir.as_deref(), program_version)
             .await?;
         let mut base_config = deployment_config.clone();
         base_config.inputs = program_info.inputs;
@@ -1272,7 +1272,7 @@ impl PipelineExecutor for LocalRunner {
             })?;
 
         let udf_library_file_path = self
-            .retrieve_udf_library(program_info.program_ir.as_ref(), program_version)
+            .retrieve_udf_library(program_info.program_ir.as_deref(), program_version)
             .await?;
 
         // Merge program info into deployment_config

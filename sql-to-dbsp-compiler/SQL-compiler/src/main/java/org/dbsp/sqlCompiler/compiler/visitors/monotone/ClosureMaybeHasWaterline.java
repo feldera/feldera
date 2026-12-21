@@ -10,18 +10,18 @@ import org.dbsp.util.Linq;
 
 import javax.annotation.Nullable;
 
-/** The monotone type of a closure expression */
-public class MonotoneClosureType
-        extends BaseMonotoneType
-        implements IMaybeMonotoneType {
-    private final IMaybeMonotoneType bodyType;
-    /** Parameters of the original closure whose monotonicity is represented */
+/** The type of a closure expression, with the waterline information of its body */
+public class ClosureMaybeHasWaterline
+        extends BaseMaybeHasWaterline
+        implements IMaybeHasWaterline {
+    private final IMaybeHasWaterline bodyType;
+    /** Parameters of the original closure whose waterlines are represented */
     private final DBSPParameter[] params;
-    /** Parameters of the projected closure, containing only fields that are known
-     * to be monotone in the input */
+    /** Parameters of the projected closure, containing only the fields of the input that
+     * have a waterline */
     private final DBSPParameter[] projectedParameters;
 
-    public MonotoneClosureType(IMaybeMonotoneType bodyType,
+    public ClosureMaybeHasWaterline(IMaybeHasWaterline bodyType,
                                DBSPParameter[] params,
                                DBSPParameter[] projectedParameters) {
         this.bodyType = bodyType;
@@ -34,7 +34,7 @@ public class MonotoneClosureType
         return new DBSPTypeFunction(this.bodyType.getType(), parameterTypes(this.params));
     }
 
-    public IMaybeMonotoneType getBodyType() {
+    public IMaybeHasWaterline getBodyType() {
         return this.bodyType;
     }
 
@@ -57,29 +57,29 @@ public class MonotoneClosureType
     }
 
     @Override
-    public IMaybeMonotoneType withMaybeNull(boolean maybeNull) {
+    public IMaybeHasWaterline withMaybeNull(boolean maybeNull) {
         throw new UnsupportedException(this.getType().getNode());
     }
 
     @Override
-    public IMaybeMonotoneType union(IMaybeMonotoneType other) {
-        throw new InternalCompilerError("'union' called on a MonotoneClosureType");
+    public IMaybeHasWaterline union(IMaybeHasWaterline other) {
+        throw new InternalCompilerError("'union' called on a ClosureMaybeHasWaterline");
     }
 
     @Override
-    public IMaybeMonotoneType intersection(IMaybeMonotoneType other) {
-        throw new InternalCompilerError("'intersection' called on a MonotoneClosureType");
+    public IMaybeHasWaterline intersection(IMaybeHasWaterline other) {
+        throw new InternalCompilerError("'intersection' called on a ClosureMaybeHasWaterline");
     }
 
     @Override
-    public boolean mayBeMonotone() {
-        return this.bodyType.mayBeMonotone();
+    public boolean mayHaveWaterline() {
+        return this.bodyType.mayHaveWaterline();
     }
 
     @Override
     public String toString() {
         StringBuilder builder = new StringBuilder();
-        builder.append("MonotoneClosure(|");
+        builder.append("ClosureMaybeHasWaterline(|");
         for (DBSPParameter param: this.projectedParameters)
             builder.append(param.type).append(",");
         builder.append("| -> ")

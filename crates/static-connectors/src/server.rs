@@ -54,3 +54,24 @@ where
 {
     dbsp_connectors::server::server_main(StaticEngine::new(Box::new(circuit_factory)))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ControllerError;
+
+    /// The `main` function that the SQL compiler generates prints the error of
+    /// [`server_main`](super::server_main) with this expression. The text has
+    /// no pipeline data.
+    #[test]
+    fn the_generated_main_prints_the_log_text() {
+        let e = ControllerError::input_transport_error(
+            "orders",
+            true,
+            anyhow::anyhow!("cannot read the key record-2136"),
+        );
+        assert!(e.to_string().contains("record-2136"));
+        let text = feldera_types::error::DetailedError::log_message(&e);
+        assert!(text.contains("orders"), "{text}");
+        assert!(!text.contains("record-2136"), "{text}");
+    }
+}

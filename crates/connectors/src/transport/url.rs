@@ -282,7 +282,9 @@ impl UrlInputReader {
                 let config = endpoint.config.clone();
                 let redactor = endpoint.redactor.clone();
                 move || {
-                    let _guard = info_span!("url_input", path = config.path.clone()).entered();
+                    // No URL field: each line in the span gets it, and a URL can hold
+                    // partition values or a signature.
+                    let _guard = info_span!("url_input").entered();
                     System::new().block_on(async move {
                         if let Err(error) = Self::worker_thread(
                             config,

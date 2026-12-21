@@ -5,7 +5,7 @@ use crate::db::storage_postgres::StoragePostgres;
 use crate::db::types::pipeline::ExtendedPipelineDescrMonitoring;
 use crate::db::types::tenant::TenantId;
 use crate::error::ManagerError;
-use crate::runner::error::RunnerError;
+use crate::runner::error::{RunnerError, without_query};
 use crate::runner::pipeline_logs::FollowMode;
 use actix_web::http::header::{self, HeaderValue};
 use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder, http::Method, web::Payload};
@@ -18,7 +18,6 @@ use feldera_types::query::{MAX_WS_FRAME_SIZE, WS_SUBPROTOCOL};
 use futures_util::{StreamExt, future};
 use std::fmt::Display;
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
 
@@ -207,7 +206,7 @@ fn pipeline_send_error(
 /// Helper for the API server endpoints to interact through HTTP with a pipeline or a pipeline runner.
 pub struct RunnerInteraction {
     common_config: CommonConfig,
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     endpoint_cache: Arc<ShardedLock<HashMap<(TenantId, String), CachedPipelineDescr>>>,
 }
 
@@ -220,7 +219,7 @@ impl RunnerInteraction {
 
     /// Creates the interaction interface.
     /// The database is used to retrieve pipelines.
-    pub fn new(common_config: CommonConfig, db: Arc<Mutex<StoragePostgres>>) -> Self {
+    pub fn new(common_config: CommonConfig, db: Arc<StoragePostgres>) -> Self {
         let endpoint_cache = Arc::new(ShardedLock::new(HashMap::new()));
         {
             let (tx, mut rx) = tokio::sync::mpsc::channel(PIPELINE_NOTIFY_CHANNEL_CAPACITY);
@@ -261,8 +260,6 @@ impl RunnerInteraction {
                 drop(cache);
                 let pipeline = self
                     .db
-                    .lock()
-                    .await
                     .get_pipeline_for_monitoring(tenant_id, pipeline_name)
                     .await?;
                 let cached_descriptor: CachedPipelineDescr = pipeline.into();
@@ -321,7 +318,8 @@ impl RunnerInteraction {
             info!(
                 pipeline = pipeline_name,
                 pipeline_id = "N/A",
-                "HTTP request to pipeline returned status code {status}. Failed request: {request_str}"
+                "HTTP request to pipeline returned status code {status}. Failed request: {}",
+                without_query(&request_str)
             );
         }
 
@@ -350,7 +348,8 @@ impl RunnerInteraction {
                 warn!(
                     pipeline = pipeline_name,
                     pipeline_id = "N/A",
-                    "Rejected the response body of {request_str} (limit {body_size_limit} bytes): {e}"
+                    "Rejected the response body of {} (limit {body_size_limit} bytes): {e}",
+                    without_query(&request_str)
                 );
                 RunnerError::PipelineInteractionInvalidResponse {
                     pipeline_name: pipeline_name.to_string(),
@@ -606,8 +605,6 @@ impl RunnerInteraction {
         // Retrieve pipeline
         let pipeline = self
             .db
-            .lock()
-            .await
             .get_pipeline_for_monitoring(tenant_id, pipeline_name)
             .await?;
 
@@ -674,8 +671,6 @@ impl RunnerInteraction {
     ) -> Result<HttpResponse, ManagerError> {
         let pipeline = self
             .db
-            .lock()
-            .await
             .get_pipeline_for_monitoring(tenant_id, pipeline_name)
             .await?;
         let url = format!(
@@ -807,7 +802,8 @@ pub(crate) async fn streaming_proxy(
         info!(
             pipeline = pipeline_name,
             pipeline_id = "N/A",
-            "HTTP request to pipeline returned status code {status}. Failed request: {request_str}"
+            "HTTP request to pipeline returned status code {status}. Failed request: {}",
+            without_query(&request_str)
         );
     }
 
@@ -844,7 +840,8 @@ pub(crate) async fn streaming_proxy(
             info!(
                 pipeline = pipeline_name,
                 pipeline_id = "N/A",
-                "Pipeline closed its connection without TLS close_notify, ending the stream. Request: {request_str}"
+                "Pipeline closed its connection without TLS close_notify, ending the stream. Request: {}",
+                without_query(&request_str)
             );
         }
         future::ready(!is_end_of_stream)
@@ -1150,6 +1147,68 @@ mod tests {
     }
 
     /// Read the full body of an HttpResponse returned by `streaming_proxy`.
+    /// The query string of a request can hold an ad hoc query. The line that logs the
+    /// status code of a failed request does not have it, for both kinds of proxy.
+    #[actix_web::test]
+    async fn a_failed_request_is_logged_without_its_query() {
+        setup();
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/query"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad query"))
+            .mount(&mock_server)
+            .await;
+        let client = awc::Client::default();
+        let query = "sql=SELECT+'record-2136'";
+
+        let log = crate::test_log_capture::Capture::start();
+        let (req, payload) = test_get_request(&[]);
+        let resp = streaming_proxy(
+            &client,
+            &format!("{}/query?{query}", mock_server.uri()),
+            "test-pipeline",
+            &req,
+            payload,
+            Duration::from_secs(10),
+            StreamLength::Bounded,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let common_config = CommonConfig::test_config();
+        let location = mock_server.address().to_string();
+        let resp = RunnerInteraction::forward_http_request_to_pipeline(
+            &common_config,
+            &client,
+            "test-pipeline",
+            &location,
+            Method::GET,
+            "query",
+            query,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let lines = log.info_and_above();
+        assert_eq!(
+            lines.matches("returned status code 400").count(),
+            2,
+            "{lines}"
+        );
+        assert_eq!(
+            lines.matches("/query?[query withheld]").count(),
+            2,
+            "{lines}"
+        );
+        assert!(!lines.contains("record-2136"), "{lines}");
+        assert!(!log.debug().contains("record-2136"), "{}", log.debug());
+    }
+
     async fn read_body(resp: HttpResponse) -> Vec<u8> {
         to_bytes(resp.into_body()).await.unwrap().to_vec()
     }

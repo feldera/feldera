@@ -336,6 +336,23 @@ db-storage-feldera-db-0                      Bound    pvc-a5acb4ef-1d3c-4773-ad4
 compiler-storage-feldera-compiler-server-0   Bound    pvc-07369993-c20a-4f8a-abd1-52bf3be413c3   20Gi       RWO            local-path     6m11s
 ```
 
+### Upgrade
+
+1. Back up the Postgres database. The new version can change the database schema.
+   Use the backup tool that you use for your Postgres database.
+2. Run the `helm upgrade --install` command from
+   [Installing Feldera Enterprise](#installing-feldera-enterprise) again. Set
+   `VERSION` to the new version. Give all other `--set` flags and values files
+   again, because `helm upgrade` resets the values that you do not give.
+
+The new API server becomes ready before the old API server stops.
+
+If the new version changed the schema, the previous version does not start on
+it. So `helm rollback` does not work.
+
+Pipelines keep their runtime version until you recompile them. Refer to
+[Modifying a pipeline](/pipelines/modifying#caveat-1-feldera-runtime-upgrade-can-modify-the-pipeline).
+
 ### Uninstallation
 
 If you installed Feldera in its own dedicated namespace,

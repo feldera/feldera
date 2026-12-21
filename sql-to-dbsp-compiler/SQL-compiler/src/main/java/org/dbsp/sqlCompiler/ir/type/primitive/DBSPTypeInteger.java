@@ -240,51 +240,81 @@ public class DBSPTypeInteger extends DBSPTypeBaseType
         return (byte) value;
     }
 
+    short checkOverflowI16(int value) {
+        if (value < Short.MIN_VALUE || value > Short.MAX_VALUE)
+            throw new ArithmeticException("Overflow in I16 computation");
+        return (short) value;
+    }
+
     @Override
     public DBSPExpression fold(DBSPBinaryExpression expression) {
-        try {
-            DBSPLiteral ll = expression.left.as(DBSPLiteral.class);
-            DBSPLiteral rl = expression.right.as(DBSPLiteral.class);
-            if (ll == null || rl == null)
-                return expression;
-            if ((ll.isNull()) && expression.opcode.isStrict())
-                return ll;
-            if ((rl.isNull()) && expression.opcode.isStrict())
-                return rl;
-            switch (this.width) {
-                case 8: {
-                    DBSPI8Literal left = expression.left.as(DBSPI8Literal.class);
-                    DBSPI8Literal right = expression.right.as(DBSPI8Literal.class);
-                    if (left == null || right == null)
-                        return expression;
-                    Utilities.enforce(left.value != null && right.value != null);
-                    return switch (expression.opcode) {
-                        case SUB -> new DBSPI8Literal(left.getNode(), this, this.checkOverflowI8(left.value - right.value));
-                        case ADD -> new DBSPI8Literal(left.getNode(), this, this.checkOverflowI8(left.value + right.value));
-                        case MUL -> new DBSPI8Literal(left.getNode(), this, this.checkOverflowI8(left.value * right.value));
-                        case DIV -> new DBSPI8Literal(left.getNode(), this, this.checkOverflowI8(left.value / right.value));
-                        default -> expression;
-                    };
-                }
-                case 32: {
-                    DBSPI32Literal left = expression.left.as(DBSPI32Literal.class);
-                    DBSPI32Literal right = expression.right.as(DBSPI32Literal.class);
-                    if (left == null || right == null)
-                        return expression;
-                    Utilities.enforce(left.value != null && right.value != null);
-                    return switch (expression.opcode) {
-                        case SUB -> new DBSPI32Literal(left.getNode(), this, Math.subtractExact(left.value, right.value));
-                        case ADD -> new DBSPI32Literal(left.getNode(), this, Math.addExact(left.value, right.value));
-                        case MUL -> new DBSPI32Literal(left.getNode(), this, Math.multiplyExact(left.value, right.value));
-                        case DIV -> new DBSPI32Literal(left.getNode(), this, Math.divideExact(left.value, right.value));
-                        default -> expression;
-                    };
-                }
-                default:
-                    return expression;
-            }
-        } catch (ArithmeticException ex) {
+        DBSPLiteral ll = expression.left.as(DBSPLiteral.class);
+        DBSPLiteral rl = expression.right.as(DBSPLiteral.class);
+        if (ll == null || rl == null)
             return expression;
+        if ((ll.isNull()) && expression.opcode.isStrict())
+            return ll;
+        if ((rl.isNull()) && expression.opcode.isStrict())
+            return rl;
+        switch (this.width) {
+            case 8: {
+                DBSPI8Literal left = expression.left.as(DBSPI8Literal.class);
+                DBSPI8Literal right = expression.right.as(DBSPI8Literal.class);
+                if (left == null || right == null)
+                    return expression;
+                Utilities.enforce(left.value != null && right.value != null);
+                return switch (expression.opcode) {
+                    case SUB -> new DBSPI8Literal(left.getNode(), this, this.checkOverflowI8(left.value - right.value));
+                    case ADD -> new DBSPI8Literal(left.getNode(), this, this.checkOverflowI8(left.value + right.value));
+                    case MUL -> new DBSPI8Literal(left.getNode(), this, this.checkOverflowI8(left.value * right.value));
+                    case DIV -> new DBSPI8Literal(left.getNode(), this, this.checkOverflowI8(left.value / right.value));
+                    default -> expression;
+                };
+            }
+            case 16: {
+                DBSPI16Literal left = expression.left.as(DBSPI16Literal.class);
+                DBSPI16Literal right = expression.right.as(DBSPI16Literal.class);
+                if (left == null || right == null)
+                    return expression;
+                Utilities.enforce(left.value != null && right.value != null);
+                return switch (expression.opcode) {
+                    case SUB -> new DBSPI16Literal(left.getNode(), this, this.checkOverflowI16(left.value - right.value));
+                    case ADD -> new DBSPI16Literal(left.getNode(), this, this.checkOverflowI16(left.value + right.value));
+                    case MUL -> new DBSPI16Literal(left.getNode(), this, this.checkOverflowI16(left.value * right.value));
+                    case DIV -> new DBSPI16Literal(left.getNode(), this, this.checkOverflowI16(left.value / right.value));
+                    default -> expression;
+                };
+            }
+            case 32: {
+                DBSPI32Literal left = expression.left.as(DBSPI32Literal.class);
+                DBSPI32Literal right = expression.right.as(DBSPI32Literal.class);
+                if (left == null || right == null)
+                    return expression;
+                Utilities.enforce(left.value != null && right.value != null);
+                return switch (expression.opcode) {
+                    case SUB -> new DBSPI32Literal(left.getNode(), this, Math.subtractExact(left.value, right.value));
+                    case ADD -> new DBSPI32Literal(left.getNode(), this, Math.addExact(left.value, right.value));
+                    case MUL -> new DBSPI32Literal(left.getNode(), this, Math.multiplyExact(left.value, right.value));
+                    case DIV -> new DBSPI32Literal(left.getNode(), this, Math.divideExact(left.value, right.value));
+                    default -> expression;
+                };
+            }
+            case 64: {
+                DBSPI64Literal left = expression.left.as(DBSPI64Literal.class);
+                DBSPI64Literal right = expression.right.as(DBSPI64Literal.class);
+                if (left == null || right == null)
+                    return expression;
+                Utilities.enforce(left.value != null && right.value != null);
+                return switch (expression.opcode) {
+                    case SUB -> new DBSPI64Literal(left.getNode(), this, Math.subtractExact(left.value, right.value));
+                    case ADD -> new DBSPI64Literal(left.getNode(), this, Math.addExact(left.value, right.value));
+                    case MUL -> new DBSPI64Literal(left.getNode(), this, Math.multiplyExact(left.value, right.value));
+                    case DIV -> new DBSPI64Literal(left.getNode(), this, Math.divideExact(left.value, right.value));
+                    default -> expression;
+                };
+            }
+            default:
+                return expression;
         }
     }
 

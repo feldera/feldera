@@ -3,8 +3,8 @@ use crate::db::error::DBError;
 use crate::db::operations::pipeline_monitor::new_pipeline_monitor_event;
 use crate::db::operations::pipeline_parsing::{
     PIPELINE_COLUMNS_ALL, PIPELINE_COLUMNS_EVENT_INFO, PIPELINE_COLUMNS_MONITORING,
-    parse_pipeline_row_all, parse_pipeline_row_event_info, parse_pipeline_row_monitoring,
-    serialize_error_response, serialize_program_error,
+    ProgramInfoFields, parse_pipeline_row_all, parse_pipeline_row_event_info,
+    parse_pipeline_row_monitoring, serialize_error_response, serialize_program_error,
 };
 use crate::db::operations::utils::{
     maybe_tenant_id_foreign_key_constraint_err, maybe_unique_violation,
@@ -34,12 +34,13 @@ use deadpool_postgres::Transaction;
 use feldera_types::config::FtConfig;
 use feldera_types::config::ResourceConfig;
 use feldera_types::error::ErrorResponse;
+use feldera_types::error::{DetailedError, debug_detail};
 use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
 use feldera_types::size::ConfigSize;
 use rmp_serde::{from_slice, to_vec};
 use serde_json::json;
 use tokio_postgres::Row;
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// Reports whether a storage size of `resources` differs between two runtime
@@ -102,9 +103,12 @@ fn fault_tolerance_differs(
 const PIPELINE_ID_SQL_HASH_FUNCTION_CALL: &str =
     "abs(('x' || substr(replace(p.id::text, '-', ''), 1, 16))::bit(64)::bigint)";
 
+/// Retrieves the complete descriptor of every pipeline of the tenant, with the given
+/// part of each program information.
 pub(crate) async fn list_pipelines(
     txn: &Transaction<'_>,
     tenant_id: TenantId,
+    program_info_fields: ProgramInfoFields,
 ) -> Result<Vec<ExtendedPipelineDescr>, DBError> {
     let stmt = txn
         .prepare_cached(&format!(
@@ -117,7 +121,7 @@ pub(crate) async fn list_pipelines(
     let rows: Vec<Row> = txn.query(&stmt, &[&tenant_id.0]).await?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
-        result.push(parse_pipeline_row_all(&row)?);
+        result.push(parse_pipeline_row_all(&row, program_info_fields)?);
     }
     Ok(result)
 }
@@ -153,6 +157,18 @@ pub(crate) async fn get_pipeline(
     name: &str,
     row_lock: bool,
 ) -> Result<ExtendedPipelineDescr, DBError> {
+    get_pipeline_with(txn, tenant_id, name, row_lock, ProgramInfoFields::All).await
+}
+
+/// Retrieves the complete descriptor of a pipeline by its name, with the given part of its
+/// program information.
+pub(crate) async fn get_pipeline_with(
+    txn: &Transaction<'_>,
+    tenant_id: TenantId,
+    name: &str,
+    row_lock: bool,
+    program_info_fields: ProgramInfoFields,
+) -> Result<ExtendedPipelineDescr, DBError> {
     let stmt = txn
         .prepare_cached(&format!(
             "SELECT {PIPELINE_COLUMNS_ALL}
@@ -168,7 +184,7 @@ pub(crate) async fn get_pipeline(
             pipeline_name: name.to_string(),
         },
     )?;
-    parse_pipeline_row_all(&row)
+    parse_pipeline_row_all(&row, program_info_fields)
 }
 
 /// Retrieve pipeline monitoring descriptor (only contains status-related fields) by its name.
@@ -239,10 +255,29 @@ pub async fn get_pipeline_by_id(
     pipeline_id: PipelineId,
     row_lock: bool,
 ) -> Result<ExtendedPipelineDescr, DBError> {
+    get_pipeline_by_id_with(
+        txn,
+        tenant_id,
+        pipeline_id,
+        row_lock,
+        ProgramInfoFields::All,
+    )
+    .await
+}
+
+/// Retrieves the complete descriptor of a pipeline by its identifier, with the given part of
+/// its program information.
+pub async fn get_pipeline_by_id_with(
+    txn: &Transaction<'_>,
+    tenant_id: TenantId,
+    pipeline_id: PipelineId,
+    row_lock: bool,
+    program_info_fields: ProgramInfoFields,
+) -> Result<ExtendedPipelineDescr, DBError> {
     let row =
         internal_get_pipeline_by_id(txn, tenant_id, pipeline_id, PIPELINE_COLUMNS_ALL, row_lock)
             .await?;
-    parse_pipeline_row_all(&row)
+    parse_pipeline_row_all(&row, program_info_fields)
 }
 
 /// Retrieve pipeline monitoring descriptor (only contains status-related fields) by its identifier.
@@ -841,7 +876,7 @@ pub(crate) async fn delete_pipeline(
     tenant_id: TenantId,
     name: &str,
 ) -> Result<PipelineId, DBError> {
-    let current = get_pipeline(txn, tenant_id, name, true).await?;
+    let current = get_pipeline_for_monitoring(txn, tenant_id, name, true).await?;
 
     // Pipeline deletion is only possible if it is fully stopped
     if current.deployment_resources_status != ResourcesStatus::Stopped
@@ -1417,7 +1452,7 @@ pub(crate) async fn dismiss_deployment_error(
     tenant_id: TenantId,
     pipeline_name: &str,
 ) -> Result<(), DBError> {
-    let current = get_pipeline(txn, tenant_id, pipeline_name, true).await?;
+    let current = get_pipeline_for_monitoring(txn, tenant_id, pipeline_name, true).await?;
 
     // If an error has to be cleared, then it is only possible if it is fully stopped
     if (current.deployment_resources_status != ResourcesStatus::Stopped
@@ -1455,7 +1490,7 @@ pub(crate) async fn set_deployment_resources_desired_status(
     bootstrap_config: Option<BootstrapConfig>,
     dismiss_error: bool,
 ) -> Result<PipelineId, DBError> {
-    let current = get_pipeline(txn, tenant_id, pipeline_name, true).await?;
+    let current = get_pipeline_for_monitoring(txn, tenant_id, pipeline_name, true).await?;
 
     // Deployment error will be automatically dismissed if this is wanted
     let final_deployment_error = if dismiss_error {
@@ -1665,7 +1700,7 @@ pub(crate) async fn set_deployment_resources_status_stopped(
         false,
     )
     .await?;
-    let current = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
+    let current = get_pipeline_by_id_for_monitoring(txn, tenant_id, pipeline_id, true).await?;
 
     set_deployment_resources_status(
         txn,
@@ -1703,7 +1738,7 @@ pub(crate) async fn remain_deployment_resources_status_stopped(
         true,
     )
     .await?;
-    let current = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
+    let current = get_pipeline_by_id_for_monitoring(txn, tenant_id, pipeline_id, true).await?;
 
     set_deployment_resources_status(
         txn,
@@ -1748,7 +1783,7 @@ pub(crate) async fn set_deployment_resources_status_provisioning(
             error,
         }
     })?;
-    let current = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
+    let current = get_pipeline_by_id_for_monitoring(txn, tenant_id, pipeline_id, true).await?;
 
     set_deployment_resources_status(
         txn,
@@ -1821,7 +1856,7 @@ pub(crate) async fn set_deployment_resources_status_provisioned(
         false,
     )
     .await?;
-    let current = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
+    let current = get_pipeline_by_id_for_monitoring(txn, tenant_id, pipeline_id, true).await?;
 
     set_deployment_resources_status(
         txn,
@@ -1895,7 +1930,7 @@ pub(crate) async fn set_deployment_resources_status_stopping(
         false,
     )
     .await?;
-    let current = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
+    let current = get_pipeline_by_id_for_monitoring(txn, tenant_id, pipeline_id, true).await?;
 
     set_deployment_resources_status(
         txn,
@@ -2108,7 +2143,7 @@ pub(crate) async fn set_storage_status(
     pipeline_id: PipelineId,
     new_storage_status: StorageStatus,
 ) -> Result<(), DBError> {
-    let current = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
+    let current = get_pipeline_by_id_for_monitoring(txn, tenant_id, pipeline_id, true).await?;
 
     // Check that the transition is permitted
     validate_storage_status_transition(
@@ -2415,7 +2450,7 @@ fn longest_waiting(
         None => None,
         Some(row) => Some((
             TenantId(row.get("tenant_id")),
-            parse_pipeline_row_all(&row)?,
+            parse_pipeline_row_all(&row, ProgramInfoFields::All)?,
         )),
     };
     Ok(match (active, staged) {
@@ -2466,7 +2501,7 @@ async fn get_next_staged_compilation(
         None => Ok(None),
         Some(row) => Ok(Some((
             TenantId(row.get("tenant_id")),
-            parse_pipeline_row_all(&row)?
+            parse_pipeline_row_all(&row, ProgramInfoFields::All)?
                 .with_staged_program_active()
                 .expect("the query selects only a pipeline that has a staged program"),
         ))),
@@ -2702,10 +2737,17 @@ pub(crate) async fn get_support_bundle_data(
         match bundle {
             Ok(bundle) => bundles.push(bundle),
             Err(e) => {
+                // A decode error can quote a field of the bundle, such as its logs.
                 warn!(
                     pipeline_id = %pipeline_id,
                     pipeline = "N/A",
-                    "Skipped support bundle data: {e}"
+                    "Skipped support bundle data: {}",
+                    e.log_message()
+                );
+                debug!(
+                    pipeline_id = %pipeline_id,
+                    "Skipped support bundle data: {}",
+                    debug_detail(&e.to_string())
                 );
             }
         }

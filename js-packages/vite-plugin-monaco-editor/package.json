@@ -28,6 +28,6 @@
   "devDependencies": {
     "monaco-editor": "0.55.1",
     "typescript": "^5.9.2",
-    "vite": "8.2.4"
+    "vite": "8.2.6"
   }
 }

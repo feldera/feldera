@@ -16,6 +16,7 @@ use feldera_iceberg::{
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
+use feldera_types::error::debug_detail;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::iceberg::IcebergWriterConfig;
@@ -25,7 +26,7 @@ use std::sync::{Arc, Weak};
 use tokio::task::JoinSet;
 use tokio::time::{Duration, sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 
 /// Rows that each thread encodes at a time.
 const CHUNK_SIZE: usize = 100_000;
@@ -230,10 +231,16 @@ async fn open(
                 }
                 Err(SinkError::Transient(e)) if retries < max_retries => {
                     retries += 1;
+                    // The catalog can name the object it failed to read: `debug` only.
                     warn!(
                         "iceberg {endpoint_name}: error creating or opening Iceberg table '{}' \
-                         (attempt {retries}, retrying in {backoff:?}): {e:#}",
+                         (attempt {retries}, retrying in {backoff:?}); the error text is in the \
+                         log at the debug level",
                         config.table_name
+                    );
+                    debug!(
+                        "iceberg {endpoint_name}: {}",
+                        debug_detail(&format!("{e:#}"))
                     );
                     last_error = Some(e);
                     sleep(backoff).await;
@@ -317,8 +324,17 @@ impl Inner {
                         "{description} failed (attempt {retries}, retrying in {backoff:?}): {e:#}"
                     );
                     self.set_health(self.retry_health(&message));
-                    let message = self.redactor.redact(&message);
-                    warn!("iceberg {}: {message}", self.endpoint_name);
+                    // The error text can quote a data file path, so it goes to `debug`.
+                    warn!(
+                        "iceberg {}: {description} failed (attempt {retries}, retrying in \
+                         {backoff:?}); the error text is in the log at the debug level",
+                        self.endpoint_name
+                    );
+                    debug!(
+                        "iceberg {}: {}",
+                        self.endpoint_name,
+                        debug_detail(&self.redactor.redact(&message))
+                    );
                     sleep(backoff).await;
                     backoff = min(backoff * 2, MAX_BACKOFF);
                 }
@@ -390,10 +406,16 @@ impl Inner {
                     if self.config.max_retries.is_none_or(|max| rewrites < max) =>
                 {
                     rewrites += 1;
+                    // The conflict can name a data file, so the error text goes to `debug`.
                     warn!(
-                        "iceberg {}: {}. Writing the batch again.",
+                        "iceberg {}: the table changed during the commit (rewrite {rewrites}); \
+                         writing the batch again. The error text is in the log at the debug level",
                         self.endpoint_name,
-                        self.redactor.redact(&format!("{e:#}"))
+                    );
+                    debug!(
+                        "iceberg {}: {}",
+                        self.endpoint_name,
+                        debug_detail(&self.redactor.redact(&format!("{e:#}")))
                     );
                     earlier = Some(pending);
                 }
@@ -737,6 +759,151 @@ pub mod tests {
             "{text}"
         );
         assert!(text.contains(reference) && !text.contains(filter), "{text}");
+    }
+
+    /// The values of a table (a bound of the timestamp column, a literal of the snapshot
+    /// filter) do not reach a log line at the `info` level and above, from any thread and
+    /// any crate. The `debug` level of the connector has them.
+    ///
+    /// The case runs again in a process of its own, with the default log filter of a
+    /// pipeline and the connector at `debug`, so that the log of each thread is in the check.
+    #[engine_test]
+    pub fn no_table_value_in_the_log(engine: &dyn ConnectorTestEngine) {
+        use feldera_adapterlib::{test::MockInputConsumer, utils::datafusion::create_runtime_env};
+        use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+        // Each value of the `ts` column starts with the marker.
+        const MARKER: &str = "2136-01-01";
+        const CHILD: &str = "FELDERA_ICEBERG_LOG_CHILD";
+
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(
+                    "FELDERA_ENGINE_TEST_CASE",
+                    "integrated::iceberg::tests::no_table_value_in_the_log",
+                )
+                .env(CHILD, "1")
+                .env_remove("RUST_LOG")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}\n{log}");
+
+            // A line without a level continues the line before it.
+            let mut level = "";
+            let mut debug_markers = 0;
+            for line in log.lines() {
+                if let Some(first) = line.split_whitespace().next()
+                    && ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&first)
+                {
+                    level = first;
+                }
+                if line.contains(MARKER) {
+                    assert!(
+                        level == "DEBUG",
+                        "a value of the table is in a log line at {level}: {line}"
+                    );
+                    debug_markers += 1;
+                }
+            }
+            assert!(
+                log.contains(
+                    "reading table snapshot in ranges of 'ts' (bounds withheld, see the debug level)"
+                ),
+                "{log}"
+            );
+            // The range and the query of the range.
+            assert!(debug_markers >= 2, "the debug level has no detail: {log}");
+            assert!(!stderr.contains(MARKER), "{stderr}");
+            return;
+        }
+
+        // The child: a global log writer for all threads.
+        tracing_subscriber::registry()
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .without_time()
+                    .with_writer(std::io::stdout),
+            )
+            .with(
+                EnvFilter::try_new(format!(
+                    "{},dbsp_connectors=debug,feldera_iceberg=debug",
+                    crate::server::DEFAULT_LOG_FILTER
+                ))
+                .unwrap(),
+            )
+            .init();
+
+        let warehouse = TOKIO.block_on(TestWarehouse::new());
+        let relation = crate::test::iceberg::relation();
+        let (mut writer, _) = endpoint_for(
+            &relation,
+            &warehouse,
+            1,
+            false,
+            Some(0),
+            Faults::default(),
+            CancellationToken::new(),
+        );
+        let records: Vec<String> = crate::test::iceberg::data(2)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut record)| {
+                record["ts"] = json!(format!("2136-01-01 00:00:0{i}"));
+                // This reader takes binary values as hexadecimal text.
+                record["fixed"] = json!("0000000000");
+                record["varbin"] = json!("0000000000");
+                record.to_string()
+            })
+            .collect();
+        let rows = Updates::from_json(
+            published_schema(&relation),
+            &[(1, records[0].as_str()), (1, records[1].as_str())],
+        )
+        .unwrap();
+        encode(
+            &mut writer,
+            engine
+                .output_batch(&relation, rows.rows(), &[1, 1])
+                .unwrap(),
+        )
+        .unwrap();
+        let table = TOKIO.block_on(warehouse.table("t"));
+
+        // A `timestamp_column` needs a lateness.
+        let input_relation = crate::test::iceberg::lateness_relation();
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new(|_, error| panic!("{error}"))));
+        let config = serde_json::from_value(json!({"transport": {"name": "iceberg_input",
+            "config": {"metadata_location": table.metadata_location().unwrap(), "mode": "snapshot",
+                "timestamp_column": "ts", "snapshot_filter": "ts >= '2136-01-01 00:00:00'",
+                "max_retries": 0}
+        }}))
+        .unwrap();
+        let pipeline = serde_json::from_value(json!({"workers": 1})).unwrap();
+        let endpoint = crate::integrated::create_integrated_input_endpoint(
+            "test_input",
+            &config,
+            &pipeline,
+            create_runtime_env(&pipeline).unwrap(),
+            Box::new(consumer.clone()),
+            None,
+            Arc::new(SecretRedactor::new()),
+        )
+        .unwrap();
+        let collection = engine
+            .input_collection(&input_relation, &Default::default())
+            .unwrap();
+        let reader = endpoint.open(&collection.input_handle(), None).unwrap();
+        reader.extend();
+        let start = Instant::now();
+        while !consumer.state().eoi {
+            assert!(start.elapsed() < Duration::from_secs(60), "no end of input");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The index of [`value_relation`] on `bigint`.
@@ -1743,5 +1910,48 @@ pub mod tests {
             .to_string();
         assert!(error.contains("unique key"), "{error}");
         IcebergOutputEndpoint::check_config("test_endpoint", &config, true, &redactor).unwrap();
+    }
+
+    /// The error text of a retry can quote a data file path, so it goes to `debug` only.
+    #[cfg(test)]
+    #[test]
+    fn a_retry_logs_the_error_text_at_debug_only() {
+        let warehouse = TOKIO.block_on(TestWarehouse::new());
+        let (endpoint, _) = endpoint_with(
+            &warehouse,
+            1,
+            false,
+            Some(1),
+            Faults::default(),
+            CancellationToken::new(),
+        );
+        let log = crate::test::log_capture::Log::default();
+        let _guard = log.set_default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let mut calls = 0;
+        runtime
+            .block_on(
+                endpoint
+                    .inner
+                    .retry("writing Iceberg data files", async || {
+                        calls += 1;
+                        match calls {
+                            1 => Err(SinkError::Transient(anyhow!(
+                                "cannot write year=2026/customer=42/part-0.parquet"
+                            ))),
+                            _ => Ok(()),
+                        }
+                    }),
+            )
+            .unwrap();
+
+        let (info, debug) = (log.info_and_above(), log.debug());
+        assert!(info.contains("writing Iceberg data files failed"), "{info}");
+        assert!(!info.contains("customer=42"), "{info}");
+        assert!(debug.contains("customer=42"), "{debug}");
     }
 }

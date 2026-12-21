@@ -9,6 +9,7 @@ use crate::integrated::delta_table::deletion_vector::{
     MaskedFile, ReadMode, filtered_parquet_table, read_deletion_vector,
 };
 use crate::integrated::delta_table::field_id_adapter::FieldIdAdapterFactory;
+use crate::integrated::delta_table::sharing::{SharedTableStorage, SharingClient, open_storage};
 use crate::integrated::delta_table::table_error_text;
 use crate::integrated::delta_table::{
     ReadSchema, delta_input_serde_config, register_storage_handlers,
@@ -71,6 +72,7 @@ use deltalake::kernel::{
     Action, Add as AddAction, AddCDCFile as AddCdcAction, DeletionVectorDescriptor,
     Remove as RemoveAction,
 };
+use deltalake::logstore::object_store::ObjectStore;
 use deltalake::logstore::{self, IORuntime};
 use deltalake::table::builder::ensure_table_uri;
 use deltalake::table::config::TablePropertiesExt;
@@ -98,6 +100,7 @@ use feldera_storage::tokio::TOKIO_DEDICATED_IO;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::config::{FtModel, PipelineConfig};
 use feldera_types::coordination::{InputFloor, InputShard};
+use feldera_types::error::debug_detail;
 use feldera_types::program_schema::{Field, Relation};
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::size::ConfigSize;
@@ -941,8 +944,13 @@ impl DeltaTableInputReader {
                     snapshot_timestamp: Some(snapshot_timestamp),
                     ..
                 } => {
+                    // The timestamp is a value of the timestamp column, so it goes to `debug`.
                     info!(
-                        "delta_table {endpoint_name}: resuming to ingest the initial snapshot from table version {version} at timestamp {snapshot_timestamp}"
+                        "delta_table {endpoint_name}: resuming to ingest the initial snapshot from table version {version} at a saved timestamp (timestamp withheld, see the debug level)"
+                    );
+                    debug!(
+                        "delta_table {endpoint_name}: the saved snapshot timestamp is {}",
+                        debug_detail(&snapshot_timestamp.to_string())
                     );
                 }
                 DeltaResumeInfo {
@@ -950,8 +958,13 @@ impl DeltaTableInputReader {
                     snapshot_last_file: Some(last_file),
                     ..
                 } => {
+                    // The path of a data file can hold partition values: `debug` only.
                     info!(
-                        "delta_table {endpoint_name}: resuming to ingest the initial snapshot from table version {version} after data file '{last_file}'"
+                        "delta_table {endpoint_name}: resuming to ingest the initial snapshot from table version {version} after a saved data file (path withheld, see the debug level)"
+                    );
+                    debug!(
+                        "delta_table {endpoint_name}: the saved data file is {}",
+                        debug_detail(&format!("'{last_file}'"))
                     );
                 }
                 DeltaResumeInfo {
@@ -1798,6 +1811,16 @@ fn eval_delete_filter(expr: &dyn PhysicalExpr, batch: &RecordBatch) -> AnyResult
         .collect())
 }
 
+/// Where a Delta table is stored.
+struct TableSource {
+    /// The URL of the table directory.
+    url: url::Url,
+    /// The object store to read the table from, with `/` at the root of the
+    /// bucket or container. `None` if delta-rs derives the store from `url`
+    /// and the storage options.
+    store: Option<Arc<dyn ObjectStore>>,
+}
+
 struct DeltaTableInputEndpointInner {
     endpoint_name: String,
     schema: Relation,
@@ -1851,6 +1874,10 @@ struct DeltaTableInputEndpointInner {
     ///   later null-fills for earlier commits, and a dropped column is ignored
     ///   once gone.
     schema_table: Mutex<Option<Arc<DeltaTable>>>,
+
+    /// The object store of a table on a Delta Sharing server, which
+    /// [`table_source`](Self::table_source) opens on its first call.
+    shared_table: tokio::sync::OnceCell<SharedTableStorage>,
 
     /// Whether the table records a change feed, as of the last `metaData`
     /// action the connector read.
@@ -1943,6 +1970,7 @@ impl DeltaTableInputEndpointInner {
             used_sql_columns: OnceLock::new(),
             config_referenced_columns: OnceLock::new(),
             schema_table: Mutex::new(None),
+            shared_table: tokio::sync::OnceCell::new(),
             change_data_feed_enabled: AtomicBool::new(false),
             distributed,
             redactor,
@@ -2707,9 +2735,20 @@ impl DeltaTableInputEndpointInner {
             self.check_share_resume()?;
             let snapshot_query = query("snapshot");
             // Execute the snapshot query; push snapshot data to the circuit.
+            // The filter can hold SQL literals with values of the data: `debug` only.
             info!(
-                "delta_table {}: reading initial snapshot: {snapshot_query}",
+                "delta_table {}: reading the initial snapshot{}",
                 &self.endpoint_name,
+                if filter.is_some() {
+                    " with the snapshot filter (filter withheld, see the debug level)"
+                } else {
+                    ""
+                },
+            );
+            debug!(
+                "delta_table {}: snapshot query: {}",
+                &self.endpoint_name,
+                debug_detail(&snapshot_query),
             );
             let record_count = self
                 .execute_snapshot_query(
@@ -2829,10 +2868,15 @@ impl DeltaTableInputEndpointInner {
             && !adds.is_empty()
             && let Err(e) = self.plan_snapshot_files(table, &adds, query).await
         {
+            // The error text can quote a data file path or the filter: `debug` only.
             info!(
-                "delta_table {}: reading the initial snapshot in one query, because it cannot select its data files by path: {}",
+                "delta_table {}: reading the initial snapshot in one query, because it cannot select its data files by path; the error text is in the log at the debug level",
                 &self.endpoint_name,
-                self.redactor.redact(&e.to_string()),
+            );
+            debug!(
+                "delta_table {}: {}",
+                &self.endpoint_name,
+                debug_detail(&self.redactor.redact(&e.to_string())),
             );
             return Ok(None);
         }
@@ -2939,10 +2983,16 @@ impl DeltaTableInputEndpointInner {
     ) -> AnyResult<usize> {
         // We verified that the table version is not None in the open_table method.
         let version = table.version().unwrap() as i64;
+        // The query can hold the snapshot filter, with values of the data: `debug` only.
         info!(
-            "delta_table {}: reading initial snapshot in {} groups of data files: {query}",
+            "delta_table {}: reading the initial snapshot in {} groups of data files (query withheld, see the debug level)",
             &self.endpoint_name,
             ranges.len(),
+        );
+        debug!(
+            "delta_table {}: snapshot query: {}",
+            &self.endpoint_name,
+            debug_detail(query),
         );
 
         // All groups read into one transaction, if any.
@@ -3064,9 +3114,15 @@ impl DeltaTableInputEndpointInner {
         let from_log = self
             .timestamp_bounds_from_log(table, timestamp_field)
             .unwrap_or_else(|e| {
+                // The error text can quote a timestamp value, so it goes to `debug`.
                 warn!(
-                    "delta_table {}: cannot read the timestamp bounds from the Delta log, so querying the table instead: {}",
-                    &self.endpoint_name, self.redactor.redact(&e.to_string())
+                    "delta_table {}: cannot read the timestamp bounds from the Delta log, so querying the table instead; the error text is in the log at the debug level",
+                    &self.endpoint_name
+                );
+                debug!(
+                    "delta_table {}: {}",
+                    &self.endpoint_name,
+                    debug_detail(&self.redactor.redact(&e.to_string()))
                 );
                 None
             });
@@ -3091,8 +3147,8 @@ impl DeltaTableInputEndpointInner {
             info!(
                 "delta_table {}: initial snapshot is empty; the Delta table contains no records{}",
                 &self.endpoint_name,
-                if let Some(filter) = &self.effective_snapshot_filter() {
-                    format!(" that satisfy the filter condition '{filter}'")
+                if self.effective_snapshot_filter().is_some() {
+                    " that satisfy the snapshot filter (filter withheld)".to_string()
                 } else {
                     String::new()
                 }
@@ -3134,9 +3190,17 @@ impl DeltaTableInputEndpointInner {
             .collect::<Vec<_>>()
             .join(", ");
 
+        // The bounds are values of the timestamp column, so they go to `debug`.
         info!(
-            "delta_table {}: reading table snapshot in the range '{min} <= {timestamp_column} < {max}'",
+            "delta_table {}: reading table snapshot in ranges of '{timestamp_column}' (bounds withheld, see the debug level)",
             &self.endpoint_name,
+        );
+        debug!(
+            "delta_table {}: {}",
+            &self.endpoint_name,
+            debug_detail(&format!(
+                "the snapshot range is '{min} <= {timestamp_column} < {max}'"
+            ))
         );
 
         // `start_raw` is `start` as DataFusion casts it to a string, from which
@@ -3339,6 +3403,25 @@ impl DeltaTableInputEndpointInner {
         &self,
         description: &str,
         error_tag: Option<&'static str>,
+        operation: F,
+    ) -> Result<T, AnyError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: Display,
+    {
+        self.retry_with(description, description, error_tag, operation)
+            .await
+    }
+
+    /// [`Self::retry`], with `log_description` in place of `description` in the log line at
+    /// the `warn` level, for a `description` that holds pipeline data, such as a data file
+    /// path.  The error text goes to the `debug` level only, as it can quote data.
+    async fn retry_with<F, Fut, T, E>(
+        &self,
+        description: &str,
+        log_description: &str,
+        error_tag: Option<&'static str>,
         mut operation: F,
     ) -> Result<T, AnyError>
     where
@@ -3378,7 +3461,13 @@ impl DeltaTableInputEndpointInner {
                     let message = self.redactor.redact(&message);
                     self.consumer
                         .update_connector_health(ConnectorHealth::unhealthy(&message));
-                    warn!("delta_table {}: {message}", &self.endpoint_name);
+                    log_retry(
+                        &self.endpoint_name,
+                        log_description,
+                        retry_count,
+                        backoff_delay,
+                        &message,
+                    );
                     sleep(backoff_delay).await;
                 }
             }
@@ -3719,6 +3808,61 @@ impl DeltaTableInputEndpointInner {
         }
     }
 
+    /// Finds where the table that the configuration names is stored.
+    ///
+    /// For a table on a Delta Sharing server, the first call asks the server
+    /// for the storage location of the table and opens its object store.
+    /// Later calls return the same store, which keeps its credentials
+    /// current.
+    async fn table_source(&self) -> AnyResult<TableSource> {
+        let Some(sharing) = self.config.delta_sharing().map_err(|e| anyhow!(e))? else {
+            let url = ensure_table_uri(&self.config.uri).map_err(|e| {
+                anyhow!(
+                    "{}",
+                    table_error_text("invalid Delta table uri", &self.config.uri, &e.to_string())
+                )
+            })?;
+            return Ok(TableSource { url, store: None });
+        };
+
+        let shared = self
+            .shared_table
+            .get_or_try_init(|| async {
+                let client = Arc::new(SharingClient::new(&sharing)?);
+                let shared = open_storage(
+                    client,
+                    &self.config.object_store_config,
+                    IORuntime::RT(TOKIO_DEDICATED_IO.handle().clone()),
+                )
+                .await?;
+                info!(
+                    "delta_table {}: shared table '{}' is stored at '{}'",
+                    &self.endpoint_name,
+                    self.config.display_uri(),
+                    shared.location
+                );
+                AnyResult::<_>::Ok(shared)
+            })
+            .await?;
+        Ok(TableSource {
+            url: shared.location.clone(),
+            store: Some(shared.store.clone()),
+        })
+    }
+
+    /// Returns a builder for the table at `source`, with the storage settings
+    /// of the connector.
+    fn table_builder(&self, source: &TableSource) -> AnyResult<DeltaTableBuilder> {
+        let builder = DeltaTableBuilder::from_url(source.url.clone())
+            .map_err(|e| anyhow!("invalid Delta table URL '{}': {e}", source.url))?
+            .with_storage_options(self.config.object_store_config.clone())
+            .with_io_runtime(IORuntime::RT(TOKIO_DEDICATED_IO.handle().clone()));
+        Ok(match &source.store {
+            Some(store) => builder.with_storage_backend(store.clone(), source.url.clone()),
+            None => builder,
+        })
+    }
+
     /// Open existing delta table.  Use version or timestamp specified in the configuration, if any.
     async fn open_table(&self) -> Result<DeltaTable, ControllerError> {
         debug!(
@@ -3727,12 +3871,8 @@ impl DeltaTableInputEndpointInner {
             self.config.display_uri()
         );
 
-        // DeltaTableBuilder::from_uri panics on error, so we use `from_valid_uri` instead.
-        let url = ensure_table_uri(&self.config.uri).map_err(|e| {
-            ControllerError::invalid_transport_configuration(
-                &self.endpoint_name,
-                &table_error_text("invalid Delta table uri", &self.config.uri, &e.to_string()),
-            )
+        let source = self.table_source().await.map_err(|e| {
+            ControllerError::invalid_transport_configuration(&self.endpoint_name, &format!("{e:#}"))
         })?;
 
         let delta_table: DeltaTable = {
@@ -3751,15 +3891,12 @@ impl DeltaTableInputEndpointInner {
 
             loop {
                 // DeltaTableBuilder doesn't implement Clone, so we need to create a new instance every time.
-                let table_builder = DeltaTableBuilder::from_url(url.clone())
-                    .map_err(|e| {
-                        ControllerError::invalid_transport_configuration(
-                            &self.endpoint_name,
-                            &format!("invalid Delta table URL '{url}': {e}"),
-                        )
-                    })?
-                    .with_storage_options(self.config.object_store_config.clone())
-                    .with_io_runtime(IORuntime::RT(TOKIO_DEDICATED_IO.handle().clone()));
+                let table_builder = self.table_builder(&source).map_err(|e| {
+                    ControllerError::invalid_transport_configuration(
+                        &self.endpoint_name,
+                        &format!("{e:#}"),
+                    )
+                })?;
 
                 let table_builder = if let Some(DeltaResumeInfo {
                     version: Some(version),
@@ -3815,14 +3952,20 @@ impl DeltaTableInputEndpointInner {
                         if is_retryable_delta_load_error(&e) && retry_count < MAX_RETRIES {
                             retry_count += 1;
                             let backoff_ms = min(1000 * (1 << (retry_count - 1)), 10_000);
+                            // The error text can quote a data file path, so it goes to `debug`.
                             warn!(
-                                "delta_table {}: {} after {retry_count} attempts (retrying in {backoff_ms} ms)",
+                                "delta_table {}: error loading delta table '{}' after {retry_count} attempts (retrying in {backoff_ms} ms); the error text is in the log at the debug level",
                                 &self.endpoint_name,
-                                self.redactor.redact(&table_error_text(
+                                self.config.display_uri(),
+                            );
+                            debug!(
+                                "delta_table {}: {}",
+                                &self.endpoint_name,
+                                debug_detail(&self.redactor.redact(&table_error_text(
                                     "error loading delta table",
                                     &self.config.uri,
                                     &format!("{e:?}")
-                                )),
+                                ))),
                             );
 
                             sleep(Duration::from_millis(backoff_ms)).await;
@@ -4063,7 +4206,7 @@ impl DeltaTableInputEndpointInner {
             })?;
             if varies {
                 info!(
-                    "delta_table {}: the snapshot reads every file, because the snapshot filter '{filter}' calls a function whose result can differ between hosts",
+                    "delta_table {}: the snapshot reads every file, because the snapshot filter calls a function whose result can differ between hosts (filter withheld)",
                     &self.endpoint_name,
                 );
                 return Ok(None);
@@ -4088,9 +4231,18 @@ impl DeltaTableInputEndpointInner {
             ))
         };
         predicate().unwrap_or_else(|e| {
+            // The filter and the error can hold SQL literals: `debug` only.
             info!(
-                "delta_table {}: the snapshot reads every file, because the snapshot filter '{filter}' cannot be prepared for file skipping: {}",
-                &self.endpoint_name, self.redactor.redact(&e.to_string()),
+                "delta_table {}: the snapshot reads every file, because the snapshot filter cannot be prepared for file skipping; the error text is in the log at the debug level",
+                &self.endpoint_name,
+            );
+            debug!(
+                "delta_table {}: {}",
+                &self.endpoint_name,
+                debug_detail(&format!(
+                    "snapshot filter '{filter}': {}",
+                    self.redactor.redact(&e.to_string())
+                )),
             );
             None
         })
@@ -4377,8 +4529,11 @@ impl DeltaTableInputEndpointInner {
     ) -> Result<usize, AnyError> {
         let descr = format!("{descr} query '{query}'");
         debug!(
-            "delta_table {}: retrieving data from the Delta table snapshot using {descr}",
+            "delta_table {}: {}",
             &self.endpoint_name,
+            debug_detail(&format!(
+                "retrieving data from the Delta table snapshot using {descr}"
+            )),
         );
 
         let options: SQLOptions = SQLOptions::new()
@@ -4393,8 +4548,9 @@ impl DeltaTableInputEndpointInner {
         };
 
         // One-shot physical-plan dump for debugging ordering / parallelism
-        // decisions. Enable with DELTA_SNAPSHOT_EXPLAIN=true. The plan is
-        // logged once per snapshot query at INFO level.
+        // decisions. Enable with DELTA_SNAPSHOT_EXPLAIN=true and the `debug` log
+        // level. The plan is logged once per snapshot query at DEBUG level: the
+        // plan has the query's literals and data file paths.
         if matches!(
             std::env::var("DELTA_SNAPSHOT_EXPLAIN")
                 .ok()
@@ -4404,16 +4560,37 @@ impl DeltaTableInputEndpointInner {
             Some("true" | "1")
         ) {
             match df.clone().create_physical_plan().await {
-                Ok(plan) => info!(
-                    "delta_table {}: physical plan for {descr}:\n{}",
-                    &self.endpoint_name,
-                    displayable(plan.as_ref()).indent(true)
-                ),
-                Err(e) => warn!(
-                    "delta_table {}: failed to compute physical plan for {descr}: {}",
-                    &self.endpoint_name,
-                    self.redactor.redact(&e.to_string()),
-                ),
+                Ok(plan) => {
+                    debug!(
+                        "delta_table {}: {}",
+                        &self.endpoint_name,
+                        debug_detail(&format!("physical plan for {descr}:"))
+                    );
+                    // One line per operator, each cut on its own: the tree stays whole, and
+                    // a long list of data files does not.
+                    for line in displayable(plan.as_ref()).indent(true).to_string().lines() {
+                        debug!(
+                            "delta_table {}: {}",
+                            &self.endpoint_name,
+                            debug_detail(line)
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "delta_table {}: failed to compute the physical plan of a snapshot query; the error text is in the log at the debug level",
+                        &self.endpoint_name,
+                    );
+                    debug!(
+                        "delta_table {}: {}",
+                        &self.endpoint_name,
+                        debug_detail(
+                            &self.redactor.redact(&format!(
+                                "failed to compute physical plan for {descr}: {e}"
+                            ))
+                        )
+                    );
+                }
             }
         }
 
@@ -4518,7 +4695,18 @@ impl DeltaTableInputEndpointInner {
                     let message = self.redactor.redact(&message);
                     self.consumer
                         .update_connector_health(ConnectorHealth::unhealthy(&message));
-                    warn!("delta_table {}: {message}", &self.endpoint_name);
+                    // `descr` can hold a query with timestamp bounds or a data file path, and
+                    // the error text can quote a value, so both go to `debug`.
+                    warn!(
+                        "delta_table {}: error reading the table after {retry_count} attempts{}; retrying in {backoff_delay:?}. What was read and the error text are in the log at the debug level",
+                        &self.endpoint_name,
+                        version_suffix(version)
+                    );
+                    debug!(
+                        "delta_table {}: {}",
+                        &self.endpoint_name,
+                        debug_detail(&message)
+                    );
                     sleep(backoff_delay).await;
                 }
             }
@@ -4809,18 +4997,30 @@ impl DeltaTableInputEndpointInner {
                     _ => false,
                 })
                 .collect::<Vec<_>>();
+            // The actions name data files and hold their statistics, which are pipeline data:
+            // `info` has their number, and `debug` the start of each one.
             info!(
-                "delta_table {}: log entry for table version {new_version}: {data_change_actions:?}{}",
+                "delta_table {}: log entry for table version {new_version}: {} data change action(s){}; the start of each action is in the log at the debug level",
                 &self.endpoint_name,
+                data_change_actions.len(),
                 if actions.len() > data_change_actions.len() {
                     format!(
-                        " ({} other actions)",
+                        " ({} other action(s))",
                         actions.len() - data_change_actions.len()
                     )
                 } else {
                     "".to_string()
                 }
             );
+            for action in &data_change_actions {
+                debug!(
+                    "delta_table {}: {}",
+                    &self.endpoint_name,
+                    debug_detail(&format!(
+                        "log entry for table version {new_version}: {action:?}"
+                    ))
+                );
+            }
         }
 
         // A commit can turn VARIANT shredding on while we follow the table.
@@ -5415,22 +5615,14 @@ impl DeltaTableInputEndpointInner {
         if self.schema_snapshot().version() == Some(version) {
             return Ok(());
         }
-        let url = ensure_table_uri(&self.config.uri).map_err(|e| {
-            anyhow!(
-                "{}",
-                table_error_text("invalid Delta table uri", &self.config.uri, &e.to_string())
-            )
-        })?;
+        let source = self.table_source().await?;
         let table = self
             .retry(
                 &format!("error loading Delta table schema at version {version}"),
                 Some("delta-schema-load"),
                 || async {
                     // DeltaTableBuilder isn't Clone, so build it anew on each retry.
-                    DeltaTableBuilder::from_url(url.clone())
-                        .map_err(|e| anyhow!("invalid Delta table URL '{url}': {e}"))?
-                        .with_storage_options(self.config.object_store_config.clone())
-                        .with_io_runtime(IORuntime::RT(TOKIO_DEDICATED_IO.handle().clone()))
+                    self.table_builder(&source)?
                         .with_version(version)
                         .load()
                         .await
@@ -5818,9 +6010,14 @@ impl DeltaTableInputEndpointInner {
         match dv.filter(|d| is_active_dv(d)) {
             None => Ok(RoaringTreemap::new()),
             Some(dv) => {
-                self.retry(
+                // `description` names a data file, which can hold partition values.
+                self.retry_with(
                     &format!(
                         "decoding deletion vector for {description} at table version {:?}",
+                        table.version(),
+                    ),
+                    &format!(
+                        "decoding a deletion vector at table version {:?}",
                         table.version(),
                     ),
                     None,
@@ -6181,6 +6378,48 @@ async fn wait_running(receiver: &mut Receiver<PipelineState>) {
     let _ = receiver
         .wait_for(|state| state == &PipelineState::Running)
         .await;
+}
+
+/// Logs a retry of [`DeltaTableInputEndpointInner::retry_with`]. `message` has the error
+/// text, which can quote data, and can name a data file: it goes to `debug` only.
+fn log_retry(
+    endpoint_name: &str,
+    log_description: &str,
+    retry_count: u32,
+    backoff_delay: Duration,
+    message: &str,
+) {
+    warn!(
+        "delta_table {endpoint_name}: {log_description} after {retry_count} attempts; retrying in {backoff_delay:?}. The error text is in the log at the debug level"
+    );
+    debug!("delta_table {endpoint_name}: {}", debug_detail(message));
+}
+
+#[cfg(test)]
+mod log_retry_test {
+    use super::log_retry;
+    use crate::test::log_capture::Log;
+    use std::time::Duration;
+
+    #[test]
+    fn a_retry_logs_the_error_text_at_debug_only() {
+        let log = Log::default();
+        let _guard = log.set_default();
+        log_retry(
+            "in",
+            "decoding a deletion vector at table version 7",
+            2,
+            Duration::from_secs(1),
+            "decoding 'k=record-2136/dv.bin' after 2 attempts: not found",
+        );
+        let (info, debug) = (log.info_and_above(), log.debug());
+        assert!(
+            info.contains("decoding a deletion vector at table version 7 after 2 attempts"),
+            "{info}"
+        );
+        assert!(!info.contains("2136"), "{info}");
+        assert!(debug.contains("record-2136"), "{debug}");
+    }
 }
 
 #[cfg(test)]

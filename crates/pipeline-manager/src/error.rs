@@ -166,6 +166,17 @@ impl DetailedError for ManagerError {
             Self::DemoError { .. } => Cow::from("DemoError"),
         }
     }
+
+    fn log_message(&self) -> String {
+        match self {
+            Self::CommonError { common_error } => common_error.log_message(),
+            Self::DBError { db_error } => db_error.log_message(),
+            Self::ApiError { api_error } => api_error.log_message(),
+            Self::CompilerError { compiler_error } => compiler_error.log_message(),
+            Self::RunnerError { runner_error } => runner_error.log_message(),
+            Self::DemoError { .. } => self.to_string(),
+        }
+    }
 }
 
 // helper method to get nested source error

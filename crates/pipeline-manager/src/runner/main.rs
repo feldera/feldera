@@ -148,8 +148,11 @@ async fn resume_position(
         // The logs thread dropped the follower, closing the channel.
         Ok(None) => ResumePosition::NoFollower,
         Ok(Some(FollowerMessage::Line(line))) => {
+            // The line is a line of the pipeline log: it is not printed again.
             error!(
-                "Logs thread sent a line ahead of a resuming follower's position, and it is dropped: {line}"
+                "Logs thread sent a line ahead of a resuming follower's position, and it is \
+                 dropped (line withheld, {} bytes)",
+                line.len()
             );
             ResumePosition::NoFollower
         }
@@ -287,7 +290,7 @@ fn expected_states(
 
 /// Observes what exists for a pipeline, as reported by the pipeline executor.
 async fn get_deployment<E: PipelineExecutor + 'static>(
-    db: web::Data<Arc<Mutex<StoragePostgres>>>,
+    db: web::Data<Arc<StoragePostgres>>,
     config: web::Data<E::Config>,
     query: web::Query<DeploymentQuery>,
     path: web::Path<String>,
@@ -300,8 +303,6 @@ async fn get_deployment<E: PipelineExecutor + 'static>(
         })
     })?);
     let pipeline = db
-        .lock()
-        .await
         .get_pipeline_by_id_for_monitoring(TenantId(query.tenant_id), pipeline_id)
         .await?;
     let (compute_expected, storage_expected) = expected_states(
@@ -323,7 +324,7 @@ async fn get_deployment<E: PipelineExecutor + 'static>(
 /// a reconciliation loop which matches pipelines with runner automatons.
 pub async fn runner_main<E: PipelineExecutor + 'static>(
     // Database handle
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     // Common configuration
     common_config: CommonConfig,
     // Pipeline executor configuration
@@ -424,7 +425,7 @@ pub async fn runner_main<E: PipelineExecutor + 'static>(
 ///   notifiers are used to have the main and each pipeline runner respond more quickly. This is
 ///   purely supplemental, as both already have a periodic check anyway.
 async fn reconcile<E: PipelineExecutor + 'static>(
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     client: reqwest::Client,
     pipelines: Arc<Mutex<PipelinesState>>,
     common_config: CommonConfig,
@@ -482,7 +483,7 @@ async fn reconcile<E: PipelineExecutor + 'static>(
 
         // Retrieve the full list of pipeline identifiers, and start a pipeline runner for each one
         // which is not yet in the state
-        match db.lock().await.list_pipeline_ids_across_all_tenants().await {
+        match db.list_pipeline_ids_across_all_tenants().await {
             Ok(pipeline_ids) => {
                 if db_error_previously {
                     info!(

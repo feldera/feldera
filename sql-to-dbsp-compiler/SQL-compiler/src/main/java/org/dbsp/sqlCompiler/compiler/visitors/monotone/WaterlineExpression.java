@@ -7,45 +7,47 @@ import org.dbsp.util.Utilities;
 import javax.annotation.Nullable;
 import java.util.Objects;
 
-/** Representation of an expression and its monotonicity */
-public class MonotoneExpression {
+/** An expression, the parts of its type that have a waterline, and the expression that computes
+ * the waterline */
+public class WaterlineExpression {
     static long crtId = 0;
 
     final long id;
     /** Original expression which is represented */
     final DBSPExpression expression;
-    /** Monotonicity of the expression represented as a type */
-    final IMaybeMonotoneType type;
-    /** An expression that contains only parts of the original expression
-     * but which contains exactly the monotone parts. */
+    /** The type of the expression, with the parts that have a waterline */
+    final IMaybeHasWaterline type;
+    /** Computes the waterlines of the parts of the expression that have one, from the waterlines
+     * of the values that the expression reads.  It contains only parts of the original expression.
+     * Null if no part has a waterline. */
     @Nullable final DBSPExpression reducedExpression;
 
-    public MonotoneExpression(DBSPExpression expression, IMaybeMonotoneType type,
+    public WaterlineExpression(DBSPExpression expression, IMaybeHasWaterline type,
                               @Nullable DBSPExpression reducedExpression) {
         this.expression = expression;
         this.type = type;
         this.reducedExpression = reducedExpression;
         this.id = crtId++;
         DBSPType expressionType = expression.getType();
-        DBSPType monotoneType = type.getType();
-        Utilities.enforce(expressionType.sameType(monotoneType),
-                () -> "Types differ\n" + expressionType + " and\n" + monotoneType);
+        DBSPType waterlineType = type.getType();
+        Utilities.enforce(expressionType.sameType(waterlineType),
+                () -> "Types differ\n" + expressionType + " and\n" + waterlineType);
     }
 
     public DBSPExpression getReducedExpression() {
         return Objects.requireNonNull(this.reducedExpression);
     }
 
-    public IMaybeMonotoneType getMonotoneType() {
+    public IMaybeHasWaterline getWaterlineType() {
         return this.type;
     }
 
-    public boolean mayBeMonotone() {
-        return this.getMonotoneType().mayBeMonotone();
+    public boolean mayHaveWaterline() {
+        return this.getWaterlineType().mayHaveWaterline();
     }
 
-    public IMaybeMonotoneType copyMonotonicity(DBSPType type) {
-        return this.getMonotoneType().copyMonotonicity(type);
+    public IMaybeHasWaterline copyWaterline(DBSPType type) {
+        return this.getWaterlineType().copyWaterline(type);
     }
 
     @Override

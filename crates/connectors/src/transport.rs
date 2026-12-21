@@ -125,6 +125,58 @@ fn registered_input_endpoint(
         .find_map(|factory| factory.endpoint(config, redactor.clone()))
 }
 
+/// Whether the text of a transport error of `config` can go to a log at the
+/// `info` level and above. Only a transport whose errors never quote pipeline
+/// data (the content of records, keys, values, or object names that can hold
+/// partition values) is on this list. The status of the connector always
+/// has the full text.
+///
+/// | Transports | Text in the log | Reason |
+/// |---|---|---|
+/// | Kafka, NATS, S2, Pub/Sub, HTTP, clock, datagen, Nexmark, null, empty | yes | Their errors name resources and quote library or server conditions |
+/// | File, URL | no | Their errors quote the path or the URL, which can hold partition values, and a resume error can quote the stored position |
+/// | Redis | no | The server can quote the key of a rejected write |
+/// | S3 | no | Its errors quote object keys, which can hold partition values |
+/// | Delta Lake, Iceberg, Postgres, DynamoDB | no | Their library errors can quote values, rows and partition values |
+/// | Ad hoc queries | no | A query engine error can quote values of rows |
+///
+/// A new transport is not in the list until someone checks its errors: the
+/// match has no default.
+pub fn transport_error_text_in_log(config: &TransportConfig) -> bool {
+    match config {
+        TransportConfig::NatsInput(_)
+        | TransportConfig::NatsOutput(_)
+        | TransportConfig::KafkaInput(_)
+        | TransportConfig::KafkaOutput(_)
+        | TransportConfig::PubSubInput(_)
+        | TransportConfig::Datagen(_)
+        | TransportConfig::Nexmark(_)
+        | TransportConfig::HttpInput(_)
+        | TransportConfig::HttpOutput(_)
+        | TransportConfig::ClockInput(_)
+        | TransportConfig::S2Input(_)
+        | TransportConfig::S2Output(_)
+        | TransportConfig::NullOutput
+        | TransportConfig::EmptyInput => true,
+        // A file path, a URL or a Redis key can hold values of the data, and
+        // their resume errors can quote a stored position.
+        TransportConfig::FileInput(_)
+        | TransportConfig::FileOutput(_)
+        | TransportConfig::UrlInput(_)
+        | TransportConfig::RedisOutput(_)
+        | TransportConfig::S3Input(_)
+        | TransportConfig::DeltaTableInput(_)
+        | TransportConfig::DeltaTableOutput(_)
+        | TransportConfig::DynamoDBOutput(_)
+        | TransportConfig::IcebergInput(_)
+        | TransportConfig::IcebergOutput(_)
+        | TransportConfig::PostgresInput(_)
+        | TransportConfig::PostgresCdcInput(_)
+        | TransportConfig::PostgresOutput(_)
+        | TransportConfig::AdHocInput(_) => false,
+    }
+}
+
 /// Creates an input transport endpoint instance using an input transport
 /// configuration, resolving secrets by reading `secrets_dir`.
 ///
@@ -541,5 +593,49 @@ mod tests {
         )
         .unwrap();
         assert!(endpoint.is_none());
+    }
+}
+
+#[cfg(test)]
+mod text_in_log_test {
+    use super::transport_error_text_in_log;
+    use feldera_types::config::TransportConfig;
+
+    /// The transports whose errors can quote data keep their text out of the
+    /// log; the others allow it.
+    #[test]
+    fn only_transports_without_data_in_their_errors_allow_the_text() {
+        let config =
+            |json: serde_json::Value| -> TransportConfig { serde_json::from_value(json).unwrap() };
+        let kafka = config(serde_json::json!({
+            "name": "kafka_output",
+            "config": {"topic": "t", "bootstrap.servers": "localhost:9092"}
+        }));
+        assert!(transport_error_text_in_log(&kafka));
+        let postgres = config(serde_json::json!({
+            "name": "postgres_output",
+            "config": {"uri": "postgres://localhost/db", "table": "t"}
+        }));
+        assert!(!transport_error_text_in_log(&postgres));
+        let s3 = config(serde_json::json!({
+            "name": "s3_input",
+            "config": {"bucket_name": "b", "region": "us-east-1"}
+        }));
+        assert!(!transport_error_text_in_log(&s3));
+        let file = config(serde_json::json!({
+            "name": "file_output",
+            "config": {"path": "/exports/customer=42/orders.csv"}
+        }));
+        assert!(!transport_error_text_in_log(&file));
+        let url = config(serde_json::json!({
+            "name": "url_input",
+            "config": {"path": "https://host/customer=42.json"}
+        }));
+        assert!(!transport_error_text_in_log(&url));
+        let redis = config(serde_json::json!({
+            "name": "redis_output",
+            "config": {"connection_string": "redis://localhost:6379", "key_separator": ":"}
+        }));
+        assert!(!transport_error_text_in_log(&redis));
     }
 }

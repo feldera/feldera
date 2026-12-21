@@ -45,12 +45,13 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.LeftJoinChains;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.MultisetAnalysis;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.OptimizeNonNulls;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.merkle.MerkleHashes;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.MonotoneAnalyzer;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.WaterlineAnalyzer;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.RecursiveComponents;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.recursive.ValidateRecursiveOperators;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.rowNumber.EliminateRowNumber;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.rowNumber.RemoveUnusedRowNumbers;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.temporal.ImplementNow;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.temporal.ImplementVirtualClocks;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.windowSharing.ShareWindowIntegrals;
 import org.dbsp.sqlCompiler.compiler.visitors.unusedFields.UnusedFields;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
@@ -156,12 +157,13 @@ public class CircuitOptimizer extends Passes {
         this.add(new CSE(compiler));
         // First invocation, fuses aggregates and maps
         this.add(new FuseIntoArrayAgg(compiler));
+        this.add(new ImplementVirtualClocks(compiler));
         this.add(new ExpandAggregates(compiler, compiler.weightVar));
         this.add(new ExpandAggregateZero(compiler));
         this.add(new Conditional(compiler, new RemoveStarJoins(compiler), this.compiler.metadata::noStarJoins));
         this.add(new DeadCode(compiler, true));
         this.add(new PropagateEmptySources(compiler));
-        this.addWithMultisets(multisets -> new OptimizeDistinctVisitor(compiler, multisets));
+        this.add(new OptimizeDistinct(compiler));
         // This is useful even without incrementalization if we have recursion
         this.add(new OptimizeIncrementalVisitor(compiler));
         this.add(new DeadCode(compiler, true));
@@ -188,20 +190,20 @@ public class CircuitOptimizer extends Passes {
         // fused, which is after the CSE earlier in this pipeline.
         this.add(new CSE(compiler));
         this.add(new ShareWindowIntegrals(compiler));
-        // Combining Joins with subsequent filters can improve the precision of the monotonicity analysis
+        // Combining Joins with subsequent filters can improve the precision of the waterline analysis
         this.add(new OptimizeWithGraph(compiler, g -> new FilterJoinVisitor(compiler, g)));
-        // Runs before MonotoneAnalyzer, whose SeparateIntegrators gives the join its own integral
+        // Runs before WaterlineAnalyzer, whose SeparateIntegrators gives the join its own integral
         // wherever garbage collection needs it
         this.add(new ShareOutputIntegrators(compiler));
-        this.add(new MonotoneAnalyzer(compiler));
-        // Can remove this table after the monotone analysis only
+        this.add(new WaterlineAnalyzer(compiler));
+        // Can remove this table after the waterline analysis only
         this.add(new RemoveTable(compiler, DBSPCompiler.ERROR_TABLE_NAME));
         // The circuit is complete here, start optimizing for real.
 
         this.add(new OptimizeWithGraph(compiler, g -> new CloneOperatorsWithFanout(compiler, g)));
         this.add(new LinearPostprocessRetainKeys(compiler));
         this.add(new ExpandIndexedInputs(compiler));
-        // Needs the GC operators of MonotoneAnalyzer and the primary-key indexes of ExpandIndexedInputs.
+        // Needs the GC operators of WaterlineAnalyzer and the primary-key indexes of ExpandIndexedInputs.
         // Only an incremental compilation reports unbounded state
         if (options.languageOptions.incrementalize) {
             this.add(new FindUnboundedState(compiler));
@@ -228,7 +230,7 @@ public class CircuitOptimizer extends Passes {
         this.add(new Simplify(compiler).circuitRewriter(true));
         this.add(new CSE(compiler));
         this.add(new ValidateRecursiveOperators(compiler));
-        this.add(new LowerAsof(compiler));
+        this.add(new Conditional(compiler, new LowerAsof(compiler), () -> !options.ioOptions.gen2));
         this.add(new LowerCircuitVisitor(compiler));
         this.add(new AdjustSqlIndex(compiler).circuitRewriter(true));
         this.add(new OptimizeWithGraph(compiler, g -> new BalancedJoins(compiler, g), 1));

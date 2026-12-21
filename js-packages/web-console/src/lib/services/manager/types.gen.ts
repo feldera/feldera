@@ -1476,6 +1476,57 @@ export type DeltaTableReaderConfig = {
    */
   datetime?: string | null
   /**
+   * Bearer token for the Delta Sharing server.
+   *
+   * The connector sends this token with each request to the server and
+   * cannot renew it. Set exactly one of `delta_sharing_bearer_token`,
+   * `delta_sharing_token_file`, and `delta_sharing_token_endpoint`.
+   */
+  delta_sharing_bearer_token?: string | null
+  /**
+   * OAuth client ID that the connector sends to
+   * `delta_sharing_token_endpoint`.
+   */
+  delta_sharing_client_id?: string | null
+  /**
+   * Private key of the client certificate in PEM format, not encrypted.
+   */
+  delta_sharing_client_key?: string | null
+  /**
+   * Client certificate in PEM format, followed by its intermediate
+   * certificates, if any.
+   */
+  delta_sharing_client_pem?: string | null
+  /**
+   * URL of the Delta Sharing server.
+   *
+   * Required when `uri` has the form
+   * `delta-sharing://<share>.<schema>.<table>`, and not valid otherwise.
+   * This is the `endpoint` field of a sharing profile file. The URL must
+   * start with `https://`.
+   */
+  delta_sharing_endpoint?: string | null
+  /**
+   * URL of the OAuth token endpoint that issues access tokens for the
+   * Delta Sharing server.
+   *
+   * The connector authenticates to this endpoint with the client
+   * certificate in `delta_sharing_client_pem` (OAuth client credentials
+   * with mutual TLS, RFC 8705), and sends the access token to the Delta
+   * Sharing server as the bearer token. Requires `delta_sharing_client_id`,
+   * `delta_sharing_client_pem`, and `delta_sharing_client_key`. The URL
+   * must start with `https://`.
+   */
+  delta_sharing_token_endpoint?: string | null
+  /**
+   * Path of a file that contains an OIDC token for the Delta Sharing
+   * server, for example a projected Kubernetes service account token.
+   *
+   * The connector reads the file again before each request to the server,
+   * and sends its contents as the bearer token.
+   */
+  delta_sharing_token_file?: string | null
+  /**
    * Optional final table version.
    *
    * Valid only when the connector follows the transaction log: `follow`,
@@ -1638,11 +1689,12 @@ export type DeltaTableReaderConfig = {
   /**
    * Enable verbose logging.
    *
-   * When enabled, the connector will log detailed information at INFO level.
-   *
    * Supported values:
    * * 0 - no verbose logging
-   * * 1 - log all Delta log entries in the log-following modes.
+   * * 1 - log all Delta log entries in the log-following modes: the table
+   * version and the number of actions at INFO level, and the start of
+   * each action at DEBUG level. An action names a data file and holds
+   * its statistics, which are data of the table.
    * * >1 - reserved for future use
    */
   verbose?: number
@@ -1668,6 +1720,20 @@ export type DeltaTableReaderConfig = {
     | string
     | null
     | DeltaTableChangeFeed
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
+    | null
+    | string
     | null
     | string
     | null
@@ -5297,6 +5363,40 @@ export type PostgresCdcReaderConfig = {
 }
 
 /**
+ * The value of an extra column in a row that the connector inserts.
+ */
+export type PostgresColumnInsert = 'default'
+
+/**
+ * The value of an extra column in a row that the connector updates.
+ */
+export type PostgresColumnUpdate = 'default'
+
+/**
+ * A PostgreSQL column that is not part of the output view.
+ *
+ * The configuration accepts two forms:
+ *
+ * - A string, such as `"batch_label"`, names a column whose value the
+ * `set_extra_columns` connector command supplies while the pipeline runs.
+ * - An object, such as `{"name": "updated_at", "on_update": "default"}`,
+ * names a column that PostgreSQL populates according to a fixed policy.
+ */
+export type PostgresExtraColumn = string | PostgresExtraColumnPolicy
+
+/**
+ * How PostgreSQL populates a column that is not part of the output view.
+ */
+export type PostgresExtraColumnPolicy = {
+  /**
+   * The name of the PostgreSQL column.
+   */
+  name: string
+  on_insert?: PostgresColumnInsert
+  on_update?: PostgresColumnUpdate
+}
+
+/**
  * Postgres input connector configuration.
  */
 export type PostgresReaderConfig = {
@@ -5424,12 +5524,18 @@ export type PostgresWriterConfig = {
    */
   cdc_ts_column?: string
   /**
-   * The names of the extra columns in the Postgres table that are not part of the view schema.
+   * The columns of the PostgreSQL table that are not part of the view schema.
    *
-   * These connector can write user-defined values, configured using the `set_extra_columns` connector command,
-   * to these columns.
+   * A string names a column to which the connector writes a user-defined
+   * value, configured using the `set_extra_columns` connector command.
+   *
+   * An object names a column that PostgreSQL populates. For example,
+   * `{"name": "updated_at", "on_update": "default"}` omits `updated_at`
+   * from every insert and sets it to `DEFAULT` on every update, so that
+   * PostgreSQL evaluates the column's default in both cases. Objects are
+   * supported only in `materialized` mode.
    */
-  extra_columns?: Array<string>
+  extra_columns?: Array<PostgresExtraColumn>
   /**
    * The maximum buffer size for a single operation, such as `"1Mi"`.
    * Note that the buffers of `INSERT`, `UPDATE` and `DELETE` queries are

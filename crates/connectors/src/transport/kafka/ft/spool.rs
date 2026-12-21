@@ -17,6 +17,7 @@
 //! a `tmpfs` that counts against the pod's memory.
 
 use anyhow::{Context, Result as AnyResult, anyhow};
+use feldera_adapterlib::errors::controller::QuotesData;
 use serde::{Deserialize, Serialize};
 use size_of::SizeOf;
 use std::fs::File;
@@ -177,7 +178,13 @@ impl ReplaySpool {
             let mut deserializer = rmp_serde::Deserializer::new(BufReader::new(&mut *inner));
             for index in 0..file.records {
                 let record = SpooledRecord::deserialize(&mut deserializer)
-                    .map_err(|e| anyhow!("reading the replay spool file for Kafka output: {e}"))?;
+                    // The text of a decode error can quote a record: `QuotesData`
+                    // keeps it out of the log.
+                    .map_err(|e| {
+                        QuotesData::wrap(anyhow!(
+                            "reading the replay spool file for Kafka output: {e}"
+                        ))
+                    })?;
                 f(index, &record)?;
             }
             Ok(())

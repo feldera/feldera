@@ -24,8 +24,9 @@ public class AggScottTests extends ScottBaseTests {
                 "ROW values cannot be compared using 'IN'");
     }
 
-    @Test @Ignore("Cannot decorrelate LATERAL join")
+    @Test
     public void testLateral() {
+        // Validated on Postgres
         this.qst("""
                 SELECT deptno, ename
                 FROM
@@ -39,7 +40,16 @@ public class AggScottTests extends ScottBaseTests {
                     DESC LIMIT 3);
                  deptno | ename
                 ----------------
-                (0 rows)""");
+                 10     | CLARK
+                 10     | KING
+                 10     | MILLER
+                 20     | FORD
+                 20     | JONES
+                 20     | SCOTT
+                 30     | ALLEN
+                 30     | BLAKE
+                 30     | TURNER
+                (9 rows)""");
     }
 
     @Test

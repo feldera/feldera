@@ -53,7 +53,7 @@ public class Regression2Tests extends SqlIoTest {
                 
                 CREATE MATERIALIZED VIEW v AS SELECT * FROM TABLE(
                 HOP(TABLE tbl, DESCRIPTOR(arr[1]), INTERVAL '1' MINUTE, INTERVAL '5' MINUTE));""",
-                "The argument of DESCRIPTOR must be an identifier");
+                "The argument of DESCRIPTOR must be a simple identifier");
     }
 
     @Test
@@ -487,6 +487,28 @@ public class Regression2Tests extends SqlIoTest {
                     7|FROM transactions
                     8|WHERE LEAST(ts, NOW()) < ts - INTERVAL 1 DAY;
                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^""");
+    }
+
+    /** GREATEST of an expression over NOW() and of another expression can decrease when NOW()
+     * grows, or can read the row: it is not a bound of a window. */
+    @Test
+    public void greatestOfNowIsNotWindowBound() {
+        for (String bound : List.of(
+                // Reads the row
+                "GREATEST(NOW() - INTERVAL 1 HOUR, other)",
+                // The second operand decreases when NOW() grows
+                "GREATEST(NOW() - INTERVAL 1 DAY, " +
+                        "TIMESTAMP '2040-01-01 00:00:00' - (NOW() - TIMESTAMP '2020-01-01 00:00:00') SECOND)")) {
+            var cc = this.getCC("""
+                    CREATE TABLE t(ts TIMESTAMP NOT NULL, other TIMESTAMP NOT NULL);
+                    CREATE VIEW v AS SELECT * FROM t WHERE ts >=\s""" + bound + ";");
+            cc.visit(new CircuitVisitor(cc.compiler) {
+                @Override
+                public void postorder(DBSPWindowOperator window) {
+                    Assert.fail("Window with bound " + bound);
+                }
+            });
+        }
     }
 
     @Test

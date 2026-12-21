@@ -9,15 +9,18 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDifferentiateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPHopOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPLagOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinOperator;
@@ -25,8 +28,10 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNegateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNoopOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPositiveOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPrimitiveAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPRankOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPRowNumberOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinBaseOperator;
@@ -37,6 +42,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPUnaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewBaseOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.NonNullExpressions.Tuple;
@@ -44,13 +50,17 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.NonNullExpressions.Valu
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPFlatmap;
+import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.type.CollectionShape.Column;
 import org.dbsp.sqlCompiler.ir.type.CollectionShape.Part;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -236,6 +246,26 @@ public class NonNullColumns extends CircuitVisitor {
         this.set(operator, this.rowValue(operator.left()));
     }
 
+    /** The output rows are rows of the data input. */
+    @Override
+    public void postorder(DBSPWindowOperator operator) {
+        this.set(operator, this.rowValue(operator.left()));
+    }
+
+    /** HOP copies the input fields and appends the window bounds. */
+    @Override
+    public void postorder(DBSPHopOperator operator) {
+        if (!(this.rowValue(operator.input()) instanceof Tuple input))
+            return;
+        List<Value> fields = new ArrayList<>(input.fields());
+        // HOP emits no rows for a NULL timestamp
+        fields.set(operator.timestampIndex, fields.get(operator.timestampIndex).withNonNull(true));
+        DBSPTypeTupleBase outputType = operator.getOutputZSetElementType().to(DBSPTypeTupleBase.class);
+        for (int i = fields.size(); i < outputType.size(); i++)
+            fields.add(NonNullExpressions.fromType(outputType.getFieldType(i)));
+        this.set(operator, new Tuple(true, fields));
+    }
+
     /** Every row of a sum or a difference is a row of one of its inputs. */
     private void rowUnion(DBSPSimpleOperator operator) {
         Value result = this.rowValue(operator.inputs.get(0));
@@ -257,6 +287,22 @@ public class NonNullColumns extends CircuitVisitor {
     @Override
     public void postorder(DBSPSubtractOperator operator) {
         this.rowUnion(operator);
+    }
+
+    /** The output rows are the rows of a Z-set literal. */
+    @Override
+    public void postorder(DBSPConstantOperator operator) {
+        DBSPZSetExpression zset = operator.getFunction().as(DBSPZSetExpression.class);
+        if (zset == null)
+            return;
+        // An empty collection holds no NULL
+        Value rows = NonNullExpressions.fromType(zset.elementType, true);
+        for (DBSPExpression row : zset.data.keySet()) {
+            DBSPClosureExpression closure = row.closure();
+            Value value = interpreter(this.compiler(), closure, List.of()).analyze(closure);
+            rows = NonNullExpressions.intersect(rows, value);
+        }
+        this.set(operator, rows);
     }
 
     /** The output rows are the values of the input. */
@@ -381,28 +427,79 @@ public class NonNullColumns extends CircuitVisitor {
     }
 
     @Override
-    public void postorder(DBSPJoinBaseOperator operator) {
-        // The outputs of these joins get facts from their types only: a filter-map join filters and maps
-        // the results of its function, or drops the rows where the function returns None, and the function
-        // of an asof join receives the right value cast to a nullable type, or NULL
-        if (operator.is(DBSPAsofJoinOperator.class) || operator.is(DBSPConcreteAsofJoinOperator.class) ||
-                operator.is(DBSPJoinFilterMapOperator.class) || operator.is(DBSPLeftJoinFilterMapOperator.class))
+    public void postorder(DBSPRankOperator operator) {
+        this.ranked(operator, operator.outputProducer);
+    }
+
+    /** The index is the input index; the function computes the value from the input value and the
+     * projection of the row at the offset, which is NULL when there is no such row. */
+    @Override
+    public void postorder(DBSPLagOperator operator) {
+        DBSPClosureExpression projection = operator.projection.as(DBSPClosureExpression.class);
+        DBSPClosureExpression function = operator.functionAsClosure();
+        if (projection == null || projection.parameters.length != 1 ||
+                function == null || function.parameters.length != 2)
             return;
+        OutputPort input = operator.input();
+        Value value = this.value(input);
+        Value delayed = this.analyze(projection, List.of(value.withNonNull(false)));
+        this.set(operator, pair(this.index(input), this.analyze(function, List.of(value, delayed))));
+    }
+
+    /** The index is the partition that the partitioning function computes from the input value;
+     * the value comes from the type. */
+    @Override
+    public void postorder(DBSPPartitionedRollingAggregateOperator operator) {
+        DBSPTypeIndexedZSet outputType = operator.getOutputIndexedZSetType();
+        // The partitioning function returns (partition, row)
+        DBSPClosureExpression partitioning = operator.partitioningFunction;
+        DBSPType partitionType = partitioning.getResultType().to(DBSPTypeRawTuple.class).getFieldType(0);
+        Utilities.enforce(partitionType.sameType(outputType.keyType),
+                () -> "Partition type " + partitionType + " differs from the output key type " + outputType.keyType);
+        Value split = this.analyze(partitioning, List.of(this.value(operator.input())));
+        Utilities.enforce(split instanceof Tuple);
+        Value partition = ((Tuple) split).fields().get(0);
+        this.set(operator, pair(partition, NonNullExpressions.fromType(outputType.elementType)));
+    }
+
+    /** The output of a join whose function receives (index, left value, {@code right}).
+     * @param leftJoin True if the join also outputs the left rows without a match */
+    private void join(DBSPJoinBaseOperator operator, boolean leftJoin, Value right) {
         DBSPClosureExpression closure = operator.functionAsClosure();
         if (closure == null || closure.parameters.length != 3)
             return;
-        boolean leftJoin = operator.is(DBSPLeftJoinOperator.class) || operator.is(DBSPLeftJoinIndexOperator.class);
-        // Matched rows have equal indexes in both inputs; a left join also outputs the left rows without a match
+        // Matched rows have equal indexes in both inputs
         Value index = this.index(operator.left());
         if (!leftJoin)
             index = NonNullExpressions.union(index, this.index(operator.right()));
-        Value left = this.value(operator.left());
+        this.set(operator, this.analyze(closure, List.of(index, this.value(operator.left()), right)));
+    }
+
+    @Override
+    public void postorder(DBSPJoinBaseOperator operator) {
+        // The outputs of these joins get facts from their types only: a filter-map join filters and maps
+        // the results of its function, or drops the rows where the function returns None, and the
+        // function of a concrete asof join receives values wrapped with their comparators
+        if (operator.is(DBSPConcreteAsofJoinOperator.class) ||
+                operator.is(DBSPJoinFilterMapOperator.class) || operator.is(DBSPLeftJoinFilterMapOperator.class))
+            return;
+        boolean leftJoin = operator.is(DBSPLeftJoinOperator.class) || operator.is(DBSPLeftJoinIndexOperator.class);
+        Value right = this.value(operator.right());
         // The right value of a left join is NULL in the rows without a match
-        Value right = leftJoin ?
-                NonNullExpressions.fromType(closure.parameters[2].getType()) :
-                this.value(operator.right());
-        // The join function receives (index, left value, right value)
-        this.set(operator, this.analyze(closure, List.of(index, left, right)));
+        this.join(operator, leftJoin, leftJoin ? right.withNonNull(false) : right);
+    }
+
+    /** A left asof join outputs every left row; its function receives the fields of the matching right row,
+     * which are all NULL when no right row matches. */
+    @Override
+    public void postorder(DBSPAsofJoinOperator operator) {
+        // The output of other asof joins gets facts from its type only
+        if (!operator.isLeft)
+            return;
+        Value right = this.value(operator.right());
+        Utilities.enforce(right instanceof Tuple);
+        List<Value> fields = Linq.map(((Tuple) right).fields(), field -> field.withNonNull(false));
+        this.join(operator, true, new Tuple(true, fields));
     }
 
     @Override

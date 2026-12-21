@@ -515,6 +515,10 @@ It contains the following fields:
         feldera_types::transport::postgres::PostgresCdcBatchConfig,
         feldera_types::transport::postgres::PostgresCdcMemoryBackpressureConfig,
         feldera_types::transport::postgres::PostgresWriterConfig,
+        feldera_types::transport::postgres::PostgresExtraColumn,
+        feldera_types::transport::postgres::PostgresExtraColumnPolicy,
+        feldera_types::transport::postgres::PostgresColumnInsert,
+        feldera_types::transport::postgres::PostgresColumnUpdate,
         feldera_types::transport::postgres::PostgresWriteMode,
         feldera_types::transport::tls::TlsConfig,
         feldera_types::transport::redis::RedisOutputConfig,
@@ -1205,7 +1209,7 @@ impl Modify for MinRoleAddon {
 pub(crate) struct ServerState {
     // The server must avoid holding this lock for a long time to avoid blocking concurrent
     // requests.
-    pub db: Arc<Mutex<StoragePostgres>>,
+    pub db: Arc<StoragePostgres>,
     pub runner: RunnerInteraction,
     pub common_config: CommonConfig,
     pub config: ApiServerConfig,
@@ -1226,7 +1230,7 @@ impl ServerState {
     pub async fn new(
         common_config: CommonConfig,
         config: ApiServerConfig,
-        db: Arc<Mutex<StoragePostgres>>,
+        db: Arc<StoragePostgres>,
         license_check: Arc<RwLock<Option<LicenseCheck>>>,
     ) -> AnyResult<Self> {
         let runner = RunnerInteraction::new(common_config.clone(), db.clone());
@@ -1253,7 +1257,7 @@ impl ServerState {
     }
 
     #[cfg(test)]
-    pub(crate) async fn test_state(db: Arc<Mutex<StoragePostgres>>) -> Self {
+    pub(crate) async fn test_state(db: Arc<StoragePostgres>) -> Self {
         let common_config = CommonConfig::test_config();
         let api_config = ApiServerConfig::test_config();
         let license_check = Arc::new(RwLock::new(None::<LicenseCheck>));
@@ -1303,7 +1307,7 @@ pub fn log_response(
 }
 
 pub async fn run(
-    db: Arc<Mutex<StoragePostgres>>,
+    db: Arc<StoragePostgres>,
     common_config: CommonConfig,
     api_config: ApiServerConfig,
     license_check: Arc<RwLock<Option<LicenseCheck>>>,
@@ -2109,7 +2113,6 @@ mod tests {
     async fn max_json_body_bytes_limits_pipeline_put() {
         use crate::db::test::setup_pg;
         use std::sync::Arc;
-        use tokio::sync::Mutex;
 
         use flate2::{Compression, write::GzEncoder};
         use std::io::Write;
@@ -2127,7 +2130,7 @@ mod tests {
 
         crate::ensure_default_crypto_provider();
         let (db, _temp) = setup_pg().await;
-        let db = Arc::new(Mutex::new(db));
+        let db = Arc::new(db);
         // A 3 MiB program: over a 2 MiB limit (the actix-web default), under the default limit.
         let body = serde_json::json!({"name": "p", "program_code": "x".repeat(3 * 1024 * 1024)});
         let json = serde_json::to_vec(&body).unwrap();
@@ -2189,13 +2192,12 @@ mod tests {
         use flate2::{Compression, write::GzEncoder};
         use std::io::Write;
         use std::sync::Arc;
-        use tokio::sync::Mutex;
 
         const MIB: usize = 1024 * 1024;
 
         crate::ensure_default_crypto_provider();
         let (db, _temp) = setup_pg().await;
-        let state = WebData::new(ServerState::test_state(Arc::new(Mutex::new(db))).await);
+        let state = WebData::new(ServerState::test_state(Arc::new(db)).await);
         let mut cfg = ApiServerConfig::test_config();
         cfg.max_json_body_bytes = 2 * MIB;
         let app = test::init_service(build_app(&cfg, &None).app_data(state)).await;
@@ -2235,11 +2237,10 @@ mod tests {
         use crate::db::test::setup_pg;
         use std::io::Read;
         use std::sync::Arc;
-        use tokio::sync::Mutex;
 
         crate::ensure_default_crypto_provider();
         let (db, _temp) = setup_pg().await;
-        let state = WebData::new(ServerState::test_state(Arc::new(Mutex::new(db))).await);
+        let state = WebData::new(ServerState::test_state(Arc::new(db)).await);
         let cfg = ApiServerConfig::test_config();
         let app = test::init_service(build_app(&cfg, &None).app_data(state)).await;
 

@@ -13,6 +13,7 @@ use crate::{
 use arcstr::ArcStr;
 use core::fmt::Error;
 use feldera_macros::IsNone;
+use feldera_types::error::debug_detail;
 use feldera_types::{deserialize_without_context, serialize_without_context};
 use itertools::Itertools;
 use like::{Escape, Like};
@@ -30,7 +31,7 @@ use std::{
     mem::{MaybeUninit, transmute},
     sync::Arc,
 };
-use tracing::warn;
+use tracing::{debug, warn};
 use xxhash_rust::xxh64::xxh64;
 
 type StringRef = ArcStr;
@@ -759,10 +760,20 @@ pub fn make_regex_(re: SqlString) -> ParsedRegex {
     match Regex::new(re.str()) {
         Ok(r) => ParsedRegex::Regex(r),
         Err(e) => {
+            // The expression can come from a column, and the error quotes it.
+            let kind = match &e {
+                regex::Error::CompiledTooBig(_) => "it is too big when compiled",
+                _ => "it is not valid",
+            };
             warn!(
-                "failed to parse '{}' as a regular expression: {}",
-                re,
-                e.to_string()
+                "failed to parse a regular expression: {kind}; the expression is in the log at the debug level"
+            );
+            debug!(
+                "{}",
+                debug_detail(&format!(
+                    "failed to parse '{}' as a regular expression: {e}",
+                    re.str()
+                ))
             );
             ParsedRegex::Invalid(re, e.to_string())
         }
@@ -875,8 +886,94 @@ pub fn concat_wsNNN(
 
 #[doc(hidden)]
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
+
+    /// The events that this thread logs while `f` runs, as their level and the
+    /// text of all their fields (the message and any other field).
+    pub(crate) fn capture_events(f: impl FnOnce()) -> Vec<(tracing::Level, String)> {
+        use std::sync::Mutex;
+        use tracing::field::{Field, Visit};
+        use tracing::span::{Attributes, Id, Record};
+
+        struct Message(String);
+        impl Visit for Message {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if !self.0.is_empty() {
+                    self.0.push(' ');
+                }
+                if field.name() == "message" {
+                    self.0.push_str(&format!("{value:?}"));
+                } else {
+                    self.0.push_str(&format!("{}={value:?}", field.name()));
+                }
+            }
+        }
+
+        type Events = Arc<Mutex<Vec<(tracing::Level, String)>>>;
+        struct Capture(Events);
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), message.0));
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+
+        let events = Events::default();
+        // `tracing` keeps a global maximum level and a cache of which events each subscriber
+        // wants; tests on other threads can leave `debug` off. A subscriber that lives for
+        // the whole test binary, and a cache rebuild, keep the events of this capture.
+        static KEEP: std::sync::LazyLock<tracing::Dispatch> =
+            std::sync::LazyLock::new(|| tracing::Dispatch::new(Capture(Default::default())));
+        std::sync::LazyLock::force(&KEEP);
+        tracing::subscriber::with_default(Capture(events.clone()), || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+        events.lock().unwrap().clone()
+    }
+
+    /// A regular expression from a column stays out of the log lines at
+    /// `info` and above.
+    #[test]
+    fn invalid_regex_is_logged_at_debug_only() {
+        let events = capture_events(|| {
+            let parsed = crate::string::make_regex_(SqlString::from_ref("secret[42"));
+            assert!(matches!(parsed, crate::string::ParsedRegex::Invalid(..)));
+        });
+        let info_and_above: Vec<_> = events
+            .iter()
+            .filter(|(level, _)| *level <= tracing::Level::INFO)
+            .collect();
+        assert_eq!(info_and_above.len(), 1, "{events:?}");
+        assert!(
+            info_and_above
+                .iter()
+                .all(|(_, text)| !text.contains("secret")),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(level, message)| *level == tracing::Level::DEBUG
+                    && message.contains("secret")),
+            "{events:?}"
+        );
+    }
 
     use crate::{
         SqlString, array_to_string2_vec__, array_to_string2Nvec__, array_to_string3Nvec___,

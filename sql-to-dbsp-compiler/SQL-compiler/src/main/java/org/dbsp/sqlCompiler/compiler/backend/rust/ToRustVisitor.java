@@ -2215,59 +2215,79 @@ public class ToRustVisitor extends CircuitVisitor {
         return this.constantSource(operator, "IncrementalConstantGenerator");
     }
 
+    /** Rejects an operator that only the Gen-2 engine runs. */
+    VisitDecision noRustImplementation(DBSPOperator operator) {
+        throw new InternalCompilerError("No Rust implementation for " + operator);
+    }
+
     @Override
     public VisitDecision preorder(DBSPDelayOutputOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPDelayInputOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPIntegralOutputOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPIntegralInputOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPAccumulatorOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPAggregateKernelOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPChainAggregateKernelOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPConsolidateOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPDistinctKernelOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPJoinKernelOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPReorderOperator operator) {
+        return this.noRustImplementation(operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPTopKKernelOperator operator) {
+        return this.noRustImplementation(operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPAsofJoinKernelOperator operator) {
+        return this.noRustImplementation(operator);
     }
 
     @Override
     public VisitDecision preorder(DBSPLinearAggregateKernelOperator operator) {
-        throw new InternalCompilerError("No Rust implementation for " + operator);
+        return this.noRustImplementation(operator);
     }
 
     @Override

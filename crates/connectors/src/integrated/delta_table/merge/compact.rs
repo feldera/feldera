@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result as AnyResult;
 use deltalake::DeltaTable;
 use feldera_storage::tokio::TOKIO;
+use feldera_types::display_url::url_without_credentials;
+use feldera_types::error::debug_detail;
 use feldera_types::transport::delta_table::DeltaTableWriterConfig;
 use futures::FutureExt;
 use tokio::task::JoinHandle;
@@ -57,7 +59,8 @@ impl Compactor {
     ) -> Option<Self> {
         config.auto_compact.then(|| Self {
             report: Report {
-                uri: config.uri.clone(),
+                // Only the log uses it: leave out credentials.
+                uri: url_without_credentials(&config.uri),
                 endpoint_name: endpoint_name.to_string(),
                 metrics,
             },
@@ -86,7 +89,7 @@ impl Compactor {
         let planned = match plan_rewrites(table, true) {
             Ok(planned) => planned,
             Err(e) => {
-                self.failed(&format!("unable to plan a compaction: {e:#}"));
+                self.failed("unable to plan a compaction", &format!("{e:#}"));
                 return;
             }
         };
@@ -120,18 +123,24 @@ impl Compactor {
                     report.done(&outcome, started.elapsed());
                     return None;
                 }
-                Ok(Ok(Some(Err(e)))) => format!("unable to compact: {e:#}"),
+                Ok(Ok(Some(Err(e)))) => ("unable to compact".to_string(), format!("{e:#}")),
                 Ok(Ok(None)) => {
                     info!(
-                        "delta_table {}: compaction of '{}' stopped by shutdown",
-                        report.endpoint_name, report.uri
+                        "delta_table {}: compaction stopped by shutdown",
+                        report.endpoint_name
                     );
                     return None;
                 }
-                Ok(Err(_)) => format!("the compaction step took over {limit:?}, so it was stopped"),
-                Err(panic) => format!("compaction panicked: {}", panic_message(&*panic)),
+                Ok(Err(_)) => (
+                    format!("the compaction step took over {limit:?}, so it was stopped"),
+                    String::new(),
+                ),
+                Err(panic) => (
+                    "compaction panicked".to_string(),
+                    panic_message(&*panic).to_string(),
+                ),
             };
-            report.failed(&error);
+            report.failed(&error.0, &error.1);
             Some(Instant::now())
         }));
     }
@@ -149,7 +158,7 @@ impl Compactor {
         // Ends at shutdown too: the step stops itself then.
         match TOKIO.block_on(step) {
             Ok(failed_at) => self.failed_at = failed_at.or(self.failed_at),
-            Err(e) => self.failed(&format!("compaction failed: {e}")),
+            Err(e) => self.failed("compaction failed", &e.to_string()),
         }
         self.report
             .metrics
@@ -157,9 +166,9 @@ impl Compactor {
         true
     }
 
-    fn failed(&mut self, error: &str) {
+    fn failed(&mut self, what: &str, detail: &str) {
         self.failed_at = Some(Instant::now());
-        self.report.failed(error);
+        self.report.failed(what, detail);
     }
 }
 
@@ -215,16 +224,28 @@ impl Report {
         );
     }
 
-    fn failed(&self, error: &str) {
+    /// Logs a failed step: `what` failed, for the reason in `detail`, which can quote a data
+    /// file path (with partition values) or a value, so it goes to `debug` only.
+    fn failed(&self, what: &str, detail: &str) {
         self.metrics.record_compaction_failure();
+        let see_debug = if detail.is_empty() {
+            ""
+        } else {
+            " (the error text is in the log at the debug level)"
+        };
+        // The URI of the table can hold partition values, so it goes to `debug` only.
         warn!(
-            "delta_table {}: {error}. The table '{}' is intact; the connector tries again at \
-             the first commit after {} minutes. If this keeps failing, turn 'auto_compact' \
-             off and compact the table another way, as 'Compaction is required' in the Delta \
-             output connector documentation describes.",
+            "delta_table {}: {what}{see_debug}. The table is intact; the connector tries \
+             again at the first commit after {} minutes. If this keeps failing, turn \
+             'auto_compact' off and compact the table another way, as 'Compaction is required' \
+             in the Delta output connector documentation describes.",
             self.endpoint_name,
-            self.uri,
             FAILURE_BACKOFF.as_secs() / 60,
+        );
+        debug!(
+            "delta_table {}: {}",
+            self.endpoint_name,
+            debug_detail(&format!("{what} on table '{}': {detail}", self.uri))
         );
     }
 }
@@ -336,6 +357,30 @@ mod test {
         Compactor::new(&config_with("memory://", true), "e", MergeMetrics::new()).unwrap()
     }
 
+    /// A failed compaction step logs the table URI at `debug` only (it can hold
+    /// partition values), and without its credentials.
+    #[test]
+    fn the_logged_uri_has_no_credentials() {
+        let log = crate::test::log_capture::Log::default();
+        let _guard = log.set_default();
+        let config = config_with(
+            "https://user:pw-2136@host/customer=2136/table?sig=tok-2136",
+            true,
+        );
+        let compactor = Compactor::new(&config, "e", MergeMetrics::new()).unwrap();
+        compactor
+            .report
+            .failed("unable to compact", "the store is down");
+        let (info, uri) = (log.info_and_above(), log.debug());
+        assert!(info.contains("unable to compact"), "{info}");
+        assert!(!info.contains("customer=2136"), "{info}");
+        assert!(uri.contains("host/customer=2136/table"), "{uri}");
+        assert!(
+            !uri.contains("pw-2136") && !uri.contains("tok-2136"),
+            "{uri}"
+        );
+    }
+
     /// One step after a commit, waited for as the next flush does. Returns whether it ran.
     fn step(compactor: &mut Compactor, table: &DeltaTable) -> bool {
         compactor.after_commit(table, &CancellationToken::new());
@@ -436,6 +481,21 @@ mod test {
         assert!(
             Compactor::new(&config_with("memory://", true), "e", MergeMetrics::new()).is_some()
         );
+    }
+
+    /// The reason a step failed can quote a data file path, so it goes to `debug` only.
+    #[test]
+    fn a_failed_step_logs_its_reason_at_debug_only() {
+        let log = crate::test::log_capture::Log::default();
+        let _guard = log.set_default();
+        compactor().failed(
+            "unable to compact",
+            "object not found: year=2026/customer=42/part-0.parquet",
+        );
+        let (info, debug) = (log.info_and_above(), log.debug());
+        assert!(info.contains("unable to compact"), "{info}");
+        assert!(!info.contains("customer=42"), "{info}");
+        assert!(debug.contains("customer=42"), "{debug}");
     }
 
     /// A pack waits until the small files fill one target file, then packs what fits in one.

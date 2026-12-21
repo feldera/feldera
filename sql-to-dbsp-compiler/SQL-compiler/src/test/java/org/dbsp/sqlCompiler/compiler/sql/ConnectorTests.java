@@ -739,6 +739,86 @@ public class ConnectorTests extends BaseSQLTests {
                 "\"cdc_delete_filter\" is only valid with \"mode\": \"cdc\"");
     }
 
+    private static final String SHARED_TABLE = "delta-sharing://share.schema.table";
+    private static final String SHARING_ENDPOINT =
+            "\"delta_sharing_endpoint\": \"https://sharing.example.com/api\"";
+    private static final String SHARING_TOKEN = "\"delta_sharing_bearer_token\": \"token\"";
+    private static final String SHARING_TOKEN_FILE = "\"delta_sharing_token_file\": \"/run/token\"";
+    private static final String SHARING_TOKEN_ENDPOINT =
+            "\"delta_sharing_token_endpoint\": \"https://auth.example.com/token\"";
+    private static final String SHARING_CLIENT_ID = "\"delta_sharing_client_id\": \"client-1\"";
+    private static final String SHARING_CLIENT_CERTIFICATE =
+            "\"delta_sharing_client_pem\": \"CERTIFICATE\", \"delta_sharing_client_key\": \"KEY\"";
+
+    /** A Delta input connector for the table {@code uri} with the JSON properties in {@code extra}. */
+    private static String deltaReader(String uri, String... extra) {
+        StringBuilder properties = new StringBuilder();
+        for (String property : extra)
+            properties.append(",\n    ").append(property);
+        return """
+                "transport": {
+                  "name": "delta_table_input",
+                  "config": {
+                    "uri": "%s",
+                    "mode": "snapshot"%s
+                  }
+                }""".formatted(uri, properties);
+    }
+
+    @Test
+    public void deltaSharingReaderAuthenticationMethods() {
+        for (String method : new String[]{SHARING_TOKEN, SHARING_TOKEN_FILE,
+                SHARING_TOKEN_ENDPOINT + ", " + SHARING_CLIENT_ID + ", " + SHARING_CLIENT_CERTIFICATE}) {
+            cleanTableConnectorTest(deltaReader(SHARED_TABLE, SHARING_ENDPOINT, method));
+        }
+        tableConnectorTest(deltaReader(SHARED_TABLE, SHARING_ENDPOINT),
+                "table URI requires one of \"delta_sharing_bearer_token\"");
+        tableConnectorTest(
+                deltaReader(SHARED_TABLE, SHARING_ENDPOINT, SHARING_TOKEN, SHARING_TOKEN_FILE),
+                "set only one of \"delta_sharing_bearer_token\"");
+    }
+
+    @Test
+    public void deltaSharingReaderIncompleteClientCertificate() {
+        tableConnectorTest(
+                deltaReader(SHARED_TABLE, SHARING_ENDPOINT, SHARING_TOKEN_ENDPOINT, SHARING_CLIENT_ID),
+                "\"delta_sharing_token_endpoint\" requires \"delta_sharing_client_pem\"",
+                "\"delta_sharing_token_endpoint\" requires \"delta_sharing_client_key\"");
+        tableConnectorTest(
+                deltaReader(SHARED_TABLE, SHARING_ENDPOINT, SHARING_TOKEN, SHARING_CLIENT_ID),
+                "\"delta_sharing_client_id\" requires \"delta_sharing_token_endpoint\"");
+    }
+
+    @Test
+    public void deltaSharingReaderUriAndEndpoint() {
+        tableConnectorTest(deltaReader("s3://bucket/table", SHARING_ENDPOINT, SHARING_TOKEN),
+                "\"delta_sharing_endpoint\" is only valid when \"uri\" has the form",
+                "\"delta_sharing_bearer_token\" is only valid when \"uri\" has the form");
+        tableConnectorTest(
+                deltaReader("delta-sharing://share.table", SHARING_ENDPOINT, SHARING_TOKEN),
+                "invalid Delta Sharing table URI: "
+                + "expected \"delta-sharing://<share>.<schema>.<table>\"");
+        // Only the share can contain periods.
+        cleanTableConnectorTest(
+                deltaReader("delta-sharing://a.share.schema.table", SHARING_ENDPOINT, SHARING_TOKEN));
+        tableConnectorTest(deltaReader(SHARED_TABLE, SHARING_TOKEN),
+                "table URI requires \"delta_sharing_endpoint\"");
+        tableConnectorTest(
+                deltaReader(SHARED_TABLE,
+                        "\"delta_sharing_endpoint\": \"http://sharing.example.com/api\"",
+                        SHARING_TOKEN),
+                "\"delta_sharing_endpoint\" must be an \"https://\" URL");
+    }
+
+    /** The compiler does not check a value that comes from a secret reference. */
+    @Test
+    public void deltaSharingReaderSecretReferences() {
+        String reference = "${secret:kubernetes:sharing/%s}";
+        cleanTableConnectorTest(deltaReader(reference.formatted("uri"),
+                "\"delta_sharing_endpoint\": \"" + reference.formatted("endpoint") + "\"",
+                "\"delta_sharing_bearer_token\": \"" + reference.formatted("token") + "\""));
+    }
+
     @Test
     public void deltaWriterInvalidLogRetention() {
         viewConnectorTest("""
@@ -836,6 +916,18 @@ public class ConnectorTests extends BaseSQLTests {
                   }
                 }""",
                 "\"threads\" must be greater than 0");
+    }
+
+    @Test
+    public void deltaWriterSharedTable() {
+        viewConnectorTest("""
+                "transport": {
+                  "name": "delta_table_output",
+                  "config": {
+                    "uri": "delta-sharing://share.schema.table"
+                  }
+                }""",
+                "a \"delta-sharing://\" table is read-only");
     }
 
     @Test
@@ -1371,6 +1463,56 @@ public class ConnectorTests extends BaseSQLTests {
                   }
                 }""",
                 "\"cdc_ts_column\" must not be set in MATERIALIZED mode");
+    }
+
+    @Test
+    public void postgresWriterExtraColumns() {
+        String connector = """
+                "transport": {
+                  "name": "postgres_output",
+                  "config": {
+                    "uri": "postgres://localhost/db",
+                    "table": "t",
+                    "mode": "%s",
+                    "extra_columns": ["batch_label", %s]
+                  }
+                }""";
+        viewConnectorTest(connector.formatted("materialized",
+                "{\"name\": \"updated_at\", \"on_update\": \"default\"}"));
+        viewConnectorTest(connector.formatted("materialized",
+                "{\"name\": \"updated_at\", \"on_insert\": \"default\", \"on_update\": \"default\"}"));
+        viewConnectorTest(connector.formatted("cdc", "\"loaded_by\""));
+        viewConnectorTest(connector.formatted("materialized", "\"  \""),
+                "column name cannot be empty or blank");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"\", \"on_update\": \"default\"}"),
+                "column name cannot be empty or blank");
+        viewConnectorTest(connector.formatted("materialized", "\"a\\u0000b\""),
+                "column name cannot contain a NUL character");
+        viewConnectorTest(connector.formatted("cdc",
+                        "{\"name\": \"updated_at\", \"on_update\": \"default\"}"),
+                "\"on_update\" is not supported in CDC mode");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"updated_at\", \"on_update\": \"write_time\"}"),
+                "\"on_update\" must be \"default\"");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"updated_at\", \"on_update\": {\"default\": null}}"),
+                "\"on_update\" must be \"default\"");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"updated_at\", \"on_insert\": \"write_time\", \"on_update\": \"default\"}"),
+                "\"on_insert\" must be \"default\"");
+        viewConnectorTest(connector.formatted("materialized", "{\"name\": \"t\"}"),
+                "extra column 't' has no effect: set `on_update`");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"t\", \"on_insert\": \"default\"}"),
+                "extra column 't' has no effect: set `on_update`");
+        viewConnectorTest(connector.formatted("materialized", "{\"on_update\": \"default\"}"),
+                "\"name\" must be a string");
+        viewConnectorTest(connector.formatted("materialized",
+                        "{\"name\": \"updated_at\", \"on_update\": \"default\", \"on_delete\": \"default\"}"),
+                "Unknown field \"on_delete\"");
+        viewConnectorTest(connector.formatted("materialized", "7"),
+                "Expected a column name or an object");
     }
 
     @Test

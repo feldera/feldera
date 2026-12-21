@@ -3,14 +3,16 @@ use crate::auth::{TenantRecord, generate_api_key};
 use crate::db::error::DBError;
 use crate::db::error::DBError::InvalidResourcesStatusNotRemain;
 use crate::db::operations::pipeline::get_pipeline_by_id_for_monitoring;
+use crate::db::operations::pipeline_parsing::LARGE_PROGRAM_INFO_FIELDS;
 use crate::db::storage::{ExtendedPipelineDescrRunner, Storage};
 use crate::db::storage_postgres::{StoragePostgres, is_pipeline_assigned_to_worker};
 use crate::db::transaction;
 use crate::db::transaction::LOCK_TIMEOUT;
 use crate::db::types::api_key::{ApiKeyDescr, ApiKeyId};
 use crate::db::types::deployment::{
-    DynamicConfig, DynamicResources, merge_deployment_config_on_edit,
-    parse_deployment_config_patch, patch_deployment_config, running_deployment_config,
+    DynamicConfig, DynamicResources, check_unchanged_deployment_config,
+    merge_deployment_config_on_edit, parse_deployment_config_patch, patch_deployment_config,
+    running_deployment_config,
 };
 use crate::db::types::monitor::{
     ClusterMonitorEvent, ClusterMonitorEventId, ExtendedClusterMonitorEvent,
@@ -727,7 +729,7 @@ fn limited_pipeline_config() -> impl Strategy<Value = serde_json::Value> {
                 secrets_dir: None,
                 inputs: program_info.input_connectors,
                 outputs: program_info.output_connectors,
-                program_ir: Some(ProgramIr {
+                program_ir: Some(Arc::new(ProgramIr {
                     mir: program_info
                         .dataflow
                         .as_ref()
@@ -736,7 +738,7 @@ fn limited_pipeline_config() -> impl Strategy<Value = serde_json::Value> {
                     program_schema: program_info.schema.clone(),
                     circuit_ir: None,
                     udf_library: None,
-                }),
+                })),
             })
             .unwrap()
         }
@@ -1485,6 +1487,131 @@ async fn deleting_a_tenant_requires_it_to_be_empty() {
     ));
 }
 
+/// A tenant delete that overlaps the creation of a pipeline in the tenant keeps both.
+#[tokio::test]
+async fn delete_tenant_counts_a_concurrent_pipeline_creation() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant = db
+        .get_or_create_tenant_id(Uuid::now_v7(), "acme".to_string(), "p".to_string())
+        .await
+        .unwrap();
+
+    // An open transaction creates a pipeline in the tenant.
+    let mut creator = db.pool.get().await.unwrap();
+    let creation = transaction::begin(&mut creator).await.unwrap();
+    crate::db::operations::pipeline::new_pipeline(
+        &creation,
+        tenant,
+        Uuid::now_v7(),
+        "v0",
+        staged_test_descr("p", ""),
+    )
+    .await
+    .unwrap();
+    let creator_pid: i32 = creation
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    // The creation commits only after Postgres reports that the delete waits for it.
+    let delete = db.delete_tenant(tenant);
+    tokio::pin!(delete);
+    poll_until_blocked_by(db, creator_pid, delete.as_mut()).await;
+    creation.commit().await.unwrap();
+
+    assert!(matches!(
+        delete.await.unwrap_err(),
+        DBError::TenantNotEmpty { pipelines: 1, .. }
+    ));
+    db.get_pipeline(tenant, "p").await.unwrap();
+}
+
+/// Polls `waiter` until Postgres reports that a backend waits for a lock of the backend
+/// `holder_pid`. Panics if `waiter` completes first.
+async fn poll_until_blocked_by<F>(
+    db: &StoragePostgres,
+    holder_pid: i32,
+    mut waiter: std::pin::Pin<&mut F>,
+) where
+    F: Future,
+    F::Output: Debug,
+{
+    let observer = db.pool.get().await.unwrap();
+    let count_backends_waiting_for_holder =
+        "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))";
+    loop {
+        let is_waiting = async {
+            let row = observer
+                .query_one(count_backends_waiting_for_holder, &[&holder_pid])
+                .await
+                .unwrap();
+            row.get::<_, i64>(0) > 0
+        };
+        tokio::select! {
+            biased;
+            output = &mut waiter => panic!("the call did not wait for the lock: {output:?}"),
+            is_waiting = is_waiting => if is_waiting { break },
+        }
+    }
+}
+
+/// Two renames that take the name of each other both complete.
+#[tokio::test]
+async fn renames_that_swap_two_tenant_names_both_complete() {
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let mut tenants = Vec::new();
+    for name in ["a", "b"] {
+        let tenant = db
+            .get_or_create_tenant_id(Uuid::now_v7(), name.to_string(), "p".to_string())
+            .await
+            .unwrap();
+        tenants.push((tenant, name));
+    }
+    tenants.sort_by_key(|(tenant, _)| tenant.0);
+    let [(low, low_name), (high, high_name)] = tenants[..] else {
+        unreachable!("two tenants were created")
+    };
+
+    // An open transaction runs the first half of the rename of `high` to the name of `low`.
+    let mut renamer = db.pool.get().await.unwrap();
+    let rename_high = transaction::begin(&mut renamer).await.unwrap();
+    let renamer_pid: i32 = rename_high
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    rename_high
+        .execute(
+            "UPDATE tenant SET tenant = tenant || ' (' || id || ')' WHERE id = $1",
+            &[&low.0],
+        )
+        .await
+        .unwrap();
+
+    // Its second half runs only after Postgres reports that the rename of `low` waits for it.
+    let rename_low = db.rename_tenant(low, high_name, true);
+    tokio::pin!(rename_low);
+    poll_until_blocked_by(db, renamer_pid, rename_low.as_mut()).await;
+    let complete_rename_high = async {
+        rename_high
+            .execute(
+                "UPDATE tenant SET tenant = $2 WHERE id = $1",
+                &[&high.0, &low_name],
+            )
+            .await
+            .unwrap();
+        rename_high.commit().await.unwrap();
+    };
+    let (renamed_low, ()) = tokio::join!(rename_low, complete_rename_high);
+
+    renamed_low.unwrap();
+    assert_eq!(db.get_tenant_name(low).await.unwrap(), high_name);
+    assert_eq!(db.get_tenant_name(high).await.unwrap(), low_name);
+}
+
 /// A profile refresh is claimed once per span, and again once the token says
 /// the user authenticated anew.
 #[tokio::test]
@@ -2155,7 +2282,11 @@ async fn pipeline_creation() {
         .new_pipeline(tenant_id, Uuid::now_v7(), "v0", new_descriptor.clone())
         .await
         .unwrap();
-    let rows = handle.db.list_pipelines(tenant_id).await.unwrap();
+    let rows = handle
+        .db
+        .list_pipelines_without_large_program_fields(tenant_id)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     let actual = rows.first().unwrap();
     assert_eq!(new_result, actual.clone());
@@ -2236,7 +2367,7 @@ async fn pipeline_creation_rejects_multihost_exactly_once() {
     assert!(
         handle
             .db
-            .list_pipelines(tenant_id)
+            .list_pipelines_without_large_program_fields(tenant_id)
             .await
             .unwrap()
             .is_empty()
@@ -2250,7 +2381,11 @@ async fn pipeline_retrieval() {
     let tenant_id = TenantRecord::default().id;
 
     // Initially empty list
-    let rows = handle.db.list_pipelines(tenant_id).await.unwrap();
+    let rows = handle
+        .db
+        .list_pipelines_without_large_program_fields(tenant_id)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 0);
     assert!(matches!(
         handle
@@ -2299,7 +2434,11 @@ async fn pipeline_retrieval() {
     assert_eq!("test1", pipeline1.name);
 
     // Check pipeline1
-    let rows = handle.db.list_pipelines(tenant_id).await.unwrap();
+    let rows = handle
+        .db
+        .list_pipelines_without_large_program_fields(tenant_id)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows.first().unwrap().name, "test1");
     assert_eq!(
@@ -2343,7 +2482,11 @@ async fn pipeline_retrieval() {
         .unwrap();
 
     // Check list of two
-    let rows = handle.db.list_pipelines(tenant_id).await.unwrap();
+    let rows = handle
+        .db
+        .list_pipelines_without_large_program_fields(tenant_id)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows.first().unwrap().name, "test1");
     assert_eq!(rows.get(1).unwrap().name, "test2");
@@ -2363,7 +2506,11 @@ async fn pipeline_retrieval() {
 
     // Delete pipeline1
     handle.db.delete_pipeline(tenant_id, "test1").await.unwrap();
-    let rows = handle.db.list_pipelines(tenant_id).await.unwrap();
+    let rows = handle
+        .db
+        .list_pipelines_without_large_program_fields(tenant_id)
+        .await
+        .unwrap();
     assert_eq!(rows, vec![pipeline2.clone()]);
     assert!(matches!(
         handle
@@ -2384,7 +2531,11 @@ async fn pipeline_retrieval() {
 
     // Delete pipeline2
     handle.db.delete_pipeline(tenant_id, "test2").await.unwrap();
-    let rows = handle.db.list_pipelines(tenant_id).await.unwrap();
+    let rows = handle
+        .db
+        .list_pipelines_without_large_program_fields(tenant_id)
+        .await
+        .unwrap();
     assert!(matches!(
         handle
             .db
@@ -3862,6 +4013,7 @@ async fn pipeline_deployment_patch() {
                 udf_toml: "".to_string(),
                 program_config: stopped.program_config.clone(),
             },
+            None,
         )
         .await
         .unwrap();
@@ -6907,8 +7059,8 @@ fn db_impl_behaves_like_model() {
 
                             StorageAction::ListPipelines(tenant_id) => {
                                 create_tenants_if_not_exists(&model, &handle, tenant_id).await.unwrap();
-                                let model_response = model.list_pipelines(tenant_id).await;
-                                let impl_response = handle.db.list_pipelines(tenant_id).await;
+                                let model_response = model.list_pipelines_without_large_program_fields(tenant_id).await;
+                                let impl_response = handle.db.list_pipelines_without_large_program_fields(tenant_id).await;
                                 check_response_pipelines(i, model_response, impl_response);
                             }
                             StorageAction::ListPipelinesForMonitoring(tenant_id) => {
@@ -6955,8 +7107,8 @@ fn db_impl_behaves_like_model() {
                             }
                             StorageAction::NewOrUpdatePipeline(tenant_id, new_id, original_name, platform_version, bump_platform_version,pipeline_descr) => {
                                 create_tenants_if_not_exists(&model, &handle, tenant_id).await.unwrap();
-                                let model_response = model.new_or_update_pipeline(tenant_id, new_id, &original_name, &platform_version, bump_platform_version, pipeline_descr.clone()).await;
-                                let impl_response = handle.db.new_or_update_pipeline(tenant_id, new_id, &original_name, &platform_version, bump_platform_version, pipeline_descr.clone()).await;
+                                let model_response = model.new_or_update_pipeline(tenant_id, new_id, &original_name, &platform_version, bump_platform_version, pipeline_descr.clone(), None).await;
+                                let impl_response = handle.db.new_or_update_pipeline(tenant_id, new_id, &original_name, &platform_version, bump_platform_version, pipeline_descr.clone(), None).await;
                                 check_response_pipeline_with_created(i, model_response, impl_response);
                             }
                             StorageAction::UpdatePipeline(tenant_id, original_name, name, client_metadata, platform_version, bump_platform_version, runtime_config, program_code, udf_rust, udf_toml, program_config) => {
@@ -7470,8 +7622,27 @@ impl DbModel {
     }
 }
 
+/// What a read without the large program fields returns for `pipeline`.
+fn without_large_program_fields(mut pipeline: ExtendedPipelineDescr) -> ExtendedPipelineDescr {
+    let remove = |program_info: &mut Option<serde_json::Value>| {
+        if let Some(serde_json::Value::Object(fields)) = program_info {
+            for field in LARGE_PROGRAM_INFO_FIELDS {
+                fields.shift_remove(field);
+            }
+        }
+    };
+    remove(&mut pipeline.program_info);
+    if let Some(staged) = &mut pipeline.staged_program {
+        remove(&mut staged.program_info);
+    }
+    pipeline
+}
+
 #[async_trait]
 trait ModelHelpers {
+    /// The pipelines of the tenant, complete.
+    async fn model_pipelines(&self, tenant_id: TenantId) -> Vec<ExtendedPipelineDescr>;
+
     async fn new_pipeline_monitor_event(
         &self,
         tenant_id: TenantId,
@@ -7498,6 +7669,16 @@ trait ModelHelpers {
 
 #[async_trait]
 impl ModelHelpers for Mutex<DbModel> {
+    async fn model_pipelines(&self, tenant_id: TenantId) -> Vec<ExtendedPipelineDescr> {
+        self.lock()
+            .await
+            .pipelines
+            .iter()
+            .filter(|(key, _)| key.0 == tenant_id)
+            .map(|(_, pipeline)| pipeline.clone())
+            .collect()
+    }
+
     async fn new_pipeline_monitor_event(
         &self,
         tenant_id: TenantId,
@@ -8673,17 +8854,15 @@ impl Storage for Mutex<DbModel> {
         Ok(user_id)
     }
 
-    async fn list_pipelines(
+    async fn list_pipelines_without_large_program_fields(
         &self,
         tenant_id: TenantId,
     ) -> Result<Vec<ExtendedPipelineDescr>, DBError> {
         Ok(self
-            .lock()
+            .model_pipelines(tenant_id)
             .await
-            .pipelines
-            .iter()
-            .filter(|(key, _)| key.0 == tenant_id)
-            .map(|(_, pipeline)| pipeline.clone())
+            .into_iter()
+            .map(without_large_program_fields)
             .collect())
     }
 
@@ -8691,12 +8870,12 @@ impl Storage for Mutex<DbModel> {
         &self,
         tenant_id: TenantId,
     ) -> Result<Vec<ExtendedPipelineDescrMonitoring>, DBError> {
-        self.list_pipelines(tenant_id).await.map(|pipelines| {
-            pipelines
-                .iter()
-                .map(|v| convert_descriptor_to_monitoring(v.clone()))
-                .collect()
-        })
+        Ok(self
+            .model_pipelines(tenant_id)
+            .await
+            .into_iter()
+            .map(convert_descriptor_to_monitoring)
+            .collect())
     }
 
     async fn get_pipeline(
@@ -8714,6 +8893,16 @@ impl Storage for Mutex<DbModel> {
             .ok_or(DBError::UnknownPipelineName {
                 pipeline_name: name.to_string(),
             })
+    }
+
+    async fn get_pipeline_without_large_program_fields(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Result<ExtendedPipelineDescr, DBError> {
+        self.get_pipeline(tenant_id, name)
+            .await
+            .map(without_large_program_fields)
     }
 
     async fn get_pipeline_for_monitoring(
@@ -8763,30 +8952,21 @@ impl Storage for Mutex<DbModel> {
         // reported Complete, for any request naming a different platform version.
         let is_ready_compiled = pipeline.program_status == ProgramStatus::Success
             && crate::is_supported_runtime(platform_version, &pipeline.platform_version);
-        if matches!(
-            (
-                pipeline.deployment_resources_status,
-                pipeline.deployment_resources_desired_status,
-                is_ready_compiled,
-                provision_called
-            ),
-            (
-                ResourcesStatus::Stopped,
-                ResourcesDesiredStatus::Provisioned,
-                true,
-                _,
-            ) | (
-                ResourcesStatus::Provisioning,
-                ResourcesDesiredStatus::Provisioned,
-                _,
-                false,
-            ),
+        match (
+            pipeline.deployment_resources_status,
+            pipeline.deployment_resources_desired_status,
+            is_ready_compiled,
+            provision_called,
         ) {
-            Ok(ExtendedPipelineDescrRunner::Complete(pipeline))
-        } else {
-            Ok(ExtendedPipelineDescrRunner::Monitoring(
+            (ResourcesStatus::Stopped, ResourcesDesiredStatus::Provisioned, true, _) => Ok(
+                ExtendedPipelineDescrRunner::Complete(without_large_program_fields(pipeline)),
+            ),
+            (ResourcesStatus::Provisioning, ResourcesDesiredStatus::Provisioned, _, false) => {
+                Ok(ExtendedPipelineDescrRunner::Complete(pipeline))
+            }
+            _ => Ok(ExtendedPipelineDescrRunner::Monitoring(
                 convert_descriptor_to_monitoring(pipeline),
-            ))
+            )),
         }
     }
 
@@ -8904,9 +9084,13 @@ impl Storage for Mutex<DbModel> {
         platform_version: &str,
         bump_platform_version: bool,
         pipeline: PipelineDescr,
+        deployment_config: Option<&serde_json::Value>,
     ) -> Result<(bool, ExtendedPipelineDescr), DBError> {
         match self.get_pipeline(tenant_id, original_name).await {
-            Ok(_) => Ok((false, {
+            Ok(current) => Ok((false, {
+                if let Some(given) = deployment_config {
+                    check_unchanged_deployment_config(current.deployment_config.as_ref(), given)?;
+                }
                 // POST/PUT replaces client metadata wholesale, expressed as a
                 // patch that sets every field, rather than patching it on top
                 // of the existing value.
@@ -8929,6 +9113,9 @@ impl Storage for Mutex<DbModel> {
             })),
             Err(e) => match e {
                 DBError::UnknownPipelineName { .. } => {
+                    if let Some(given) = deployment_config {
+                        check_unchanged_deployment_config(None, given)?;
+                    }
                     if original_name != pipeline.name {
                         return Err(DBError::CannotRenameNonExistingPipeline);
                     }
@@ -10809,6 +10996,27 @@ async fn compile_program_to_success(
     program_version: Version,
     binary_checksum: &str,
 ) -> Result<(), DBError> {
+    let program_info = empty_program_info();
+    compile_program_to_success_with(
+        db,
+        tenant_id,
+        pipeline_id,
+        program_version,
+        binary_checksum,
+        &program_info,
+    )
+    .await
+}
+
+/// Compiles program `program_version` of a pipeline to `Success` with the given program information.
+async fn compile_program_to_success_with(
+    db: &(impl Storage + ?Sized),
+    tenant_id: TenantId,
+    pipeline_id: PipelineId,
+    program_version: Version,
+    binary_checksum: &str,
+    program_info: &serde_json::Value,
+) -> Result<(), DBError> {
     db.transit_program_status_to_compiling_sql(tenant_id, pipeline_id, program_version)
         .await?;
     db.transit_program_status_to_sql_compiled(
@@ -10819,7 +11027,7 @@ async fn compile_program_to_success(
             exit_code: 0,
             messages: vec![],
         },
-        &empty_program_info(),
+        program_info,
     )
     .await?;
     db.transit_program_status_to_compiling_rust(tenant_id, pipeline_id, program_version)
@@ -11497,4 +11705,120 @@ async fn staged_program_compilation_reset_for_worker() {
         Version(1),
         "the active program is untouched"
     );
+}
+
+const MIB: usize = 1024 * 1024;
+
+/// The size of the circuit IR in the tests of large program information.
+const LARGE_CIRCUIT_IR_BYTES: usize = 64 * MIB;
+
+/// Creates pipeline `p`, compiled to `Success`, with a circuit IR of [`LARGE_CIRCUIT_IR_BYTES`].
+async fn new_pipeline_with_large_circuit_ir(db: &StoragePostgres, tenant_id: TenantId) {
+    let mut program_info = empty_program_info();
+    program_info["circuit_ir"] = json!({"operators": "x".repeat(LARGE_CIRCUIT_IR_BYTES)});
+    program_info["main_rust"] = json!("fn main() {}");
+    let pipeline = db
+        .new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
+        .await
+        .unwrap();
+    compile_program_to_success_with(
+        db,
+        tenant_id,
+        pipeline.id,
+        Version(1),
+        "bin1",
+        &program_info,
+    )
+    .await
+    .unwrap();
+}
+
+/// A read without the large program fields returns the other fields and never holds the circuit IR.
+#[tokio::test]
+async fn read_without_large_program_fields_does_not_hold_the_circuit_ir() {
+    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+
+    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    new_pipeline_with_large_circuit_ir(db, tenant_id).await;
+
+    let (partial, partial_growth) =
+        peak_growth(db.get_pipeline_without_large_program_fields(tenant_id, "p")).await;
+    let (listed, listed_growth) =
+        peak_growth(db.list_pipelines_without_large_program_fields(tenant_id)).await;
+
+    let complete = db.get_pipeline(tenant_id, "p").await.unwrap();
+    assert_eq!(
+        partial.unwrap(),
+        without_large_program_fields(complete.clone())
+    );
+    assert_eq!(
+        listed.unwrap(),
+        vec![without_large_program_fields(complete)]
+    );
+    for growth in [partial_growth, listed_growth] {
+        assert!(
+            growth < LARGE_CIRCUIT_IR_BYTES / 2,
+            "a read without the circuit IR used {} MiB for a circuit IR of {} MiB",
+            growth / MIB,
+            LARGE_CIRCUIT_IR_BYTES / MIB
+        );
+    }
+}
+
+/// A complete read holds the program information once: it makes no second copy to check it.
+#[tokio::test]
+async fn complete_read_holds_the_program_information_once() {
+    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+
+    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    new_pipeline_with_large_circuit_ir(db, tenant_id).await;
+
+    let (pipeline, growth) = peak_growth(db.get_pipeline(tenant_id, "p")).await;
+    pipeline.unwrap();
+    assert!(
+        growth < 2 * LARGE_CIRCUIT_IR_BYTES,
+        "a complete read used {} MiB for a circuit IR of {} MiB",
+        growth / MIB,
+        LARGE_CIRCUIT_IR_BYTES / MIB
+    );
+}
+
+/// A start request and a stop request do not read the program information.
+#[tokio::test]
+async fn start_and_stop_do_not_read_the_program_information() {
+    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+
+    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    new_pipeline_with_large_circuit_ir(db, tenant_id).await;
+
+    let (started, start_growth) =
+        peak_growth(db.set_deployment_resources_desired_status_provisioned(
+            tenant_id,
+            "p",
+            RuntimeDesiredStatus::Running,
+            BootstrapConfig::default(),
+            false,
+        ))
+        .await;
+    started.unwrap();
+    let (stopped, stop_growth) =
+        peak_growth(db.set_deployment_resources_desired_status_stopped(tenant_id, "p")).await;
+    stopped.unwrap();
+    for growth in [start_growth, stop_growth] {
+        assert!(
+            growth < LARGE_CIRCUIT_IR_BYTES / 2,
+            "a status change used {} MiB for a circuit IR of {} MiB",
+            growth / MIB,
+            LARGE_CIRCUIT_IR_BYTES / MIB
+        );
+    }
 }

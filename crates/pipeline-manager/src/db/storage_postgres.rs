@@ -3,13 +3,15 @@ use crate::api::support_data_collector::SupportBundleData;
 use crate::config::PgEmbedConfig;
 use crate::db::error::DBError;
 use crate::db::operations;
+use crate::db::operations::pipeline_parsing::ProgramInfoFields;
 #[cfg(feature = "postgresql_embedded")]
 use crate::db::pg_setup;
 use crate::db::storage::{ExtendedPipelineDescrRunner, Storage};
 use crate::db::transaction;
 use crate::db::types::api_key::ApiKeyDescr;
 use crate::db::types::deployment::{
-    DynamicConfig, patch_deployment_config, running_deployment_config,
+    DynamicConfig, check_unchanged_deployment_config, patch_deployment_config,
+    running_deployment_config,
 };
 use crate::db::types::monitor::{
     ClusterMonitorEvent, ClusterMonitorEventId, ExtendedClusterMonitorEvent,
@@ -497,13 +499,18 @@ impl Storage for StoragePostgres {
         Ok(result)
     }
 
-    async fn list_pipelines(
+    async fn list_pipelines_without_large_program_fields(
         &self,
         tenant_id: TenantId,
     ) -> Result<Vec<ExtendedPipelineDescr>, DBError> {
         let mut client = self.pool.get().await?;
         let txn = transaction::begin(&mut client).await?;
-        let pipelines = operations::pipeline::list_pipelines(&txn, tenant_id).await?;
+        let pipelines = operations::pipeline::list_pipelines(
+            &txn,
+            tenant_id,
+            ProgramInfoFields::WithoutLargeFields,
+        )
+        .await?;
         txn.commit().await?;
         Ok(pipelines)
     }
@@ -528,6 +535,25 @@ impl Storage for StoragePostgres {
         let mut client = self.pool.get().await?;
         let txn = transaction::begin(&mut client).await?;
         let pipeline = operations::pipeline::get_pipeline(&txn, tenant_id, name, false).await?;
+        txn.commit().await?;
+        Ok(pipeline)
+    }
+
+    async fn get_pipeline_without_large_program_fields(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Result<ExtendedPipelineDescr, DBError> {
+        let mut client = self.pool.get().await?;
+        let txn = transaction::begin(&mut client).await?;
+        let pipeline = operations::pipeline::get_pipeline_with(
+            &txn,
+            tenant_id,
+            name,
+            false,
+            ProgramInfoFields::WithoutLargeFields,
+        )
+        .await?;
         txn.commit().await?;
         Ok(pipeline)
     }
@@ -594,31 +620,34 @@ impl Storage for StoragePostgres {
         .await?;
         let is_ready_compiled = pipeline_monitoring.program_status == ProgramStatus::Success
             && is_supported_runtime(platform_version, &pipeline_monitoring.platform_version);
-        let pipeline_result = if matches!(
-            (
-                pipeline_monitoring.deployment_resources_status,
-                pipeline_monitoring.deployment_resources_desired_status,
-                is_ready_compiled,
-                provision_called
-            ),
-            (
-                ResourcesStatus::Stopped,
-                ResourcesDesiredStatus::Provisioned,
-                true,
-                _
-            ) | (
-                ResourcesStatus::Provisioning,
-                ResourcesDesiredStatus::Provisioned,
-                _,
-                false
-            ),
+        let program_info_fields = match (
+            pipeline_monitoring.deployment_resources_status,
+            pipeline_monitoring.deployment_resources_desired_status,
+            is_ready_compiled,
+            provision_called,
         ) {
-            ExtendedPipelineDescrRunner::Complete(
-                operations::pipeline::get_pipeline_by_id(&txn, tenant_id, pipeline_id, false)
-                    .await?,
-            )
-        } else {
-            ExtendedPipelineDescrRunner::Monitoring(pipeline_monitoring)
+            // The runner only checks the program information before it starts to provision.
+            (ResourcesStatus::Stopped, ResourcesDesiredStatus::Provisioned, true, _) => {
+                Some(ProgramInfoFields::WithoutLargeFields)
+            }
+            // The executor receives the complete program information.
+            (ResourcesStatus::Provisioning, ResourcesDesiredStatus::Provisioned, _, false) => {
+                Some(ProgramInfoFields::All)
+            }
+            _ => None,
+        };
+        let pipeline_result = match program_info_fields {
+            Some(program_info_fields) => ExtendedPipelineDescrRunner::Complete(
+                operations::pipeline::get_pipeline_by_id_with(
+                    &txn,
+                    tenant_id,
+                    pipeline_id,
+                    false,
+                    program_info_fields,
+                )
+                .await?,
+            ),
+            None => ExtendedPipelineDescrRunner::Monitoring(pipeline_monitoring),
         };
         txn.commit().await?;
         Ok(pipeline_result)
@@ -660,6 +689,7 @@ impl Storage for StoragePostgres {
         platform_version: &str,
         bump_platform_version: bool,
         pipeline: PipelineDescr,
+        deployment_config: Option<&serde_json::Value>,
     ) -> Result<(bool, ExtendedPipelineDescr), DBError> {
         let mut client = self.pool.get().await?;
         let txn = transaction::begin(&mut client).await?;
@@ -668,7 +698,11 @@ impl Storage for StoragePostgres {
         let current =
             operations::pipeline::get_pipeline(&txn, tenant_id, original_name, true).await;
         let is_new: bool = match current {
-            Ok(_) => {
+            Ok(current) => {
+                // The row lock of `current` keeps the stored value fixed until the commit.
+                if let Some(given) = deployment_config {
+                    check_unchanged_deployment_config(current.deployment_config.as_ref(), given)?;
+                }
                 // Pipeline already exists, as such update it. For a full
                 // POST/PUT, client metadata is replaced, not patched on top of
                 // the existing value, so it is expressed as a patch that sets
@@ -696,6 +730,9 @@ impl Storage for StoragePostgres {
             }
             Err(DBError::UnknownPipelineName { .. }) => {
                 // Pipeline does not yet exist, as such create it
+                if let Some(given) = deployment_config {
+                    check_unchanged_deployment_config(None, given)?;
+                }
                 if original_name != pipeline.name {
                     return Err(DBError::CannotRenameNonExistingPipeline);
                 }

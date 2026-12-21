@@ -1,17 +1,22 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.TestUtil;
+import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuit;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.util.Map;
 
 public class Regression3Tests extends SqlIoTest {
@@ -1050,7 +1055,7 @@ public class Regression3Tests extends SqlIoTest {
                  2 | 2""");
     }
 
-    /** A NULL ROW constant reaching the monotonicity analysis */
+    /** A NULL ROW constant reaching the waterline analysis */
     @Test
     public void nullRowConstantMonotone() {
         this.getCC("""
@@ -1505,5 +1510,206 @@ public class Regression3Tests extends SqlIoTest {
         this.getCCS("""
                 CREATE TABLE r(p ROW(x INT, q ROW(a VARCHAR, b INT NULL)));
                 CREATE VIEW v AS SELECT p FROM r UNION ALL SELECT p FROM r;""");
+    }
+
+    @Test
+    public void issue8426() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, b BOOLEAN);
+                CREATE VIEW v AS SELECT k FROM t
+                WHERE (((TIMESTAMP '2000-02-29 23:59:59' IS NULL) IS NOT FALSE) <> b) IS TRUE;
+                CREATE VIEW w AS SELECT k FROM t
+                WHERE (((TIMESTAMP '2000-02-29 23:59:59' IS NULL) IS NOT TRUE) <> b) IS TRUE;""");
+        ccs.stepMultiView("INSERT INTO t VALUES (1, TRUE), (2, FALSE);", Map.of(
+                "v", """
+                 k | weight
+                ------------
+                 1 | 1""",
+                "w", """
+                 k | weight
+                ------------
+                 2 | 1"""));
+    }
+
+    @Test
+    public void issue8431() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, s VARCHAR, a BIGINT ARRAY);
+                CREATE VIEW v AS SELECT DISTINCT t.s FROM t, UNNEST(t.a) AS u(e);""");
+        ccs.step("""
+                INSERT INTO t VALUES (1, 'x', ARRAY[1, 2]), (2, 'y', ARRAY()), (3, 'z', NULL),
+                                     (4, 'x', ARRAY[3]), (5, 'w', ARRAY[4]);""", """
+                 s | weight
+                ------------
+                 w| 1
+                 x| 1""");
+        ccs = this.getCCS("""
+                CREATE TABLE t0 (k BIGINT, v BIGINT NOT NULL, s VARCHAR NOT NULL, x5 BIGINT ARRAY NOT NULL);
+                CREATE VIEW v AS
+                SELECT a0.k FROM (SELECT t.k, t.s FROM t0 AS t, UNNEST(t.x5) AS u(e)) AS a0 GROUP BY a0.k, a0.s;""");
+        ccs.step("""
+                INSERT INTO t0 VALUES (1, 1, 'x', ARRAY[1, 2]), (1, 2, 'y', ARRAY[3]),
+                                      (2, 3, 'x', ARRAY()), (3, 4, 'z', ARRAY[5]);""", """
+                 k | weight
+                ------------
+                 1 | 2
+                 3 | 1""");
+    }
+
+    @Test
+    public void issue8425() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (k BIGINT);
+                CREATE TABLE t1 (k BIGINT);
+                CREATE VIEW v AS
+                SELECT a.k, CAST((0.25 * 1) AS VARCHAR) AS e,
+                       CAST(CAST(DATE '1970-01-01' AS TIMESTAMP) AS VARCHAR) AS ts
+                FROM t1 AS a WHERE a.k IN (SELECT k FROM t0);""").withStringTrim();
+        ccs.step("INSERT INTO t0 VALUES (1); INSERT INTO t1 VALUES (1);", """
+                 k | e    | ts                  | weight
+                -----------------------------------------
+                 1 | 0.25 | 1970-01-01 00:00:00 | 1""");
+    }
+
+    @Test
+    public void lagConstantValue() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, v BIGINT NOT NULL, x INT);
+                CREATE VIEW v AS
+                SELECT k, v, x, LAG(5, 2, 7) OVER (PARTITION BY k ORDER BY v) AS w,
+                       LAG(6) OVER (ORDER BY v, x) AS z
+                FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES (1, 0, 10), (1, 0, 20), (2, 0, 30), (1, 1, 10), (1, 1, 20),
+                                     (2, 1, 30), (1, 2, 10), (1, 2, 20), (1, 2, 30), (2, 2, 40);""", """
+                 k | v | x  | w | z    | weight
+                -------------------------------
+                 1 | 0 | 10 | 7 |NULL  | 1
+                 1 | 0 | 20 | 7 | 6    | 1
+                 1 | 1 | 10 | 5 | 6    | 1
+                 1 | 1 | 20 | 5 | 6    | 1
+                 1 | 2 | 10 | 5 | 6    | 1
+                 1 | 2 | 20 | 5 | 6    | 1
+                 1 | 2 | 30 | 5 | 6    | 1
+                 2 | 0 | 30 | 7 | 6    | 1
+                 2 | 1 | 30 | 7 | 6    | 1
+                 2 | 2 | 40 | 5 | 6    | 1""");
+    }
+
+    @Test
+    public void issue8428() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k BIGINT, v BIGINT NOT NULL, x INT);
+                CREATE VIEW range_max AS
+                SELECT k, v, MAX(v) OVER (PARTITION BY k ORDER BY v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) AS w
+                FROM t WHERE v = 0;
+                CREATE VIEW lag1 AS
+                SELECT k, v, LAG(v) OVER (PARTITION BY k ORDER BY v) AS w FROM t WHERE v = 1;
+                CREATE VIEW lag2 AS
+                SELECT v, LAG(v, 2) OVER (ORDER BY v) AS w FROM t WHERE v = 2;""");
+        ccs.stepMultiView("""
+                INSERT INTO t VALUES (1, 0, 10), (1, 0, 20), (2, 0, 30), (1, 1, 10), (1, 1, 20),
+                                     (2, 1, 30), (1, 2, 10), (1, 2, 20), (1, 2, 30), (2, 2, 40);""", Map.of(
+                "range_max", """
+                 k | v | w | weight
+                --------------------
+                 1 | 0 | 0 | 2
+                 2 | 0 | 0 | 1""",
+                "lag1", """
+                 k | v | w   | weight
+                ----------------------
+                 1 | 1 |NULL | 1
+                 1 | 1 | 1   | 1
+                 2 | 1 |NULL | 1""",
+                "lag2", """
+                 v | w   | weight
+                ------------------
+                 2 |NULL | 2
+                 2 | 2   | 2"""));
+    }
+
+    @Test
+    public void unknownHint() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        // Calcite logs unknown hints to stderr, unless its logger is off
+        ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+        PrintStream save = System.err;
+        System.setErr(new PrintStream(stderr));
+        try {
+            compiler.submitStatementsForCompilation("""
+                    CREATE TABLE t (k BIGINT);
+                    CREATE TABLE u (k BIGINT);
+                    CREATE VIEW v AS SELECT /*+ brodcast(u) */ t.k FROM t JOIN u ON t.k = u.k;""");
+            compiler.getFinalCircuit(true);
+        } finally {
+            System.setErr(save);
+        }
+        Assert.assertEquals("", stderr.toString());
+        TestUtil.assertMessagesContain(compiler.messages, """
+                warning: Unknown hint: Hint 'brodcast' is ignored; the supported hints are 'balance', 'broadcast', 'shard'
+                    2|CREATE TABLE u (k BIGINT);
+                    3|CREATE VIEW v AS SELECT /*+ brodcast(u) */ t.k FROM t JOIN u ON t.k = u.k;
+                                                  ^^^^^^^^""");
+    }
+
+    @Test
+    public void issue8424() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE a (k BIGINT, v BIGINT);
+                CREATE TABLE b (k BIGINT, v BIGINT);
+                CREATE VIEW v AS
+                SELECT k FROM (SELECT k, v FROM a EXCEPT SELECT k, v FROM b) AS x GROUP BY k;
+                CREATE VIEW ok AS
+                SELECT k FROM (SELECT k, v FROM a EXCEPT SELECT k, v FROM b) AS x;""");
+        String expected = """
+                 k | weight
+                ------------
+                 0 | 1
+                 2 | 1""";
+        ccs.stepMultiView("""
+                INSERT INTO a VALUES (0, 1), (1, 1), (2, 5);
+                INSERT INTO b VALUES (0, 2), (1, 1), (3, 7);""", Map.of("v", expected, "ok", expected));
+    }
+
+    /** The number of distinct operators in the circuit of {@code cc} */
+    static int distinctCount(CompilerCircuit cc) {
+        int[] distincts = new int[1];
+        cc.visit(new CircuitVisitor(cc.compiler) {
+            @Override
+            public void postorder(DBSPStreamDistinctOperator operator) {
+                distincts[0]++;
+            }
+
+            @Override
+            public void postorder(DBSPDistinctOperator operator) {
+                distincts[0]++;
+            }
+        });
+        return distincts[0];
+    }
+
+    @Test
+    public void issue8424a() {
+        var cc = this.getCC("""
+                CREATE TABLE a (k BIGINT, v BIGINT);
+                CREATE VIEW v AS SELECT k FROM (SELECT DISTINCT k, v FROM a) AS x GROUP BY k;""");
+        Assert.assertEquals(1, distinctCount(cc));
+    }
+
+    @Test
+    public void issue8424b() {
+        // The integral of a LAG over a table is positive, so the inner distinct is removed
+        var cc = this.getCC("""
+                CREATE TABLE t (k BIGINT, v BIGINT);
+                CREATE VIEW v AS SELECT k FROM (
+                    SELECT DISTINCT k, l FROM (SELECT k, LAG(v) OVER (PARTITION BY k ORDER BY v) AS l FROM t) AS x) AS y
+                GROUP BY k;""");
+        Assert.assertEquals(1, distinctCount(cc));
     }
 }

@@ -40,7 +40,10 @@ use crate::server::metrics::{HistogramDiv, LabelStack, MetricsFormatter, Metrics
 use crate::server::{InitializationState, ServerState};
 use crate::transport::Step;
 use crate::transport::clock::now_endpoint_config;
-use crate::transport::{input_transport_config_to_endpoint, output_transport_config_to_endpoint};
+use crate::transport::{
+    input_transport_config_to_endpoint, output_transport_config_to_endpoint,
+    transport_error_text_in_log,
+};
 use crate::util::{
     LongOperationWarning, MemoryUseReporter, missing_pipeline_identity_message, run_on_thread_pool,
 };
@@ -97,6 +100,7 @@ use feldera_types::coordination::{
     InputFloor, InputFloors, StepAction, StepInputs, StepRequest, StepStatus,
     TransactionCoordination,
 };
+use feldera_types::error::{DetailedError, log_debug_detail};
 use feldera_types::format::json::JsonLines;
 use feldera_types::memory_pressure::MemoryPressure;
 use feldera_types::pipeline_diff::PipelineDiff;
@@ -109,6 +113,7 @@ use feldera_types::time_series::SampleStatistics;
 use feldera_types::transaction::{
     ConcurrentBootstrapPhase, StartTransactionResponse, TransactionId,
 };
+use feldera_types::transport::delta_table::DELTA_SHARING_TOKEN_FILE;
 use governor::DefaultDirectRateLimiter;
 use governor::Quota;
 use governor::RateLimiter;
@@ -213,8 +218,15 @@ pub use stats::{
     ProcessedRecords,
 };
 
-/// Maximal number of concurrent API connections per circuit
-/// (including both input and output connections).
+/// Maximal number of API connection slots per pipeline.
+///
+/// Only `/egress` takes a slot, and it gives the slot back when its handler
+/// returns, before the response stream starts. So the limit does not cap the
+/// number of open `/egress` streams.
+///
+/// HTTP ingress takes no slot. It keeps one input endpoint per (table, format)
+/// until the pipeline stops, so a slot would cap the number of tables that a
+/// client can push to.
 // TODO: make this configurable.
 pub(crate) const MAX_API_CONNECTIONS: u64 = 100;
 
@@ -891,6 +903,7 @@ fn refused_by(value: Option<String>) -> bool {
 
 /// Resolves secret references in `config`, then refuses local paths if `refuse_local`.
 /// The error names only the property, because the value can come from a secret.
+/// It also names what to configure in place of the property.
 fn resolve_connector_config(
     secrets_dir: &Path,
     endpoint_name: &str,
@@ -905,10 +918,15 @@ fn resolve_connector_config(
         resolve_secret_references_in_connector_config_with(secrets_dir, config, redactor)
             .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
     if refuse_local && let Some((property, _)) = resolved.transport.local_file_uris(true).first() {
+        let alternative = if *property == DELTA_SHARING_TOKEN_FILE {
+            "'delta_sharing_bearer_token' or 'delta_sharing_token_endpoint'"
+        } else {
+            "an object store URL, such as 's3://bucket/path'"
+        };
         return Err(ControllerError::invalid_transport_configuration(
             endpoint_name,
             &format!(
-                "'{property}' is on the local filesystem of the pipeline, which is not allowed (use an object store URL, such as 's3://bucket/path')"
+                "'{property}' is on the local filesystem of the pipeline, which is not allowed (use {alternative})"
             ),
         ));
     }
@@ -2700,7 +2718,13 @@ impl Controller {
             let mut last = self.inner.last_numbered_step_request.lock().unwrap();
             if let Some(warning) = unexpected_step_request_seq(last.as_ref(), &coordination_request)
             {
-                warn!("{warning}");
+                // The requests hold input floors, which can be values of a timestamp column.
+                warn!(
+                    "coordinator sent an unexpected step request: seq {:?} after seq {:?}; the requests are in the log at the debug level",
+                    coordination_request.seq,
+                    last.as_ref().and_then(|last| last.seq)
+                );
+                debug!("{}", feldera_types::error::debug_detail(&warning));
             }
             *last = Some(coordination_request.clone());
         }
@@ -4336,7 +4360,11 @@ impl CircuitThread {
                 }
             }
             Err(e) => {
-                error!("Concurrent bootstrap: error retrieving commit progress ({e})");
+                error!(
+                    "Concurrent bootstrap: error retrieving commit progress ({})",
+                    e.log_message()
+                );
+                log_debug_detail(&e);
                 None
             }
         };
@@ -4839,7 +4867,11 @@ impl CircuitThread {
                                     .set_commit_progress(Some(summary));
                             }
                             Err(e) => {
-                                error!("Transaction {tid}: Error retrieving commit progress ({e})");
+                                error!(
+                                    "Transaction {tid}: Error retrieving commit progress ({})",
+                                    e.log_message()
+                                );
+                                log_debug_detail(&e);
                             }
                         }
                     };
@@ -5197,7 +5229,8 @@ impl CircuitThread {
 
         // Log a warning if the checkpoint failed permanently.
         if let Err(error) = &result {
-            warn!("checkpoint failed: {error}");
+            warn!("checkpoint failed: {}", error.log_message());
+            log_debug_detail(error);
         }
 
         // Update the coordinator and, on success, advance the checkpointed-step
@@ -10324,7 +10357,10 @@ impl ControllerInner {
             shard,
             &redactor,
         )
-        .map_err(|e| ControllerError::input_transport_error(endpoint_name, true, e))?;
+        .map_err(|e| {
+            ControllerError::input_transport_error(endpoint_name, true, e)
+                .with_text_in_log(transport_error_text_in_log(&transport_config))
+        })?;
 
         // If `endpoint` is `None`, it means that the endpoint config specifies an integrated
         // input connector.  Such endpoints are instantiated inside `add_input_endpoint`.
@@ -10787,7 +10823,11 @@ impl ControllerInner {
             self.shutdown_token().clone(),
             &redactor,
         )
-        .map_err(|e| ControllerError::output_transport_error(endpoint_name, true, e))?;
+        .map_err(|e| {
+            ControllerError::output_transport_error(endpoint_name, true, e).with_text_in_log(
+                transport_error_text_in_log(&endpoint_config.connector_config.transport),
+            )
+        })?;
 
         // If `endpoint` is `None`, it means that the endpoint config specifies an integrated
         // output connector.  Such endpoints are instantiated inside `add_output_endpoint`.
@@ -11085,7 +11125,12 @@ impl ControllerInner {
                     endpoint_id,
                     endpoint_name: endpoint_name_str,
                 }))
-                .map_err(|e| ControllerError::output_transport_error(endpoint_name, true, e))?;
+                .map_err(|e| {
+                    ControllerError::output_transport_error(endpoint_name, true, e)
+                        .with_text_in_log(transport_error_text_in_log(
+                            &endpoint_config.connector_config.transport,
+                        ))
+                })?;
 
             let command_handler = endpoint.command_handler();
 
@@ -11144,12 +11189,15 @@ impl ControllerInner {
                                 probe,
                                 post,
                                 Box::new(move |e| {
-                                    controller.output_transport_error(
+                                    // A postprocessor sees the encoded records, so its
+                                    // errors can quote them, whatever the transport.
+                                    controller.output_transport_error_with_log(
                                         endpoint_id,
                                         &endpoint_name_owned,
                                         false,
                                         e,
                                         Some("postprocessor"),
+                                        false,
                                     );
                                 }),
                             ))
@@ -11749,12 +11797,18 @@ impl ControllerInner {
         self.status
             .input_transport_error(endpoint_id, fatal, tag, &error);
         let tag = tag.map(|tag| format!("{endpoint_name}-{tag}"));
+        let text_in_log = self
+            .status
+            .input_status()
+            .get(&endpoint_id)
+            .is_some_and(|status| {
+                transport_error_text_in_log(&status.config.connector_config.transport)
+            });
         self.error(
-            Arc::new(ControllerError::input_transport_error(
-                endpoint_name,
-                fatal,
-                error,
-            )),
+            Arc::new(
+                ControllerError::input_transport_error(endpoint_name, fatal, error)
+                    .with_text_in_log(text_in_log),
+            ),
             tag,
         );
     }
@@ -11799,15 +11853,42 @@ impl ControllerInner {
         error: AnyError,
         tag: Option<&str>,
     ) {
+        let text_in_log = self
+            .status
+            .output_status()
+            .get(&endpoint_id)
+            .is_some_and(|status| {
+                transport_error_text_in_log(&status.config.connector_config.transport)
+            });
+        self.output_transport_error_with_log(
+            endpoint_id,
+            endpoint_name,
+            fatal,
+            error,
+            tag,
+            text_in_log,
+        );
+    }
+
+    /// Like [`Self::output_transport_error`], with `text_in_log` given by the
+    /// caller instead of the transport.
+    fn output_transport_error_with_log(
+        &self,
+        endpoint_id: EndpointId,
+        endpoint_name: &str,
+        fatal: bool,
+        error: AnyError,
+        tag: Option<&str>,
+        text_in_log: bool,
+    ) {
         self.status
             .output_transport_error(endpoint_id, fatal, tag, &error);
         let tag = tag.map(|tag| format!("{endpoint_name}-{tag}"));
         self.error(
-            Arc::new(ControllerError::output_transport_error(
-                endpoint_name,
-                fatal,
-                error,
-            )),
+            Arc::new(
+                ControllerError::output_transport_error(endpoint_name, fatal, error)
+                    .with_text_in_log(text_in_log),
+            ),
             tag,
         );
     }
@@ -13888,6 +13969,42 @@ mod local_file_uri_tests {
             assert!(check(uri, false).is_ok());
         }
         assert!(check("s3://b/t", true).is_ok());
+    }
+
+    /// The token file of a Delta Sharing table fails, also when a secret holds its path.
+    /// The error names the authentication methods that read no file.
+    #[test]
+    fn refuses_a_delta_sharing_token_file() {
+        let secrets = tempfile::tempdir().unwrap();
+        let dir = secrets.path().join("kubernetes").join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("path"), "/run/token").unwrap();
+
+        let check = |authentication: serde_json::Value, refuse: bool| {
+            let mut transport = json!({"uri": "delta-sharing://s.c.t", "mode": "snapshot",
+                "delta_sharing_endpoint": "https://sharing.example.com/api"});
+            transport
+                .as_object_mut()
+                .unwrap()
+                .extend(authentication.as_object().unwrap().clone());
+            let config = serde_json::from_value(
+                json!({"transport": {"name": "delta_table_input", "config": transport}}),
+            )
+            .unwrap();
+            resolve_connector_config(secrets.path(), "c", &config, refuse, &SecretRedactor::new())
+        };
+        for path in ["/run/token", "${secret:kubernetes:t/path}"] {
+            let token_file = json!({"delta_sharing_token_file": path});
+            let error = check(token_file.clone(), true).unwrap_err().to_string();
+            assert!(
+                error.contains("'delta_sharing_token_file' is on the local filesystem")
+                    && error.contains("use 'delta_sharing_bearer_token'"),
+                "{error}"
+            );
+            assert!(!error.contains("/run/token"), "{error}");
+            assert!(check(token_file, false).is_ok());
+        }
+        assert!(check(json!({"delta_sharing_bearer_token": "token"}), true).is_ok());
     }
 
     /// A connector with a backpressure threshold of 0 never runs, so the

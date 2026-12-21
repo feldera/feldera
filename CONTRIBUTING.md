@@ -211,6 +211,14 @@ Here are some guidelines when contributing code that affects this database's sch
   new column to an existing table and fill that column for existing rows with the appropriate defaults.
 * If you add a new migration script `V{i}`, add tests for migrations from `V{i-1}` to `V{i}`. For example, add tests
   that invoke the pipeline manager APIs before and after the migration.
+* During an upgrade, the previous release runs on the new schema. Add a new column as `NULL` or with a `DEFAULT`.
+  Drop a column only in a release after the one that stopped using it. A rename, a type change, or a new `NOT NULL`
+  on an existing column also breaks the previous release. Keep migrations short, because their locks block requests.
+* The previous release also keeps writing data during an upgrade. Do not rewrite the values or the format
+  of an existing column in place, for example renaming status values or changing a JSON or string format.
+  The new release must still read every value and format that the previous release writes. Remove support
+  for an old value or format only in a release after the one that stopped writing it. This rule also applies
+  to data migrations in Rust code, such as `perform_yaml_to_json_migration`.
 
 ## Logging
 
@@ -223,6 +231,47 @@ backtrace enabled:
 ```bash
 RUST_BACKTRACE=1 RUST_LOG=warn,pipeline_manager=info,feldera_types=info,project=info,dbsp=info,dbsp_connectors=info,static_connectors=info,dbsp_nexmark=info cargo run --package=pipeline-manager --bin pipeline-manager -- --dev-mode
 ```
+
+### No pipeline data in logs
+
+A log line at the `info`, `warn` or `error` level must not hold pipeline data: the
+content of records that a pipeline processes. Operators of a managed deployment read
+these logs, and the data belongs to the customer.
+
+| Pipeline data | Not pipeline data |
+|---|---|
+| Field values, keys, rows, raw input or output | Names of pipelines, connectors, tables, columns, topics |
+| Values of a timestamp column, and bounds computed from them | Counts, sizes, offsets, table versions, durations |
+| The value in a SQL runtime error, the text of an ad hoc query | Configuration (secrets have their own redaction) |
+| Object keys and file paths of data files (they can hold partition values) | Error codes, I/O conditions, HTTP status codes |
+| The text of a library error that can quote any of the above | The SQL program |
+
+How to log an error:
+
+- Log the text that `DetailedError::log_message()` gives, not the error itself. An
+  error type whose text can quote data gives a text without it there. In the pipeline,
+  `ControllerError`, `PipelineError` and the engine errors list each variant: a new
+  variant does not compile until you decide what its log text is.
+- A connector reports errors to the controller. The controller keeps their text out of
+  the log, unless the transport is in `transport_error_text_in_log`
+  (`crates/connectors/src/transport.rs`). Add a transport there only after you checked
+  that none of its errors quotes data. On a transport of that list, wrap an error that
+  quotes data in `QuotesData`: the status keeps its text, the log does not.
+- If an operator needs the detail, log it at the `debug` level with
+  `feldera_types::error::debug_detail`, which redacts secrets and then cuts the text.
+- A line that leaves out a value says so, where the value was: for example
+  `Cannot convert [value withheld] to INTEGER` or `(bounds withheld, see the debug
+  level)`. A reader must see that a value was removed, and where the full text is.
+- A panic message is not logged at `info` and above: it can quote the value that the
+  code refused. At the `debug` level, the panic hook prints its start. For a SQL
+  runtime error, the SQL library gives a summary without values
+  (`feldera_types::panic_summary`).
+
+The test `no_record_value_in_the_log` (`crates/connectors/src/controller/test.rs`) runs
+a pipeline with marker values and fails if a marker reaches a log line at `info` or
+above, from any thread. When you add an
+error path that can see records, add an input that reaches it. The tests
+`no_table_value_in_the_log` do the same for a Delta Lake and an Iceberg table.
 
 ## Release process
 

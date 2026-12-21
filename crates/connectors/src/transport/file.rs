@@ -156,7 +156,9 @@ impl FileInputReader {
                     _ => 8192,
                 };
                 move || {
-                    let _guard = info_span!("file_input", path).entered();
+                    // No path field: each line in the span gets it, and a path can hold
+                    // partition values.
+                    let _guard = info_span!("file_input").entered();
                     if let Err(error) = Self::worker_thread(
                         file,
                         path,
