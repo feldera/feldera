@@ -19857,6 +19857,42 @@ pub fn an_engine_takes_an_input_connector_in_a_process_with_its_secrets_unresolv
     }
 }
 
+/// An engine that runs output connectors in processes of their own takes one with no format,
+/// as a Delta Lake connector has, and the pipeline builds no encoder for one with a format:
+/// an Avro format whose registry does not answer does not stop it.
+#[engine_test]
+pub fn an_output_connector_in_a_process_needs_no_format(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let script = OutputScript::default();
+    let (controller, _input_files) = scripted_controller(engine, &script);
+    let delta = json!({
+        "stream": "test_output1",
+        "transport": {"name": "delta_table_output", "config": {
+            "uri": "s3://bucket/orders",
+            "mode": "truncate"
+        }},
+        "process": {}
+    });
+    let avro = json!({
+        "stream": "test_output1",
+        "transport": {"name": "kafka_output", "config": {
+            "topic": "orders",
+            "bootstrap.servers": "127.0.0.1:1"
+        }},
+        "format": {"name": "avro", "config": {"registry_urls": ["http://127.0.0.1:1"]}},
+        "process": {}
+    });
+    for config in [delta, avro] {
+        let endpoint_config: OutputEndpointConfig = serde_json::from_value(config).unwrap();
+        let endpoint_id = controller
+            .inner
+            .connect_output(SCRIPTED, &endpoint_config, None)
+            .unwrap();
+        controller.disconnect_output(&endpoint_id);
+    }
+    controller.stop().unwrap();
+}
+
 /// What an engine reports through an output endpoint's callbacks counts as transmitted, and
 /// the callbacks read the endpoint's totals back; an endpoint that the controller does not
 /// hold has none.
