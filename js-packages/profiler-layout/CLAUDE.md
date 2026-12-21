@@ -80,7 +80,7 @@ Processes already-unzipped profile files into structured data. Works with files 
 - The layout worker is imported as `virtual-flow/layout-worker?worker&inline`, because profiler-app builds to one HTML file.
 - web-console has its own copy of the lineage types in `web-console/src/lib/functions/lineage/lineageTypes.ts`, with a compile-time drift check against `functions/lineage/types.ts`.
 - The diagram shows one node for each connector group, not for each connector. `parseLineage` groups the connectors by direction and `origin` (a field that the compiler builds from the sanitized endpoint, see `ConnectorLineage.origin` in the SQL compiler). A connector with no origin, or from an older compiler, is a group of one. Node ids are `g<group>`.
-- `row_only_reads` are reads that no column or row edge shows, such as `COUNT(*)`. They are drawn as dashed edges, and a toolbar toggle (`lineage/includesRowOnly` in localStorage, on by default) hides them. The sidebar tags them "row count only", and explains an empty list.
+- `row_only_reads` are reads that no column or row edge shows, such as `COUNT(*)`. They are always shown, as dashed edges, and the sidebar tags them "row count only".
 
 ## Development Workflow
 
