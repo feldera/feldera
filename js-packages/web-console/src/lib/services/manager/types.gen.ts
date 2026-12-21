@@ -5649,8 +5649,9 @@ export type PreprocessorConfig = {
  * resolves the connector's secret references, so the pipeline never holds the connector's
  * secrets.  Every field is optional, so `{}` is a valid value.
  *
- * Not every pipeline supports this setting.  A pipeline that does not support it refuses the
- * connector with an error.
+ * Open-source Feldera pipelines do not support this setting: they refuse the connector with
+ * an error.  Versions of Feldera that predate this setting ignore it: they run the connector
+ * in the pipeline, which then resolves the connector's secret references.
  */
 export type ProcessConfig = {
   /**
