@@ -11,10 +11,13 @@ Production SvelteKit 2.x dashboard for pipeline management, SQL editing, real-ti
 Standalone single-page app for offline profile visualization. Builds to a single self-contained HTML file. See `profiler-app/CLAUDE.md`.
 
 ### profiler-layout
-Reusable Svelte 5 component library for profiler UI (`ProfilerLayout`, `ProfilerDiagram`, `ProfilerTooltip`, `ProfileTimestampSelector`) and support bundle processing utilities (`getSuitableProfiles()`, `processProfileFiles()`). See `profiler-layout/CLAUDE.md`.
+Reusable Svelte 5 component library for profiler UI (`ProfilerLayout`, `ProfilerDiagram`, `ProfilerTooltip`, `ProfileTimestampSelector`), the Data Lineage view (`LineageDiagram`), and support bundle processing utilities (`getSuitableProfiles()`, `processProfileFiles()`). See `profiler-layout/CLAUDE.md`.
 
 ### profiler-lib
 Core visualization engine using Cytoscape.js and ELK layout. Callback-based API for UI integration with incremental circuit graph rendering and performance metric display. See `profiler-lib/CLAUDE.md`.
+
+### virtual-flow
+Generic Svelte 5 package that renders a large precomputed graph in Svelte Flow. A worker computes the layered layout, only the nodes in the viewport are rendered, and all edges are drawn with WebGL. No domain code. See `virtual-flow/CLAUDE.md`.
 
 ### feldera-theme
 Pure CSS theme package (Skeleton UI customization with Feldera branding — purple gradients, DM Sans fonts).
@@ -28,13 +31,13 @@ Shared TypeScript types for the support bundle triage plugin system. Defines `Tr
 ## Dependency Graph
 
 ```
-web-console -> profiler-layout, feldera-theme, triage-types, monaco-editor-vite-plugin
-profiler-app -> profiler-layout, feldera-theme
-profiler-layout -> profiler-lib
+web-console -> profiler-layout, virtual-flow, common-ui, feldera-theme, triage-types, monaco-editor-vite-plugin
+profiler-app -> profiler-layout, common-ui, feldera-theme
+profiler-layout -> profiler-lib, virtual-flow, common-ui
 profiler-lib -> common-lib
 ```
 
-Build order matters: common-lib → profiler-lib → profiler-layout → web-console/profiler-app.
+Build order matters: common-lib → profiler-lib, common-ui, virtual-flow → profiler-layout → web-console/profiler-app. The `deps` script of each app builds its workspace dependencies. `virtual-flow` must be built before web-console tests, because its layout worker is imported from `dist/`.
 
 ## Development Commands
 

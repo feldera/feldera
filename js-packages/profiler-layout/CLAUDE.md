@@ -63,6 +63,24 @@ Processes already-unzipped profile files into structured data. Works with files 
 3. When user switches timestamps, call processProfileFiles with the selected files
 4. No re-unzipping occurs - efficient timestamp navigation
 
+### Data Lineage view
+
+`LineageDiagram` (`src/lib/components/lineage/`) shows the column lineage of a pipeline: tables, views, local views and connectors. It is the "Data Lineage" tab next to the "Dataflow" tab (`components/tabs/LineageTab.svelte`, `DataflowTab.svelte`). web-console uses the same component in the pipeline editor, with data from `GET /v0/pipelines/{name}/dataflow_graph?lineage_only=true`.
+
+| Path | Role |
+|---|---|
+| `functions/lineage/graph.ts` | `parseLineage`: compiler JSON to a flat, indexed `LineageGraph`. Throws `LineageFormatError`. |
+| `functions/lineage/reach.ts` | `computeHighlight`: upstream and downstream marks of a relation, column or connector selection. |
+| `functions/lineage/connectors.ts` | Connector helpers. `computeConnections` gives the sidebar lists: relations with their connectors. |
+| `functions/lineage/simpleLayout.ts`, `fullLayout.ts` | Layout input for the two modes. Simple mode hides local views. |
+| `components/lineage/lineageDiagramState.svelte.ts` | Selection, mode and layout state. Computes the layout with the `virtual-flow` worker. |
+| `components/lineage/LineageSidebar.svelte` | Right sidebar in a common-ui `Drawer`: inline and resizable from 1280px, else a modal overlay. |
+| `components/lineage/connectorIcons.ts` | Transport name to vendor logo (`assets/icons/`) or `fd` icon. Unknown transports get `fd-plug-2`. |
+
+- The layout worker is imported as `virtual-flow/layout-worker?worker&inline`, because profiler-app builds to one HTML file.
+- web-console has its own copy of the lineage types in `web-console/src/lib/functions/lineage/lineageTypes.ts`, with a compile-time drift check against `functions/lineage/types.ts`.
+- The lineage has no edge for an aggregate that uses no column, such as `COUNT(*)`. The sidebar explains an empty list.
+
 ## Development Workflow
 
 ### Package Manager
@@ -78,9 +96,15 @@ This project uses **Bun** as the package manager.
 The prebuild script automatically rebuilds profiler-lib before building this package, ensuring the latest profiler-lib changes are included.
 
 ### Testing Strategy
-Components are tested through integration in consuming applications:
-- **profiler-app**: Standalone testing with manual bundle uploads
-- **web-console**: Integration testing with live pipeline data
+Vitest projects in `vitest.config.ts`:
+- `*.spec.ts`: unit tests in node.
+- `*.svelte.spec.ts`: component tests in headless Chromium. Lineage component tests set a 1440x900 viewport, because below 1280px the sidebar Drawer is a modal overlay that covers the diagram.
+- `*.test.ts`: browser tests of the profiler diagram.
+
+Run `bun run test-unit`, or `bunx vitest run <paths>` after `bun run deps`.
+
+### Formatting
+This package uses biome, not prettier. Run `bunx biome check --write <files>` on the files you change. Do not run it on other packages: `virtual-flow` has no formatter.
 
 ## Dependencies
 
@@ -131,6 +155,8 @@ Support bundles must contain three required files per profile timestamp:
 - `{timestamp}_circuit_profile.json` - DBSP circuit performance metrics
 - `{timestamp}_dataflow_graph.json` - Circuit structure and operator graph
 - `{timestamp}_pipeline_config.json` - SQL source code and configuration
+
+The lineage is optional. `processProfileFiles` reads `lineage.json`, else the `lineage` field of the dataflow graph. With no lineage, the Data Lineage tab is disabled.
 
 ### Timestamp Extraction
 Profile timestamps are extracted from filename prefixes using regex pattern `/^(.*?)_/`. Files without matching prefixes or incomplete file sets are filtered out.

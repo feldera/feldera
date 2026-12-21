@@ -24,7 +24,7 @@ bun run test-unit
 
 # OpenAPI generation (important for API updates)
 bun run build-openapi     # Generate new openapi.json from Rust backend
-bun run generate-openapi  # Generate TypeScript client from openapi.json
+bun run generate-openapi  # Generate TypeScript client from openapi.json; also runs `format` on the whole package
 
 # Icon CSS (Lucide `fd-*` classes) and generic icon webfont generation
 bun run build-icons
@@ -84,11 +84,12 @@ Web Console is a dasboard UI app deployed as a static website that is served by 
 - Real-time status tracking and updates
 - Streaming data interfaces for logs and output
 - Complex state consolidation (program status vs deployment status)
+- The Data Lineage tab (`components/pipelines/editor/TabDataLineage.svelte`) shows `LineageDiagram` from profiler-layout. It reads the lineage with `getPipelineLineage`, from `GET /v0/pipelines/{name}/dataflow_graph?lineage_only=true`, so it works as soon as the program compiles. See `profiler-layout/CLAUDE.md`.
 
 #### Code Generation
 
 - OpenAPI TypeScript client is auto-generated - do not manually edit files in `src/lib/services/manager/`
-- Icons: `<span class="fd fd-<name>">` shows the Lucide icon `<name>` (from `lucide-static`), sized by `font-size` and coloured by `color`. `scripts/build-lucide-icons.ts` writes `src/assets/icons/fd.css` for every `fd-<name>` it finds in the sources; run `bun run build-icons` after you use a new one. Set the stroke width in `STROKE_WIDTH` there. Icons that Lucide does not have go in `src/assets/icons/custom/`. The `gc-*` classes are still a webfont built from `src/assets/icons/generic/`
+- Icons: `<span class="fd fd-<name>">` shows the Lucide icon `<name>` (from `lucide-static`), sized by `font-size` and coloured by `color`. `scripts/build-lucide-icons.ts` writes `feldera-theme/fd.css` for every `fd-<name>` it finds in web-console, profiler-app, profiler-layout and common-ui. After you use a new icon, run `bun scripts/build-lucide-icons.ts`: `bun run build-icons` also runs `format` on the whole package. Set the stroke width in `STROKE_WIDTH` there. Icons that Lucide does not have go in `src/assets/icons/custom/`. The `gc-*` classes are still a webfont built from `src/assets/icons/generic/`
 - API schema updates require running `bun run build-openapi && bun run generate-openapi`
 
 ### Development Workflow
