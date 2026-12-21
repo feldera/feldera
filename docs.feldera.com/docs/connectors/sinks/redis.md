@@ -191,17 +191,16 @@ connector also retries the first connection when the pipeline starts.
 
 Each wait also has up to 25% random jitter, but no wait is longer than 32s.
 
-A retry is safe: a batch only sets and deletes keys, so to write it again
-gives the same result. This is also true when Redis applied the first attempt
-but the reply did not arrive.
+Retrying is safe because a batch only sets and deletes keys: writing the same
+batch twice leaves Redis in the same state as writing it once. This holds even
+when Redis applied the first attempt but its reply was lost.
 
-While the connector waits or retries, the pipeline's output for it waits in a
-queue. When the queue is full, the pipeline pauses until the connector
-continues. A pipeline stop ends every wait at once.
+While the connector waits or retries, its output accumulates in a queue. If
+the queue fills up, the pipeline pauses until the connector catches up.
+Stopping the pipeline ends any wait immediately.
 
 While retries fail, the connector shows as unhealthy in the pipeline
-statistics, with the last error. It shows as healthy again when Redis answers
-again.
+statistics, with the last error. It shows as healthy again once Redis responds.
 
 When the retries are used up, or the error is one that a retry cannot fix,
 such as a wrong password or a TLS certificate that is not trusted, the
