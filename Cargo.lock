@@ -4450,6 +4450,7 @@ dependencies = [
  "feldera-size-of",
  "feldera-sqllib",
  "feldera-storage",
+ "feldera-test-http-server",
  "feldera-types",
  "feldera_rust_decimal",
  "flate2",
@@ -5935,6 +5936,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "feldera-test-http-server"
+version = "0.399.0"
+dependencies = [
+ "actix-web",
+ "awc",
+]
+
+[[package]]
 name = "feldera-types"
 version = "0.399.0"
 dependencies = [
@@ -5942,7 +5951,6 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "arrow-schema",
- "awc",
  "bytemuck",
  "chrono",
  "clap",
@@ -9325,6 +9333,7 @@ dependencies = [
  "feldera-ir",
  "feldera-mtls",
  "feldera-observability",
+ "feldera-test-http-server",
  "feldera-types",
  "flate2",
  "fs_extra",

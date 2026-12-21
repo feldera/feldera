@@ -156,7 +156,12 @@ mod tests {
     use actix_web::{App, HttpResponse, web};
 
     use super::{start, start_with};
-    use std::time::Duration;
+    use std::{
+        io::Read,
+        net::TcpStream,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[actix_web::test]
     async fn serves_the_app() {
@@ -179,5 +184,44 @@ mod tests {
         let addr = server.addr();
         assert!(addr.ip().is_loopback());
         assert_ne!(addr.port(), 0);
+    }
+
+    #[test]
+    fn dropping_the_server_closes_its_port() {
+        let server = start(|| App::new().route("/", web::get().to(HttpResponse::Ok)));
+        let addr = server.addr();
+        assert!(TcpStream::connect(addr).is_ok());
+        drop(server);
+
+        // The server thread shuts down in the background.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while TcpStream::connect(addr).is_ok() {
+            assert!(Instant::now() < deadline, "port still open");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[actix_web::test]
+    async fn stop_closes_the_port() {
+        let server = start(|| App::new().route("/", web::get().to(HttpResponse::Ok)));
+        let addr = server.addr();
+        server.stop().await;
+        assert!(TcpStream::connect(addr).is_err());
+    }
+
+    #[test]
+    fn start_with_applies_the_client_request_timeout() {
+        let server = start_with(Duration::from_millis(200), || {
+            App::new().route("/", web::get().to(HttpResponse::Ok))
+        });
+
+        // Send nothing, so the server must answer 408 after the timeout.
+        let mut stream = TcpStream::connect(server.addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        assert!(response.starts_with("HTTP/1.1 408"), "{response:?}");
     }
 }

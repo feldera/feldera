@@ -61,6 +61,13 @@ repos:
         language: system
         files: Cargo\.(toml|lock)$
         pass_filenames: false
+      - id: validate-minimum-deps
+        name: Validate minimum dependency versions
+        description: Known-vulnerable crate versions must stay out of the dependency tree.
+        entry: scripts/validate-minimum-deps.sh
+        language: system
+        files: Cargo\.(toml|lock)$
+        pass_filenames: false
       - id: fix-rust-mod-naming
         name: Rust module naming
         entry: scripts/fix-rust-module-naming

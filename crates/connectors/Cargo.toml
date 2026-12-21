@@ -68,7 +68,7 @@ testing = [
     "dep:parquet-variant-compute",
     "dep:parquet-variant-json",
     "dep:mockall",
-    "feldera-types/test-http-server",
+    "dep:feldera-test-http-server",
     "dep:flate2",
     "dep:postgres-types",
     "reqwest/blocking",
@@ -184,6 +184,7 @@ wiremock = { workspace = true, optional = true }
 # Certificates for the TLS cases of the Redis suite.
 rcgen = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
+feldera-test-http-server = { workspace = true, optional = true }
 postgres-types = { version = "0.2.9", features = ["derive"], optional = true }
 reqwest = { workspace = true }
 google-cloud-googleapis = { workspace = true, optional = true }
@@ -316,7 +317,7 @@ feldera-adapterlib = { workspace = true, features = ["testing"] }
 feldera-iceberg = { workspace = true, features = ["testing"] }
 # Test key generation only; runtime signing goes through aws-lc-rs.
 nkeys = { workspace = true }
-feldera-types = { workspace = true, features = ["test-http-server"] }
+feldera-test-http-server = { workspace = true }
 flate2 = { workspace = true }
 rcgen = { workspace = true }
 serde_json = { workspace = true }

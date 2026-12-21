@@ -34,7 +34,8 @@ members = [
   "crates/storage-test-compat",
   "crates/buffer-cache",
   "crates/modular-bloom",
-  "crates/samply"
+  "crates/samply",
+  "crates/test-http-server"
 ]
 exclude = [
   "sql-to-dbsp-compiler/temp",
@@ -190,6 +191,7 @@ feldera-cloud1-client = "0.3.0"
 feldera-datagen = { path = "crates/datagen" }
 feldera-fxp = { version = "0.399.0", path = "crates/fxp" }
 feldera-iceberg = { path = "crates/iceberg" }
+feldera-test-http-server = { path = "crates/test-http-server" }
 feldera-observability = { version = "0.399.0", path = "crates/feldera-observability" }
 feldera-mtls = { version = "0.399.0", path = "crates/feldera-mtls" }
 feldera-macros = { version = "0.399.0", path = "crates/feldera-macros" }

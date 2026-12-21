@@ -162,7 +162,8 @@ base64 = { workspace = true }
 actix-http = { workspace = true }
 serial_test = { workspace = true }
 wiremock = { workspace = true }
-feldera-types = { workspace = true, features = ["testing", "test-http-server"] }
+feldera-types = { workspace = true, features = ["testing"] }
+feldera-test-http-server = { workspace = true }
 itertools = { workspace = true }
 tokio = { workspace = true, features = ["sync", "test-util"] }
 libc = { workspace = true }  # For: asserting errno-to-ErrorKind mapping

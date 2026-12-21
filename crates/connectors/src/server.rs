@@ -2704,7 +2704,7 @@ pub mod test_http_helpers {
         middleware::Logger,
         web::{self, Data as WebData},
     };
-    use feldera_types::test_http_server::{self, PayloadError, TestServer};
+    use feldera_test_http_server::{PayloadError, TestServer};
     use std::{
         io::Write,
         path::Path,
@@ -2778,7 +2778,7 @@ pub mod test_http_helpers {
             > + 'static,
         B: actix_web::body::MessageBody + 'static,
     {
-        test_http_server::start_with(CLIENT_REQUEST_TIMEOUT, factory)
+        feldera_test_http_server::start_with(CLIENT_REQUEST_TIMEOUT, factory)
     }
 
     /// Writes `config` to a temporary file, as a launcher writes `config.json`.
@@ -7235,7 +7235,7 @@ pub mod test_http {
     use async_stream::stream;
     use awc::ClientRequest;
     use feldera_adapterlib::test::{Capability, Updates, ZSet, async_wait, default_timeout_ms};
-    use feldera_types::test_http_server::{PayloadError, TestServer};
+    use feldera_test_http_server::{PayloadError, TestServer};
     use feldera_types::{
         adapter_stats::TransactionStatus,
         checkpoint::{CheckpointResponse, CheckpointStatus},
