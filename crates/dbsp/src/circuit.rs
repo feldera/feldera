@@ -15,6 +15,7 @@
 //! output.
 
 mod dbsp_handle;
+mod fd_growth;
 
 pub(crate) mod runtime;
 
