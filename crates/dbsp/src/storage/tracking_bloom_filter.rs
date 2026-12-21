@@ -74,6 +74,7 @@ impl BloomFilterModuleHandle {
                             kind: std::io::ErrorKind::Other,
                             operation: "read",
                             path: None,
+                            os_error: None,
                         },
                     ));
                 }

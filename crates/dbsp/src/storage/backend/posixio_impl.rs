@@ -55,7 +55,7 @@ fn sync_file(file: &File, path: &Path) -> Result<(), StorageError> {
     SYNC_LATENCY_MICROSECONDS.record_callback(|| {
         let _blocked = BlockingFor::new(ParkReason::StorageSync);
         file.sync_all()
-            .map_err(|e| StorageError::stdio(e.kind(), "fsync", path.display()))?;
+            .map_err(|e| StorageError::io(&e, "fsync", path.display()))?;
         FILES_SYNCED.fetch_add(1, Ordering::Relaxed);
         Ok(())
     })
@@ -252,8 +252,8 @@ mod syncfs {
         use std::os::fd::AsRawFd;
 
         nix::unistd::syncfs(dir.as_raw_fd()).map_err(|errno| {
-            StorageError::stdio(
-                StdIoError::from_raw_os_error(errno as i32).kind(),
+            StorageError::io(
+                &StdIoError::from_raw_os_error(errno as i32),
                 "syncfs",
                 path.display(),
             )
@@ -461,12 +461,11 @@ fn commit_in_parallel(files: &[Arc<dyn FileCommitter>]) -> Result<(), StorageErr
 fn fsync_dir(path: &Path) -> Result<(), StorageError> {
     let dir = {
         let _blocked = BlockingFor::new(ParkReason::StorageMetadata);
-        File::open(path)
-            .map_err(|e| StorageError::stdio(e.kind(), "open dir for fsync", path.display()))?
+        File::open(path).map_err(|e| StorageError::io(&e, "open dir for fsync", path.display()))?
     };
     let _blocked = BlockingFor::new(ParkReason::StorageSync);
     dir.sync_all()
-        .map_err(|e| StorageError::stdio(e.kind(), "fsync dir", path.display()))
+        .map_err(|e| StorageError::io(&e, "fsync dir", path.display()))
 }
 
 /// A storage file that the backend has open, counted in [FILES_OPEN].
@@ -549,10 +548,10 @@ impl PosixReader {
             .cache_flags(&cache)
             .open(&file_name)
             .map(OpenFile::new)
-            .map_err(|e| StorageError::stdio(e.kind(), "open", file_name.display()))?;
+            .map_err(|e| StorageError::io(&e, "open", file_name.display()))?;
         let size = file
             .metadata()
-            .map_err(|e| StorageError::stdio(e.kind(), "fstat", file_name.display()))?
+            .map_err(|e| StorageError::io(&e, "fstat", file_name.display()))?
             .size();
 
         Ok(Arc::new(Self::new(
@@ -595,11 +594,7 @@ impl FileReader for PosixReader {
             sleep(self.ioop_delay);
             match buffer.read_exact_at(&self.file, location.offset, location.size) {
                 Ok(()) => Ok(Arc::new(buffer)),
-                Err(e) => Err(StorageError::stdio(
-                    e.kind(),
-                    "read",
-                    self.drop.path.display(),
-                )),
+                Err(e) => Err(StorageError::io(&e, "read", self.drop.path.display())),
             }
         })
     }
@@ -627,6 +622,7 @@ impl FileReader for PosixReader {
                                 kind: e.kind(),
                                 operation: "async read",
                                 path: None,
+                                os_error: e.raw_os_error().and_then(std::num::NonZeroI32::new),
                             }),
                         }
                     })
@@ -745,7 +741,7 @@ impl FileWriter for PosixWriter {
                 Ordering::Relaxed,
             );
             fs::rename(&self.drop.path, &finalized_path)
-                .map_err(|e| StorageError::stdio(e.kind(), "rename", self.drop.path.display()))?;
+                .map_err(|e| StorageError::io(&e, "rename", self.drop.path.display()))?;
         }
 
         Ok(Arc::new(PosixReader::new(
@@ -812,9 +808,10 @@ impl PosixWriter {
             let _blocked = BlockingFor::new(ParkReason::StorageWrite);
             sleep(self.ioop_delay);
             while !cursor.is_empty() {
-                let n = self.file.write_vectored(cursor).map_err(|e| {
-                    StorageError::stdio(e.kind(), "write", self.drop.path.display())
-                })?;
+                let n = self
+                    .file
+                    .write_vectored(cursor)
+                    .map_err(|e| StorageError::io(&e, "write", self.drop.path.display()))?;
                 WRITE_BLOCKS_BYTES.record(n);
                 self.drop.size += n as u64;
                 self.drop.usage.fetch_add(n as i64, Ordering::Relaxed);
@@ -957,15 +954,14 @@ impl StorageBackend for PosixBackend {
         let file = match try_create_named(self, &path) {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if let Some(parent) = path.parent() {
-                    create_dir_all(parent).map_err(|e| {
-                        StorageError::stdio(e.kind(), "recursive mkdir", path.display())
-                    })?;
+                    create_dir_all(parent)
+                        .map_err(|e| StorageError::io(&e, "recursive mkdir", path.display()))?;
                 }
                 try_create_named(self, &path)
             }
             other => other,
         }
-        .map_err(|e| StorageError::stdio(e.kind(), "create", path.display()))?;
+        .map_err(|e| StorageError::io(&e, "create", path.display()))?;
         FILES_CREATED.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(PosixWriter::new(
             OpenFile::new(file),
@@ -995,16 +991,14 @@ impl StorageBackend for PosixBackend {
     ) -> Result<(), StorageError> {
         fn get_file_type(entry: &DirEntry) -> Result<StorageFileType, StorageError> {
             let _blocked = BlockingFor::new(ParkReason::StorageMetadata);
-            let file_type = entry.file_type().map_err(|e| {
-                StorageError::stdio(e.kind(), "readdir type", entry.path().display())
-            })?;
+            let file_type = entry
+                .file_type()
+                .map_err(|e| StorageError::io(&e, "readdir type", entry.path().display()))?;
             let file_type = if file_type.is_file() {
                 StorageFileType::File {
                     size: entry
                         .metadata()
-                        .map_err(|e| {
-                            StorageError::stdio(e.kind(), "readdir fstat", entry.path().display())
-                        })?
+                        .map_err(|e| StorageError::io(&e, "readdir fstat", entry.path().display()))?
                         .size(),
                 }
             } else if file_type.is_dir() {
@@ -1019,9 +1013,8 @@ impl StorageBackend for PosixBackend {
         let path = self.fs_path(parent);
         let entries = {
             let _blocked = BlockingFor::new(ParkReason::StorageMetadata);
-            path.read_dir().map_err(|e| {
-                StorageError::stdio(e.kind(), "readdir", self.fs_path(parent).display())
-            })?
+            path.read_dir()
+                .map_err(|e| StorageError::io(&e, "readdir", self.fs_path(parent).display()))?
         };
         let mut warnings = 0usize..20;
         for entry in entries {
@@ -1054,11 +1047,7 @@ impl StorageBackend for PosixBackend {
                     }
                 }
                 Err(error) => {
-                    result = Err(StorageError::stdio(
-                        error.kind(),
-                        "readdir entry",
-                        path.display(),
-                    ));
+                    result = Err(StorageError::io(&error, "readdir entry", path.display()));
                 }
             }
         }
@@ -1068,10 +1057,9 @@ impl StorageBackend for PosixBackend {
     fn delete(&self, name: &StoragePath) -> Result<(), StorageError> {
         let path = self.fs_path(name);
         let _blocked = BlockingFor::new(ParkReason::StorageMetadata);
-        let metadata = fs::metadata(&path)
-            .map_err(|e| StorageError::stdio(e.kind(), "stat", path.display()))?;
-        fs::remove_file(&path)
-            .map_err(|e| StorageError::stdio(e.kind(), "unlink", path.display()))?;
+        let metadata =
+            fs::metadata(&path).map_err(|e| StorageError::io(&e, "stat", path.display()))?;
+        fs::remove_file(&path).map_err(|e| StorageError::io(&e, "unlink", path.display()))?;
         if metadata.file_type().is_file() {
             self.usage
                 .fetch_sub(metadata.size() as i64, Ordering::Relaxed);
@@ -1085,11 +1073,7 @@ impl StorageBackend for PosixBackend {
             Err(error) if error.kind() == ErrorKind::NotFound => (),
             Err(error) if error.kind() == ErrorKind::NotADirectory => self.delete(name)?,
             Err(error) => {
-                return Err(StorageError::stdio(
-                    error.kind(),
-                    "recursive delete",
-                    path.display(),
-                ));
+                return Err(StorageError::io(&error, "recursive delete", path.display()));
             }
             Ok(()) => (),
         }
@@ -1557,6 +1541,23 @@ mod tests {
             .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
             .filter(|target| target.starts_with(dir))
             .count()
+    }
+
+    /// A storage error from the OS keeps its error number, so that a panic can
+    /// tell `EMFILE` from `ENFILE` (issue #8173).
+    #[test]
+    fn os_error_is_kept() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let backend = PosixBackend::new(
+            tmpdir.path(),
+            StorageCacheConfig::default(),
+            &FileBackendConfig::default(),
+        );
+        let error = backend
+            .open(&StoragePath::from("does-not-exist"))
+            .err()
+            .unwrap();
+        assert_eq!(error.os_error(), Some(libc::ENOENT), "{error}");
     }
 
     /// With per-file sync, a checkpoint's set of files makes them durable in
