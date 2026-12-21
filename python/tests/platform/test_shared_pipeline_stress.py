@@ -4,7 +4,7 @@ from tests.shared_test_pipeline import SharedTestPipeline
 
 
 class TestPipeline(SharedTestPipeline):
-    def test_create_pipeline(self):
+    def test_create_stress_pipeline(self):
         """
         CREATE TABLE tbl(id INT) WITH ('materialized' = 'true');
         CREATE MATERIALIZED VIEW v0 AS SELECT * FROM tbl;

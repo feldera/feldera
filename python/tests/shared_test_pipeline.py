@@ -29,9 +29,9 @@ def sql(text_or_iterable):
 class SharedTestPipeline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        """Collect the DDL of all tests in the class into `cls.ddl`."""
         cls._ddls = []
         cls.client = TEST_CLIENT
-        cls.pipeline_name = unique_pipeline_name(cls.__name__)
         for attr in dir(cls):
             if not attr.startswith("test_"):
                 continue
@@ -49,18 +49,7 @@ class SharedTestPipeline(unittest.TestCase):
             if ddl and ddl.strip() not in cls._ddls:
                 cls._ddls.append(ddl.strip())
 
-        if not hasattr(cls, "_pipeline"):
-            cls.ddl = "\n".join(cls._ddls)
-            cls._pipeline = PipelineBuilder(
-                cls.client,
-                cls.pipeline_name,
-                cls.ddl,
-                runtime_config=RuntimeConfig(
-                    workers=FELDERA_TEST_NUM_WORKERS,
-                    hosts=FELDERA_TEST_NUM_HOSTS,
-                    logging="debug",
-                ),
-            ).create_or_replace()
+        cls.ddl = "\n".join(cls._ddls)
 
     def setUp(self):
         self._owned_pipelines = []

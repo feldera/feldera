@@ -351,19 +351,6 @@ class TestPipeline(SharedTestPipeline):
         assert df.shape[0] == 100
         self.pipeline.stop(force=True)
 
-    def test_pipeline_get(self):
-        df_students = pd.read_csv("tests/assets/students.csv")
-        df_grades = pd.read_csv("tests/assets/grades.csv")
-        self.pipeline.start_paused()
-        out = self.pipeline.listen("average_scores")
-        self.pipeline.resume()
-        self.pipeline.input_pandas("students", df_students)
-        self.pipeline.input_pandas("grades", df_grades)
-        wait_for_records(out, 100)
-        df = out.to_pandas()
-        assert df.shape[0] == 100
-        self.pipeline.stop(force=True)
-
     def test_local_listen_after_start(self):
         df_students = pd.read_csv("tests/assets/students.csv")
         df_grades = pd.read_csv("tests/assets/grades.csv")

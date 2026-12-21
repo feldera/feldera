@@ -73,13 +73,15 @@ To reduce redundant compilation cycles during testing:
 
 * **Inherit from `SharedTestPipeline`** instead of `unittest.TestCase`.
 * **Define DDLs** (e.g., `CREATE TABLE`, `CREATE VIEW`) using the **@SQL** annotation for each test method.
-  * All DDLs from all test functions in the class are combined and compiled into a single pipeline.
+  * All DDLs from all test functions in the class are combined into a single program, which compiles once.
+  * Each test runs the program in its own pipeline, named after the test.
+    Give each test a name that no other test in `tests/` uses, or two tests can use the same pipeline at the same time.
   * If a table or view is already defined in one test, it can be used directly in others without redefinition.
   * Ensure that all table and view names are unique within the class.
 * Use `@enterprise_only` on tests that require Enterprise features. Their DDLs will be skipped on OSS builds.
 * Use `self.set_runtime_config(...)` to override the default pipeline config.
   * Reset it at the end using `self.reset_runtime_config()`.
-* Access the shared pipeline via `self.pipeline`.
+* Access the pipeline of the test via `self.pipeline`.
 
 If a test ever need to create a pipeline manually, e.g., by using `PipelineBuilder`
 directly, make sure to generate a unique pipeline name to avoid any conflicts in CI.

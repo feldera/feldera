@@ -1,4 +1,5 @@
-"""Every pipeline name a test builds must fit the platform's limit.
+"""Every pipeline name a test builds must fit the platform's limit, and no
+other test can use the same name.
 
 A name that overflows fails at pipeline creation, in whichever CI suite stamps
 the longest tag, long after the test that chose the name was written. Catch it
@@ -7,6 +8,7 @@ suite prepends.
 """
 
 import ast
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -57,29 +59,45 @@ def _suffixes(function: ast.FunctionDef) -> list[str]:
     return suffixes
 
 
+def _shared_pipeline_tests(tree: ast.Module) -> list[ast.FunctionDef]:
+    """The test methods of the `SharedTestPipeline` subclasses in `tree`."""
+    return [
+        node
+        for cls in ast.walk(tree)
+        if isinstance(cls, ast.ClassDef)
+        and any(
+            isinstance(base, ast.Name) and base.id == "SharedTestPipeline"
+            for base in cls.bases
+        )
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    ]
+
+
 def _pipeline_names() -> list[tuple[str, str]]:
-    """Every (source file, pipeline name) pair a test names statically.
+    """Every (source file, pipeline name) pair a test names statically, each
+    name once per test.
 
     The name a test runs under is `unique_pipeline_name(<test name>)`, so it is
     the test's own name behind the tag, plus a variant where the test creates
-    more than one pipeline. A `SharedTestPipeline` test names its extra
-    pipelines `<test name>_<suffix>`.
+    more than one pipeline. A `SharedTestPipeline` test runs under its own name
+    too, and names its extra pipelines `<test name>_<suffix>`.
     """
     names = []
     for path in sorted(TESTS_DIR.rglob("*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
+        shared_tests = _shared_pipeline_tests(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.FunctionDef):
                 continue
             if not node.name.startswith("test_"):
                 continue
-            for suffix in _suffixes(node):
-                names.append((str(path), f"{node.name}_{suffix}"))
-            if "pipeline_name" not in (arg.arg for arg in node.args.args):
-                continue
-            names.append((str(path), node.name))
-            for variant in _variants(node):
-                names.append((str(path), f"{node.name}_{variant}"))
+            test_names = {f"{node.name}_{suffix}" for suffix in _suffixes(node)}
+            takes_name = "pipeline_name" in (arg.arg for arg in node.args.args)
+            if takes_name or node in shared_tests:
+                test_names.add(node.name)
+                test_names.update(f"{node.name}_{v}" for v in _variants(node))
+            names.extend((str(path), name) for name in sorted(test_names))
     return names
 
 
@@ -93,6 +111,23 @@ def test_test_pipeline_names_fit_the_limit():
     assert not too_long, (
         f"these test names leave no room for the {LONGEST_TAG_LEN}-char CI tag within "
         f"the {PIPELINE_NAME_MAX_LEN}-char pipeline name limit:\n" + "\n".join(too_long)
+    )
+
+
+def test_test_pipeline_names_are_unique():
+    """xdist can run two tests that use the same pipeline name at the same
+    time, and then each test creates, stops or deletes the pipeline of the other."""
+    paths_by_name = defaultdict(list)
+    for path, name in _pipeline_names():
+        paths_by_name[name].append(path)
+    duplicates = [
+        f"'{name}': {', '.join(paths)}"
+        for name, paths in paths_by_name.items()
+        if len(paths) > 1
+    ]
+    assert not duplicates, (
+        "more than one test uses each of these pipeline names; rename the tests:\n"
+        + "\n".join(duplicates)
     )
 
 
