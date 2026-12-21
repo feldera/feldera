@@ -72,7 +72,9 @@ Processes already-unzipped profile files into structured data. Works with files 
 | `functions/lineage/graph.ts` | `parseLineage`: compiler JSON to a flat, indexed `LineageGraph`. Throws `LineageFormatError`. |
 | `functions/lineage/reach.ts` | `computeHighlight`: upstream and downstream marks of a relation, column or connector group selection. A group selection starts from all relations of the group. A column selection walks the cell graph (columns and one row node per relation), so it follows the value sources and row conditions of the column. |
 | `functions/lineage/connectors.ts` | Connector and group helpers: `groupMark`, `originLabel`, `groupIconTransport`. `computeConnections` gives the sidebar lists: relations with their connectors. |
-| `functions/lineage/simpleLayout.ts`, `fullLayout.ts` | Layout input for the two modes. Simple mode hides local views. |
+| `functions/lineage/simpleLayout.ts`, `fullLayout.ts` | Layout input for Simple and Full mode. Simple mode hides local views. Step mode uses the Full layout input with only its shown nodes. |
+| `functions/lineage/step.ts` | Step mode starts with no nodes and a centered search (`LineageStepStart.svelte`). `revealStepNodes` adds the node of each selection and the nodes attached to it. |
+| `functions/lineage/search.ts` | `searchLineage`: relations, connector groups by origin, connectors by name, then columns. `LineageSearch.svelte` is the search field of the controls and of Step mode. |
 | `components/lineage/lineageDiagramState.svelte.ts` | Selection, mode and layout state. Computes the layout with the `virtual-flow` worker. |
 | `components/lineage/LineageSidebar.svelte` | Right sidebar in a common-ui `Drawer`: inline and resizable from 1280px, else a modal overlay. |
 | `components/lineage/connectorIcons.ts` | Transport name to vendor logo (`assets/icons/`) or `fd` icon. Unknown transports get `fd-plug-2`. |
