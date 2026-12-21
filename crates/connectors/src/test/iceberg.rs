@@ -1558,6 +1558,11 @@ pub fn rest_follow_retry_does_not_repeat_rows(engine: &dyn PipelineTestEngine) {
         let expected = follow_expected_zset(appended);
         let _ = wait(|| follow_output_zset(out_path) == expected, TIMEOUT_MS);
         assert_eq!(follow_output_zset(out_path), expected);
+        // The connector counts the rows after it queues them, so the metric can lag the output.
+        let _ = wait(
+            || ingested_records(pipeline) >= appended.len() as u64,
+            10_000,
+        );
         assert_eq!(ingested_records(pipeline), appended.len() as u64);
     });
 }
