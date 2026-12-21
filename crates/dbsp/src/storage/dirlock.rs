@@ -125,11 +125,7 @@ impl LockedDirectory {
                 }
                 Err(error) if error.kind() == ErrorKind::NotFound => (),
                 Err(error) => {
-                    return Err(StorageError::stdio(
-                        error.kind(),
-                        "stat",
-                        pid_file.display(),
-                    ));
+                    return Err(StorageError::io(&error, "stat", pid_file.display()));
                 }
             }
 
@@ -139,10 +135,10 @@ impl LockedDirectory {
                 .create(true)
                 .truncate(false)
                 .open(&pid_file)
-                .map_err(|e| StorageError::stdio(e.kind(), "create", pid_file.display()))?;
+                .map_err(|e| StorageError::io(&e, "create", pid_file.display()))?;
             let metadata = file
                 .metadata()
-                .map_err(|e| StorageError::stdio(e.kind(), "fstat", pid_file.display()))?;
+                .map_err(|e| StorageError::io(&e, "fstat", pid_file.display()))?;
             let dev_ino = (metadata.dev(), metadata.ino());
 
             match write_lock(&file) {
@@ -172,8 +168,8 @@ impl LockedDirectory {
                     sleep(Duration::from_millis(100));
                 }
                 Err(error) => {
-                    return Err(StorageError::stdio(
-                        error.kind(),
+                    return Err(StorageError::io(
+                        &error,
                         "exclusive lock",
                         pid_file.display(),
                     ));

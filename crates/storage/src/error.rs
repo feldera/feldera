@@ -3,6 +3,7 @@ use object_store::Error as ObjectStoreError;
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use std::io::ErrorKind;
+use std::num::NonZeroI32;
 use std::path::PathBuf;
 use thiserror::Error;
 use uuid::Uuid;
@@ -17,6 +18,9 @@ pub enum StorageError {
         kind: ErrorKind,
         operation: &'static str,
         path: Option<String>,
+        /// The OS error number, if the error came from the OS.  It is
+        /// `NonZeroI32` to keep `StorageError` small.
+        os_error: Option<NonZeroI32>,
     },
 
     /// A process already locked the provided storage directory.
@@ -109,6 +113,7 @@ fn serialize_io_error<S>(
     kind: &ErrorKind,
     operation: &str,
     path: &Option<String>,
+    _os_error: &Option<NonZeroI32>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
@@ -136,11 +141,31 @@ where
 }
 
 impl StorageError {
+    /// Returns an error of `kind` that did not come from the OS.
     pub fn stdio(kind: ErrorKind, operation: &'static str, path: impl ToString) -> Self {
         Self::StdIo {
             kind,
             operation,
             path: Some(path.to_string()),
+            os_error: None,
+        }
+    }
+
+    /// Returns an error for `error`, which keeps its OS error number.
+    pub fn io(error: &std::io::Error, operation: &'static str, path: impl ToString) -> Self {
+        Self::StdIo {
+            kind: error.kind(),
+            operation,
+            path: Some(path.to_string()),
+            os_error: error.raw_os_error().and_then(NonZeroI32::new),
+        }
+    }
+
+    /// Returns the OS error number, if this error came from the OS.
+    pub fn os_error(&self) -> Option<i32> {
+        match self {
+            StorageError::StdIo { os_error, .. } => os_error.map(NonZeroI32::get),
+            _ => None,
         }
     }
 
