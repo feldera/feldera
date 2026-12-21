@@ -843,6 +843,35 @@ fn a_del_that_no_set_follows_still_deletes() {
     assert_eq!(server.applied()[1], vec!["SET j w"]);
 }
 
+/// The last update of a key in a batch decides its final state, also when the
+/// batch updates the key more than once. This happens when the `key_fields`
+/// of the view are not unique.
+#[test]
+fn the_last_update_of_a_key_wins() {
+    let server = FakeRedis::start(Behavior::default());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+
+    write_updates(
+        &mut endpoint,
+        &[
+            // Set, delete, set: the key has the second value.
+            ("a", Some("1")),
+            ("a", None),
+            ("a", Some("2")),
+            // Delete, set, delete: the key is deleted.
+            ("b", None),
+            ("b", Some("1")),
+            ("b", None),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(
+        server.applied(),
+        vec![vec!["SET a 1", "SET a 2", "SET b 1", "DEL b"]]
+    );
+}
+
 /// The size of a transaction, which the endpoint checks against the server's
 /// `client-query-buffer-limit`, includes the deletions that it sends.
 #[test]
