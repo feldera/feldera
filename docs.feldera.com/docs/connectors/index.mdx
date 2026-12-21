@@ -1,8 +1,91 @@
+---
+description: Find the Feldera input and output connector for Kafka, PostgreSQL, Delta Lake, Apache Iceberg, Amazon S3, Snowflake, Databricks and other systems.
+---
+
 # Connectors: connect to data sources and sinks
 
 A Feldera pipeline can process data from multiple heterogeneous sources and
 produce outputs to multiple heterogeneous destinations. To this end it relies
 on a growing library of **[input](sources)** and **[output](sinks)** connectors.
+
+## Systems that Feldera connects to
+
+| System | Input | Output | Common integrations |
+|--------|-------|--------|---------------------|
+| Amazon S3 | [S3 input](/connectors/sources/s3)<br/>Through [Delta Lake input](/connectors/sources/delta) or [Iceberg input](/connectors/sources/iceberg) (preview) | Through [Delta Lake output](/connectors/sinks/delta) or [Iceberg output](/connectors/sinks/iceberg) (preview) | |
+| Apache Iceberg | [Iceberg input](/connectors/sources/iceberg) (preview) | [Iceberg output](/connectors/sinks/iceberg) (preview) | Databricks Unity Catalog |
+| Azure Blob Storage | Through [Delta Lake input](/connectors/sources/delta) | Through [Delta Lake output](/connectors/sinks/delta) | |
+| Confluent JDBC | N/A | [Confluent JDBC output](/connectors/sinks/confluent-jdbc) | |
+| Databricks | Through [Delta Lake input](/connectors/sources/delta) | Through [Delta Lake output](/connectors/sinks/delta) or [Iceberg output](/connectors/sinks/iceberg) (preview) | |
+| Debezium | [Debezium input](/connectors/sources/debezium) (requires [Kafka input](/connectors/sources/kafka)) | Through [Kafka output](/connectors/sinks/kafka) in the [Debezium format](/formats/json#the-debezium-format) | |
+| Delta Lake | [Delta Lake input](/connectors/sources/delta) | [Delta Lake output](/connectors/sinks/delta) | Databricks Unity Catalog |
+| DynamoDB | Not yet supported | [DynamoDB output](/connectors/sinks/dynamodb) (preview) | |
+| Files | [File input](/connectors/sources/file) | [File output](/connectors/sinks/file) | |
+| Google Cloud Storage | Through [S3 input](/connectors/sources/s3), [Delta Lake input](/connectors/sources/delta) or [Iceberg input](/connectors/sources/iceberg) (preview) | Through [Delta Lake output](/connectors/sinks/delta) or [Iceberg output](/connectors/sinks/iceberg) (preview) | |
+| Google Pub/Sub | [Pub/Sub input](/connectors/sources/pubsub) | Not yet supported | |
+| HTTP | [HTTP input](/connectors/sources/http)<br/>[HTTP GET (URL) input](/connectors/sources/http-get) | [HTTP output](/connectors/sinks/http) | |
+| Kafka | [Kafka input](/connectors/sources/kafka) | [Kafka output](/connectors/sinks/kafka) | |
+| MySQL | Through [Debezium input](/connectors/sources/debezium) | Through [Confluent JDBC output](/connectors/sinks/confluent-jdbc) | |
+| NATS | [NATS input](/connectors/sources/nats) | [NATS output](/connectors/sinks/nats) | |
+| Oracle | Through [Debezium input](/connectors/sources/debezium) | Through [Confluent JDBC output](/connectors/sinks/confluent-jdbc) | |
+| PostgreSQL | [PostgreSQL input](/connectors/sources/postgresql)<br/>[PostgreSQL CDC input](/connectors/sources/postgresql-cdc) (preview) | [PostgreSQL output](/connectors/sinks/postgresql) | |
+| Redis | Not yet supported | [Redis output](/connectors/sinks/redis) (preview) | |
+| Redpanda | Through [Kafka input](/connectors/sources/kafka) | Through [Kafka output](/connectors/sinks/kafka) | |
+| S2 | [S2 input](/connectors/sources/s2) (experimental) | [S2 output](/connectors/sinks/s2) (experimental) | |
+| Snowflake | Not yet supported | [Snowflake output](/connectors/sinks/snowflake) (experimental) | |
+| SQL Server | Through [Debezium input](/connectors/sources/debezium) | Through [Confluent JDBC output](/connectors/sinks/confluent-jdbc) | |
+
+The [fault-tolerant connectors](/pipelines/fault-tolerance#fault-tolerant-connectors) table shows
+which input connectors support fault tolerance.
+
+## Common questions about connectors
+
+### Which connector should I use in production?
+
+We're constantly building enterprise-grade connectors and improving the ones we have. The label
+next to each connector in the table shows its maturity.
+
+- No label: generally available. Our bar for this is high. Multiple customers run the connector
+  in production at scale.
+- Preview: supported and ready for production. Every configuration change goes in the
+  [changelog](/changelog).
+- Experimental: available to use, not yet confirmed in production at scale. A connector moves to
+  Preview when we confirm it in production.
+
+See [feature maturity](/feature-maturity) for how a connector moves from Experimental to Preview to
+generally available.
+
+### How do I backfill historical data, then stream new changes?
+
+Your history is one big batch of changes, and the same SQL handles the history and every change
+after it. How you set it up depends on where your new changes come from.
+
+- If your new changes are written to the same Delta Lake or Iceberg table, set `mode` to
+  `snapshot_and_follow` in the [Delta Lake input](/connectors/sources/delta) or the
+  [Iceberg input](/connectors/sources/iceberg). The connector reads the whole table, then follows
+  each new change.
+- If your new changes come from a stream such as Kafka, use two connectors. Give the connector that
+  reads the table a label, for example a Delta Lake input in `snapshot` mode. On the
+  [Kafka input](/connectors/sources/kafka), set `start_after` to that label. The Kafka input
+  starts after the connector with that label reads the whole table. See
+  [connector orchestration](/connectors/orchestration#configuring-the-order-of-connector-activation-using-start_after).
+
+### Can Feldera read change data capture (CDC) from my database?
+
+Yes.
+
+- For PostgreSQL, use the [PostgreSQL CDC input](/connectors/sources/postgresql-cdc) (preview). It
+  connects to the database directly, reads a snapshot of the table, then streams each insert,
+  update and delete.
+- For MySQL, Oracle, SQL Server and PostgreSQL, use Debezium. Debezium captures the changes and
+  writes them to Kafka topics, and the [Debezium input](/connectors/sources/debezium) reads these
+  topics.
+
+To write view changes back to these databases, use the
+[Confluent JDBC output](/connectors/sinks/confluent-jdbc).
+
+If you need a connector we don't have yet, or you run a Preview connector in production,
+[tell us on GitHub](https://github.com/feldera/feldera/issues).
 
 ## Basics
 
