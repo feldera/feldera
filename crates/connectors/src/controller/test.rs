@@ -19857,6 +19857,42 @@ pub fn an_engine_takes_an_input_connector_in_a_process_with_its_secrets_unresolv
     }
 }
 
+/// The pipeline redacts the plain credentials of an input connector in a process of its own
+/// from the errors that the engine reports for it, and keeps the names of its secret
+/// references, which are no credentials.
+#[engine_test]
+pub fn an_input_connector_in_a_process_has_its_plain_credentials_redacted(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let password = "process-password-8396";
+    let reference = "${secret:kubernetes:kafka/key-password}";
+    // The test reports an error on purpose; the status shows it.
+    let (controller, process) =
+        controller_that_takes_process_inputs(engine, false, Box::new(|_, _| {}));
+    let mut config = process_input_config(json!({}));
+    config["transport"]["config"]["sasl.password"] = json!(password);
+    config["transport"]["config"]["ssl.key.password"] = json!(reference);
+    let endpoint_config: InputEndpointConfig = serde_json::from_value(config).unwrap();
+    controller
+        .inner
+        .add_input_endpoint("orders", endpoint_config, None, None)
+        .unwrap();
+    process.taken.lock().unwrap()[0].2.error(
+        false,
+        anyhow!("the broker refused {password} for {reference}"),
+        None,
+    );
+    let status =
+        serde_json::to_string(&controller.input_endpoint_status("orders").unwrap()).unwrap();
+    assert!(!status.contains(password), "{status}");
+    assert!(
+        status.contains(&format!("the broker refused [REDACTED] for {reference}")),
+        "{status}"
+    );
+    controller.stop().unwrap();
+}
+
 /// An engine that runs output connectors in processes of their own takes one with no format,
 /// as a Delta Lake connector has, and the pipeline builds no encoder for one with a format:
 /// an Avro format whose registry does not answer does not stop it.

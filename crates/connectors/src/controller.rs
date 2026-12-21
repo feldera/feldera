@@ -108,6 +108,7 @@ use feldera_types::pipeline_diff::PipelineDiff;
 use feldera_types::runtime_status::BootstrapPolicy;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::secret_resolver::resolve_secret_references_in_connector_config_with;
+use feldera_types::sensitive::SensitiveValues;
 use feldera_types::size::ConfigSize;
 use feldera_types::suspend::{PermanentSuspendError, SuspendError, TemporarySuspendError};
 use feldera_types::time_series::SampleStatistics;
@@ -904,8 +905,12 @@ fn refused_by(value: Option<String>) -> bool {
 
 /// Checks `config`'s queue limits, then resolves its secret references and refuses local
 /// paths if `refuse_local`. The error names only the property, because the value can come
-/// from a secret, and names what to configure in place of the property. A connector that sets
-/// `process` keeps its references, because its process resolves them.
+/// from a secret, and names what to configure in place of the property.
+///
+/// A connector that sets `process` keeps its references, because its process resolves them.
+/// The pipeline still refuses its literal local paths, because a process with no address runs
+/// on the pipeline's host, and registers its plain credentials for redaction, because the
+/// engine can report an error that quotes one.
 fn resolve_connector_config(
     secrets_dir: &Path,
     endpoint_name: &str,
@@ -917,25 +922,52 @@ fn resolve_connector_config(
         .validate_queue_limits()
         .map_err(|e| ControllerError::invalid_queue_limits(endpoint_name, &e))?;
     if config.process.is_some() {
+        config.register_plain_sensitive_values_in(redactor);
+        if refuse_local {
+            refuse_local_file_uris(endpoint_name, &config.transport, false)?;
+        }
         return Ok(config.clone());
     }
     let resolved =
         resolve_secret_references_in_connector_config_with(secrets_dir, config, redactor)
             .map_err(|e| ControllerError::pipeline_config_parse_error(&e))?;
-    if refuse_local && let Some((property, _)) = resolved.transport.local_file_uris(true).first() {
-        let alternative = if *property == DELTA_SHARING_TOKEN_FILE {
-            "'delta_sharing_bearer_token' or 'delta_sharing_token_endpoint'"
-        } else {
-            "an object store URL, such as 's3://bucket/path'"
-        };
-        return Err(ControllerError::invalid_transport_configuration(
-            endpoint_name,
-            &format!(
-                "'{property}' is on the local filesystem of the pipeline, which is not allowed (use {alternative})"
-            ),
-        ));
+    if refuse_local {
+        refuse_local_file_uris(endpoint_name, &resolved.transport, true)?;
     }
     Ok(resolved)
+}
+
+/// Refuses a transport that reads or writes the local filesystem of the pipeline.
+///
+/// # Arguments
+///
+/// * `endpoint_name` - The connector's name, which the error names.
+/// * `transport` - The connector's transport.
+/// * `resolved` - Whether `transport`'s secret references are resolved. Before they are, a
+///   reference is skipped, because its value is not known.
+///
+/// # Returns
+///
+/// `Ok(())`, or an error that names the first local property and what to use instead.
+fn refuse_local_file_uris(
+    endpoint_name: &str,
+    transport: &TransportConfig,
+    resolved: bool,
+) -> Result<(), ControllerError> {
+    let Some((property, _)) = transport.local_file_uris(resolved).first().copied() else {
+        return Ok(());
+    };
+    let alternative = if property == DELTA_SHARING_TOKEN_FILE {
+        "'delta_sharing_bearer_token' or 'delta_sharing_token_endpoint'"
+    } else {
+        "an object store URL, such as 's3://bucket/path'"
+    };
+    Err(ControllerError::invalid_transport_configuration(
+        endpoint_name,
+        &format!(
+            "'{property}' is on the local filesystem of the pipeline, which is not allowed (use {alternative})"
+        ),
+    ))
 }
 
 /// Refuses what an input connector that runs in a process of its own does not support:
@@ -14420,5 +14452,74 @@ mod credential_registration_tests {
                 format!("mode on slot 1 topic {reference}")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod process_config_tests {
+    use super::resolve_connector_config;
+    use feldera_types::config::ConnectorConfig;
+    use feldera_types::secret_redaction::SecretRedactor;
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    /// The configuration of a connector in a process of its own with `transport`.
+    fn process_config(transport: Value) -> ConnectorConfig {
+        serde_json::from_value(json!({"transport": transport, "process": {}})).unwrap()
+    }
+
+    /// A connector in a process of its own keeps its secret references, and its plain
+    /// credentials are registered for redaction, but not the names of its references.
+    #[test]
+    fn a_process_connector_registers_only_its_plain_credentials() {
+        let password = "process-password-8396";
+        let reference = "${secret:kubernetes:kafka/key-password}";
+        let config = process_config(json!({"name": "kafka_input", "config": {
+            "topic": "orders",
+            "sasl.password": password,
+            "ssl.key.password": reference,
+            "bootstrap.servers": "127.0.0.1:1"
+        }}));
+        let redactor = SecretRedactor::new();
+        let resolved =
+            resolve_connector_config(Path::new("/absent"), "input", &config, false, &redactor)
+                .unwrap();
+        assert_eq!(resolved, config);
+        assert_eq!(
+            redactor.redact(&format!("{password} for {reference}")),
+            format!("[REDACTED] for {reference}")
+        );
+    }
+
+    /// A connector in a process of its own with a literal local path is refused when local
+    /// paths are, because a process with no address runs on the pipeline's host. A path that
+    /// is a secret reference is the process's to check.
+    #[test]
+    fn a_process_connector_with_a_local_path_is_refused() {
+        let delta = |uri: &str| {
+            process_config(json!({"name": "delta_table_input", "config": {
+                "uri": uri,
+                "mode": "snapshot"
+            }}))
+        };
+        let resolve = |config: &ConnectorConfig, refuse_local: bool| {
+            resolve_connector_config(
+                Path::new("/absent"),
+                "input",
+                config,
+                refuse_local,
+                &SecretRedactor::new(),
+            )
+        };
+        let local = delta("file:///tmp/orders");
+        assert_eq!(
+            resolve(&local, true).unwrap_err().to_string(),
+            "invalid controller configuration: invalid transport configuration for endpoint \
+             'input': 'uri' is on the local filesystem of the pipeline, which is not allowed \
+             (use an object store URL, such as 's3://bucket/path')"
+        );
+        assert!(resolve(&local, false).is_ok());
+        assert!(resolve(&delta("${secret:kubernetes:delta/uri}"), true).is_ok());
+        assert!(resolve(&delta("s3://bucket/orders"), true).is_ok());
     }
 }
