@@ -11262,17 +11262,6 @@ impl ControllerInner {
                 self.clone(),
             ));
 
-            // Create encoder.
-            let format_config = resolved_connector_config
-                .format
-                .as_ref()
-                .ok_or_else(|| ControllerError::output_format_not_specified(endpoint_name))?
-                .clone();
-
-            let format = get_output_format(&format_config.name).ok_or_else(|| {
-                ControllerError::unknown_output_format(endpoint_name, &format_config.name)
-            })?;
-
             // Wrap probe with a postprocessor when the connector specifies one.
             let consumer: Box<dyn feldera_adapterlib::format::OutputConsumer> = if let Some(vec) =
                 &endpoint_config.connector_config.postprocessor
@@ -11336,10 +11325,19 @@ impl ControllerInner {
                 probe
             };
 
-            // A connector in a process of its own encodes there, from its own configuration.
+            // A connector in a process of its own encodes there, from its own configuration,
+            // so the pipeline needs no format for it: some transports, such as Delta Lake,
+            // have none.
             let encoder: Box<dyn Encoder> = if in_process {
                 Box::new(UnencodedOutput { consumer })
             } else {
+                let format_config = resolved_connector_config
+                    .format
+                    .as_ref()
+                    .ok_or_else(|| ControllerError::output_format_not_specified(endpoint_name))?;
+                let format = get_output_format(&format_config.name).ok_or_else(|| {
+                    ControllerError::unknown_output_format(endpoint_name, &format_config.name)
+                })?;
                 format.new_encoder(
                     endpoint_name,
                     &resolved_connector_config,
