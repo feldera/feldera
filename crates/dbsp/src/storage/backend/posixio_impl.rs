@@ -468,6 +468,20 @@ fn fsync_dir(path: &Path) -> Result<(), StorageError> {
         .map_err(|e| StorageError::io(&e, "fsync dir", path.display()))
 }
 
+/// Writes `bufs` to `writer`, and tries again if a signal interrupts the write.
+///
+/// # Returns
+///
+/// The number of bytes written, which can be less than the total in `bufs`.
+fn write_vectored_retry(writer: &mut impl Write, bufs: &[IoSlice]) -> Result<usize, IoError> {
+    loop {
+        match writer.write_vectored(bufs) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            result => return result,
+        }
+    }
+}
+
 /// A storage file that the backend has open, counted in [FILES_OPEN].
 struct OpenFile(File);
 
@@ -808,9 +822,7 @@ impl PosixWriter {
             let _blocked = BlockingFor::new(ParkReason::StorageWrite);
             sleep(self.ioop_delay);
             while !cursor.is_empty() {
-                let n = self
-                    .file
-                    .write_vectored(cursor)
+                let n = write_vectored_retry(&mut *self.file, cursor)
                     .map_err(|e| StorageError::io(&e, "write", self.drop.path.display()))?;
                 WRITE_BLOCKS_BYTES.record(n);
                 self.drop.size += n as u64;
@@ -1215,9 +1227,9 @@ mod tests {
         WRITE_BATCH_BYTES, append_to_path, commit_in_parallel, sync_in_parallel,
         syncfs::has_own_filesystem,
     };
-    use super::{FileId, FileRw, StorageError};
+    use super::{FileId, FileRw, StorageError, write_vectored_retry};
     use feldera_storage::FileCommitter;
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, IoSlice, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A committer that records how often it was committed, so a test can check
@@ -1259,6 +1271,43 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    /// A write that a signal interrupts must not fail (issue #2072).
+    #[test]
+    fn interrupted_write_retries() {
+        /// Fails with `EINTR` for the first `interrupts` writes.
+        struct Interrupting {
+            interrupts: usize,
+            data: Vec<u8>,
+        }
+
+        impl Write for Interrupting {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.write_vectored(&[IoSlice::new(buf)])
+            }
+
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+                if self.interrupts > 0 {
+                    self.interrupts -= 1;
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                self.data.write_vectored(bufs)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = Interrupting {
+            interrupts: 2,
+            data: Vec::new(),
+        };
+        let bufs = [IoSlice::new(b"abc"), IoSlice::new(b"def")];
+        assert_eq!(write_vectored_retry(&mut writer, &bufs).unwrap(), 6);
+        assert_eq!(writer.interrupts, 0);
+        assert_eq!(writer.data, b"abcdef");
     }
 
     /// Linux 5.8 is where `syncfs` started reporting writeback errors, and an
