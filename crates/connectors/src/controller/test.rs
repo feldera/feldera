@@ -55,7 +55,10 @@ use feldera_adapterlib::{
         Preprocessor, PreprocessorCreateError, PreprocessorFactory, PreprocessorRegistry,
     },
     test::{Updates, default_timeout_ms, wait},
-    transport::{OutputBatchType, Resume, Step, TransmittedTotals, require_resume_features},
+    transport::{
+        IntegratedInputEndpoint, OutputBatchType, Resume, Step, TransmittedTotals,
+        require_resume_features,
+    },
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::memory_pressure::MemoryPressure;
@@ -65,8 +68,8 @@ use feldera_types::{
     adapter_stats::{ConnectorHealth, ExternalOutputEndpointMetrics},
     checkpoint::CheckpointMetadata,
     config::{
-        DynamicConfig, DynamicResources, FormatConfig, FtModel, InputEndpointConfig,
-        OutputBufferConfig, OutputEndpointConfig, PipelineConfig,
+        ConnectorConfig, DynamicConfig, DynamicResources, FormatConfig, FtModel,
+        InputEndpointConfig, OutputBufferConfig, OutputEndpointConfig, PipelineConfig,
     },
     coordination::{StepAction, StepInputs, StepRequest},
     error::DetailedError,
@@ -1177,6 +1180,61 @@ struct RecordingHandle {
     /// The endpoint whose reports the handles of the catalog refuse, as an engine that
     /// cannot take them does.
     refused: Option<String>,
+
+    /// The input connectors in a process of their own that the handles take, as an engine
+    /// that runs them does; `None` to hand them to the engine's handle.
+    process: Option<ProcessInputs>,
+}
+
+/// An input connector in a process of its own that a handle took: its name, the
+/// configuration that it came with, and the consumer of its reports.
+type TakenProcessInput = (String, ConnectorConfig, Box<dyn InputConsumer>);
+
+/// The input connectors in a process of their own that the handles of a [`RecordingCatalog`]
+/// took, as an engine that runs such connectors does.
+#[derive(Clone, Default)]
+struct ProcessInputs {
+    /// The connectors taken, in order.
+    taken: Arc<Mutex<Vec<TakenProcessInput>>>,
+
+    /// Whether the handles fail each connector, as an engine that cannot start its process
+    /// does, instead of accepting it.
+    fails: bool,
+}
+
+/// The endpoint of an input connector in a process of its own that [`ProcessInputs`]
+/// accepted. It reads nothing.
+struct ProcessInputEndpoint;
+
+impl InputEndpoint for ProcessInputEndpoint {
+    fn fault_tolerance(&self) -> Option<FtModel> {
+        None
+    }
+}
+
+impl IntegratedInputEndpoint for ProcessInputEndpoint {
+    fn open(
+        self: Box<Self>,
+        _input_handle: &InputCollectionHandle,
+        _resume_info: Option<serde_json::Value>,
+    ) -> anyhow::Result<Box<dyn InputReader>> {
+        Ok(Box::new(ProcessInputReader))
+    }
+}
+
+/// The reader of a [`ProcessInputEndpoint`], which takes every command and does nothing.
+struct ProcessInputReader;
+
+impl InputReader for ProcessInputReader {
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+
+    fn request(&self, _command: InputReaderCommand) {}
+
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 impl DeCollectionHandle for RecordingHandle {
@@ -1205,6 +1263,7 @@ impl DeCollectionHandle for RecordingHandle {
             endpoint: self.endpoint.clone(),
             reports: self.reports.clone(),
             refused: self.refused.clone(),
+            process: self.process.clone(),
         })
     }
 
@@ -1214,6 +1273,7 @@ impl DeCollectionHandle for RecordingHandle {
             endpoint: Some(endpoint_name.to_string()),
             reports: self.reports.clone(),
             refused: self.refused.clone(),
+            process: self.process.clone(),
         })
     }
 
@@ -1229,6 +1289,28 @@ impl DeCollectionHandle for RecordingHandle {
             .push((endpoint, records, position));
         self.inner.flushed(records, resume)
     }
+
+    fn process_endpoint(
+        &self,
+        endpoint_name: &str,
+        config: &ConnectorConfig,
+        consumer: Box<dyn InputConsumer>,
+    ) -> Option<anyhow::Result<Box<dyn IntegratedInputEndpoint>>> {
+        let Some(process) = &self.process else {
+            return self.inner.process_endpoint(endpoint_name, config, consumer);
+        };
+        process
+            .taken
+            .lock()
+            .unwrap()
+            .push((endpoint_name.to_string(), config.clone(), consumer));
+        if process.fails {
+            return Some(Err(anyhow!(
+                "the engine cannot start the connector's process"
+            )));
+        }
+        Some(Ok(Box::new(ProcessInputEndpoint)))
+    }
 }
 
 /// A catalog that serves an engine's tables through handles that record the flush reports,
@@ -1242,12 +1324,14 @@ struct RecordingCatalog {
 }
 
 impl RecordingCatalog {
-    /// Wraps `inner`.  The handles record the flush reports in `reports`, and refuse the
-    /// reports of the endpoint `refused`, if any.
+    /// Wraps `inner`.  The handles record the flush reports in `reports`, refuse the
+    /// reports of the endpoint `refused`, if any, and take the input connectors in a process
+    /// of their own in `process`, if any.
     fn new(
         inner: Box<dyn CircuitCatalog>,
         reports: Arc<Mutex<Vec<FlushReport>>>,
         refused: Option<&str>,
+        process: Option<ProcessInputs>,
     ) -> Self {
         let tables = inner
             .input_iter()
@@ -1257,6 +1341,7 @@ impl RecordingCatalog {
                     endpoint: None,
                     reports: reports.clone(),
                     refused: refused.map(str::to_string),
+                    process: process.clone(),
                 };
                 let table = InputCollectionHandle::new(
                     table.schema.clone(),
@@ -1338,7 +1423,12 @@ fn controller_that_records_flush_reports(
         let reports = reports.clone();
         move |params| {
             let mut circuit = factory(params)?;
-            circuit.catalog = Box::new(RecordingCatalog::new(circuit.catalog, reports, refused));
+            circuit.catalog = Box::new(RecordingCatalog::new(
+                circuit.catalog,
+                reports,
+                refused,
+                None,
+            ));
             Ok(circuit)
         }
     });
@@ -19689,6 +19779,80 @@ pub fn an_output_connector_in_a_process_refuses_what_runs_in_the_pipeline(
         );
     }
     controller.stop().unwrap();
+}
+
+/// A controller with no connectors whose input handles take the input connectors in a
+/// process of their own, as an engine that runs them does, and fail each one if `fails`. It
+/// reports each error to `error_cb`.
+///
+/// Returns the controller and the connectors that its handles took.
+fn controller_that_takes_process_inputs(
+    engine: &dyn PipelineTestEngine,
+    fails: bool,
+    error_cb: ControllerErrorCallback,
+) -> (Controller, ProcessInputs) {
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "inputs": {}})).unwrap();
+    let process = ProcessInputs {
+        fails,
+        ..ProcessInputs::default()
+    };
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let taking: CircuitFactory = Box::new({
+        let process = process.clone();
+        move |params| {
+            let mut circuit = factory(params)?;
+            circuit.catalog = Box::new(RecordingCatalog::new(
+                circuit.catalog,
+                Arc::default(),
+                None,
+                Some(process.clone()),
+            ));
+            Ok(circuit)
+        }
+    });
+    let controller =
+        Controller::with_test_config(taking, &engine.open_storage(), &config, error_cb).unwrap();
+    (controller, process)
+}
+
+/// An engine that runs input connectors in processes of their own takes each one with its
+/// secret references unresolved, and the pipeline reports the engine's failure to start one
+/// as the connector's transport error.
+#[engine_test]
+pub fn an_engine_takes_an_input_connector_in_a_process_with_its_secrets_unresolved(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    for fails in [false, true] {
+        let (controller, process) = controller_that_takes_process_inputs(
+            engine,
+            fails,
+            Box::new(|e, _| panic!("error: {e}")),
+        );
+        let endpoint_config: InputEndpointConfig =
+            serde_json::from_value(process_input_config(json!({}))).unwrap();
+        let result =
+            controller
+                .inner
+                .add_input_endpoint("orders", endpoint_config.clone(), None, None);
+        {
+            let taken = process.taken.lock().unwrap();
+            assert_eq!(taken.len(), 1);
+            assert_eq!(taken[0].0, "orders");
+            assert_eq!(taken[0].1, endpoint_config.connector_config);
+        }
+        if fails {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "FATAL error on input endpoint 'orders': the engine cannot start the connector's \
+                 process"
+            );
+        } else {
+            result.unwrap();
+        }
+        controller.stop().unwrap();
+    }
 }
 
 /// What an engine reports through an output endpoint's callbacks counts as transmitted, and
