@@ -228,9 +228,17 @@ impl IntegratedInputEndpoint for PostgresCdcInputEndpoint {
     }
 }
 
-struct PostgresCdcInputReader {
+pub(super) struct PostgresCdcInputReader {
     sender: Sender<PipelineState>,
     inner: Arc<PostgresCdcInputInner>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl PostgresCdcInputReader {
+    /// The state last sent to the connector's worker.
+    pub(super) fn state(&self) -> PipelineState {
+        *self.sender.borrow()
+    }
 }
 
 impl PostgresCdcInputReader {
