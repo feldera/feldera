@@ -59,7 +59,8 @@ const layout = await client.layout(input, signal)
 - A new container size is used only after it stays the same for `RESIZE_SETTLE_MS`, so a pane drag does not size the canvas again and redraw on each frame. The canvas is sized in px from props, not 100%, so that the edges do not stretch during the drag.
 - Do not set `onlyRenderVisibleElements`. Svelte Flow still scans all nodes and edges on each frame, which is O(n). For 10,000 relations that costs more than the rendering it saves.
 - Nodes need an explicit `width` and `height`. The package sets them, so Svelte Flow does not measure nodes. Do not use `Handle`.
-- Classes from `getEdgeClass` are resolved on a hidden element: `color` sets the edge color, `--vf-edge-width` the width in flow units (default 1.5). Other CSS properties have no effect. Back edges are dashed.
+- Classes from `getEdgeClass` are resolved on a hidden element: `color` sets the edge color, `--vf-edge-width` the width in flow units (default 1.5), `--vf-edge-dashed: 1` a dashed line. Other CSS properties have no effect. Back edges are dashed.
+- `layoutLayered` skips a node with a NaN, infinite or negative size, and its edges. `buildEdgeCurves` skips an edge with an odd or non-finite coordinate. Both write a `console.warn`.
 - The canvas has `data-edge-count` and `data-edge-widths` (distinct widths, sorted) for tests.
 - WebGL in the headless test browser needs `DISPLAY` unset. Both vitest configs start the browser without it.
 - Do not pass `minZoom` to `SvelteFlow`. Svelte Flow ignores later changes to it. `VirtualFlow` computes the value with `computeMinZoom` and sets it through the store from `FlowStoreBridge`.

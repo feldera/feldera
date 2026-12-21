@@ -70,7 +70,7 @@ Processes already-unzipped profile files into structured data. Works with files 
 | Path | Role |
 |---|---|
 | `functions/lineage/graph.ts` | `parseLineage`: compiler JSON to a flat, indexed `LineageGraph`. Throws `LineageFormatError`. |
-| `functions/lineage/reach.ts` | `computeHighlight`: upstream and downstream marks of a relation, column or connector selection. |
+| `functions/lineage/reach.ts` | `computeHighlight`: upstream and downstream marks of a relation, column or connector selection. A column selection walks the cell graph (columns and one row node per relation), so it follows the value sources and row conditions of the column. |
 | `functions/lineage/connectors.ts` | Connector helpers. `computeConnections` gives the sidebar lists: relations with their connectors. |
 | `functions/lineage/simpleLayout.ts`, `fullLayout.ts` | Layout input for the two modes. Simple mode hides local views. |
 | `components/lineage/lineageDiagramState.svelte.ts` | Selection, mode and layout state. Computes the layout with the `virtual-flow` worker. |
@@ -79,7 +79,7 @@ Processes already-unzipped profile files into structured data. Works with files 
 
 - The layout worker is imported as `virtual-flow/layout-worker?worker&inline`, because profiler-app builds to one HTML file.
 - web-console has its own copy of the lineage types in `web-console/src/lib/functions/lineage/lineageTypes.ts`, with a compile-time drift check against `functions/lineage/types.ts`.
-- The lineage has no edge for an aggregate that uses no column, such as `COUNT(*)`. The sidebar explains an empty list.
+- `row_only_reads` are reads that no column or row edge shows, such as `COUNT(*)`. They are drawn as dashed edges, and a toolbar toggle (`lineage/includesRowOnly` in localStorage, on by default) hides them. The sidebar tags them "row count only", and explains an empty list.
 
 ## Development Workflow
 
