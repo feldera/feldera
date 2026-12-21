@@ -54,6 +54,7 @@ Per package: `bun run dev`, `bun run build`, `bun run check`.
 - **SvelteKit 2.x** (web-console), **Vite** (all packages)
 - **TailwindCSS** + **Skeleton UI** + **feldera-theme**
 - **TypeScript** with strict checking throughout
+- **Icons**: `fd fd-<name>` classes in web-console, profiler-app, profiler-layout and common-ui draw icons from the generated `feldera-theme/fd.css`. After you use a new `fd-<name>`, run `bun scripts/build-lucide-icons.ts` in web-console, else the icon does not render (see `web-console/CLAUDE.md`). The `fd-` prefix is only for icons: the script fails on any other `fd-<name>` class.
 
 ## Integration Points
 
