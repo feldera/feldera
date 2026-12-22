@@ -45,7 +45,7 @@ use feldera_types::config::{PipelineConfig, RuntimeConfig};
 use feldera_types::error::ErrorResponse;
 use feldera_types::runtime_status::{BootstrapConfig, RuntimeDesiredStatus, RuntimeStatus};
 use tokio_postgres::Row;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 /// Converts PipelineId UUID to u64 to mostly match PostgreSQL's behavior.
@@ -2151,7 +2151,26 @@ impl StoragePostgres {
     }
 
     /// Runs database migrations if needed.
+    ///
+    /// Services that share the database take turns with an advisory lock. It is
+    /// a transaction lock, as a session lock can leak through a pooler.
     pub async fn run_migrations(&self) -> Result<(), DBError> {
+        let mut client = self.pool.get().await?;
+        let lock = client.transaction().await?;
+        // The transaction is idle while the migrations run: a timeout must not end it.
+        lock.batch_execute(
+            "SET LOCAL idle_in_transaction_session_timeout = 0;
+             SELECT pg_advisory_xact_lock(hashtext('FELDERA_DB_MIGRATION'));",
+        )
+        .await?;
+        let result = self.run_migrations_locked().await;
+        if let Err(e) = lock.rollback().await {
+            warn!("Failed to release the database migration lock: {e}");
+        }
+        result
+    }
+
+    async fn run_migrations_locked(&self) -> Result<(), DBError> {
         debug!("Applying database migrations if needed...");
         let mut client = self.pool.get().await?;
 

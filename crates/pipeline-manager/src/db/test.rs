@@ -877,6 +877,32 @@ fn limited_retention_num() -> impl Strategy<Value = u32> {
 //////////////////////////////////////////////////////////////////////////////
 /////                          MANUAL TESTS                              /////
 
+/// Services that start together on a new database all migrate it without errors.
+#[cfg(feature = "postgresql_embedded")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_migrations() {
+    let handle = test_setup().await;
+    let client = handle.db.pool.get().await.unwrap();
+    client.execute("CREATE DATABASE fresh", &[]).await.unwrap();
+    let url = &handle.db.db_config.db_connection_string;
+    let url = url.strip_suffix("/postgres").unwrap().to_string() + "/fresh";
+    let config = crate::config::DatabaseConfig::new(url, None);
+
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let mut services = Vec::new();
+    for _ in 0..8 {
+        let db = StoragePostgres::initialize(&config, None).await.unwrap();
+        let start = start.clone();
+        services.push(tokio::spawn(async move {
+            start.wait().await;
+            db.run_migrations().await
+        }));
+    }
+    for service in services {
+        service.await.unwrap().unwrap();
+    }
+}
+
 /// Creation and retrieval of tenants: the name identifies the tenant, and the
 /// provider recorded alongside it does not.
 #[tokio::test]
