@@ -20,6 +20,19 @@ const FLOOR: u64 = 1_000;
 /// last line.
 const GROWTH: (u64, u64) = (3, 2);
 
+/// The action that raises the limit on open files. The warning here and
+/// the `EMFILE` panic text both give it.
+pub(crate) const RAISE_FD_LIMIT: &str = r#" * Increase the open-file limit of the pipeline's container.  The pipeline
+   sets its soft limit to the hard limit when it starts, so increase the hard
+   limit (`nofile`) in the container runtime."#;
+
+/// The actions that make the pipeline use fewer open files. The warning here
+/// and the panic texts for `EMFILE` and `ENFILE` all give them.
+pub(crate) const USE_FEWER_FDS: &str = r#" * Decrease the number of workers (`workers` in the runtime configuration).
+
+ * Give the pipeline more memory (`resources.memory_max`), so that fewer
+   batches go to storage."#;
+
 /// A line that [FdGrowth::observe] asks the caller to log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FdLine {
@@ -58,7 +71,7 @@ impl Display for FdLine {
         if self.is_warning() {
             write!(
                 f,
-                ". The pipeline fails if it reaches the limit. To prevent this, increase the hard \"nofile\" limit, use fewer workers in each host, or give the pipeline more memory"
+                ". The pipeline crashes if it reaches the limit. To prevent this, do one of these actions, then restart the pipeline:\n\n{RAISE_FD_LIMIT}\n\n{USE_FEWER_FDS}"
             )?;
         }
         Ok(())
@@ -159,7 +172,7 @@ pub(crate) fn max_fds() -> Option<u64> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{FdGrowth, FdLine};
+    use super::{FdGrowth, FdLine, RAISE_FD_LIMIT, USE_FEWER_FDS};
 
     const LIMIT: Option<u64> = Some(1_000_000);
 
@@ -262,7 +275,9 @@ mod tests {
         assert!(line.is_warning());
         assert!(
             line.to_string()
-                .starts_with("600000 open file descriptors (57% of the limit of 1048576), of which 298000 are storage files. The pipeline fails")
+                .starts_with("600000 open file descriptors (57% of the limit of 1048576), of which 298000 are storage files. The pipeline crashes")
         );
+        assert!(line.to_string().contains(RAISE_FD_LIMIT));
+        assert!(line.to_string().contains(USE_FEWER_FDS));
     }
 }
