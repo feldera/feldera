@@ -5,12 +5,12 @@ pub mod key_batch;
 pub mod val_batch;
 pub mod wset_batch;
 
+use crate::circuit::fd_growth::{RAISE_FD_LIMIT, USE_FEWER_FDS, max_fds};
 use crate::circuit::metrics::FILES_OPEN;
 use crate::storage::file::reader::Error as ReaderError;
 use feldera_storage::error::StorageError;
 pub use indexed_wset_batch::{FileIndexedWSet, FileIndexedWSetFactories};
 pub use key_batch::{FileKeyBatch, FileKeyBatchFactories};
-use nix::sys::resource::{Resource, getrlimit};
 use std::fmt::Display;
 use std::sync::atomic::Ordering;
 pub use val_batch::{FileValBatch, FileValBatchFactories};
@@ -55,20 +55,11 @@ fn unwrap_storage_failed(error: impl Display, os_error: Option<i32>) -> ! {
     panic!("{}", storage_failed_message(error, os_error));
 }
 
-/// Returns the process's soft limit on open files, if it is known.
-fn open_files_limit() -> Option<u64> {
-    getrlimit(Resource::RLIMIT_NOFILE)
-        .ok()
-        .map(|(soft, _hard)| soft)
-}
-
 fn storage_failed_message(error: impl Display, os_error: Option<i32>) -> String {
     let too_many_open_files = match os_error {
         Some(libc::EMFILE) => Some((
             "The process reached its limit on open files",
-            r#" * Increase the open-file limit of the pipeline's container.  The pipeline
-   sets its soft limit to the hard limit when it starts, so increase the hard
-   limit (`nofile`) in the container runtime."#,
+            RAISE_FD_LIMIT,
         )),
         Some(libc::ENFILE) => Some((
             "The system reached its limit on open files, for all processes together",
@@ -78,7 +69,7 @@ fn storage_failed_message(error: impl Display, os_error: Option<i32>) -> String 
         _ => None,
     };
     if let Some((cause, first_action)) = too_many_open_files {
-        let limit = open_files_limit().map_or_else(|| "unknown".into(), |limit| limit.to_string());
+        let limit = max_fds().map_or_else(|| "unknown".into(), |limit| limit.to_string());
         let files_open = FILES_OPEN.load(Ordering::Relaxed);
         format!(
             r#"The pipeline crashed because storage I/O failed: {error}.
@@ -94,10 +85,7 @@ do one of these actions before you restart the pipeline:
 
 {first_action}
 
- * Decrease the number of workers (`workers` in the runtime configuration).
-
- * Give the pipeline more memory (`resources.memory_max`), so that fewer
-   batches go to storage.
+{USE_FEWER_FDS}
 
 Afterward, restart the pipeline with ▶️ Start or the "/start" API call.
 
