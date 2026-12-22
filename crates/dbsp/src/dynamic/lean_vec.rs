@@ -396,7 +396,7 @@ impl RawVec {
         drop_in_place: &mut dyn FnMut(*mut u8),
     ) {
         let len = self.len();
-        if len <= 1 || starting_point + 1 >= len {
+        if len <= 1 || starting_point >= len - 1 {
             return;
         }
 
@@ -1567,5 +1567,21 @@ impl<T: Debug> Debug for LeanVec<T> {
             let x = unsafe { &*(x as *const T) };
             Debug::fmt(x, f)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LeanVec;
+
+    #[test]
+    fn dedup_by_starting_at_past_end() {
+        let mut v = LeanVec::from(vec![1u32, 1, 2, 2]);
+        for start in [3, 4, usize::MAX - 1, usize::MAX] {
+            v.dedup_by_starting_at(start, |a, b| a == b);
+            assert_eq!(v.as_slice(), &[1, 1, 2, 2]);
+        }
+        v.dedup_by_starting_at(1, |a, b| a == b);
+        assert_eq!(v.as_slice(), &[1, 1, 2]);
     }
 }

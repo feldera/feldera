@@ -391,6 +391,7 @@ impl Checkpointer {
                 kind: ErrorKind::InvalidData,
                 operation: "checkpoint state files missing from checkpoint dir",
                 path: Some(format!("{}: {}", cp_dir, missing.join(", "))),
+                os_error: None,
             });
         }
         Ok(())
@@ -569,6 +570,7 @@ impl Checkpointer {
                                     root; restore the catalog from backup, or delete those \
                                     directories to start with a fresh catalog",
                         path: Some(CHECKPOINT_FILE_NAME.to_string()),
+                        os_error: None,
                     }));
                 }
 
@@ -830,6 +832,7 @@ pub(crate) fn checkpoint_invalid_data_error(operation: &'static str, detail: Str
         kind: ErrorKind::InvalidData,
         operation,
         path: Some(detail),
+        os_error: None,
     })
 }
 
@@ -1097,6 +1100,7 @@ mod test {
                     kind: std::io::ErrorKind::PermissionDenied,
                     operation: "injected catalog write failure",
                     path: None,
+                    os_error: None,
                 });
             }
             self.inner.create_named(name)
@@ -1168,6 +1172,7 @@ mod test {
                     kind: std::io::ErrorKind::PermissionDenied,
                     operation: "injected directory read failure",
                     path: None,
+                    os_error: None,
                 });
             }
             self.inner.list(parent, cb)

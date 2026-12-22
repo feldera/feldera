@@ -1036,6 +1036,7 @@ export type ConnectorConfig = OutputBufferConfig & {
    * Optional preprocessor configuration
    */
   preprocessor?: Array<PreprocessorConfig> | null
+  process?: ProcessConfig | null
   /**
    * Send a full snapshot of a materialized view when the connector first
    * starts. Valid for output connectors only.
@@ -3300,6 +3301,18 @@ export type IcebergReaderConfig = GlueCatalogConfig &
      */
     num_parsers?: number | null
     /**
+     * Minimum size of a group of data files, such as `"1Gi"`. Default: `"10Gi"`.
+     *
+     * The connector reads the initial snapshot in groups and adds a resume
+     * point after each group. After a restart, it continues after the last
+     * group that it read. This applies only on one host without
+     * `timestamp_column`. If `transaction_mode` is not `none`, the pipeline
+     * must also resume open transactions. A group has at least as many data
+     * files as `io_workers` (default: `workers`). A size larger than the
+     * snapshot, such as `"1Pi"`, reads it in one group without resume points.
+     */
+    snapshot_chunk_size?: string | null
+    /**
      * Optional row filter.
      *
      * This option is only valid when `mode` is set to `snapshot` or `snapshot_and_follow`.
@@ -3373,6 +3386,8 @@ export type IcebergReaderConfig = GlueCatalogConfig &
       | null
       | IcebergIngestMode
       | number
+      | null
+      | string
       | null
       | string
       | null
@@ -5641,6 +5656,32 @@ export type PreprocessorConfig = {
    * All preprocessors with the same name will perform the same task.
    */
   name: string
+}
+
+/**
+ * Settings for a connector that runs in a process of its own, apart from the pipeline: the
+ * `process` field of its configuration.  The process reads or writes the connector's data and
+ * resolves the connector's secret references, so the pipeline never holds the connector's
+ * secrets.  Every field is optional, so `{}` is a valid value.
+ *
+ * Open-source Feldera pipelines do not support this setting: they refuse the connector with
+ * an error.  Versions of Feldera that predate this setting ignore it: they run the connector
+ * in the pipeline, which then resolves the connector's secret references.
+ */
+export type ProcessConfig = {
+  /**
+   * The address of the process's HTTP server, such as `https://orders-kafka-0:8443`.
+   * When unset, the pipeline starts the process on its own host, and restarts it when it
+   * exits.
+   */
+  address?: string | null
+  /**
+   * The time between two commits of the process.  A shorter interval loses less work
+   * at a crash; a longer one makes fewer requests to the store.  When unset, the
+   * process chooses.
+   * An output connector cannot set it.
+   */
+  commit_interval?: string | null
 }
 
 /**

@@ -1,4 +1,5 @@
 mod catalog;
+mod groups;
 mod input;
 mod output;
 mod share;

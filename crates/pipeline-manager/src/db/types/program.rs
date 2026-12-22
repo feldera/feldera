@@ -829,27 +829,23 @@ pub struct ProgramInfo {
 
 impl ProgramInfo {
     /// Extract fields from `ProgramInfo` to create a `PipelineConfigProgramInfo` instance.
-    pub fn to_pipeline_config_program_info(&self) -> PipelineConfigProgramInfo {
+    pub fn into_pipeline_config_program_info(self) -> PipelineConfigProgramInfo {
         // Either payload is enough to build the `ProgramIr`. Keying it on `dataflow` alone
         // would make the circuit IR a passenger of an unrelated optional field: dropping
         // `--dataflow` for the Gen-2 engine (the dataflow graph is large and the engine
         // ignores it) would then start pipelines with no circuit and nothing to point at.
         let program_ir = (self.dataflow.is_some() || self.circuit_ir.is_some()).then(|| {
             Arc::new(ProgramIr {
-                mir: self
-                    .dataflow
-                    .as_ref()
-                    .map(|d| d.mir.clone())
-                    .unwrap_or_default(),
-                program_schema: self.schema.clone(),
-                circuit_ir: self.circuit_ir.clone(),
+                mir: self.dataflow.map(|d| d.mir).unwrap_or_default(),
+                program_schema: self.schema,
+                circuit_ir: self.circuit_ir,
                 udf_library: None,
             })
         });
 
         PipelineConfigProgramInfo {
-            inputs: self.input_connectors.clone(),
-            outputs: self.output_connectors.clone(),
+            inputs: self.input_connectors,
+            outputs: self.output_connectors,
             program_ir,
         }
     }
@@ -1125,6 +1121,7 @@ mod tests {
             labels: vec![],
             start_after: None,
             distributed: false,
+            process: None,
         };
 
         // Reuse property value as it is only used in the errors

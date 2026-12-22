@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Iceberg input connector: after a restart during the initial snapshot, the
+  connector continues after the last group of data files that it read. See
+  `snapshot_chunk_size`. An older version refuses such a checkpoint. A version
+  before v0.393.0 reads the whole snapshot again, and the rows read before the
+  checkpoint appear twice.
+
 - Behavior change (Redis output connector): the connector writes each batch
   on one long-lived connection.  Before, it used a pool of 10 connections that
   closed and reopened every 10 minutes, which caused a latency spike.  When a

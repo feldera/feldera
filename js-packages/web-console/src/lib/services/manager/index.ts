@@ -641,6 +641,7 @@ export type {
   PostValidateProgramResponse,
   PostValidateProgramResponses,
   PreprocessorConfig,
+  ProcessConfig,
   ProcessTermination,
   ProgramConfig,
   ProgramDiff,

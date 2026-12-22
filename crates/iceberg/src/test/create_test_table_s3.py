@@ -60,6 +60,13 @@ parser.add_argument(
     "(a 'uuid' and a string column), which the connector must not read",
 )
 parser.add_argument(
+    "--appends",
+    type=int,
+    default=1,
+    help="Write the data in this many appends of equal size, each one or "
+    "more data files of its own (default: 1)",
+)
+parser.add_argument(
     "--add-files",
     action="store_true",
     help="Write the data as a Parquet file without field ids and register it "
@@ -253,8 +260,12 @@ if args.add_files:
     )
     # add_files also sets the default name mapping, since the file has no field ids.
     table.add_files([data_file])
-else:
+elif args.appends == 1:
     table.append(arrow_table)
+else:
+    rows_per_append = max(1, -(-arrow_table.num_rows // args.appends))
+    for offset in range(0, arrow_table.num_rows, rows_per_append):
+        table.append(arrow_table.slice(offset, rows_per_append))
 
 # Extract and print metadata location.
 print(table.inspect.metadata_log_entries().column("file")[-1].as_py())

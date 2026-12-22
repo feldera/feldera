@@ -55,7 +55,10 @@ use feldera_adapterlib::{
         Preprocessor, PreprocessorCreateError, PreprocessorFactory, PreprocessorRegistry,
     },
     test::{Updates, default_timeout_ms, wait},
-    transport::{OutputBatchType, Resume, Step, require_resume_features},
+    transport::{
+        IntegratedInputEndpoint, OutputBatchType, Resume, Step, TransmittedTotals,
+        require_resume_features,
+    },
 };
 use feldera_storage::tokio::TOKIO;
 use feldera_types::memory_pressure::MemoryPressure;
@@ -65,8 +68,8 @@ use feldera_types::{
     adapter_stats::{ConnectorHealth, ExternalOutputEndpointMetrics},
     checkpoint::CheckpointMetadata,
     config::{
-        DynamicConfig, DynamicResources, FormatConfig, FtModel, InputEndpointConfig,
-        OutputBufferConfig, OutputEndpointConfig, PipelineConfig,
+        ConnectorConfig, DynamicConfig, DynamicResources, FormatConfig, FtModel,
+        InputEndpointConfig, OutputBufferConfig, OutputEndpointConfig, PipelineConfig,
     },
     coordination::{StepAction, StepInputs, StepRequest},
     error::DetailedError,
@@ -1177,6 +1180,61 @@ struct RecordingHandle {
     /// The endpoint whose reports the handles of the catalog refuse, as an engine that
     /// cannot take them does.
     refused: Option<String>,
+
+    /// The input connectors in a process of their own that the handles take, as an engine
+    /// that runs them does; `None` to hand them to the engine's handle.
+    process: Option<ProcessInputs>,
+}
+
+/// An input connector in a process of its own that a handle took: its name, the
+/// configuration that it came with, and the consumer of its reports.
+type TakenProcessInput = (String, ConnectorConfig, Box<dyn InputConsumer>);
+
+/// The input connectors in a process of their own that the handles of a [`RecordingCatalog`]
+/// took, as an engine that runs such connectors does.
+#[derive(Clone, Default)]
+struct ProcessInputs {
+    /// The connectors taken, in order.
+    taken: Arc<Mutex<Vec<TakenProcessInput>>>,
+
+    /// Whether the handles fail each connector, as an engine that cannot start its process
+    /// does, instead of accepting it.
+    fails: bool,
+}
+
+/// The endpoint of an input connector in a process of its own that [`ProcessInputs`]
+/// accepted. It reads nothing.
+struct ProcessInputEndpoint;
+
+impl InputEndpoint for ProcessInputEndpoint {
+    fn fault_tolerance(&self) -> Option<FtModel> {
+        None
+    }
+}
+
+impl IntegratedInputEndpoint for ProcessInputEndpoint {
+    fn open(
+        self: Box<Self>,
+        _input_handle: &InputCollectionHandle,
+        _resume_info: Option<serde_json::Value>,
+    ) -> anyhow::Result<Box<dyn InputReader>> {
+        Ok(Box::new(ProcessInputReader))
+    }
+}
+
+/// The reader of a [`ProcessInputEndpoint`], which takes every command and does nothing.
+struct ProcessInputReader;
+
+impl InputReader for ProcessInputReader {
+    fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+        self
+    }
+
+    fn request(&self, _command: InputReaderCommand) {}
+
+    fn is_closed(&self) -> bool {
+        false
+    }
 }
 
 impl DeCollectionHandle for RecordingHandle {
@@ -1205,6 +1263,7 @@ impl DeCollectionHandle for RecordingHandle {
             endpoint: self.endpoint.clone(),
             reports: self.reports.clone(),
             refused: self.refused.clone(),
+            process: self.process.clone(),
         })
     }
 
@@ -1214,6 +1273,7 @@ impl DeCollectionHandle for RecordingHandle {
             endpoint: Some(endpoint_name.to_string()),
             reports: self.reports.clone(),
             refused: self.refused.clone(),
+            process: self.process.clone(),
         })
     }
 
@@ -1229,6 +1289,28 @@ impl DeCollectionHandle for RecordingHandle {
             .push((endpoint, records, position));
         self.inner.flushed(records, resume)
     }
+
+    fn process_endpoint(
+        &self,
+        endpoint_name: &str,
+        config: &ConnectorConfig,
+        consumer: Box<dyn InputConsumer>,
+    ) -> Option<anyhow::Result<Box<dyn IntegratedInputEndpoint>>> {
+        let Some(process) = &self.process else {
+            return self.inner.process_endpoint(endpoint_name, config, consumer);
+        };
+        process
+            .taken
+            .lock()
+            .unwrap()
+            .push((endpoint_name.to_string(), config.clone(), consumer));
+        if process.fails {
+            return Some(Err(anyhow!(
+                "the engine cannot start the connector's process"
+            )));
+        }
+        Some(Ok(Box::new(ProcessInputEndpoint)))
+    }
 }
 
 /// A catalog that serves an engine's tables through handles that record the flush reports,
@@ -1242,12 +1324,14 @@ struct RecordingCatalog {
 }
 
 impl RecordingCatalog {
-    /// Wraps `inner`.  The handles record the flush reports in `reports`, and refuse the
-    /// reports of the endpoint `refused`, if any.
+    /// Wraps `inner`.  The handles record the flush reports in `reports`, refuse the
+    /// reports of the endpoint `refused`, if any, and take the input connectors in a process
+    /// of their own in `process`, if any.
     fn new(
         inner: Box<dyn CircuitCatalog>,
         reports: Arc<Mutex<Vec<FlushReport>>>,
         refused: Option<&str>,
+        process: Option<ProcessInputs>,
     ) -> Self {
         let tables = inner
             .input_iter()
@@ -1257,6 +1341,7 @@ impl RecordingCatalog {
                     endpoint: None,
                     reports: reports.clone(),
                     refused: refused.map(str::to_string),
+                    process: process.clone(),
                 };
                 let table = InputCollectionHandle::new(
                     table.schema.clone(),
@@ -1338,7 +1423,12 @@ fn controller_that_records_flush_reports(
         let reports = reports.clone();
         move |params| {
             let mut circuit = factory(params)?;
-            circuit.catalog = Box::new(RecordingCatalog::new(circuit.catalog, reports, refused));
+            circuit.catalog = Box::new(RecordingCatalog::new(
+                circuit.catalog,
+                reports,
+                refused,
+                None,
+            ));
             Ok(circuit)
         }
     });
@@ -19485,5 +19575,462 @@ pub fn no_record_value_in_the_log(engine: &dyn PipelineTestEngine) {
         errors.iter().any(|e| e.to_string().contains(OUTPUT_MARKER))
     };
     wait(has_output_error, default_timeout_ms()).unwrap();
+    controller.stop().unwrap();
+}
+
+/// The configuration of an input connector of the table `test_input1` that runs in a process
+/// of its own, with the extra fields in `extra`. Its topic is a secret that no directory
+/// holds, so a pipeline that resolved the connector's secrets would fail on it.
+fn process_input_config(extra: serde_json::Value) -> serde_json::Value {
+    let mut config = json!({
+        "stream": "test_input1",
+        "transport": {"name": "kafka_input", "config": {
+            "topic": "${secret:kubernetes:absent/topic}",
+            "bootstrap.servers": "127.0.0.1:1"
+        }},
+        "format": {"name": "json"},
+        "process": {"address": "http://127.0.0.1:1", "commit_interval": "500ms"}
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    config
+}
+
+/// A pipeline on an engine that runs no input connector in a process of its own refuses to
+/// start with one, and the refusal comes before the connector's secrets are read.
+#[engine_test(requires(RefusesProcessInput))]
+pub fn a_pipeline_refuses_an_input_connector_in_a_process(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 1,
+        "inputs": {"orders": process_input_config(json!({}))},
+    }))
+    .unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let Err(error) = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    ) else {
+        panic!("the pipeline started with an input connector in a process");
+    };
+    assert_eq!(
+        error.to_string(),
+        "invalid controller configuration: invalid transport configuration for endpoint \
+         'orders': 'process' is set, but this \
+         pipeline runs no input connector in a process of its own; remove 'process' from the \
+         connector's configuration to run the connector in the pipeline"
+    );
+}
+
+/// An input connector in a process of its own that the coordinator distributes is refused,
+/// whether or not it sets `distributed`, whatever the engine.
+#[engine_test]
+pub fn a_distributed_input_connector_in_a_process_is_refused(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "inputs": {}})).unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let controller = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    let activation = super::distribution::ActivationInput {
+        distribution: feldera_types::coordination::InputDistribution { home: 0 },
+        choice: None,
+        synchronized: false,
+    };
+    let refusal = |reason: &str| {
+        format!(
+            "invalid controller configuration: invalid transport configuration for \
+             endpoint 'orders': {reason}"
+        )
+    };
+    let cases = [
+        (
+            json!({}),
+            refusal(
+                "the coordinator distributed a connector that does not set the 'distributed' \
+                 property",
+            ),
+        ),
+        (
+            json!({"distributed": true}),
+            refusal("an input connector that sets 'process' cannot set 'distributed'"),
+        ),
+    ];
+    for (extra, expected) in cases {
+        let endpoint_config: InputEndpointConfig =
+            serde_json::from_value(process_input_config(extra)).unwrap();
+        let error = controller
+            .inner
+            .connect_input("orders", &endpoint_config, None, Some(&activation))
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+    controller.stop().unwrap();
+}
+
+/// The configuration of an output connector of the view `test_output1` that runs in a
+/// process of its own, with the extra fields in `extra`. Its topic is a secret that no
+/// directory holds, so a pipeline that resolved the connector's secrets would fail on it.
+fn process_output_config(extra: serde_json::Value) -> serde_json::Value {
+    let mut config = json!({
+        "stream": "test_output1",
+        "transport": {"name": "kafka_output", "config": {
+            "topic": "${secret:kubernetes:absent/topic}",
+            "bootstrap.servers": "127.0.0.1:1"
+        }},
+        "format": {"name": "json"},
+        "process": {"address": "http://127.0.0.1:1"}
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    config
+}
+
+/// A pipeline on an engine that runs no output connector in a process of its own refuses to
+/// start with one, and the refusal comes before the connector's secrets are read.
+#[engine_test(requires(RefusesProcessOutput))]
+pub fn a_pipeline_refuses_an_output_connector_in_a_process(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    // With an address, and with none: an empty `process` is valid, so it reaches the refusal.
+    for process in [json!({}), json!({"process": {}})] {
+        let config: PipelineConfig = serde_json::from_value(json!({
+            "name": "test",
+            "workers": 1,
+            "outputs": {"orders": process_output_config(process)},
+        }))
+        .unwrap();
+        let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+        let Err(error) = Controller::with_test_config(
+            factory,
+            &engine.open_storage(),
+            &config,
+            Box::new(|e, _| panic!("error: {e}")),
+        ) else {
+            panic!("the pipeline started with an output connector in a process");
+        };
+        assert_eq!(
+            error.to_string(),
+            "invalid controller configuration: invalid transport configuration for endpoint \
+             'orders': 'process' is set, but this \
+             pipeline runs no output connector in a process of its own; remove 'process' from \
+             the connector's configuration to run the connector in the pipeline"
+        );
+    }
+}
+
+/// An output connector that runs in a process of its own cannot set what the pipeline does
+/// between the circuit and the transport, nor a commit interval, whatever the engine.
+#[engine_test]
+pub fn an_output_connector_in_a_process_refuses_what_runs_in_the_pipeline(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "outputs": {}})).unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let controller = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    let cases = [
+        (json!({"distributed": true}), "'distributed'"),
+        (json!({"index": "i"}), "'index'"),
+        (json!({"send_snapshot": true}), "'send_snapshot'"),
+        (
+            json!({"enable_output_buffer": true}),
+            "'enable_output_buffer'",
+        ),
+        (
+            json!({"postprocessor": [{"name": "p", "config": {}}]}),
+            "'postprocessor'",
+        ),
+        (
+            json!({"process": {"commit_interval": "1s"}}),
+            "'commit_interval' in 'process'",
+        ),
+    ];
+    for (extra, refused) in cases {
+        let endpoint_config: OutputEndpointConfig =
+            serde_json::from_value(process_output_config(extra)).unwrap();
+        let error = controller
+            .inner
+            .connect_output("orders", &endpoint_config, None)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid controller configuration: invalid transport configuration for \
+                 endpoint 'orders': an output connector \
+                 that sets 'process' cannot set {refused}"
+            )
+        );
+    }
+    controller.stop().unwrap();
+}
+
+/// A controller with no connectors whose input handles take the input connectors in a
+/// process of their own, as an engine that runs them does, and fail each one if `fails`. It
+/// reports each error to `error_cb`.
+///
+/// Returns the controller and the connectors that its handles took.
+fn controller_that_takes_process_inputs(
+    engine: &dyn PipelineTestEngine,
+    fails: bool,
+    error_cb: ControllerErrorCallback,
+) -> (Controller, ProcessInputs) {
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "inputs": {}})).unwrap();
+    let process = ProcessInputs {
+        fails,
+        ..ProcessInputs::default()
+    };
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let taking: CircuitFactory = Box::new({
+        let process = process.clone();
+        move |params| {
+            let mut circuit = factory(params)?;
+            circuit.catalog = Box::new(RecordingCatalog::new(
+                circuit.catalog,
+                Arc::default(),
+                None,
+                Some(process.clone()),
+            ));
+            Ok(circuit)
+        }
+    });
+    let controller =
+        Controller::with_test_config(taking, &engine.open_storage(), &config, error_cb).unwrap();
+    (controller, process)
+}
+
+/// An engine that runs input connectors in processes of their own takes each one with its
+/// secret references unresolved, and the pipeline reports the engine's failure to start one
+/// as the connector's transport error.
+#[engine_test]
+pub fn an_engine_takes_an_input_connector_in_a_process_with_its_secrets_unresolved(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    for fails in [false, true] {
+        let (controller, process) = controller_that_takes_process_inputs(
+            engine,
+            fails,
+            Box::new(|e, _| panic!("error: {e}")),
+        );
+        let endpoint_config: InputEndpointConfig =
+            serde_json::from_value(process_input_config(json!({}))).unwrap();
+        let result =
+            controller
+                .inner
+                .add_input_endpoint("orders", endpoint_config.clone(), None, None);
+        {
+            let taken = process.taken.lock().unwrap();
+            assert_eq!(taken.len(), 1);
+            assert_eq!(taken[0].0, "orders");
+            assert_eq!(taken[0].1, endpoint_config.connector_config);
+        }
+        if fails {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "FATAL error on input endpoint 'orders': the engine cannot start the connector's \
+                 process"
+            );
+        } else {
+            result.unwrap();
+        }
+        controller.stop().unwrap();
+    }
+}
+
+/// The pipeline redacts the plain credentials of an input connector in a process of its own
+/// from the errors that the engine reports for it, and keeps the names of its secret
+/// references, which are no credentials.
+#[engine_test]
+pub fn an_input_connector_in_a_process_has_its_plain_credentials_redacted(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let password = "process-password-8396";
+    let reference = "${secret:kubernetes:kafka/key-password}";
+    // The test reports an error on purpose; the status shows it.
+    let (controller, process) =
+        controller_that_takes_process_inputs(engine, false, Box::new(|_, _| {}));
+    let mut config = process_input_config(json!({}));
+    config["transport"]["config"]["sasl.password"] = json!(password);
+    config["transport"]["config"]["ssl.key.password"] = json!(reference);
+    let endpoint_config: InputEndpointConfig = serde_json::from_value(config).unwrap();
+    controller
+        .inner
+        .add_input_endpoint("orders", endpoint_config, None, None)
+        .unwrap();
+    process.taken.lock().unwrap()[0].2.error(
+        false,
+        anyhow!("the broker refused {password} for {reference}"),
+        None,
+    );
+    let status =
+        serde_json::to_string(&controller.input_endpoint_status("orders").unwrap()).unwrap();
+    assert!(!status.contains(password), "{status}");
+    assert!(
+        status.contains(&format!("the broker refused [REDACTED] for {reference}")),
+        "{status}"
+    );
+    controller.stop().unwrap();
+}
+
+/// An engine that runs output connectors in processes of their own takes one with no format,
+/// as a Delta Lake connector has, and the pipeline builds no encoder for one with a format:
+/// an Avro format whose registry does not answer does not stop it.
+#[engine_test]
+pub fn an_output_connector_in_a_process_needs_no_format(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let script = OutputScript::default();
+    let (controller, _input_files) = scripted_controller(engine, &script);
+    let delta = json!({
+        "stream": "test_output1",
+        "transport": {"name": "delta_table_output", "config": {
+            "uri": "s3://bucket/orders",
+            "mode": "truncate"
+        }},
+        "process": {}
+    });
+    let avro = json!({
+        "stream": "test_output1",
+        "transport": {"name": "kafka_output", "config": {
+            "topic": "orders",
+            "bootstrap.servers": "127.0.0.1:1"
+        }},
+        "format": {"name": "avro", "config": {"registry_urls": ["http://127.0.0.1:1"]}},
+        "process": {}
+    });
+    for config in [delta, avro] {
+        let endpoint_config: OutputEndpointConfig = serde_json::from_value(config).unwrap();
+        let endpoint_id = controller
+            .inner
+            .connect_output(SCRIPTED, &endpoint_config, None)
+            .unwrap();
+        controller.disconnect_output(&endpoint_id);
+    }
+    controller.stop().unwrap();
+}
+
+/// What an engine reports through an output endpoint's callbacks counts as transmitted, and
+/// the callbacks read the endpoint's totals back; an endpoint that the controller does not
+/// hold has none.
+#[engine_test]
+pub fn output_callbacks_count_and_read_what_an_endpoint_transmitted(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let dir = TempDir::new().unwrap();
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "outputs": {}})).unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let controller = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    let endpoint_config: OutputEndpointConfig = serde_json::from_value(json!({
+        "stream": "test_output1",
+        "transport": {"name": "file_output", "config": {"path": dir.path().join("out.csv")}},
+        "format": {"name": "csv"},
+    }))
+    .unwrap();
+    let endpoint_id = controller
+        .inner
+        .connect_output("out", &endpoint_config, None)
+        .unwrap();
+    let callbacks = |endpoint_id| super::OutputCallbacks {
+        controller: Arc::downgrade(&controller.inner),
+        endpoint_id,
+        endpoint_name: "out".to_string(),
+    };
+
+    let before = callbacks(endpoint_id).total_transmitted().unwrap();
+    callbacks(endpoint_id).transmitted(30, 3);
+    callbacks(endpoint_id).transmitted(12, 1);
+    assert_eq!(
+        callbacks(endpoint_id).total_transmitted(),
+        Some(TransmittedTotals {
+            records: before.records + 4,
+            bytes: before.bytes + 42,
+        })
+    );
+    assert_eq!(callbacks(endpoint_id + 1000).total_transmitted(), None);
+
+    // Output that an engine reports for an endpoint that the controller has removed is
+    // dropped: it neither panics nor counts toward another endpoint.
+    controller.disconnect_output(&endpoint_id);
+    callbacks(endpoint_id).transmitted(30, 3);
+    assert_eq!(callbacks(endpoint_id).total_transmitted(), None);
+    controller.stop().unwrap();
+}
+
+/// An input connector that runs in a process of its own cannot set `soft_delete`,
+/// `distributed`, or a preprocessor, and its queue limits are checked, whatever the engine.
+#[engine_test]
+pub fn an_input_connector_in_a_process_refuses_what_runs_in_the_pipeline(
+    engine: &dyn PipelineTestEngine,
+) {
+    init_test_logger();
+    let config: PipelineConfig =
+        serde_json::from_value(json!({"name": "test", "workers": 1, "inputs": {}})).unwrap();
+    let factory = engine.circuit_factory(&identity(&[None]), None).unwrap();
+    let controller = Controller::with_test_config(
+        factory,
+        &engine.open_storage(),
+        &config,
+        Box::new(|e, _| panic!("error: {e}")),
+    )
+    .unwrap();
+    let refusal = |refused: &str| {
+        format!(
+            "invalid controller configuration: invalid transport configuration for \
+             endpoint 'orders': an input connector \
+             that sets 'process' cannot set {refused}"
+        )
+    };
+    let cases = [
+        (json!({"soft_delete": true}), refusal("'soft_delete'")),
+        (json!({"distributed": true}), refusal("'distributed'")),
+        (
+            json!({"preprocessor": [{"name": "p", "message_oriented": true, "config": {}}]}),
+            refusal("'preprocessor'"),
+        ),
+        // The pipeline still checks what it can of a configuration that it hands on whole.
+        (
+            json!({"max_queued_records": 0}),
+            "invalid controller configuration: invalid backpressure configuration for \
+             endpoint 'orders': 'max_queued_records' must be greater than 0"
+                .to_string(),
+        ),
+    ];
+    for (extra, expected) in cases {
+        let endpoint_config: InputEndpointConfig =
+            serde_json::from_value(process_input_config(extra)).unwrap();
+        let error = controller
+            .inner
+            .add_input_endpoint("orders", endpoint_config, None, None)
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
     controller.stop().unwrap();
 }

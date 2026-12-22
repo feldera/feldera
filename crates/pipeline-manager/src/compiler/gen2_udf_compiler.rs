@@ -63,7 +63,7 @@ pub(super) async fn perform_gen2_udf_compilation(
     pipeline_id: PipelineId,
     pipeline_name_for_log: &str,
     program_version: Version,
-    program_info: &ProgramInfo,
+    program_info: ProgramInfo,
     profile: &CompilationProfile,
     udf_rust: &str,
     udf_toml: &str,
@@ -121,7 +121,7 @@ pub(super) async fn perform_gen2_udf_compilation(
     )
     .await?;
     let program_info = reference_udf_library(
-        program_info.to_pipeline_config_program_info(),
+        program_info.into_pipeline_config_program_info(),
         udf_library.clone(),
     )?;
     let program_info_integrity_checksum = deliver_gen2_program_info(

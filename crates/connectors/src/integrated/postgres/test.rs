@@ -4606,9 +4606,10 @@ pub mod cdc_privileges;
 #[cfg(feature = "with-postgres-cdc")]
 pub mod cdc_tests {
     use crate::{
-        Controller,
-        integrated::postgres::test::{
-            pg::pg_connect, postgres_cdc_ssl_config, postgres_url, unique_pg_name,
+        Controller, PipelineState,
+        integrated::postgres::{
+            cdc_input::PostgresCdcInputReader,
+            test::{pg::pg_connect, postgres_cdc_ssl_config, postgres_url, unique_pg_name},
         },
         test::{
             engine_test,
@@ -5818,13 +5819,16 @@ col_int_array   INTEGER[]
         let output_file = NamedTempFile::new().unwrap();
         let output_path = output_file.path().to_owned();
 
-        let (controller, err_receiver) = cdc_simple_test_circuit(
-            engine,
-            &url,
-            &publication,
-            &format!("public.{table_name}"),
-            &output_path,
-        );
+        // By default, the connector can hold a change for 10 s to fill a batch. The check below
+        // waits only 2 s for a row that the pause did not stop, so use a much shorter time.
+        let connector_config = json!({
+            "uri": cdc_connector_url(&url),
+            "publication": publication,
+            "source_table": format!("public.{table_name}"),
+            "batch": { "max_fill_ms": 100 },
+        });
+        let (controller, err_receiver) =
+            build_simple_cdc_test_circuit(engine, connector_config, &output_path).unwrap();
 
         controller.start();
 
@@ -5843,26 +5847,43 @@ col_int_array   INTEGER[]
             err_receiver.try_recv()
         );
 
-        controller.pause_input_endpoint("cdc_in").unwrap();
+        // The first row can come from the initial copy. Wait for one more, so that the connector
+        // streams changes before the pause.
+        table.execute(&format!(
+            "INSERT INTO {table_name} VALUES (2, true, 20, 'streamed')"
+        ));
         wait(
-            || {
-                controller
-                    .is_input_endpoint_paused("cdc_in")
-                    .unwrap_or(false)
-            },
-            10_000,
+            || has_insert_id(&read_output_json(&output_path), 2) || !err_receiver.is_empty(),
+            60_000,
         )
-        .expect("timeout: CDC input endpoint did not report paused");
+        .expect("timeout: CDC pause/unpause test did not receive the streamed row");
+        assert!(
+            err_receiver.is_empty(),
+            "unexpected error while streaming: {:?}",
+            err_receiver.try_recv()
+        );
+
+        // `is_input_endpoint_paused` is true as soon as the pause is requested, while the worker
+        // can still accept rows. Wait until the pause reaches the worker.
+        controller.pause_input_endpoint("cdc_in").unwrap();
+        let reader = controller
+            .get_input_endpoint("cdc_in")
+            .unwrap()
+            .as_any()
+            .downcast::<PostgresCdcInputReader>()
+            .unwrap();
+        wait(|| reader.state() == PipelineState::Paused, 10_000)
+            .expect("timeout: the pause did not reach the CDC connector");
 
         table.execute(&format!(
-            "INSERT INTO {table_name} VALUES (2, false, 20, 'while_paused')"
+            "INSERT INTO {table_name} VALUES (3, false, 30, 'while_paused')"
         ));
 
         std::thread::sleep(std::time::Duration::from_secs(2));
         let rows = read_output_json(&output_path);
         assert!(
-            !has_insert_id(&rows, 2),
-            "paused CDC input delivered row id=2 before unpause: {rows:?}"
+            !has_insert_id(&rows, 3),
+            "paused CDC input delivered row id=3 before unpause: {rows:?}"
         );
         assert!(
             err_receiver.is_empty(),
@@ -5882,7 +5903,7 @@ col_int_array   INTEGER[]
         .expect("timeout: CDC input endpoint did not report unpaused");
 
         wait(
-            || has_insert_id(&read_output_json(&output_path), 2) || !err_receiver.is_empty(),
+            || has_insert_id(&read_output_json(&output_path), 3) || !err_receiver.is_empty(),
             60_000,
         )
         .expect("timeout: CDC pause/unpause test did not receive row after unpause");
@@ -6310,6 +6331,9 @@ col_int_array   INTEGER[]
             err_receiver_1.is_empty(),
             "unexpected errors in first pipeline run"
         );
+
+        // A stop before etl completes the initial sync makes the next start copy the table again.
+        wait_for_etl_sync_completed(&mut table);
 
         // Insert a second row while the pipeline is running.
         table.execute(&format!(

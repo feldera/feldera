@@ -473,6 +473,46 @@ fn delta_snapshot_transaction_starts(pipeline: &Controller) -> u64 {
     )
 }
 
+/// Asserts that this run of the Delta input connector loads `expected` records from its snapshot.
+///
+/// The connector counts the records of a group after it queues them, so the rows can reach the
+/// output before the metric counts them. The function waits for the count before it checks it.
+///
+/// # Arguments
+///
+/// * `pipeline` - The pipeline, which has output every row of the snapshot.
+/// * `expected` - The number of records.
+/// * `message` - What the count must show, for the panic.
+fn assert_delta_snapshot_records(pipeline: &Controller, expected: u64, message: &str) {
+    let records =
+        || delta_connector_counter(pipeline, "input_connector_delta_snapshot_records_total");
+    // On a timeout, the assertion reports the count.
+    let _ = wait(|| records() >= expected, 10_000);
+    assert_eq!(records(), expected, "{message}");
+}
+
+/// Pauses the Delta input endpoint and waits until the pause reaches the connector's worker.
+///
+/// `Controller::is_input_endpoint_paused` is true as soon as the pause is requested, while the
+/// worker can still read new table versions.
+///
+/// # Arguments
+///
+/// * `pipeline` - The pipeline that runs the endpoint.
+fn pause_delta_input(pipeline: &Controller) {
+    pipeline
+        .pause_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
+        .unwrap();
+    let reader = pipeline
+        .get_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
+        .unwrap()
+        .as_any()
+        .downcast::<super::input::DeltaTableInputReader>()
+        .unwrap();
+    wait(|| reader.state() == PipelineState::Paused, 60_000)
+        .expect("timeout waiting for the pause to reach the connector");
+}
+
 /// Connector phase (`0` = loading snapshot, `1` = follow, `2` = completed).
 fn delta_connector_phase(pipeline: &Controller) -> u64 {
     delta_connector_counter(pipeline, "input_connector_delta_phase")
@@ -1043,31 +1083,11 @@ async fn run_catchup_lag_experiment(
             wait_input_endpoint_unhealthy(&pipeline, 60_000);
         }
         if snapshot_and_follow || round > 0 {
-            pipeline
-                .pause_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
-                .unwrap();
-            wait(
-                || {
-                    pipeline
-                        .is_input_endpoint_paused(DELTA_TEST_INPUT_ENDPOINT)
-                        .unwrap_or(false)
-                },
-                60_000,
-            )
-            .expect("timeout waiting for input endpoint to pause");
+            pause_delta_input(&pipeline);
         }
         #[cfg(unix)]
         if pause_during_listing {
-            // The pause reaches the connector asynchronously. Wait for it, then let the listing
-            // succeed while paused.
-            let reader = pipeline
-                .get_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
-                .unwrap()
-                .as_any()
-                .downcast::<super::input::DeltaTableInputReader>()
-                .unwrap();
-            wait(|| reader.state() == PipelineState::Paused, 60_000)
-                .expect("timeout waiting for the pause to reach the connector");
+            // Let the listing succeed while the connector is paused.
             restore_delta_input_table_read_permission(std::mem::take(&mut listing_restore))
                 .unwrap_or_else(|e| panic!("round {round}: unblock listing of the delta log: {e}"));
             wait_input_endpoint_healthy(&pipeline, 60_000);
@@ -6575,18 +6595,7 @@ async fn run_change_feed_transaction_burst(
     wait_or_connector_error(&pipeline, &output, &basic_relation(), &initial, &errors).await;
 
     // Pause, so the three commits below become one backlog.
-    pipeline
-        .pause_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
-        .unwrap();
-    wait(
-        || {
-            pipeline
-                .is_input_endpoint_paused(DELTA_TEST_INPUT_ENDPOINT)
-                .unwrap_or(false)
-        },
-        60_000,
-    )
-    .expect("timeout waiting for the input endpoint to pause");
+    pause_delta_input(&pipeline);
     let transactions_before = delta_follow_transaction_starts(&pipeline);
 
     // Three commits, two of which record change data and one of which does not.
@@ -10724,12 +10733,10 @@ pub fn unordered_snapshot_chunk_resume_test(engine: &dyn PipelineTestEngine) {
         pipeline.start();
         let output = SqlIdentifier::from("test_output1");
         wait_or_connector_error(&pipeline, &output, &relation(), &data, &errors).await;
-        let resumed =
-            delta_connector_counter(&pipeline, "input_connector_delta_snapshot_records_total");
-        let unread = (FILES - hidden as i64) as u64 * ROWS_PER_FILE as u64;
-        assert_eq!(
-            resumed, unread,
-            "the last run must read only the files after the second checkpoint"
+        assert_delta_snapshot_records(
+            &pipeline,
+            (FILES - hidden as i64) as u64 * ROWS_PER_FILE as u64,
+            "the last run must read only the files after the second checkpoint",
         );
         pipeline.stop().unwrap();
     })
@@ -10791,12 +10798,10 @@ pub fn snapshot_chunk_resume_after_optimize_test(engine: &dyn PipelineTestEngine
         pipeline.start();
         let output = SqlIdentifier::from("test_output1");
         wait_or_connector_error(&pipeline, &output, &relation(), &data, &errors).await;
-        let resumed =
-            delta_connector_counter(&pipeline, "input_connector_delta_snapshot_records_total");
-        assert_eq!(
-            resumed,
+        assert_delta_snapshot_records(
+            &pipeline,
             (FILES - hidden as i64) as u64 * ROWS_PER_FILE as u64,
-            "the resumed run must read the rest of the files of its version"
+            "the resumed run must read the rest of the files of its version",
         );
         pipeline.stop().unwrap();
     })

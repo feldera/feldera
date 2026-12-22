@@ -7,6 +7,7 @@
 
 use crate::config::{ConnectorConfig, FormatConfig, TransportConfig};
 use crate::secret_redaction::{SecretRedactor, secret_redactor};
+use crate::secret_ref::MaybeSecretRef;
 
 /// Visits known credential fields as (canonical field path, value).
 ///
@@ -25,6 +26,18 @@ pub trait SensitiveValues {
     /// Registers the credential fields in the given redactor.
     fn register_sensitive_values_in(&self, redactor: &SecretRedactor) {
         self.visit_sensitive_values(&mut |_, value| redactor.register_credential(value));
+    }
+
+    /// Registers the credential fields that hold a plain value, not a secret reference, in
+    /// the given redactor and in the registry of this process. For a configuration whose
+    /// references stay unresolved: the name of a reference is not a credential.
+    fn register_plain_sensitive_values_in(&self, redactor: &SecretRedactor) {
+        self.visit_sensitive_values(&mut |_, value| {
+            if let Ok(MaybeSecretRef::String(_)) = MaybeSecretRef::new(value.to_string()) {
+                secret_redactor().register_credential(value);
+                redactor.register_credential(value);
+            }
+        });
     }
 }
 
