@@ -1879,6 +1879,32 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8458NullLagAmount() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (i1 INT, i2 INT NOT NULL);
+                CREATE VIEW v AS SELECT i1,
+                    LAG(i1, CAST(NULL AS INT)) OVER (ORDER BY i1) AS a,
+                    LAG(i1, NULL) OVER (ORDER BY i1) AS b,
+                    LEAD(i1, CAST(NULL AS INT), 5) OVER (ORDER BY i1) AS c
+                FROM t0;
+                CREATE VIEW w AS SELECT i2, LAG(i2, CAST(NULL AS INT), 5) OVER (ORDER BY i2) AS d FROM t0;""");
+        ccs.stepMultiView("INSERT INTO t0 VALUES (1, 10), (2, 20), (NULL, 30);", Map.of(
+                "v", """
+                 i1 | a   | b   | c   | weight
+                -------------------------------
+                 1  |NULL |NULL |NULL | 1
+                 2  |NULL |NULL |NULL | 1
+                NULL|NULL |NULL |NULL | 1""",
+                "w", """
+                 i2 | d   | weight
+                -------------------
+                 10 |NULL | 1
+                 20 |NULL | 1
+                 30 |NULL | 1"""));
+    }
+
+    @Test
     public void issue8424a() {
         var cc = this.getCC("""
                 CREATE TABLE a (k BIGINT, v BIGINT);

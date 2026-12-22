@@ -10,17 +10,20 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDifferentiateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLagOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
 import org.dbsp.sqlCompiler.compiler.frontend.CalciteToDBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.TypeCompiler;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPComparatorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
@@ -51,7 +54,9 @@ public class LeadLagAggregates extends WindowAggregates {
         return this.window.constants.get(constantIndex);
     }
 
-    int getLeadLagAmount(AggregateCall call) {
+    /** The LAG or LEAD amount of {@code call}, or null if the amount is NULL. */
+    @Nullable
+    Integer getLeadLagAmount(AggregateCall call) {
         List<Integer> operands = call.getArgList();
         if (operands.size() <= 1)
             // Default LAG amount is 1
@@ -60,10 +65,29 @@ public class LeadLagAggregates extends WindowAggregates {
         RexLiteral constant = this.constantArgument(operands.get(1));
         if (constant != null) {
             DBSPExpression amount = this.eComp.compile(constant);
+            if (amount.is(DBSPLiteral.class) && amount.to(DBSPLiteral.class).isNull())
+                return null;
             if (amount.is(DBSPI32Literal.class))
                 return Objects.requireNonNull(amount.to(DBSPI32Literal.class).value);
         }
         throw new UnimplementedException("Currently LAG/LEAD amount must be a compile-time constant", 457, node);
+    }
+
+    /** A Map operator that appends a NULL field for each call to each row of {@code lastOperator}:
+     * LAG and LEAD with a NULL amount give NULL, also when they have a default value.
+     * The map is not inserted in the circuit. */
+    DBSPSimpleOperator appendNulls(DBSPSimpleOperator lastOperator, boolean isLast) {
+        DBSPVariablePath row = lastOperator.getOutputZSetElementType().ref().var();
+        DBSPExpression[] nulls = new DBSPExpression[this.aggregateCalls.size()];
+        for (int i = 0; i < nulls.length; i++) {
+            DBSPType resultType = this.windowResultType.getFieldType(this.windowFieldIndex + i);
+            // Calcite makes the result nullable when the amount is nullable
+            Utilities.enforce(resultType.mayBeNull);
+            nulls[i] = resultType.none();
+        }
+        DBSPClosureExpression append = DBSPTupleExpression.flatten(
+                row.deref(), new DBSPTupleExpression(nulls)).closure(row);
+        return new DBSPMapOperator(this.node.maybeFinal(isLast), append, lastOperator.outputPort());
     }
 
     @Override
@@ -73,8 +97,10 @@ public class LeadLagAggregates extends WindowAggregates {
         // All the aggregate calls have the same arguments by construction
         AggregateCall lastCall = Utilities.last(this.aggregateCalls);
         SqlKind kind = lastCall.getAggregation().getKind();
-        int offset = kind == SqlKind.LEAD ? -1 : +1;
-        offset *= this.getLeadLagAmount(lastCall);
+        Integer amount = this.getLeadLagAmount(lastCall);
+        if (amount == null)
+            return this.appendNulls(lastOperator, isLast);
+        int offset = kind == SqlKind.LEAD ? -amount : amount;
 
         OutputPort inputIndexed = this.indexInput(lastOperator, previousPartitionKeys);
 
@@ -179,9 +205,7 @@ public class LeadLagAggregates extends WindowAggregates {
         if (lastCall.getAggregation().getKind() != kind)
             return false;
         // A call is compatible if the second argument (lag amount) has the same value
-        int arg1 = this.getLeadLagAmount(call);
-        int lastArg1 = this.getLeadLagAmount(lastCall);
-        return arg1 == lastArg1;
+        return Objects.equals(this.getLeadLagAmount(call), this.getLeadLagAmount(lastCall));
         // Arguments #0 and #2 may be different
     }
 }
