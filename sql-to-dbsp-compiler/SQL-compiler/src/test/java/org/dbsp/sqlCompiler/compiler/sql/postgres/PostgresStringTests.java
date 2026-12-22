@@ -864,6 +864,21 @@ public class PostgresStringTests extends SqlIoTest {
                  f""");
     }
 
+    @Test
+    public void testILikeNonAscii() {
+        this.qs("""
+                SELECT 'É' ILIKE 'é' AS t, 'É' NOT ILIKE 'é' AS f, 'É' LIKE 'é' AS f0;
+                 t | f | f0
+                ---+---+----
+                 t | f | f
+                (1 row)
+
+                SELECT 'É%' ILIKE 'é#%' ESCAPE '#' AS t, 'Éa' ILIKE 'é#%' ESCAPE '#' AS f;
+                 t | f
+                ---+---
+                 t | f
+                (1 row)""");
+    }
 
     @Test
     public void testLikeCombinations() {
