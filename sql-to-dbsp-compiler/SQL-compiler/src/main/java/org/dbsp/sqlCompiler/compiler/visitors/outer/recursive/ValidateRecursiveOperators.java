@@ -2,6 +2,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.recursive;
 
 import org.dbsp.sqlCompiler.circuit.operator.DBSPApply2Operator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPApplyOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainKeysOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
@@ -56,6 +57,11 @@ public class ValidateRecursiveOperators extends CircuitVisitor {
     @Override
     public void postorder(DBSPApply2Operator node) {
         this.reject(node, "apply2", true);
+    }
+
+    @Override
+    public void postorder(DBSPAsofJoinOperator node) {
+        this.reject(node, "ASOF JOIN", false);
     }
 
     @Override

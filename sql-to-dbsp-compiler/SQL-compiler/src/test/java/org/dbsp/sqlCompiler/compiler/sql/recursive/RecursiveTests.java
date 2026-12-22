@@ -651,4 +651,14 @@ public class RecursiveTests extends BaseSQLTests {
                 CREATE VIEW V AS SELECT COUNT(*) OVER (ORDER BY v) v FROM W;""";
         this.statementsFailingInCompilation(sql, "Unsupported operation 'OVER' in recursive code");
     }
+
+    @Test
+    public void asofJoinInRecursiveView() {
+        String sql = """
+                CREATE TABLE T(id BIGINT NOT NULL, ts TIMESTAMP NOT NULL);
+                DECLARE RECURSIVE VIEW V(id BIGINT NOT NULL, ts TIMESTAMP NOT NULL);
+                CREATE VIEW V AS SELECT * FROM T UNION
+                SELECT T.id, T.ts FROM T LEFT ASOF JOIN V MATCH_CONDITION (V.ts <= T.ts) ON T.id = V.id;""";
+        this.statementsFailingInCompilation(sql, "Unsupported operation 'ASOF JOIN' in recursive code");
+    }
 }
