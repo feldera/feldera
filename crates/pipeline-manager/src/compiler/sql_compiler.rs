@@ -248,7 +248,7 @@ pub(crate) async fn attempt_end_to_end_sql_compilation(
                             config,
                             pipeline.id,
                             pipeline.program_version,
-                            &program_info.to_pipeline_config_program_info(),
+                            &program_info.into_pipeline_config_program_info(),
                         )
                         .await
                     }

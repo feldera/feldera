@@ -62,6 +62,14 @@ pub const PIPELINE_COLUMNS_MONITORING: &str =
      p.staged_program_status_since
      ";
 
+/// The columns that decide a program status transition, for [`parse_pipeline_row_program_status`].
+pub const PIPELINE_COLUMNS_PROGRAM_STATUS: &str =
+    "p.program_version, p.program_status, p.program_error, p.refresh_version,
+     p.deployment_resources_status,
+     p.staged_platform_version, p.staged_program_version, p.staged_program_status,
+     p.staged_program_status_since, p.staged_program_error
+     ";
+
 /// Minimal subset of pipeline columns used to parse a row into an
 /// [`ExtendedPipelineDescrEventInfo`]: only the status fields recorded with a
 /// pipeline monitor event.
@@ -181,6 +189,48 @@ pub fn parse_pipeline_row_monitoring(row: &Row) -> Result<ExtendedPipelineDescrM
         deployment_runtime_desired_status: parse_from_row_deployment_runtime_desired_status(row)?,
         deployment_runtime_desired_status_since: parse_from_row_deployment_runtime_desired_status_since(row),
         staged_program: parse_from_row_staged_program_status(row)?,
+    })
+}
+
+/// The state of the active or the staged program that a program status transition starts from.
+pub struct ProgramStatusDescr {
+    /// The program is the staged one.
+    pub is_staged: bool,
+    pub program_version: Version,
+    pub program_status: ProgramStatus,
+    pub program_error: ProgramError,
+    pub refresh_version: Version,
+    pub deployment_resources_status: ResourcesStatus,
+}
+
+/// Parses the state of the program with version `program_version`: the staged program if it has
+/// that version, and the active program otherwise.
+pub fn parse_pipeline_row_program_status(
+    row: &Row,
+    program_version: Version,
+) -> Result<ProgramStatusDescr, DBError> {
+    let staged = parse_from_row_staged_program_status(row)?
+        .filter(|staged| staged.program_version == program_version);
+    let is_staged = staged.is_some();
+    let (program_version, program_status, program_error) = match staged {
+        Some(staged) => (
+            staged.program_version,
+            staged.program_status,
+            deserialize_program_error_with_default(&row.get::<_, String>("staged_program_error")),
+        ),
+        None => (
+            parse_from_row_program_version(row),
+            parse_from_row_program_status(row)?,
+            parse_from_row_program_error(row),
+        ),
+    };
+    Ok(ProgramStatusDescr {
+        is_staged,
+        program_version,
+        program_status,
+        program_error,
+        refresh_version: parse_from_row_refresh_version(row),
+        deployment_resources_status: parse_from_row_deployment_resources_status(row)?,
     })
 }
 
