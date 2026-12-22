@@ -1440,6 +1440,22 @@ public class Regression3Tests extends SqlIoTest {
 
     /** A window read by two filters. Validated on Postgres */
     @Test
+    public void issue8458EqualAfterInnerCSE() {
+        // The two Map operators differ only in a clone until InnerCSE runs
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (i0 INT NOT NULL, s0 VARCHAR);
+                CREATE VIEW v0 AS SELECT UPPER(c) AS u, LOWER(c) AS l
+                FROM (SELECT CASE WHEN i0 = i0 THEN i0 END p, s0 || s0 c FROM t0) WHERE p IS NOT NULL;
+                CREATE VIEW v1 AS SELECT UPPER(s0 || s0) AS u, LOWER(s0 || s0) AS l FROM t0;""");
+        String expected = """
+                 u    | l    | weight
+                ----------------------
+                 ABAB| abab| 1
+                NULL |NULL | 1""";
+        ccs.stepMultiView("INSERT INTO t0 VALUES (1, 'aB'), (2, NULL);", Map.of("v0", expected, "v1", expected));
+    }
+
+    @Test
     public void issue7987() {
         var ccs = this.getCCS("""
                 CREATE TABLE t (id INT, kind VARCHAR, ts VARCHAR);
