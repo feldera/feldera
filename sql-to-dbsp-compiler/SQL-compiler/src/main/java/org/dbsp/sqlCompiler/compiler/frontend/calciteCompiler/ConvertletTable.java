@@ -823,7 +823,10 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                     call.getParserPosition(), call, value, validator, rexBuilder, safe);
         }
 
-        if (SqlUtil.isNullLiteral(left, false)) {
+        // A NULL literal operand already has the target type, so convertCast returns it without a CAST call.
+        // Under GROUP BY NULL the operand converts to a reference to the group key, whose type is NULL,
+        // and convertCast builds the CAST call.
+        if (SqlUtil.isNullLiteral(left, false) && arg instanceof RexLiteral) {
             validator.setValidatedNodeType(left, arg.getType());
             return arg;
         }
