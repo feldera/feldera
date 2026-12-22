@@ -181,10 +181,16 @@ The one exception to this is `/stop?force=false`, which will result in a forcefu
 
 ### Failed and unhealthy connectors
 
-A connector that has a fatal error stops, but the pipeline continues to
-run, so the runtime status stays `Running` or `Paused`.  To find such a
-connector without reading the status of each connector, use
-`connector_stats` in `deployment_runtime_status_details`:
+A connector that has a fatal error stops working, but the pipeline
+continues to run, so the runtime status stays `Running` or `Paused`:
+
+- An input connector stops reading.  Its table gets no more input from
+  that connector.  Other connectors of the same table continue.
+- An output connector stops writing.  The output of its view after the
+  error does not reach the connector's destination.
+
+To find such a connector without reading the status of each connector,
+use `connector_stats` in `deployment_runtime_status_details`:
 
 | Field | Contents |
 |-------|----------|
