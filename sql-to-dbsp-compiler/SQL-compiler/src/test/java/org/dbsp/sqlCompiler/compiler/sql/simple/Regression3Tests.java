@@ -2018,6 +2018,37 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8458LagAmountTypes() {
+        // Validated on Postgres with INT amounts; Postgres does not accept BIGINT amounts
+        // and has no unsigned types
+        var ccs = this.getCCS("""
+                CREATE TABLE t (i1 INT);
+                CREATE VIEW v AS SELECT i1,
+                    LAG(i1, CAST(2 AS TINYINT)) OVER (ORDER BY i1) AS a,
+                    LAG(i1, CAST(1 AS SMALLINT)) OVER (ORDER BY i1) AS b,
+                    LEAD(i1, CAST(1 AS BIGINT)) OVER (ORDER BY i1) AS c,
+                    LAG(i1, CAST(1 AS TINYINT UNSIGNED)) OVER (ORDER BY i1) AS d,
+                    LEAD(i1, CAST(2 AS BIGINT UNSIGNED)) OVER (ORDER BY i1) AS e,
+                    LAG(i1, CAST(NULL AS INT UNSIGNED)) OVER (ORDER BY i1) AS f
+                FROM t;""");
+        ccs.step("INSERT INTO t VALUES (1), (2), (3), (4);", """
+                 i1 | a   | b   | c   | d   | e   | f   | weight
+                -------------------------------------------------
+                 1  |NULL |NULL | 2   |NULL | 3   |NULL | 1
+                 2  |NULL | 1   | 3   | 1   | 4   |NULL | 1
+                 3  | 1   | 2   | 4   | 2   |NULL |NULL | 1
+                 4  | 2   | 3   |NULL | 3   |NULL |NULL | 1""");
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t (i1 INT);
+                CREATE VIEW v AS SELECT LEAD(i1, CAST(-2147483648 AS BIGINT)) OVER (ORDER BY i1) AS a FROM t;""",
+                "LAG/LEAD amount must be between -2147483647 and 2147483647: -2147483648");
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t (i1 INT);
+                CREATE VIEW v AS SELECT LAG(i1, CAST(3000000000 AS INT UNSIGNED)) OVER (ORDER BY i1) AS a FROM t;""",
+                "LAG/LEAD amount must be between -2147483647 and 2147483647: 3000000000");
+    }
+
+    @Test
     public void unknownHint() {
         DBSPCompiler compiler = this.chattyCompiler();
         // Calcite logs unknown hints to stderr, unless its logger is off

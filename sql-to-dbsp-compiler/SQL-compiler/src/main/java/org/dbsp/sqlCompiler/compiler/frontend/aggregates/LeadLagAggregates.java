@@ -2,7 +2,10 @@ package org.dbsp.sqlCompiler.compiler.frontend.aggregates;
 
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Window;
+import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rex.RexLiteral;
+import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.rex.RexWindowExclusion;
 import org.apache.calcite.sql.SqlKind;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
@@ -13,8 +16,11 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPLagOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
+import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
 import org.dbsp.sqlCompiler.compiler.frontend.CalciteToDBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.TypeCompiler;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.Simplify;
+import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPComparatorExpression;
@@ -22,13 +28,14 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
-import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPIntLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -44,6 +51,20 @@ public class LeadLagAggregates extends WindowAggregates {
             throw new UnimplementedException("EXCLUDE in OVER", 457, node);
     }
 
+    /** The constant expression that a window argument refers to, or null.
+     * Calcite does not make window constants of casts to unsigned types,
+     * so the window's input computes them. */
+    @Nullable
+    RexNode constantExpression(int argIndex) {
+        RexLiteral constant = this.constantArgument(argIndex);
+        if (constant != null)
+            return constant;
+        if (!(this.window.getInput() instanceof LogicalProject project))
+            return null;
+        RexNode expression = project.getProjects().get(argIndex);
+        return RexUtil.isConstant(expression) ? expression : null;
+    }
+
     /** The LAG or LEAD amount of {@code call}, or null if the amount is NULL. */
     @Nullable
     Integer getLeadLagAmount(AggregateCall call) {
@@ -52,13 +73,20 @@ public class LeadLagAggregates extends WindowAggregates {
             // Default LAG amount is 1
             return 1;
 
-        RexLiteral constant = this.constantArgument(operands.get(1));
+        RexNode constant = this.constantExpression(operands.get(1));
         if (constant != null) {
-            DBSPExpression amount = this.eComp.compile(constant);
+            Simplify simplify = new Simplify(this.compiler.compiler());
+            IDBSPInnerNode amount = simplify.apply(this.eComp.compile(constant));
             if (amount.is(DBSPLiteral.class) && amount.to(DBSPLiteral.class).isNull())
                 return null;
-            if (amount.is(DBSPI32Literal.class))
-                return Objects.requireNonNull(amount.to(DBSPI32Literal.class).value);
+            if (amount.is(DBSPIntLiteral.class)) {
+                BigInteger value = Objects.requireNonNull(amount.to(DBSPIntLiteral.class).getValue());
+                // A symmetric range, so that LEAD can negate the amount
+                if (value.abs().bitLength() >= Integer.SIZE)
+                    throw new UnsupportedException(
+                            "LAG/LEAD amount must be between -2147483647 and 2147483647: " + value, node);
+                return value.intValue();
+            }
         }
         throw new UnimplementedException("Currently LAG/LEAD amount must be a compile-time constant", 457, node);
     }
