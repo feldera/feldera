@@ -42,6 +42,8 @@ use feldera_adapterlib::{
     },
     transport::{OutputBatchType, Resume, Watermark},
 };
+#[cfg(test)]
+use feldera_types::adapter_stats::ConnectorHealthStatus;
 use feldera_types::{
     adapter_stats::ConnectorHealth,
     config::{
@@ -61,7 +63,8 @@ use rand::thread_rng;
 use rdkafka::{
     ClientConfig, Offset, TopicPartitionList,
     consumer::{BaseConsumer, Consumer},
-    producer::{BaseRecord, Producer},
+    mocking::MockCluster,
+    producer::{BaseProducer, BaseRecord, Producer},
 };
 use rdkafka::{
     Message, Timestamp,
@@ -987,6 +990,120 @@ fn test_replay_flush_failure_is_fatal() {
     receiver.expect(vec![]);
 }
 
+/// While the broker is down, the reader is unhealthy, and it reports no error,
+/// because librdkafka retries and the reader loses nothing.  Once the broker
+/// is back, the reader is healthy again and reads on.
+#[test]
+fn a_broker_outage_is_unhealthy_and_not_an_error() {
+    init_test_logger();
+
+    let cluster = MockCluster::new(1).unwrap();
+    cluster.create_topic("outage", 1, 1).unwrap();
+    let (_endpoint, receiver, reader) = create_reader_config(
+        "outage",
+        None,
+        false,
+        json!({
+            "bootstrap.servers": cluster.bootstrap_servers(),
+            "statistics.interval.ms": "100",
+        }),
+    );
+    reader.extend();
+    let health = || receiver.inner.health.lock().unwrap().clone();
+
+    cluster.broker_down(1).unwrap();
+    wait(
+        || {
+            health().last().is_some_and(|health| {
+                matches!(health.status, ConnectorHealthStatus::Unhealthy)
+                    && health.description.as_deref().is_some_and(|description| {
+                        description.starts_with(
+                            "cannot fetch 1 of 1 partitions of topic 'outage' \
+                             (no connection to broker 1); librdkafka retries; first error: ",
+                        )
+                    })
+            })
+        },
+        30_000,
+    )
+    .unwrap_or_else(|()| panic!("the reader did not report the outage: {:?}", health()));
+
+    cluster.broker_up(1).unwrap();
+    wait(
+        || {
+            health()
+                .last()
+                .is_some_and(|health| matches!(health.status, ConnectorHealthStatus::Healthy))
+        },
+        30_000,
+    )
+    .unwrap_or_else(|()| panic!("the reader did not recover: {:?}", health()));
+    assert_eq!(receiver.inner.nonfatal_errors.load(Ordering::Acquire), 0);
+
+    let producer: BaseProducer = ClientConfig::new()
+        .set("bootstrap.servers", cluster.bootstrap_servers())
+        .create()
+        .unwrap();
+    producer
+        .send(BaseRecord::<(), _>::to("outage").payload("m0"))
+        .unwrap();
+    producer.flush(Duration::from_secs(10)).unwrap();
+    receiver.expect_buffering(1);
+}
+
+/// With 2 brokers, each the leader of one partition, a broker that is down
+/// makes the reader unhealthy for its partition only, and the reader reads on
+/// from the other partition.
+#[test]
+fn a_partial_broker_outage_names_the_broker() {
+    init_test_logger();
+
+    let cluster = MockCluster::new(2).unwrap();
+    cluster.create_topic("partial", 2, 1).unwrap();
+    let (_endpoint, receiver, reader) = create_reader_config(
+        "partial",
+        None,
+        false,
+        json!({
+            "bootstrap.servers": cluster.bootstrap_servers(),
+            "statistics.interval.ms": "100",
+        }),
+    );
+    reader.extend();
+    let health = || receiver.inner.health.lock().unwrap().clone();
+
+    // The mock cluster gives the partitions to the brokers in turn, so each
+    // broker leads one.
+    cluster.broker_down(2).unwrap();
+    wait(
+        || {
+            health().last().is_some_and(|health| {
+                matches!(health.status, ConnectorHealthStatus::Unhealthy)
+                    && health.description.as_deref().is_some_and(|description| {
+                        description.starts_with(
+                            "cannot fetch 1 of 2 partitions of topic 'partial' \
+                             (no connection to broker 2); librdkafka retries; first error: ",
+                        )
+                    })
+            })
+        },
+        30_000,
+    )
+    .unwrap_or_else(|()| panic!("the reader did not report the outage: {:?}", health()));
+
+    cluster.broker_up(2).unwrap();
+    wait(
+        || {
+            health()
+                .last()
+                .is_some_and(|health| matches!(health.status, ConnectorHealthStatus::Healthy))
+        },
+        30_000,
+    )
+    .unwrap_or_else(|()| panic!("the reader did not recover: {:?}", health()));
+    assert_eq!(receiver.inner.nonfatal_errors.load(Ordering::Acquire), 0);
+}
+
 /// A step that fails to flush its records reports a fatal error and stops,
 /// without reporting the step as complete.
 #[test]
@@ -1150,6 +1267,12 @@ struct DummyInputReceiverInner {
     /// The `unflushed` floors that the reader reported, as a coordinator
     /// sees them.
     floors: Mutex<Vec<feldera_types::coordination::InputFloor>>,
+
+    /// The health that the reader reported, in order.
+    health: Mutex<Vec<ConnectorHealth>>,
+
+    /// The number of non-fatal errors that the reader reported.
+    nonfatal_errors: AtomicUsize,
 }
 
 impl DummyInputReceiver {
@@ -1167,6 +1290,8 @@ impl DummyInputReceiver {
                 max_batch_size: AtomicUsize::new(usize::MAX),
                 coordinated: AtomicBool::new(false),
                 floors: Mutex::new(Vec::new()),
+                health: Mutex::new(Vec::new()),
+                nonfatal_errors: AtomicUsize::new(0),
             }),
             parker,
         }
@@ -1365,6 +1490,8 @@ impl InputConsumer for DummyInputConsumer {
         // would break the strict call sequence that `expect()` checks.
         if fatal {
             self.called(ConsumerCall::Error(fatal));
+        } else {
+            self.0.nonfatal_errors.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -1378,7 +1505,10 @@ impl InputConsumer for DummyInputConsumer {
 
     fn commit_transaction(&self) {}
 
-    fn update_connector_health(&self, _health: ConnectorHealth) {}
+    fn update_connector_health(&self, health: ConnectorHealth) {
+        info!("health: {health:?}");
+        self.0.health.lock().unwrap().push(health);
+    }
 }
 
 #[test]

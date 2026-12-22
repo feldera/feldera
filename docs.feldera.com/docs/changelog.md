@@ -10,6 +10,13 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (connectors): the Kafka input connector no longer reports
+  a non-fatal error when it cannot reach a broker, because librdkafka retries
+  and the connector loses no data.  It now reports unhealthy while it cannot
+  fetch from a partition that it reads, and healthy again when it can.  See
+  [Errors and health](/connectors/sources/kafka#errors-and-health)
+  ([#8311](https://github.com/feldera/feldera/issues/8311)).
+
 - Iceberg input connector: after a restart during the initial snapshot, the
   connector continues after the last group of data files that it read. See
   `snapshot_chunk_size`. An older version refuses such a checkpoint. A version
