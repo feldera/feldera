@@ -41,16 +41,6 @@ public class LeadLagAggregates extends WindowAggregates {
             throw new UnimplementedException("EXCLUDE in OVER", 457, node);
     }
 
-    /** The constant that a window argument refers to, or null if the argument is an input field.
-     * The window numbers its constants after the input fields. */
-    @Nullable
-    RexLiteral constantArgument(int argIndex) {
-        int constantIndex = argIndex - this.window.getInput().getRowType().getFieldCount();
-        if (constantIndex < 0)
-            return null;
-        return this.window.constants.get(constantIndex);
-    }
-
     int getLeadLagAmount(AggregateCall call) {
         List<Integer> operands = call.getArgList();
         if (operands.size() <= 1)

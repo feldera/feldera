@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.frontend.aggregates;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Window;
+import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.sql.SqlKind;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDifferentiateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIndexedTopKOperator;
@@ -17,6 +18,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.TypeCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteRelNode;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.IntermediateRel;
+import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPComparatorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPEqualityComparatorExpression;
@@ -109,13 +111,19 @@ public class FirstLastAggregate extends WindowAggregates {
         // The field to aggregate is the single output we produce
         List<Integer> args = this.call.getArgList();
         Utilities.enforce(args.size() == 1);
-        int fieldIndex = args.get(0);
-        if (this.call.ignoreNulls() && inputRowType.to(DBSPTypeTuple.class).getFieldType(fieldIndex).mayBeNull) {
+        int argIndex = args.get(0);
+        RexLiteral constant = this.constantArgument(argIndex);
+        DBSPExpression value = constant != null
+                ? this.eComp.compile(constant)
+                : right.deref().field(argIndex).applyCloneIfNeeded();
+        if (this.call.ignoreNulls() && value.getType().mayBeNull) {
             String agg = call.getAggregation().getKind().toString();
             throw new UnimplementedException(agg + " with IGNORE NULLS ",
                     CalciteObject.create(window));
         }
-        DBSPTupleExpression tuple = new DBSPTupleExpression(right.deref().field(fieldIndex).applyCloneIfNeeded());
+        DBSPType resultType = this.windowResultType.getFieldType(this.windowFieldIndex);
+        DBSPTupleExpression tuple = new DBSPTupleExpression(
+                value.cast(node, resultType, DBSPCastExpression.CastType.SqlUnsafe));
         DBSPClosureExpression outputProducer = tuple.closure(ignored, right);
 
         // TopK operator.
