@@ -1316,10 +1316,17 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 }
                 DBSPCastExpression.CastType safe = call.op.kind == SqlKind.SAFE_CAST ?
                         DBSPCastExpression.CastType.SqlSafe : DBSPCastExpression.CastType.SqlUnsafe;
-                if (ops.get(0).getType().is(DBSPTypeVariant.class))
-                    // Casts from variant types are always safe
-                    safe = DBSPCastExpression.CastType.SqlSafe;
-                return ops.get(0).applyCloneIfNeeded().cast(node, type, safe);
+                DBSPExpression castOperand = ops.get(0).applyCloneIfNeeded();
+                if (castOperand.getType().is(DBSPTypeVariant.class)) {
+                    // A cast from VARIANT is safe: a value, or a part of a value, that cannot convert gives NULL.
+                    // A safe cast needs a nullable result type, so for a NOT NULL type the result is unwrapped.
+                    DBSPExpression cast = castOperand.cast(
+                            node, type.withMayBeNull(true), DBSPCastExpression.CastType.SqlSafe);
+                    if (type.mayBeNull)
+                        return cast;
+                    return cast.unwrap(node, "VARIANT value cannot be converted to " + type.asSqlString());
+                }
+                return castOperand.cast(node, type, safe);
             case IS_NULL:
             case IS_NOT_NULL: {
                 if (!type.sameType(new DBSPTypeBool(CalciteObject.EMPTY, false)))

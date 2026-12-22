@@ -1114,6 +1114,19 @@ public class Regression3Tests extends SqlIoTest {
                 CREATE VIEW V AS SELECT ts, CAST(NULL AS ROW(a INT)) AS r FROM T;""");
     }
 
+    @Test
+    public void issue8458VariantCastNotNull() {
+        // k IN (NULL) is never true
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (i0 INT, s0 VARCHAR);
+                CREATE TABLE t1 (i0 INT);
+                CREATE VIEW v AS SELECT * FROM (SELECT v92 k FROM (SELECT PARSE_JSON('') v92
+                FROM t0 JOIN t0 x0 ON t0.i0 = t0.s0)) WHERE k IN (SELECT '-1' || NULL FROM t1);""");
+        ccs.step("INSERT INTO t0 VALUES (1, '1'); INSERT INTO t1 VALUES (1);", """
+                 k | weight
+                ------------""");
+    }
+
     /** AND and OR evaluate the right operand only when the left operand does not decide
      * the result; in the row (0, 0) every right operand would divide by zero. */
     @Test
