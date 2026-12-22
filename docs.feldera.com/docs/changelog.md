@@ -10,6 +10,14 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Connectors: upgraded the S2 input and output connectors to `s2-sdk` 0.57.
+  `s2_input` now anchors relative start positions (`Tail`, `TailOffset`) on
+  stream heartbeats, skips S2 command records (`fence`, `trim`) while advancing
+  checkpoints, and reports connector health during retries.  `s2_output` now
+  pipelines batched appends over a streaming session, flushes durably at the
+  end of each step, cancels waits on pipeline shutdown, and reports connector
+  health during retries.
+
 - Iceberg input connector: after a restart during the initial snapshot, the
   connector continues after the last group of data files that it read. See
   `snapshot_chunk_size`. An older version refuses such a checkpoint. A version
