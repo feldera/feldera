@@ -7338,6 +7338,112 @@ pub(super) async fn wait_or_connector_error(
     }
 }
 
+/// A follow read with `filter` `x > 100` on a DOUBLE column keeps a NaN row
+/// in a file whose max is 50, because Parquet and the Delta log leave NaN out
+/// of a column's min and max (#8086).
+#[engine_test(requires(Storage))]
+pub fn follow_filter_keeps_nan_rows_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(2, async {
+        run_filter_keeps_nan_rows_test(engine, "follow").await;
+    })
+}
+
+/// [`follow_filter_keeps_nan_rows_test`] for a NaN row in the snapshot, and
+/// another one that follow mode reads after the snapshot.
+#[engine_test(requires(Storage))]
+pub fn snapshot_and_follow_filter_keeps_nan_rows_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(2, async {
+        run_filter_keeps_nan_rows_test(engine, "snapshot_and_follow").await;
+    })
+}
+
+/// Reads a table in `mode` with `filter` `x > 100`.  The rows of
+/// [`basic_relation`] come from a Delta table with the extra column `x`, so
+/// that the output does not hold NaN, which JSON cannot hold.
+async fn run_filter_keeps_nan_rows_test(engine: &dyn PipelineTestEngine, mode: &str) {
+    use arrow::array::{Array, Float64Array};
+    use arrow::datatypes::Field as ArrowField;
+    use deltalake::kernel::PrimitiveType;
+
+    init_logging();
+
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", ArrowDataType::Int64, false),
+        ArrowField::new("b", ArrowDataType::Boolean, false),
+        ArrowField::new("s", ArrowDataType::Utf8, false),
+        ArrowField::new("x", ArrowDataType::Float64, false),
+    ]));
+    let struct_fields = [
+        ("id", PrimitiveType::Long),
+        ("b", PrimitiveType::Boolean),
+        ("s", PrimitiveType::String),
+        ("x", PrimitiveType::Double),
+    ]
+    .map(|(name, t)| StructField::new(name, DataType::Primitive(t), false));
+    let row = |id: i64| json!({ "id": id, "b": false, "i": null, "s": format!("row-{id}") });
+    let batch = |rows: &[(i64, f64)]| -> RecordBatch {
+        RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))) as Arc<dyn Array>,
+                Arc::new(rows.iter().map(|_| Some(false)).collect::<BooleanArray>()),
+                Arc::new(StringArray::from_iter_values(
+                    rows.iter().map(|r| format!("row-{}", r.0)),
+                )),
+                Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            ],
+        )
+        .unwrap()
+    };
+    async fn append(delta: DeltaTable, batch: RecordBatch) -> DeltaTable {
+        delta
+            .write(vec![batch])
+            .with_save_mode(SaveMode::Append)
+            .await
+            .unwrap()
+    }
+
+    let table_dir = TempDir::new().unwrap();
+    let table_uri = table_dir.path().display().to_string();
+    let mut delta = create_table(&table_uri, &HashMap::new(), &struct_fields).await;
+    let mut expected = Vec::new();
+    if mode == "snapshot_and_follow" {
+        // The snapshot: the NaN is in a file whose max is 50.
+        delta = append(delta, batch(&[(0, 1.0), (1, 2.0)])).await;
+        delta = append(delta, batch(&[(2, 50.0), (3, f64::NAN)])).await;
+        expected.push(row(3));
+    }
+
+    let storage_dir = TempDir::new().unwrap();
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pipeline = delta_input_controller(
+        engine,
+        &table_uri,
+        json!({ "mode": mode, "filter": "x > 100", "skip_unused_columns": true }),
+        &basic_relation(),
+        storage_dir.path(),
+        &errors,
+    )
+    .await
+    .unwrap();
+    pipeline.start();
+    let output = SqlIdentifier::from("test_output1");
+    wait_or_connector_error(&pipeline, &output, &basic_relation(), &expected, &errors).await;
+
+    // Follow mode reads each appended file.  The last one comes after the NaN
+    // row, so the wait cannot pass before the connector read it.
+    for (rows, keep) in [
+        (&[(10, 40.0), (11, 50.0), (12, f64::NAN)][..], &[12][..]),
+        (&[(20, 200.0)][..], &[20][..]),
+    ] {
+        delta = append(delta, batch(rows)).await;
+        expected.extend(keep.iter().map(|id| row(*id)));
+    }
+    wait_or_connector_error(&pipeline, &output, &basic_relation(), &expected, &errors).await;
+
+    pipeline.stop().unwrap();
+}
+
 /// A follow read under a `filter` over a Delta column the SQL table never
 /// declares admits the rows the predicate selects.
 #[engine_test(requires(Storage))]
