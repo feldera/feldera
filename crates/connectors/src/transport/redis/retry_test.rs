@@ -823,6 +823,36 @@ fn retries_the_first_connection() {
     assert_eq!(server.connections(), 3);
 }
 
+/// The health of a connector is not visible while the pipeline starts, so the
+/// endpoint gives up the first connection also with no limit on the retries.
+#[test]
+fn gives_up_the_first_connection_without_a_retry_limit() {
+    let server = FakeRedis::start(Behavior {
+        close_on_accept: usize::MAX,
+        ..Default::default()
+    });
+    let mut endpoint = new_endpoint(
+        server.url(),
+        None,
+        Duration::from_secs(5),
+        CancellationToken::new(),
+    );
+    // Only retries without an end reach 50.
+    endpoint.set_retry_delay(|retry| {
+        assert!(retry < 50, "no limit");
+        Duration::ZERO
+    });
+
+    let error = endpoint
+        .connect(Arc::new(RecordingCallbacks::default()))
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("after 10 retries"), "{error}");
+    assert!(!error.contains("increase `max_retries`"), "{error}");
+    assert_eq!(server.connections(), 11);
+}
+
 /// A wrong password stays wrong, so the endpoint does not retry it.
 #[test]
 fn does_not_retry_a_wrong_password() {

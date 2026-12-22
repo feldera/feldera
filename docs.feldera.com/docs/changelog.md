@@ -24,9 +24,9 @@ Source edition can be found on github.
   failover), or `OOM`, the connector now retries the batch on a new connection.  Before, the batch was
   lost at once.  The connector also retries the first connection when the
   pipeline starts.  Two new settings control the retries: `max_retries`
-  (`10` by default, about 2 minutes; `null` for no limit) and `timeout`
-  (`"10s"` by default).  While the connector retries, its output waits in a
-  queue, and the pipeline pauses when the queue is full.  An error that a
+  (`10` by default, about 2 minutes; `null` for no limit, except for the first
+  connection) and `timeout` (`"10s"` by default).  While the connector
+  retries, its output waits in a queue, and the pipeline pauses when the queue is full.  An error that a
   retry cannot fix fails at once: for example, a wrong password, a TLS
   certificate that is not trusted, or, on Redis 7.4 and later, a batch larger
   than the server's `client-query-buffer-limit` when the connector can read

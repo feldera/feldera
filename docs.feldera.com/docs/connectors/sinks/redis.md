@@ -28,7 +28,8 @@ You must ensure that the selected columns form a **unique key**. Using a non-uni
 * TLS parameters. See [TLS](#tls).
 * `max_retries` - Maximum number of retries of a batch, or of the first
   connection, after the first attempt. `10` by default. `0` permits no retry.
-  `null` retries until the attempt succeeds or the pipeline stops. See
+  `null` retries a batch until the attempt succeeds or the pipeline stops, and
+  the first connection at most 10 times. See
   [Connection and retries](#connection-and-retries).
 * `timeout` - Time limit for each network operation, as a duration string
   such as `"10s"`. `"10s"` by default. The connector waits at most this long
@@ -222,7 +223,10 @@ statistics, with the last error. It shows as healthy again once Redis responds.
 When the retries are used up, or the error is one that a retry cannot fix,
 such as a wrong password or a TLS certificate that is not trusted, the
 connector reports an error and the batch is lost. At startup, such an error
-stops the pipeline at once. The connector is not fault tolerant.
+stops the pipeline. This is also true with `max_retries: null`: the connector
+then retries the first connection 10 times, so that an error such as a wrong
+host name does not keep the pipeline in the initializing state. The connector
+is not fault tolerant.
 
 ### Large batches
 

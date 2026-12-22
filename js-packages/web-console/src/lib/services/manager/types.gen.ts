@@ -6045,8 +6045,10 @@ export type RedisOutputConfig = {
    * queue fills up, the pipeline pauses until the connector catches up.
    *
    * Set to `0` to disable retries, or to `null` to retry until the attempt
-   * succeeds or the pipeline stops. When the connector runs out of retries,
-   * it reports an error and drops the batch. Errors that a retry cannot
+   * succeeds or the pipeline stops. With `null`, the connector still retries
+   * the first connection at most 10 times, so that an error such as a wrong
+   * host name stops the pipeline at startup. When the connector runs out of
+   * retries, it reports an error and drops the batch. Errors that a retry cannot
    * fix, such as a wrong password, an untrusted TLS certificate, or a
    * command that Redis rejects, drop the batch immediately. At startup,
    * they stop the pipeline immediately.

@@ -39,6 +39,11 @@ const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// old connection as lost.
 const LATE_REPLY_GRACE: Duration = Duration::from_millis(100);
 
+/// The retries of the first connection if `max_retries` sets no limit. The
+/// health of a connector is not visible while the pipeline starts, so retries
+/// without an end would hide an error such as a wrong host name.
+const MAX_CONNECT_RETRIES: u32 = 10;
+
 /// The Redis setting that limits the size of a transaction. Redis 7.4 and
 /// later close the connection of a client whose queued transaction is larger
 /// (redis/redis#12961), and discard the transaction.
@@ -75,6 +80,8 @@ pub struct RedisOutputEndpoint {
     timeout: Duration,
     /// [`IDLE_RECONNECT`], or shorter in tests.
     idle_reconnect: Duration,
+    /// [`retry_delay`], or shorter in tests.
+    retry_delay: fn(u32) -> Duration,
     /// `ControllerInner::shutdown_token`, which ends the waits when the
     /// pipeline stops.
     shutdown: CancellationToken,
@@ -271,6 +278,7 @@ impl RedisOutputEndpoint {
             max_retries: config.max_retries,
             timeout,
             idle_reconnect: IDLE_RECONNECT,
+            retry_delay,
             shutdown,
             part_bytes: PART_BYTES,
             connection: None,
@@ -286,6 +294,12 @@ impl RedisOutputEndpoint {
     #[cfg(test)]
     pub(super) fn set_idle_reconnect(&mut self, idle_reconnect: Duration) {
         self.idle_reconnect = idle_reconnect;
+    }
+
+    /// Waits `retry_delay` before each retry, in place of [`retry_delay`].
+    #[cfg(test)]
+    pub(super) fn set_retry_delay(&mut self, retry_delay: fn(u32) -> Duration) {
+        self.retry_delay = retry_delay;
     }
 
     /// Sends a transaction in parts of about `part_bytes`.
@@ -669,8 +683,14 @@ impl RedisOutputEndpoint {
 
     /// Runs `operation` until it succeeds. Retries an error that a retry can
     /// fix, at most `max_retries` times, and waits longer before each retry.
+    /// The first connection always has a limit: [`MAX_CONNECT_RETRIES`] if
+    /// `max_retries` sets none.
     async fn with_retries(&mut self, operation: Operation<'_>) -> AnyResult<()> {
         let what = operation.describe();
+        let max_retries = match operation {
+            Operation::Connect => self.max_retries.or(Some(MAX_CONNECT_RETRIES)),
+            Operation::Write(_) => self.max_retries,
+        };
         let shutdown = self.shutdown.clone();
         let mut retries = 0;
         // Whether an attempt may have sent the whole transaction, so that
@@ -715,12 +735,15 @@ impl RedisOutputEndpoint {
                 self.report_health(Some(&message));
                 bail!(message);
             }
-            if self
-                .max_retries
-                .is_some_and(|max_retries| retries >= max_retries)
-            {
+            if max_retries.is_some_and(|max_retries| retries >= max_retries) {
+                // Without a limit in the configuration, there is none to increase.
+                let advice = if self.max_retries.is_some() {
+                    ", or increase `max_retries`"
+                } else {
+                    ""
+                };
                 let message = format!(
-                    "redis: failed to {what} after {retries} retries{}. Make sure that the Redis server is available, or increase `max_retries`. Last error: {error}{note}",
+                    "redis: failed to {what} after {retries} retries{}. Make sure that the Redis server is available{advice}. Last error: {error}{note}",
                     operation.consequence(maybe_applied)
                 );
                 self.report_health(Some(&message));
@@ -728,10 +751,8 @@ impl RedisOutputEndpoint {
             }
 
             retries += 1;
-            let delay = retry_delay(retries);
-            let of_limit = self
-                .max_retries
-                .map_or_else(String::new, |max| format!(" of {max}"));
+            let delay = (self.retry_delay)(retries);
+            let of_limit = max_retries.map_or_else(String::new, |max| format!(" of {max}"));
             let message = format!(
                 "redis: failed to {what}: {error}; retry {retries}{of_limit} in {delay:?}{note}"
             );
