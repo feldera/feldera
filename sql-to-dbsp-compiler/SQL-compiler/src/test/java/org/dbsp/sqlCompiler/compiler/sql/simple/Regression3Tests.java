@@ -1305,6 +1305,16 @@ public class Regression3Tests extends SqlIoTest {
 
     /** An IN subquery in a Filter, inside an EXISTS subquery in a WHERE clause. Validated on Postgres */
     @Test
+    public void issue8458SubQueryInOuterJoin() {
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t0 (i0 INT);
+                CREATE TABLE t1 (i0 INT);
+                CREATE VIEW v AS SELECT t0.i0 FROM t0 LEFT JOIN t1
+                ON CASE WHEN t1.i0 IN (SELECT t0.i0) THEN t0.i0 END = t0.i0;""",
+                "Not supported: The compiler cannot compile this query because it is too complex");
+    }
+
+    @Test
     public void filterSubqueryInFilterSubquery() {
         var ccs = this.getCCS("""
                 CREATE TABLE s(x INT);
