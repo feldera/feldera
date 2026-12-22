@@ -242,8 +242,9 @@ public class CircuitOptimizer extends Passes {
         this.add(new ImplementJoins(compiler));
         this.add(new RemoveViewOperators(compiler, true));
         this.add(new OptimizeWithGraph(compiler, g -> new PushDifferentialsUp(compiler, g)));
-        this.add(new CSE(compiler));
         this.add(new CircuitRewriter(compiler, new InnerCSE(compiler), true, InnerCSE::process));
+        // InnerCSE can make two operators equal, and equal operators get the same persistent id
+        this.add(new CSE(compiler));
         this.add(new CreateRuntimeErrorWrappers(compiler).getCircuitRewriter(true));
         this.add(new OptimizeWithGraph(compiler, g -> new StrayGC(compiler, g)));
         // The canonical form is needed if we want the Merkle hashes to be "stable".
