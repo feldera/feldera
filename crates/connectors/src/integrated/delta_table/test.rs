@@ -29,7 +29,7 @@ use deltalake::{
     table::config::TableProperty,
 };
 use feldera_adapterlib::{
-    errors::controller::ControllerError,
+    errors::controller::{ControllerError, InputCommandErrorKind},
     test::{Capability, ConnectorTestEngine, Updates, ZSet, default_timeout_ms, wait},
 };
 #[cfg(feature = "delta-unity-test")]
@@ -5358,6 +5358,728 @@ fn paused_reader_holds_permit(engine: &dyn PipelineTestEngine, transaction_mode:
             "transaction {transaction_id} did not commit within {COMMIT_TIMEOUT_MS} ms; \
              light needs version {light_target}:\n{state}"
         );
+    })
+}
+
+/// Sends the `set_target_version` command to the Delta input connector `endpoint`.
+async fn set_target_version(
+    pipeline: &Controller,
+    endpoint: &str,
+    target: i64,
+) -> Result<Value, ControllerError> {
+    pipeline
+        .input_endpoint_command(endpoint, json!({"set_target_version": target}))
+        .await
+}
+
+/// The answer of a `set_target_version` command that opened a window up to `target`.
+fn accepted(target: i64) -> Value {
+    json!({"target_version": target, "status": "accepted"})
+}
+
+/// The answer of a `set_target_version` command that had no effect.
+fn unchanged(target: i64) -> Value {
+    json!({"target_version": target, "status": "unchanged"})
+}
+
+/// Fails unless `result` is the refusal of a command for the reason `kind`, with a message
+/// that contains `text`.
+#[track_caller]
+fn assert_command_refused(
+    result: Result<Value, ControllerError>,
+    kind: InputCommandErrorKind,
+    text: &str,
+) {
+    match result {
+        Err(ControllerError::InputCommandError {
+            kind: actual,
+            error,
+            ..
+        }) => {
+            assert_eq!(actual, kind, "{error}");
+            assert!(error.contains(text), "'{error}' does not contain '{text}'");
+        }
+        other => panic!("expected the connector to refuse the command, got {other:?}"),
+    }
+}
+
+/// Creates an empty table of [`basic_relation`] rows at `table_uri`, and then appends each
+/// of `rows` in a commit of its own, so that table version `n` adds `rows[n - 1]`.
+async fn table_with_a_version_per_row(table_uri: &str, rows: &[Value]) -> DeltaTable {
+    let mut table = create_table_from_arrow(table_uri, &change_feed_arrow_schema(), &[]).await;
+    for row in rows {
+        table = write_data_to_table(table, &basic_relation(), std::slice::from_ref(row)).await;
+    }
+    assert_eq!(table.version(), Some(rows.len() as u64));
+    table
+}
+
+/// In `snapshot_and_follow` mode with `transaction_mode: manual`, the connector reads
+/// nothing until the first target, which names the version of the snapshot. Each later
+/// target is one transaction, whatever the number of table versions that it spans.
+#[engine_test(requires(Storage))]
+pub fn manual_snapshot_and_follow_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        let relation = basic_relation();
+        let rows: Vec<Value> = (1..=6).map(|id| change_feed_row(id, "row")).collect();
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let mut table = table_with_a_version_per_row(&table_uri, &rows[..3]).await;
+
+        let storage_dir = TempDir::new().unwrap();
+        let output = SqlIdentifier::from("test_output1");
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            json!({ "mode": "snapshot_and_follow", "transaction_mode": "manual" }),
+            &relation,
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+
+        // A target that the table does not have opens no window.
+        assert_command_refused(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 4).await,
+            InputCommandErrorKind::Invalid,
+            "the table has no version 4: its latest version is 3",
+        );
+        assert_eq!(delta_last_ingested_version(&pipeline), None);
+        assert_eq!(delta_snapshot_transaction_starts(&pipeline), 0);
+
+        // The snapshot is the table at the first target, not at its latest version.
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 2)
+                .await
+                .unwrap(),
+            accepted(2)
+        );
+        wait_or_connector_error(&pipeline, &output, &relation, &rows[..2], &errors).await;
+        assert_eq!(delta_snapshot_transaction_starts(&pipeline), 1);
+        assert_eq!(delta_follow_transaction_starts(&pipeline), 0);
+
+        // Versions 3 to 5 are one transaction.
+        for row in &rows[3..5] {
+            table = append_table_version(table, &relation, row).await;
+        }
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 5)
+                .await
+                .unwrap(),
+            accepted(5)
+        );
+        wait_or_connector_error(&pipeline, &output, &relation, &rows[..5], &errors).await;
+        assert_eq!(delta_follow_transaction_starts(&pipeline), 1);
+        assert_eq!(pipeline_completed_version(&pipeline), Some(5));
+
+        // The same target has no effect, and a lower one is an error.
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 5)
+                .await
+                .unwrap(),
+            unchanged(5)
+        );
+        assert_command_refused(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 4).await,
+            InputCommandErrorKind::Invalid,
+            "target version 4 is lower than table version 5",
+        );
+        assert_eq!(delta_follow_transaction_starts(&pipeline), 1);
+
+        // A paused connector takes no target.
+        append_table_version(table, &relation, &rows[5]).await;
+        pipeline
+            .pause_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
+            .unwrap();
+        assert_command_refused(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 6).await,
+            InputCommandErrorKind::Conflict,
+            "the connector is paused",
+        );
+        pipeline
+            .start_input_endpoint(DELTA_TEST_INPUT_ENDPOINT)
+            .unwrap();
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 6)
+                .await
+                .unwrap(),
+            accepted(6)
+        );
+        wait_or_connector_error(&pipeline, &output, &relation, &rows, &errors).await;
+        assert_eq!(delta_follow_transaction_starts(&pipeline), 2);
+
+        pipeline.stop().unwrap();
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "connector errors: {errors:?}");
+    })
+}
+
+/// In `follow` mode with `transaction_mode: manual`, the first target reads the versions
+/// after the one that the configuration starts at.
+#[engine_test(requires(Storage))]
+pub fn manual_follow_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        let relation = basic_relation();
+        let rows: Vec<Value> = (1..=4).map(|id| change_feed_row(id, "row")).collect();
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        table_with_a_version_per_row(&table_uri, &rows).await;
+
+        let storage_dir = TempDir::new().unwrap();
+        let output = SqlIdentifier::from("test_output1");
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            json!({ "mode": "follow", "version": 1, "transaction_mode": "manual" }),
+            &relation,
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 1)
+                .await
+                .unwrap(),
+            unchanged(1)
+        );
+        assert_command_refused(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 0).await,
+            InputCommandErrorKind::Invalid,
+            "target version 0 is lower than table version 1",
+        );
+
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 3)
+                .await
+                .unwrap(),
+            accepted(3)
+        );
+        wait_or_connector_error(&pipeline, &output, &relation, &rows[1..3], &errors).await;
+        assert_eq!(delta_follow_transaction_starts(&pipeline), 1);
+        assert_eq!(pipeline_completed_version(&pipeline), Some(3));
+
+        pipeline.stop().unwrap();
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "connector errors: {errors:?}");
+    })
+}
+
+/// With `transaction_mode: manual`, the connector takes a target while the pipeline does not
+/// run, and reads up to the target when the pipeline runs. This holds for its first target,
+/// whether it names a snapshot or the versions after the start version, and for a later one.
+#[engine_test(requires(Storage))]
+pub fn manual_target_for_a_paused_pipeline_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        let relation = basic_relation();
+        let rows: Vec<Value> = (1..=4).map(|id| change_feed_row(id, "row")).collect();
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        table_with_a_version_per_row(&table_uri, &rows).await;
+
+        // For each mode: the configuration, the first row that the connector ingests, and
+        // the number of transactions that are not for a snapshot.
+        let modes = [
+            (json!({ "mode": "snapshot_and_follow" }), 0, 1),
+            (json!({ "mode": "follow", "version": 1 }), 1, 2),
+        ];
+        for (mut config, first_row, follow_transactions) in modes {
+            config["transaction_mode"] = json!("manual");
+            let storage_dir = TempDir::new().unwrap();
+            let output = SqlIdentifier::from("test_output1");
+            let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let pipeline = delta_input_controller(
+                engine,
+                &table_uri,
+                config.clone(),
+                &relation,
+                storage_dir.path(),
+                &errors,
+            )
+            .await
+            .unwrap();
+
+            // The pipeline has not started, and the connector takes its first target.
+            assert_eq!(
+                set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 2)
+                    .await
+                    .unwrap_or_else(|error| panic!("{config}: {error}")),
+                accepted(2)
+            );
+            // The connector reads nothing of the target until the pipeline runs.
+            assert_ne!(delta_last_ingested_version(&pipeline), Some(2), "{config}");
+            pipeline.start();
+            let expected = &rows[first_row..2];
+            wait_or_connector_error(&pipeline, &output, &relation, expected, &errors).await;
+
+            pipeline.pause();
+            assert_eq!(
+                set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 4)
+                    .await
+                    .unwrap(),
+                accepted(4)
+            );
+            pipeline.start();
+            let expected = &rows[first_row..];
+            wait_or_connector_error(&pipeline, &output, &relation, expected, &errors).await;
+            assert_eq!(
+                delta_follow_transaction_starts(&pipeline),
+                follow_transactions,
+                "{config}"
+            );
+
+            pipeline.stop().unwrap();
+            let errors = errors.lock().unwrap();
+            assert!(errors.is_empty(), "{config}: connector errors: {errors:?}");
+        }
+    })
+}
+
+/// In `snapshot` mode with `transaction_mode: manual`, the connector reads the snapshot at
+/// the first target, reaches the end of its input, and takes no other target.
+#[engine_test(requires(Storage))]
+pub fn manual_snapshot_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        let relation = basic_relation();
+        let rows: Vec<Value> = (1..=3).map(|id| change_feed_row(id, "row")).collect();
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        table_with_a_version_per_row(&table_uri, &rows).await;
+
+        let storage_dir = TempDir::new().unwrap();
+        let output = SqlIdentifier::from("test_output1");
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            json!({ "mode": "snapshot", "transaction_mode": "manual" }),
+            &relation,
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 2)
+                .await
+                .unwrap(),
+            accepted(2)
+        );
+        wait_or_connector_error(&pipeline, &output, &relation, &rows[..2], &errors).await;
+        wait(|| pipeline.pipeline_complete(), 60_000)
+            .expect("the connector did not reach the end of its input");
+
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 2)
+                .await
+                .unwrap(),
+            unchanged(2)
+        );
+        assert_command_refused(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 3).await,
+            InputCommandErrorKind::Invalid,
+            "accepts no other target version",
+        );
+
+        pipeline.stop().unwrap();
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "connector errors: {errors:?}");
+    })
+}
+
+/// Overwrites the data pages of a Parquet file with zeros and keeps its footer, so that a
+/// query plans the read of the file, and the read fails when it runs.
+///
+/// # Arguments
+///
+/// * `path` - The Parquet file.
+///
+/// # Returns
+///
+/// The contents of the file before the change.
+fn zero_parquet_pages(path: &Path) -> Vec<u8> {
+    const MAGIC_LEN: usize = 4;
+    const FOOTER_LEN_LEN: usize = 4;
+
+    let original = std::fs::read(path).unwrap();
+    // The file ends with the footer, the length of the footer, and the magic.
+    let footer_len_at = original.len() - MAGIC_LEN - FOOTER_LEN_LEN;
+    let footer_len = u32::from_le_bytes(
+        original[footer_len_at..footer_len_at + FOOTER_LEN_LEN]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let mut broken = original.clone();
+    broken[MAGIC_LEN..footer_len_at - footer_len].fill(0);
+    std::fs::write(path, broken).unwrap();
+    original
+}
+
+/// The versions up to a target are one transaction: while a read of one of them fails, the
+/// connector stays in the transaction and reads again, and the pipeline shows no row of the
+/// others.
+#[engine_test(requires(Storage))]
+pub fn manual_target_is_one_transaction_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        const TIMEOUT_MS: u64 = 60_000;
+        init_logging();
+
+        let relation = basic_relation();
+        let rows: Vec<Value> = (1..=6).map(|id| change_feed_row(id, "row")).collect();
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let mut table = table_with_a_version_per_row(&table_uri, &rows[..2]).await;
+
+        let storage_dir = TempDir::new().unwrap();
+        let output = SqlIdentifier::from("test_output1");
+        // The connector reports each failed read here, and reads again.
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            json!({ "mode": "snapshot_and_follow", "transaction_mode": "manual" }),
+            &relation,
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 2)
+                .await
+                .unwrap(),
+            accepted(2)
+        );
+        wait_for_records_materialized(&pipeline, &output, &relation, &rows[..2]).await;
+
+        // Versions 3 to 5, with a data file of version 4 that the connector cannot read.
+        table = append_table_version(table, &relation, &rows[2]).await;
+        let before = delta::parquet_files(table_dir.path());
+        table = append_table_version(table, &relation, &rows[3]).await;
+        let added: Vec<PathBuf> = delta::parquet_files(table_dir.path())
+            .into_iter()
+            .filter(|file| !before.contains(file))
+            .collect();
+        let [file] = added.as_slice() else {
+            panic!("version 4 should add one data file, not {added:?}");
+        };
+        let contents = zero_parquet_pages(file);
+        table = append_table_version(table, &relation, &rows[4]).await;
+
+        let transactions_before = delta_follow_transaction_starts(&pipeline);
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 5)
+                .await
+                .unwrap(),
+            accepted(5)
+        );
+        wait_input_endpoint_unhealthy(&pipeline, TIMEOUT_MS);
+
+        // The connector has version 3, and it keeps the transaction open for the others.
+        assert_eq!(
+            transaction_phase(&pipeline, DELTA_TEST_INPUT_ENDPOINT),
+            Some(ExternalTransactionPhase::Started)
+        );
+        assert_eq!(
+            materialized_rows(&pipeline, &output, &relation).await,
+            rows_zset(&relation, &rows[..2])
+        );
+
+        // The connector takes no other target until it reaches this one.
+        assert_command_refused(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 4).await,
+            InputCommandErrorKind::Conflict,
+            "the connector is ingesting the table up to target version 5",
+        );
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 5)
+                .await
+                .unwrap(),
+            accepted(5)
+        );
+
+        std::fs::write(file, contents).unwrap();
+        wait_for_records_materialized(&pipeline, &output, &relation, &rows[..5]).await;
+        wait_input_endpoint_healthy(&pipeline, TIMEOUT_MS);
+        assert_eq!(pipeline_completed_version(&pipeline), Some(5));
+        // The connector read version 4 again in the transaction that the command started.
+        assert_eq!(
+            delta_follow_transaction_starts(&pipeline) - transactions_before,
+            1
+        );
+
+        // The connector takes the next target as usual.
+        append_table_version(table, &relation, &rows[5]).await;
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 6)
+                .await
+                .unwrap(),
+            accepted(6)
+        );
+        wait_for_records_materialized(&pipeline, &output, &relation, &rows).await;
+
+        pipeline.stop().unwrap();
+    })
+}
+
+/// Two connectors with `transaction_mode: manual` join the transaction that the API has
+/// open, so that their targets commit together when the API commits. A connector takes no
+/// new target while the transaction that holds its last one is open.
+#[engine_test(requires(Storage))]
+pub fn manual_targets_commit_with_the_api_transaction_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        const LEFT: &str = "left";
+        const RIGHT: &str = "right";
+        const TIMEOUT_MS: u64 = 60_000;
+        init_logging();
+
+        let relation = basic_relation();
+        let left_rows: Vec<Value> = (1..=3).map(|id| change_feed_row(id, "left")).collect();
+        let right_rows: Vec<Value> = (11..=12).map(|id| change_feed_row(id, "right")).collect();
+        let left_dir = TempDir::new().unwrap();
+        let right_dir = TempDir::new().unwrap();
+        let left_uri = left_dir.path().display().to_string();
+        let right_uri = right_dir.path().display().to_string();
+        let left = table_with_a_version_per_row(&left_uri, &left_rows[..2]).await;
+        table_with_a_version_per_row(&right_uri, &right_rows).await;
+
+        let input = |uri: &str| {
+            json!({
+                "stream": "test_input1",
+                "transport": {
+                    "name": "delta_table_input",
+                    "config": {
+                        "uri": uri,
+                        "mode": "snapshot_and_follow",
+                        "transaction_mode": "manual",
+                    }
+                }
+            })
+        };
+        let storage_dir = TempDir::new().unwrap();
+        let pipeline_config: PipelineConfig = serde_json::from_value(json!({
+            "name": "test",
+            "workers": 4,
+            "storage_config": { "path": storage_dir.path() },
+            "inputs": { LEFT: input(&left_uri), RIGHT: input(&right_uri) },
+        }))
+        .unwrap();
+        let output = SqlIdentifier::from("test_output1");
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = {
+            let errors = errors.clone();
+            let relation = relation.clone();
+            off_runtime(move || {
+                engine.controller(
+                    &identity(&relation, &[Some("output")]),
+                    &pipeline_config,
+                    Box::new(move |e, _| errors.lock().unwrap().push(e.to_string())),
+                )
+            })
+            .unwrap()
+        };
+        pipeline.start();
+
+        // Both connectors are in the transaction when their commands return.
+        let transaction_id = pipeline.start_transaction().unwrap().transaction_id;
+        assert_eq!(
+            set_target_version(&pipeline, LEFT, 2).await.unwrap(),
+            accepted(2)
+        );
+        assert!(transaction_phase(&pipeline, LEFT).is_some());
+        assert_eq!(
+            set_target_version(&pipeline, RIGHT, 2).await.unwrap(),
+            accepted(2)
+        );
+        assert!(transaction_phase(&pipeline, RIGHT).is_some());
+
+        // The connectors finish their parts, and the transaction stays open for the API.
+        for endpoint in [LEFT, RIGHT] {
+            wait(
+                || {
+                    transaction_phase(&pipeline, endpoint)
+                        == Some(ExternalTransactionPhase::Committed)
+                },
+                TIMEOUT_MS,
+            )
+            .unwrap_or_else(|_| panic!("{endpoint} did not finish its part of the transaction"));
+        }
+        assert_eq!(
+            pipeline.api_status(false).global_metrics.transaction_id,
+            transaction_id
+        );
+        assert_eq!(
+            row_count(&materialized_rows(&pipeline, &output, &relation).await),
+            0
+        );
+
+        // `left` cannot have a second part in the open transaction.
+        append_table_version(left, &relation, &left_rows[2]).await;
+        assert_command_refused(
+            set_target_version(&pipeline, LEFT, 3).await,
+            InputCommandErrorKind::Conflict,
+            "has not committed",
+        );
+
+        pipeline
+            .start_commit_transaction(TransactionToCommit::Open)
+            .unwrap();
+        let both: Vec<Value> = left_rows[..2].iter().chain(&right_rows).cloned().collect();
+        wait_or_connector_error(&pipeline, &output, &relation, &both, &errors).await;
+
+        // After the commit, `left` takes the target in a transaction of its own.
+        assert_eq!(
+            set_target_version(&pipeline, LEFT, 3).await.unwrap(),
+            accepted(3)
+        );
+        let all: Vec<Value> = left_rows.iter().chain(&right_rows).cloned().collect();
+        wait_or_connector_error(&pipeline, &output, &relation, &all, &errors).await;
+
+        pipeline.stop().unwrap();
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "connector errors: {errors:?}");
+    })
+}
+
+/// A connector with `transaction_mode: manual` that resumes from a checkpoint waits for a
+/// target again, and then reads only the versions after its position.
+#[engine_test(requires(Storage, Checkpoints, SuspendResume))]
+pub fn manual_suspend_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        let relation = basic_relation();
+        let rows: Vec<Value> = (1..=4).map(|id| change_feed_row(id, "row")).collect();
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        let mut table = table_with_a_version_per_row(&table_uri, &rows[..2]).await;
+
+        // The connector resumes from the checkpoint this directory holds, so both runs
+        // share it.
+        let storage_dir = TempDir::new().unwrap();
+        let output = SqlIdentifier::from("test_output1");
+        let config = json!({ "mode": "snapshot_and_follow", "transaction_mode": "manual" });
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            config.clone(),
+            &relation,
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 2)
+                .await
+                .unwrap(),
+            accepted(2)
+        );
+        wait_or_connector_error(&pipeline, &output, &relation, &rows[..2], &errors).await;
+        suspend_pipeline(pipeline).await;
+
+        for row in &rows[2..] {
+            table = append_table_version(table, &relation, row).await;
+        }
+
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            config,
+            &relation,
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+
+        // The connector is at version 2: it does not read the snapshot again.
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 2)
+                .await
+                .unwrap(),
+            unchanged(2)
+        );
+        assert_eq!(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 4)
+                .await
+                .unwrap(),
+            accepted(4)
+        );
+        wait_or_connector_error(&pipeline, &output, &relation, &rows, &errors).await;
+        assert_eq!(delta_snapshot_transaction_starts(&pipeline), 0);
+        assert_eq!(delta_follow_transaction_starts(&pipeline), 1);
+
+        pipeline.stop().unwrap();
+        let errors = errors.lock().unwrap();
+        assert!(errors.is_empty(), "connector errors: {errors:?}");
+    })
+}
+
+/// A connector in another transaction mode refuses the `set_target_version` command, and
+/// every connector refuses a command that it does not know.
+#[engine_test(requires(Storage))]
+pub fn set_target_version_needs_manual_mode_test(engine: &dyn PipelineTestEngine) {
+    run_async_on(4, async {
+        init_logging();
+
+        let relation = basic_relation();
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        table_with_a_version_per_row(&table_uri, &[change_feed_row(1, "row")]).await;
+
+        let storage_dir = TempDir::new().unwrap();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = delta_input_controller(
+            engine,
+            &table_uri,
+            json!({ "mode": "follow", "transaction_mode": "catchup" }),
+            &relation,
+            storage_dir.path(),
+            &errors,
+        )
+        .await
+        .unwrap();
+        pipeline.start();
+
+        assert_command_refused(
+            set_target_version(&pipeline, DELTA_TEST_INPUT_ENDPOINT, 1).await,
+            InputCommandErrorKind::Invalid,
+            "only if its 'transaction_mode' is 'manual'",
+        );
+        assert_command_refused(
+            pipeline
+                .input_endpoint_command(DELTA_TEST_INPUT_ENDPOINT, json!({"flush": true}))
+                .await,
+            InputCommandErrorKind::Invalid,
+            "the DeltaLake input connector supports {\"set_target_version\": <table version>}",
+        );
+        assert!(matches!(
+            set_target_version(&pipeline, "no_such_input", 1).await,
+            Err(ControllerError::UnknownInputEndpoint { .. })
+        ));
+
+        pipeline.stop().unwrap();
     })
 }
 

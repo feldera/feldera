@@ -337,6 +337,96 @@ pub(crate) async fn post_pipeline_input_connector_action(
     Ok(response)
 }
 
+/// How long the API server waits for the answer to an input connector
+/// command.
+///
+/// A command can wait in the pipeline: `set_target_version` of the Delta Lake
+/// connector returns when the connector is in a transaction, and a multihost
+/// pipeline sends the command to its hosts in two rounds.
+const INPUT_CONNECTOR_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Send Command to Input Connector
+///
+/// Send a command to an input connector. The request body is a JSON document
+/// that the connector interprets, and the response is the result of the
+/// command. The documentation of each connector lists the commands that it
+/// supports.
+#[utoipa::path(
+    context_path = "/v0",
+    security(("JSON web token (JWT) or API key" = [])),
+    params(
+        ("pipeline_name" = String, Path, description = "Unique pipeline name"),
+        ("table_name" = String, Path, description = "SQL table name"),
+        ("connector_name" = String, Path, description = "Input connector name"),
+    ),
+    request_body(
+        content = Object,
+        content_type = "application/json",
+        description = "Command to send to the input connector"),
+    responses(
+        (status = OK
+            , body = Object
+            , description = "Command has been processed. Response contains the result of the command."),
+        (status = BAD_REQUEST
+            , body = ErrorResponse
+            , description = "The connector does not support the command, or the command is not valid"),
+        (status = NOT_FOUND
+            , body = ErrorResponse
+            , description = "Pipeline, table and/or input connector with that name does not exist"
+            , examples(
+                ("Pipeline with that name does not exist" = (value = json!(examples::error_unknown_pipeline_name()))),
+            )
+        ),
+        (status = CONFLICT
+            , body = ErrorResponse
+            , description = "The connector cannot execute the command in its current state"),
+        (status = SERVICE_UNAVAILABLE
+            , body = ErrorResponse
+            , description = "The pipeline is not available, or the connector did not complete the command in time"
+            , examples(
+                ("Pipeline is not deployed" = (value = json!(examples::error_pipeline_interaction_not_deployed()))),
+                ("Pipeline is currently unavailable" = (value = json!(examples::error_pipeline_interaction_currently_unavailable()))),
+                ("Disconnected during response" = (value = json!(examples::error_pipeline_interaction_disconnected()))),
+                ("Connection failed" = (value = json!(examples::error_pipeline_interaction_connect_failed()))),
+                ("Response timeout" = (value = json!(examples::error_pipeline_interaction_timeout())))
+            )
+        ),
+        (status = INTERNAL_SERVER_ERROR, body = ErrorResponse),
+    ),
+    tag = "Input Connectors"
+)]
+#[post("/pipelines/{pipeline_name}/tables/{table_name}/connectors/{connector_name}/command")]
+pub(crate) async fn post_pipeline_input_connector_command(
+    state: WebData<ServerState>,
+    client: WebData<awc::Client>,
+    tenant_id: ReqData<TenantId>,
+    path: web::Path<(String, String, String)>,
+    req: HttpRequest,
+    body: web::Payload,
+) -> Result<HttpResponse, ManagerError> {
+    let (pipeline_name, table_name, connector_name) = path.into_inner();
+
+    // The table name provided by the user is interpreted as
+    // a SQL identifier to account for case (in-)sensitivity
+    let actual_table_name = SqlIdentifier::from(&table_name).name();
+    let endpoint_name = format!("{actual_table_name}.{connector_name}");
+    let encoded_endpoint_name = urlencoding::encode(&endpoint_name).to_string();
+
+    state
+        .runner
+        .forward_streaming_http_request_to_pipeline_by_name(
+            client.as_ref(),
+            *tenant_id,
+            &pipeline_name,
+            &format!("input_endpoints/{encoded_endpoint_name}/command"),
+            req,
+            body,
+            Some(INPUT_CONNECTOR_COMMAND_TIMEOUT),
+            StreamLength::Bounded,
+        )
+        .await
+}
+
 /// Get Input Status
 ///
 /// Retrieve the status of an input connector.

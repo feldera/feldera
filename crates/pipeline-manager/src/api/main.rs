@@ -215,6 +215,7 @@ It contains the following fields:
         endpoints::pipeline_interaction::http_input,
         endpoints::pipeline_interaction::http_output,
         endpoints::pipeline_interaction::post_pipeline_input_connector_action,
+        endpoints::pipeline_interaction::post_pipeline_input_connector_command,
         endpoints::pipeline_interaction::get_pipeline_input_connector_status,
         endpoints::pipeline_interaction::get_pipeline_output_connector_status,
         endpoints::pipeline_interaction::post_pipeline_output_connector_action,
@@ -1082,6 +1083,9 @@ fn api_scope(base_path: &str) -> Scope {
         .service(endpoints::pipeline_interaction::post_pipeline_resume)
         .service(endpoints::pipeline_interaction::post_pipeline_activate)
         .service(endpoints::pipeline_interaction::post_pipeline_approve)
+        // Registered before the action route, whose `{action}` placeholder
+        // would otherwise claim the path of `/command`.
+        .service(endpoints::pipeline_interaction::post_pipeline_input_connector_command)
         .service(endpoints::pipeline_interaction::post_pipeline_input_connector_action)
         .service(endpoints::pipeline_interaction::get_pipeline_input_connector_status)
         .service(endpoints::pipeline_interaction::get_pipeline_output_connector_status)

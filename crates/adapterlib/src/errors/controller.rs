@@ -26,7 +26,7 @@ use serde::{Serialize, Serializer, ser::SerializeStruct};
 use super::journal::StepError;
 use crate::{
     format::{DATA_WITHHELD, ParseError},
-    transport::Step,
+    transport::{InputCommandError, Step},
 };
 pub use feldera_types::display_url::REDACTED;
 
@@ -703,6 +703,20 @@ impl ConfigError {
     }
 }
 
+/// Why an input endpoint did not execute a command (see [InputCommandError]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputCommandErrorKind {
+    /// The command is not valid.
+    Invalid,
+    /// The endpoint or the pipeline is in a state in which the endpoint
+    /// cannot execute the command.
+    Conflict,
+    /// The endpoint could not finish the command now, for a reason that can
+    /// go away without the client.
+    Unavailable,
+}
+
 /// Controller error.
 ///
 /// Reports all errors that arise from operating a streaming pipeline consisting
@@ -853,6 +867,15 @@ pub enum ControllerError {
         error: String,
     },
 
+    /// An input endpoint did not execute a connector-specific command.
+    InputCommandError {
+        endpoint_name: String,
+        /// Why the endpoint did not execute the command, which decides the
+        /// HTTP status of the answer.
+        kind: InputCommandErrorKind,
+        error: String,
+    },
+
     /// Error evaluating the DBSP circuit, from the engine that runs it.
     DbspError {
         error: Box<dyn EngineError>,
@@ -984,6 +1007,11 @@ impl ResponseError for ControllerError {
             Self::PipelineRestarted { .. } => StatusCode::GONE,
             Self::UnknownEndpointInCompletionToken { .. } => StatusCode::GONE,
             Self::TransactionInProgress => StatusCode::CONFLICT,
+            Self::InputCommandError { kind, .. } => match kind {
+                InputCommandErrorKind::Invalid => StatusCode::BAD_REQUEST,
+                InputCommandErrorKind::Conflict => StatusCode::CONFLICT,
+                InputCommandErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            },
             Self::NoTransactionInProgress => StatusCode::BAD_REQUEST,
             Self::TransactionIdMismatch { .. } => StatusCode::CONFLICT,
             Self::InvalidInitialStatus(_) => StatusCode::GONE,
@@ -1114,6 +1142,9 @@ impl DetailedError for ControllerError {
             Self::CommandError { endpoint_name, .. } => withheld(&format!(
                 "error executing command on output endpoint '{endpoint_name}'"
             )),
+            Self::InputCommandError { endpoint_name, .. } => withheld(&format!(
+                "error executing command on input endpoint '{endpoint_name}'"
+            )),
             Self::InputTransportError {
                 text_in_log: true, ..
             }
@@ -1227,6 +1258,7 @@ impl DetailedError for ControllerError {
             Self::InputTransportError { .. } => Cow::from("InputTransportError"),
             Self::OutputTransportError { .. } => Cow::from("OutputTransportError"),
             Self::CommandError { .. } => Cow::from("CommandError"),
+            Self::InputCommandError { .. } => Cow::from("InputCommandError"),
             Self::PrometheusError { .. } => Cow::from("PrometheusError"),
             Self::DbspError { error } => error.error_code(),
             Self::DbspPanic => Cow::from("DbspPanic"),
@@ -1373,6 +1405,16 @@ impl Display for ControllerError {
                 write!(
                     f,
                     "error executing command on output endpoint '{endpoint_name}': {error}"
+                )
+            }
+            Self::InputCommandError {
+                endpoint_name,
+                error,
+                ..
+            } => {
+                write!(
+                    f,
+                    "error executing command on input endpoint '{endpoint_name}': {error}"
                 )
             }
             Self::ParseError {
@@ -1844,6 +1886,21 @@ impl ControllerError {
         }
     }
 
+    /// The error for input endpoint `endpoint_name`, which did not execute a
+    /// command because of `error`.
+    pub fn input_command_error(endpoint_name: &str, error: InputCommandError) -> Self {
+        let (kind, error) = match error {
+            InputCommandError::Invalid(error) => (InputCommandErrorKind::Invalid, error),
+            InputCommandError::Conflict(error) => (InputCommandErrorKind::Conflict, error),
+            InputCommandError::Unavailable(error) => (InputCommandErrorKind::Unavailable, error),
+        };
+        Self::InputCommandError {
+            endpoint_name: endpoint_name.to_owned(),
+            kind,
+            error,
+        }
+    }
+
     pub fn parse_error(endpoint_name: &str, error: ParseError) -> Self {
         Self::ParseError {
             endpoint_name: endpoint_name.to_owned(),
@@ -1929,6 +1986,7 @@ impl ControllerError {
             | Self::InputTransportError { .. }
             | Self::OutputTransportError { .. }
             | Self::CommandError { .. }
+            | Self::InputCommandError { .. }
             | Self::PrometheusError { .. }
             | Self::DbspPanic
             | Self::ControllerPanic
@@ -2186,7 +2244,7 @@ mod field_error_tests {
 
 #[cfg(test)]
 mod log_message_test {
-    use super::{ControllerError, QuotesData};
+    use super::{ControllerError, InputCommandErrorKind, QuotesData};
     use crate::format::ParseError;
     use anyhow::anyhow;
     use feldera_types::error::DetailedError;
@@ -2285,6 +2343,11 @@ mod log_message_test {
             ControllerError::CommandError {
                 endpoint_name: "totals.pg".to_string(),
                 error: format!("expected a column name, found {RECORD}"),
+            },
+            ControllerError::InputCommandError {
+                endpoint_name: "orders.delta".to_string(),
+                kind: InputCommandErrorKind::Invalid,
+                error: format!("invalid command: unknown variant `{RECORD}`"),
             },
             ControllerError::CheckpointParseError {
                 error: format!("invalid type: string \"{RECORD}\""),

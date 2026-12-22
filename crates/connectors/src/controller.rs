@@ -53,7 +53,7 @@ use crate::{
     PipelineError, PipelineState, TransportInputEndpoint,
 };
 use crate::{PipelinePhase, create_integrated_output_endpoint};
-use anyhow::{Context, Error as AnyError, anyhow};
+use anyhow::{Context, Error as AnyError, Result as AnyResult, anyhow};
 use arrow::datatypes::Schema;
 use arrow::util::pretty::pretty_format_batches;
 use atomic::Atomic;
@@ -73,8 +73,8 @@ use feldera_adapterlib::metrics::{ConnectorMetrics, ValueType};
 use feldera_adapterlib::preprocess::PreprocessorWatchdog;
 use feldera_adapterlib::soft_delete::SoftDeleteHandle;
 use feldera_adapterlib::transport::{
-    CommandHandler, InputEndpoint, InputReader, OutputBatchType, OutputEndpointCallbacks, Resume,
-    TransmittedTotals, Watermark, take_resume_features,
+    CommandHandler, InputCommandError, InputEndpoint, InputReader, OutputBatchType,
+    OutputEndpointCallbacks, Resume, TransmittedTotals, Watermark, take_resume_features,
 };
 use feldera_adapterlib::utils::datafusion::{create_runtime_env, create_session_context};
 use feldera_ir::LirCircuit;
@@ -1509,6 +1509,31 @@ impl Controller {
     /// Returns whether the specified output endpoint is paused by the user.
     pub fn is_output_endpoint_paused(&self, endpoint_name: &str) -> Result<bool, ControllerError> {
         self.inner.is_output_endpoint_paused(endpoint_name)
+    }
+
+    /// Invokes a connector-specific command on an input endpoint (see
+    /// [InputReader::command]).
+    ///
+    /// # Arguments
+    ///
+    /// * `endpoint_name` - The input endpoint.
+    /// * `command` - The command, whose structure the connector defines.
+    ///
+    /// # Returns
+    ///
+    /// The connector's answer.  An error if the pipeline is bootstrapping or
+    /// replaying its journal, if there is no such endpoint, or if the
+    /// connector did not execute the command.
+    pub async fn input_endpoint_command(
+        &self,
+        endpoint_name: &str,
+        command: serde_json::Value,
+    ) -> Result<serde_json::Value, ControllerError> {
+        // The lookup holds no lock while the connector works on the command.
+        let answer = self.inner.input_endpoint_command(endpoint_name, command)?;
+        answer
+            .await
+            .map_err(|error| ControllerError::input_command_error(endpoint_name, error))
     }
 
     /// Invoke a command on the output endpoint.
@@ -5000,13 +5025,11 @@ impl CircuitThread {
                         .record();
                     TRANSACTION_COMMIT_TIME_MICROSECONDS.record_duration(duration);
 
-                    {
-                        let mut transaction_info = self.controller.transaction_info.lock().unwrap();
-                        transaction_info.transaction_state = TransactionState::None;
-                        // A replay transaction just committed; clear the open id
-                        // so the next replayed transaction can start.
-                        transaction_info.replay_open_transaction_id = None;
-                    }
+                    self.controller
+                        .transaction_info
+                        .lock()
+                        .unwrap()
+                        .finish_commit();
 
                     self.commit_updates = None;
                     self.controller
@@ -9351,6 +9374,12 @@ pub struct TransactionInfo {
     /// (see [TransactionCoordination::all_hosts_done]).
     all_hosts_done: HashMap<String, Option<TransactionId>>,
 
+    /// The connectors that have committed their parts of a transaction that
+    /// has not committed completely yet.  Such a connector cannot start
+    /// another part on request (see
+    /// [Self::try_start_transaction_from_connector]).
+    finished_parts: BTreeSet<String>,
+
     /// Actual pipeline state, set by the circuit thread.
     transaction_state: TransactionState,
 
@@ -9407,6 +9436,7 @@ impl TransactionInfo {
             last_api_commit: None,
             initiators: TransactionInitiators::default(),
             all_hosts_done: HashMap::new(),
+            finished_parts: BTreeSet::new(),
             transaction_state: TransactionState::None,
             replay_transaction_id: None,
             replay_open_transaction_id: None,
@@ -9551,6 +9581,53 @@ impl TransactionInfo {
         label: Option<&str>,
         all_hosts: bool,
     ) -> Result<(), ControllerError> {
+        if !self.is_multihost && self.transaction_state.is_committing() {
+            return Err(ControllerError::TransactionInProgress);
+        }
+        self.add_initiating_connector(endpoint_name, label, all_hosts)
+    }
+
+    /// Initiates a new transaction from a connector that asks for it outside
+    /// of a `Queue` command (see [InputConsumer::try_start_transaction]).
+    ///
+    /// Unlike [Self::start_transaction_from_connector], this accepts a request
+    /// while a transaction commits: like a request from the API, it is for
+    /// the next transaction, because the initiators of a transaction are
+    /// cleared when its commit starts.
+    ///
+    /// # Arguments
+    ///
+    /// * `endpoint_name` - The connector.
+    /// * `label` - An optional label for the transaction.
+    /// * `all_hosts` - True if the transaction must contain the input of every
+    ///   host of a distributed connector.
+    ///
+    /// # Returns
+    ///
+    /// [ControllerError::TransactionInProgress], with nothing done, if the
+    /// connector has a part in a transaction that has not committed
+    /// completely yet.
+    fn try_start_transaction_from_connector(
+        &mut self,
+        endpoint_name: &str,
+        label: Option<&str>,
+        all_hosts: bool,
+    ) -> Result<(), ControllerError> {
+        if self.finished_parts.contains(endpoint_name) {
+            return Err(ControllerError::TransactionInProgress);
+        }
+        self.add_initiating_connector(endpoint_name, label, all_hosts)
+    }
+
+    /// Adds connector `endpoint_name` to the initiators of the current
+    /// transaction, or of the next one if there is none.  Fails if the
+    /// connector is one of them already.
+    fn add_initiating_connector(
+        &mut self,
+        endpoint_name: &str,
+        label: Option<&str>,
+        all_hosts: bool,
+    ) -> Result<(), ControllerError> {
         if self.is_multihost {
             match self
                 .initiators
@@ -9574,10 +9651,6 @@ impl TransactionInfo {
         }
 
         let mut initiated = false;
-
-        if self.transaction_state.is_committing() {
-            return Err(ControllerError::TransactionInProgress);
-        }
 
         if self.initiators.transaction_id.is_none() {
             self.last_transaction_id += 1;
@@ -9636,6 +9709,12 @@ impl TransactionInfo {
                         self.all_hosts_done
                             .insert(endpoint_name.to_string(), done_in);
                     }
+                    // The coordinator commits the open transaction later.  A
+                    // request made before no transaction opened has no part
+                    // in one.
+                    if self.initiators.initiated_by_api == Some(TransactionPhase::Started) {
+                        self.finished_parts.insert(endpoint_name.to_string());
+                    }
                     Ok(())
                 }
                 None => Err(ControllerError::NoTransactionInProgress),
@@ -9658,6 +9737,7 @@ impl TransactionInfo {
                     return Err(ControllerError::NoTransactionInProgress);
                 }
                 entry.get_mut().phase = TransactionPhase::Committed;
+                self.finished_parts.insert(endpoint_name.to_string());
                 debug!(
                     "Connector {endpoint_name} committed transaction {}{} ({} participants remaining)",
                     self.initiators.transaction_id.unwrap(),
@@ -9687,6 +9767,16 @@ impl TransactionInfo {
                 }
             })
             .collect()
+    }
+
+    /// Records that the transaction that was committing has committed
+    /// completely.
+    fn finish_commit(&mut self) {
+        self.transaction_state = TransactionState::None;
+        // A replay transaction just committed; clear the open id so the next
+        // replayed transaction can start.
+        self.replay_open_transaction_id = None;
+        self.finished_parts.clear();
     }
 
     fn clear_initiators(&mut self) {
@@ -11908,6 +11998,32 @@ impl ControllerInner {
         Ok(self.status.output_status()[&endpoint_id].to_api_type(true))
     }
 
+    /// Passes `command` to input endpoint `endpoint_name`, and returns the
+    /// future that yields the connector's answer.
+    ///
+    /// A command can start a transaction, so, like
+    /// [Controller::start_transaction], this fails while the pipeline is
+    /// bootstrapping or replaying its journal.
+    fn input_endpoint_command(
+        &self,
+        endpoint_name: &str,
+        command: serde_json::Value,
+    ) -> Result<
+        futures::future::BoxFuture<'static, Result<serde_json::Value, InputCommandError>>,
+        ControllerError,
+    > {
+        self.fail_if_bootstrapping_or_restoring()?;
+        let endpoint_id = self.status.input_endpoint_id_by_name(endpoint_name)?;
+        let reader = self
+            .status
+            .inputs
+            .read()
+            .get(&endpoint_id)
+            .and_then(|endpoint| endpoint.reader.clone())
+            .ok_or_else(|| ControllerError::unknown_input_endpoint(endpoint_name))?;
+        Ok(reader.command(command))
+    }
+
     fn output_endpoint_command(
         &self,
         endpoint_name: &str,
@@ -12311,9 +12427,37 @@ impl ControllerInner {
         label: Option<&str>,
         all_hosts: bool,
     ) -> Result<(), ControllerError> {
+        self.add_connector_to_transaction(endpoint_name, |transaction_info| {
+            transaction_info.start_transaction_from_connector(endpoint_name, label, all_hosts)
+        })
+    }
+
+    /// Like [Self::start_transaction_from_connector], for a connector that
+    /// asks for the transaction outside of a `Queue` command (see
+    /// [InputConsumer::try_start_transaction]).  Fails, with nothing done, if
+    /// the connector has a part in a transaction that has not committed
+    /// completely yet.
+    pub fn try_start_transaction_from_connector(
+        &self,
+        endpoint_name: &str,
+        label: Option<&str>,
+        all_hosts: bool,
+    ) -> Result<(), ControllerError> {
+        self.add_connector_to_transaction(endpoint_name, |transaction_info| {
+            transaction_info.try_start_transaction_from_connector(endpoint_name, label, all_hosts)
+        })
+    }
+
+    /// Makes connector `endpoint_name` an initiator of a transaction with
+    /// `start`, and has the engine record it if the transaction has started.
+    fn add_connector_to_transaction(
+        &self,
+        endpoint_name: &str,
+        start: impl FnOnce(&mut TransactionInfo) -> Result<(), ControllerError>,
+    ) -> Result<(), ControllerError> {
         let joined = {
             let transaction_info = &mut *self.transaction_info.lock().unwrap();
-            transaction_info.start_transaction_from_connector(endpoint_name, label, all_hosts)?;
+            start(transaction_info)?;
             transaction_info.update_transaction_status();
             transaction_info.started_initiators()
         };
@@ -12878,6 +13022,16 @@ impl InputConsumer for InputProbe {
         self.start_transaction_from_connector(label, true);
     }
 
+    fn try_start_transaction(&self, label: Option<&str>, on_all_hosts: bool) -> AnyResult<()> {
+        self.controller.try_start_transaction_from_connector(
+            &self.endpoint_name,
+            label,
+            on_all_hosts,
+        )?;
+        self.transaction_in_progress.store(true, Ordering::Release);
+        Ok(())
+    }
+
     fn resume_transaction(&self, label: Option<&str>) -> bool {
         // Only an engine that resumed a transaction which this endpoint
         // started has it open.  A pipeline that restarts from a checkpoint
@@ -12909,6 +13063,14 @@ impl InputConsumer for InputProbe {
             .lock()
             .unwrap()
             .joined_transaction(&self.endpoint_name)
+    }
+
+    fn paused_by_user(&self) -> bool {
+        self.controller
+            .status
+            .input_status()
+            .get(&self.endpoint_id)
+            .is_some_and(|status| status.is_paused_by_user())
     }
 
     fn commit_transaction(&self) {
@@ -14397,6 +14559,127 @@ mod commit_transaction_id_tests {
             info.start_commit_transaction_from_api(Open),
             Err(ControllerError::NoTransactionInProgress)
         ));
+    }
+}
+
+/// Tests of when a connector can start a transaction on request, outside of a
+/// `Queue` command.
+#[cfg(test)]
+mod try_start_transaction_tests {
+    use super::{
+        ControllerError, TransactionCoordination, TransactionInfo, TransactionPhase,
+        TransactionState, TransactionToCommit::Open,
+    };
+    use std::time::Instant;
+
+    fn info(is_multihost: bool) -> TransactionInfo {
+        let (sender, _receiver) = tokio::sync::watch::channel(TransactionCoordination::default());
+        TransactionInfo::new(is_multihost, sender)
+    }
+
+    /// Moves a single-host pipeline from an open transaction to its commit,
+    /// as the step does that finds no initiator left.
+    fn start_commit(info: &mut TransactionInfo) {
+        info.transaction_state = TransactionState::Committing {
+            tid: 1,
+            start: Instant::now(),
+            processed_records: 0,
+        };
+        info.clear_initiators();
+    }
+
+    fn try_start(info: &mut TransactionInfo, connector: &str) -> Result<(), ControllerError> {
+        info.try_start_transaction_from_connector(connector, Some("window"), false)
+    }
+
+    fn refused(result: Result<(), ControllerError>) -> bool {
+        matches!(result, Err(ControllerError::TransactionInProgress))
+    }
+
+    /// A connector cannot have two parts in one transaction: after it commits
+    /// its part, it starts the next one only when the transaction has
+    /// committed completely.
+    #[test]
+    fn a_connector_starts_again_after_its_transaction_commits() {
+        let mut info = info(false);
+        try_start(&mut info, "c").unwrap();
+        assert!(refused(try_start(&mut info, "c")));
+
+        // The API keeps the transaction open after the connector's part.
+        info.start_transaction_from_api().unwrap();
+        info.commit_transaction_from_connector("c").unwrap();
+        assert!(refused(try_start(&mut info, "c")));
+
+        assert!(info.start_commit_transaction_from_api(Open).unwrap());
+        start_commit(&mut info);
+        assert!(refused(try_start(&mut info, "c")));
+
+        info.finish_commit();
+        try_start(&mut info, "c").unwrap();
+    }
+
+    /// A connector with no part in the transaction that commits starts the
+    /// next transaction at once, unlike a connector that asks at a flush.
+    #[test]
+    fn another_connector_starts_during_a_commit() {
+        let mut info = info(false);
+        try_start(&mut info, "c").unwrap();
+        info.commit_transaction_from_connector("c").unwrap();
+        start_commit(&mut info);
+
+        assert!(refused(
+            info.start_transaction_from_connector("flushing", None, false)
+        ));
+        try_start(&mut info, "d").unwrap();
+        assert!(refused(try_start(&mut info, "c")));
+
+        // The next transaction has the connector that asked during the commit.
+        info.finish_commit();
+        assert!(info.initiators.is_ongoing(false));
+        try_start(&mut info, "c").unwrap();
+    }
+
+    /// A connector joins the transaction that the API has open.
+    #[test]
+    fn a_connector_joins_the_transaction_of_the_api() {
+        let mut info = info(false);
+        let id = info.start_transaction_from_api().unwrap();
+        try_start(&mut info, "c").unwrap();
+        try_start(&mut info, "d").unwrap();
+        assert_eq!(info.initiators.transaction_id, Some(id));
+    }
+
+    /// In a multihost pipeline, a host only records the request, and it
+    /// refuses a second part in the transaction that the coordinator has
+    /// open.
+    #[test]
+    fn a_multihost_connector_starts_again_after_its_transaction_commits() {
+        let mut info = info(true);
+        try_start(&mut info, "c").unwrap();
+        assert!(refused(try_start(&mut info, "c")));
+
+        // The coordinator opens the transaction on this host.
+        info.start_transaction_from_api().unwrap();
+        info.commit_transaction_from_connector("c").unwrap();
+        assert!(refused(try_start(&mut info, "c")));
+
+        assert!(info.start_commit_transaction_from_api(Open).unwrap());
+        start_commit(&mut info);
+        assert!(refused(try_start(&mut info, "c")));
+
+        info.finish_commit();
+        try_start(&mut info, "c").unwrap();
+    }
+
+    /// A multihost connector that withdraws a request before the coordinator
+    /// opens a transaction has no part in one, so it can ask again.
+    #[test]
+    fn a_withdrawn_multihost_request_leaves_no_part() {
+        let mut info = info(true);
+        try_start(&mut info, "c").unwrap();
+        info.commit_transaction_from_connector("c").unwrap();
+        assert_eq!(info.initiators.initiated_by_api, None::<TransactionPhase>);
+        try_start(&mut info, "c").unwrap();
     }
 }
 

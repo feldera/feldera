@@ -1996,6 +1996,7 @@ where
         .service(input_endpoint_status)
         .service(output_endpoint_status)
         .service(output_endpoint_command)
+        .service(input_endpoint_command)
         .service(pause_output_endpoint)
         .service(start_output_endpoint)
         .service(rebalance)
@@ -5664,6 +5665,22 @@ async fn output_endpoint_command(
         state
             .controller()?
             .output_endpoint_command(&path, command.into_inner())?,
+    ))
+}
+
+/// Executes a connector-specific command on an input endpoint, and answers
+/// when the connector has finished the command.
+#[post("/input_endpoints/{endpoint_name}/command")]
+async fn input_endpoint_command(
+    state: WebData<ServerState>,
+    path: web::Path<String>,
+    command: web::Json<serde_json::Value>,
+) -> Result<HttpResponse, PipelineError> {
+    let controller = state.controller()?;
+    Ok(HttpResponse::Ok().json(
+        controller
+            .input_endpoint_command(&path, command.into_inner())
+            .await?,
     ))
 }
 

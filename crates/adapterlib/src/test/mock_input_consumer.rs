@@ -52,6 +52,9 @@ pub struct MockInputConsumerState {
     /// (see `InputConsumer::start_transaction_on_all_hosts`).
     pub transaction_on_all_hosts: bool,
 
+    /// What `InputConsumer::paused_by_user` reports.
+    pub paused_by_user: bool,
+
     /// What `InputConsumer::open_transaction` reports.  `None`, the default,
     /// acts like a single-host pipeline.  `Some(None)` acts like a multihost
     /// pipeline with no transaction open, so that a connector that requests
@@ -100,6 +103,7 @@ impl MockInputConsumerState {
             resumes_transaction: false,
             resumes_open_transactions: false,
             transaction_on_all_hosts: false,
+            paused_by_user: false,
             open_transaction: None,
             custom_metrics: None,
             input_share: None,
@@ -267,6 +271,10 @@ impl InputConsumer for MockInputConsumer {
 
     fn open_transaction(&self) -> Option<Option<i64>> {
         self.state().open_transaction
+    }
+
+    fn paused_by_user(&self) -> bool {
+        self.state().paused_by_user
     }
 
     fn set_custom_metrics(&self, metrics: Arc<dyn ConnectorMetrics>) {
