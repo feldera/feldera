@@ -34,7 +34,9 @@ import java.util.Locale;
  * <ul>
  *   <li>comparisons applied to ROW values, and ordering comparisons applied to ARRAY and
  *   MAP values that contain ROW values;</li>
- *   <li>RANGE window frames with an offset bound over a nullable ORDER BY expression.</li>
+ *   <li>RANGE window frames with an offset bound over a nullable ORDER BY expression;</li>
+ *   <li>sub-queries that Calcite cannot convert into joins, such as a sub-query in the
+ *   condition of an outer join that uses both join inputs.</li>
  * </ul>
  *
  * <p>The SQL standard gives ROW comparisons a meaning that may be surprising:
@@ -116,10 +118,12 @@ public class RejectUnsupportedPlans extends RelHomogeneousShuttle {
             this.reporter = reporter;
         }
 
+        /** The step "Remove sub-queries" runs first, so a sub-query that remains cannot be compiled;
+         * the exception stops the compilation */
         @Override
         public RexNode visitSubQuery(RexSubQuery subQuery) {
-            subQuery.rel.accept(RejectUnsupportedPlans.this);
-            return super.visitSubQuery(subQuery);
+            throw new UnsupportedException("The compiler cannot compile this query because it is too complex",
+                    new SourcePositionRange(subQuery.getParserPosition()));
         }
 
         @Override
