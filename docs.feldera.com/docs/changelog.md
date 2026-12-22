@@ -20,8 +20,8 @@ Source edition can be found on github.
   on one long-lived connection.  Before, it used a pool of 10 connections that
   closed and reopened every 10 minutes, which caused a latency spike.  When a
   write fails because of a network error, a lost connection, or a temporary
-  server state such as `LOADING`, `READONLY` (after a failover), or `OOM`, the
-  connector now retries the batch on a new connection.  Before, the batch was
+  server state such as `LOADING`, `READONLY` or `NOREPLICAS` (after a
+  failover), or `OOM`, the connector now retries the batch on a new connection.  Before, the batch was
   lost at once.  The connector also retries the first connection when the
   pipeline starts.  Two new settings control the retries: `max_retries`
   (`10` by default, about 2 minutes; `null` for no limit) and `timeout`

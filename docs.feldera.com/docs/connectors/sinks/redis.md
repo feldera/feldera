@@ -32,8 +32,9 @@ You must ensure that the selected columns form a **unique key**. Using a non-uni
   [Connection and retries](#connection-and-retries).
 * `timeout` - Time limit for each network operation, as a duration string
   such as `"10s"`. `"10s"` by default. The connector waits at most this long
-  to connect to Redis. It waits for the reply to a batch for as long as Redis
-  is busy: see [Connection and retries](#connection-and-retries).
+  to connect to Redis, and to send 8 MiB of a batch. It waits for the reply to
+  a batch for as long as Redis is busy: see
+  [Connection and retries](#connection-and-retries).
 
 ### Format parameters
 
@@ -178,23 +179,30 @@ because the `SET` gives the same result in the transaction.
 
 The connector writes each batch of updates as one Redis transaction
 (`MULTI`/`EXEC`) on one long-lived connection. It opens a new connection only
-after an error, or when the connection was idle for more than 60 seconds,
-because a firewall, NAT gateway, or load balancer can drop an idle
-connection without notice.
+after an error, after it sent a value larger than about 16 MiB, or when the
+connection was idle for more than 60 seconds, because a firewall, NAT gateway,
+or load balancer can drop an idle connection without notice.
 
-Redis replies to a batch only after it runs the full transaction, which can
-take longer than `timeout` for a large batch. When no reply arrives for
+The connector sends a large batch in parts of about 8 MiB, and Redis replies to
+each part. Redis replies to the last part only after it runs the full
+transaction, which can take longer than `timeout`. When no reply arrives for
 `timeout`, the connector sends a `PING` on a new connection:
 
 | `PING` result | What it means | What the connector does |
 |---|---|---|
-| No answer | Redis is busy, or cannot be reached | Shows as unhealthy and continues to wait |
-| Answer | Redis is idle, so the first connection is lost | Retries the batch on the new connection |
+| No answer, or a `BUSY` error | Redis is busy | Shows as unhealthy and continues to wait |
+| Any other answer | Redis is not busy, so the first connection is lost | Retries the batch on the new connection |
+| Cannot connect | Redis cannot be reached | Retries the batch |
+
+On a slow network, increase `timeout`, so that 8 MiB, or a larger single value,
+can reach Redis within this time. Otherwise the connector takes the slow
+connection for a lost one.
 
 When a write fails because of a network error, a lost connection, or a
-temporary server state such as `LOADING`, `READONLY` (after a failover), or
-`OOM`, the connector opens a new connection and writes the batch again. The
-connector also retries the first connection when the pipeline starts.
+temporary server state (`LOADING`, `READONLY` or `NOREPLICAS` after a failover,
+`OOM`, `MISCONF`, or `BUSY`), the connector opens a new connection and writes
+the batch again. The connector also retries the first connection when the
+pipeline starts.
 
 | Retry  | Wait before the retry                    |
 |--------|------------------------------------------|
@@ -209,6 +217,15 @@ Each wait also has up to 25% random jitter, but no wait is longer than 32s.
 Retrying is safe because a batch only sets and deletes keys: writing the same
 batch twice leaves Redis in the same state as writing it once. This holds even
 when Redis applied the first attempt but its reply was lost.
+
+The network can also deliver a lost attempt late, after a newer batch. To
+prevent this, the connector closes the lost connection on the server with
+`CLIENT KILL` before it writes again. This needs Redis 6.2 or later, and a user
+that can run `CLIENT INFO` and `CLIENT KILL`. Without them, a late attempt can,
+in rare cases, replace the value of a key with an older value.
+
+With `max_retries` set to `0`, the connector sends a `PING` before each batch,
+and replaces a connection that the server closed since the last batch.
 
 While the connector waits or retries, its output accumulates in a queue. If
 the queue fills up, the pipeline pauses until the connector catches up.
@@ -232,14 +249,15 @@ limit. Redis counts each `SET` as the length of its key and value plus 27
 bytes, and each `DEL` as the length of its key plus 19 bytes. Redis versions
 before 7.4 do not apply this limit to transactions.
 
-When the connector starts, it reads `client-query-buffer-limit` with
-`CONFIG GET`. This changes what happens when a batch that is larger than the
-limit loses its connection:
+When a batch larger than 1 MiB loses its connection, the connector reads the
+server version with `INFO server`, and the limit with
+`CONFIG GET client-query-buffer-limit`:
 
-| `CONFIG GET` | What the connector does |
+| Result | What the connector does |
 |---|---|
-| Answered | Does not retry the batch. It reports an error that gives the size of the batch and the limit, and the batch is lost. |
-| Refused, for example because the user cannot run `CONFIG` | Retries the batch, as after any lost connection, and each retry fails the same way. The error gives the size of the batch. |
+| The batch is larger than the limit | Does not retry the batch. It reports an error that gives the size of the batch and the limit, and the batch is lost. |
+| The batch is within the limit, or Redis is older than 7.4 | Retries the batch, as after any lost connection. |
+| Refused, for example because the user cannot run `CONFIG` | Retries the batch. If the batch is too large, each retry fails the same way. The error gives the size of the batch. |
 
 To write such a batch, raise `client-query-buffer-limit` on the Redis server,
 for example with `CONFIG SET client-query-buffer-limit 2gb`.

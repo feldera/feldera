@@ -15990,7 +15990,7 @@
               },
               "timeout": {
                 "type": "string",
-                "description": "Time limit for each network operation, for example `10s`.\n\nThe connector waits at most this long to connect to Redis. Redis replies\nto a batch only after it runs the whole transaction, which can take\nlonger, so this setting does not limit the wait for that reply.\nInstead, if no reply arrives within this time, the connector sends a\n`PING` on a new connection. If Redis answers the `PING`, the original\nconnection is lost, and the connector retries the batch (see\n`max_retries`). If Redis does not answer, it is still busy, and the\nconnector keeps waiting.\n\nStopping the pipeline ends any wait immediately. Defaults to `10s`.",
+                "description": "Time limit for each network operation, for example `10s`.\n\nThe connector waits at most this long to connect to Redis. It sends a\nlarge batch in parts of about 8 MiB. If Redis does not reply to a part\nwithin this time, the connector sends a `PING` on a new connection. If\nRedis answers the `PING`, or cannot be reached, the original connection\nis lost, and the connector retries the batch (see `max_retries`). If\nRedis is busy, the connector keeps waiting, because Redis replies to a\nbatch only after it runs the whole transaction.\n\nOn a slow network, increase this value, so that 8 MiB, or a larger single\nvalue, can reach Redis within this time.\n\nStopping the pipeline ends any wait immediately. Defaults to `10s`.",
                 "default": "10s",
                 "nullable": true
               }

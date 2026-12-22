@@ -191,7 +191,7 @@ postgres-types = { version = "0.2.9", features = ["derive"], optional = true }
 reqwest = { workspace = true }
 google-cloud-googleapis = { workspace = true, optional = true }
 clap = { workspace = true }
-tokio = { workspace = true, features = ["sync", "macros", "fs", "rt", "time", "signal"] }
+tokio = { workspace = true, features = ["sync", "macros", "fs", "rt", "time", "signal", "net"] }
 utoipa = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 colored = { workspace = true }
