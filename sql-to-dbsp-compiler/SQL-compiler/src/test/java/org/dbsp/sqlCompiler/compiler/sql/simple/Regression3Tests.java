@@ -1563,6 +1563,47 @@ public class Regression3Tests extends SqlIoTest {
 
     /** A LEFT correlate that is not over UNNEST is reported as a decorrelation failure */
     @Test
+    public void issue8458ZeroWindowBound() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (k INT NOT NULL, v INT);
+                CREATE VIEW w AS SELECT k, v,
+                    SUM(v) OVER (ORDER BY k RANGE BETWEEN 0 PRECEDING AND 1 FOLLOWING) AS s,
+                    SUM(v) OVER (ORDER BY v ROWS BETWEEN 1 PRECEDING AND 0 FOLLOWING) AS r
+                FROM t;""");
+        ccs.step("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (2, 5);", """
+                 k | v  | s  | r  | weight
+                -------------------------
+                 1 | 10 | 35 | 15 | 1
+                 2 | 5  | 55 | 5  | 1
+                 2 | 20 | 55 | 30 | 1
+                 3 | 30 | 30 | 50 | 1""");
+        ccs = this.getCCS("""
+                CREATE TABLE t (k DECIMAL(10, 2) NOT NULL, v INT);
+                CREATE VIEW w AS SELECT k, v,
+                    SUM(v) OVER (ORDER BY k RANGE BETWEEN 0.00 PRECEDING AND 1 FOLLOWING) AS s
+                FROM t;""");
+        ccs.step("INSERT INTO t VALUES (1.00, 10), (1.50, 20), (2.50, 30), (1.00, 5);", """
+                 k    | v  | s  | weight
+                -------------------------
+                 1.00 | 5  | 35 | 1
+                 1.00 | 10 | 35 | 1
+                 1.50 | 20 | 50 | 1
+                 2.50 | 30 | 30 | 1""");
+        ccs = this.getCCS("""
+                CREATE TABLE t (k TIMESTAMP NOT NULL, v INT);
+                CREATE VIEW w AS SELECT k, v,
+                    SUM(v) OVER (ORDER BY k RANGE BETWEEN INTERVAL 0 HOUR PRECEDING AND INTERVAL 1 HOUR FOLLOWING) AS s
+                FROM t;""");
+        ccs.step("INSERT INTO t VALUES ('2020-01-01 00:00:00', 1), ('2020-01-01 00:30:00', 2), ('2020-01-01 02:00:00', 4);", """
+                 k                   | v | s | weight
+                ---------------------------------------
+                 2020-01-01 00:00:00 | 1 | 3 | 1
+                 2020-01-01 00:30:00 | 2 | 2 | 1
+                 2020-01-01 02:00:00 | 4 | 4 | 1""");
+    }
+
+    @Test
     public void leftCorrelateWithoutUnnest() {
         this.statementsFailingInCompilation("""
                 CREATE TABLE t(id BIGINT, arr BIGINT ARRAY);

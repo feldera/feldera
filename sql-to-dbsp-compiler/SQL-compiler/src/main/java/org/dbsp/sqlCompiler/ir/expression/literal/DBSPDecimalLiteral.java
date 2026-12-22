@@ -42,6 +42,8 @@ import java.math.BigDecimal;
 import java.util.Objects;
 
 public final class DBSPDecimalLiteral extends DBSPLiteral implements IsNumericLiteral {
+    /** Has the scale of the type, unless the value needs more fractional digits,
+     * so equal values of one type are equal {@link BigDecimal}s. */
     @Nullable
     public final BigDecimal value;
 
@@ -49,6 +51,12 @@ public final class DBSPDecimalLiteral extends DBSPLiteral implements IsNumericLi
         super(node, type, value == null);
         if (!type.is(DBSPTypeDecimal.class))
             throw new InternalCompilerError("Decimal literal cannot have type " + type, this);
+        int scale = type.to(DBSPTypeDecimal.class).scale;
+        if (value != null) {
+            BigDecimal stripped = value.stripTrailingZeros();
+            if (stripped.scale() <= scale)
+                value = stripped.setScale(scale);
+        }
         this.value = value;
     }
 

@@ -1750,7 +1750,7 @@ public class RegressionTests extends SqlIoTest {
                     SUM(amt) OVER window1 AS s1
                 FROM t WINDOW
                 window1 AS (PARTITION BY id ORDER BY ts RANGE BETWEEN INTERVAL -1 HOUR PRECEDING AND CURRENT ROW);""",
-                "Window bounds must be positive");
+                "Window bounds must not be negative");
     }
 
     @Test
