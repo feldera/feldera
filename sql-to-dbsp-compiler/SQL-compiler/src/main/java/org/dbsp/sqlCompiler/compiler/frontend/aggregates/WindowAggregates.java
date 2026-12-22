@@ -2,6 +2,7 @@ package org.dbsp.sqlCompiler.compiler.frontend.aggregates;
 
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Window;
+import org.apache.calcite.rex.RexLiteral;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
@@ -77,6 +78,16 @@ public abstract class WindowAggregates implements ICastable {
         this.partition.addAll(this.group.keys.toList());
         this.inputRowRefVar = this.inputRowType.ref().var();
         this.eComp = new ExpressionCompiler(window, this.inputRowRefVar, window.constants, this.compiler.compiler());
+    }
+
+    /** The constant that a window argument refers to, or null if the argument is an input field.
+     * The window numbers its constants after the input fields. */
+    @Nullable
+    RexLiteral constantArgument(int argIndex) {
+        int constantIndex = argIndex - this.window.getInput().getRowType().getFieldCount();
+        if (constantIndex < 0)
+            return null;
+        return this.window.constants.get(constantIndex);
     }
 
     public CalciteObject getNode() {

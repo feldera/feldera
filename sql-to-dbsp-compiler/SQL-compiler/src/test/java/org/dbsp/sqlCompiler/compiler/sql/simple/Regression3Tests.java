@@ -1879,6 +1879,31 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8458FirstValueConstant() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (i0 INT NOT NULL PRIMARY KEY, s0 VARCHAR);
+                CREATE VIEW v AS SELECT i0,
+                    FIRST_VALUE(4) OVER (PARTITION BY s0 ORDER BY i0) AS f,
+                    LAST_VALUE(5) OVER (PARTITION BY s0 ORDER BY i0
+                                        RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS l
+                FROM t0;
+                CREATE VIEW w AS SELECT i0, FIRST_VALUE(i0) OVER (PARTITION BY s0 ORDER BY i0) AS f
+                FROM t0 WHERE i0 = 2;""");
+        ccs.stepMultiView("INSERT INTO t0 VALUES (1, 'a'), (2, 'a'), (3, NULL);", Map.of(
+                "v", """
+                 i0 | f | l | weight
+                ---------------------
+                 1  | 4 | 5 | 1
+                 2  | 4 | 5 | 1
+                 3  | 4 | 5 | 1""",
+                "w", """
+                 i0 | f | weight
+                -----------------
+                 2  | 2 | 1"""));
+    }
+
+    @Test
     public void issue8424a() {
         var cc = this.getCC("""
                 CREATE TABLE a (k BIGINT, v BIGINT);
