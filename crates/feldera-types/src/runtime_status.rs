@@ -503,7 +503,7 @@ pub struct ConnectorStats {
     /// sorted order.  A connector with a fatal error has stopped, but the
     /// pipeline continues to run.
     ///
-    /// Each name has the form `table.connector` or `view.connector`.
+    /// Each name is the connector's `endpoint_name`, as in `/stats`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<String>,
 
@@ -511,7 +511,7 @@ pub struct ConnectorStats {
     /// health and have no fatal error, in sorted order.  Such a connector
     /// cannot send or receive data now, but it retries.
     ///
-    /// Each name has the form `table.connector` or `view.connector`.
+    /// Each name is the connector's `endpoint_name`, as in `/stats`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unhealthy: Vec<String>,
 }

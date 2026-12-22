@@ -1171,7 +1171,7 @@ export type ConnectorStats = {
    * sorted order.  A connector with a fatal error has stopped, but the
    * pipeline continues to run.
    *
-   * Each name has the form `table.connector` or `view.connector`.
+   * Each name is the connector's `endpoint_name`, as in `/stats`.
    */
   failed?: Array<string>
   /**
@@ -1188,7 +1188,7 @@ export type ConnectorStats = {
    * health and have no fatal error, in sorted order.  Such a connector
    * cannot send or receive data now, but it retries.
    *
-   * Each name has the form `table.connector` or `view.connector`.
+   * Each name is the connector's `endpoint_name`, as in `/stats`.
    */
   unhealthy?: Array<string>
 }

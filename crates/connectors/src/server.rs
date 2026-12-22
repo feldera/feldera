@@ -7922,21 +7922,7 @@ pub mod test_http {
             .await;
             start_pipeline(&server).await;
 
-            let connector_stats = async || {
-                let status = server
-                    .get("/status")
-                    .send()
-                    .await
-                    .unwrap()
-                    .json::<ExtendedRuntimeStatus>()
-                    .await
-                    .unwrap();
-                serde_json::from_value::<RuntimeStatusDetails>(status.runtime_status_details)
-                    .unwrap()
-                    .connector_stats
-                    .unwrap()
-            };
-            let stats = connector_stats().await;
+            let stats = status_connector_stats(&server).await;
             assert!(stats.failed.is_empty(), "{stats:?}");
             assert!(stats.unhealthy.is_empty(), "{stats:?}");
 
@@ -7953,9 +7939,160 @@ pub mod test_http {
                 }
             }
 
-            let stats = connector_stats().await;
+            let stats = status_connector_stats(&server).await;
             assert_eq!(stats.failed, ["out_b"]);
             assert_eq!(stats.unhealthy, ["in"]);
+        });
+    }
+
+    /// An output endpoint that hands its callbacks to the test, so that the
+    /// test can report errors and health the way a real connector does.
+    struct CallbackOutputEndpoint {
+        callbacks:
+            Arc<Mutex<Option<Arc<dyn feldera_adapterlib::transport::OutputEndpointCallbacks>>>>,
+    }
+
+    impl feldera_adapterlib::transport::OutputEndpoint for CallbackOutputEndpoint {
+        fn connect(
+            &mut self,
+            callbacks: Arc<dyn feldera_adapterlib::transport::OutputEndpointCallbacks>,
+        ) -> anyhow::Result<()> {
+            *self.callbacks.lock().unwrap() = Some(callbacks);
+            Ok(())
+        }
+        fn max_buffer_size_bytes(&self) -> usize {
+            usize::MAX
+        }
+        fn push_buffer(&mut self, _buffer: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn push_key(
+            &mut self,
+            _key: Option<&[u8]>,
+            _val: Option<&[u8]>,
+            _headers: &[(&str, Option<&[u8]>)],
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn is_fault_tolerant(&self) -> bool {
+            false
+        }
+    }
+
+    /// Returns `connector_stats` from `/status`.
+    async fn status_connector_stats(
+        server: &TestServer,
+    ) -> feldera_types::runtime_status::ConnectorStats {
+        let status = server
+            .get("/status")
+            .send()
+            .await
+            .unwrap()
+            .json::<ExtendedRuntimeStatus>()
+            .await
+            .unwrap();
+        serde_json::from_value::<RuntimeStatusDetails>(status.runtime_status_details)
+            .unwrap()
+            .connector_stats
+            .unwrap()
+    }
+
+    /// A fatal error and an unhealthy status that connectors report through
+    /// their callbacks appear in `/status`.
+    #[engine_test]
+    pub fn status_reports_connector_callbacks(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+            let (server, state) = start_test_server_with_state(
+                engine,
+                &json!({"name": "test", "inputs": {}, "outputs": {}}),
+                Uuid::new_v4(),
+                BootstrapConfig::from(BootstrapPolicy::Allow),
+                &[Some("v0")],
+                None,
+            )
+            .await;
+            start_pipeline(&server).await;
+
+            let controller = state.controller().unwrap();
+            let config: feldera_types::config::OutputEndpointConfig =
+                serde_json::from_value(json!({
+                    "stream": "test_output1",
+                    "transport": {"name": "file_output", "config": {"path": "unused"}},
+                    "format": {"name": "csv", "config": {}},
+                }))
+                .unwrap();
+            let mut callbacks = Vec::new();
+            for name in ["test_output1.fails", "test_output1.retries"] {
+                let endpoint_callbacks = Arc::new(Mutex::new(None));
+                controller
+                    .add_output_endpoint(
+                        name,
+                        &config,
+                        Box::new(CallbackOutputEndpoint {
+                            callbacks: endpoint_callbacks.clone(),
+                        }),
+                        None,
+                    )
+                    .unwrap();
+                callbacks.push(endpoint_callbacks.lock().unwrap().clone().unwrap());
+            }
+            let stats = status_connector_stats(&server).await;
+            assert!(stats.failed.is_empty(), "{stats:?}");
+            assert!(stats.unhealthy.is_empty(), "{stats:?}");
+
+            callbacks[0].error(true, anyhow::anyhow!("the sink is gone"), None);
+            callbacks[1].update_connector_health(
+                feldera_types::adapter_stats::ConnectorHealth::unhealthy("retrying"),
+            );
+
+            let stats = status_connector_stats(&server).await;
+            assert_eq!(stats.failed, ["test_output1.fails"]);
+            assert_eq!(stats.unhealthy, ["test_output1.retries"]);
+        });
+    }
+
+    /// The endpoints of ad hoc HTTP clients do not appear in the lists of
+    /// failed and unhealthy connectors, even after errors and a disconnect.
+    #[engine_test]
+    pub fn status_does_not_list_ad_hoc_http_connectors(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+            let server = start_test_server(
+                engine,
+                &json!({"name": "test", "inputs": {}, "outputs": {}}),
+                Uuid::new_v4(),
+            )
+            .await;
+            start_pipeline(&server).await;
+
+            // An `/egress` client that disconnects after the first chunk.
+            let mut response = server
+                .post("/egress/test_output1?format=csv")
+                .send()
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            send_input(&server, &test_batches(0, 1)).await;
+            let _ = timeout(
+                Duration::from_secs(10),
+                futures::StreamExt::next(&mut response),
+            )
+            .await;
+            drop(response);
+
+            // An `/ingress` request with input that does not parse.
+            let response = server
+                .post("/ingress/test_input1?format=json&update_format=raw")
+                .send_body("{not json")
+                .await
+                .unwrap();
+            assert!(!response.status().is_success());
+
+            let stats = status_connector_stats(&server).await;
+            assert!(stats.num_errors > 0, "{stats:?}");
+            assert!(stats.failed.is_empty(), "{stats:?}");
+            assert!(stats.unhealthy.is_empty(), "{stats:?}");
         });
     }
 

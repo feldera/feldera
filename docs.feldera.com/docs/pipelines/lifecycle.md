@@ -192,9 +192,9 @@ connector without reading the status of each connector, use
 | `failed` | The names of the connectors that have a fatal error. |
 | `unhealthy` | The names of the connectors that report `Unhealthy` health and have no fatal error.  Such a connector retries until it can send or receive data again. |
 
-Each name has the form `table.connector` or `view.connector`.  The
-lists include input and output connectors, and they are absent when
-they are empty.  For example:
+Each name is the connector's `endpoint_name`, as in the pipeline
+statistics.  The lists include input and output connectors, and they are
+absent when they are empty.  For example:
 
 ```json
 "connector_stats": {
