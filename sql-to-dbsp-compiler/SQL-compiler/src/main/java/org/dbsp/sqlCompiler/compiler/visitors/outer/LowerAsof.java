@@ -3,12 +3,12 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPBinaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConcreteAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainNValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPIntegrateTraceRetainValuesOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.IGCOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.TypeCompiler;
@@ -27,7 +27,6 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPComparatorType;
-import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeWithCustomOrd;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
@@ -52,9 +51,10 @@ public class LowerAsof implements CircuitTransform {
 
     @Override
     public DBSPCircuit apply(DBSPCircuit circuit) {
-        // Maps an integrate trace node in the original graph to the asof join operator that it should be moved to
-        Map<IGCOperator, DBSPConcreteAsofJoinOperator> leftGces = new HashMap<>();
-        Map<IGCOperator, DBSPConcreteAsofJoinOperator> rightGces = new HashMap<>();
+        // Maps an integrate trace node in the original graph to the asof join operators that it should
+        // be moved to: CSE lets two joins share an input and its integrate trace node
+        Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> leftGces = new HashMap<>();
+        Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> rightGces = new HashMap<>();
         // Maps an integrate trace operator in the new graph to the original one.
         // The dependency edges below are added in the iteration order of this map, and that
         // order breaks ties when the circuit is sorted, so it must be the insertion order.
@@ -78,11 +78,9 @@ public class LowerAsof implements CircuitTransform {
         for (var entry: original.entrySet()) {
             var newIntegrate = entry.getKey();
             var originalIntegrate = entry.getValue();
-            var newJoin = leftGces.get(originalIntegrate);
-            if (newJoin != null)
+            for (var newJoin : leftGces.getOrDefault(originalIntegrate, List.of()))
                 cg.addEdge(newJoin, newIntegrate.asOperator(), 0);
-            newJoin = rightGces.get(originalIntegrate);
-            if (newJoin != null)
+            for (var newJoin : rightGces.getOrDefault(originalIntegrate, List.of()))
                 cg.addEdge(newJoin, newIntegrate.asOperator(), 0);
         }
         circuit.resort(cg);
@@ -103,97 +101,73 @@ public class LowerAsof implements CircuitTransform {
         return this.getName();
     }
 
-    /** Move the integrate trace operator to the new join */
+    /** Move the integrate trace operators to the new joins */
     static class MoveGC extends CircuitCloneVisitor {
-        final Map<IGCOperator, DBSPConcreteAsofJoinOperator> leftGces;
-        final Map<IGCOperator, DBSPConcreteAsofJoinOperator> rightGces;
+        final Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> leftGces;
+        final Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> rightGces;
         final Map<IGCOperator, IGCOperator> original;
 
         public MoveGC(
                 DBSPCompiler compiler,
-                Map<IGCOperator, DBSPConcreteAsofJoinOperator> leftGces,
-                Map<IGCOperator, DBSPConcreteAsofJoinOperator> rightGces,
+                Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> leftGces,
+                Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> rightGces,
                 Map<IGCOperator, IGCOperator> original) {
             super(compiler, false);
             this.leftGces = leftGces;
             this.rightGces = rightGces;
             this.original = original;
-            this.preservesTypes = false;
+        }
+
+        /** Replace {@code operator} with one copy for each of {@code inputs}, which are inputs of new
+         * joins.  This visitor replaces only such operators, which have no successors, so the
+         * rest of the circuit does not change, including the joins. */
+        void replicate(DBSPBinaryOperator operator, List<OutputPort> inputs) {
+            DBSPClosureExpression originalRetain = operator.getClosureFunction();
+            Utilities.enforce(originalRetain.parameters.length == 2);
+            for (OutputPort input : inputs) {
+                // The original function has the signature (value, bound), the new one has the
+                // signature (WithCustomOrd(value), bound).
+                // If the original function of operator was |x, y| f(x, y),
+                // the new one is |z, y| f(unwrapCustomOrd(z), y)
+                DBSPVariablePath z = input.getOutputIndexedZSetType().elementType.ref().var();
+                DBSPVariablePath y = originalRetain.parameters[1].getType().var();
+                DBSPExpression arg = new DBSPUnwrapCustomOrdExpression(z.deref()).borrow();
+                DBSPClosureExpression newRetain = originalRetain.call(arg, y).reduce(this.compiler).closure(z, y);
+                this.addOperator(operator.with(
+                        newRetain, input.outputType(), Linq.list(input, operator.right()), true));
+            }
         }
 
         @Override
         public void postorder(DBSPIntegrateTraceRetainValuesOperator operator) {
-            // Because we only replace such operators in this visitor, and such
-            // operators have no successors, we know that the graph will not change
-            // anywhere else, including the ConcreteAsofJoinOperator
             IGCOperator original = this.original.get(operator);
             if (original == null || !this.leftGces.containsKey(original)) {
                 super.postorder(operator);
                 return;
             }
-            DBSPConcreteAsofJoinOperator join = Utilities.getExists(this.leftGces, original);
-            // This will be the same in the original and new circuit
-            // Have to rewrite the function of the operator; the original one had signature
-            // (key, value), the new one has signature (key, WithCustomOrd(value))
-            // If the original function of operator was |x, y| f(x, y),
-            // the new one is |z, y| f( (unwrapCustomOrd(z), y)
-            DBSPClosureExpression originalRetain = operator.getClosureFunction();
-            Utilities.enforce(originalRetain.parameters.length == 2);
-
-            OutputPort left = join.left();
-            DBSPTypeIndexedZSet ix = left.getOutputIndexedZSetType();
-            DBSPVariablePath z = ix.elementType.ref().var();
-            DBSPVariablePath y = originalRetain.parameters[1].getType().var();
-            DBSPExpression arg = new DBSPUnwrapCustomOrdExpression(z.deref()).borrow();
-            DBSPClosureExpression newRetain = originalRetain.call(arg, y).reduce(this.compiler).closure(z, y);
-            DBSPSimpleOperator replacement = operator.with(
-                    newRetain, left.outputType(),
-                    Linq.list(left, operator.right()), true);
-            this.map(operator, replacement);
+            this.replicate(operator, Linq.map(this.leftGces.get(original), DBSPConcreteAsofJoinOperator::left));
         }
 
         @Override
         public void postorder(DBSPIntegrateTraceRetainNValuesOperator operator) {
-            // Because we only replace such operators in this visitor, and such
-            // operators have no successors, we know that the graph will not change
-            // anywhere else, including the ConcreteAsofJoinOperator
             IGCOperator original = this.original.get(operator);
             if (original == null || !this.rightGces.containsKey(original)) {
                 super.postorder(operator);
                 return;
             }
-            DBSPConcreteAsofJoinOperator join = Utilities.getExists(this.rightGces, original);
-            // This will be the same in the original and new circuit
-            // Have to rewrite the function of the operator; the original one had signature
-            // (key, value), the new one has signature (key, WithCustomOrd(value))
-            // If the original function of operator was |x, y| f(x, y),
-            // the new one is |z, y| f( (unwrapCustomOrd(z), y)
-            DBSPClosureExpression originalRetain = operator.getClosureFunction();
-            Utilities.enforce(originalRetain.parameters.length == 2);
-
-            OutputPort right = join.right();
-            DBSPTypeIndexedZSet ix = right.getOutputIndexedZSetType();
-            DBSPVariablePath z = ix.elementType.ref().var();
-            DBSPVariablePath y = originalRetain.parameters[1].getType().var();
-            DBSPExpression arg = new DBSPUnwrapCustomOrdExpression(z.deref()).borrow();
-            DBSPClosureExpression newRetain = originalRetain.call(arg, y).reduce(this.compiler).closure(z, y);
-            DBSPSimpleOperator replacement = operator.with(
-                    newRetain, right.outputType(),
-                    // Yes, we replace the left input of this operator with the right join input source
-                    Linq.list(right, operator.right()), true);
-            this.map(operator, replacement);
+            this.replicate(operator, Linq.map(this.rightGces.get(original), DBSPConcreteAsofJoinOperator::right));
         }
     }
 
     static class LowerAsofInner extends CircuitCloneWithGraphsVisitor {
-        final Map<IGCOperator, DBSPConcreteAsofJoinOperator> leftGces;
-        final Map<IGCOperator, DBSPConcreteAsofJoinOperator> rightGces;
+        final Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> leftGces;
+        final Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> rightGces;
         final Map<IGCOperator, IGCOperator> original;
 
         public LowerAsofInner(
                 DBSPCompiler compiler, CircuitGraphs graphs,
-                Map<IGCOperator, DBSPConcreteAsofJoinOperator> leftGces,
-                Map<IGCOperator, DBSPConcreteAsofJoinOperator> rightGces,
+                Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> leftGces,
+                Map<IGCOperator, List<DBSPConcreteAsofJoinOperator>> rightGces,
                 Map<IGCOperator, IGCOperator> original) {
             super(compiler, graphs);
             this.leftGces = leftGces;
@@ -303,14 +277,14 @@ public class LowerAsof implements CircuitTransform {
             for (Port<DBSPOperator> port : graph.getSuccessors(join.left().operator)) {
                 IGCOperator op = port.node().as(DBSPIntegrateTraceRetainValuesOperator.class);
                 if (op != null && op.garbageCollects(join.left()))
-                    Utilities.putNew(this.leftGces, op, result);
+                    this.leftGces.computeIfAbsent(op, o -> new ArrayList<>()).add(result);
             }
 
             // Similar procedure for the right input
             for (Port<DBSPOperator> port : graph.getSuccessors(join.right().operator)) {
                 IGCOperator op = port.node().as(DBSPIntegrateTraceRetainNValuesOperator.class);
                 if (op != null && op.garbageCollects(join.right()))
-                    Utilities.putNew(this.rightGces, op, result);
+                    this.rightGces.computeIfAbsent(op, o -> new ArrayList<>()).add(result);
             }
         }
 

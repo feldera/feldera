@@ -10,6 +10,7 @@ import org.junit.Test;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Comprehensive test covering GC of joins: inner, outer, and ASOF joins, 
@@ -519,6 +520,58 @@ public class JoinGCIncrementalTests extends StreamingTestBase {
             branches.addAll(selects(List.of(ASOF), "_LR", prefix + "LEFT_LR", prefix + "RIGHT_LR", true));
             // RIGHT_L has no LATENESS
             branches.addAll(selects(List.of(ASOF), "_L", prefix + "LEFT_LR", prefix + "RIGHT_L", true));
+            sql.append("CREATE LOCAL VIEW ").append(prefix).append("ALL AS ")
+                    .append(String.join("\nUNION ALL ", branches)).append(";\n");
+        }
+        sql.append(DifferentialTester.differenceView(COLUMNS));
+        var tester = new DifferentialTester(this.getCCS(sql.toString()), pairs, COLUMNS);
+        steps(tester);
+    }
+
+    static final List<String> FILTERS = List.of("v % 2 = 0", "v % 3 = 0");
+
+    static String filter(String table, String condition) {
+        return "(SELECT * FROM " + table + " WHERE " + condition + ")";
+    }
+
+    /** Two ASOF joins that read one input, and two filters of one table as the other input, share
+     * the integral of the common input and its GC operator, because the bounds are the same. */
+    @Test
+    public void asofJoinsShareGcOperator() {
+        StringBuilder sameLeft = new StringBuilder();
+        StringBuilder sameRight = new StringBuilder();
+        for (String condition : FILTERS) {
+            String create = "CREATE VIEW V" + FILTERS.indexOf(condition) + " AS SELECT * ";
+            sameLeft.append(create).append(ASOF.from("L", filter("R", condition))).append(";\n");
+            sameRight.append(create).append(ASOF.from(filter("L", condition), "R")).append(";\n");
+        }
+        Map<String, String> expected = Map.of(sameLeft.toString(), "NNV", sameRight.toString(), "NVV");
+        for (Map.Entry<String, String> entry : expected.entrySet()) {
+            var cc = this.getCC(createInput("L", LATENESS) + createInput("R", LATENESS) + entry.getKey());
+            CountGCOperators operators = new CountGCOperators(cc.compiler);
+            cc.visit(operators);
+            Assert.assertEquals(entry.getValue(), operators.kinds());
+        }
+    }
+
+    /** The joins of {@link #asofJoinsShareGcOperator} give the same output with and without LATENESS. */
+    @Test
+    public void asofJoinsShareGcSameOutputWithoutLateness() {
+        List<TablePair<?>> pairs = createTablePairs();
+        StringBuilder sql = new StringBuilder();
+        for (TablePair<?> pair : pairs) {
+            sql.append(pair.create("LATE_", true));
+            sql.append(pair.create("PLAIN_", false));
+        }
+        for (String prefix : TablePair.PREFIXES) {
+            String left = prefix + "LEFT_LR";
+            String right = prefix + "RIGHT_LR";
+            List<String> branches = new ArrayList<>();
+            for (String condition : FILTERS) {
+                String label = "_" + FILTERS.indexOf(condition);
+                branches.addAll(selects(List.of(ASOF), "_left" + label, left, filter(right, condition), false));
+                branches.addAll(selects(List.of(ASOF), "_right" + label, filter(left, condition), right, false));
+            }
             sql.append("CREATE LOCAL VIEW ").append(prefix).append("ALL AS ")
                     .append(String.join("\nUNION ALL ", branches)).append(";\n");
         }
