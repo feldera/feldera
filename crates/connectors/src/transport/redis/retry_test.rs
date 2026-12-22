@@ -11,6 +11,7 @@ use feldera_types::adapter_stats::{ConnectorHealth, ConnectorHealthStatus};
 use feldera_types::duration::ConfigDuration;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::redis::RedisOutputConfig;
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -29,8 +30,9 @@ struct Behavior {
     drop_at_multi: usize,
     /// Replies `-READONLY` to each `SET`, as a replica does after a failover.
     read_only: usize,
-    /// Replies `-OOM` to each `SET`, as Redis does when it is out of memory.
-    out_of_memory: usize,
+    /// Replies to each `SET` with an error that ends when the state of the
+    /// server changes.
+    refuse_set: Option<(usize, &'static str)>,
     /// Applies the transaction but never replies to it, as when the reply is
     /// lost.
     silent: usize,
@@ -49,14 +51,32 @@ struct Behavior {
     /// larger than this, as Redis 7.4 and later do for
     /// `client-query-buffer-limit`.
     query_buffer_limit: Option<usize>,
-    /// The answer to `CONFIG GET client-query-buffer-limit`. Without it, the
-    /// server refuses `CONFIG`, as for a user that may not run it.
+    /// The answer to `CONFIG GET client-query-buffer-limit` until a test
+    /// changes [`ServerState::config_limit`]. Without it, the server refuses
+    /// `CONFIG`, as for a user that may not run it.
     config_limit: Option<usize>,
+    /// The Redis version in the answer to `INFO server`, or 7.4.0.
+    version: Option<&'static str>,
+    /// Refuses `PING`, as for a user that may not run it.
+    reject_ping: bool,
+    /// How long the server takes to receive a `SET`. It serves other
+    /// connections in that time.
+    receive_time: Duration,
+    /// Closes the connection after it was idle for 50 ms, as the `timeout`
+    /// setting of Redis does.
+    close_idle: usize,
+    /// Receives the `EXEC` of these connections 500 ms late, as when the
+    /// network delays it. If the connection is killed in that time, the server
+    /// never receives it.
+    late: usize,
 }
 
 #[derive(Default)]
 struct ServerState {
     connections: usize,
+    config_limit: Option<usize>,
+    /// The connections that `CLIENT KILL` closed.
+    killed: HashSet<usize>,
     /// `EXEC` commands received.
     transactions: usize,
     /// Key and value of each `SET` in an applied transaction, in order.
@@ -73,7 +93,10 @@ impl FakeRedis {
     fn start(behavior: Behavior) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::new(Mutex::new(ServerState::default()));
+        let state = Arc::new(Mutex::new(ServerState {
+            config_limit: behavior.config_limit,
+            ..Default::default()
+        }));
         // Like Redis, the server runs one command at a time.
         let busy = Arc::new(Mutex::new(()));
         let server_state = state.clone();
@@ -111,6 +134,15 @@ impl FakeRedis {
         self.state.lock().unwrap().connections
     }
 
+    fn killed(&self) -> usize {
+        self.state.lock().unwrap().killed.len()
+    }
+
+    /// Changes `client-query-buffer-limit`, as `CONFIG SET` does.
+    fn set_config_limit(&self, limit: usize) {
+        self.state.lock().unwrap().config_limit = Some(limit);
+    }
+
     fn transactions(&self) -> usize {
         self.state.lock().unwrap().transactions
     }
@@ -141,6 +173,11 @@ fn read_command(reader: &mut impl BufRead) -> Option<Vec<Vec<u8>>> {
         .collect()
 }
 
+/// The client address in the reply to `CLIENT INFO`.
+fn client_addr(number: usize) -> String {
+    format!("127.0.0.1:{}", 50_000 + number)
+}
+
 /// Serves connection number `number` (from 1).
 fn serve(
     stream: TcpStream,
@@ -158,7 +195,21 @@ fn serve(
     // a pointer to it.
     let mut queued_bytes = 0;
     let mut rejected = false;
+    if applies(behavior.close_idle) {
+        writer
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+    }
     while let Some(command) = read_command(&mut reader) {
+        if command[0].eq_ignore_ascii_case(b"SET") {
+            thread::sleep(behavior.receive_time);
+        }
+        if command[0].eq_ignore_ascii_case(b"EXEC") && applies(behavior.late) {
+            thread::sleep(Duration::from_millis(500));
+        }
+        if state.lock().unwrap().killed.contains(&number) {
+            return;
+        }
         let _busy = busy.lock().unwrap();
         if command[0].eq_ignore_ascii_case(b"EXEC") {
             state.lock().unwrap().transactions += 1;
@@ -174,7 +225,26 @@ fn serve(
             }
         }
         let reply = match command[0].to_ascii_uppercase().as_slice() {
-            b"CONFIG" => match behavior.config_limit {
+            b"INFO" => {
+                let version = behavior.version.unwrap_or("7.4.0");
+                let info = format!("# Server\r\nredis_version:{version}\r\n");
+                format!("${}\r\n{info}\r\n", info.len())
+            }
+            b"CLIENT" if command[1].eq_ignore_ascii_case(b"INFO") => {
+                let info = format!("id={number} addr={} name=\n", client_addr(number));
+                format!("${}\r\n{info}\r\n", info.len())
+            }
+            // CLIENT KILL ID <id> ADDR <addr>
+            b"CLIENT" if command[1].eq_ignore_ascii_case(b"KILL") => {
+                let id = text(&command[3]).parse().unwrap();
+                assert_eq!(text(&command[5]), client_addr(id));
+                state.lock().unwrap().killed.insert(id);
+                ":1\r\n".to_string()
+            }
+            b"PING" if behavior.reject_ping => {
+                "-NOPERM this user has no permissions to run the 'ping' command\r\n".to_string()
+            }
+            b"CONFIG" => match state.lock().unwrap().config_limit {
                 Some(limit) => {
                     let limit = limit.to_string();
                     format!(
@@ -194,9 +264,9 @@ fn serve(
                 rejected = true;
                 "-READONLY You can't write against a read only replica.\r\n".to_string()
             }
-            b"SET" if applies(behavior.out_of_memory) => {
+            b"SET" if behavior.refuse_set.is_some_and(|(n, _)| applies(n)) => {
                 rejected = true;
-                "-OOM command not allowed when used memory > 'maxmemory'.\r\n".to_string()
+                format!("-{}\r\n", behavior.refuse_set.unwrap().1)
             }
             b"SET" => {
                 queued.push((text(&command[1]), text(&command[2])));
@@ -443,20 +513,31 @@ fn retries_after_a_failover_to_a_replica() {
     assert_eq!(server.connections(), 2);
 }
 
-/// Redis rejects writes while it is out of memory, until it frees memory.
+/// Redis rejects writes for a while when it is out of memory, has too few
+/// replicas after a failover, cannot write its snapshot, or runs a script.
 #[test]
-fn retries_when_redis_is_out_of_memory() {
-    let server = FakeRedis::start(Behavior {
-        out_of_memory: 1,
-        ..Default::default()
-    });
-    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+fn retries_an_error_that_ends_by_itself() {
+    for error in [
+        "OOM command not allowed when used memory > 'maxmemory'.",
+        "NOREPLICAS Not enough good replicas to write.",
+        "MISCONF Redis is configured to save RDB snapshots, but it's currently unable to persist to disk.",
+        "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+    ] {
+        let server = FakeRedis::start(Behavior {
+            refuse_set: Some((1, error)),
+            ..Default::default()
+        });
+        let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
 
-    write_batch(&mut endpoint, "k", "v").unwrap();
+        write_batch(&mut endpoint, "k", "v").unwrap();
 
-    assert_eq!(server.committed(), vec![pair("k", "v")]);
-    assert_eq!(server.connections(), 2);
+        assert_eq!(server.committed(), vec![pair("k", "v")], "{error}");
+        assert_eq!(server.connections(), 2, "{error}");
+    }
 }
+
+/// The smallest `client-query-buffer-limit` that Redis permits.
+const LIMIT: usize = 1024 * 1024;
 
 /// Redis 7.4 and later close the connection of a transaction that is larger
 /// than `client-query-buffer-limit`. Each retry would fail the same way, so
@@ -464,45 +545,62 @@ fn retries_when_redis_is_out_of_memory() {
 #[test]
 fn does_not_retry_a_transaction_over_the_query_buffer_limit() {
     let server = FakeRedis::start(Behavior {
-        query_buffer_limit: Some(100),
-        config_limit: Some(100),
+        query_buffer_limit: Some(LIMIT),
+        config_limit: Some(LIMIT),
         ..Default::default()
     });
     let (mut endpoint, callbacks) = endpoint(&server, Some(10), CancellationToken::new());
 
-    let error = write_batch(&mut endpoint, "k", &"v".repeat(100))
+    let error = write_batch(&mut endpoint, "k", &"v".repeat(LIMIT))
         .unwrap_err()
         .to_string();
 
     assert!(
         error.contains(
-            "needs 128 bytes of the Redis query buffer, more than the server's `client-query-buffer-limit` of 100 bytes"
+            "needs 1048604 bytes of the Redis query buffer, more than the server's `client-query-buffer-limit` of 1048576 bytes"
         ),
         "{error}"
     );
     assert!(error.contains("the 1 updates are lost"), "{error}");
-    assert_eq!(server.connections(), 1);
     assert_eq!(callbacks.unhealthy_reports(), vec![true]);
 
-    // A smaller batch gets through on a new connection.
+    // A smaller batch gets through on the connection that read the limit.
     write_batch(&mut endpoint, "k2", "v2").unwrap();
     assert_eq!(server.committed(), vec![pair("k2", "v2")]);
     assert_eq!(server.connections(), 2);
 }
 
-/// Redis before 7.4 runs a transaction of any size, so the limit that the
-/// server reports does not stop a larger transaction.
+/// Redis before 7.4 runs a transaction of any size, so a lost connection has
+/// another cause, and a retry can succeed.
 #[test]
-fn sends_a_transaction_over_the_limit_to_a_server_that_runs_it() {
+fn retries_a_transaction_over_the_limit_on_a_server_that_runs_it() {
     let server = FakeRedis::start(Behavior {
-        config_limit: Some(100),
+        drop_at_multi: 1,
+        config_limit: Some(LIMIT),
+        version: Some("7.2.5"),
         ..Default::default()
     });
     let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
 
-    write_batch(&mut endpoint, "k", &"v".repeat(100)).unwrap();
+    write_batch(&mut endpoint, "k", &"v".repeat(LIMIT)).unwrap();
 
-    assert_eq!(server.committed(), vec![pair("k", &"v".repeat(100))]);
+    assert_eq!(server.committed().len(), 1);
+}
+
+/// An operator can raise the limit while the pipeline runs.
+#[test]
+fn uses_the_limit_that_the_server_has_now() {
+    let server = FakeRedis::start(Behavior {
+        drop_at_multi: 1,
+        config_limit: Some(LIMIT),
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    server.set_config_limit(2 * LIMIT);
+
+    write_batch(&mut endpoint, "k", &"v".repeat(LIMIT)).unwrap();
+
+    assert_eq!(server.committed().len(), 1);
 }
 
 /// If the server does not tell its limit, the endpoint cannot tell a
@@ -510,14 +608,13 @@ fn sends_a_transaction_over_the_limit_to_a_server_that_runs_it() {
 /// error gives the size of the transaction and the likely cause.
 #[test]
 fn retries_and_gives_the_size_when_the_limit_is_unknown() {
-    let limit = 1024 * 1024;
     let server = FakeRedis::start(Behavior {
-        query_buffer_limit: Some(limit),
+        query_buffer_limit: Some(LIMIT),
         ..Default::default()
     });
     let (mut endpoint, _callbacks) = endpoint(&server, Some(1), CancellationToken::new());
 
-    let error = write_batch(&mut endpoint, "k", &"v".repeat(limit))
+    let error = write_batch(&mut endpoint, "k", &"v".repeat(LIMIT))
         .unwrap_err()
         .to_string();
 
@@ -531,6 +628,175 @@ fn retries_and_gives_the_size_when_the_limit_is_unknown() {
         error.contains("raise `client-query-buffer-limit`"),
         "{error}"
     );
+}
+
+/// Writes a batch of `count` updates.
+fn write_updates(endpoint: &mut RedisOutputEndpoint, count: usize) -> AnyResult<()> {
+    endpoint.batch_start(0, OutputBatchType::Delta)?;
+    for i in 0..count {
+        endpoint.push_key(Some(format!("k{i}").as_bytes()), Some(b"v"), &[])?;
+    }
+    endpoint.batch_end()
+}
+
+/// A large batch can take longer than the time limit to send. Redis answers
+/// other clients in that time, but the connection works, so the endpoint does
+/// not send the batch again.
+#[test]
+fn a_slow_transfer_is_not_a_lost_connection() {
+    let server = FakeRedis::start(Behavior {
+        receive_time: Duration::from_millis(100),
+        ..Default::default()
+    });
+    let (mut endpoint, callbacks) = endpoint_with_timeout(
+        &server,
+        Some(1),
+        Duration::from_millis(500),
+        CancellationToken::new(),
+    );
+    // One update in each part.
+    endpoint.set_part_bytes(1);
+
+    write_updates(&mut endpoint, 10).unwrap();
+
+    // One transaction, on the first connection.
+    assert_eq!(server.committed().len(), 10);
+    assert_eq!(server.transactions(), 1);
+    assert_eq!(server.connections(), 1);
+    assert_eq!(callbacks.unhealthy_reports(), Vec::<bool>::new());
+}
+
+/// Redis rejects an update in one part of a transaction. The endpoint writes
+/// the whole transaction again, and Redis applies it once.
+#[test]
+fn retries_a_transaction_of_many_parts() {
+    let server = FakeRedis::start(Behavior {
+        read_only: 1,
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(1), CancellationToken::new());
+    endpoint.set_part_bytes(1);
+
+    write_updates(&mut endpoint, 3).unwrap();
+
+    assert_eq!(server.committed().len(), 3);
+    assert_eq!(server.transactions(), 1);
+    assert_eq!(server.connections(), 2);
+}
+
+/// The write buffer of a connection keeps the size of the largest message, so
+/// the endpoint does not hold the connection after a very large value.
+#[test]
+fn replaces_the_connection_after_a_very_large_value() {
+    let server = FakeRedis::start(Behavior::default());
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(10), CancellationToken::new());
+    endpoint.set_part_bytes(100);
+
+    // Many parts of a normal size.
+    write_updates(&mut endpoint, 100).unwrap();
+    write_batch(&mut endpoint, "k", "v").unwrap();
+    assert_eq!(server.connections(), 1);
+
+    write_batch(&mut endpoint, "k", &"v".repeat(1000)).unwrap();
+    write_batch(&mut endpoint, "k", "v").unwrap();
+    assert_eq!(server.connections(), 2);
+}
+
+/// A token that stops the pipeline after 10 s, so that a test of a wait that
+/// must end fails and does not hang.
+fn stop_after_10s() -> CancellationToken {
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(10));
+        token.cancel();
+    });
+    shutdown
+}
+
+/// A Redis that refuses the `PING` of the probe is not busy.
+#[test]
+fn retries_when_the_reply_is_lost_and_ping_is_refused() {
+    let server = FakeRedis::start(Behavior {
+        silent: 1,
+        reject_ping: true,
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint_with_timeout(
+        &server,
+        Some(10),
+        Duration::from_millis(300),
+        stop_after_10s(),
+    );
+
+    write_batch(&mut endpoint, "k", "v").unwrap();
+
+    assert_eq!(server.committed(), vec![pair("k", "v"), pair("k", "v")]);
+}
+
+/// A Redis that refuses the connection of the probe is not busy, so
+/// `max_retries` applies.
+#[test]
+fn gives_up_when_the_reply_is_lost_and_redis_is_gone() {
+    let server = FakeRedis::start(Behavior {
+        silent: 1,
+        max_connections: Some(1),
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint_with_timeout(
+        &server,
+        Some(2),
+        Duration::from_millis(300),
+        stop_after_10s(),
+    );
+
+    let error = write_batch(&mut endpoint, "k", "v")
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("after 2 retries"), "{error}");
+    assert!(error.contains("may have applied"), "{error}");
+}
+
+/// The network delays the first attempt until after the next batch. The
+/// endpoint closed its connection on the server, so Redis does not run it and
+/// keeps the newer value.
+#[test]
+fn a_late_attempt_does_not_undo_a_later_batch() {
+    let server = FakeRedis::start(Behavior {
+        late: 1,
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint_with_timeout(
+        &server,
+        Some(10),
+        Duration::from_millis(200),
+        CancellationToken::new(),
+    );
+
+    write_batch(&mut endpoint, "k", "v1").unwrap();
+    write_batch(&mut endpoint, "k", "v2").unwrap();
+    // Longer than the delay.
+    thread::sleep(Duration::from_millis(700));
+
+    assert_eq!(server.committed(), vec![pair("k", "v1"), pair("k", "v2")]);
+    assert_eq!(server.killed(), 1);
+}
+
+/// Without retries, the endpoint still replaces a connection that the server
+/// closed between two batches.
+#[test]
+fn replaces_a_closed_connection_without_retries() {
+    let server = FakeRedis::start(Behavior {
+        close_idle: 1,
+        ..Default::default()
+    });
+    let (mut endpoint, _callbacks) = endpoint(&server, Some(0), CancellationToken::new());
+    thread::sleep(Duration::from_millis(200));
+
+    write_batch(&mut endpoint, "k", "v").unwrap();
+
+    assert_eq!(server.committed(), vec![pair("k", "v")]);
     assert_eq!(server.connections(), 2);
 }
 

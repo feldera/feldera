@@ -12,14 +12,15 @@ use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::{redis::RedisOutputConfig, tls::TlsConfig};
 use redis::aio::MultiplexedConnection;
 use redis::{
-    AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionInfo, ErrorKind, Pipeline,
-    RedisError, RetryMethod, TlsCertificates,
+    AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionAddr, ConnectionInfo, ErrorKind,
+    InfoDict, Pipeline, RedisError, RetryMethod, TlsCertificates,
 };
 use std::collections::HashMap;
 use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, info_span, span::EnteredSpan, warn};
 
@@ -47,6 +48,12 @@ const QUERY_BUFFER_LIMIT: &str = "client-query-buffer-limit";
 /// transaction that is not larger never reaches the limit.
 const MIN_QUERY_BUFFER_LIMIT: u64 = 1024 * 1024;
 
+/// The endpoint sends a transaction in parts of about this size, and waits for
+/// the replies to each part. So the time limit for a reply covers one part,
+/// not the transfer of the whole batch, and the write buffer of the connection
+/// stays small.
+const PART_BYTES: u64 = 8 * 1024 * 1024;
+
 /// The bytes that Redis adds to the size of a queued command for each
 /// argument: one pointer (`queueMultiCommand` in Redis's `multi.c`).
 const QUEUED_BYTES_PER_ARGUMENT: u64 = 8;
@@ -71,16 +78,14 @@ pub struct RedisOutputEndpoint {
     /// `ControllerInner::shutdown_token`, which ends the waits when the
     /// pipeline stops.
     shutdown: CancellationToken,
-    /// The connection and the time of its last reply. `None` before `connect`
-    /// and after an error.
-    connection: Option<(MultiplexedConnection, Instant)>,
-    pipeline: Option<Pipeline>,
-    /// The size of the transaction in `pipeline`, as Redis counts it against
-    /// [`QUERY_BUFFER_LIMIT`].
-    transaction_bytes: u64,
-    /// The server's [`QUERY_BUFFER_LIMIT`], read at `connect`, or `None` if
-    /// the server did not tell it.
-    query_buffer_limit: Option<u64>,
+    /// [`PART_BYTES`], or smaller in tests.
+    part_bytes: u64,
+    /// The held connection. `None` before `connect` and after an error.
+    connection: Option<Connection>,
+    /// The connection of a failed attempt that Redis can still run later. The
+    /// endpoint closes it on the server before it writes again.
+    abandoned: Option<ClientIdentity>,
+    batch: Option<Batch>,
     callbacks: Option<Arc<dyn OutputEndpointCallbacks>>,
     /// Whether the last health report was unhealthy.
     unhealthy: bool,
@@ -88,17 +93,75 @@ pub struct RedisOutputEndpoint {
     last_health_check: Option<Instant>,
 }
 
+/// A connection that the endpoint holds.
+struct Connection {
+    connection: MultiplexedConnection,
+    /// `None` if the server does not tell it.
+    identity: Option<ClientIdentity>,
+    last_reply: Instant,
+}
+
+/// How the Redis server names a connection of a client. The address makes sure
+/// that the identity matches no other client after a failover to a server that
+/// uses the same `id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClientIdentity {
+    id: String,
+    addr: String,
+}
+
+impl ClientIdentity {
+    /// Parses the reply to `CLIENT INFO`: `id=3 addr=127.0.0.1:52555 ...`.
+    fn parse(info: &str) -> Option<Self> {
+        let field = |name: &str| {
+            info.split_whitespace()
+                .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
+                .map(str::to_string)
+        };
+        Some(Self {
+            id: field("id")?,
+            addr: field("addr")?,
+        })
+    }
+}
+
+/// The updates of one batch, which become one transaction.
+#[derive(Default)]
+struct Batch {
+    /// The commands, in parts of about [`PART_BYTES`]. No part is empty.
+    parts: Vec<Pipeline>,
+    /// The size of the last part.
+    last_part_bytes: u64,
+    /// The size of the largest part.
+    largest_part_bytes: u64,
+    /// The size of all parts, as Redis counts it against
+    /// [`QUERY_BUFFER_LIMIT`].
+    bytes: u64,
+    /// The number of updates.
+    count: usize,
+}
+
+impl Batch {
+    /// Returns the part for a command of `bytes` bytes.
+    fn part(&mut self, bytes: u64, part_bytes: u64) -> &mut Pipeline {
+        if self.parts.is_empty() || self.last_part_bytes >= part_bytes {
+            self.parts.push(Pipeline::new());
+            self.last_part_bytes = 0;
+        }
+        self.last_part_bytes += bytes;
+        self.largest_part_bytes = self.largest_part_bytes.max(self.last_part_bytes);
+        self.bytes += bytes;
+        self.count += 1;
+        self.parts.last_mut().unwrap()
+    }
+}
+
 /// What [`RedisOutputEndpoint::with_retries`] does.
 enum Operation<'a> {
     /// Opens the first connection.
     Connect,
-    /// Writes `pipeline`, a transaction of `count` updates that has the size
-    /// `bytes` for [`QUERY_BUFFER_LIMIT`].
-    Write {
-        pipeline: &'a Pipeline,
-        count: usize,
-        bytes: u64,
-    },
+    /// Writes a batch.
+    Write(&'a Batch),
 }
 
 impl Operation<'_> {
@@ -106,7 +169,7 @@ impl Operation<'_> {
     fn describe(&self) -> String {
         match self {
             Self::Connect => "connect to Redis".to_string(),
-            Self::Write { count, .. } => format!("write a transaction of {count} updates"),
+            Self::Write(Batch { count, .. }) => format!("write a transaction of {count} updates"),
         }
     }
 
@@ -116,8 +179,8 @@ impl Operation<'_> {
     fn consequence(&self, maybe_applied: bool) -> String {
         match (self, maybe_applied) {
             (Self::Connect, _) => String::new(),
-            (Self::Write { count, .. }, false) => format!("; the {count} updates are lost"),
-            (Self::Write { count, .. }, true) => format!(
+            (Self::Write(Batch { count, .. }), false) => format!("; the {count} updates are lost"),
+            (Self::Write(Batch { count, .. }), true) => format!(
                 "; Redis may have applied the {count} updates or a part of them, and the rest are lost"
             ),
         }
@@ -143,6 +206,32 @@ impl AttemptError {
             maybe_applied: false,
         }
     }
+
+    fn maybe_applied(&self) -> bool {
+        match self {
+            Self::Failed { maybe_applied, .. } | Self::Shutdown { maybe_applied } => *maybe_applied,
+        }
+    }
+}
+
+/// What Redis does with a `PING`.
+enum Ping {
+    /// Redis runs commands.
+    Answered,
+    /// No reply, or Redis says that a script keeps it busy.
+    Busy,
+    /// The connection failed, or Redis loads its data after a restart.
+    Failed(RedisError),
+}
+
+/// What a new connection shows about Redis.
+enum Probe {
+    /// Redis runs commands, so it does not work on an earlier command.
+    Answered(Connection),
+    /// Redis runs a long command or script.
+    Busy,
+    /// Redis cannot be reached, or does not accept the connection.
+    Failed(RedisError),
 }
 
 impl RedisOutputEndpoint {
@@ -183,10 +272,10 @@ impl RedisOutputEndpoint {
             timeout,
             idle_reconnect: IDLE_RECONNECT,
             shutdown,
+            part_bytes: PART_BYTES,
             connection: None,
-            pipeline: None,
-            transaction_bytes: 0,
-            query_buffer_limit: None,
+            abandoned: None,
+            batch: None,
             callbacks: None,
             unhealthy: false,
             last_health_check: None,
@@ -197,6 +286,12 @@ impl RedisOutputEndpoint {
     #[cfg(test)]
     pub(super) fn set_idle_reconnect(&mut self, idle_reconnect: Duration) {
         self.idle_reconnect = idle_reconnect;
+    }
+
+    /// Sends a transaction in parts of about `part_bytes`.
+    #[cfg(test)]
+    pub(super) fn set_part_bytes(&mut self, part_bytes: u64) {
+        self.part_bytes = part_bytes;
     }
 
     /// The client of the endpoint, for tests that connect as it does.
@@ -217,204 +312,358 @@ impl RedisOutputEndpoint {
     /// Opens a connection within `timeout`. The connection itself has no
     /// response timeout: Redis replies to a transaction only after it runs it,
     /// which can take longer.
-    async fn open(&self) -> Result<MultiplexedConnection, RedisError> {
+    async fn open(&self) -> Result<Connection, RedisError> {
         let config = AsyncConnectionConfig::new().set_connection_timeout(self.timeout);
-        self.client
+        let mut connection = self
+            .client
             .get_multiplexed_async_connection_with_config(&config)
-            .await
+            .await?;
+        // A server older than Redis 6.2 does not know `CLIENT INFO`, and a
+        // user may not be permitted to run it.
+        let mut client_info = redis::cmd("CLIENT");
+        client_info.arg("INFO");
+        let identity = match self.query::<String>(&mut connection, &client_info).await {
+            Ok(info) => ClientIdentity::parse(&info),
+            Err(error) if error.code().is_some() => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Connection {
+            connection,
+            identity,
+            last_reply: Instant::now(),
+        })
     }
 
-    /// Returns the held connection, or a new connection if there is none or
-    /// if the held one was idle for longer than `idle_reconnect`.
-    async fn take_connection(&mut self) -> Result<MultiplexedConnection, AttemptError> {
-        if let Some((connection, last_reply)) = self.connection.take()
-            && last_reply.elapsed() < self.idle_reconnect
-        {
-            return Ok(connection);
-        }
+    /// Runs `command`, which Redis answers at once, within `timeout`.
+    async fn query<T: redis::FromRedisValue>(
+        &self,
+        connection: &mut MultiplexedConnection,
+        command: &redis::Cmd,
+    ) -> Result<T, RedisError> {
+        tokio::time::timeout(self.timeout, command.query_async(connection))
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("no reply for {:?}", self.timeout),
+                )
+                .into())
+            })
+    }
+
+    /// Returns the held connection, or a new connection if there is none or if
+    /// the held one was idle for longer than `idle_reconnect`.
+    async fn take_connection(&mut self) -> Result<Connection, AttemptError> {
         let shutdown = self.shutdown.clone();
         tokio::select! {
-            connection = self.open() => connection.map_err(AttemptError::not_applied),
+            connection = self.get_connection() => connection.map_err(AttemptError::not_applied),
             _ = shutdown.cancelled() => Err(AttemptError::Shutdown { maybe_applied: false }),
         }
     }
 
-    /// Returns whether Redis answers a `PING` on `connection` within `timeout`.
-    async fn ping(&self, connection: &mut MultiplexedConnection) -> bool {
-        let ping = redis::cmd("PING");
-        let reply = ping.query_async::<String>(connection);
-        matches!(tokio::time::timeout(self.timeout, reply).await, Ok(Ok(_)))
+    async fn get_connection(&mut self) -> Result<Connection, RedisError> {
+        let held = self
+            .connection
+            .take()
+            .filter(|held| held.last_reply.elapsed() < self.idle_reconnect);
+        // With retries, the first retry replaces a held connection that the
+        // server closed. Without them, find that before the write.
+        let held = match held {
+            Some(held) if self.max_retries == Some(0) => self.check_held(held).await?,
+            held => held,
+        };
+        let mut connection = match held {
+            Some(held) => held,
+            None => self.open().await?,
+        };
+        self.close_abandoned(&mut connection.connection).await?;
+        Ok(connection)
     }
 
-    /// Checks whether Redis answers a `PING` on a new connection within
-    /// `timeout`. Redis runs one command at a time, so while it runs a long
-    /// transaction, it does not answer. Returns the new connection if Redis
-    /// answers, and `None` if Redis is busy or cannot be reached.
-    async fn probe(&self) -> Option<MultiplexedConnection> {
-        let probe = async {
-            let mut connection = self.open().await.ok()?;
-            self.ping(&mut connection).await.then_some(connection)
-        };
-        tokio::time::timeout(self.timeout, probe)
-            .await
-            .ok()
-            .flatten()
-    }
-
-    /// Reads the server's [`QUERY_BUFFER_LIMIT`] on the held connection.
-    /// Returns `None` if the server does not tell it, for example because the
-    /// user may not run `CONFIG` or a managed service turned it off.
-    async fn read_query_buffer_limit(&self) -> Option<u64> {
-        let mut connection = self.connection.as_ref()?.0.clone();
-        let mut config_get = redis::cmd("CONFIG");
-        config_get.arg("GET").arg(QUERY_BUFFER_LIMIT);
-        let query = config_get.query_async::<HashMap<String, String>>(&mut connection);
-        let reply = tokio::select! {
-            reply = tokio::time::timeout(self.timeout, query) => reply,
-            _ = self.shutdown.cancelled() => return None,
-        };
-        let limit = match reply {
-            Ok(Ok(reply)) => reply
-                .get(QUERY_BUFFER_LIMIT)
-                .and_then(|limit| limit.parse().ok()),
-            Ok(Err(error)) => {
-                info!("redis: cannot read `{QUERY_BUFFER_LIMIT}` from the server: {error}");
-                return None;
-            }
-            Err(_) => {
-                info!("redis: no reply to `CONFIG GET {QUERY_BUFFER_LIMIT}`");
-                return None;
-            }
-        };
-        match limit {
-            Some(limit) => info!("redis: the server's `{QUERY_BUFFER_LIMIT}` is {limit} bytes"),
-            None => info!("redis: the server did not give its `{QUERY_BUFFER_LIMIT}`"),
+    /// Returns `held` if it still works, or a connection that replaces it.
+    async fn check_held(&self, mut held: Connection) -> Result<Option<Connection>, RedisError> {
+        match self.ping(&mut held.connection).await {
+            Ping::Answered => Ok(Some(held)),
+            Ping::Failed(_) => Ok(None),
+            Ping::Busy => match self.probe().await {
+                Probe::Answered(connection) => Ok(Some(connection)),
+                Probe::Busy => Ok(Some(held)),
+                Probe::Failed(error) => Err(error),
+            },
         }
-        limit
     }
 
-    /// Makes one attempt to write `pipeline`, a transaction of `count`
-    /// updates.
+    /// Closes the connection of an earlier attempt on the server, if Redis can
+    /// still receive its transaction. Without this, the network could deliver
+    /// the transaction after a later batch, and undo that batch.
+    async fn close_abandoned(
+        &mut self,
+        connection: &mut MultiplexedConnection,
+    ) -> Result<(), RedisError> {
+        let Some(ClientIdentity { id, addr }) = &self.abandoned else {
+            return Ok(());
+        };
+        let mut kill = redis::cmd("CLIENT");
+        kill.arg("KILL").arg("ID").arg(id).arg("ADDR").arg(addr);
+        match self.query::<i64>(connection, &kill).await {
+            Ok(_) => {}
+            // The user may not run `CLIENT KILL`. A retry does not change that.
+            Err(error) if error.code().is_some() && !is_busy(&error) => {
+                info!("redis: cannot close the lost connection on the server: {error}");
+            }
+            Err(error) => return Err(error),
+        }
+        self.abandoned = None;
+        Ok(())
+    }
+
+    /// Sends a `PING` on `connection`.
+    async fn ping(&self, connection: &mut MultiplexedConnection) -> Ping {
+        match self.query::<String>(connection, &redis::cmd("PING")).await {
+            Ok(_) => Ping::Answered,
+            Err(error) if error.is_timeout() || is_busy(&error) => Ping::Busy,
+            Err(error) if error.kind() == ErrorKind::BusyLoadingError => Ping::Failed(error),
+            // Redis also answers when it rejects the `PING`, for example
+            // because the user may not run it.
+            Err(error) if error.code().is_some() => Ping::Answered,
+            Err(error) => Ping::Failed(error),
+        }
+    }
+
+    /// Sends a `PING` on a new connection. Redis runs one command at a time, so
+    /// while it runs a long transaction, it does not answer.
+    async fn probe(&self) -> Probe {
+        let mut connection = match self.open().await {
+            Ok(connection) => connection,
+            Err(error) if is_busy(&error) => return Probe::Busy,
+            // A busy Redis does not answer the setup of the connection, but
+            // its host still accepts the connection.
+            Err(error) if error.is_timeout() => {
+                return match self.check_host().await {
+                    Ok(()) => Probe::Busy,
+                    Err(error) => Probe::Failed(error.into()),
+                };
+            }
+            Err(error) => return Probe::Failed(error),
+        };
+        match self.ping(&mut connection.connection).await {
+            Ping::Answered => Probe::Answered(connection),
+            Ping::Busy => Probe::Busy,
+            Ping::Failed(error) => Probe::Failed(error),
+        }
+    }
+
+    /// Checks that the host of Redis accepts a TCP connection within
+    /// `timeout`.
+    async fn check_host(&self) -> io::Result<()> {
+        let (ConnectionAddr::Tcp(host, port) | ConnectionAddr::TcpTls { host, port, .. }) =
+            &self.client.get_connection_info().addr
+        else {
+            return Ok(());
+        };
+        tokio::time::timeout(self.timeout, TcpStream::connect((host.as_str(), *port)))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("cannot connect to {host}:{port} in {:?}", self.timeout),
+                )
+            })??;
+        Ok(())
+    }
+
+    /// Waits for `reply`, the reply to a part of a transaction of `count`
+    /// updates. `may_apply` is true if Redis can apply the transaction after it
+    /// receives the part.
     ///
     /// Redis replies to `EXEC` only after it runs the whole transaction, which
-    /// can take longer than `timeout`, so the wait for the reply has no time
-    /// limit. Each time there is no reply for `timeout`, a probe tells a busy
-    /// Redis, for which the wait continues, from a Redis that answers on a new
-    /// connection, which means that the connection of the attempt is lost.
-    async fn write(&mut self, pipeline: &Pipeline, count: usize) -> Result<(), AttemptError> {
-        let mut connection = self.take_connection().await?;
+    /// can take longer than `timeout`, so this wait has no time limit. Each
+    /// time there is no reply for `timeout`, a probe tells a busy Redis, for
+    /// which the wait continues, from a Redis that answers on a new connection
+    /// or cannot be reached, which means that the attempt failed.
+    async fn wait_for_reply(
+        &mut self,
+        reply: impl Future<Output = Result<(), RedisError>>,
+        count: usize,
+        may_apply: bool,
+    ) -> Result<(), AttemptError> {
         let shutdown = self.shutdown.clone();
         let start = Instant::now();
-        let result = {
-            let exec = pipeline.exec_async(&mut connection);
-            tokio::pin!(exec);
-            loop {
-                tokio::select! {
-                    result = &mut exec => break result,
-                    _ = shutdown.cancelled() => {
-                        return Err(AttemptError::Shutdown { maybe_applied: true });
-                    }
-                    _ = tokio::time::sleep(self.timeout) => {}
+        tokio::pin!(reply);
+        let result = loop {
+            let probe = async {
+                tokio::time::sleep(self.timeout).await;
+                self.probe().await
+            };
+            let probe = tokio::select! {
+                result = &mut reply => break result,
+                probe = probe => probe,
+                _ = shutdown.cancelled() => {
+                    return Err(AttemptError::Shutdown { maybe_applied: may_apply });
                 }
-                let probe = tokio::select! {
-                    probe = self.probe() => probe,
-                    _ = shutdown.cancelled() => {
-                        return Err(AttemptError::Shutdown { maybe_applied: true });
-                    }
-                };
-                match probe {
-                    Some(new_connection) => {
-                        // The reply can have arrived while the probe ran.
-                        if let Ok(result) =
-                            tokio::time::timeout(LATE_REPLY_GRACE, &mut exec).await
-                        {
-                            break result;
-                        }
-                        // The retry uses the new connection.
-                        self.connection = Some((new_connection, Instant::now()));
-                        return Err(AttemptError::Failed {
-                            error: RedisError::from(io::Error::new(
-                                io::ErrorKind::ConnectionAborted,
-                                format!(
-                                    "no reply for {:?}, but Redis answers on a new connection, so the connection is lost",
-                                    start.elapsed()
-                                ),
-                            )),
-                            maybe_applied: true,
-                        });
-                    }
-                    None => self.report_health(Some(&format!(
-                        "waiting {:?} for Redis to reply to a transaction of {count} updates; Redis is busy or cannot be reached",
+            };
+            let error = match probe {
+                Probe::Busy => {
+                    self.report_health(Some(&format!(
+                        "waiting {:?} for Redis to reply to a transaction of {count} updates; Redis is busy",
                         start.elapsed()
-                    ))),
+                    )));
+                    continue;
+                }
+                Probe::Answered(connection) => {
+                    // The retry uses the new connection.
+                    self.connection = Some(connection);
+                    RedisError::from(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!(
+                            "no reply for {:?}, but Redis answers on a new connection, so the connection is lost",
+                            start.elapsed()
+                        ),
+                    ))
+                }
+                Probe::Failed(error) => error,
+            };
+            // The reply can have arrived while the probe ran.
+            match tokio::time::timeout(LATE_REPLY_GRACE, &mut reply).await {
+                Ok(result) => break result,
+                Err(_) => {
+                    return Err(AttemptError::Failed {
+                        error,
+                        maybe_applied: may_apply,
+                    });
                 }
             }
         };
-        match result {
-            Ok(()) => {
-                self.connection = Some((connection, Instant::now()));
-                Ok(())
-            }
-            // A server error, such as `EXECABORT` after Redis rejected an
-            // update, means that Redis applied nothing. After an error of the
-            // connection, Redis may have applied the transaction.
-            Err(error) => {
-                let maybe_applied = error.code().is_none();
-                Err(AttemptError::Failed {
-                    error,
-                    maybe_applied,
-                })
-            }
+        // A server error, such as `EXECABORT` after Redis rejected an update,
+        // means that Redis applied nothing. After an error of the connection,
+        // Redis may have applied the transaction.
+        result.map_err(|error| AttemptError::Failed {
+            maybe_applied: may_apply && error.code().is_none(),
+            error,
+        })
+    }
+
+    /// Sends `batch` as one transaction on `connection`.
+    async fn send(
+        &mut self,
+        connection: &mut MultiplexedConnection,
+        batch: &Batch,
+    ) -> Result<(), AttemptError> {
+        let count = batch.count;
+        // `batch_end` made a single part a transaction of its own.
+        if let [part] = batch.parts.as_slice() {
+            return self
+                .wait_for_reply(part.exec_async(connection), count, true)
+                .await;
         }
+        let multi = redis::cmd("MULTI");
+        self.wait_for_reply(multi.exec_async(connection), count, false)
+            .await?;
+        for part in &batch.parts {
+            self.wait_for_reply(part.exec_async(connection), count, false)
+                .await?;
+        }
+        let exec = redis::cmd("EXEC");
+        self.wait_for_reply(exec.exec_async(connection), count, true)
+            .await
+    }
+
+    /// Makes one attempt to write `batch`.
+    async fn write(&mut self, batch: &Batch) -> Result<(), AttemptError> {
+        let mut held = self.take_connection().await?;
+        let result = self.send(&mut held.connection, batch).await;
+        match &result {
+            // The write buffer of a connection keeps the size of the largest
+            // part, so do not hold a connection that sent a very large value.
+            Ok(()) if batch.largest_part_bytes <= 2 * self.part_bytes => {
+                held.last_reply = Instant::now();
+                self.connection = Some(held);
+            }
+            Ok(()) => {}
+            Err(error) if error.maybe_applied() => self.abandoned = held.identity,
+            Err(_) => {}
+        }
+        result
     }
 
     /// Makes one attempt of `operation`.
     async fn attempt(&mut self, operation: &Operation<'_>) -> Result<(), AttemptError> {
         match operation {
             Operation::Connect => {
-                let connection = self.take_connection().await?;
-                self.connection = Some((connection, Instant::now()));
+                self.connection = Some(self.take_connection().await?);
                 Ok(())
             }
-            Operation::Write {
-                pipeline, count, ..
-            } => self.write(pipeline, *count).await,
+            Operation::Write(batch) => self.write(batch).await,
         }
     }
 
-    /// Returns the error message if `error` shows that Redis closed the
-    /// connection because the transaction of `operation` is larger than the
-    /// server's [`QUERY_BUFFER_LIMIT`]. Each retry would fail the same way.
-    ///
-    /// A server older than Redis 7.4 runs such a transaction, so the endpoint
-    /// does not reject a transaction before it sends it.
-    fn too_large(&self, operation: &Operation<'_>, error: &RedisError) -> Option<String> {
-        let Operation::Write { count, bytes, .. } = operation else {
-            return None;
+    /// Reads the server's [`QUERY_BUFFER_LIMIT`] for a transaction, on the
+    /// connection that the next attempt uses.
+    async fn read_transaction_limit(&mut self) -> TransactionLimit {
+        let Ok(mut held) = self.take_connection().await else {
+            return TransactionLimit::Unknown;
         };
-        let limit = self.query_buffer_limit?;
-        (error.is_connection_dropped() && *bytes > limit).then(|| {
-            format!(
-                "redis: failed to write a transaction of {count} updates: the transaction needs {bytes} bytes of the Redis query buffer, more than the server's `{QUERY_BUFFER_LIMIT}` of {limit} bytes, so Redis closed the connection before it ran the transaction; the {count} updates are lost, and a retry would fail the same way. Raise `{QUERY_BUFFER_LIMIT}` on the Redis server. Error: {error}"
-            )
-        })
+        let limit = tokio::select! {
+            limit = self.query_transaction_limit(&mut held.connection) => limit,
+            _ = self.shutdown.cancelled() => return TransactionLimit::Unknown,
+        };
+        match limit {
+            Ok(limit) => {
+                self.connection = Some(held);
+                limit
+            }
+            Err(error) => {
+                info!("redis: cannot read `{QUERY_BUFFER_LIMIT}` from the server: {error}");
+                if error.code().is_some() {
+                    self.connection = Some(held);
+                }
+                TransactionLimit::Unknown
+            }
+        }
     }
 
-    /// Returns a note for `error`, if Redis may have closed the connection
-    /// because the transaction of `operation` is too large, and the endpoint
-    /// does not know the server's [`QUERY_BUFFER_LIMIT`].
-    fn size_note(&self, operation: &Operation<'_>, error: &RedisError) -> String {
-        match operation {
-            Operation::Write { bytes, .. }
-                if self.query_buffer_limit.is_none()
-                    && error.is_connection_dropped()
-                    && *bytes > MIN_QUERY_BUFFER_LIMIT =>
-            {
-                format!(
-                    ". The transaction needs {bytes} bytes of the Redis query buffer. Redis 7.4 and later close the connection of a transaction that is larger than the server's `{QUERY_BUFFER_LIMIT}` (1 GiB by default), and then each retry fails the same way. If this is the cause, raise `{QUERY_BUFFER_LIMIT}` on the Redis server"
-                )
-            }
-            _ => String::new(),
+    async fn query_transaction_limit(
+        &self,
+        connection: &mut MultiplexedConnection,
+    ) -> Result<TransactionLimit, RedisError> {
+        let mut info = redis::cmd("INFO");
+        info.arg("server");
+        let info: InfoDict = self.query(connection, &info).await?;
+        match limits_transactions(&info) {
+            Some(true) => {}
+            Some(false) => return Ok(TransactionLimit::None),
+            None => return Ok(TransactionLimit::Unknown),
+        }
+        let mut config = redis::cmd("CONFIG");
+        config.arg("GET").arg(QUERY_BUFFER_LIMIT);
+        let config: HashMap<String, String> = self.query(connection, &config).await?;
+        Ok(config
+            .get(QUERY_BUFFER_LIMIT)
+            .and_then(|limit| limit.parse().ok())
+            .map_or(TransactionLimit::Unknown, TransactionLimit::Bytes))
+    }
+
+    /// Finds whether `error` can come from a transaction that is larger than
+    /// the server's [`QUERY_BUFFER_LIMIT`], for which each retry would fail the
+    /// same way.
+    ///
+    /// The endpoint reads the limit only now, because an operator can change it
+    /// while the pipeline runs, and because a failover can change the server.
+    async fn check_size(&mut self, operation: &Operation<'_>, error: &RedisError) -> SizeCheck {
+        let Operation::Write(Batch { count, bytes, .. }) = operation else {
+            return SizeCheck::Fits;
+        };
+        if !error.is_connection_dropped() || *bytes <= MIN_QUERY_BUFFER_LIMIT {
+            return SizeCheck::Fits;
+        }
+        match self.read_transaction_limit().await {
+            TransactionLimit::Bytes(limit) if *bytes > limit => SizeCheck::TooLarge(format!(
+                "redis: failed to write a transaction of {count} updates: the transaction needs {bytes} bytes of the Redis query buffer, more than the server's `{QUERY_BUFFER_LIMIT}` of {limit} bytes, so Redis does not run it; the {count} updates are lost, and a retry would fail the same way. Raise `{QUERY_BUFFER_LIMIT}` on the Redis server. Error: {error}"
+            )),
+            TransactionLimit::Bytes(_) | TransactionLimit::None => SizeCheck::Fits,
+            TransactionLimit::Unknown => SizeCheck::Unknown(format!(
+                ". The transaction needs {bytes} bytes of the Redis query buffer. Redis 7.4 and later close the connection of a transaction that is larger than the server's `{QUERY_BUFFER_LIMIT}` (1 GiB by default), and then each retry fails the same way. If this is the cause, raise `{QUERY_BUFFER_LIMIT}` on the Redis server"
+            )),
         }
     }
 
@@ -450,11 +699,14 @@ impl RedisOutputEndpoint {
                 }
             };
 
-            if let Some(message) = self.too_large(&operation, &error) {
-                self.report_health(Some(&message));
-                bail!(message);
-            }
-            let note = self.size_note(&operation, &error);
+            let note = match self.check_size(&operation, &error).await {
+                SizeCheck::TooLarge(message) => {
+                    self.report_health(Some(&message));
+                    bail!(message);
+                }
+                SizeCheck::Unknown(note) => note,
+                SizeCheck::Fits => String::new(),
+            };
             if !is_retryable(&error) {
                 let message = format!(
                     "redis: failed to {what} with an error that a retry cannot fix{}: {error}",
@@ -513,16 +765,17 @@ impl RedisOutputEndpoint {
             return;
         }
         self.last_health_check = Some(Instant::now());
-        let Ok(mut connection) = self.take_connection().await else {
+        let Ok(mut held) = self.take_connection().await else {
             return;
         };
         let shutdown = self.shutdown.clone();
-        let answered = tokio::select! {
-            answered = self.ping(&mut connection) => answered,
-            _ = shutdown.cancelled() => false,
+        let ping = tokio::select! {
+            ping = self.ping(&mut held.connection) => ping,
+            _ = shutdown.cancelled() => return,
         };
-        if answered {
-            self.connection = Some((connection, Instant::now()));
+        if matches!(ping, Ping::Answered) {
+            held.last_reply = Instant::now();
+            self.connection = Some(held);
             self.report_health(None);
         }
     }
@@ -564,9 +817,17 @@ fn is_retryable(error: &RedisError) -> bool {
         ErrorKind::AuthenticationFailed => return false,
         _ => {}
     }
-    // Redis rejects writes while it is out of memory, until evictions or
-    // expired keys free memory.
-    if error.code() == Some("OOM") {
+    // The errors that Redis gives until its state changes, and that redis-rs
+    // does not know.
+    let temporary = [
+        // Out of memory, until evictions or expired keys free memory.
+        "OOM",
+        // Fewer replicas than `min-replicas-to-write`, as after a failover.
+        "NOREPLICAS",
+        // The last snapshot to disk failed.
+        "MISCONF",
+    ];
+    if is_busy(error) || error.code().is_some_and(|code| temporary.contains(&code)) {
         return true;
     }
     // A TLS error, such as a certificate that the other side does not trust,
@@ -579,6 +840,51 @@ fn is_retryable(error: &RedisError) -> bool {
         // The redirects come from Redis Cluster, which this connector does not
         // support. A retry gets the same redirect.
         _ => false,
+    }
+}
+
+/// Returns whether Redis gave `error` because a script or a function runs for
+/// longer than `busy-reply-threshold`. redis-rs drops the code of an error that
+/// `SELECT` gets while it opens a connection, but keeps the text.
+fn is_busy(error: &RedisError) -> bool {
+    error.code() == Some("BUSY")
+        || error
+            .detail()
+            .is_some_and(|detail| detail.contains(" is busy running "))
+}
+
+/// The server's [`QUERY_BUFFER_LIMIT`] for a transaction.
+enum TransactionLimit {
+    Bytes(u64),
+    /// The server is too old to limit a transaction.
+    None,
+    /// The server does not tell it, for example because the user may not run
+    /// `CONFIG` or a managed service turned it off.
+    Unknown,
+}
+
+/// Whether a transaction fits the server's [`QUERY_BUFFER_LIMIT`].
+enum SizeCheck {
+    Fits,
+    /// It does not fit, with the error message.
+    TooLarge(String),
+    /// The limit is not known, with a note for the error message.
+    Unknown(String),
+}
+
+/// Returns whether the server that gave `info` applies
+/// [`QUERY_BUFFER_LIMIT`] to a transaction, or `None` if `info` has no
+/// version. Redis does from 7.4 on, and Valkey, which reports a
+/// `redis_version` of 7.2, from 8.0 on.
+fn limits_transactions(info: &InfoDict) -> Option<bool> {
+    let version = |field: &str| {
+        let version: String = info.get(field)?;
+        let mut numbers = version.split('.').map(|number| number.parse::<u32>().ok());
+        Some((numbers.next()??, numbers.next()??))
+    };
+    match version("valkey_version") {
+        Some(valkey) => Some(valkey >= (8, 0)),
+        None => Some(version("redis_version")? >= (7, 4)),
     }
 }
 
@@ -608,26 +914,20 @@ impl OutputEndpoint for RedisOutputEndpoint {
         // connection is retried too.
         TOKIO
             .block_on(self.with_retries(Operation::Connect))
-            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?;
-        self.query_buffer_limit = TOKIO.block_on(self.read_query_buffer_limit());
-        Ok(())
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     fn max_buffer_size_bytes(&self) -> usize {
         usize::MAX
     }
 
-    // Creates a [`redis::Pipeline`] that is atomic, so that every batch is
-    // committed as a transaction.
+    // Starts a batch, which is committed as one transaction.
     fn batch_start(
         &mut self,
         _step: feldera_adapterlib::transport::Step,
         _batch_type: OutputBatchType,
     ) -> AnyResult<()> {
-        let mut pipeline = Pipeline::new();
-        pipeline.atomic();
-        self.pipeline = Some(pipeline);
-        self.transaction_bytes = 0;
+        self.batch = Some(Batch::default());
         Ok(())
     }
 
@@ -646,18 +946,18 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let key =
             key.ok_or_else(|| ConnectorDiagnostic::fixed("cannot push empty key to redis"))?;
 
-        let pipeline = self.pipeline.as_mut().ok_or_else(|| {
+        let batch = self.batch.as_mut().ok_or_else(|| {
             ConnectorDiagnostic::fixed(
                 "redis: trying to push data before pipeline is initialized: unreachable",
             )
         })?;
 
         if let Some(val) = val {
-            pipeline.set(key, val);
-            self.transaction_bytes += queued_bytes(&[b"SET", key, val]);
+            let bytes = queued_bytes(&[b"SET", key, val]);
+            batch.part(bytes, self.part_bytes).set(key, val);
         } else {
-            pipeline.del(key);
-            self.transaction_bytes += queued_bytes(&[b"DEL", key]);
+            let bytes = queued_bytes(&[b"DEL", key]);
+            batch.part(bytes, self.part_bytes).del(key);
         }
 
         Ok(())
@@ -668,22 +968,25 @@ impl OutputEndpoint for RedisOutputEndpoint {
     fn batch_end(&mut self) -> AnyResult<()> {
         let _guard = self.span();
 
-        let pipeline = self.pipeline.take().ok_or_else(|| {
+        let mut batch = self.batch.take().ok_or_else(|| {
             ConnectorDiagnostic::fixed("redis: batch_end called before batch_start: unreachable")
         })?;
 
-        let count = pipeline.cmd_iter().count();
-        if count == 0 {
-            TOKIO.block_on(self.check_health());
-            return Ok(());
+        match batch.parts.as_mut_slice() {
+            [] => {
+                TOKIO.block_on(self.check_health());
+                return Ok(());
+            }
+            // Send a small batch with its `MULTI` and `EXEC` in one message.
+            [part] => {
+                part.atomic();
+            }
+            _ => {}
         }
 
-        let result = TOKIO.block_on(self.with_retries(Operation::Write {
-            pipeline: &pipeline,
-            count,
-            bytes: self.transaction_bytes,
-        }));
-        result.map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+        TOKIO
+            .block_on(self.with_retries(Operation::Write(&batch)))
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     fn is_fault_tolerant(&self) -> bool {

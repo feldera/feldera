@@ -6058,14 +6058,16 @@ export type RedisOutputConfig = {
   /**
    * Time limit for each network operation, for example `10s`.
    *
-   * The connector waits at most this long to connect to Redis. Redis replies
-   * to a batch only after it runs the whole transaction, which can take
-   * longer, so this setting does not limit the wait for that reply.
-   * Instead, if no reply arrives within this time, the connector sends a
-   * `PING` on a new connection. If Redis answers the `PING`, the original
-   * connection is lost, and the connector retries the batch (see
-   * `max_retries`). If Redis does not answer, it is still busy, and the
-   * connector keeps waiting.
+   * The connector waits at most this long to connect to Redis. It sends a
+   * large batch in parts of about 8 MiB. If Redis does not reply to a part
+   * within this time, the connector sends a `PING` on a new connection. If
+   * Redis answers the `PING`, or cannot be reached, the original connection
+   * is lost, and the connector retries the batch (see `max_retries`). If
+   * Redis is busy, the connector keeps waiting, because Redis replies to a
+   * batch only after it runs the whole transaction.
+   *
+   * On a slow network, increase this value, so that 8 MiB, or a larger single
+   * value, can reach Redis within this time.
    *
    * Stopping the pipeline ends any wait immediately. Defaults to `10s`.
    */
