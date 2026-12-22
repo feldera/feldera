@@ -1879,6 +1879,56 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8458NullArrayIndex() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (as0 VARCHAR ARRAY);
+                CREATE VIEW v AS SELECT as0[CASE WHEN -58 > 1 THEN 1 END] AS a, as0[CAST(NULL AS INT)] AS b,
+                as0[NULL] AS c
+                FROM t0;""");
+        ccs.step("INSERT INTO t0 VALUES (ARRAY['x', 'y']), (NULL);", """
+                 a   | b   | c   | weight
+                --------------------------
+                NULL |NULL |NULL | 2""");
+    }
+
+    @Test
+    public void issue8458NullMapIndex() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (m MAP<INT, INT>, k INT);
+                CREATE VIEW v AS SELECT m[CAST(NULL AS INT)] AS a, m[k] AS b, m[NULL] AS c FROM t0;""");
+        ccs.step("INSERT INTO t0 VALUES (MAP[1, 2], 1), (MAP[1, 2], NULL), (NULL, 1);", """
+                 a   | b   | c   | weight
+                --------------------------
+                NULL | 2   |NULL | 1
+                NULL |NULL |NULL | 2""");
+    }
+
+    @Test
+    public void issue8458NullIndexWarning() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE t0 (a INT ARRAY, m MAP<INT, INT>, v VARIANT);
+                CREATE VIEW w AS SELECT a[NULL] AS x, m[CAST(NULL AS INT)] AS y, v[NULL] AS z FROM t0;""");
+        compiler.getFinalCircuit(true);
+        TestUtil.assertMessagesContain(compiler.messages, """
+                warning: NULL index: Indexing an ARRAY with NULL always produces NULL
+                    1|CREATE TABLE t0 (a INT ARRAY, m MAP<INT, INT>, v VARIANT);
+                    2|CREATE VIEW w AS SELECT a[NULL] AS x, m[CAST(NULL AS INT)] AS y, v[NULL] AS z FROM t0;
+                                                ^^^^""");
+        TestUtil.assertMessagesContain(compiler.messages, """
+                warning: NULL index: Indexing a MAP with NULL always produces NULL
+                    1|CREATE TABLE t0 (a INT ARRAY, m MAP<INT, INT>, v VARIANT);
+                    2|CREATE VIEW w AS SELECT a[NULL] AS x, m[CAST(NULL AS INT)] AS y, v[NULL] AS z FROM t0;
+                                                              ^^^^^^^^^^^^^^^^^""");
+        TestUtil.assertMessagesContain(compiler.messages, """
+                warning: NULL index: Indexing a VARIANT with NULL always produces NULL
+                    1|CREATE TABLE t0 (a INT ARRAY, m MAP<INT, INT>, v VARIANT);
+                    2|CREATE VIEW w AS SELECT a[NULL] AS x, m[CAST(NULL AS INT)] AS y, v[NULL] AS z FROM t0;
+                                                                                         ^^^^""");
+    }
+
+    @Test
     public void issue8424a() {
         var cc = this.getCC("""
                 CREATE TABLE a (k BIGINT, v BIGINT);

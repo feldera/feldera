@@ -44,7 +44,6 @@ public final class DBSPISizeLiteral extends DBSPLiteral implements IsNumericLite
     @Nullable
     public final Long value;
 
-    @SuppressWarnings("unused")
     public DBSPISizeLiteral() {
         this(null, true);
     }

@@ -57,9 +57,7 @@ public class DBSPTypeISize extends DBSPTypeBaseType implements IsNumericType {
 
     @Override
     public DBSPType withMayBeNull(boolean mayBeNull) {
-        if (mayBeNull)
-            throw new UnsupportedOperationException();
-        return this;
+        return DBSPTypeISize.create(mayBeNull);
     }
 
     @Override

@@ -11,6 +11,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.IsNumericType;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeISize;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeNull;
 
 /** Converts a[index] into a[(isize)(index - 1)] */
 public class AdjustSqlIndex extends ExpressionTranslator {
@@ -34,7 +35,8 @@ public class AdjustSqlIndex extends ExpressionTranslator {
         DBSPExpression right = this.getE(expression.right);
         DBSPType indexType = right.getType();
 
-        if (expression.opcode == DBSPOpcode.SQL_INDEX) {
+        // NULL - 1 is NULL
+        if (expression.opcode == DBSPOpcode.SQL_INDEX && !indexType.is(DBSPTypeNull.class)) {
             right = ExpressionCompiler.makeBinaryExpression(
                     expression.getNode(), indexType, DBSPOpcode.SUB,
                     right, indexType.to(IsNumericType.class).getOne());
