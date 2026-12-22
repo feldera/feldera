@@ -1910,4 +1910,34 @@ public class Regression3Tests extends SqlIoTest {
                 GROUP BY k;""");
         Assert.assertEquals(1, distinctCount(cc));
     }
+
+    @Test
+    public void issue8469() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT NOT NULL, s VARCHAR, p VARCHAR, e VARCHAR);
+                CREATE VIEW v AS SELECT id, s ILIKE p ESCAPE e, s NOT ILIKE p ESCAPE e, s ILIKE 'a[%%' ESCAPE '[' FROM t;""");
+        ccs.stepWeightOne("""
+                INSERT INTO t VALUES
+                    (1, 'A[%b', 'a[[[%B', '['),
+                    (2, 'A%bc', 'a[%%', '['),
+                    (3, 'Axbc', 'a[%%', '['),
+                    (4, 'A%b', 'aX%B', 'X'),
+                    (5, 'axzb', 'ax%B', 'X'),
+                    (6, 'a\\b', 'A\\B', '#'),
+                    (7, NULL, 'a', '#'),
+                    (8, 'a', NULL, '#'),
+                    (9, 'a', 'a', NULL);""", """
+                 id | ilike | not_ilike | constant
+                -----------------------------------
+                 1  | true  | false     | false
+                 2  | true  | false     | true
+                 3  | false | true      | false
+                 4  | true  | false     | true
+                 5  | true  | false     | false
+                 6  | true  | false     | false
+                 7  |NULL   |NULL       |NULL
+                 8  |NULL   |NULL       | false
+                 9  |NULL   |NULL       | false""");
+    }
 }

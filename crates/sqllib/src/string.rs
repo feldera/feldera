@@ -14,6 +14,7 @@ use arcstr::ArcStr;
 use core::fmt::Error;
 use feldera_macros::IsNone;
 use feldera_types::error::debug_detail;
+use feldera_types::panic_summary::panic_with_summary;
 use feldera_types::{deserialize_without_context, serialize_without_context};
 use itertools::Itertools;
 use like::{Escape, Like};
@@ -347,9 +348,21 @@ pub fn rlike__(value: SqlString, re: ParsedRegex) -> bool {
 
 some_function2!(rlike, SqlString, ParsedRegex, bool);
 
+/// Convert the `pattern` of `operator` (`LIKE` or `ILIKE`) to use a backslash as the
+/// escape character.  Panics if the pattern or the escape string is invalid.
+fn escape_pattern(operator: &str, pattern: &SqlString, escape: &SqlString) -> String {
+    let (pattern, escape) = (pattern.str(), escape.str());
+    pattern.escape(escape).unwrap_or_else(|e| {
+        panic_with_summary(
+            format!("Invalid pattern in {operator} '{pattern}' ESCAPE '{escape}': {e}"),
+            format!("Invalid pattern in {operator} [value withheld] ESCAPE [value withheld]: {e}"),
+        )
+    })
+}
+
 #[doc(hidden)]
 pub fn like3___(value: SqlString, pattern: SqlString, escape: SqlString) -> bool {
-    let escaped = pattern.str().escape(escape.str()).unwrap();
+    let escaped = escape_pattern("LIKE", &pattern, &escape);
     Like::<true>::like(value.str(), &escaped).unwrap()
 }
 
@@ -366,6 +379,19 @@ pub fn ilike2__(value: SqlString, pattern: SqlString) -> bool {
 }
 
 some_function2!(ilike2, SqlString, SqlString, bool);
+
+#[doc(hidden)]
+pub fn ilike3___(value: SqlString, pattern: SqlString, escape: SqlString) -> bool {
+    // The escape character is case-sensitive, so convert to lowercase after escaping
+    let escaped = escape_pattern("ILIKE", &pattern, &escape);
+    Like::<true>::like(
+        value.str().to_lowercase().as_str(),
+        escaped.to_lowercase().as_str(),
+    )
+    .unwrap()
+}
+
+some_function3!(ilike3, SqlString, SqlString, SqlString, bool);
 
 #[doc(hidden)]
 pub fn position__(needle: SqlString, haystack: SqlString) -> i32 {
@@ -1130,7 +1156,43 @@ some_polymorphic_function2!(xxhash, s, SqlString, i64, i64, i64);
 #[cfg(test)]
 mod test {
     use crate::SqlString;
+    use crate::string::{ilike3___, like3___};
+    use feldera_types::panic_summary::catch_with_summary;
     use rkyv::{option::ArchivedOption, string::ArchivedString};
+
+    /// The panic for an invalid escape quotes the pattern in its message, and not in its summary.
+    #[test]
+    fn invalid_escape_panics_with_a_summary() {
+        const NO_CHARACTER: &str = "missing or illegal character following the escape character";
+        const TOO_LONG: &str = "escape must be one character";
+        type Like3 = fn(SqlString, SqlString, SqlString) -> bool;
+        let cases: [(&str, Like3, &str, &str, &str); 4] = [
+            ("LIKE", like3___, "secret#", "#", NO_CHARACTER),
+            ("LIKE", like3___, "secret", "##", TOO_LONG),
+            ("ILIKE", ilike3___, "secret#", "#", NO_CHARACTER),
+            ("ILIKE", ilike3___, "secret", "##", TOO_LONG),
+        ];
+        for (operator, like, pattern, escape, reason) in cases {
+            let (payload, summary) = catch_with_summary(|| {
+                like(
+                    SqlString::from_ref("a"),
+                    SqlString::from_ref(pattern),
+                    SqlString::from_ref(escape),
+                )
+            })
+            .unwrap_err();
+            assert_eq!(
+                payload.downcast_ref::<String>().unwrap(),
+                &format!("Invalid pattern in {operator} '{pattern}' ESCAPE '{escape}': {reason}")
+            );
+            assert_eq!(
+                summary.unwrap(),
+                format!(
+                    "Invalid pattern in {operator} [value withheld] ESCAPE [value withheld]: {reason}"
+                )
+            );
+        }
+    }
 
     #[test]
     fn sql_string_size() {
