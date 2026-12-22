@@ -876,6 +876,8 @@ public class ToRustInnerVisitor extends InnerVisitor {
 
     @Override
     public VisitDecision preorder(DBSPUSizeLiteral literal) {
+        if (literal.isNull())
+            return this.doNull(literal);
         String val = Objects.requireNonNull(literal.value).toString();
         this.builder.append(literal.wrapSome(val + "usize"));
         return VisitDecision.STOP;
@@ -915,6 +917,8 @@ public class ToRustInnerVisitor extends InnerVisitor {
 
     @Override
     public VisitDecision preorder(DBSPISizeLiteral literal) {
+        if (literal.isNull())
+            return this.doNull(literal);
         String val = Long.toString(Objects.requireNonNull(literal.value));
         this.builder.append(literal.wrapSome(val + "isize"));
         return VisitDecision.STOP;

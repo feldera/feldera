@@ -100,6 +100,7 @@ import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSetOption;
 import org.apache.calcite.sql.SqlTypeNameSpec;
 import org.apache.calcite.sql.SqlUserDefinedTypeNameSpec;
+import org.apache.calcite.sql.SqlUtil;
 import org.apache.calcite.sql.SqlWithItem;
 import org.apache.calcite.sql.SqlWriter;
 import org.apache.calcite.sql.dialect.OracleSqlDialect;
@@ -324,6 +325,8 @@ public class SqlToRelCompiler implements IWritesLogs {
 
     /** Name of the warning; silenced by {@code SET FELDERA_IGNORE_WARNING_UNKNOWN_HINT = ON} */
     public static final String UNKNOWN_HINT = "Unknown hint";
+    /** Name of the warning; silenced by {@code SET FELDERA_IGNORE_WARNING_NULL_INDEX = ON} */
+    public static final String NULL_INDEX = "NULL index";
 
     public static boolean isJoinHint(RelHint hint) {
         return JOIN_HINTS.contains(hint.hintName);
@@ -966,6 +969,32 @@ public class SqlToRelCompiler implements IWritesLogs {
                 SqlToRelCompiler.this.errorReporter.reportWarning(new SourcePositionRange(position), UNKNOWN_HINT,
                         "Hint " + Utilities.singleQuote(hint.getName()) + " is ignored; the supported hints are "
                                 + supported);
+            }
+            return super.visit(call);
+        }
+    }
+
+    /** Warns about an ARRAY, MAP or VARIANT index that is a NULL literal; the result is always NULL */
+    private class WarnNullIndex extends SqlBasicVisitor<Void> {
+        @Override
+        public Void visit(SqlCall call) {
+            if (call.getKind() == SqlKind.ITEM && SqlUtil.isNullLiteral(call.operand(1), true)) {
+                RelDataType type = SqlToRelCompiler.this.getValidator().getValidatedNodeTypeIfKnown(call.operand(0));
+                String collection = null;
+                if (type != null) {
+                    collection = switch (type.getSqlTypeName()) {
+                        case ARRAY -> "an ARRAY";
+                        case MAP -> "a MAP";
+                        case VARIANT -> "a VARIANT";
+                        default -> null;
+                    };
+                }
+                if (collection != null) {
+                    SqlParserPos position = SqlToRelCompiler.this.sourcePositionRemap.apply(
+                            call.operand(1).getParserPosition());
+                    SqlToRelCompiler.this.errorReporter.reportWarning(new SourcePositionRange(position), NULL_INDEX,
+                            "Indexing " + collection + " with NULL always produces NULL");
+                }
             }
             return super.visit(call);
         }
@@ -2262,6 +2291,7 @@ public class SqlToRelCompiler implements IWritesLogs {
                 this.getValidator(), this.errorReporter, this.sourcePositionRemap));
         validated.accept(new RejectFilter());
         validated.accept(new WarnUnknownHints());
+        validated.accept(new WarnNullIndex());
         validated.accept(this.usedDeclarations.recordCalls());
         return DBSPCompiler.timed("Calcite.toRel", () -> converter.convertQuery(validated, false, true));
     }
