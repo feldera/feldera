@@ -15988,6 +15988,11 @@
                 "nullable": true,
                 "minimum": 0
               },
+              "max_transaction_size": {
+                "type": "string",
+                "description": "Largest size of one Redis transaction, such as `\"256Mi\"`. Unset by\ndefault.\n\nUnset, the connector writes each batch as one transaction\n(`MULTI`/`EXEC`), so a reader sees all of a batch or none of it. Redis\n7.4 and later close the connection of a transaction that is larger than\nthe server's `client-query-buffer-limit` (1 GiB by default), so a batch\nthat is larger than that limit is lost.\n\nWhen this is set, the connector writes a larger batch as a sequence of\ntransactions, each not larger than this size. A reader can then see a\npart of a batch. A key that the batch sets does not disappear between\ntransactions: the connector writes the deletes of a batch after all of\nits sets, and leaves out a delete of a key that the batch sets again. An\nupdate that is larger than this size gets a transaction of its own.\n\nRedis counts each `SET` as the length of its key and value plus 27\nbytes, and each `DEL` as the length of its key plus 19 bytes. Set this\nbelow the server's `client-query-buffer-limit`. It must be greater\nthan 0.",
+                "nullable": true
+              },
               "timeout": {
                 "type": "string",
                 "description": "Time limit for each network operation, for example `10s`.\n\nThe connector waits at most this long to connect to Redis. Redis replies\nto a batch only after it runs the whole transaction, which can take\nlonger, so this setting does not limit the wait for that reply.\nInstead, if no reply arrives within this time, the connector sends a\n`PING` on a new connection. If Redis answers the `PING`, the original\nconnection is lost, and the connector retries the batch (see\n`max_retries`). If Redis does not answer, it is still busy, and the\nconnector keeps waiting.\n\nStopping the pipeline ends any wait immediately. Defaults to `10s`.",

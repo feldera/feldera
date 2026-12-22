@@ -40,6 +40,17 @@ Source edition can be found on github.
   A key that the batch only deletes still gets a `DEL`.  See
   [Updates](/connectors/sinks/redis#updates).
 
+- Redis output connector: the new setting `max_transaction_size`, such as
+  `"256Mi"`, makes the connector write a large batch as several transactions,
+  each not larger than the setting.  Use it when a batch, such as the first
+  output of a backfill, is larger than the server's
+  `client-query-buffer-limit` (1 GiB by default), which Redis 7.4 and later
+  apply to a transaction.  Unset, the default, keeps one transaction per
+  batch.  With the setting, a reader can see a part of a batch, and when a
+  transaction fails, Redis keeps the earlier transactions of the batch and
+  the rest of the batch is lost.  See
+  [Large batches](/connectors/sinks/redis#large-batches).
+
 ## v0.399.0
 
 - Delta Lake input connector: the connector can now read a table from a

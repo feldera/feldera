@@ -57,7 +57,9 @@ const QUEUED_BYTES_PER_ARGUMENT: u64 = 8;
 /// The endpoint writes each batch as one transaction on one long-lived
 /// connection, and opens a new connection only after an error or after the
 /// connection was idle. A pool would not help: the controller calls the
-/// endpoint from one thread, one batch at a time.
+/// endpoint from one thread, one batch at a time. With
+/// `max_transaction_size`, the endpoint writes a large batch as several
+/// transactions: see [`Batch`].
 ///
 /// The endpoint runs the asynchronous redis client on [`TOKIO`], so that every
 /// wait also watches for the shutdown of the pipeline and ends when it comes.
@@ -75,14 +77,11 @@ pub struct RedisOutputEndpoint {
     /// The connection and the time of its last reply. `None` before `connect`
     /// and after an error.
     connection: Option<(MultiplexedConnection, Instant)>,
-    pipeline: Option<Pipeline>,
-    /// The keys that the current batch deletes. `push_key` puts a key here,
-    /// not in `pipeline`, and a later `SET` of the key in the batch removes
-    /// it. `batch_end` adds a `DEL` to `pipeline` for each key that is left.
-    deletes: HashSet<Vec<u8>>,
-    /// The size of the transaction in `pipeline`, as Redis counts it against
-    /// [`QUERY_BUFFER_LIMIT`].
-    transaction_bytes: u64,
+    /// The batch from `batch_start` to `batch_end`.
+    batch: Option<Batch>,
+    /// `max_transaction_size` in bytes, or `None` to write each batch as one
+    /// transaction.
+    max_transaction_size: Option<u64>,
     /// The server's [`QUERY_BUFFER_LIMIT`], read at `connect`, or `None` if
     /// the server did not tell it.
     query_buffer_limit: Option<u64>,
@@ -91,6 +90,76 @@ pub struct RedisOutputEndpoint {
     unhealthy: bool,
     /// When an empty batch last checked the connection.
     last_health_check: Option<Instant>,
+}
+
+/// Returns a pipeline that Redis runs as one transaction.
+fn transaction() -> Pipeline {
+    let mut pipeline = Pipeline::new();
+    pipeline.atomic();
+    pipeline
+}
+
+/// A batch that the endpoint writes, from `batch_start` to `batch_end`.
+///
+/// The encoder sends each update of a row as the deletion of the old row and
+/// the insertion of the new row, so a batch often deletes a key and then sets
+/// it. A `SET` alone gives the same result, so a delete waits in `deletes`,
+/// and a later `SET` of the key cancels it. The deletes that are left go after
+/// every `SET` of the batch, so that they still delete their keys.
+///
+/// Without `max_transaction_size`, the batch is one transaction. With it, the
+/// endpoint writes the transaction and starts the next one when an update
+/// would make it larger than the limit. Because no transaction deletes a key
+/// that a later transaction of the batch sets, a key that the batch updates is
+/// never missing between two transactions.
+struct Batch {
+    /// The transaction that gets the next update.
+    pipeline: Pipeline,
+    /// The size of `pipeline`, as Redis counts it against
+    /// [`QUERY_BUFFER_LIMIT`].
+    bytes: u64,
+    /// The keys that the batch deletes and does not set again so far.
+    deletes: HashSet<Vec<u8>>,
+    /// The updates of the batch that Redis applied in earlier transactions.
+    committed: usize,
+    /// Whether a transaction of the batch failed. The endpoint reported the
+    /// error, and drops the rest of the batch.
+    failed: bool,
+}
+
+impl Batch {
+    fn new() -> Self {
+        Self {
+            pipeline: transaction(),
+            bytes: 0,
+            deletes: HashSet::new(),
+            committed: 0,
+            failed: false,
+        }
+    }
+
+    /// Whether the batch has no update.
+    fn is_empty(&self) -> bool {
+        self.committed == 0 && self.pipeline.cmd_iter().next().is_none()
+    }
+}
+
+/// One update of a batch.
+#[derive(Clone, Copy)]
+enum Update<'a> {
+    Set { key: &'a [u8], value: &'a [u8] },
+    Delete { key: &'a [u8] },
+}
+
+impl Update<'_> {
+    /// The size of the update in a transaction, as Redis counts it against
+    /// [`QUERY_BUFFER_LIMIT`].
+    fn queued_bytes(self) -> u64 {
+        match self {
+            Self::Set { key, value } => queued_bytes(&[b"SET", key, value]),
+            Self::Delete { key } => queued_bytes(&[b"DEL", key]),
+        }
+    }
 }
 
 /// What [`RedisOutputEndpoint::with_retries`] does.
@@ -181,6 +250,13 @@ impl RedisOutputEndpoint {
             )
             .into());
         }
+        let max_transaction_size = config.max_transaction_size.map(|size| size.as_bytes());
+        if max_transaction_size == Some(0) {
+            return Err(ConnectorDiagnostic::fixed(
+                "redis_output: `max_transaction_size` must be greater than 0",
+            )
+            .into());
+        }
         Ok(Self {
             redactor,
             client,
@@ -189,9 +265,8 @@ impl RedisOutputEndpoint {
             idle_reconnect: IDLE_RECONNECT,
             shutdown,
             connection: None,
-            pipeline: None,
-            deletes: HashSet::new(),
-            transaction_bytes: 0,
+            batch: None,
+            max_transaction_size,
             query_buffer_limit: None,
             callbacks: None,
             unhealthy: false,
@@ -401,7 +476,8 @@ impl RedisOutputEndpoint {
         let limit = self.query_buffer_limit?;
         (error.is_connection_dropped() && *bytes > limit).then(|| {
             format!(
-                "redis: failed to write a transaction of {count} updates: the transaction needs {bytes} bytes of the Redis query buffer, more than the server's `{QUERY_BUFFER_LIMIT}` of {limit} bytes, so Redis closed the connection before it ran the transaction; the {count} updates are lost, and a retry would fail the same way. Raise `{QUERY_BUFFER_LIMIT}` on the Redis server. Error: {error}"
+                "redis: failed to write a transaction of {count} updates: the transaction needs {bytes} bytes of the Redis query buffer, more than the server's `{QUERY_BUFFER_LIMIT}` of {limit} bytes, so Redis closed the connection before it ran the transaction; the {count} updates are lost, and a retry would fail the same way. To write such a batch, {}. Error: {error}",
+                self.size_advice()
             )
         })
     }
@@ -417,11 +493,24 @@ impl RedisOutputEndpoint {
                     && *bytes > MIN_QUERY_BUFFER_LIMIT =>
             {
                 format!(
-                    ". The transaction needs {bytes} bytes of the Redis query buffer. Redis 7.4 and later close the connection of a transaction that is larger than the server's `{QUERY_BUFFER_LIMIT}` (1 GiB by default), and then each retry fails the same way. If this is the cause, raise `{QUERY_BUFFER_LIMIT}` on the Redis server"
+                    ". The transaction needs {bytes} bytes of the Redis query buffer. Redis 7.4 and later close the connection of a transaction that is larger than the server's `{QUERY_BUFFER_LIMIT}` (1 GiB by default), and then each retry fails the same way. If this is the cause, {}",
+                    self.size_advice()
                 )
             }
             _ => String::new(),
         }
+    }
+
+    /// What to do about a transaction that is larger than the server's
+    /// [`QUERY_BUFFER_LIMIT`].
+    fn size_advice(&self) -> String {
+        let change = match self.max_transaction_size {
+            None => {
+                "set `max_transaction_size` below it, which splits a large batch into several transactions"
+            }
+            Some(_) => "lower `max_transaction_size` below it",
+        };
+        format!("raise `{QUERY_BUFFER_LIMIT}` on the Redis server, or {change}")
     }
 
     /// Runs `operation` until it succeeds. Retries an error that a retry can
@@ -606,6 +695,104 @@ fn is_tls_error(error: &RedisError) -> bool {
         .is_some_and(|inner| inner.is::<rustls::Error>())
 }
 
+/// How the endpoint writes a batch: see [`Batch`].
+impl RedisOutputEndpoint {
+    /// Adds the update of `key` to `batch`: a set to `value`, or a delete if
+    /// there is no value.
+    fn push_update(
+        &mut self,
+        batch: &mut Batch,
+        key: &[u8],
+        value: Option<&[u8]>,
+    ) -> AnyResult<()> {
+        // The endpoint reported the failure of the batch, and drops the rest
+        // of it.
+        if batch.failed {
+            return Ok(());
+        }
+        match value {
+            Some(value) => {
+                // A batch with only insertions does no hash lookups.
+                if !batch.deletes.is_empty() {
+                    batch.deletes.remove(key);
+                }
+                self.add_update(batch, Update::Set { key, value })
+            }
+            None => {
+                batch.deletes.insert(key.to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    /// Adds `update` to the transaction of `batch`. With
+    /// `max_transaction_size`, first writes the transaction if `update` would
+    /// make it larger than the limit.
+    fn add_update(&mut self, batch: &mut Batch, update: Update<'_>) -> AnyResult<()> {
+        let bytes = update.queued_bytes();
+        if let Some(max) = self.max_transaction_size
+            && batch.bytes > 0
+            && batch.bytes.saturating_add(bytes) > max
+        {
+            self.write_transaction(batch)?;
+        }
+        match update {
+            Update::Set { key, value } => batch.pipeline.set(key, value),
+            Update::Delete { key } => batch.pipeline.del(key),
+        };
+        batch.bytes += bytes;
+        Ok(())
+    }
+
+    /// Writes the deletes that are left and the last transaction of `batch`.
+    /// With `max_transaction_size`, the deletes count toward the size of the
+    /// transactions as other updates do.
+    fn finish_batch(&mut self, batch: &mut Batch) -> AnyResult<()> {
+        for key in take(&mut batch.deletes) {
+            self.add_update(batch, Update::Delete { key: &key })?;
+        }
+        if batch.is_empty() {
+            TOKIO.block_on(self.check_health());
+            return Ok(());
+        }
+        self.write_transaction(batch)
+    }
+
+    /// Writes the transaction of `batch`, with retries, and starts the next
+    /// one. If the transaction fails, the batch fails.
+    fn write_transaction(&mut self, batch: &mut Batch) -> AnyResult<()> {
+        let pipeline = std::mem::replace(&mut batch.pipeline, transaction());
+        let bytes = take(&mut batch.bytes);
+        let count = pipeline.cmd_iter().count();
+        if count == 0 {
+            return Ok(());
+        }
+        let result = TOKIO.block_on(self.with_retries(Operation::Write {
+            pipeline: &pipeline,
+            count,
+            bytes,
+        }));
+        let Err(error) = result else {
+            batch.committed += count;
+            return Ok(());
+        };
+        batch.failed = true;
+        batch.deletes.clear();
+        let Some(max) = self.max_transaction_size else {
+            return Err(error);
+        };
+        let earlier = match batch.committed {
+            0 => String::new(),
+            committed => format!(
+                "Redis applied the {committed} updates of the batch in earlier transactions, because `max_transaction_size` ({max} bytes) splits the batch. "
+            ),
+        };
+        Err(anyhow!(
+            "{error:#}. {earlier}The connector drops the rest of the batch"
+        ))
+    }
+}
+
 impl OutputEndpoint for RedisOutputEndpoint {
     fn connect(&mut self, callbacks: Arc<dyn OutputEndpointCallbacks>) -> anyhow::Result<()> {
         let _guard = self.span();
@@ -616,6 +803,13 @@ impl OutputEndpoint for RedisOutputEndpoint {
             .block_on(self.with_retries(Operation::Connect))
             .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor))?;
         self.query_buffer_limit = TOKIO.block_on(self.read_query_buffer_limit());
+        if let (Some(max), Some(limit)) = (self.max_transaction_size, self.query_buffer_limit)
+            && max > limit
+        {
+            warn!(
+                "redis: `max_transaction_size` ({max} bytes) is larger than the server's `{QUERY_BUFFER_LIMIT}` ({limit} bytes), so Redis can close the connection of a transaction before it runs it"
+            );
+        }
         Ok(())
     }
 
@@ -623,18 +817,12 @@ impl OutputEndpoint for RedisOutputEndpoint {
         usize::MAX
     }
 
-    // Creates a [`redis::Pipeline`] that is atomic, so that every batch is
-    // committed as a transaction.
     fn batch_start(
         &mut self,
         _step: feldera_adapterlib::transport::Step,
         _batch_type: OutputBatchType,
     ) -> AnyResult<()> {
-        let mut pipeline = Pipeline::new();
-        pipeline.atomic();
-        self.pipeline = Some(pipeline);
-        self.deletes.clear();
-        self.transaction_bytes = 0;
+        self.batch = Some(Batch::new());
         Ok(())
     }
 
@@ -653,57 +841,30 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let key =
             key.ok_or_else(|| ConnectorDiagnostic::fixed("cannot push empty key to redis"))?;
 
-        let pipeline = self.pipeline.as_mut().ok_or_else(|| {
+        let mut batch = self.batch.take().ok_or_else(|| {
             ConnectorDiagnostic::fixed(
                 "redis: trying to push data before pipeline is initialized: unreachable",
             )
         })?;
-
-        // The encoder sends each update of a row as the deletion of the old
-        // row and the insertion of the new row, so a batch often deletes a
-        // key and then sets it. In one transaction, the `SET` alone gives the
-        // same result, so a `SET` cancels a `DEL` of its key that comes
-        // before it. A `DEL` that no `SET` follows goes at the end of the
-        // transaction, after every `SET`, so that it still deletes the key.
-        if let Some(val) = val {
-            if !self.deletes.is_empty() {
-                self.deletes.remove(key);
-            }
-            pipeline.set(key, val);
-            self.transaction_bytes += queued_bytes(&[b"SET", key, val]);
-        } else {
-            self.deletes.insert(key.to_vec());
-        }
-
-        Ok(())
+        let result = self.push_update(&mut batch, key, val);
+        self.batch = Some(batch);
+        result.map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
-    // Executes the transaction, and retries it after an error that a retry
-    // can fix.
+    // Writes the rest of the batch, and retries a transaction after an error
+    // that a retry can fix.
     fn batch_end(&mut self) -> AnyResult<()> {
         let _guard = self.span();
 
-        let mut pipeline = self.pipeline.take().ok_or_else(|| {
+        let mut batch = self.batch.take().ok_or_else(|| {
             ConnectorDiagnostic::fixed("redis: batch_end called before batch_start: unreachable")
         })?;
-
-        for key in take(&mut self.deletes) {
-            self.transaction_bytes += queued_bytes(&[b"DEL", &key]);
-            pipeline.del(key.as_slice());
-        }
-
-        let count = pipeline.cmd_iter().count();
-        if count == 0 {
-            TOKIO.block_on(self.check_health());
+        // `push_key` reported the failure of the batch.
+        if batch.failed {
             return Ok(());
         }
-
-        let result = TOKIO.block_on(self.with_retries(Operation::Write {
-            pipeline: &pipeline,
-            count,
-            bytes: self.transaction_bytes,
-        }));
-        result.map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
+        self.finish_batch(&mut batch)
+            .map_err(|e| ConnectorDiagnostic::from_anyhow(e, &self.redactor).into())
     }
 
     fn is_fault_tolerant(&self) -> bool {

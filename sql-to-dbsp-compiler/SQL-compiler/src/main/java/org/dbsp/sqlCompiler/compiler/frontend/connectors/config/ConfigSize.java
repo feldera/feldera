@@ -142,4 +142,20 @@ public final class ConfigSize {
                                                          String legacyPath, @Nullable JsonNode legacyValue) {
         return ConfigQuantity.resolve(reporter, FORMAT, path, value, legacyPath, legacyValue, true);
     }
+
+    /**
+     * Checks a size setting that has no deprecated spelling and returns its value in
+     * bytes.  A JSON {@code null} leaves the setting unset.
+     *
+     * @param reporter Reporter used to emit an error.
+     * @param path     Relative JSON Pointer suffix of the field.
+     * @param value    Size the user wrote, or {@code null} if absent.
+     * @return The setting, or {@code null} if it is unset or malformed, in which case
+     *         the error was already reported.
+     */
+    @Nullable
+    public static ConfigQuantity.Setting resolve(ConfigReporter reporter,
+                                                 String path, @Nullable JsonNode value) {
+        return ConfigQuantity.resolve(reporter, FORMAT, path, value, path, null, false);
+    }
 }
