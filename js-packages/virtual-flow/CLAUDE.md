@@ -63,7 +63,7 @@ const layout = await client.layout(input, signal)
 - `layoutLayered` skips a node with a NaN, infinite or negative size, and its edges. `buildEdgeCurves` skips an edge with an odd or non-finite coordinate. Both write a `console.warn`.
 - The canvas has `data-edge-count` and `data-edge-widths` (distinct widths, sorted) for tests.
 - WebGL in the headless test browser needs `DISPLAY` unset. Both vitest configs start the browser without it.
-- Do not pass `minZoom` to `SvelteFlow`. Svelte Flow ignores later changes to it. `VirtualFlow` computes the value with `computeMinZoom` and sets it through the store from `FlowStoreBridge`.
+- Svelte Flow reads its `minZoom` prop only at mount. `VirtualFlow` computes the value with `computeMinZoom`, and an effect gives each new value to the pan-zoom helper (`setScaleExtent`) from the store of `FlowStoreBridge`.
 - The parent element must have a definite width and height. `.vf-container` uses 100%. If the parent has no height, nothing renders.
 - No formatter runs on this package. Do not run biome or prettier on it. Match the style by hand.
 - `getNodeData` runs once per node id per layout. Do not put highlight state in it. Read reactive state in node components or in `getEdgeClass`.
