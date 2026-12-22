@@ -1340,6 +1340,25 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8458SetOpNullColumn() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (i0 INT);
+                CREATE VIEW i AS SELECT ARRAY[i0] AS a FROM t0 INTERSECT SELECT NULL FROM t0;
+                CREATE VIEW e AS SELECT ARRAY[i0] AS a FROM t0 EXCEPT SELECT NULL FROM t0;""");
+        ccs.stepMultiView("INSERT INTO t0 VALUES (1), (2), (NULL), (1);", Map.of(
+                "i", """
+                 a | weight
+                ------------""",
+                "e", """
+                 a      | weight
+                -----------------
+                 {1}    | 1
+                 {2}    | 1
+                 {NULL} | 1"""));
+    }
+
+    @Test
     public void issue7925() {
         var ccs = this.getCCS("""
                 CREATE TABLE T(a BOOLEAN, b BOOLEAN, c BOOLEAN NOT NULL, i INT NOT NULL,

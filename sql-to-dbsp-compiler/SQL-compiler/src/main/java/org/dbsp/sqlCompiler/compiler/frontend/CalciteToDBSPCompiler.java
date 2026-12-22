@@ -206,6 +206,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeShortInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeLongInterval;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeNull;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeUSize;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVoid;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
@@ -1240,6 +1241,30 @@ public class CalciteToDBSPCompiler extends RelVisitor
         }
     }
 
+    /** Keep only the rows of {@code input} that have no NULL in the fields that are
+     * NOT NULL in {@code outputType}, and convert these rows to {@code outputType}.
+     * A field of type NULL removes all rows, so the result is an empty constant. */
+    private DBSPSimpleOperator filterNonNullFields(
+            IntermediateRel node, DBSPSimpleOperator input, DBSPTypeTuple outputType) {
+        DBSPTypeTuple inputRowType = input.getOutputZSetElementType().to(DBSPTypeTuple.class);
+        List<Integer> filterIndexes = new ArrayList<>();
+        for (int i = 0; i < outputType.size(); i++) {
+            DBSPType fieldType = inputRowType.getFieldType(i);
+            if (!fieldType.mayBeNull || outputType.getFieldType(i).mayBeNull)
+                continue;
+            if (fieldType.is(DBSPTypeNull.class)) {
+                DBSPConstantOperator empty = new DBSPConstantOperator(
+                        node, DBSPZSetExpression.emptyWithElementType(outputType));
+                this.addOperator(empty);
+                return empty;
+            }
+            filterIndexes.add(i);
+        }
+        DBSPSimpleOperator filter =
+                this.filterNonNullFields(node, CalciteObject.EMPTY, filterIndexes, input, false);
+        return this.castOutput(node, filter, outputType);
+    }
+
     private void visitMinus(LogicalMinus minus) {
         IntermediateRel node = CalciteObject.create(minus);
         RelDataType rowType = minus.getRowType();
@@ -1253,16 +1278,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
             if (!first) {
                 DBSPSimpleOperator neg = new DBSPNegateOperator(node, opInput.outputPort());
                 this.addOperator(neg);
-                DBSPTypeTuple inputRowType = neg.getOutputZSetElementType().to(DBSPTypeTuple.class);
-                List<Integer> filterIndexes = new ArrayList<>();
-                for (int i = 0; i < outputType.size(); i++) {
-                    if (inputRowType.getFieldType(i).mayBeNull && !outputType.getFieldType(i).mayBeNull)
-                        filterIndexes.add(i);
-                }
-
-                DBSPSimpleOperator filter =
-                        this.filterNonNullFields(node, CalciteObject.EMPTY, filterIndexes, neg, false);
-                neg = this.castOutput(node, filter, outputType);
+                neg = this.filterNonNullFields(node, neg, outputType);
                 inputs.add(neg.outputPort());
             } else {
                 opInput = this.castOutput(node, opInput, outputType);
@@ -2362,16 +2378,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
         DBSPSimpleOperator current = null;
         for (RelNode input : intersect.getInputs()) {
             DBSPSimpleOperator opInput = this.getInputAs(input, intersect.all);
-            DBSPTypeTuple inputRowType = opInput.getOutputZSetElementType().to(DBSPTypeTuple.class);
-            List<Integer> filterIndexes = new ArrayList<>();
-            for (int i = 0; i < outputType.size(); i++) {
-                if (inputRowType.getFieldType(i).mayBeNull && !outputType.getFieldType(i).mayBeNull)
-                    filterIndexes.add(i);
-            }
-
-            DBSPSimpleOperator filter =
-                    this.filterNonNullFields(node, CalciteObject.EMPTY, filterIndexes, opInput, false);
-            DBSPSimpleOperator next = this.castOutput(node, filter, outputType);
+            DBSPSimpleOperator next = this.filterNonNullFields(node, opInput, outputType);
             if (current == null)
                 current = next;
             else {
