@@ -6,6 +6,7 @@ import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexExecutorImpl;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.fun.SqlLibraryOperators;
 import org.apache.calcite.sql.type.SqlTypeName;
 
 import java.util.ArrayList;
@@ -62,6 +63,10 @@ public class FelderaRexExecutor extends RexExecutorImpl {
     /** True if Calcite evaluates the call differently from Feldera, given the values of its operands */
     static boolean callNotEvaluated(RexCall call) {
         if (notEvaluated(call.getType().getSqlTypeName()))
+            return true;
+        // Calcite ignores the case only for ASCII letters, and Feldera for all letters:
+        // e.g., Calcite evaluates 'É' ILIKE 'é' to FALSE, and Feldera to TRUE
+        if (call.getOperator() == SqlLibraryOperators.ILIKE)
             return true;
         for (RexNode operand : call.getOperands()) {
             SqlTypeName operandType = operand.getType().getSqlTypeName();
