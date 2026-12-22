@@ -15,12 +15,12 @@ use std::time::Duration;
 
 mod input;
 mod output;
-#[cfg(test)]
-mod test;
+#[cfg(any(test, feature = "testing"))]
+pub mod test;
 
-#[cfg(test)]
-pub(crate) use input::S2CheckpointMetadata as S2Metadata;
 pub use input::S2InputEndpoint;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use input::{S2CheckpointMetadata as S2Metadata, S2Reader};
 pub use output::S2OutputEndpoint;
 
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
