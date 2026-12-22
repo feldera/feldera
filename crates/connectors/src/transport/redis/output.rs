@@ -15,8 +15,9 @@ use redis::{
     AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionAddr, ConnectionInfo, ErrorKind,
     InfoDict, Pipeline, RedisError, RetryMethod, TlsCertificates,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::mem::take;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -130,6 +131,10 @@ impl ClientIdentity {
 struct Batch {
     /// The commands, in parts of about [`PART_BYTES`]. No part is empty.
     parts: Vec<Pipeline>,
+    /// The keys that the batch deletes. `push_key` puts a key here, not in
+    /// `parts`, and a later `SET` of the key in the batch removes it.
+    /// `batch_end` adds a `DEL` to `parts` for each key that is left.
+    deletes: HashSet<Vec<u8>>,
     /// The size of the last part.
     last_part_bytes: u64,
     /// The size of the largest part.
@@ -952,12 +957,20 @@ impl OutputEndpoint for RedisOutputEndpoint {
             )
         })?;
 
+        // The encoder sends each update of a row as the deletion of the old
+        // row and the insertion of the new row, so a batch often deletes a
+        // key and then sets it. In one transaction, the `SET` alone gives the
+        // same result, so a `SET` cancels a `DEL` of its key that comes
+        // before it. A `DEL` that no `SET` follows goes at the end of the
+        // transaction, after every `SET`, so that it still deletes the key.
         if let Some(val) = val {
+            if !batch.deletes.is_empty() {
+                batch.deletes.remove(key);
+            }
             let bytes = queued_bytes(&[b"SET", key, val]);
             batch.part(bytes, self.part_bytes).set(key, val);
         } else {
-            let bytes = queued_bytes(&[b"DEL", key]);
-            batch.part(bytes, self.part_bytes).del(key);
+            batch.deletes.insert(key.to_vec());
         }
 
         Ok(())
@@ -971,6 +984,11 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let mut batch = self.batch.take().ok_or_else(|| {
             ConnectorDiagnostic::fixed("redis: batch_end called before batch_start: unreachable")
         })?;
+
+        for key in take(&mut batch.deletes) {
+            let bytes = queued_bytes(&[b"DEL", &key]);
+            batch.part(bytes, self.part_bytes).del(key.as_slice());
+        }
 
         match batch.parts.as_mut_slice() {
             [] => {
