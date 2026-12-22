@@ -1636,7 +1636,7 @@ fn diffable_program_info(
         }
         .into());
     }
-    Ok(program_info.to_pipeline_config_program_info())
+    Ok(program_info.into_pipeline_config_program_info())
 }
 
 /// Refuses a `runtime_config` that the runner refuses at start, so that it fails now instead of
@@ -1991,7 +1991,7 @@ pub(crate) async fn post_pipeline_diff(
                 error: format!("failed to parse the new program info: {e}"),
             }
         })?;
-    let new_subset = new_program_info.to_pipeline_config_program_info();
+    let new_subset = new_program_info.into_pipeline_config_program_info();
 
     // Compute the diff between the current and the proposed program.
     let diff: PipelineDiff = compute_pipeline_diff(&old_subset, &new_subset).map_err(|e| {

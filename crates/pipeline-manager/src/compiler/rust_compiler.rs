@@ -1107,9 +1107,9 @@ pub async fn perform_rust_compilation(
                 "Unable to Rust compile pipeline program because its program information is missing".to_string()
             ));
         }
-        Some(program_info_value) => program_info_value.clone(),
+        Some(program_info_value) => program_info_value,
     };
-    let program_info = validate_program_info(&program_info_value).map_err(|error| {
+    let program_info = validate_program_info(program_info_value).map_err(|error| {
         RustCompilationError::SystemError(formatdoc! {"
                 The program information:
                 {program_info_value:#}
@@ -1138,7 +1138,7 @@ pub async fn perform_rust_compilation(
             pipeline_id,
             &pipeline_name_for_log,
             program_version,
-            &program_info,
+            program_info,
             &profile,
             udf_rust,
             udf_toml,
@@ -1192,7 +1192,7 @@ pub async fn perform_rust_compilation(
                 program_version,
                 &source_checksum,
                 &prebuilt_binary_path,
-                &program_info.to_pipeline_config_program_info(),
+                &program_info.into_pipeline_config_program_info(),
             )
             .await?;
         return Ok(RustCompilationResult {
@@ -1236,7 +1236,7 @@ pub async fn perform_rust_compilation(
             &source_checksum,
             &profile,
             &runtime_selector,
-            &program_info.to_pipeline_config_program_info(),
+            &program_info.into_pipeline_config_program_info(),
         )
         .await?;
 

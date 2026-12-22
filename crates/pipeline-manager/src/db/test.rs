@@ -11731,6 +11731,11 @@ async fn new_pipeline_with_large_circuit_ir(db: &StoragePostgres, tenant_id: Ten
     )
     .await
     .unwrap();
+    // The receive buffer of the connection reaches its final size after two reads. A test then
+    // measures the read, and not the growth of the buffer.
+    for _ in 0..2 {
+        db.get_pipeline(tenant_id, "p").await.unwrap();
+    }
 }
 
 /// A read without the large program fields returns the other fields and never holds the circuit IR.
@@ -11821,4 +11826,106 @@ async fn start_and_stop_do_not_read_the_program_information() {
             LARGE_CIRCUIT_IR_BYTES / MIB
         );
     }
+}
+
+/// The program status changes of the Rust compiler, and its reset after a restart, keep the
+/// stored program information and do not read it.
+#[tokio::test]
+async fn rust_compiler_status_changes_do_not_read_the_program_information() {
+    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+
+    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
+    let handle = test_setup().await;
+    let db = &handle.db;
+    let tenant_id = TenantRecord::default().id;
+    let mut program_info = empty_program_info();
+    program_info["circuit_ir"] = json!({"operators": "x".repeat(LARGE_CIRCUIT_IR_BYTES)});
+    let sql_compilation = SqlCompilationInfo {
+        exit_code: 0,
+        messages: vec![],
+    };
+    let id = db
+        .new_pipeline(tenant_id, Uuid::now_v7(), "v0", staged_test_descr("p", "a"))
+        .await
+        .unwrap()
+        .id;
+    db.transit_program_status_to_compiling_sql(tenant_id, id, Version(1))
+        .await
+        .unwrap();
+    db.transit_program_status_to_sql_compiled(
+        tenant_id,
+        id,
+        Version(1),
+        &sql_compilation,
+        &program_info,
+    )
+    .await
+    .unwrap();
+
+    let (claimed, claim_growth) =
+        peak_growth(db.transit_program_status_to_compiling_rust(tenant_id, id, Version(1))).await;
+    claimed.unwrap();
+    let (reset, reset_growth) =
+        peak_growth(db.clear_ongoing_rust_compilation_for_worker("v0", 0, 1)).await;
+    reset.unwrap();
+    let after_reset = db.get_pipeline(tenant_id, "p").await.unwrap();
+    assert_eq!(after_reset.program_status, ProgramStatus::SqlCompiled);
+    assert_eq!(after_reset.program_info.as_ref(), Some(&program_info));
+    assert_eq!(
+        after_reset.program_error.sql_compilation,
+        Some(sql_compilation)
+    );
+    drop(after_reset);
+
+    db.transit_program_status_to_compiling_rust(tenant_id, id, Version(1))
+        .await
+        .unwrap();
+    let rust_compilation =
+        RustCompilationInfo::from_process_output_streams(0, "".to_string(), "".to_string());
+    let (finished, finish_growth) = peak_growth(db.transit_program_status_to_success(
+        tenant_id,
+        id,
+        Version(1),
+        &rust_compilation,
+        "source",
+        "binary",
+        "info",
+    ))
+    .await;
+    finished.unwrap();
+    let complete = db.get_pipeline(tenant_id, "p").await.unwrap();
+    assert_eq!(complete.program_status, ProgramStatus::Success);
+    assert_eq!(complete.program_info, Some(program_info));
+
+    for growth in [claim_growth, reset_growth, finish_growth] {
+        assert!(
+            growth < LARGE_CIRCUIT_IR_BYTES / 2,
+            "a status change used {} MiB for a circuit IR of {} MiB",
+            growth / MIB,
+            LARGE_CIRCUIT_IR_BYTES / MIB
+        );
+    }
+}
+
+/// The program information for the pipeline configuration takes the circuit IR without a copy.
+#[tokio::test]
+async fn pipeline_config_program_info_takes_the_circuit_ir() {
+    use crate::test_alloc::{LARGE_ALLOCATIONS, peak_growth};
+
+    let _large_allocations = LARGE_ALLOCATIONS.lock().await;
+    let mut value = empty_program_info();
+    value["circuit_ir"] = json!({"operators": "x".repeat(LARGE_CIRCUIT_IR_BYTES)});
+    let program_info = validate_program_info(&value).unwrap();
+
+    let (config_info, growth) =
+        peak_growth(async { program_info.into_pipeline_config_program_info() }).await;
+
+    let program_ir = config_info.program_ir.unwrap();
+    assert_eq!(program_ir.circuit_ir.as_ref(), Some(&value["circuit_ir"]));
+    assert!(
+        growth < LARGE_CIRCUIT_IR_BYTES / 2,
+        "the conversion used {} MiB for a circuit IR of {} MiB",
+        growth / MIB,
+        LARGE_CIRCUIT_IR_BYTES / MIB
+    );
 }

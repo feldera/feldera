@@ -3,8 +3,9 @@ use crate::db::error::DBError;
 use crate::db::operations::pipeline_monitor::new_pipeline_monitor_event;
 use crate::db::operations::pipeline_parsing::{
     PIPELINE_COLUMNS_ALL, PIPELINE_COLUMNS_EVENT_INFO, PIPELINE_COLUMNS_MONITORING,
-    ProgramInfoFields, parse_pipeline_row_all, parse_pipeline_row_event_info,
-    parse_pipeline_row_monitoring, serialize_error_response, serialize_program_error,
+    PIPELINE_COLUMNS_PROGRAM_STATUS, ProgramInfoFields, parse_pipeline_row_all,
+    parse_pipeline_row_event_info, parse_pipeline_row_monitoring,
+    parse_pipeline_row_program_status, serialize_error_response, serialize_program_error,
 };
 use crate::db::operations::utils::{
     maybe_tenant_id_foreign_key_constraint_err, maybe_unique_violation,
@@ -901,6 +902,26 @@ pub(crate) async fn delete_pipeline(
     }
 }
 
+/// What a program status transition does to the stored program information.
+#[derive(Clone, Copy)]
+enum ProgramInfoUpdate<'a> {
+    /// Leaves the column as it is, without a read or a write of its text.
+    Keep,
+    /// Sets the column to `NULL`.
+    Clear,
+    Set(&'a serde_json::Value),
+}
+
+impl ProgramInfoUpdate<'_> {
+    /// The JSON text to store, if there is any.
+    fn text(&self) -> Option<String> {
+        match self {
+            ProgramInfoUpdate::Set(program_info) => Some(program_info.to_string()),
+            ProgramInfoUpdate::Keep | ProgramInfoUpdate::Clear => None,
+        }
+    }
+}
+
 /// Sets pipeline program status.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn set_program_status(
@@ -912,25 +933,22 @@ pub(crate) async fn set_program_status(
     new_program_error_sql_compilation: &Option<SqlCompilationInfo>,
     new_program_error_rust_compilation: &Option<RustCompilationInfo>,
     new_program_error_system_error: &Option<String>,
-    new_program_info: &Option<serde_json::Value>,
+    new_program_info: Option<&serde_json::Value>,
     new_program_binary_source_checksum: &Option<String>,
     new_program_binary_integrity_checksum: &Option<String>,
     new_program_info_integrity_checksum: &Option<String>,
 ) -> Result<(), DBError> {
-    let pipeline = get_pipeline_by_id(txn, tenant_id, pipeline_id, true).await?;
-
+    // The program information can hold a large IR, so it is not read here.
+    let row = internal_get_pipeline_by_id(
+        txn,
+        tenant_id,
+        pipeline_id,
+        PIPELINE_COLUMNS_PROGRAM_STATUS,
+        true,
+    )
+    .await?;
     // The version guard selects the active or the staged program. Their versions are different.
-    let staged = pipeline
-        .staged_program
-        .as_ref()
-        .is_some_and(|staged| staged.program_version == program_version_guard);
-    let current = if staged {
-        pipeline
-            .with_staged_program_active()
-            .expect("staged program exists")
-    } else {
-        pipeline
-    };
+    let current = parse_pipeline_row_program_status(&row, program_version_guard)?;
 
     // Only if the program whose status is being transitioned is the same one can it be updated
     if current.program_version != program_version_guard {
@@ -947,7 +965,7 @@ pub(crate) async fn set_program_status(
     // The desired status does not necessarily have to be stopped,
     // in order to accommodate the compilation during early start.
     // A staged program compiles in all deployment statuses.
-    if !staged && current.deployment_resources_status != ResourcesStatus::Stopped {
+    if !current.is_staged && current.deployment_resources_status != ResourcesStatus::Stopped {
         return Err(DBError::ProgramStatusUpdateRestrictedToStopped);
     }
 
@@ -973,7 +991,16 @@ pub(crate) async fn set_program_status(
                     && new_program_binary_integrity_checksum.is_none()
                     && new_program_info_integrity_checksum.is_none()
             );
-            (None, None, None, None, None, None, None, true)
+            (
+                None,
+                None,
+                None,
+                ProgramInfoUpdate::Clear,
+                None,
+                None,
+                None,
+                true,
+            )
         }
         ProgramStatus::CompilingSql => {
             assert!(
@@ -985,23 +1012,37 @@ pub(crate) async fn set_program_status(
                     && new_program_binary_integrity_checksum.is_none()
                     && new_program_info_integrity_checksum.is_none()
             );
-            (None, None, None, None, None, None, None, false)
+            (
+                None,
+                None,
+                None,
+                ProgramInfoUpdate::Clear,
+                None,
+                None,
+                None,
+                false,
+            )
         }
         ProgramStatus::SqlCompiled => {
+            // A restarted Rust compiler resets its unfinished programs: their SQL result stays.
+            let is_reset = current.program_status == ProgramStatus::CompilingRust
+                && new_program_info.is_none();
             assert!(
-                new_program_error_sql_compilation.is_some()
+                new_program_error_sql_compilation.is_none() == is_reset
                     && new_program_error_rust_compilation.is_none()
                     && new_program_error_system_error.is_none()
-                    && new_program_info.is_some()
+                    && new_program_info.is_none() == is_reset
                     && new_program_binary_source_checksum.is_none()
                     && new_program_binary_integrity_checksum.is_none()
                     && new_program_info_integrity_checksum.is_none()
             );
             (
-                new_program_error_sql_compilation.clone(),
+                new_program_error_sql_compilation
+                    .clone()
+                    .or(current.program_error.sql_compilation),
                 None,
                 None,
-                new_program_info.clone(),
+                new_program_info.map_or(ProgramInfoUpdate::Keep, ProgramInfoUpdate::Set),
                 None,
                 None,
                 None,
@@ -1022,7 +1063,7 @@ pub(crate) async fn set_program_status(
                 current.program_error.sql_compilation,
                 None,
                 None,
-                current.program_info,
+                ProgramInfoUpdate::Keep,
                 None,
                 None,
                 None,
@@ -1051,7 +1092,7 @@ pub(crate) async fn set_program_status(
                     .or(current.program_error.sql_compilation),
                 new_program_error_rust_compilation.clone(),
                 None,
-                new_program_info.clone().or(current.program_info),
+                new_program_info.map_or(ProgramInfoUpdate::Keep, ProgramInfoUpdate::Set),
                 new_program_binary_source_checksum.clone(),
                 new_program_binary_integrity_checksum.clone(),
                 new_program_info_integrity_checksum.clone(),
@@ -1072,7 +1113,7 @@ pub(crate) async fn set_program_status(
                 new_program_error_sql_compilation.clone(),
                 None,
                 None,
-                None,
+                ProgramInfoUpdate::Clear,
                 None,
                 None,
                 None,
@@ -1093,7 +1134,7 @@ pub(crate) async fn set_program_status(
                 current.program_error.sql_compilation,
                 new_program_error_rust_compilation.clone(),
                 None,
-                current.program_info,
+                ProgramInfoUpdate::Keep,
                 None,
                 None,
                 None,
@@ -1114,7 +1155,7 @@ pub(crate) async fn set_program_status(
                 current.program_error.sql_compilation,
                 current.program_error.rust_compilation,
                 new_program_error_system_error.clone(),
-                current.program_info,
+                ProgramInfoUpdate::Keep,
                 None,
                 None,
                 None,
@@ -1130,13 +1171,12 @@ pub(crate) async fn set_program_status(
         system_error: final_program_error_system_error,
     };
 
-    // Validate that the new or existing program information is valid
-    if let Some(program_info) = &final_program_info {
-        let _ =
-            validate_program_info(program_info).map_err(|error| DBError::InvalidProgramInfo {
-                value: program_info.clone(),
-                error,
-            })?;
+    // Validate that the new program information is valid
+    if let ProgramInfoUpdate::Set(program_info) = final_program_info {
+        validate_program_info(program_info).map_err(|error| DBError::InvalidProgramInfo {
+            value: program_info.clone(),
+            error,
+        })?;
     }
 
     // Final refresh version
@@ -1148,12 +1188,12 @@ pub(crate) async fn set_program_status(
 
     // Perform query
     let stmt = txn
-        .prepare_cached(if staged {
+        .prepare_cached(if current.is_staged {
             "UPDATE pipeline
              SET staged_program_status = $1,
                  staged_program_status_since = now(),
                  staged_program_error = $2,
-                 staged_program_info = $3,
+                 staged_program_info = CASE WHEN $10 THEN staged_program_info ELSE $3 END,
                  staged_program_binary_source_checksum = $4,
                  staged_program_binary_integrity_checksum = $5,
                  staged_program_info_integrity_checksum = $6,
@@ -1164,7 +1204,7 @@ pub(crate) async fn set_program_status(
              SET program_status = $1,
                  program_status_since = now(),
                  program_error = $2,
-                 program_info = $3,
+                 program_info = CASE WHEN $10 THEN program_info ELSE $3 END,
                  program_binary_source_checksum = $4,
                  program_binary_integrity_checksum = $5,
                  program_info_integrity_checksum = $6,
@@ -1178,13 +1218,14 @@ pub(crate) async fn set_program_status(
             &[
                 &new_program_status.to_string(),                 // $1: program_status
                 &serialize_program_error(&final_program_error)?, // $2: program_error
-                &final_program_info.as_ref().map(|v| v.to_string()), // $3: program_info
+                &final_program_info.text(),                      // $3: program_info
                 &final_program_binary_source_checksum, // $4: program_binary_source_checksum
                 &final_program_binary_integrity_checksum, // $5: program_binary_integrity_checksum
                 &final_program_info_integrity_checksum, // $6: program_info_integrity_checksum
                 &final_refresh_version.0,              // $7: refresh_version
                 &tenant_id.0,                          // $8: tenant_id
                 &pipeline_id.0,                        // $9: id
+                &matches!(final_program_info, ProgramInfoUpdate::Keep), // $10: keep program_info
             ],
         )
         .await?;
