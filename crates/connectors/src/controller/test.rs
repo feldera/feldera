@@ -17471,11 +17471,10 @@ where
 ///
 /// The single-transaction tests observe only one or two distinct snapshots per
 /// run, because the pipeline goes idle as soon as the ingest is over, so they
-/// barely sample the window where the failure would show.  Here the connector
-/// queue is filled up front and drained a slice at a time, one transaction per
-/// slice: a run produces dozens of commits, and every one of them lands while
-/// a large backlog is still queued, which is the state the CI pipeline
-/// committed in.
+/// barely sample the window where the failure would show.  Here each
+/// transaction gets input of its own and commits when it has processed part of
+/// it: a run produces dozens of commits, which land while a backlog is still
+/// queued, which is the state the CI pipeline committed in.
 ///
 /// Two invariants are checked over every snapshot the run produces:
 ///
@@ -17484,7 +17483,7 @@ where
 #[engine_test(requires(Storage))]
 pub fn many_transactions_leave_views_on_the_same_input_prefix(engine: &dyn PipelineTestEngine) {
     repeat_for_budget("many_transactions", || {
-        transaction_rounds(engine, 200_000, 500, 4_000, 16, 0)
+        transaction_rounds(engine, 200_000, 4_000, 16, 0)
     });
 }
 
@@ -17493,7 +17492,7 @@ pub fn many_transactions_leave_views_on_the_same_input_prefix(engine: &dyn Pipel
 #[engine_test(requires(Storage))]
 pub fn many_transactions_with_a_high_cardinality_aggregate(engine: &dyn PipelineTestEngine) {
     repeat_for_budget("high_cardinality", || {
-        transaction_rounds(engine, 200_000, 500, 4_000, 200_000, 0)
+        transaction_rounds(engine, 200_000, 4_000, 200_000, 0)
     });
 }
 
@@ -17502,20 +17501,39 @@ pub fn many_transactions_with_a_high_cardinality_aggregate(engine: &dyn Pipeline
 #[engine_test(requires(Storage))]
 pub fn many_transactions_with_large_records(engine: &dyn PipelineTestEngine) {
     repeat_for_budget("large_records", || {
-        transaction_rounds(engine, 50_000, 500, 4_000, 16, 1_024)
+        transaction_rounds(engine, 50_000, 4_000, 16, 1_024)
     });
 }
 
-/// Ingests `records` in slices of `per_transaction`, one transaction each,
-/// grouping into `keys` groups with `payload_bytes` of filler per record.
+/// Ingests `records` in many transactions and checks every snapshot that the
+/// run produces.
+///
+/// Each transaction commits after it has processed `per_transaction` records.
+/// The test appends twice as many to the input file once the transaction is
+/// open, so a backlog is queued at the commit.  An engine may put all the input
+/// that is queued at a commit into the transaction, and the test thread may ask
+/// for the commit late.  Either way a transaction holds no more than the file
+/// does, so the number of transactions has a lower bound that does not depend
+/// on the speed of the host.
+///
+/// # Arguments
+///
+/// * `engine` - The engine that runs the pipeline.
+/// * `records` - The number of records to ingest.
+/// * `per_transaction` - The records that a transaction processes before it
+///   commits.
+/// * `keys` - The number of groups of the aggregate view.
+/// * `payload_bytes` - The filler in each record.
 fn transaction_rounds(
     engine: &dyn PipelineTestEngine,
     records: u64,
-    max_batch_size: u64,
     per_transaction: u64,
     keys: i64,
     payload_bytes: usize,
 ) {
+    /// The approximate number of records that one step ingests.
+    const BATCH_RECORDS: u64 = 500;
+
     init_test_logger();
 
     let tempdir = TempDir::new().unwrap();
@@ -17525,17 +17543,16 @@ fn transaction_rounds(
     let payload = "x".repeat(payload_bytes);
 
     let mut file = NamedTempFile::new().unwrap();
-    {
-        let mut out = std::io::BufWriter::new(file.as_file_mut());
-        for id in 0..records {
-            writeln!(
-                out,
-                r#"{{"id": {id}, "b": true, "i": {id}, "s": "record-{id}{payload}"}}"#
-            )
-            .unwrap();
-        }
-        out.flush().unwrap();
-    }
+    let input_path = file.path().to_path_buf();
+    let mut append = |ids: std::ops::Range<u64>| {
+        let rows: String = ids
+            .map(|id| {
+                format!(r#"{{"id": {id}, "b": true, "i": {id}, "s": "record-{id}{payload}"}}"#)
+                    + "\n"
+            })
+            .collect();
+        file.write_all(rows.as_bytes()).unwrap();
+    };
 
     let config: PipelineConfig = serde_json::from_value(json!({
         "name": "test",
@@ -17545,10 +17562,15 @@ fn transaction_rounds(
         "inputs": {
             "test_input1.file": {
                 "stream": "test_input1",
-                "max_batch_size": max_batch_size,
+                "max_batch_size": BATCH_RECORDS,
                 "transport": {
                     "name": "file_input",
-                    "config": { "path": file.path(), "buffer_size_bytes": 1_000_000 }
+                    "config": {
+                        "path": input_path,
+                        "follow": true,
+                        // A batch holds at least one read of the file.
+                        "buffer_size_bytes": BATCH_RECORDS * (payload_bytes as u64 + 50)
+                    }
                 },
                 "format": {
                     "name": "json",
@@ -17575,6 +17597,8 @@ fn transaction_rounds(
     let mut torn: Vec<Sample> = Vec::new();
     let mut regressions: Vec<(Sample, Sample)> = Vec::new();
     let mut rounds = 0u64;
+    let mut appended = 0u64;
+    let appended_per_transaction = 2 * per_transaction;
     let mut snapshots = 0usize;
 
     let processed = || {
@@ -17583,14 +17607,6 @@ fn transaction_rounds(
             .global_metrics
             .num_total_processed_records()
     };
-    let end_of_input = || {
-        controller
-            .status()
-            .input_status()
-            .values()
-            .all(|status| status.metrics.end_of_input.load(Ordering::Acquire))
-    };
-    let drained = || end_of_input() && controller.status().num_buffered_input_records() == 0;
 
     std::thread::scope(|scope| {
         let samplers: Vec<_> = (0..4)
@@ -17611,16 +17627,21 @@ fn transaction_rounds(
             })
             .collect();
 
+        // A failed wait below panics; `thread::scope` then waits for the samplers before it
+        // passes the panic on, so the samplers must stop on the way out as well.
+        let stop_samplers = StopSampler(&done);
+
         controller.start();
 
-        while processed() < records && !drained() {
-            let target = std::cmp::min(processed() + per_transaction, records);
-
+        while processed() < records {
             controller.start_transaction().unwrap();
-            wait_fast(|| processed() >= target || drained(), default_timeout_ms())
+            let target = std::cmp::min(processed() + per_transaction, records);
+            let end = std::cmp::min(appended + appended_per_transaction, records);
+            append(appended..end);
+            appended = end;
+            wait_fast(|| processed() >= target, default_timeout_ms())
                 .expect("timed out waiting for a transaction to ingest its slice");
 
-            // Every commit lands with the rest of the input still queued.
             controller
                 .start_commit_transaction(TransactionToCommit::Open)
                 .unwrap();
@@ -17633,10 +17654,14 @@ fn transaction_rounds(
             rounds += 1;
         }
 
-        wait(|| controller.pipeline_complete(), default_timeout_ms())
-            .expect("timed out waiting for the pipeline to complete");
+        // The connector follows the file, so the input has no end to wait for.
+        wait(
+            || controller.status().num_total_completed_records() == records,
+            default_timeout_ms(),
+        )
+        .expect("timed out waiting for the pipeline to complete");
 
-        done.store(true, Ordering::Release);
+        drop(stop_samplers);
         // Each sampler's own sequence is ordered in time, so a view going
         // backwards within one sequence is a real regression.  Across
         // samplers the interleaving is arbitrary, so they are checked
@@ -17672,7 +17697,11 @@ fn transaction_rounds(
         regressions.is_empty(),
         "a view went backwards between snapshots: {regressions:?}"
     );
-    assert!(rounds > 1, "expected many transactions, got {rounds}");
+    let min_rounds = records.div_ceil(appended_per_transaction);
+    assert!(
+        rounds >= min_rounds,
+        "expected at least {min_rounds} transactions, got {rounds}"
+    );
     assert_eq!(
         final_sample.passthrough, records as i64,
         "passthrough view is short"
@@ -17849,7 +17878,7 @@ fn transaction_view_consistency(
 }
 
 /// Sets its flag when it is dropped, also while a panic unwinds, to stop the sampler of
-/// [`transaction_view_consistency`].
+/// [`transaction_view_consistency`] or the samplers of [`transaction_rounds`].
 struct StopSampler<'a>(&'a AtomicBool);
 
 impl Drop for StopSampler<'_> {
