@@ -1879,6 +1879,20 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8458NullWindowBound() {
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t0 (i0 INT NOT NULL);
+                CREATE VIEW v AS SELECT MIN(i0) OVER (ORDER BY i0
+                    RANGE BETWEEN SAFE_CAST(NULL AS INT) PRECEDING AND 1 FOLLOWING) FROM t0;""",
+                "Window bound must not be NULL");
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t0 (i0 INT NOT NULL);
+                CREATE VIEW v AS SELECT MIN(i0) OVER (ORDER BY i0
+                    ROWS BETWEEN 1 PRECEDING AND CAST(NULL AS INT) FOLLOWING) FROM t0;""",
+                "Window bound must not be NULL");
+    }
+
+    @Test
     public void issue8424a() {
         var cc = this.getCC("""
                 CREATE TABLE a (k BIGINT, v BIGINT);
