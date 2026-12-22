@@ -10384,7 +10384,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Names of the input and output connectors that have a fatal error, in\nsorted order.  A connector with a fatal error has stopped, but the\npipeline continues to run.\n\nEach name has the form `table.connector` or `view.connector`."
+            "description": "Names of the input and output connectors that have a fatal error, in\nsorted order.  A connector with a fatal error has stopped, but the\npipeline continues to run.\n\nEach name is the connector's `endpoint_name`, as in `/stats`."
           },
           "num_errors": {
             "type": "integer",
@@ -10397,7 +10397,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Names of the input and output connectors that report `Unhealthy`\nhealth and have no fatal error, in sorted order.  Such a connector\ncannot send or receive data now, but it retries.\n\nEach name has the form `table.connector` or `view.connector`."
+            "description": "Names of the input and output connectors that report `Unhealthy`\nhealth and have no fatal error, in sorted order.  Such a connector\ncannot send or receive data now, but it retries.\n\nEach name is the connector's `endpoint_name`, as in `/stats`."
           }
         }
       },
