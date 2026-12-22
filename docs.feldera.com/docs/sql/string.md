@@ -129,8 +129,8 @@ These literals are different in PostgreSQL:
   <tr>
     <td>
         <!-- no anchor; the section title below is the anchor -->
-        <code>string ILIKE pattern </code> and
-        <code>string NOT ILIKE pattern</code>
+        <code>string ILIKE pattern [ESCAPE escape-character]</code> and
+        <code>string NOT ILIKE pattern [ESCAPE escape-character]</code>
     </td>
     <td>
         The <code>ILIKE</code> expression returns true if <code>string</code> matches <code>pattern</code>,
@@ -377,9 +377,9 @@ When either argument of `LIKE`, `NOT LIKE` is `NULL`, the result is `NULL`.
 
 ## `ILIKE`
 
-string `ILIKE` pattern
+string `ILIKE` pattern [`ESCAPE` escape-character]
 
-string `NOT ILIKE` pattern
+string `NOT ILIKE` pattern [`ESCAPE` escape-character]
 
 The `ILIKE` expression performs a case-insensitive pattern match. If
 <code>pattern</code> does not contain percent signs or underscores,
@@ -387,6 +387,9 @@ then the pattern represents the string itself, and `ILIKE` acts like
 the equals operator, ignoring character case. An underscore (`_`) in
 <code>pattern</code> matches any single character, while a percent
 sign (`%`) matches any sequence of zero or more characters.
+
+The <code>ESCAPE</code> clause has the same meaning as for
+[`LIKE`](#like). The escape character itself is case-sensitive.
 
 Some examples:
 
@@ -401,7 +404,10 @@ SELECT 'Hawkeye' ILIKE 'h%'        TRUE
 SELECT 'Hawkeye' NOT ILIKE 'h%'    FALSE
 SELECT 'ABC'     ILIKE '_b_'       TRUE
 SELECT 'ABC'     NOT ILIKE '_b_'   FALSE
+SELECT 'H%wkeye' ILIKE 'h#%W%' ESCAPE '#'      TRUE
+SELECT 'Hawkeye' ILIKE 'h#%W%' ESCAPE '#'      FALSE
 ```
+
 When either argument of `ILIKE`, `NOT ILIKE` is `NULL`, the result is `NULL`.
 
 ## Regular expressions
