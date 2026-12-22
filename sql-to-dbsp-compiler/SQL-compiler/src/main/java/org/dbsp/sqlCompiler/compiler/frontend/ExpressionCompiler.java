@@ -2208,8 +2208,10 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     Utilities.enforce(name.equals("ITEM"));
                     this.checkFloatingPointEquality(node, "MAP[key]", call.operands.get(0).getType().getKeyType());
                     DBSPTypeMap map = collectionType.to(DBSPTypeMap.class);
+                    // A NULL index gives a NULL result
+                    DBSPType indexType = map.getKeyType().withMayBeNull(index.getType().mayBeNull);
                     index = index.applyCloneIfNeeded()
-                            .cast(node, map.getKeyType(), DBSPCastExpression.CastType.SqlUnsafe);
+                            .cast(node, indexType, DBSPCastExpression.CastType.SqlUnsafe);
                     opcode = DBSPOpcode.MAP_INDEX;
                     elementType = map.getValueType();
                 } else if (collectionType.is(DBSPTypeVariant.class)) {
