@@ -1310,6 +1310,16 @@ struct DeltaResumeInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     snapshot_skips_files: bool,
 
+    /// True if the file skipping of a distributed connector that has not read
+    /// its snapshot ignores the statistics of REAL and DOUBLE columns, which
+    /// leave out NaN (see [`super::nan_skipping`]).
+    ///
+    /// Older versions skipped by those statistics and did not write this
+    /// field.  Like `snapshot_skips_files`, it keeps the hosts that resume
+    /// from their checkpoints dividing the same files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapshot_guards_floats: bool,
+
     /// For a distributed connector with `snapshot_pending`, the files that
     /// this host listed for the hosts to divide, once it listed them.
     ///
@@ -1361,6 +1371,7 @@ impl DeltaResumeInfo {
             snapshot_pending: false,
             snapshot_started: false,
             snapshot_skips_files: true,
+            snapshot_guards_floats: true,
             snapshot_files: None,
             catchup: None,
             snapshot_last_file: None,
@@ -1377,6 +1388,7 @@ impl DeltaResumeInfo {
             snapshot_pending: false,
             snapshot_started: false,
             snapshot_skips_files: false,
+            snapshot_guards_floats: false,
             snapshot_files: None,
             catchup: None,
             snapshot_last_file: None,
@@ -1399,6 +1411,7 @@ impl DeltaResumeInfo {
             snapshot_pending: false,
             snapshot_started: false,
             snapshot_skips_files: false,
+            snapshot_guards_floats: false,
             snapshot_files: None,
             catchup: None,
             snapshot_last_file: None,
@@ -1418,6 +1431,7 @@ impl DeltaResumeInfo {
             snapshot_pending: false,
             snapshot_started: false,
             snapshot_skips_files: false,
+            snapshot_guards_floats: false,
             snapshot_files: None,
             catchup: None,
             snapshot_last_file: None,
@@ -1435,6 +1449,7 @@ impl DeltaResumeInfo {
             snapshot_pending: true,
             snapshot_started: false,
             snapshot_skips_files: true,
+            snapshot_guards_floats: true,
             snapshot_files: None,
             catchup: None,
             snapshot_last_file: None,
@@ -1452,6 +1467,7 @@ impl DeltaResumeInfo {
             snapshot_pending: false,
             snapshot_started: false,
             snapshot_skips_files: true,
+            snapshot_guards_floats: true,
             snapshot_files: None,
             catchup: None,
             snapshot_last_file: Some(last_file),
@@ -2417,6 +2433,9 @@ impl DeltaTableInputEndpointInner {
                 snapshot_skips_files: last_resume_status
                     .as_ref()
                     .is_some_and(|status| status.snapshot_skips_files),
+                snapshot_guards_floats: last_resume_status
+                    .as_ref()
+                    .is_some_and(|status| status.snapshot_guards_floats),
                 ..DeltaResumeInfo::snapshot_pending(table.version().unwrap() as i64)
             };
             *last_resume_status = Some(pending.clone());
@@ -4183,6 +4202,17 @@ impl DeltaTableInputEndpointInner {
             .is_none_or(|status| status.snapshot_skips_files)
     }
 
+    /// True if [`Self::snapshot_skipping_predicate`] ignores the statistics
+    /// of float columns.  A host that resumes from a checkpoint of an older
+    /// version, which used them, must list the files as that version did.
+    fn snapshot_guards_floats(&self) -> bool {
+        self.last_resume_status
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|status| status.snapshot_guards_floats)
+    }
+
     /// Returns the Delta Kernel predicate with which [`Self::snapshot_share`]
     /// skips the files that the snapshot filter cannot match, or `None` to
     /// read every file.
@@ -4223,7 +4253,11 @@ impl DeltaTableInputEndpointInner {
                 .rewrite(&mut TypeCoercionRewriter::new(&df_schema))
                 .data()?;
             // As `GuardFloatFilters` does for the single-host reader.
-            let expr = guard_float_conjuncts(expr, &df_schema);
+            let expr = if self.snapshot_guards_floats() {
+                guard_float_conjuncts(expr, &df_schema)
+            } else {
+                expr
+            };
             let expr = ExprSimplifier::new(
                 SimplifyContext::builder()
                     .with_schema(Arc::new(df_schema))
@@ -9998,6 +10032,87 @@ pub mod distributed_snapshot_tests {
                 .await
                 .contains(&12)
         );
+    }
+
+    /// A host that resumes from a checkpoint of a version that skipped files
+    /// by the statistics of float columns lists the files as that version
+    /// did, so that it divides the files as the other hosts did.  A new
+    /// checkpoint ignores those statistics.
+    #[tokio::test]
+    async fn resumed_host_lists_files_as_its_checkpoint_did() {
+        use arrow::array::Float64Array;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}", dir.path().display());
+        let mut table = CreateBuilder::new()
+            .with_location(&uri)
+            .with_columns([
+                StructField::new("id", DataType::Primitive(PrimitiveType::Long), false),
+                StructField::new("x", DataType::Primitive(PrimitiveType::Double), true),
+            ])
+            .await
+            .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int64, false),
+            ArrowField::new("x", ArrowDataType::Float64, true),
+        ]));
+        // One file per write.  The NaN is in a file whose max is 50.
+        let writes: [&[(i64, f64)]; 3] =
+            [&[(0, 1.0)], &[(10, 50.0), (11, f64::NAN)], &[(20, 200.0)]];
+        for rows in writes {
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.1))),
+                ],
+            )
+            .unwrap();
+            table = table
+                .write(vec![batch])
+                .with_save_mode(SaveMode::Append)
+                .await
+                .unwrap();
+        }
+        let version = table.version().unwrap() as i64;
+        let config = json!({"uri": uri, "mode": "snapshot", "filter": "x > 100"});
+        let open = |resume_info: Option<DeltaResumeInfo>| {
+            resumed_endpoint(
+                config.clone(),
+                Some(shard(2)),
+                Some(json!(version)),
+                MockInputConsumer::new(),
+                resume_info,
+            )
+        };
+
+        // A new host records that it ignores the float statistics.
+        let endpoint = open(None);
+        let opened = Arc::new(endpoint.open_table().await.unwrap());
+        endpoint.record_snapshot_version(&opened);
+        let checkpoint = endpoint.last_checkpointable_status.lock().unwrap().clone();
+        assert!(checkpoint.snapshot_pending && checkpoint.snapshot_guards_floats);
+
+        // A checkpoint of an older version does not have the field.
+        let mut old = serde_json::to_value(DeltaResumeInfo::snapshot_pending(version)).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("snapshot_guards_floats")
+            .unwrap();
+        let old: DeltaResumeInfo = serde_json::from_value(old).unwrap();
+        assert!(!old.snapshot_guards_floats);
+
+        // The older version lists only the file with 200.  This version also
+        // lists the file with NaN, and the file with 1 because NaN can be in
+        // any file.
+        for (resume_info, count) in [(old, 1), (DeltaResumeInfo::snapshot_pending(version), 3)] {
+            let endpoint = open(Some(resume_info));
+            let opened = Arc::new(endpoint.open_table().await.unwrap());
+            *endpoint.schema_table.lock().unwrap() = Some(opened.clone());
+            endpoint.register_snapshot_table(&opened).await.unwrap();
+            let status = endpoint.last_resume_status.lock().unwrap().clone().unwrap();
+            assert_eq!(status.snapshot_files.unwrap().count, count);
+        }
     }
 
     /// A host records the files that the hosts divide in its checkpoint while

@@ -18,6 +18,9 @@ Source edition can be found on github.
   condition such as `x = 50` could also read a NaN in a data file whose
   other values are all 50 as 50. Now a condition on a `REAL` or `DOUBLE`
   column skips no data files. Conditions on other columns still skip files.
+  A multihost snapshot that resumes from a checkpoint of an older version
+  continues to skip files as that version did, so that all of the hosts
+  divide the same files.
 
 - Iceberg input connector: after a restart during the initial snapshot, the
   connector continues after the last group of data files that it read. See
