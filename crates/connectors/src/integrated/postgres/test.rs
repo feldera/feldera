@@ -6311,6 +6311,9 @@ col_int_array   INTEGER[]
             "unexpected errors in first pipeline run"
         );
 
+        // A stop before etl completes the initial sync makes the next start copy the table again.
+        wait_for_etl_sync_completed(&mut table);
+
         // Insert a second row while the pipeline is running.
         table.execute(&format!(
             "INSERT INTO {table_name} VALUES (2, false, 42, 'second')"
