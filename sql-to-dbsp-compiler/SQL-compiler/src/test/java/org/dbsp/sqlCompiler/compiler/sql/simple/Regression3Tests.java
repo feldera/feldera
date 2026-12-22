@@ -1534,6 +1534,19 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8458GroupByNullCast() {
+        // Validated on Postgres with GROUP BY NULL::INT; Postgres rejects GROUP BY NULL
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (i0 INT);
+                CREATE VIEW v AS SELECT SAFE_CAST(NULL AS INT) AS a, SAFE_CAST(NULL AS INT ARRAY)[2] AS b
+                FROM t0 GROUP BY NULL;""");
+        ccs.step("INSERT INTO t0 VALUES (1), (2);", """
+                 a   | b   | weight
+                --------------------
+                NULL |NULL | 1""");
+    }
+
+    @Test
     public void issue8423() {
         // Validated on Postgres
         var ccs = this.getCCS("""
