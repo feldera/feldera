@@ -43,6 +43,7 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPU32Literal;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
+import org.dbsp.sqlCompiler.ir.type.IHasZero;
 import org.dbsp.sqlCompiler.ir.type.IsNumericType;
 import org.dbsp.sqlCompiler.ir.type.IsTimeRelatedType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
@@ -135,8 +136,12 @@ public class RangeAggregates extends WindowAggregates {
                         simplified, node);
             }
             DBSPLiteral literal = simplified.to(DBSPLiteral.class);
+            if (literal.getType().to(IHasZero.class).isZero(literal)) {
+                // A zero offset is the current row
+                return new DBSPWindowBoundExpression(node, false, numType.getZero());
+            }
             if (!literal.to(IsNumericLiteral.class).gt0()) {
-                throw new UnsupportedException("Window bounds must be positive: " + literal.toSqlString(), node);
+                throw new UnsupportedException("Window bounds must not be negative: " + literal.toSqlString(), node);
             }
             numericBound = value.cast(node, originalSortType, DBSPCastExpression.CastType.SqlUnsafe);
             if (literal.getType().is(IsTimeRelatedType.class)) {
