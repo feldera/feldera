@@ -1038,6 +1038,17 @@ public class PrimitivesTests extends SqlIoTest {
         Assert.assertNotSame(kernel.comparator, newKernel.comparator);
     }
 
+    /** An ASOF join whose inputs have LATENESS, and thus GC operators, compiles and is lowered. */
+    @Test
+    public void issue8459() {
+        DBSPCircuit circuit = this.gen2Circuit("""
+                CREATE TABLE l(id BIGINT NOT NULL, ts TIMESTAMP NOT NULL LATENESS INTERVAL 0 DAYS);
+                CREATE TABLE r(id BIGINT NOT NULL, ts TIMESTAMP NOT NULL LATENESS INTERVAL 0 DAYS);
+                CREATE VIEW v AS SELECT l.id, l.ts AS lts, r.ts AS rts
+                FROM l LEFT ASOF JOIN r MATCH_CONDITION (r.ts <= l.ts) ON l.id = r.id;""");
+        single(circuit, DBSPAsofJoinKernelOperator.class);
+    }
+
     /** NOW() is a chain aggregate; a join reads its output. */
     static final String ISSUE_8088 = """
                 CREATE TABLE t(k INT, d DATE);

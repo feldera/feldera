@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateLinearPostprocessRetainKeysOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPBinaryOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPChainAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPInputMapWithWaterlineOperator;
@@ -75,8 +76,13 @@ public class StrayGC extends CircuitWithGraphsVisitor {
             if (!node.is(DBSPSimpleOperator.class))
                 // TODO: Give up for now
                 return;
-            if (node.inputs.get(consumer.port()).equals(left) &&
-                    SeparateIntegrators.integratesInput(node, consumer.port()))
+            if (!node.inputs.get(consumer.port()).equals(left))
+                continue;
+            // Only circuits for the Gen-2 engine have this operator: LowerToPrimitives replaces it
+            // with operators that keep an integral of each reordered input
+            if (node.is(DBSPAsofJoinOperator.class))
+                return;
+            if (SeparateIntegrators.integratesInput(node, consumer.port()))
                 return;
         }
         throw new InternalCompilerError("Operator " + operator + " does not have a sibling to GC for");
