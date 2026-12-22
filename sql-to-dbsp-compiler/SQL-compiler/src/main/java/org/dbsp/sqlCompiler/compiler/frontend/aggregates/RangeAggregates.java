@@ -135,6 +135,9 @@ public class RangeAggregates extends WindowAggregates {
                         simplified, node);
             }
             DBSPLiteral literal = simplified.to(DBSPLiteral.class);
+            if (literal.isNull()) {
+                throw new CompilationError("Window bound must not be NULL", node);
+            }
             if (!literal.to(IsNumericLiteral.class).gt0()) {
                 throw new UnsupportedException("Window bounds must be positive: " + literal.toSqlString(), node);
             }
