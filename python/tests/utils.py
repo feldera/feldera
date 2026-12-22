@@ -908,6 +908,38 @@ def _run_spark_subprocess(
     return subprocess.CompletedProcess(command, 0, stdout, stderr)
 
 
+# ``delta_spark_spec`` values whose uv environment this process has prepared.
+_PREPARED_DELTA_SPARK_ENVS: set[str] = set()
+
+
+def _prepare_delta_spark_env(delta_spark_spec: str) -> None:
+    """Have uv download and install ``delta_spark_spec``, with no time limit.
+
+    On a slow network the first download of PySpark alone can take longer
+    than a Spark run's timeout, and killing it discards the partial download,
+    so every retry would start over. uv applies its own network timeouts, and
+    no JVM starts here, so this cannot hang the way Ivy resolution can.
+    """
+    if delta_spark_spec in _PREPARED_DELTA_SPARK_ENVS:
+        return
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "--no-project",
+            "--with",
+            delta_spark_spec,
+            "python",
+            "-c",
+            "import delta",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    _PREPARED_DELTA_SPARK_ENVS.add(delta_spark_spec)
+
+
 def run_delta_spark(
     script: str | os.PathLike[str],
     args: Sequence[object] = (),
@@ -923,6 +955,7 @@ def run_delta_spark(
     and JVM stack is pulled only when a test needs it. Retries because Spark
     resolves delta-spark from Maven Central here, which fails transiently or
     hangs; a run exceeding ``timeout_s`` is killed and retried like a failure.
+    ``timeout_s`` does not cover uv's first download of ``delta_spark_spec``.
 
     :param args: Positional arguments after the script path, each stringified.
     :param capture_output: ``False`` lets output through to the test log.
@@ -949,6 +982,7 @@ def run_delta_spark(
             # neither tolerates concurrent writers: uv times out on its lock
             # and Ivy leaves truncated jars. Runs are rare, so serialize them.
             with _fixture_build_lock("delta-spark"):
+                _prepare_delta_spark_env(delta_spark_spec)
                 completed = _run_spark_subprocess(
                     command, capture_output=capture_output, timeout_s=timeout_s
                 )
