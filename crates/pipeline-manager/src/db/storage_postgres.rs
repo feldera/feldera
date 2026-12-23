@@ -2075,6 +2075,16 @@ impl StoragePostgres {
         <Self as Storage>::count_pipelines_needing_compilation(self).await
     }
 
+    /// Retrieves the JSON text of the program information of a pipeline, without parsing it.
+    pub(crate) async fn get_pipeline_program_info_text(
+        &self,
+        tenant_id: TenantId,
+        name: &str,
+    ) -> Result<Option<String>, DBError> {
+        let client = self.pool.get().await?;
+        operations::pipeline::get_pipeline_program_info_text(&client, tenant_id, name).await
+    }
+
     pub async fn connect(
         db_config: &DatabaseConfig,
         #[cfg(feature = "postgresql_embedded")] pg_embed_config: PgEmbedConfig,

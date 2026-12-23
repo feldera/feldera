@@ -31,7 +31,7 @@ use crate::db::types::utils::{
     validate_program_info, validate_runtime_config, validate_storage_status_details,
 };
 use crate::db::types::version::Version;
-use deadpool_postgres::Transaction;
+use deadpool_postgres::{GenericClient, Transaction};
 use feldera_types::config::FtConfig;
 use feldera_types::config::ResourceConfig;
 use feldera_types::error::ErrorResponse;
@@ -186,6 +186,28 @@ pub(crate) async fn get_pipeline_with(
         },
     )?;
     parse_pipeline_row_all(&row, program_info_fields)
+}
+
+/// Retrieve the JSON text of the `program_info` of a pipeline by its name, without parsing it.
+pub(crate) async fn get_pipeline_program_info_text(
+    client: &impl GenericClient,
+    tenant_id: TenantId,
+    name: &str,
+) -> Result<Option<String>, DBError> {
+    let stmt = client
+        .prepare_cached(
+            "SELECT p.program_info
+             FROM pipeline AS p
+             WHERE p.tenant_id = $1 AND p.name = $2",
+        )
+        .await?;
+    let row = client
+        .query_opt(&stmt, &[&tenant_id.0, &name])
+        .await?
+        .ok_or(DBError::UnknownPipelineName {
+            pipeline_name: name.to_string(),
+        })?;
+    Ok(row.get("program_info"))
 }
 
 /// Retrieve pipeline monitoring descriptor (only contains status-related fields) by its name.
