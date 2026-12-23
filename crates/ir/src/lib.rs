@@ -5,10 +5,15 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 mod hir;
+mod lineage;
 mod lir;
 mod mir;
 
 pub use hir::{CalciteId, CalcitePlan, Condition, Op, Operand, Rel};
+pub use lineage::{
+    Lineage, LineageConnector, LineageEdge, LineageError, LineageKindType, LineageRelation,
+    LineageRelationKind, LineageRowOnlyRead, LineageSpan, LineageVersion,
+};
 pub use lir::{LirCircuit, LirEdge, LirNode, LirNodeId, LirStreamId};
 pub use mir::{MirInput, MirNode, MirNodeId};
 use utoipa::ToSchema;
@@ -36,6 +41,14 @@ pub enum Changes {
 pub struct Dataflow {
     pub calcite_plan: HashMap<String, CalcitePlan>,
     pub mir: HashMap<MirNodeId, MirNode>,
+
+    /// The lineage as the compiler wrote it. It is not parsed, so that a lineage that this
+    /// version cannot read does not stop a read of the dataflow graph, and so that the
+    /// fields of a newer compiler are kept. Read it with [`Lineage::from_json`].
+    /// Absent when the compiler computed no lineage, or when it was not valid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Lineage>)]
+    pub lineage: Option<serde_json::Value>,
 }
 
 impl Dataflow {
@@ -43,7 +56,11 @@ impl Dataflow {
         calcite_plan: HashMap<String, CalcitePlan>,
         mir: HashMap<MirNodeId, MirNode>,
     ) -> Self {
-        Self { calcite_plan, mir }
+        Self {
+            calcite_plan,
+            mir,
+            lineage: None,
+        }
     }
 
     /// Reports the changes to relations (views and tables) of a dataflow graph when
@@ -278,6 +295,49 @@ mod tests {
                 Changes::Added("example_view_count".to_string())
             ])
         );
+    }
+
+    /// The samples come from a compiler that wrote no lineage. They write back with no
+    /// `lineage` key, so that an older reader sees the same JSON.
+    #[test]
+    fn dataflow_without_lineage() {
+        for (name, json) in SAMPLES.iter() {
+            let plan: Dataflow = serde_json::from_str(json).unwrap();
+            assert_eq!(plan.lineage, None, "{name}");
+            let value = serde_json::to_value(&plan).unwrap();
+            assert!(value.get("lineage").is_none(), "{name}");
+        }
+        let plan = Dataflow::new(HashMap::new(), HashMap::new());
+        assert_eq!(plan.lineage, None);
+        let plan: Dataflow =
+            serde_json::from_str(r#"{"calcite_plan": {}, "mir": {}, "lineage": null}"#).unwrap();
+        assert_eq!(plan.lineage, None);
+    }
+
+    /// The dataflow graph keeps the lineage as the compiler wrote it, also when this
+    /// version cannot read it.
+    #[test]
+    fn dataflow_with_lineage() {
+        let lineage = include_str!("../test/lineage_all_connectors.json");
+        for lineage in [lineage, r#"{"version": [2, 0], "relations": 5}"#, "[1, 2]"] {
+            let text = format!(r#"{{"calcite_plan": {{}}, "mir": {{}}, "lineage": {lineage}}}"#);
+            let plan: Dataflow = serde_json::from_str(&text).unwrap();
+            let expected: serde_json::Value = serde_json::from_str(lineage).unwrap();
+            assert_eq!(plan.lineage.as_ref(), Some(&expected));
+            assert_eq!(serde_json::to_value(&plan).unwrap()["lineage"], expected);
+        }
+    }
+
+    /// The diff compares the MIR. A change of the lineage alone is no change.
+    #[test]
+    fn lineage_does_not_change_diff() {
+        let plan: Dataflow = serde_json::from_str(SAMPLE_B.1).unwrap();
+        let mut with_lineage = plan.clone();
+        with_lineage.lineage = Some(
+            serde_json::from_str(include_str!("../test/lineage_all_connectors.json")).unwrap(),
+        );
+        assert!(plan.diff(&with_lineage).is_empty());
+        assert!(with_lineage.diff(&plan).is_empty());
     }
 
     #[test]
