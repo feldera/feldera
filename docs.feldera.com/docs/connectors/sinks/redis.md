@@ -169,11 +169,8 @@ command:
 | What the batch does to a key | Command |
 |---|---|
 | Inserts a row | `SET` |
-| Deletes a row and inserts a row, as for an update | `SET` |
+| Deletes a row and inserts a row, as for an update | `SET`, which overwrites the key |
 | Deletes a row | `DEL`, at the end of the transaction |
-
-The connector does not send a `DEL` for a key that the batch also sets,
-because the `SET` gives the same result in the transaction.
 
 ## Connection and retries
 

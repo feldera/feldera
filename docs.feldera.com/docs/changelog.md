@@ -34,12 +34,6 @@ Source edition can be found on github.
   [Connection and retries](/connectors/sinks/redis#connection-and-retries) and
   [Large batches](/connectors/sinks/redis#large-batches).
 
-- Redis output connector: when a batch deletes a key and sets it, as for each
-  update of a row, the connector sends only the `SET`.  Before, it sent a
-  `DEL` and a `SET` for the key, so Redis ran two commands for each update.
-  A key that the batch only deletes still gets a `DEL`.  See
-  [Updates](/connectors/sinks/redis#updates).
-
 ## v0.399.0
 
 - Delta Lake input connector: the connector can now read a table from a
