@@ -131,9 +131,7 @@ impl ClientIdentity {
 struct Batch {
     /// The commands, in parts of about [`PART_BYTES`]. No part is empty.
     parts: Vec<Pipeline>,
-    /// The keys that the batch deletes. `push_key` puts a key here, not in
-    /// `parts`, and a later `SET` of the key in the batch removes it.
-    /// `batch_end` adds a `DEL` to `parts` for each key that is left.
+    /// The keys to delete on the server.
     deletes: HashSet<Vec<u8>>,
     /// The size of the last part.
     last_part_bytes: u64,
@@ -964,9 +962,7 @@ impl OutputEndpoint for RedisOutputEndpoint {
         // before it. A `DEL` that no `SET` follows goes at the end of the
         // transaction, after every `SET`, so that it still deletes the key.
         if let Some(val) = val {
-            if !batch.deletes.is_empty() {
-                batch.deletes.remove(key);
-            }
+            batch.deletes.remove(key);
             let bytes = queued_bytes(&[b"SET", key, val]);
             batch.part(bytes, self.part_bytes).set(key, val);
         } else {
