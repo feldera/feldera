@@ -3358,6 +3358,35 @@ fn commit_api_transaction(controller: &Controller) {
     .expect("the commit never finished");
 }
 
+/// A transaction takes its number in the call that opens it, so no thread sees
+/// the transaction open with the number of the one before it.  A replay starts
+/// its transactions by a rule of its own.
+#[engine_test]
+pub fn a_transaction_opens_with_its_number(engine: &dyn PipelineTestEngine) {
+    for replays in [false, true] {
+        let (controller, _manual, _calls) = start_commit_state_test(
+            engine,
+            CommitStateTest::new(),
+            Box::new(|e, _| panic!("error: {e}")),
+        );
+        // After the stop, no step of the circuit thread moves the state.
+        let inner = controller.inner.clone();
+        controller.stop().unwrap();
+        assert_eq!(inner.get_transaction_state(), TransactionState::None);
+        inner.restoring.store(replays, Ordering::Release);
+        inner.set_replay_transaction_id(replays.then_some(1));
+
+        let number = inner.get_transaction_number();
+        assert!(inner.advance_transaction_state(None).is_some());
+        assert!(inner.get_transaction_state().tid().is_some());
+        assert_eq!(
+            inner.get_transaction_number(),
+            number + 1,
+            "replays: {replays}"
+        );
+    }
+}
+
 /// The position of [`COMMIT_STATE_INPUT`] in `commit`.
 fn commit_position(commit: &TransactionCommitMetadata) -> Option<&serde_json::Value> {
     commit.state.input_metadata.0.get(COMMIT_STATE_INPUT)

@@ -4753,7 +4753,6 @@ impl CircuitThread {
             .advance_transaction_state(self.step_feed.as_ref())
         {
             Some(AdvanceTransaction::Start(initiators)) => {
-                self.controller.increment_transaction_number();
                 self.circuit.start_transaction(&initiators)
             }
             Some(AdvanceTransaction::Commit) => {
@@ -4763,7 +4762,6 @@ impl CircuitThread {
                 Ok(())
             }
             Some(AdvanceTransaction::StartAndCommit(initiators)) => {
-                self.controller.increment_transaction_number();
                 self.circuit.start_transaction(&initiators)?;
                 if let Some(commit) = self.get_commit_metadata_for_engine(total_consumed) {
                     self.circuit.start_commit_transaction(commit)?;
@@ -12466,6 +12464,10 @@ impl ControllerInner {
     /// During fault-tolerance replay, a single-host pipeline instead
     /// reproduces the journaled transaction boundaries.
     ///
+    /// The start of a transaction increments the transaction number under the
+    /// lock of the state, so a thread that sees the transaction open also sees
+    /// its number.
+    ///
     /// `feed` is what this step fed from each input endpoint that it polled,
     /// or `None` if it did not poll all of them (see [CommitTarget::drained]).
     ///
@@ -12514,6 +12516,7 @@ impl ControllerInner {
                         transaction_info.last_transaction_id += 1;
                         let engine_tid = transaction_info.last_transaction_id;
                         info!("Transaction {engine_tid}: replaying journaled transaction {tid}");
+                        self.increment_transaction_number();
                         transaction_info.transaction_state = TransactionState::Started {
                             tid: engine_tid,
                             start: Instant::now(),
@@ -12572,6 +12575,7 @@ impl ControllerInner {
                         transaction_info.last_transaction_id
                     }
                 };
+                self.increment_transaction_number();
                 transaction_info.transaction_state = TransactionState::Started {
                     tid,
                     start: Instant::now(),
