@@ -127,6 +127,19 @@ public class Gen2JsonTests extends SqlIoTest {
         Assert.assertTrue(json.contains("\"DBSPTimeAddSub\""));
     }
 
+    /** The two bounds of the window are the same expression, so a {@code let} variable holds
+     * the boxed bound; the variable loses its box together with its initializer. */
+    @Test
+    public void gen2JsonDropsTypedBoxOfSharedBound() {
+        String json = this.circuitJson(this.compile("""
+                CREATE TABLE t(id INT, ts TIMESTAMP);
+                CREATE VIEW v AS SELECT * FROM t WHERE ts = NOW();""", true, true));
+        Assert.assertTrue(json.contains("\"DBSPWindowOperator\""));
+        Assert.assertTrue(json.contains("\"DBSPLetExpression\""));
+        Assert.assertFalse(json.contains("TYPEDBOX"));
+        Assert.assertFalse(json.contains("TypedBox"));
+    }
+
     @Test
     public void jitJsonKeepsClone() {
         // ARRAY_AGG(tag) clones the VARCHAR it appends.
