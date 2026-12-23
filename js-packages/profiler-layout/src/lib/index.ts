@@ -16,12 +16,15 @@ export {
   TriageResultsView
 }
 export type { ZipItem } from 'but-unzip'
+export { default as LineageDiagram } from './components/lineage/LineageDiagram.svelte'
 export {
   buildGlobalMetrics,
   type GlobalMetricEntry,
   type GlobalMetrics,
   shortenVersion
 } from './functions/globalMetrics'
+export { LineageFormatError, parseLineage } from './functions/lineage/graph'
+export type { Lineage, LineageGraph, SourceSpan } from './functions/lineage/types'
 export { createLoadGuard } from './functions/loadGuard'
 export { createLookupCoordinator, type LookupCoordinator } from './functions/lookup'
 export type { ProcessedProfile, SourceFile } from './functions/processZipBundle'

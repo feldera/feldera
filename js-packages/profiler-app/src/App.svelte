@@ -6,6 +6,7 @@
     createLoadGuard,
     type GlobalMetrics,
     getSuitableProfiles,
+    type LineageGraph,
     processProfileFiles,
     type SourceFile,
     SupportBundleViewerLayout,
@@ -48,6 +49,8 @@
     runtimeConfig: unknown
     pipelineEvents: PipelineMonitorEvent[] | undefined
     sourceFiles: SourceFile[] | undefined
+    lineage: LineageGraph | undefined
+    lineageError: string | undefined
   } | null = $state.raw(null)
 
   let fileInput: HTMLInputElement | null = $state(null)
@@ -74,7 +77,9 @@
       connectorStatus: data.connectorStatus,
       runtimeConfig: data.runtimeConfig,
       pipelineEvents: data.pipelineEvents,
-      sourceFiles: data.sourceFiles
+      sourceFiles: data.sourceFiles,
+      lineage: data.lineage,
+      lineageError: data.lineageError
     }
   }
 
@@ -169,6 +174,8 @@
       runtimeConfig={profileData.runtimeConfig}
       pipelineEvents={profileData.pipelineEvents}
       sourceFiles={profileData.sourceFiles}
+      lineage={profileData.lineage}
+      lineageError={profileData.lineageError}
       triageResults={new TriageResults()}
       {theme}
       {profileFiles}

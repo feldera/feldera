@@ -1,5 +1,6 @@
 import type { ZipItem } from 'but-unzip'
 import { describe, expect, it } from 'vitest'
+import { LINEAGE_V1 } from '../test-support/lineage'
 import { processProfileFiles, selectProfiles } from './processZipBundle.js'
 
 /** Build a ZipItem whose `read()` returns the UTF-8 bytes of `text`. */
@@ -285,5 +286,132 @@ describe('selectProfiles with pipeline events', () => {
     const profiles = selectProfiles([pipelineEvents('[]')])
     expect(profiles).toHaveLength(1)
     expect(profiles[0][1].map((f) => f.filename)).toEqual([`${TIMESTAMP}/pipeline_events.json`])
+  })
+})
+
+describe('processProfileFiles lineage', () => {
+  const lineageJson = (name: string) => ({
+    ...LINEAGE_V1,
+    relations: [{ name, kind: 'table', columns: ['a'] }],
+    columns: [[[]]],
+    rows: [[]]
+  })
+  const lineageFile = (content: unknown, dir = TIMESTAMP) =>
+    file(`${dir}/lineage.json`, typeof content === 'string' ? content : JSON.stringify(content))
+  const dataflowWith = (extra: Record<string, unknown>) =>
+    file(`${TIMESTAMP}/dataflow_graph.json`, JSON.stringify({ sources: [], mir: {}, ...extra }))
+
+  it('reads lineage.json', async () => {
+    const result = await processProfileFiles([lineageFile(lineageJson('from_file'))])
+    expect(result.lineage?.names).toEqual(['from_file'])
+    expect(result.lineageError).toBeUndefined()
+  })
+
+  it('prefers lineage.json to the lineage of the dataflow graph', async () => {
+    const result = await processProfileFiles([
+      dataflowWith({ lineage: lineageJson('from_dataflow') }),
+      lineageFile(lineageJson('from_file'))
+    ])
+    expect(result.lineage?.names).toEqual(['from_file'])
+  })
+
+  it('reads the lineage of the dataflow graph when lineage.json holds null', async () => {
+    const result = await processProfileFiles([
+      lineageFile('null'),
+      dataflowWith({ lineage: lineageJson('from_dataflow') })
+    ])
+    expect(result.lineage?.names).toEqual(['from_dataflow'])
+  })
+
+  it('reads the lineage of the dataflow graph when the bundle has no lineage.json', async () => {
+    const result = await processProfileFiles([
+      dataflowWith({ lineage: lineageJson('from_dataflow') })
+    ])
+    expect(result.lineage?.names).toEqual(['from_dataflow'])
+  })
+
+  it.each([
+    ['no lineage file and no dataflow graph', () => [logs()]],
+    ['a dataflow graph with no lineage field', () => [dataflowWith({})]],
+    ['a dataflow graph with a null lineage', () => [dataflowWith({ lineage: null })]],
+    ['lineage.json with null and no dataflow graph', () => [lineageFile('null')]]
+  ])('gives no lineage and no error for %s', async (_name, files) => {
+    const result = await processProfileFiles(files())
+    expect(result.lineage).toBeUndefined()
+    expect(result.lineageError).toBeUndefined()
+  })
+
+  it.each([
+    ['lineage.json that is not JSON', '{"relations": ['],
+    ['lineage.json with no relations', '{}'],
+    ['lineage.json with a number', '42'],
+    [
+      'lineage.json with an edge to a missing column',
+      JSON.stringify({
+        ...LINEAGE_V1,
+        relations: [{ name: 't', kind: 'table', columns: ['a'] }],
+        columns: [[[[3, 0]]]],
+        rows: [[]]
+      })
+    ]
+  ])('gives lineageError and keeps the other files for %s', async (_name, content) => {
+    const result = await processProfileFiles([lineageFile(content), logs()])
+    expect(result.lineage).toBeUndefined()
+    expect(result.lineageError).toMatch(/^Failed to read the lineage: ./)
+    expect(result.logText).toBe('starting up\n')
+  })
+
+  it.each([
+    [
+      'a lineage with no version',
+      { relations: [], columns: [], rows: [] },
+      'This lineage has no version'
+    ],
+    [
+      'a lineage with a newer major version',
+      { ...LINEAGE_V1, version: [2, 0], relations: [], columns: [], rows: [] },
+      'This lineage needs a newer version of Feldera'
+    ]
+  ])('gives the version message as lineageError for %s', async (_name, content, message) => {
+    const result = await processProfileFiles([lineageFile(content), logs()])
+    expect(result.lineage).toBeUndefined()
+    expect(result.lineageError).toBe(`Failed to read the lineage: ${message}`)
+    expect(result.logText).toBe('starting up\n')
+  })
+
+  it.each([
+    [
+      'a newer major version',
+      { ...LINEAGE_V1, version: [2, 0], relations: [], columns: [], rows: [] }
+    ],
+    ['no version', { relations: [], columns: [], rows: [] }]
+  ])('gives lineageError for a lineage of the dataflow graph with %s', async (_name, lineage) => {
+    const result = await processProfileFiles([dataflowWith({ lineage }), logs()])
+    expect(result.lineage).toBeUndefined()
+    expect(result.lineageError).toMatch(/^Failed to read the lineage: This lineage /)
+    expect(result.logText).toBe('starting up\n')
+  })
+
+  it('gives lineageError for a lineage.json that is an array or a string', async () => {
+    for (const content of ['[]', '"text"']) {
+      const result = await processProfileFiles([lineageFile(content), logs()])
+      expect(result.lineageError, content).toMatch(/^Failed to read the lineage: /)
+    }
+  })
+
+  it('does not take a file that only ends in lineage.json', async () => {
+    const result = await processProfileFiles([
+      file(`${TIMESTAMP}/old_lineage.json`, JSON.stringify(lineageJson('other')))
+    ])
+    expect(result.lineage).toBeUndefined()
+  })
+})
+
+describe('selectProfiles with a lineage', () => {
+  it('keeps a collection that has only lineage.json', () => {
+    const collections = selectProfiles([
+      file(`${TIMESTAMP}/lineage.json`, '{"relations": [], "columns": [], "rows": []}')
+    ])
+    expect(collections).toHaveLength(1)
   })
 })

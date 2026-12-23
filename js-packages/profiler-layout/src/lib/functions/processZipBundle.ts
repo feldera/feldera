@@ -9,6 +9,8 @@ import { CircuitProfile, type Dataflow, type JsonProfiles } from 'profiler-lib'
 import sortOn from 'sort-on'
 import { groupBy } from './array'
 import type { GlobalMetrics } from './globalMetrics'
+import { parseLineage } from './lineage/graph'
+import type { Lineage, LineageGraph } from './lineage/types'
 
 // Bundles store the JSON profile gzip-compressed (`.json.gz`);
 // but legacy bundles may still carry plain `.json`.
@@ -18,6 +20,7 @@ const pipelineConfigRegex = /pipeline_config\.json$/
 const logsRegex = /logs\.txt$/
 const statsRegex = /stats\.json$/
 const pipelineEventsRegex = /pipeline_events\.json$/
+const lineageRegex = /(?:^|\/)lineage\.json$/
 
 // Any of these files makes a collection worth opening. A bundle missing the circuit profile
 // still carries program code, config, logs, stats and events, all of which the viewer can display.
@@ -27,7 +30,8 @@ const usefulFileRegexes = [
   pipelineConfigRegex,
   logsRegex,
   statsRegex,
-  pipelineEventsRegex
+  pipelineEventsRegex,
+  lineageRegex
 ]
 
 // New bundle layout (since support-bundle metadata_version 1): each collection
@@ -93,13 +97,17 @@ export interface ProcessedProfile {
   /** The pipeline source files from `pipeline_config.json`, `program.sql` first. A missing
    *  `program_code` and empty UDF files are left out. */
   sourceFiles?: SourceFile[]
+  /** The lineage of the program from `lineage.json`, or else from `dataflow_graph.json` */
+  lineage?: LineageGraph
+  /** The reason why the bundle lineage could not be read. Set only when `lineage` is not set. */
+  lineageError?: string
 }
 
 /**
  * Unzip a bundle and extract every readable profile with its files.
  * This function only unzips once - store the result for efficient timestamp switching.
  * A profile is readable when it holds any recognised file (circuit profile, dataflow graph,
- * pipeline config, logs or stats).
+ * pipeline config, logs, stats, events or lineage).
  * @param zipData Raw zip file data
  * @returns Array of [timestamp, files] tuples sorted by timestamp (oldest first)
  * @throws Error if the zip is invalid
@@ -267,6 +275,8 @@ export async function processProfileFiles(files: ZipItem[]): Promise<ProcessedPr
     }
   }
 
+  const { lineage, lineageError } = await readLineage(files, dataflow)
+
   return {
     profile,
     profileError,
@@ -277,7 +287,29 @@ export async function processProfileFiles(files: ZipItem[]): Promise<ProcessedPr
     connectorStatus,
     runtimeConfig,
     pipelineEvents,
-    sourceFiles
+    sourceFiles,
+    lineage,
+    lineageError
+  }
+}
+
+/** Reads the lineage from `lineage.json`, or else from the `lineage` field of the dataflow graph.
+ *  `lineage.json` holds `null` for a program compiled before lineage support. Does not throw. */
+async function readLineage(
+  files: ZipItem[],
+  dataflow: Dataflow | undefined
+): Promise<{ lineage?: LineageGraph; lineageError?: string }> {
+  try {
+    const lineageFile = files.find((file) => lineageRegex.test(file.filename))
+    const fileLineage: Lineage | null = lineageFile
+      ? JSON.parse(new TextDecoder().decode(await lineageFile.read()))
+      : null
+    const lineage = fileLineage ?? (dataflow as { lineage?: Lineage | null } | undefined)?.lineage
+    return lineage ? { lineage: parseLineage(lineage) } : {}
+  } catch (e) {
+    return {
+      lineageError: `Failed to read the lineage: ${e instanceof Error ? e.message : String(e)}`
+    }
   }
 }
 
