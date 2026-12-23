@@ -186,6 +186,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPShortIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.expression.DBSPArrayExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.statement.DBSPFunctionItem;
@@ -227,6 +228,7 @@ import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -2723,6 +2725,33 @@ public class CalciteToDBSPCompiler extends RelVisitor
                         (isFinal ? "" : "\nThis is tracked by issue https://github.com/feldera/feldera/issues/2833"));
     }
 
+    /** Compile the row count of a LIMIT, FETCH, or OFFSET to a usize value.
+     * A fraction is truncated, as in a cast to an integer type: LIMIT 2.5 is LIMIT 2. */
+    DBSPExpression compileRowCount(LogicalSort sort, RexNode rowCount, boolean isOffset) {
+        IntermediateRel node = CalciteObject.create(sort);
+        RexLiteral constant;
+        try {
+            constant = isOffset ? RexUtil.reduceOffsetToLiteral(sort.getCluster(), rowCount) :
+                    RexUtil.reduceFetchToLiteral(sort.getCluster(), rowCount);
+        } catch (IllegalArgumentException ex) {
+            // The value is NULL or negative
+            throw new CompilationError(ex.getMessage(), node);
+        }
+        if (constant != null) {
+            BigInteger value = Objects.requireNonNull(constant.getValueAs(BigDecimal.class)).toBigInteger();
+            // The sum of two values in this range, LIMIT + OFFSET, fits in a usize
+            if (value.bitLength() >= Long.SIZE)
+                throw new CompilationError((isOffset ? "OFFSET" : "LIMIT/FETCH") + " value " + value +
+                        " is out of range; the maximum is " + Long.MAX_VALUE, node);
+            return new DBSPUSizeLiteral(node, DBSPTypeUSize.INSTANCE, value);
+        }
+        DBSPExpression count = new ExpressionCompiler(sort, null, this.compiler).compile(rowCount);
+        boolean mayBeNull = count.getType().mayBeNull;
+        // sqllib has casts to usize only from integer types
+        return count.cast(node, DBSPTypeInteger.getType(node, INT64, mayBeNull), DBSPCastExpression.CastType.SqlUnsafe)
+                .cast(node, DBSPTypeUSize.create(mayBeNull), DBSPCastExpression.CastType.SqlUnsafe);
+    }
+
     void visitSort(LogicalSort sort) {
         IntermediateRel node = CalciteObject.create(sort);
         RelNode input = sort.getInput();
@@ -2733,20 +2762,8 @@ public class CalciteToDBSPCompiler extends RelVisitor
             return;
         }
 
-        DBSPExpression limit = null;
-        if (sort.fetch != null) {
-            ExpressionCompiler expressionCompiler = new ExpressionCompiler(sort, null, this.compiler);
-            limit = expressionCompiler.compile(sort.fetch);
-            limit = limit.cast(limit.getNode(), DBSPTypeUSize.create(limit.getType().mayBeNull),
-                    DBSPCastExpression.CastType.SqlUnsafe);
-        }
-        DBSPExpression offset = null;
-        if (sort.offset != null) {
-            ExpressionCompiler expressionCompiler = new ExpressionCompiler(sort, null, this.compiler);
-            offset = expressionCompiler.compile(sort.offset);
-            offset = offset.cast(offset.getNode(), DBSPTypeUSize.create(offset.getType().mayBeNull),
-                    DBSPCastExpression.CastType.SqlUnsafe);
-        }
+        DBSPExpression limit = sort.fetch == null ? null : this.compileRowCount(sort, sort.fetch, false);
+        DBSPExpression offset = sort.offset == null ? null : this.compileRowCount(sort, sort.offset, true);
 
         DBSPType inputRowType = this.convertType(node.getPositionRange(), input.getRowType(), false);
         DBSPVariablePath t = inputRowType.ref().var();

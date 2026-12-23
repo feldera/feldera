@@ -486,6 +486,73 @@ public class TopKTests extends SqlIoTest {
                 (1 row)""");
     }
 
+    /** Issue 8466: row counts that are not integers are truncated */
+    @Test
+    public void fractionalRowCount() {
+        // Validated on Postgres with the truncated row counts; Postgres rounds 2.5 to 3
+        this.qst("""
+                SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated LIMIT 2.00;
+                 DateCreated
+                -------------
+                 2011-07-28
+                 2011-07-29
+                (2 rows)
+
+                SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated LIMIT 2.5;
+                 DateCreated
+                -------------
+                 2011-07-28
+                 2011-07-29
+                (2 rows)
+
+                SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated LIMIT 1.9e0;
+                 DateCreated
+                -------------
+                 2011-07-28
+                (1 row)
+
+                SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated LIMIT 0.5;
+                 DateCreated
+                -------------
+                (0 rows)
+
+                SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated OFFSET 5.9;
+                 DateCreated
+                -------------
+                 2011-08-02
+                 2011-09-02
+                (2 rows)
+
+                SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated LIMIT 1.5 OFFSET 1.5;
+                 DateCreated
+                -------------
+                 2011-07-29
+                (1 row)
+
+                SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated
+                OFFSET 0.5e0 + 1 ROWS FETCH FIRST (0.5 + 1) ROWS ONLY;
+                 DateCreated
+                -------------
+                 2011-07-29
+                (1 row)""");
+        // The limit is a constant in the circuit
+        this.checkTopKLimit("SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated LIMIT 2.5", 2);
+        this.checkTopKLimit("SELECT DateCreated FROM DocumentStatusLog ORDER BY DateCreated LIMIT 1.9e0", 1);
+    }
+
+    @Test
+    public void illegalRowCount() {
+        String query = "SELECT ID FROM DocumentStatusLog ORDER BY ID ";
+        this.queryFailingInCompilation(query + "LIMIT 1e30",
+                "LIMIT/FETCH value 1000000000000000000000000000000 is out of range; the maximum is 9223372036854775807");
+        this.queryFailingInCompilation(query + "OFFSET 9223372036854775808",
+                "OFFSET value 9223372036854775808 is out of range; the maximum is 9223372036854775807");
+        this.queryFailingInCompilation(query + "OFFSET 1 - 2",
+                "OFFSET value -1 is out of range; expected a non-negative value");
+        this.queryFailingInCompilation(query + "FETCH FIRST (1 + NULL) ROWS ONLY",
+                "FETCH expression evaluated to NULL");
+    }
+
     /** NULL values sort first in ascending order and last in descending order, and their
      * position decides which row DISTINCT ON keeps; NULL keys form one group */
     @Test
