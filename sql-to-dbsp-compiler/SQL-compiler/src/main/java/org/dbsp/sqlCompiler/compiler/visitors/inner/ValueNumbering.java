@@ -240,6 +240,16 @@ public class ValueNumbering extends InnerVisitor {
     }
 
     @Override
+    public void postorder(DBSPTimeAddSub expression) {
+        // The type discriminates the operation, e.g., the units of the difference of two timestamps
+        Representation repr = new Representation("(" + expression.type + ")", false)
+                .add(this.getId(expression.left, expression, 0))
+                .add(expression.opcode.toString())
+                .add(this.getId(expression.right, expression, 1));
+        this.checkRepresentation(expression, repr, true);
+    }
+
+    @Override
     public void postorder(DBSPApplyExpression expression) {
         Representation repr = new Representation("", false)
                 .add(this.getId(expression.function, expression, 0)).add("(");

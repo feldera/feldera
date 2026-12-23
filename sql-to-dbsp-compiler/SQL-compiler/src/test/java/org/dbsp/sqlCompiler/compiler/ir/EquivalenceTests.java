@@ -24,10 +24,12 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPReturnExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPTimeAddSub;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPShortIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.path.DBSPPath;
 import org.dbsp.sqlCompiler.ir.path.DBSPSimplePathSegment;
 import org.dbsp.sqlCompiler.ir.statement.DBSPExpressionStatement;
@@ -35,6 +37,8 @@ import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeShortInterval;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeLazy;
 import org.dbsp.util.Linq;
 import org.junit.Assert;
@@ -229,6 +233,54 @@ public class EquivalenceTests {
         DBSPClosureExpression closure = b.tuple(
                 toDecimal10, toDecimal20, onTuple, onNullableTuple, callI32, callI64).closure(t);
         assertCseVariables(compiler, cse(compiler, closure), 0);
+    }
+
+    static DBSPExpression timeAddSub(DBSPType type, DBSPOpcode opcode, DBSPExpression left, DBSPExpression right) {
+        return new DBSPTimeAddSub(CalciteObject.EMPTY, type, opcode, left, right);
+    }
+
+    static DBSPExpression hours(long hours) {
+        return DBSPShortIntervalLiteral.fromMicroseconds(
+                DBSPTypeShortInterval.Units.HOURS, hours * 3_600_000_000L, false);
+    }
+
+    @Test
+    public void testCSETimeArithmetic() {
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPType timestamp = DBSPTypeTimestamp.create(false);
+
+        // |t| Tup(f(t.0 - 1h), f(t.0 - 1h)): the calls are shared
+        DBSPVariablePath t = b.refVar(b.tup(timestamp));
+        DBSPExpression[] calls = new DBSPExpression[2];
+        for (int i = 0; i < calls.length; i++)
+            calls[i] = b.call("f", timeAddSub(timestamp, DBSPOpcode.SUB, b.field(t, 0), hours(1)));
+        assertCseVariables(compiler, cse(compiler, b.tuple(calls).closure(t)), 1);
+
+        // |u| Tup(g(u.0), g(u.0) + 1h), the bounds of a TUMBLE window: g(u.0) is shared
+        DBSPVariablePath u = b.refVar(b.tup(timestamp));
+        DBSPExpression bounds = b.tuple(
+                b.call(timestamp, "g", b.field(u, 0)),
+                timeAddSub(timestamp, DBSPOpcode.ADD, b.call(timestamp, "g", b.field(u, 0)), hours(1)));
+        assertCseVariables(compiler, cse(compiler, bounds.closure(u)), 1);
+    }
+
+    @Test
+    public void testCSEDistinguishesTimeArithmetic() {
+        // Each expression differs from the others in the opcode, an operand, or the units of the result
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPType timestamp = DBSPTypeTimestamp.create(false);
+        DBSPType days = new DBSPTypeShortInterval(CalciteObject.EMPTY, DBSPTypeShortInterval.Units.DAYS, false);
+        DBSPType seconds = new DBSPTypeShortInterval(CalciteObject.EMPTY, DBSPTypeShortInterval.Units.SECONDS, false);
+        DBSPVariablePath t = b.refVar(b.tup(timestamp, timestamp));
+        DBSPExpression tuple = b.tuple(
+                timeAddSub(timestamp, DBSPOpcode.ADD, b.field(t, 0), hours(1)),
+                timeAddSub(timestamp, DBSPOpcode.SUB, b.field(t, 0), hours(1)),
+                timeAddSub(timestamp, DBSPOpcode.SUB_SATURATING, b.field(t, 0), hours(1)),
+                timeAddSub(timestamp, DBSPOpcode.SUB, b.field(t, 0), hours(2)),
+                timeAddSub(timestamp, DBSPOpcode.SUB, b.field(t, 1), hours(1)),
+                timeAddSub(days, DBSPOpcode.SUB, b.field(t, 0), b.field(t, 1)),
+                timeAddSub(seconds, DBSPOpcode.SUB, b.field(t, 0), b.field(t, 1)));
+        assertCseVariables(compiler, cse(compiler, tuple.closure(t)), 0);
     }
 
     @Test
