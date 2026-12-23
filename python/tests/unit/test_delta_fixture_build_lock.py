@@ -38,6 +38,14 @@ _BUILD_SECONDS = 1.0
 _BUILDERS = 2
 
 
+@pytest.fixture(autouse=True)
+def _delta_spark_env_prepared(monkeypatch):
+    """Skip the real download of delta-spark: the Spark runs here are stubbed."""
+    from tests import utils
+
+    monkeypatch.setattr(utils, "_PREPARED_DELTA_SPARK_ENVS", {utils.DELTA_SPARK_SPEC})
+
+
 def _write_fake_delta_tree(staging: pathlib.Path, seed: int) -> None:
     """Write a minimal Delta tree whose data file name is unique to ``seed``.
 
@@ -72,6 +80,7 @@ def _build_fixture(subpath: str, build_log: str, barrier) -> None:
         return subprocess.CompletedProcess(cmd, 0)
 
     utils._run_spark_subprocess = fake_builder_run
+    utils._PREPARED_DELTA_SPARK_ENVS.add(utils.DELTA_SPARK_SPEC)
 
     loc = utils.DeltaTestLocation.create("fixture_lock_test", stable_subpath=subpath)
     barrier.wait()
@@ -93,6 +102,7 @@ def _build_distinct_fixture(subpath: str, run_log: str, barrier) -> None:
         return subprocess.CompletedProcess(cmd, 0)
 
     utils._run_spark_subprocess = fake_builder_run
+    utils._PREPARED_DELTA_SPARK_ENVS.add(utils.DELTA_SPARK_SPEC)
 
     loc = utils.DeltaTestLocation.create("fixture_lock_test", stable_subpath=subpath)
     barrier.wait()
@@ -291,6 +301,33 @@ def test_hung_builder_is_timed_out_and_retried(monkeypatch, tmp_path, fixture_su
     calls.clear()
     assert utils.run_delta_spark("stub_script.py", [tmp_path]) == "done"
     assert len(calls) == 2, "run_delta_spark must retry a timed-out run"
+
+
+def test_slow_first_env_resolve_is_not_timed_out(monkeypatch, tmp_path):
+    """On a slow network, uv's first download of PySpark alone can exceed the
+    per-run timeout. Killing it discards the partial download, so every retry
+    starts over and fails the same way.
+
+    A fake ``uv`` on PATH stands in: its first run "downloads" for longer than
+    the timeout, after which the environment exists and runs are fast.
+    """
+    from tests import utils
+
+    env_ready = tmp_path / "env_ready"
+    fake_uv = tmp_path / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        f'[ -f "{env_ready}" ] || {{ sleep 3; touch "{env_ready}"; }}\n'
+        "echo done\n"
+    )
+    fake_uv.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(utils.time, "sleep", lambda _: None)
+    monkeypatch.setattr(utils, "_PREPARED_DELTA_SPARK_ENVS", set())
+
+    output = utils.run_delta_spark("stub_script.py", timeout_s=1)
+
+    assert output == "done\n"
 
 
 def _process_state(pid: int) -> str:
