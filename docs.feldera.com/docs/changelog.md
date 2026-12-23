@@ -10,6 +10,20 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (Kafka input connector): a fault-tolerant pipeline that
+  resumes from a checkpoint whose Kafka offsets are no longer in the topic
+  now fails to start, as
+  [documented](/connectors/sources/kafka#tolerating-missing-data-on-resume),
+  unless `resume_earliest_if_data_expires` is true. Before, the connector
+  started without an error and skipped to the end of each such partition, so
+  it lost records, including records still in the topic
+  ([#8419](https://github.com/feldera/feldera/pull/8419)). The error names
+  the partition and says if retention deleted the records or if the topic
+  may have been deleted and created again. A checkpoint from another shard,
+  or with more partitions than the topic has, now also stops the pipeline
+  from starting. A partition added to the topic after the checkpoint is read
+  from its earliest offset.
+
 ## v0.400.0
 
 - Pipeline status: `connector_stats` in `deployment_runtime_status_details`
