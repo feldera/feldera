@@ -1084,10 +1084,15 @@ public abstract class InnerRewriteVisitor
     @Override
     public VisitDecision preorder(DBSPLetExpression expression) {
         this.push(expression);
+        // The variable is a declaration: only its type is rewritten
+        DBSPVariablePath variable = expression.variable;
+        DBSPType type = this.transform(variable.getType());
+        if (type != variable.getType())
+            variable = new DBSPVariablePath(variable.getNode(), variable.variable, type);
         DBSPExpression initializer = this.transform(expression.initializer);
         DBSPExpression consumer = this.transform(expression.consumer);
         this.pop(expression);
-        DBSPExpression result = new DBSPLetExpression(expression.variable, initializer, consumer);
+        DBSPExpression result = new DBSPLetExpression(variable, initializer, consumer);
         this.map(expression, result);
         return VisitDecision.STOP;
     }
