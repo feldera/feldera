@@ -2137,6 +2137,35 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void issue8463() {
+        // Fails because of CALCITE-8073.  On Postgres, with the rows
+        // (0, 1, 10), (0, 1, 20), (0, 2, 100), (0, 2, 200), both views contain (21, 1), (201, 1)
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t (id INT, k INT, v INT);
+                CREATE VIEW v AS
+                SELECT MAX(v) + 1 AS m,
+                       (SELECT COUNT(*) FROM t AS t2
+                        WHERE t2.k = t1.k
+                          AND t2.v > (SELECT MIN(v) FROM t AS t3 WHERE t3.k = t1.k)) AS c
+                FROM t AS t1
+                GROUP BY k
+                HAVING c > 0;""",
+                "Not yet implemented: It looks like the compiler could not decorrelate this query.");
+        // The query has a CTE, so the compiler also tries to compile the CTE as a local view
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t (id INT, k INT, v INT);
+                CREATE VIEW v AS
+                WITH s AS (SELECT * FROM t)
+                SELECT MAX(v) + 1 AS m,
+                       (SELECT COUNT(*) FROM s AS t2
+                        WHERE t2.k = t1.k
+                          AND t2.v > (SELECT MIN(v) FROM s AS t3 WHERE t3.k = t1.k)) AS c
+                FROM s AS t1
+                GROUP BY k;""",
+                "Not yet implemented: It looks like the compiler could not decorrelate this query.");
+    }
+
+    @Test
     public void issue8424a() {
         var cc = this.getCC("""
                 CREATE TABLE a (k BIGINT, v BIGINT);
