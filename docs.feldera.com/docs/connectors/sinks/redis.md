@@ -26,11 +26,11 @@ You must ensure that the selected columns form a **unique key**. Using a non-uni
 * `key_separator` - Separator used to join multiple components into a single key.
   `:` by default.
 * TLS parameters. See [TLS](#tls).
-* `max_retries` - Maximum number of retries of a batch, or of the first
-  connection, after the first attempt. `10` by default. `0` permits no retry.
-  `null` retries a batch until the attempt succeeds or the pipeline stops, and
-  the first connection at most 10 times. See
-  [Connection and retries](#connection-and-retries).
+* `max_retries` - Maximum number of retries after a failed attempt to write a
+  batch or to make the first connection. `10` by default. `0` disables
+  retries. `null` retries a batch until it succeeds or the pipeline stops.
+  Even with `null`, the connector retries the first connection at most 10
+  times. See [Connection and retries](#connection-and-retries).
 * `timeout` - Time limit for each network operation, as a duration string
   such as `"10s"`. `"10s"` by default. The connector waits at most this long
   to connect to Redis, and to send 8 MiB of a batch. It waits for the reply to
@@ -180,9 +180,9 @@ transaction, which can take longer than `timeout`. When no reply arrives for
 | Any other answer | Redis is not busy, so the first connection is lost | Retries the batch on the new connection |
 | Cannot connect | Redis cannot be reached | Retries the batch |
 
-On a slow network, increase `timeout`, so that 8 MiB, or a larger single value,
-can reach Redis within this time. Otherwise the connector takes the slow
-connection for a lost one.
+On a slow network, we recommend that you increase `timeout`, so that 8 MiB, or
+a larger single value, can reach Redis within this time. Otherwise the
+connector takes the slow connection for a lost one.
 
 When a write fails because of a network error, a lost connection, or a
 temporary server state (`LOADING`, `READONLY` or `NOREPLICAS` after a failover,
@@ -222,11 +222,16 @@ statistics, with the last error. It shows as healthy again once Redis responds.
 
 When the retries are used up, or the error is one that a retry cannot fix,
 such as a wrong password or a TLS certificate that is not trusted, the
-connector reports an error and the batch is lost. At startup, such an error
-stops the pipeline. This is also true with `max_retries: null`: the connector
-then retries the first connection 10 times, so that an error such as a wrong
-host name does not keep the pipeline in the initializing state. The connector
-is not fault tolerant.
+connector reports an error:
+
+* At startup, the error stops the pipeline. With `max_retries: null`, the
+  connector retries the first connection at most 10 times, so that an error
+  such as a wrong host name does not keep the pipeline in the initializing
+  state.
+* After startup, the batch is lost, and the pipeline continues with the next
+  batch.
+
+The connector is not fault tolerant.
 
 ### Large batches
 

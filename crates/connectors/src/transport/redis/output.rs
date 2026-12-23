@@ -42,7 +42,7 @@ const LATE_REPLY_GRACE: Duration = Duration::from_millis(100);
 /// The retries of the first connection if `max_retries` sets no limit. The
 /// health of a connector is not visible while the pipeline starts, so retries
 /// without an end would hide an error such as a wrong host name.
-const MAX_CONNECT_RETRIES: u32 = 10;
+const DEFAULT_MAX_CONNECT_RETRIES: u32 = 10;
 
 /// The Redis setting that limits the size of a transaction. Redis 7.4 and
 /// later close the connection of a client whose queued transaction is larger
@@ -50,13 +50,12 @@ const MAX_CONNECT_RETRIES: u32 = 10;
 const QUERY_BUFFER_LIMIT: &str = "client-query-buffer-limit";
 
 /// The smallest value that Redis permits for [`QUERY_BUFFER_LIMIT`]. A
-/// transaction that is not larger never reaches the limit.
+/// transaction of this size or smaller always fits the limit.
 const MIN_QUERY_BUFFER_LIMIT: u64 = 1024 * 1024;
 
 /// The endpoint sends a transaction in parts of about this size, and waits for
-/// the replies to each part. So the time limit for a reply covers one part,
-/// not the transfer of the whole batch, and the write buffer of the connection
-/// stays small.
+/// the replies to each part before it sends the next one, so that the write
+/// buffer of the connection stays small.
 const PART_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The bytes that Redis adds to the size of a queued command for each
@@ -67,11 +66,7 @@ const QUEUED_BYTES_PER_ARGUMENT: u64 = 8;
 ///
 /// The endpoint writes each batch as one transaction on one long-lived
 /// connection, and opens a new connection only after an error or after the
-/// connection was idle. A pool would not help: the controller calls the
-/// endpoint from one thread, one batch at a time.
-///
-/// The endpoint runs the asynchronous redis client on [`TOKIO`], so that every
-/// wait also watches for the shutdown of the pipeline and ends when it comes.
+/// connection was idle.
 pub struct RedisOutputEndpoint {
     /// Redacts secrets in the errors that the endpoint reports.
     redactor: Arc<SecretRedactor>,
@@ -82,8 +77,9 @@ pub struct RedisOutputEndpoint {
     idle_reconnect: Duration,
     /// [`retry_delay`], or shorter in tests.
     retry_delay: fn(u32) -> Duration,
-    /// `ControllerInner::shutdown_token`, which ends the waits when the
-    /// pipeline stops.
+    /// `ControllerInner::shutdown_token`. The endpoint runs the asynchronous
+    /// redis client on [`TOKIO`], so that every wait also watches this token,
+    /// and ends when the pipeline stops.
     shutdown: CancellationToken,
     /// [`PART_BYTES`], or smaller in tests.
     part_bytes: u64,
@@ -92,7 +88,7 @@ pub struct RedisOutputEndpoint {
     /// The connection of a failed attempt that Redis can still run later. The
     /// endpoint closes it on the server before it writes again.
     abandoned: Option<ClientIdentity>,
-    batch: Option<Batch>,
+    batch: Option<RedisBatch>,
     callbacks: Option<Arc<dyn OutputEndpointCallbacks>>,
     /// Whether the last health report was unhealthy.
     unhealthy: bool,
@@ -103,9 +99,9 @@ pub struct RedisOutputEndpoint {
 /// A connection that the endpoint holds.
 struct Connection {
     connection: MultiplexedConnection,
-    /// `None` if the server does not tell it.
+    /// `None` if the server does not report it.
     identity: Option<ClientIdentity>,
-    last_reply: Instant,
+    last_reply_timestamp: Instant,
 }
 
 /// How the Redis server names a connection of a client. The address makes sure
@@ -132,10 +128,13 @@ impl ClientIdentity {
     }
 }
 
-/// The updates of one batch, which become one transaction.
+/// The updates of one output batch, which become one Redis transaction.
 #[derive(Default)]
-struct Batch {
-    /// The commands, in parts of about [`PART_BYTES`]. No part is empty.
+struct RedisBatch {
+    /// The `SET` and `DEL` commands of the transaction, in parts of about
+    /// [`PART_BYTES`]. Each part is a [`Pipeline`]: the endpoint sends its
+    /// commands in one write, and waits for all of their replies together. No
+    /// part is empty.
     parts: Vec<Pipeline>,
     /// The size of the last part.
     last_part_bytes: u64,
@@ -143,23 +142,32 @@ struct Batch {
     largest_part_bytes: u64,
     /// The size of all parts, as Redis counts it against
     /// [`QUERY_BUFFER_LIMIT`].
-    bytes: u64,
+    total_bytes: u64,
     /// The number of updates.
     count: usize,
 }
 
-impl Batch {
-    /// Returns the part for a command of `bytes` bytes.
-    fn part(&mut self, bytes: u64, part_bytes: u64) -> &mut Pipeline {
+impl RedisBatch {
+    /// Appends `SET key value`, or `DEL key` if `value` is `None`. Starts a new
+    /// part when the last part has `part_bytes` or more.
+    fn append(&mut self, key: &[u8], value: Option<&[u8]>, part_bytes: u64) {
+        let bytes = match value {
+            Some(value) => queued_bytes(&[b"SET", key, value]),
+            None => queued_bytes(&[b"DEL", key]),
+        };
         if self.parts.is_empty() || self.last_part_bytes >= part_bytes {
             self.parts.push(Pipeline::new());
             self.last_part_bytes = 0;
         }
         self.last_part_bytes += bytes;
         self.largest_part_bytes = self.largest_part_bytes.max(self.last_part_bytes);
-        self.bytes += bytes;
+        self.total_bytes += bytes;
         self.count += 1;
-        self.parts.last_mut().unwrap()
+        let part = self.parts.last_mut().unwrap();
+        match value {
+            Some(value) => part.set(key, value),
+            None => part.del(key),
+        };
     }
 }
 
@@ -168,7 +176,7 @@ enum Operation<'a> {
     /// Opens the first connection.
     Connect,
     /// Writes a batch.
-    Write(&'a Batch),
+    Write(&'a RedisBatch),
 }
 
 impl Operation<'_> {
@@ -176,7 +184,9 @@ impl Operation<'_> {
     fn describe(&self) -> String {
         match self {
             Self::Connect => "connect to Redis".to_string(),
-            Self::Write(Batch { count, .. }) => format!("write a transaction of {count} updates"),
+            Self::Write(RedisBatch { count, .. }) => {
+                format!("write a transaction of {count} updates")
+            }
         }
     }
 
@@ -186,8 +196,10 @@ impl Operation<'_> {
     fn consequence(&self, maybe_applied: bool) -> String {
         match (self, maybe_applied) {
             (Self::Connect, _) => String::new(),
-            (Self::Write(Batch { count, .. }), false) => format!("; the {count} updates are lost"),
-            (Self::Write(Batch { count, .. }), true) => format!(
+            (Self::Write(RedisBatch { count, .. }), false) => {
+                format!("; the {count} updates are lost")
+            }
+            (Self::Write(RedisBatch { count, .. }), true) => format!(
                 "; Redis may have applied the {count} updates or a part of them, and the rest are lost"
             ),
         }
@@ -222,7 +234,7 @@ impl AttemptError {
 }
 
 /// What Redis does with a `PING`.
-enum Ping {
+enum PingReply {
     /// Redis runs commands.
     Answered,
     /// No reply, or Redis says that a script keeps it busy.
@@ -232,7 +244,7 @@ enum Ping {
 }
 
 /// What a new connection shows about Redis.
-enum Probe {
+enum ProbeResult {
     /// Redis runs commands, so it does not work on an earlier command.
     Answered(Connection),
     /// Redis runs a long command or script.
@@ -344,7 +356,7 @@ impl RedisOutputEndpoint {
         Ok(Connection {
             connection,
             identity,
-            last_reply: Instant::now(),
+            last_reply_timestamp: Instant::now(),
         })
     }
 
@@ -379,7 +391,7 @@ impl RedisOutputEndpoint {
         let held = self
             .connection
             .take()
-            .filter(|held| held.last_reply.elapsed() < self.idle_reconnect);
+            .filter(|held| held.last_reply_timestamp.elapsed() < self.idle_reconnect);
         // With retries, the first retry replaces a held connection that the
         // server closed. Without them, find that before the write.
         let held = match held {
@@ -397,12 +409,12 @@ impl RedisOutputEndpoint {
     /// Returns `held` if it still works, or a connection that replaces it.
     async fn check_held(&self, mut held: Connection) -> Result<Option<Connection>, RedisError> {
         match self.ping(&mut held.connection).await {
-            Ping::Answered => Ok(Some(held)),
-            Ping::Failed(_) => Ok(None),
-            Ping::Busy => match self.probe().await {
-                Probe::Answered(connection) => Ok(Some(connection)),
-                Probe::Busy => Ok(Some(held)),
-                Probe::Failed(error) => Err(error),
+            PingReply::Answered => Ok(Some(held)),
+            PingReply::Failed(_) => Ok(None),
+            PingReply::Busy => match self.probe().await {
+                ProbeResult::Answered(connection) => Ok(Some(connection)),
+                ProbeResult::Busy => Ok(Some(held)),
+                ProbeResult::Failed(error) => Err(error),
             },
         }
     }
@@ -432,38 +444,38 @@ impl RedisOutputEndpoint {
     }
 
     /// Sends a `PING` on `connection`.
-    async fn ping(&self, connection: &mut MultiplexedConnection) -> Ping {
+    async fn ping(&self, connection: &mut MultiplexedConnection) -> PingReply {
         match self.query::<String>(connection, &redis::cmd("PING")).await {
-            Ok(_) => Ping::Answered,
-            Err(error) if error.is_timeout() || is_busy(&error) => Ping::Busy,
-            Err(error) if error.kind() == ErrorKind::BusyLoadingError => Ping::Failed(error),
+            Ok(_) => PingReply::Answered,
+            Err(error) if error.is_timeout() || is_busy(&error) => PingReply::Busy,
+            Err(error) if error.kind() == ErrorKind::BusyLoadingError => PingReply::Failed(error),
             // Redis also answers when it rejects the `PING`, for example
-            // because the user may not run it.
-            Err(error) if error.code().is_some() => Ping::Answered,
-            Err(error) => Ping::Failed(error),
+            // because the ACL of the user does not permit `PING`.
+            Err(error) if error.code().is_some() => PingReply::Answered,
+            Err(error) => PingReply::Failed(error),
         }
     }
 
     /// Sends a `PING` on a new connection. Redis runs one command at a time, so
     /// while it runs a long transaction, it does not answer.
-    async fn probe(&self) -> Probe {
+    async fn probe(&self) -> ProbeResult {
         let mut connection = match self.open().await {
             Ok(connection) => connection,
-            Err(error) if is_busy(&error) => return Probe::Busy,
+            Err(error) if is_busy(&error) => return ProbeResult::Busy,
             // A busy Redis does not answer the setup of the connection, but
             // its host still accepts the connection.
             Err(error) if error.is_timeout() => {
                 return match self.check_host().await {
-                    Ok(()) => Probe::Busy,
-                    Err(error) => Probe::Failed(error.into()),
+                    Ok(()) => ProbeResult::Busy,
+                    Err(error) => ProbeResult::Failed(error.into()),
                 };
             }
-            Err(error) => return Probe::Failed(error),
+            Err(error) => return ProbeResult::Failed(error),
         };
         match self.ping(&mut connection.connection).await {
-            Ping::Answered => Probe::Answered(connection),
-            Ping::Busy => Probe::Busy,
-            Ping::Failed(error) => Probe::Failed(error),
+            PingReply::Answered => ProbeResult::Answered(connection),
+            PingReply::Busy => ProbeResult::Busy,
+            PingReply::Failed(error) => ProbeResult::Failed(error),
         }
     }
 
@@ -492,9 +504,10 @@ impl RedisOutputEndpoint {
     ///
     /// Redis replies to `EXEC` only after it runs the whole transaction, which
     /// can take longer than `timeout`, so this wait has no time limit. Each
-    /// time there is no reply for `timeout`, a probe tells a busy Redis, for
-    /// which the wait continues, from a Redis that answers on a new connection
-    /// or cannot be reached, which means that the attempt failed.
+    /// time there is no reply for `timeout`, the endpoint uses a probe to
+    /// distinguish a busy Redis, for which the wait continues, from a Redis
+    /// that answers on a new connection or cannot be reached, which means that
+    /// the attempt failed.
     async fn wait_for_reply(
         &mut self,
         reply: impl Future<Output = Result<(), RedisError>>,
@@ -517,14 +530,14 @@ impl RedisOutputEndpoint {
                 }
             };
             let error = match probe {
-                Probe::Busy => {
+                ProbeResult::Busy => {
                     self.report_health(Some(&format!(
                         "waiting {:?} for Redis to reply to a transaction of {count} updates; Redis is busy",
                         start.elapsed()
                     )));
                     continue;
                 }
-                Probe::Answered(connection) => {
+                ProbeResult::Answered(connection) => {
                     // The retry uses the new connection.
                     self.connection = Some(connection);
                     RedisError::from(io::Error::new(
@@ -535,9 +548,9 @@ impl RedisOutputEndpoint {
                         ),
                     ))
                 }
-                Probe::Failed(error) => error,
+                ProbeResult::Failed(error) => error,
             };
-            // The reply can have arrived while the probe ran.
+            // The reply may have arrived while the probe ran.
             match tokio::time::timeout(LATE_REPLY_GRACE, &mut reply).await {
                 Ok(result) => break result,
                 Err(_) => {
@@ -557,14 +570,17 @@ impl RedisOutputEndpoint {
         })
     }
 
-    /// Sends `batch` as one transaction on `connection`.
-    async fn send(
+    /// Sends `batch` as one transaction on `connection`. The endpoint waits for
+    /// the replies to each part, so `timeout` limits the transfer of one part,
+    /// not of the whole batch.
+    async fn send_atomic(
         &mut self,
         connection: &mut MultiplexedConnection,
-        batch: &Batch,
+        batch: &RedisBatch,
     ) -> Result<(), AttemptError> {
         let count = batch.count;
-        // `batch_end` made a single part a transaction of its own.
+        // The batch has a single part, which already holds `MULTI` and `EXEC`
+        // (see `OutputEndpoint::batch_end` below): send it.
         if let [part] = batch.parts.as_slice() {
             return self
                 .wait_for_reply(part.exec_async(connection), count, true)
@@ -583,14 +599,14 @@ impl RedisOutputEndpoint {
     }
 
     /// Makes one attempt to write `batch`.
-    async fn write(&mut self, batch: &Batch) -> Result<(), AttemptError> {
+    async fn try_write(&mut self, batch: &RedisBatch) -> Result<(), AttemptError> {
         let mut held = self.take_connection().await?;
-        let result = self.send(&mut held.connection, batch).await;
+        let result = self.send_atomic(&mut held.connection, batch).await;
         match &result {
             // The write buffer of a connection keeps the size of the largest
             // part, so do not hold a connection that sent a very large value.
             Ok(()) if batch.largest_part_bytes <= 2 * self.part_bytes => {
-                held.last_reply = Instant::now();
+                held.last_reply_timestamp = Instant::now();
                 self.connection = Some(held);
             }
             Ok(()) => {}
@@ -607,7 +623,7 @@ impl RedisOutputEndpoint {
                 self.connection = Some(self.take_connection().await?);
                 Ok(())
             }
-            Operation::Write(batch) => self.write(batch).await,
+            Operation::Write(batch) => self.try_write(batch).await,
         }
     }
 
@@ -661,34 +677,38 @@ impl RedisOutputEndpoint {
     /// the server's [`QUERY_BUFFER_LIMIT`], for which each retry would fail the
     /// same way.
     ///
-    /// The endpoint reads the limit only now, because an operator can change it
-    /// while the pipeline runs, and because a failover can change the server.
+    /// The endpoint reads the limit at runtime and does not cache it, because
+    /// an operator can change it while the pipeline runs, and because a
+    /// failover can change the server.
     async fn check_size(&mut self, operation: &Operation<'_>, error: &RedisError) -> SizeCheck {
-        let Operation::Write(Batch { count, bytes, .. }) = operation else {
+        let Operation::Write(RedisBatch {
+            count, total_bytes, ..
+        }) = operation
+        else {
             return SizeCheck::Fits;
         };
-        if !error.is_connection_dropped() || *bytes <= MIN_QUERY_BUFFER_LIMIT {
+        if !error.is_connection_dropped() || *total_bytes <= MIN_QUERY_BUFFER_LIMIT {
             return SizeCheck::Fits;
         }
         match self.read_transaction_limit().await {
-            TransactionLimit::Bytes(limit) if *bytes > limit => SizeCheck::TooLarge(format!(
-                "redis: failed to write a transaction of {count} updates: the transaction needs {bytes} bytes of the Redis query buffer, more than the server's `{QUERY_BUFFER_LIMIT}` of {limit} bytes, so Redis does not run it; the {count} updates are lost, and a retry would fail the same way. Raise `{QUERY_BUFFER_LIMIT}` on the Redis server. Error: {error}"
+            TransactionLimit::Bytes(limit) if *total_bytes > limit => SizeCheck::TooLarge(format!(
+                "redis: failed to write a transaction of {count} updates: the transaction needs {total_bytes} bytes of the Redis query buffer, more than the server's `{QUERY_BUFFER_LIMIT}` of {limit} bytes, so Redis cannot accept it; the {count} updates are lost, and a retry would fail the same way. Raise `{QUERY_BUFFER_LIMIT}` on the Redis server. Error: {error}"
             )),
             TransactionLimit::Bytes(_) | TransactionLimit::None => SizeCheck::Fits,
             TransactionLimit::Unknown => SizeCheck::Unknown(format!(
-                ". The transaction needs {bytes} bytes of the Redis query buffer. Redis 7.4 and later close the connection of a transaction that is larger than the server's `{QUERY_BUFFER_LIMIT}` (1 GiB by default), and then each retry fails the same way. If this is the cause, raise `{QUERY_BUFFER_LIMIT}` on the Redis server"
+                ". The transaction needs {total_bytes} bytes of the Redis query buffer. Redis 7.4 and later close the connection of a transaction that is larger than the server's `{QUERY_BUFFER_LIMIT}` (1 GiB by default), and then each retry fails the same way. If this is the cause, raise `{QUERY_BUFFER_LIMIT}` on the Redis server"
             )),
         }
     }
 
     /// Runs `operation` until it succeeds. Retries an error that a retry can
     /// fix, at most `max_retries` times, and waits longer before each retry.
-    /// The first connection always has a limit: [`MAX_CONNECT_RETRIES`] if
+    /// The first connection always has a limit: [`DEFAULT_MAX_CONNECT_RETRIES`] if
     /// `max_retries` sets none.
     async fn with_retries(&mut self, operation: Operation<'_>) -> AnyResult<()> {
         let what = operation.describe();
         let max_retries = match operation {
-            Operation::Connect => self.max_retries.or(Some(MAX_CONNECT_RETRIES)),
+            Operation::Connect => self.max_retries.or(Some(DEFAULT_MAX_CONNECT_RETRIES)),
             Operation::Write(_) => self.max_retries,
         };
         let shutdown = self.shutdown.clone();
@@ -775,8 +795,8 @@ impl RedisOutputEndpoint {
     }
 
     /// While the endpoint is unhealthy, checks at most every
-    /// [`HEALTH_CHECK_INTERVAL`] whether Redis answers a `PING`, and reports
-    /// healthy if it does.
+    /// [`HEALTH_CHECK_INTERVAL`] whether Redis answers a `PING`. If it does,
+    /// reports healthy with [`Self::report_health`].
     async fn check_health(&mut self) {
         if !self.unhealthy
             || self
@@ -794,15 +814,18 @@ impl RedisOutputEndpoint {
             ping = self.ping(&mut held.connection) => ping,
             _ = shutdown.cancelled() => return,
         };
-        if matches!(ping, Ping::Answered) {
-            held.last_reply = Instant::now();
+        if matches!(ping, PingReply::Answered) {
+            held.last_reply_timestamp = Instant::now();
             self.connection = Some(held);
             self.report_health(None);
         }
     }
 
-    /// Reports `failure` as unhealthy, or `None` as healthy. Does not report
-    /// healthy again if it is already the last report.
+    /// Reports the health of the endpoint to the controller, which shows it in
+    /// the pipeline statistics: unhealthy with the description `failure`, or
+    /// healthy if `failure` is `None`. All health reports of the endpoint go
+    /// through this function. Skips a healthy report if the last report was
+    /// healthy too.
     fn report_health(&mut self, failure: Option<&str>) {
         if failure.is_none() && !self.unhealthy {
             return;
@@ -879,7 +902,7 @@ enum TransactionLimit {
     Bytes(u64),
     /// The server is too old to limit a transaction.
     None,
-    /// The server does not tell it, for example because the user may not run
+    /// The server does not report it, for example because the user may not run
     /// `CONFIG` or a managed service turned it off.
     Unknown,
 }
@@ -948,7 +971,7 @@ impl OutputEndpoint for RedisOutputEndpoint {
         _step: feldera_adapterlib::transport::Step,
         _batch_type: OutputBatchType,
     ) -> AnyResult<()> {
-        self.batch = Some(Batch::default());
+        self.batch = Some(RedisBatch::default());
         Ok(())
     }
 
@@ -968,18 +991,9 @@ impl OutputEndpoint for RedisOutputEndpoint {
             key.ok_or_else(|| ConnectorDiagnostic::fixed("cannot push empty key to redis"))?;
 
         let batch = self.batch.as_mut().ok_or_else(|| {
-            ConnectorDiagnostic::fixed(
-                "redis: trying to push data before pipeline is initialized: unreachable",
-            )
+            ConnectorDiagnostic::fixed("redis: push_key called before batch_start")
         })?;
-
-        if let Some(val) = val {
-            let bytes = queued_bytes(&[b"SET", key, val]);
-            batch.part(bytes, self.part_bytes).set(key, val);
-        } else {
-            let bytes = queued_bytes(&[b"DEL", key]);
-            batch.part(bytes, self.part_bytes).del(key);
-        }
+        batch.append(key, val, self.part_bytes);
 
         Ok(())
     }
@@ -990,7 +1004,7 @@ impl OutputEndpoint for RedisOutputEndpoint {
         let _guard = self.span();
 
         let mut batch = self.batch.take().ok_or_else(|| {
-            ConnectorDiagnostic::fixed("redis: batch_end called before batch_start: unreachable")
+            ConnectorDiagnostic::fixed("redis: batch_end called before batch_start")
         })?;
 
         match batch.parts.as_mut_slice() {

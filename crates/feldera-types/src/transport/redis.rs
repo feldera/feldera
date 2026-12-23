@@ -62,14 +62,19 @@ pub struct RedisOutputConfig {
     /// While the connector retries, its output accumulates in a queue. If the
     /// queue fills up, the pipeline pauses until the connector catches up.
     ///
-    /// Set to `0` to disable retries, or to `null` to retry until the attempt
+    /// Set to `0` to disable retries, or to `null` to retry a batch until it
     /// succeeds or the pipeline stops. With `null`, the connector still retries
     /// the first connection at most 10 times, so that an error such as a wrong
-    /// host name stops the pipeline at startup. When the connector runs out of
-    /// retries, it reports an error and drops the batch. Errors that a retry cannot
-    /// fix, such as a wrong password, an untrusted TLS certificate, or a
-    /// command that Redis rejects, drop the batch immediately. At startup,
-    /// they stop the pipeline immediately.
+    /// host name stops the pipeline at startup.
+    ///
+    /// The connector does not retry an error that a retry cannot fix, such as
+    /// a wrong password, an untrusted TLS certificate, or a command that Redis
+    /// rejects. After such an error, or when the connector runs out of
+    /// retries, it reports an error:
+    ///
+    /// - At startup, the error stops the pipeline.
+    /// - After startup, the connector drops the batch, and the pipeline
+    ///   continues with the next batch.
     ///
     /// The connector reports itself as unhealthy when a retry fails, and as
     /// healthy again once Redis responds. Defaults to `10`.
@@ -79,16 +84,10 @@ pub struct RedisOutputConfig {
 
     /// Time limit for each network operation, for example `10s`.
     ///
-    /// The connector waits at most this long to connect to Redis. It sends a
-    /// large batch in parts of about 8 MiB. If Redis does not reply to a part
-    /// within this time, the connector sends a `PING` on a new connection. If
-    /// Redis answers the `PING`, or cannot be reached, the original connection
-    /// is lost, and the connector retries the batch (see `max_retries`). If
-    /// Redis is busy, the connector keeps waiting, because Redis replies to a
-    /// batch only after it runs the whole transaction.
-    ///
-    /// On a slow network, increase this value, so that 8 MiB, or a larger single
-    /// value, can reach Redis within this time.
+    /// The connector waits at most this long to connect to Redis, and to send
+    /// each part of about 8 MiB of a batch. Redis replies to a batch only after
+    /// it runs the whole transaction, so the connector waits longer for that
+    /// reply while Redis is busy. On a slow network, increase this value.
     ///
     /// Stopping the pipeline ends any wait immediately. Defaults to `10s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
