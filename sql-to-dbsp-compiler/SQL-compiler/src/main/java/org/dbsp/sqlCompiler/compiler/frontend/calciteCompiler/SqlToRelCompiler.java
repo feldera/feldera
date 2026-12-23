@@ -38,6 +38,7 @@ import org.apache.calcite.plan.hep.HepPlanner;
 import org.apache.calcite.plan.hep.HepProgramBuilder;
 import org.apache.calcite.prepare.CalciteCatalogReader;
 import org.apache.calcite.prepare.Prepare;
+import org.apache.calcite.rel.CorrelateInvariantChecker;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.RelRoot;
 import org.apache.calcite.rel.RelVisitor;
@@ -2647,13 +2648,17 @@ public class SqlToRelCompiler implements IWritesLogs {
 
         RelNode optimized = this.optimize(relRoot.rel, node.visible(), this.getRelBuilder());
         relRoot = relRoot.withRel(optimized);
-        // A correlate that survives the optimizer means the decorrelator has
-        // failed; converting the CTEs to local views often unblocks it.
+        // The decorrelator can leave uses of a correlation variable that no node declares (CALCITE-8073)
+        boolean invalidVariables = !CorrelateInvariantChecker.violations(optimized).isEmpty();
+        // Invalid correlation variables, or a correlate that survives the optimizer, mean the
+        // decorrelator has failed; converting the CTEs to local views often unblocks it.
         // Thrown before this compiler's state records anything about the view.
         if (allowCteRetry
                 && CteToLocalViews.canHoist(cv)
-                && CalciteToDBSPCompiler.hasUnimplementableCorrelate(optimized))
+                && (invalidVariables || CalciteToDBSPCompiler.hasUnimplementableCorrelate(optimized)))
             throw new CteToLocalViews.Retry();
+        if (invalidVariables)
+            throw CalciteToDBSPCompiler.decorrelateError(object);
         CreateViewStatement view = new CreateViewStatement(node,
                 viewName, columns, cv, relRoot, emitFinal, props);
         // From Calcite's point of view we treat this view just as another table.

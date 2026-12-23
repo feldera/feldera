@@ -384,7 +384,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
         return new DBSPAggregateList(obj, rowVar, simple);
     }
 
-    UnimplementedException decorrelateError(CalciteObject node) {
+    public static UnimplementedException decorrelateError(CalciteObject node) {
         return new UnimplementedException(
                 "It looks like the compiler could not decorrelate this query.", 2555, node);
     }
@@ -441,7 +441,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 throw new UnimplementedException(
                         "LEFT JOIN UNNEST with a join condition other than TRUE, " +
                         "or LEFT JOIN with a subquery over UNNEST", node);
-            throw this.decorrelateError(node);
+            throw decorrelateError(node);
         }
         this.visit(correlate.getLeft(), 0, correlate);
         DBSPSimpleOperator left = this.getInputAs(correlate.getLeft(), true);

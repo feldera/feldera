@@ -2,6 +2,7 @@ package org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer;
 
 import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.plan.RelRule;
+import org.apache.calcite.rel.CorrelateInvariantChecker;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Correlate;
 import org.apache.calcite.rel.rules.TransformationRule;
@@ -30,6 +31,8 @@ public class InnerDecorrelator
         RelNode rel = RelDecorrelator.decorrelateQuery(stripped, call.builder());
         if (rel != null
                 && !CalciteOptimizer.containsCorrelate(rel)
+                // This is necessary due to https://issues.apache.org/jira/browse/CALCITE-8073
+                && CorrelateInvariantChecker.violations(rel).isEmpty()
                 // This is necessary due to https://issues.apache.org/jira/browse/CALCITE-7024
                 && cor.getRowType().equals(rel.getRowType())) {
             call.transformTo(rel);
