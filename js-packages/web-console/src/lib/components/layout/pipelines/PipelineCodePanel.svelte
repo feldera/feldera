@@ -13,6 +13,7 @@
   import { nonNull } from 'common-lib/function'
   import PipelineActions from '#lib/components/pipelines/list/Actions.svelte'
   import {
+    compilerOutputKey,
     extractProgramErrors,
     programErrorReport,
     programErrorsPerFile,
@@ -144,15 +145,30 @@
   // The active program, to compare the edited code with. A stopped pipeline ran it last.
   let comparedProgram = $derived(isEditingStaged ? pipeline.current : undefined)
 
-  const programErrors = $derived(
-    programErrorsPerFile(
-      extractProgramErrors(programErrorReport({ ...pipeline.current, ...program }))({
-        ...pipeline.current,
-        // Before the first edit is staged, the errors are those of the active program
-        compilerOutput: (pipeline.current.stagedProgram ?? pipeline.current).compilerOutput
-      })
+  // Extract the errors only when the compiler output of the active or the staged program changes
+  const programErrorsKey = $derived.by(() => {
+    const staged = pipeline.current.stagedProgramStatus
+    return [
+      compilerOutputKey(pipeline.current),
+      staged?.version,
+      staged?.statusSince,
+      // A list response has the staged status, and a later full response adds its output
+      pipeline.current.stagedProgram !== undefined,
+      isEditingStaged
+    ].join(':')
+  })
+  const programErrors = $derived.by(() => {
+    void programErrorsKey
+    return untrack(() =>
+      programErrorsPerFile(
+        extractProgramErrors(programErrorReport({ ...pipeline.current, ...program }))({
+          ...pipeline.current,
+          // Before the first edit is staged, the errors are those of the active program
+          compilerOutput: (pipeline.current.stagedProgram ?? pipeline.current).compilerOutput
+        })
+      )
     )
-  )
+  })
 
   // With Rust UDFs turned off, an empty UDF file is read-only and says why, while existing
   // UDF code stays editable so that its author can remove it.

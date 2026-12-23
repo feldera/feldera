@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ExtendedPipeline, RustCompilerMessage } from '#lib/services/pipelineManager.ts'
-import { extractProgramErrors } from './systemErrors'
+import { compilerOutputKey, extractProgramErrors } from './systemErrors'
 
 const getReport = (pipelineName: string, message: string) => ({ pipelineName, message })
 
@@ -343,5 +343,21 @@ sccache: warning: reached the local cache size limit
     const errors = errorsOf({ messages: [], stderr: sccacheStderr })
     expect(errors).toHaveLength(1)
     expect(errors[0].message).toMatch(/^sccache: error:/)
+  })
+})
+
+describe('compilerOutputKey', () => {
+  const pipeline = { name: 'p', programVersion: 3, programStatusSince: '2026-12-21T10:00:00Z' }
+
+  it('stays the same when the status poll returns the same program', () => {
+    expect(compilerOutputKey({ ...pipeline })).toBe(compilerOutputKey(pipeline))
+  })
+
+  it.each([
+    ['name', { name: 'q' }],
+    ['program version', { programVersion: 4 }],
+    ['program status time', { programStatusSince: '2026-12-21T10:00:05Z' }]
+  ])('changes with the %s', (_name, change) => {
+    expect(compilerOutputKey({ ...pipeline, ...change })).not.toBe(compilerOutputKey(pipeline))
   })
 })
