@@ -328,6 +328,11 @@ withItem
 
 `MINUS` is equivalent to `EXCEPT`.
 
+A `LIMIT`, `OFFSET`, or `FETCH` value with a fractional part is
+truncated to an integer, as in a [cast](casts.md) to an integer type.
+For example, `LIMIT 2.5` is equivalent to `LIMIT 2`, `OFFSET 3.9` is
+equivalent to `OFFSET 3`, and `LIMIT 0.5` returns no rows.
+
 <a id="values"></a>
 ```
 values

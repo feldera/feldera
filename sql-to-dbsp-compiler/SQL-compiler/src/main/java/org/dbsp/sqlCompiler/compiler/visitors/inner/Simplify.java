@@ -414,6 +414,11 @@ public class Simplify extends ExpressionTranslator {
                     } else {
                         result = new DBSPDecimalLiteral(source.getNode(), type, value);
                     }
+                } else if (type.is(DBSPTypeInteger.class)) {
+                    // Like the runtime, toBigInteger truncates toward zero
+                    DBSPLiteral folded = this.castInteger(expression, value.toBigInteger());
+                    if (folded != null)
+                        result = folded;
                 }
             }
         }

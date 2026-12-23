@@ -23,6 +23,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeUSize;
 import org.junit.Assert;
 import org.junit.Test;
 
+import javax.annotation.Nullable;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
@@ -116,6 +117,36 @@ public class SimplifyTests extends BaseSQLTests {
         DBSPExpression result = simplifyCast(compiler, integer(integerType(DBSPTypeCode.INT8), 7), nullableInt);
         Assert.assertTrue(result.getType().sameType(nullableInt));
         Assert.assertEquals(BigInteger.valueOf(7), result.to(DBSPIntLiteral.class).getValue());
+    }
+
+    /** Check that the cast of a DECIMAL literal to an integer type gives {@code expected};
+     * if {@code expected} is null, the cast remains and the runtime reports the overflow. */
+    void checkDecimalToInteger(DBSPCompiler compiler, String value, DBSPTypeCode code, @Nullable Long expected) {
+        DBSPTypeDecimal decimal = new DBSPTypeDecimal(CalciteObject.EMPTY, 5, 2, false);
+        DBSPExpression source = new DBSPDecimalLiteral(decimal, new BigDecimal(value));
+        DBSPExpression result = simplifyCast(compiler, source, integerType(code));
+        String message = "CAST(" + value + " AS " + code + ")";
+        if (expected == null) {
+            Assert.assertTrue(message, result.is(DBSPCastExpression.class));
+        } else {
+            Assert.assertTrue(message, result.is(DBSPIntLiteral.class));
+            Assert.assertTrue(message, result.getType().sameType(integerType(code)));
+            Assert.assertEquals(message, BigInteger.valueOf(expected), result.to(DBSPIntLiteral.class).getValue());
+        }
+    }
+
+    /** The cast truncates toward zero, also when the truncated value is at the end of the range */
+    @Test
+    public void testDecimalToInteger() {
+        DBSPCompiler compiler = this.testCompiler();
+        this.checkDecimalToInteger(compiler, "2.70", DBSPTypeCode.INT32, 2L);
+        this.checkDecimalToInteger(compiler, "-2.70", DBSPTypeCode.INT32, -2L);
+        this.checkDecimalToInteger(compiler, "127.90", DBSPTypeCode.INT8, 127L);
+        this.checkDecimalToInteger(compiler, "-128.90", DBSPTypeCode.INT8, -128L);
+        this.checkDecimalToInteger(compiler, "-0.50", DBSPTypeCode.UINT32, 0L);
+        this.checkDecimalToInteger(compiler, "128.00", DBSPTypeCode.INT8, null);
+        this.checkDecimalToInteger(compiler, "300.50", DBSPTypeCode.INT8, null);
+        this.checkDecimalToInteger(compiler, "-1.00", DBSPTypeCode.UINT32, null);
     }
 
     @Test
