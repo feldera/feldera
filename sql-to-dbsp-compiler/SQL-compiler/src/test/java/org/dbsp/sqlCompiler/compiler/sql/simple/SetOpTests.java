@@ -1,10 +1,15 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
 import org.dbsp.sqlCompiler.compiler.sql.quidem.ScottBaseTests;
+import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuit;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
 import org.junit.Ignore;
@@ -638,6 +643,70 @@ public class SetOpTests extends ScottBaseTests {
                  2 | 20
                  3 | 30
                 (2 rows)""");
+    }
+
+    /** The row 0 is only in the table that EXCEPT subtracts, so the filter does not divide by 0.
+     * Validated on Postgres */
+    @Test
+    public void testExceptFilter() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t0(i INT);
+                CREATE TABLE t1(i INT);
+                CREATE VIEW v AS SELECT i FROM (SELECT i FROM t0 EXCEPT SELECT i FROM t1) WHERE 10 / i < 10;""");
+        ccs.stepWeightOne("""
+                INSERT INTO t0 VALUES (-1), (1), (2), (3);
+                INSERT INTO t1 VALUES (0), (3);""", """
+                 i
+                ---
+                 -1
+                 2""");
+    }
+
+    /** Check that the circuit has one DISTINCT, and that the filters are before it */
+    private void checkFiltersBeforeDistinct(String sql) {
+        CompilerCircuit cc = this.getCC(sql);
+        int[] distinct = { 0 };
+        cc.visit(new CircuitVisitor(cc.compiler) {
+            @Override
+            public void postorder(DBSPStreamDistinctOperator operator) {
+                distinct[0]++;
+            }
+
+            @Override
+            public void postorder(DBSPDistinctOperator operator) {
+                distinct[0]++;
+            }
+
+            @Override
+            public void postorder(DBSPFilterOperator operator) {
+                DBSPOperator input = operator.input().node();
+                Assert.assertFalse(input.is(DBSPStreamDistinctOperator.class) || input.is(DBSPDistinctOperator.class));
+            }
+        });
+        Assert.assertEquals(1, distinct[0]);
+    }
+
+    /** DISTINCT stores only the rows that pass the filters of all the views that read it */
+    @Test
+    public void testDistinctFilters() {
+        this.checkFiltersBeforeDistinct("""
+                CREATE TABLE t(a INT, b INT);
+                CREATE LOCAL VIEW v0 AS SELECT DISTINCT a, b FROM t;
+                CREATE LOCAL VIEW v1 AS SELECT * FROM v0 WHERE a > 5;
+                CREATE VIEW v2 AS SELECT * FROM v1 WHERE b < 7;""");
+        // The input of the last DISTINCT is an operator that the optimizer creates
+        this.checkFiltersBeforeDistinct("""
+                CREATE TABLE t(a INT, b INT);
+                CREATE TABLE s(a INT, b INT);
+                CREATE LOCAL VIEW v0 AS SELECT DISTINCT a, b FROM t;
+                CREATE LOCAL VIEW v1 AS SELECT DISTINCT a, b FROM s;
+                CREATE LOCAL VIEW v2 AS SELECT * FROM v0 UNION SELECT * FROM v1;
+                CREATE VIEW v3 AS SELECT * FROM v2 WHERE a < 10;""");
+        // The filter on NOW() is a window
+        this.checkFiltersBeforeDistinct("""
+                CREATE TABLE t(ts TIMESTAMP, a INT);
+                CREATE LOCAL VIEW v0 AS SELECT DISTINCT a FROM t WHERE ts >= NOW() - INTERVAL 1 DAY;
+                CREATE VIEW v1 AS SELECT * FROM v0 WHERE a < 10;""");
     }
 
     /**

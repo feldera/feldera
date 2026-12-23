@@ -41,6 +41,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamAntiJoinOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewBaseOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.IDBSPOuterNode;
@@ -261,6 +262,13 @@ public class PositiveAnalysis extends CircuitVisitor {
     @Override
     public void postorder(DBSPFilterOperator operator) {
         this.positiveIfAllInputsPositive(operator);
+    }
+
+    @Override
+    public void postorder(DBSPWindowOperator operator) {
+        // The rows of input 0 whose key is in the window; input 1 has the bounds
+        if (this.isDefinitelyPositive(operator.inputs.get(0)))
+            this.setPositive(operator);
     }
 
     @Override
