@@ -4,17 +4,22 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPApply2Operator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPApplyNOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPApplyOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPNegateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPNoopOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPPartitionedRollingAggregateWithWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamAggregateOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulateConcatOperator;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
@@ -338,6 +343,54 @@ public class LowerCircuitVisitor extends CircuitCloneVisitor {
                 block.closure(func.parameters), func.getResultType(),
                 Linq.map(node.inputs, this::mapped), false);
         this.map(node, instrumented);
+    }
+
+    /** Create the operators that implement an atomic sum; the caller adds the last one, which
+     * is the result, to the circuit.  Successors never see changes of a row that cancel, not even
+     * when the output takes several steps.
+     * <pre>{@code
+     * input 0 ... input n
+     *       |     |
+     *       v     v
+     *      [  Sum  ]
+     *          |
+     *          v
+     *  [ AccumulateConcat ] --> output
+     * }</pre>
+     * @param node    Operator that the atomic sum replaces.
+     * @param inputs  Streams to add. */
+    private DBSPSimpleOperator atomicSum(DBSPSimpleOperator node, List<OutputPort> inputs) {
+        OutputPort sum = inputs.get(0);
+        if (inputs.size() > 1) {
+            DBSPSimpleOperator all = new DBSPSumOperator(node.getRelNode(), inputs).copyAnnotations(node);
+            this.addOperator(all);
+            sum = all.outputPort();
+        }
+        return new DBSPAccumulateConcatOperator(node.getRelNode(), sum).copyAnnotations(node);
+    }
+
+    @Override
+    public void postorder(DBSPAtomicSumOperator node) {
+        if (this.compiler.options.ioOptions.gen2) {
+            // LowerToPrimitives lowers it
+            super.postorder(node);
+            return;
+        }
+        this.map(node, this.atomicSum(node, Linq.map(node.inputs, this::mapped)));
+    }
+
+    /** The subtraction is the atomic sum of the left input and of the right input negated. */
+    @Override
+    public void postorder(DBSPSubtractOperator node) {
+        if (this.compiler.options.ioOptions.gen2) {
+            // LowerToPrimitives lowers it
+            super.postorder(node);
+            return;
+        }
+        DBSPSimpleOperator negated = new DBSPNegateOperator(node.getRelNode(), this.mapped(node.right()))
+                .copyAnnotations(node);
+        this.addOperator(negated);
+        this.map(node, this.atomicSum(node, Linq.list(this.mapped(node.left()), negated.outputPort())));
     }
 
     @Override

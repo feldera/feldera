@@ -65,6 +65,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPViewDeclarationOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWaterlineOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWeightValidatorOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPWindowOperator;
+import org.dbsp.sqlCompiler.circuit.operator.primitives.DBSPAccumulateConcatOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
@@ -483,6 +484,11 @@ public class MultisetAnalysis extends CircuitVisitor {
 
     @Override
     public void postorder(DBSPPositiveOperator operator) {
+        this.sameAsInput(operator, 0);
+    }
+
+    @Override
+    public void postorder(DBSPAccumulateConcatOperator operator) {
         this.sameAsInput(operator, 0);
     }
 

@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.unusedFields;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.annotation.IsProjection;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDelayOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeltaOperator;
@@ -58,7 +59,7 @@ import java.util.Objects;
  *
  * <ul>
  * <li>A Map, MapIndex or Join stops computing the unused fields of its output.</li>
- * <li>Filter, Integrate, Differentiate, Negate, Noop, Sum, Subtract and Delay emit their input
+ * <li>Filter, Integrate, Differentiate, Negate, Noop, Sum, AtomicSum, Subtract and Delay emit their input
  *     rows; AntiJoin and Window emit the rows of their left input.  The source of these rows
  *     drops the unused fields.  If the source still emits one of these fields, a projection
  *     between the source and the operator drops the field.</li>
@@ -251,7 +252,7 @@ public class RemoveUnusedOutputFields extends CircuitCloneVisitor {
         return true;
     }
 
-    /** Replace an Integrate, Differentiate, Negate, Noop, Sum, Subtract or Delay: each input
+    /** Replace an Integrate, Differentiate, Negate, Noop, Sum, AtomicSum, Subtract or Delay: each input
      * gets exactly the fields that the readers of the operator use */
     private boolean narrowIdentity(DBSPSimpleOperator operator) {
         if (!this.hasKind(operator, Kind.IDENTITY))
@@ -541,6 +542,12 @@ public class RemoveUnusedOutputFields extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPSumOperator operator) {
+        if (!this.narrowIdentity(operator))
+            super.postorder(operator);
+    }
+
+    @Override
+    public void postorder(DBSPAtomicSumOperator operator) {
         if (!this.narrowIdentity(operator))
             super.postorder(operator);
     }

@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.unusedFields;
 import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAntiJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeindexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDelayOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDeltaOperator;
@@ -159,6 +160,7 @@ public class FindUsedOutputFields extends CircuitVisitor {
                 || operator.is(DBSPNegateOperator.class)
                 || operator.is(DBSPNoopOperator.class)
                 || operator.is(DBSPSumOperator.class)
+                || operator.is(DBSPAtomicSumOperator.class)
                 || operator.is(DBSPSubtractOperator.class))
             return Kind.IDENTITY;
         if (operator.is(DBSPDelayOperator.class) && function == null)

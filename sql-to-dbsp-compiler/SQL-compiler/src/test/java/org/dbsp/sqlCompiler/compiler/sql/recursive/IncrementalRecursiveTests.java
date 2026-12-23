@@ -703,4 +703,36 @@ public class IncrementalRecursiveTests extends BaseSQLTests {
         ccs.stepMultiView("INSERT INTO t VALUES(1, 2), (2, 3)",
                 Map.of("a", closure, "b", closure, "x", closure));
     }
+
+    /** EXCEPT inside a recursive view.  Validated on Postgres */
+    @Test
+    public void recursiveExcept() {
+        var ccs = this.getCCS("""
+                CREATE TABLE e(s INT, d INT);
+                CREATE TABLE blocked(n INT);
+                DECLARE RECURSIVE VIEW r(n INT);
+                CREATE VIEW r AS (SELECT s AS n FROM e WHERE s = 1) UNION
+                   (SELECT e.d FROM e JOIN r ON e.s = r.n EXCEPT SELECT n FROM blocked);
+                CREATE VIEW q AS SELECT 10 / (n - 3) AS q FROM r;""");
+        ccs.stepMultiView("""
+                INSERT INTO e VALUES (1, 2), (2, 3), (3, 4);
+                INSERT INTO blocked VALUES (3);""", Map.of("r", """
+                 n | weight
+                ------------
+                 1 | 1
+                 2 | 1""", "q", """
+                 q   | weight
+                --------------
+                 -5  | 1
+                 -10 | 1"""));
+        ccs.stepMultiView("""
+                REMOVE FROM blocked VALUES (3);
+                INSERT INTO blocked VALUES (2);""", Map.of("r", """
+                 n | weight
+                ------------
+                 2 | -1""", "q", """
+                 q   | weight
+                --------------
+                 -10 | -1"""));
+    }
 }
