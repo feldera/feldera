@@ -1,0 +1,491 @@
+[
+ [
+  {
+   "name": "kafka_orders_json",
+   "transport": "kafka_input",
+   "format": "json",
+   "external": true,
+   "endpoint": "kafka://kafka-1.example.com:9092,kafka-2.example.com:9092/orders",
+   "origin": "kafka://kafka-1.example.com,kafka-2.example.com",
+   "span": [
+    18,
+    3,
+    15,
+    3
+   ]
+  },
+  {
+   "name": "kafka_orders_avro",
+   "transport": "kafka_input",
+   "format": "avro",
+   "external": true,
+   "endpoint": "kafka://${secret:kubernetes:kafka-creds/bootstrap}/orders-avro",
+   "origin": "kafka://${secret:kubernetes:kafka-creds/bootstrap}",
+   "span": [
+    34,
+    3,
+    16,
+    3
+   ]
+  }
+ ],
+ [
+  {
+   "name": "s3_events_csv",
+   "transport": "s3_input",
+   "format": "csv",
+   "external": true,
+   "endpoint": "s3://example-events-bucket/events/2026/",
+   "origin": "s3://example-events-bucket",
+   "span": [
+    57,
+    26,
+    13,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "delta_customers_s3",
+   "transport": "delta_table_input",
+   "external": true,
+   "endpoint": "s3://example-lakehouse/customers",
+   "origin": "s3://example-lakehouse",
+   "span": [
+    77,
+    3,
+    12,
+    3
+   ]
+  },
+  {
+   "name": "delta_customers_azure",
+   "transport": "delta_table_input",
+   "external": true,
+   "endpoint": "abfss://lakehouse@exampleaccount.dfs.core.windows.net/customers",
+   "origin": "abfss://lakehouse@exampleaccount.dfs.core.windows.net",
+   "span": [
+    90,
+    3,
+    11,
+    3
+   ]
+  }
+ ],
+ [
+  {
+   "name": "iceberg_products_rest",
+   "transport": "iceberg_input",
+   "external": true,
+   "endpoint": "https://iceberg-catalog.example.com:8181/api/catalog/shop.products",
+   "origin": "https://iceberg-catalog.example.com:8181/api/catalog",
+   "span": [
+    109,
+    3,
+    15,
+    3
+   ]
+  },
+  {
+   "name": "iceberg_products_glue",
+   "transport": "iceberg_input",
+   "external": true,
+   "endpoint": "glue://us-east-1/shop.products",
+   "origin": "glue://us-east-1",
+   "span": [
+    125,
+    3,
+    14,
+    3
+   ]
+  },
+  {
+   "name": "iceberg_products_metadata",
+   "transport": "iceberg_input",
+   "external": true,
+   "endpoint": "s3://example-warehouse/shop/products/metadata/00001-abc.metadata.json",
+   "origin": "s3://example-warehouse",
+   "span": [
+    140,
+    3,
+    9,
+    3
+   ]
+  }
+ ],
+ [
+  {
+   "name": "pg_accounts_query",
+   "transport": "postgres_input",
+   "external": true,
+   "endpoint": "postgres://pg.example.com:5432/bank",
+   "origin": "postgres://pg.example.com",
+   "span": [
+    157,
+    3,
+    9,
+    3
+   ]
+  },
+  {
+   "name": "pg_accounts_libpq",
+   "transport": "postgres_input",
+   "external": true,
+   "endpoint": "postgres://pg-replica.example.com:5433/bank",
+   "origin": "postgres://pg-replica.example.com:5433",
+   "span": [
+    167,
+    3,
+    9,
+    3
+   ]
+  }
+ ],
+ [
+  {
+   "name": "pg_cdc_transfers",
+   "transport": "postgres_cdc_input",
+   "external": true,
+   "endpoint": "postgresql://pg-primary.example.com:5432/bank/public.transfers",
+   "origin": "postgres://pg-primary.example.com",
+   "span": [
+    184,
+    26,
+    10,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "nats_sensors",
+   "transport": "nats_input",
+   "format": "json",
+   "external": true,
+   "endpoint": "nats://nats.example.com:4222/sensors",
+   "origin": "nats://nats.example.com",
+   "span": [
+    200,
+    26,
+    14,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "pubsub_clicks",
+   "transport": "pub_sub_input",
+   "format": "json",
+   "external": true,
+   "endpoint": "pubsub://example-project-123/clicks-sub",
+   "origin": "pubsub://example-project-123",
+   "span": [
+    220,
+    26,
+    11,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "s2_logs",
+   "transport": "s2_input",
+   "format": "raw",
+   "external": true,
+   "endpoint": "s2://example-basin/app-logs",
+   "origin": "s2://example-basin",
+   "span": [
+    235,
+    26,
+    11,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "file_seed_abs",
+   "transport": "file_input",
+   "format": "csv",
+   "external": true,
+   "endpoint": "file:///var/data/seed.csv",
+   "origin": "file://",
+   "span": [
+    252,
+    3,
+    4,
+    3
+   ]
+  },
+  {
+   "name": "file_seed_rel",
+   "transport": "file_input",
+   "format": "parquet",
+   "external": true,
+   "endpoint": "data/seed.parquet",
+   "origin": "file://",
+   "span": [
+    257,
+    3,
+    4,
+    3
+   ]
+  }
+ ],
+ [
+  {
+   "name": "url_prices",
+   "transport": "url_input",
+   "format": "json",
+   "external": true,
+   "endpoint": "https://prices.example.com:8443/v1/prices.json",
+   "origin": "https://prices.example.com:8443",
+   "span": [
+    267,
+    26,
+    7,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "datagen_users",
+   "transport": "datagen",
+   "external": false,
+   "origin": "internal:datagen",
+   "span": [
+    279,
+    26,
+    9,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "nexmark_bids",
+   "transport": "nexmark",
+   "external": false,
+   "origin": "internal:nexmark",
+   "span": [
+    298,
+    26,
+    3,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "empty_placeholder",
+   "transport": "empty_input",
+   "external": false,
+   "origin": "internal:empty_input",
+   "span": [
+    305,
+    26,
+    3,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "kafka_order_totals",
+   "transport": "kafka_output",
+   "format": "json",
+   "external": true,
+   "endpoint": "kafka://kafka-1.example.com:9093/order-totals",
+   "origin": "kafka://kafka-1.example.com:9093",
+   "span": [
+    314,
+    3,
+    12,
+    3
+   ]
+  },
+  {
+   "name": "kafka_order_totals_avro",
+   "transport": "kafka_output",
+   "format": "avro",
+   "external": true,
+   "endpoint": "kafka://kafka-avro.example.com:9092/order-totals-avro",
+   "origin": "kafka://kafka-avro.example.com",
+   "span": [
+    327,
+    3,
+    10,
+    3
+   ]
+  }
+ ],
+ [
+  {
+   "name": "delta_customer_countries",
+   "transport": "delta_table_output",
+   "external": true,
+   "endpoint": "gs://example-gcs-lake/customer_countries",
+   "origin": "gs://example-gcs-lake",
+   "span": [
+    342,
+    24,
+    10,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "iceberg_product_prices",
+   "transport": "iceberg_output",
+   "external": true,
+   "endpoint": "https://iceberg-catalog.example.com:8181/api/catalog/analytics.product_prices",
+   "origin": "https://iceberg-catalog.example.com:8181/api/catalog",
+   "span": [
+    356,
+    24,
+    13,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "pg_account_balances",
+   "transport": "postgres_output",
+   "external": true,
+   "endpoint": "postgres://pg-warehouse.example.com:5432/analytics/account_balances",
+   "origin": "postgres://pg-warehouse.example.com",
+   "span": [
+    373,
+    24,
+    10,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "redis_transfer_totals",
+   "transport": "redis_output",
+   "format": "json",
+   "external": true,
+   "endpoint": "redis://redis.example.com:6379/0",
+   "origin": "redis://redis.example.com",
+   "span": [
+    389,
+    24,
+    8,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "dynamodb_sensor_averages",
+   "transport": "dynamodb_output",
+   "external": true,
+   "endpoint": "https://dynamodb.eu-west-1.amazonaws.com/sensor_averages",
+   "origin": "https://dynamodb.eu-west-1.amazonaws.com",
+   "span": [
+    404,
+    3,
+    12,
+    3
+   ]
+  },
+  {
+   "name": "dynamodb_sensor_averages_local",
+   "transport": "dynamodb_output",
+   "external": true,
+   "endpoint": "http://localstack.example.com:4566/sensor_averages",
+   "origin": "http://localstack.example.com:4566",
+   "span": [
+    417,
+    3,
+    11,
+    3
+   ]
+  }
+ ],
+ [
+  {
+   "name": "nats_click_counts",
+   "transport": "nats_output",
+   "format": "json",
+   "external": true,
+   "endpoint": "nats://nats.example.com:4222/clicks.counts",
+   "origin": "nats://nats.example.com",
+   "span": [
+    435,
+    24,
+    13,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "s2_log_lines",
+   "transport": "s2_output",
+   "format": "json",
+   "external": true,
+   "endpoint": "s2://example-basin/filtered-logs",
+   "origin": "s2://example-basin",
+   "span": [
+    452,
+    24,
+    7,
+    1
+   ]
+  }
+ ],
+ [
+  {
+   "name": "file_seed_export_csv",
+   "transport": "file_output",
+   "format": "csv",
+   "external": true,
+   "endpoint": "file:///var/data/out/seed_export.csv",
+   "origin": "file://",
+   "span": [
+    464,
+    3,
+    4,
+    3
+   ]
+  },
+  {
+   "name": "file_seed_export_parquet",
+   "transport": "file_output",
+   "format": "parquet",
+   "external": true,
+   "endpoint": "out/seed_export.parquet",
+   "origin": "file://",
+   "span": [
+    469,
+    3,
+    4,
+    3
+   ]
+  }
+ ],
+ [
+  {
+   "name": "null_sink",
+   "transport": "null_output",
+   "external": false,
+   "origin": "internal:null_output",
+   "span": [
+    478,
+    24,
+    3,
+    1
+   ]
+  }
+ ]
+]

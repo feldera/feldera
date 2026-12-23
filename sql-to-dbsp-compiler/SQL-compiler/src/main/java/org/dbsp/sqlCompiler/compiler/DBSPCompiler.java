@@ -58,6 +58,7 @@ import org.dbsp.sqlCompiler.compiler.errors.UnsupportedException;
 import org.dbsp.sqlCompiler.compiler.frontend.TypeCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.BalanceSetOperations;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.CteToLocalViews;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.DataLineage;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ForeignKey;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ParsedStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
@@ -74,8 +75,10 @@ import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlFragmentIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateAggregateStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateFunctionStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateIndexStatement;
+import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateRelationStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateTableStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateViewStatement;
+import org.dbsp.sqlCompiler.compiler.frontend.statements.DropTableStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.RelStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.IHasSchema;
 import org.dbsp.sqlCompiler.compiler.frontend.parser.SqlLateness;
@@ -105,6 +108,7 @@ import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -180,6 +184,10 @@ public class DBSPCompiler implements IWritesLogs, ICompilerComponent, IErrorRepo
 
     final Map<ProgramIdentifier, CreateViewStatement> views = new HashMap<>();
     final Map<ProgramIdentifier, CreateIndexStatement> indexes = new HashMap<>();
+    /** The tables and views that the user declared, in declaration order. The data lineage reads them. */
+    final LinkedHashMap<ProgramIdentifier, CreateRelationStatement> declaredRelations = new LinkedHashMap<>();
+    /** The tables and views that the system declares, such as ERROR_VIEW. The data lineage reads them. */
+    final LinkedHashMap<ProgramIdentifier, CreateRelationStatement> systemRelations = new LinkedHashMap<>();
 
     public DBSPCompiler(CompilerOptions options) {
         this.options = options;
@@ -207,7 +215,16 @@ public class DBSPCompiler implements IWritesLogs, ICompilerComponent, IErrorRepo
         result.append(",").newline();
         result.appendJsonLabelAndColon("sources");
         this.writeSourcesAsJson(result);
+        result.append(",").newline();
+        result.appendJsonLabelAndColon("lineage");
+        DataLineage lineage = this.getDataLineage();
+        timedRun("Lineage", () -> lineage.writeJson(result));
         result.newline().decrease().append("}");
+    }
+
+    /** The data lineage of the tables and views of the program. */
+    public DataLineage getDataLineage() {
+        return new DataLineage(Linq.list(this.declaredRelations.values()), Linq.list(this.systemRelations.values()));
     }
 
     /** Write the plans to the specified appendable.  Return a Map that renumbers RelNodes */
@@ -822,9 +839,19 @@ public class DBSPCompiler implements IWritesLogs, ICompilerComponent, IErrorRepo
                     if (fe.is(CreateViewStatement.class)) {
                         CreateViewStatement cv = fe.to(CreateViewStatement.class);
                         Utilities.putNew(this.views, cv.getName(), cv);
+                        if (node.visible())
+                            this.declaredRelations.put(cv.getName(), cv);
+                        else
+                            this.systemRelations.put(cv.getName(), cv);
                     } else if (fe.is(CreateTableStatement.class)) {
                         CreateTableStatement ct = fe.to(CreateTableStatement.class);
                         foreignKeys.addAll(ct.foreignKeys);
+                        if (node.visible())
+                            this.declaredRelations.put(ct.getName(), ct);
+                        else
+                            this.systemRelations.put(ct.getName(), ct);
+                    } else if (fe.is(DropTableStatement.class)) {
+                        this.declaredRelations.remove(fe.to(DropTableStatement.class).tableName);
                     } else if (fe.is(CreateIndexStatement.class)) {
                         CreateIndexStatement ct = fe.to(CreateIndexStatement.class);
                         boolean success = this.validateCreateIndex(ct);

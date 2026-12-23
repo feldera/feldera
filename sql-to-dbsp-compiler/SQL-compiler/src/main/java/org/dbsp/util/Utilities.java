@@ -29,6 +29,7 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonLocation;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.core.util.DefaultIndenter;
 import com.fasterxml.jackson.core.util.DefaultPrettyPrinter;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -321,6 +322,31 @@ public class Utilities {
                     }
                     return new SourcePosition(parser.currentTokenLocation());
                 }
+            }
+        } catch (IOException e) {
+            return null;
+        }
+        return null;
+    }
+
+    /** The range of the JSON value at a pointer, from its first to its last character.
+     * For a scalar value the range has only the first character.
+     * Returns null if the pointer is not found or the JSON is not valid. */
+    @Nullable
+    public static SourcePositionRange jsonPointerRange(String json, String targetPointer) {
+        JsonFactory factory = new JsonFactory();
+        try (JsonParser parser = factory.createParser(json)) {
+            while (parser.nextToken() != null) {
+                String currentPath = parser.getParsingContext().pathAsPointer().toString();
+                // The name of an object member has the same pointer as its value.
+                JsonToken token = parser.currentToken();
+                if (!currentPath.equals(targetPointer) || token.isStructEnd() || token == JsonToken.FIELD_NAME)
+                    continue;
+                SourcePosition start = new SourcePosition(parser.currentTokenLocation());
+                // Moves to the matching end token. Does nothing for a scalar.
+                parser.skipChildren();
+                SourcePosition end = new SourcePosition(parser.currentTokenLocation());
+                return new SourcePositionRange(start, end);
             }
         } catch (IOException e) {
             return null;
