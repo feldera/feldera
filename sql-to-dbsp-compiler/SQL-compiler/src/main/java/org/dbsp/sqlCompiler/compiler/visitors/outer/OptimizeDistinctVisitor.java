@@ -49,6 +49,14 @@ public class OptimizeDistinctVisitor extends CircuitCloneVisitor {
                 && this.positive.isDefinitelyPositive(port.node().inputs.get(0));
     }
 
+    /** Adds {@code operator} to the new circuit, and to the analysis, which has only visited the
+     * operators of the old circuit. */
+    @Override
+    protected void addOperator(DBSPOperator operator) {
+        super.addOperator(operator);
+        operator.accept(this.positive);
+    }
+
     @Override
     public void postorder(DBSPStreamDistinctOperator distinct) {
         // distinct (distinct) = distinct
@@ -108,8 +116,9 @@ public class OptimizeDistinctVisitor extends CircuitCloneVisitor {
 
     public void postorder(DBSPFilterOperator filter) {
         OutputPort input = this.mapped(filter.input());
-        if (input.node().is(DBSPStreamDistinctOperator.class)) {
-            // swap distinct after filter
+        // filter(distinct(x)) = distinct(filter(x)); if x has negative weights, the second form
+        // evaluates the condition on rows that are not in the result of the distinct
+        if (this.isDistinctOfPositive(input)) {
             DBSPSimpleOperator newFilter = filter
                     .withInputs(input.node().inputs, false)
                     .to(DBSPSimpleOperator.class);
