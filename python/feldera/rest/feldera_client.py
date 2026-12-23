@@ -1619,9 +1619,9 @@ Reason: The pipeline is in a STOPPED state due to the following error:
 
         :param force: If True, the data will be inserted even if the pipeline is paused
         :param update_format: JSON data change event format, used in conjunction with the "json" format,
-            the default value is "insert_delete", other supported formats: "debezium", "raw"
+            the default value is "raw", other supported formats: "insert_delete", "debezium"
         :param json_flavor: JSON encoding used for individual table records, the default value is "default", other supported encodings:
-            "debezium_mysql", "snowflake", "kafka_connect_json_converter", "pandas"
+            "debezium_mysql", "debezium_postgres", "snowflake", "kafka_connect_json_converter", "pandas", "blockchain", "c_hex"
         :param data: The data to insert
         :param serialize: If True, the data will be serialized to JSON. True by default
         :param wait: If True, blocks until this input has been processed by the pipeline
@@ -1648,9 +1648,12 @@ Reason: The pipeline is in a STOPPED state due to the following error:
             "snowflake",
             "kafka_connect_json_converter",
             "pandas",
+            "debezium_postgres",
+            "blockchain",
+            "c_hex",
         ]:
             raise ValueError(
-                "json_flavor must be one of 'default', 'debezium_mysql', 'snowflake', 'kafka_connect_json_converter', 'pandas'"
+                "json_flavor must be one of 'default', 'debezium_mysql', 'snowflake', 'kafka_connect_json_converter', 'pandas', 'debezium_postgres', 'blockchain', 'c_hex'"
             )
 
         if connector_metadata is not None and not isinstance(
@@ -1669,6 +1672,11 @@ Reason: The pipeline is in a STOPPED state due to the following error:
                 data: Mapping[str, Any] = data
                 _validate_no_none_keys_in_map(data.get("insert", {}))
                 _validate_no_none_keys_in_map(data.get("delete", {}))
+        elif update_format == "debezium":
+            for datum in data if array else [data]:
+                payload = datum.get("payload", {})
+                _validate_no_none_keys_in_map(payload.get("before") or {})
+                _validate_no_none_keys_in_map(payload.get("after") or {})
         else:
             _validate_no_none_keys_in_map(data)
 
