@@ -148,6 +148,23 @@ fn create_reader_config(
     DummyInputReceiver,
     Box<dyn InputReader>,
 ) {
+    try_create_reader_config(topic, resume_info, synchronize_partitions, extra_config).unwrap()
+}
+
+#[cfg(test)]
+type TestReader = (
+    Box<dyn TransportInputEndpoint>,
+    DummyInputReceiver,
+    Box<dyn InputReader>,
+);
+
+#[cfg(test)]
+fn try_create_reader_config(
+    topic: &str,
+    resume_info: Option<JsonValue>,
+    synchronize_partitions: bool,
+    extra_config: JsonValue,
+) -> Result<TestReader, AnyError> {
     let mut inner_config = json!({
         "topic": topic,
         "log_level": "debug",
@@ -179,16 +196,14 @@ fn create_reader_config(
     assert!(endpoint.fault_tolerance() == Some(FtModel::ExactlyOnce));
 
     let receiver = DummyInputReceiver::new();
-    let reader = endpoint
-        .open(
-            receiver.consumer(),
-            Box::new(DummyParser::new(&receiver)),
-            Relation::empty(),
-            resume_info,
-        )
-        .unwrap();
+    let reader = endpoint.open(
+        receiver.consumer(),
+        Box::new(DummyParser::new(&receiver)),
+        Relation::empty(),
+        resume_info,
+    )?;
 
-    (endpoint, receiver, reader)
+    Ok((endpoint, receiver, reader))
 }
 
 /// Drain and return the payloads flushed to `receiver` so far, in order.
@@ -958,6 +973,126 @@ fn test_replay_of_deleted_offsets_fails() {
     kafka_resources.delete_records(topic, 0, 5);
 
     check_replay_of_missing_offsets_fails(topic, 0..5);
+}
+
+/// A resume from a checkpoint whose offsets retention deleted fails to open.
+#[test]
+fn test_resume_from_deleted_offsets_fails() {
+    init_test_logger();
+
+    let topic = "kafka_ft_resume_deleted";
+    let kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+    let producer = TestProducer::new();
+    for _ in 0..10 {
+        producer.send_message(b"m", topic, None);
+    }
+    kafka_resources.delete_records(topic, 0, 5);
+
+    // The checkpoint read offsets 0..3, so the reader resumes at offset 3.
+    let metadata = Metadata {
+        offsets: vec![0..3],
+        shard: None,
+        partitions: None,
+    };
+    let error = try_create_reader_config(
+        topic,
+        Some(serde_json::to_value(&metadata).unwrap()),
+        false,
+        json!({}),
+    )
+    .err()
+    .expect("open() succeeded");
+    let error = format!("{error:#}");
+    assert!(error.contains("now starts at offset 5"), "{error}");
+    assert!(error.contains("resume_earliest_if_data_expires"), "{error}");
+}
+
+/// A resume from a checkpoint whose offsets are past the end of the partition,
+/// as after the topic was deleted and created again, fails to open.
+#[test]
+fn test_resume_past_end_of_partition_fails() {
+    init_test_logger();
+
+    let topic = "kafka_ft_resume_past_end";
+    let _kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+    let producer = TestProducer::new();
+    for _ in 0..3 {
+        producer.send_message(b"m", topic, None);
+    }
+
+    let metadata = Metadata {
+        offsets: vec![0..10],
+        shard: None,
+        partitions: None,
+    };
+    let error = try_create_reader_config(
+        topic,
+        Some(serde_json::to_value(&metadata).unwrap()),
+        false,
+        json!({}),
+    )
+    .err()
+    .expect("open() succeeded");
+    let error = format!("{error:#}");
+    assert!(error.contains("ends at offset 3"), "{error}");
+    assert!(error.contains("created again"), "{error}");
+}
+
+/// A resume reads a partition that the checkpoint lacks from its earliest
+/// offset, even if retention deleted the start of the partition.
+#[test]
+fn test_resume_reads_new_partition_from_earliest() {
+    init_test_logger();
+
+    let topic = "kafka_ft_resume_new_partition";
+    let kafka_resources = KafkaResources::create_topics(&[(topic, 2)]);
+    let producer = TestProducer::new();
+    for partition in 0..2 {
+        producer.send_to_topic_partition(&vec![b"m".to_vec(); 10], topic, partition);
+    }
+    producer.flush();
+    kafka_resources.delete_records(topic, 1, 5);
+
+    // The checkpoint has only partition 0, which it read up to offset 3.
+    let metadata = Metadata {
+        offsets: vec![0..3],
+        shard: None,
+        partitions: None,
+    };
+    let (_endpoint, receiver, reader) =
+        create_reader(topic, Some(serde_json::to_value(&metadata).unwrap()), false);
+    reader.extend();
+    // Offsets 3..10 of partition 0 and 5..10 of partition 1.
+    receiver.expect_buffering(12);
+}
+
+/// The same, with `resume_earliest_if_data_expires`: the reader resumes from
+/// the earliest offset still in the partition.
+#[test]
+fn test_resume_from_deleted_offsets_resumes_earliest() {
+    init_test_logger();
+
+    let topic = "kafka_ft_resume_deleted_earliest";
+    let kafka_resources = KafkaResources::create_topics(&[(topic, 1)]);
+    let producer = TestProducer::new();
+    for _ in 0..10 {
+        producer.send_message(b"m", topic, None);
+    }
+    kafka_resources.delete_records(topic, 0, 5);
+
+    let metadata = Metadata {
+        offsets: vec![0..3],
+        shard: None,
+        partitions: None,
+    };
+    let (_endpoint, receiver, reader) = create_reader_config(
+        topic,
+        Some(serde_json::to_value(&metadata).unwrap()),
+        false,
+        json!({"resume_earliest_if_data_expires": true}),
+    );
+    reader.extend();
+    receiver.expect_buffering(5);
 }
 
 /// A replay that fails to flush a record reports a fatal error and stops,
@@ -2743,19 +2878,28 @@ fn check_fault_tolerance(
             total_records += step.n_records;
         }
 
-        let controller = engine
-            .controller(
-                &circuit,
-                &config,
-                Box::new(move |error, _| {
-                    if is_transient(&error) {
-                        info!("ignored error: {error}")
-                    } else {
-                        panic!("error: {error}")
-                    }
-                }),
-            )
-            .unwrap();
+        let controller = engine.controller(
+            &circuit,
+            &config,
+            Box::new(move |error, _| {
+                if is_transient(&error) {
+                    info!("ignored error: {error}")
+                } else {
+                    panic!("error: {error}")
+                }
+            }),
+        );
+        if step.expect_failure {
+            let error = controller.err().expect("the pipeline started");
+            assert!(
+                error
+                    .to_string()
+                    .contains("resume_earliest_if_data_expires"),
+                "{error}"
+            );
+            return;
+        }
+        let controller = controller.unwrap();
         controller.start();
 
         // Wait for the records that the checkpoint lacks to be processed or replayed.
@@ -2768,10 +2912,6 @@ fn check_fault_tolerance(
                 .transmitted_records() as usize
         };
         let result = wait(|| transmitted() >= total_records, 10_000);
-        if step.expect_failure {
-            result.unwrap_err();
-            return;
-        }
         if result.is_err() {
             // Say whether the reader or the circuit held back the records, and which partitions
             // hold them.
@@ -4415,6 +4555,15 @@ mod distributed {
         DummyInputReceiver,
         Box<dyn InputReader>,
     ) {
+        try_create_resumed_reader(topic, shard, start_from, resume_info).unwrap()
+    }
+
+    fn try_create_resumed_reader(
+        topic: &str,
+        shard: InputShard,
+        start_from: JsonValue,
+        resume_info: Option<&Metadata>,
+    ) -> Result<super::TestReader, AnyError> {
         let config = serde_json::from_value(json!({
           "name": "kafka_input",
           "config": {
@@ -4434,15 +4583,13 @@ mod distributed {
         .unwrap()
         .unwrap();
         let receiver = DummyInputReceiver::new();
-        let reader = endpoint
-            .open(
-                receiver.consumer(),
-                Box::new(DummyParser::new(&receiver)),
-                Relation::empty(),
-                resume_info.map(|metadata| serde_json::to_value(metadata).unwrap()),
-            )
-            .unwrap();
-        (endpoint, receiver, reader)
+        let reader = endpoint.open(
+            receiver.consumer(),
+            Box::new(DummyParser::new(&receiver)),
+            Relation::empty(),
+            resume_info.map(|metadata| serde_json::to_value(metadata).unwrap()),
+        )?;
+        Ok((endpoint, receiver, reader))
     }
 
     /// Produces `n` records into `partition`, with IDs `first..first + n`.
@@ -4554,21 +4701,26 @@ mod distributed {
 
         // With home host 1, host 0 would read partition 1 instead, so it must
         // not apply the checkpoint's offsets.
-        let (_endpoint, receiver, _reader) = create_resumed_reader(
-            TOPIC,
-            ours,
-            json!("earliest"),
-            Some(&checkpoint(shard(0, 2, 1))),
+        assert!(
+            try_create_resumed_reader(
+                TOPIC,
+                ours,
+                json!("earliest"),
+                Some(&checkpoint(shard(0, 2, 1))),
+            )
+            .is_err()
         );
-        receiver.expect(vec![ConsumerCall::Error(true)]);
 
         // A host that reads all of the partitions must not either.
-        let (_endpoint, receiver, _reader) = super::create_reader(
-            TOPIC,
-            Some(serde_json::to_value(checkpoint(ours)).unwrap()),
-            false,
+        assert!(
+            super::try_create_reader_config(
+                TOPIC,
+                Some(serde_json::to_value(checkpoint(ours)).unwrap()),
+                false,
+                json!({}),
+            )
+            .is_err()
         );
-        receiver.expect(vec![ConsumerCall::Error(true)]);
     }
 
     /// A host that owns no partitions reads nothing, and ends its input once
