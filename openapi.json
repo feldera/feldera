@@ -4661,7 +4661,7 @@
           "Input Connectors"
         ],
         "summary": "Insert Data",
-        "description": "Required role: `write` or higher.\n\nPush data to a SQL table.\n\nThe client sends data encoded using the format specified in the `?format=`\nparameter as a body of the request.  The contents of the data must match\nthe SQL table schema specified in `table_name`\n\nThe pipeline ingests data as it arrives without waiting for the end of\nthe request.  Successful HTTP response indicates that all data has been\ningested successfully.\n\nOn success, returns a completion token that can be passed to the\n'/completion_status' endpoint to check whether the pipeline has fully\nprocessed the data.",
+        "description": "Required role: `write` or higher.\n\nPush data to a SQL table.\n\nThe client sends data encoded using the format specified in the `?format=`\nparameter as a body of the request.  The contents of the data must match\nthe SQL table schema specified in `table_name`\n\nThe pipeline ingests data as it arrives without waiting for the end of\nthe request.  Successful HTTP response indicates that all data has been\ningested successfully.\n\nOn success, returns a completion token that can be passed to the\n'/completion_status' endpoint to check whether the pipeline has fully\nprocessed the data.\n\nA request that fails with a timeout or a lost connection can have been\napplied.  To send such a request again safely, give each request an\n`Idempotency-Key` header.  The pipeline applies the data of a key at most\nonce for each table and format, and answers a second request with the same\nkey with the outcome of the first.  It applies all of the data of a request\nwith a key, or none of it.",
         "operationId": "http_input",
         "parameters": [
           {
@@ -4733,6 +4733,15 @@
               "type": "string",
               "nullable": true
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "A key that the client makes unique for each set of data, for example a UUID: 1 to 255 visible ASCII characters, with or without double quotes.  The pipeline applies the data of a key at most once for each table and format, all of it or none of it, and keeps the outcome for 24 hours.  A request with the key of a request that is still running gets 409, with a `Retry-After` header.  A request with the key of an applied request is not applied again: it gets the answer of the first request, with a new completion token.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -4784,6 +4793,26 @@
                       }
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A request with the same `Idempotency-Key` is still running (error code `IdempotencyKeyInProgress`). The pipeline did not apply this request. Send it again after the time in the `Retry-After` header.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "An earlier request with the same `Idempotency-Key` had other data or other connector metadata (error code `IdempotencyKeyMismatch`). The pipeline does not apply the data of this request.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }

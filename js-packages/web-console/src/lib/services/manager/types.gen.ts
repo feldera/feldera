@@ -9491,6 +9491,12 @@ export type HttpInputData = {
    * Input data in the specified format
    */
   body: string
+  headers?: {
+    /**
+     * A key that the client makes unique for each set of data, for example a UUID: 1 to 255 visible ASCII characters, with or without double quotes.  The pipeline applies the data of a key at most once for each table and format, all of it or none of it, and keeps the outcome for 24 hours.  A request with the key of a request that is still running gets 409, with a `Retry-After` header.  A request with the key of an applied request is not applied again: it gets the answer of the first request, with a new completion token.
+     */
+    'Idempotency-Key'?: string
+  }
   path: {
     /**
      * Unique pipeline name
@@ -9532,6 +9538,14 @@ export type HttpInputErrors = {
    * Pipeline and/or table with that name does not exist
    */
   404: ErrorResponse
+  /**
+   * A request with the same `Idempotency-Key` is still running (error code `IdempotencyKeyInProgress`). The pipeline did not apply this request. Send it again after the time in the `Retry-After` header.
+   */
+  409: ErrorResponse
+  /**
+   * An earlier request with the same `Idempotency-Key` had other data or other connector metadata (error code `IdempotencyKeyMismatch`). The pipeline does not apply the data of this request.
+   */
+  422: ErrorResponse
   500: ErrorResponse
   503: ErrorResponse
 }

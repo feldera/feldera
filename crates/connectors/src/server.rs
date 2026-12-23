@@ -26,7 +26,7 @@ use crate::{
     samply::{SamplyProfile, SamplyState, SamplyStatus},
     transport::http::{
         HttpInputEndpoint, HttpInputTransport, HttpOutputEndpoint, HttpOutputTransport,
-        RequestMetadata,
+        IDEMPOTENCY_KEY_HEADER, IdempotencyKey, RequestMetadata,
     },
 };
 use crate::{ControllerStatus, dyn_event};
@@ -5350,6 +5350,13 @@ async fn input_endpoint(
         .transpose()
         .map_err(|error| PipelineError::InvalidParam { error })?;
 
+    let idempotency_key = req
+        .headers()
+        .get(IDEMPOTENCY_KEY_HEADER)
+        .map(|value| IdempotencyKey::parse(value.as_bytes()))
+        .transpose()
+        .map_err(|error| PipelineError::InvalidParam { error })?;
+
     // Generate deterministic endpoint name per (table_name, FormatConfig).
     let parser_endpoint_name = format!("{table_name}.api-ingress-{}", args.format);
     let format = parser_config_from_http_request(&parser_endpoint_name, &args.format, &req)?;
@@ -5379,9 +5386,18 @@ async fn input_endpoint(
         }
     };
 
+    // A replay of the journal restores the outcomes of keys, so a request
+    // with a key must not claim it before the replay ends.  The controller
+    // replays even while the pipeline is paused.
+    if idempotency_key.is_some() {
+        while state.controller()?.is_replaying() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     // Call endpoint to complete request.
     endpoint
-        .complete_request(payload, args.force, connector_metadata)
+        .complete_request(payload, args.force, connector_metadata, idempotency_key)
         .instrument(info_span!("http_input"))
         .await?;
 
@@ -8269,6 +8285,102 @@ pub mod test_http {
         })
     }
 
+    /// An `/ingress` request with the `Idempotency-Key` of an applied request
+    /// is not applied again, and one with other data is refused.
+    #[engine_test]
+    pub fn ingress_idempotency_key(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+
+            let server = start_test_server(
+                engine,
+                &json!({"name": "test", "inputs": {}, "outputs": {}}),
+                Uuid::new_v4(),
+            )
+            .await;
+            start_pipeline(&server).await;
+
+            let post = |key: &'static str, body: &'static str| {
+                let request = server
+                    .post("/ingress/test_input1?format=json&update_format=raw")
+                    .insert_header(("Idempotency-Key", key));
+                async move {
+                    let mut response = request.send_body(body).await.unwrap();
+                    let body = response.body().await.unwrap();
+                    (
+                        response.status(),
+                        String::from_utf8_lossy(&body).into_owned(),
+                    )
+                }
+            };
+            let rows = "{\"id\": 1, \"b\": true, \"i\": 1, \"s\": \"a\"}\n\
+                        {\"id\": 2, \"b\": true, \"i\": 2, \"s\": \"b\"}";
+
+            // The second request has the key in double quotes, which are not
+            // part of the key.
+            for key in ["k1", "\"k1\""] {
+                let (status, body) = post(key, rows).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let CompletionTokenResponse { token } = serde_json::from_str(&body).unwrap();
+                wait_for_completion(&server, &token).await;
+            }
+
+            let (status, body) =
+                post("k1", "{\"id\": 3, \"b\": true, \"i\": 3, \"s\": \"c\"}").await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert!(body.contains("IdempotencyKeyMismatch"), "{body}");
+
+            let (status, body) = post("", rows).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("Idempotency-Key"), "{body}");
+
+            assert_eq!(
+                adhoc_query_count(&server, "SELECT COUNT(*) AS c FROM test_output1").await,
+                2
+            );
+        })
+    }
+
+    /// An `/ingress` request with an `Idempotency-Key` and `force` to a paused
+    /// pipeline is applied at once, as one without a key is.
+    #[engine_test]
+    pub fn ingress_idempotency_key_to_a_paused_pipeline(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+
+            let server = start_test_server(
+                engine,
+                &json!({"name": "test", "inputs": {}, "outputs": {}}),
+                Uuid::new_v4(),
+            )
+            .await;
+
+            // The second request has the outcome of the first.
+            let mut tokens = Vec::new();
+            for _ in 0..2 {
+                let mut response = server
+                    .post("/ingress/test_input1?format=json&update_format=raw&force=true")
+                    .insert_header(("Idempotency-Key", "k1"))
+                    .send_body("{\"id\": 1, \"b\": true, \"i\": 1, \"s\": \"a\"}")
+                    .await
+                    .unwrap();
+                let body = response.body().await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK, "{body:?}");
+                let CompletionTokenResponse { token } = serde_json::from_slice(&body).unwrap();
+                tokens.push(token);
+            }
+
+            start_pipeline(&server).await;
+            for token in tokens {
+                wait_for_completion(&server, &token).await;
+            }
+            assert_eq!(
+                adhoc_query_count(&server, "SELECT COUNT(*) AS c FROM test_output1").await,
+                1
+            );
+        })
+    }
+
     /// A fault-tolerant replay parses the journaled chunks with the
     /// `connector_metadata` of their requests, so the replayed records carry
     /// the same metadata columns as the original ones.
@@ -8329,6 +8441,104 @@ pub mod test_http {
             .await;
             start_pipeline(&server).await;
             assert_records_carry_connector_metadata(&server, &[1]).await;
+
+            suspend_pipeline(engine, &server, Some(&storage_dir)).await;
+        })
+    }
+
+    /// The outcome of an `/ingress` request with an `Idempotency-Key` survives a
+    /// crash, through the journal, and a suspend, through the checkpoint: a
+    /// second request with the key is not applied.
+    #[engine_test(requires(Storage, Checkpoints, SuspendResume, FaultTolerance))]
+    pub fn ft_idempotency_key_survives_restart(engine: &dyn PipelineTestEngine) {
+        actix_web::rt::System::new().block_on(async {
+            ensure_default_crypto_provider();
+
+            let tempdir = TempDir::new().unwrap();
+            let storage_dir = tempdir.path().join("storage");
+            std::fs::create_dir(&storage_dir).unwrap();
+            let config_json = json!({
+                "name": "test",
+                "workers": 1,
+                "storage_config": {
+                    "path": storage_dir,
+                },
+                "storage": true,
+                "fault_tolerance": "latest_checkpoint",
+                "clock_resolution_usecs": null,
+                "inputs": {},
+                "outputs": {},
+            });
+            let start = || {
+                start_test_server_for(
+                    engine,
+                    &config_json,
+                    Uuid::new_v4(),
+                    BootstrapConfig::from(BootstrapPolicy::Allow),
+                    &[Some("v0")],
+                    Some(test_program_ir("v0")),
+                    json_parser::metadata_relation(),
+                    json_parser::metadata_options().attribute_defaults,
+                )
+            };
+            async fn post(
+                server: &TestServer,
+                key: &str,
+                body: &'static str,
+            ) -> (StatusCode, String) {
+                // The table takes columns from the connector metadata.
+                let query = form_urlencoded::Serializer::new(String::new())
+                    .append_pair("format", "json")
+                    .append_pair("update_format", "raw")
+                    .append_pair("connector_metadata", CONNECTOR_METADATA)
+                    .finish();
+                let mut response = server
+                    .post(format!("/ingress/test_input1?{query}"))
+                    .insert_header(("Idempotency-Key", key))
+                    .send_body(body)
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = response.body().await.unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+            const ROWS: &str = "{\"i\": 1}\n{\"i\": 2}";
+            /// Sends the request with key `k1` again, and checks that the
+            /// pipeline knows the key and still has two rows.
+            async fn check_k1(server: &TestServer) {
+                let (status, body) = post(server, "k1", ROWS).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let CompletionTokenResponse { token } = serde_json::from_str(&body).unwrap();
+                wait_for_completion(server, &token).await;
+                let (status, body) = post(server, "k1", "{\"i\": 3}").await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                assert_eq!(
+                    adhoc_query_count(server, "SELECT COUNT(*) AS c FROM test_output1").await,
+                    2
+                );
+            }
+
+            let (server, state) = start().await;
+            start_pipeline(&server).await;
+            let (status, body) = post(&server, "k1", ROWS).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let CompletionTokenResponse { token } = serde_json::from_str(&body).unwrap();
+            wait_for_completion(&server, &token).await;
+
+            // Crash without a checkpoint, so that the restart replays the journal.
+            crash_pipeline(engine, &state, &storage_dir).await;
+            drop(server);
+            let (server, _state) = start().await;
+            start_pipeline(&server).await;
+            check_k1(&server).await;
+
+            // Suspend, which writes a checkpoint, so that the restart reads the
+            // key from the checkpoint.
+            suspend_pipeline(engine, &server, Some(&storage_dir)).await;
+            drop(server);
+            let (server, _state) = start().await;
+            start_pipeline(&server).await;
+            check_k1(&server).await;
 
             suspend_pipeline(engine, &server, Some(&storage_dir)).await;
         })

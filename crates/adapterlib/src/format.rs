@@ -15,8 +15,8 @@ use feldera_types::adapter_stats::{INVALID_BYTES_MARKER, INVALID_FRAGMENT_MARKER
 use feldera_types::config::ConnectorConfig;
 use feldera_types::program_schema::Relation;
 use feldera_types::serde_with_context::FieldParseError;
-use serde::Serialize;
 use serde::de::StdError;
+use serde::{Deserialize, Serialize};
 
 use crate::ConnectorMetadata;
 use crate::catalog::{InputCollectionHandle, SerBatchReader};
@@ -868,7 +868,7 @@ pub const MAX_DUPLICATES: i64 = 1_000_000;
 pub const MAX_RECORD_LEN_IN_ERRMSG: usize = 4096;
 
 /// Error parsing input data.
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 // Box the internals of `ParseError` to avoid
 // "Error variant to large" clippy warnings".
@@ -1015,7 +1015,7 @@ impl ParseError {
 
 pub use feldera_types::error::DATA_WITHHELD;
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ParseErrorInner {
     /// Error description.
     description: String,

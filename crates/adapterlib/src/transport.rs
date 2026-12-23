@@ -1236,6 +1236,18 @@ pub trait InputReader: Send + Sync {
     /// A reader that synchronizes its input starts with
     /// [InputFloor::NotReady].  The default implementation does nothing.
     fn set_input_floor(&self, _floor: InputFloor) {}
+
+    /// Returns the position to record in a checkpoint for this reader, given
+    /// `seek`, the position that the reader reported for its last step (see
+    /// [Resume]).  The controller calls this between steps, so the reader's
+    /// state then matches the input that the checkpointed circuit holds.
+    ///
+    /// A reader can use this to record state that would be too large to report
+    /// with every step.  [TransportInputEndpoint::open] receives the result as
+    /// its `resume_info`.  The default implementation returns `seek`.
+    fn checkpoint_seek(&self, seek: JsonValue) -> JsonValue {
+        seek
+    }
 }
 
 /// Position in an input stream, including the timestamp when the data was ingested

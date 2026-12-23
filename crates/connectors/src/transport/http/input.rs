@@ -1,3 +1,7 @@
+use super::idempotency::{
+    CheckpointedKey, Claim, Fingerprint, FlushedKeys, IdempotencyKey, IdempotencyKeys, KeyClaim,
+    Outcome,
+};
 use crate::format::StreamSplitter;
 use crate::transport::{InputEndpoint, InputQueue, InputReaderCommand};
 use crate::{
@@ -6,7 +10,8 @@ use crate::{
     transport::InputReader,
 };
 use crate::{InputBuffer, ParseError, Parser};
-use actix_web::web::Payload;
+use actix_web::error::PayloadError;
+use actix_web::web::Bytes;
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow};
 use atomic::Atomic;
 use chrono::{DateTime, Utc};
@@ -14,22 +19,22 @@ use circular_queue::CircularQueue;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::errors::controller::QuotesData;
 use feldera_adapterlib::format::BufferSize;
-use feldera_adapterlib::transport::{Resume, Watermark};
+use feldera_adapterlib::transport::{Resume, Watermark, parse_resume_info};
 use feldera_adapterlib::{ConnectorMetadata, JsonMetadataError};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::config::FtModel;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::http::HttpInputConfig;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::{
     hash::Hasher,
-    iter::repeat,
+    iter::{repeat, repeat_with},
     ops::ControlFlow,
     sync::{Arc, Mutex, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::{sync::watch, time::timeout};
@@ -93,18 +98,116 @@ impl RequestMetadata {
     }
 }
 
-/// What the exactly-once journal keeps about one chunk of a request.
+/// One queue entry: one chunk of a request without an idempotency key, or
+/// all of the chunks of a request with one.
+///
+/// `chunks` and `connector_metadata` hold the raw input for the journal.
+/// They are empty unless exactly-once fault tolerance is on.
+///
+/// `key` is set for every request with an idempotency key, with or without
+/// fault tolerance.
 #[derive(Default)]
-struct JournaledChunk {
-    data: Vec<u8>,
-    /// The `connector_metadata` of the chunk's request, as the client sent it.
+struct QueuedEntry {
+    chunks: Vec<Vec<u8>>,
+    /// The `connector_metadata` of the entry's request, as the client sent it.
     connector_metadata: Option<Arc<str>>,
+    /// The idempotency key of the entry's request, with its outcome.
+    key: Option<(IdempotencyKey, Outcome)>,
+}
+
+/// What the journal keeps about the idempotency key of a request.  The
+/// journal puts it on an extra chunk, with no data, after the chunks of the
+/// request.
+#[derive(Serialize, Deserialize)]
+struct JournaledKey {
+    key: String,
+    /// When the endpoint queued the request, in milliseconds since the epoch.
+    at_ms: i64,
+    outcome: Outcome,
 }
 
 struct HttpInputEndpointDetails {
     consumer: Box<dyn InputConsumer>,
     parser: Box<dyn Parser>,
-    queue: InputQueue<JournaledChunk>,
+    queue: InputQueue<QueuedEntry>,
+    /// The idempotency keys whose data reached the circuit.
+    flushed: FlushedKeys,
+}
+
+/// The `resume_info` of an HTTP input endpoint, which a checkpoint records.
+#[derive(Default, Serialize, Deserialize)]
+struct HttpResumeInfo {
+    #[serde(default)]
+    idempotency_keys: Vec<CheckpointedKey>,
+}
+
+impl HttpInputEndpointDetails {
+    fn exactly_once(&self) -> bool {
+        self.consumer.pipeline_fault_tolerance() == Some(FtModel::ExactlyOnce)
+    }
+
+    /// Parses `chunk` into `parsed`, and adds its parse errors to `errors`.
+    /// Returns the number of parse errors.
+    fn parse(
+        &mut self,
+        chunk: &[u8],
+        connector_metadata: Option<&RequestMetadata>,
+        parsed: &mut Parsed,
+        errors: &mut CircularQueue<ParseError>,
+    ) -> usize {
+        let (buffer, new_errors) = self.parser.parse(
+            chunk,
+            connector_metadata.map(|metadata| metadata.metadata.clone()),
+        );
+        parsed.buffers.extend(buffer);
+        if self.exactly_once() {
+            parsed.chunks.push(Vec::from(chunk));
+        }
+        let num_errors = new_errors.len();
+        for error in &new_errors {
+            errors.push(error.clone());
+        }
+        parsed.errors.extend(new_errors);
+        num_errors
+    }
+
+    /// Queues `parsed` as one entry, so that one step flushes all of it,
+    /// with the idempotency `key` of its request and the request's outcome.
+    fn queue(
+        &mut self,
+        parsed: Parsed,
+        connector_metadata: Option<&RequestMetadata>,
+        key: Option<(IdempotencyKey, Outcome)>,
+        timestamp: DateTime<Utc>,
+    ) {
+        let Parsed {
+            mut buffers,
+            errors,
+            chunks,
+        } = parsed;
+        let buffer: Option<Box<dyn InputBuffer>> = if buffers.len() <= 1 {
+            buffers.pop()
+        } else {
+            Some(Box::new(buffers))
+        };
+        let aux = QueuedEntry {
+            chunks,
+            connector_metadata: connector_metadata
+                .filter(|_| self.exactly_once())
+                .map(|metadata| metadata.json.clone()),
+            key,
+        };
+        self.queue.push_with_aux((buffer, errors), timestamp, aux);
+    }
+}
+
+/// Parsed chunks of a request, not queued yet.
+#[derive(Default)]
+struct Parsed {
+    buffers: Vec<Box<dyn InputBuffer>>,
+    errors: Vec<ParseError>,
+    /// The chunks, for the exactly-once journal.
+    chunks: Vec<Vec<u8>>,
 }
 
 /// Test hooks that hold the replay of the HTTP input endpoint with a given
@@ -124,6 +227,8 @@ struct HttpInputEndpointInner {
     state: Atomic<PipelineState>,
     status_notifier: watch::Sender<()>,
     details: Mutex<Option<HttpInputEndpointDetails>>,
+    /// The idempotency keys of the requests to this endpoint.
+    keys: Arc<Mutex<IdempotencyKeys>>,
 }
 
 impl HttpInputEndpointInner {
@@ -138,6 +243,7 @@ impl HttpInputEndpointInner {
             state: Atomic::new(PipelineState::Paused),
             status_notifier: watch::channel(()).0,
             details: Mutex::new(None),
+            keys: Arc::default(),
         });
 
         TOKIO.spawn(HttpInputEndpointInner::background_task(
@@ -168,6 +274,7 @@ impl HttpInputEndpointInner {
                     let Data {
                         chunks,
                         connector_metadata,
+                        keys,
                     } = rmpv::ext::from_value(data).unwrap();
                     let mut guard = self.details.lock().unwrap();
                     let details = guard.as_mut().unwrap();
@@ -176,7 +283,24 @@ impl HttpInputEndpointInner {
                     // A journal written before `connector_metadata` existed holds no
                     // entries for its chunks.
                     let mut connector_metadata = connector_metadata.into_iter().chain(repeat(None));
+                    // Likewise for `keys`.
+                    let mut keys = keys.into_iter().chain(repeat_with(|| None));
                     for chunk in chunks {
+                        if let Some(JournaledKey {
+                            key,
+                            at_ms,
+                            outcome,
+                        }) = keys.next().flatten()
+                        {
+                            // The chunk that holds a key holds no data.
+                            connector_metadata.next();
+                            let key = IdempotencyKey::parse(key.as_bytes())
+                                .expect("the journal holds a valid key");
+                            let at = DateTime::from_timestamp_millis(at_ms).unwrap_or_default();
+                            self.keys.lock().unwrap().restore(&key, outcome.clone(), at);
+                            details.flushed.insert(&key, outcome, at);
+                            continue;
+                        }
                         // The replay parses
                         // each chunk with the metadata of its request to reproduce the
                         // records and their hash.
@@ -232,10 +356,16 @@ impl HttpInputEndpointInner {
                 InputReaderCommand::Queue { .. } => {
                     let mut guard = self.details.lock().unwrap();
                     let details = guard.as_mut().unwrap();
-                    let (num_records, hasher, chunks) = details.queue.flush_with_aux();
-                    let (timestamps, chunks) = chunks.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+                    let (num_records, hasher, entries) = details.queue.flush_with_aux();
+                    for (timestamp, entry) in &entries {
+                        if let Some((key, outcome)) = &entry.key {
+                            details.flushed.insert(key, outcome.clone(), *timestamp);
+                        }
+                    }
+                    let (timestamps, entries) = entries.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+                    let data_timestamps = timestamps.clone();
                     let resume = Resume::new_data_only(
-                        || rmpv::ext::to_value(Data::from(chunks)).unwrap(),
+                        || rmpv::ext::to_value(Data::new(entries, &data_timestamps)).unwrap(),
                         hasher.map(|h| h.finish()),
                     );
                     details.consumer.extended(
@@ -299,38 +429,6 @@ impl HttpInputEndpoint {
         &self.inner.name
     }
 
-    fn push(
-        &self,
-        chunk: &[u8],
-        connector_metadata: Option<&RequestMetadata>,
-        errors: &mut CircularQueue<ParseError>,
-        timestamp: DateTime<Utc>,
-    ) -> usize {
-        let mut guard = self.inner.details.lock().unwrap();
-        let details = guard.as_mut().unwrap();
-        let mut total_errors = 0;
-        let (buffer, new_errors) = details.parser.parse(
-            chunk,
-            connector_metadata.map(|metadata| metadata.metadata.clone()),
-        );
-        let aux = if details.consumer.pipeline_fault_tolerance() == Some(FtModel::ExactlyOnce) {
-            JournaledChunk {
-                data: Vec::from(chunk),
-                connector_metadata: connector_metadata.map(|metadata| metadata.json.clone()),
-            }
-        } else {
-            JournaledChunk::default()
-        };
-        details
-            .queue
-            .push_with_aux((buffer, new_errors.clone()), timestamp, aux);
-        total_errors += new_errors.len();
-        for error in new_errors {
-            errors.push(error);
-        }
-        total_errors
-    }
-
     fn report_error(&self, fatal: bool, error: AnyError, tag: Option<&'static str>) {
         self.inner
             .details
@@ -361,18 +459,125 @@ impl HttpInputEndpoint {
     ///
     /// Returns on reaching the end of the `payload` stream
     /// (if any) or when the pipeline terminates.
-    pub(crate) async fn complete_request(
+    ///
+    /// With an idempotency `key`, the endpoint pushes the data of the key at
+    /// most once, as one queue entry at the end of the body. A request with a
+    /// key that another request is pushing reads its body and answers that
+    /// the key is in progress. A request with a key that a request already
+    /// pushed reads its body and answers with the outcome of that request.
+    pub(crate) async fn complete_request<S>(
         &self,
-        mut payload: Payload,
+        mut payload: S,
         force: bool,
         connector_metadata: Option<RequestMetadata>,
-    ) -> Result<(), PipelineError> {
+        key: Option<IdempotencyKey>,
+    ) -> Result<(), PipelineError>
+    where
+        S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
+    {
+        let Some(key) = key else {
+            return self
+                .push_body(&mut payload, force, connector_metadata.as_ref(), None)
+                .await;
+        };
+
+        match IdempotencyKeys::claim(&self.inner.keys, &key, Instant::now()) {
+            Claim::New(claim) => {
+                self.push_body(
+                    &mut payload,
+                    force,
+                    connector_metadata.as_ref(),
+                    Some(claim),
+                )
+                .await
+            }
+            Claim::InProgress => {
+                debug!(
+                    "HTTP input endpoint '{}': a request with idempotency key '{}' is still running",
+                    self.name(),
+                    key.as_str()
+                );
+                // An HTTP client can read the answer only after it sent
+                // the body.
+                while let Some(Ok(_)) = payload.next().await {}
+                Err(PipelineError::IdempotencyKeyInProgress {
+                    key: key.as_str().to_string(),
+                })
+            }
+            Claim::Done(outcome) => {
+                return self
+                    .repeat_outcome(payload, connector_metadata.as_ref(), &key, outcome)
+                    .await;
+            }
+        }
+    }
+
+    /// Answers a request whose key a request already used, with the outcome
+    /// of that request. Reads the whole body first, because an HTTP client
+    /// can read the answer only after it sent the body, and to check that
+    /// the data is the same.
+    async fn repeat_outcome<S>(
+        &self,
+        mut payload: S,
+        connector_metadata: Option<&RequestMetadata>,
+        key: &IdempotencyKey,
+        outcome: Outcome,
+    ) -> Result<(), PipelineError>
+    where
+        S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
+    {
+        debug!(
+            "HTTP input endpoint '{}': request with idempotency key '{}' was already applied",
+            self.name(),
+            key.as_str()
+        );
+        let mut fingerprint = Fingerprint::new(connector_metadata.map(|m| &*m.json));
+        while let Some(bytes) = payload.next().await {
+            let bytes = bytes.map_err(|e| {
+                ControllerError::input_transport_error(self.name(), false, anyhow!(e))
+            })?;
+            fingerprint.update(&bytes);
+        }
+        if outcome.fingerprint != fingerprint.finish() {
+            Err(PipelineError::IdempotencyKeyMismatch {
+                key: key.as_str().to_string(),
+            })
+        } else if outcome.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(PipelineError::parse_errors(
+                outcome.num_errors,
+                outcome.errors.iter(),
+            ))
+        }
+    }
+
+    /// Reads the `payload` stream and pushes it to the pipeline.
+    ///
+    /// Without a `claim`, pushes each chunk when it arrives.  With a `claim`,
+    /// pushes all of the data as one entry at the end of the body, then
+    /// records the outcome in `claim`.  If the request fails before that,
+    /// dropping `claim` frees the key.
+    async fn push_body<S>(
+        &self,
+        payload: &mut S,
+        force: bool,
+        connector_metadata: Option<&RequestMetadata>,
+        claim: Option<KeyClaim>,
+    ) -> Result<(), PipelineError>
+    where
+        S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
+    {
         debug!("HTTP input endpoint '{}': start of request", self.name());
 
         let mut num_bytes = 0;
         let mut errors = CircularQueue::with_capacity(MAX_REPORTED_PARSE_ERRORS);
         let mut num_errors = 0;
         let mut status_watch = self.inner.status_notifier.subscribe();
+        let mut fingerprint = claim
+            .as_ref()
+            .map(|_| Box::new(Fingerprint::new(connector_metadata.map(|m| &*m.json))));
+        let mut pending = claim.as_ref().map(|_| Parsed::default());
 
         let mut splitter = StreamSplitter::new(
             self.inner
@@ -423,14 +628,39 @@ impl HttpInputEndpoint {
                         }
                         Ok(Some(Ok(bytes))) => {
                             num_bytes += bytes.len();
+                            if let Some(fingerprint) = &mut fingerprint {
+                                fingerprint.update(&bytes);
+                            }
                             splitter.append(&bytes);
                             false
                         }
                         Ok(None) => true,
                     };
-                    while let Some(chunk) = splitter.next(eoi) {
-                        num_errors +=
-                            self.push(chunk, connector_metadata.as_ref(), &mut errors, timestamp);
+                    {
+                        let mut guard = self.inner.details.lock().unwrap();
+                        let details = guard.as_mut().unwrap();
+                        while let Some(chunk) = splitter.next(eoi) {
+                            match &mut pending {
+                                Some(pending) => {
+                                    num_errors += details.parse(
+                                        chunk,
+                                        connector_metadata,
+                                        pending,
+                                        &mut errors,
+                                    );
+                                }
+                                None => {
+                                    let mut parsed = Parsed::default();
+                                    num_errors += details.parse(
+                                        chunk,
+                                        connector_metadata,
+                                        &mut parsed,
+                                        &mut errors,
+                                    );
+                                    details.queue(parsed, connector_metadata, None, timestamp);
+                                }
+                            }
+                        }
                     }
                     if eoi {
                         break;
@@ -443,6 +673,20 @@ impl HttpInputEndpoint {
             "HTTP input endpoint '{}': end of request, {num_bytes} received",
             self.name()
         );
+        if let (Some(claim), Some(pending), Some(fingerprint)) = (claim, pending, fingerprint) {
+            let outcome = Outcome {
+                fingerprint: fingerprint.finish(),
+                num_errors,
+                errors: errors.asc_iter().cloned().collect(),
+            };
+            self.inner.details.lock().unwrap().as_mut().unwrap().queue(
+                pending,
+                connector_metadata,
+                Some((claim.key().clone(), outcome.clone())),
+                Utc::now(),
+            );
+            claim.finish(outcome);
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -463,13 +707,34 @@ impl TransportInputEndpoint for HttpInputEndpoint {
         consumer: Box<dyn InputConsumer>,
         parser: Box<dyn Parser>,
         _schema: Relation,
-        _resume_info: Option<serde_json::Value>,
+        resume_info: Option<serde_json::Value>,
     ) -> AnyResult<Box<dyn InputReader>> {
+        // A checkpoint from a version without idempotency keys holds `null`.
+        let resume_info = match resume_info {
+            None | Some(serde_json::Value::Null) => HttpResumeInfo::default(),
+            Some(info) => parse_resume_info::<HttpResumeInfo>(&info)?,
+        };
+        let mut flushed = FlushedKeys::default();
+        {
+            let mut keys = self.inner.keys.lock().unwrap();
+            for CheckpointedKey {
+                key,
+                ended_ms,
+                outcome,
+            } in resume_info.idempotency_keys
+            {
+                let key = IdempotencyKey::parse(key.as_bytes()).map_err(|e| anyhow!(e))?;
+                let ended = DateTime::from_timestamp_millis(ended_ms).unwrap_or_default();
+                keys.restore(&key, outcome.clone(), ended);
+                flushed.insert(&key, outcome, ended);
+            }
+        }
         let queue = InputQueue::new(consumer.clone());
         *self.inner.details.lock().unwrap() = Some(HttpInputEndpointDetails {
             consumer,
             parser,
             queue,
+            flushed,
         });
         Ok(Box::new(self.clone()))
     }
@@ -488,6 +753,22 @@ impl InputReader for HttpInputEndpoint {
         // The background task exits after a fatal error or a panic.
         self.sender.is_closed()
     }
+
+    /// Adds the idempotency keys whose data is in the circuit to `seek`, which
+    /// is `null` for an HTTP input endpoint.
+    fn checkpoint_seek(&self, seek: serde_json::Value) -> serde_json::Value {
+        let keys = match self.inner.details.lock().unwrap().as_mut() {
+            Some(details) => details.flushed.checkpoint(Utc::now()),
+            None => Vec::new(),
+        };
+        if keys.is_empty() {
+            return seek;
+        }
+        serde_json::to_value(HttpResumeInfo {
+            idempotency_keys: keys,
+        })
+        .unwrap()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -497,20 +778,40 @@ struct Data {
     /// Empty in a journal written before the parameter existed.
     #[serde(default)]
     connector_metadata: Vec<Option<String>>,
+    /// For each chunk, `None` for a chunk of data, or the idempotency key of
+    /// the request whose data precedes it, for a chunk with no data.  Empty
+    /// in a journal written before idempotency keys existed.
+    #[serde(default)]
+    keys: Vec<Option<JournaledKey>>,
 }
 
-impl From<Vec<JournaledChunk>> for Data {
-    fn from(chunks: Vec<JournaledChunk>) -> Self {
-        Self {
-            connector_metadata: chunks
-                .iter()
-                .map(|chunk| chunk.connector_metadata.as_deref().map(str::to_string))
-                .collect(),
-            chunks: chunks
-                .into_iter()
-                .map(|chunk| ByteBuf::from(chunk.data))
-                .collect(),
+impl Data {
+    /// The journal entry for `entries`, which the endpoint queued at
+    /// `timestamps`.
+    fn new(entries: Vec<QueuedEntry>, timestamps: &[DateTime<Utc>]) -> Self {
+        let mut data = Self {
+            chunks: Vec::new(),
+            connector_metadata: Vec::new(),
+            keys: Vec::new(),
+        };
+        for (entry, timestamp) in entries.into_iter().zip(timestamps) {
+            for chunk in entry.chunks {
+                data.chunks.push(ByteBuf::from(chunk));
+                data.connector_metadata
+                    .push(entry.connector_metadata.as_deref().map(str::to_string));
+                data.keys.push(None);
+            }
+            if let Some((key, outcome)) = entry.key {
+                data.chunks.push(ByteBuf::new());
+                data.connector_metadata.push(None);
+                data.keys.push(Some(JournaledKey {
+                    key: key.as_str().to_string(),
+                    at_ms: timestamp.timestamp_millis(),
+                    outcome,
+                }));
+            }
         }
+        data
     }
 }
 
@@ -522,7 +823,7 @@ mod test {
 
     use feldera_adapterlib::ConnectorMetadata;
     use feldera_adapterlib::catalog::StagedBuffers;
-    use feldera_adapterlib::format::{InputBuffer, ParseError, Parser, Splitter};
+    use feldera_adapterlib::format::{BufferSize, InputBuffer, ParseError, Parser, Splitter};
     use feldera_sqllib::FlatVariant;
     use feldera_types::program_schema::Relation;
     use feldera_types::transport::http::HttpInputConfig;
@@ -530,10 +831,21 @@ mod test {
     use proptest::prelude::*;
     use serde_bytes::ByteBuf;
 
-    use super::{Data, HttpInputEndpoint, REPLAY_GATES, RequestMetadata};
+    use super::{
+        CheckpointedKey, Data, HttpInputEndpoint, HttpResumeInfo, Outcome, REPLAY_GATES,
+        RequestMetadata,
+    };
     use crate::TransportInputEndpoint;
+    use crate::format::LineSplitter;
+    use crate::server::PipelineError;
     use crate::test::{MockInputConsumer, wait};
+    use crate::transport::http::IdempotencyKey;
     use crate::transport::{InputReader, InputReaderCommand};
+    use actix_web::error::PayloadError;
+    use actix_web::web::Bytes;
+    use futures_util::{Stream, StreamExt, stream};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     /// Returns what the VARIANT JSON parser of `feldera-sqllib` reads from
     /// `json`, with the errors that `RequestMetadata::parse` reports: the
@@ -754,6 +1066,7 @@ mod test {
             connector_metadata: vec![Some(
                 r#"{"x": 123456789012345678901234567890123456789}"#.to_string(),
             )],
+            keys: Vec::new(),
         };
         reader.request(InputReaderCommand::Replay {
             metadata: serde_json::Value::Null,
@@ -823,5 +1136,359 @@ mod test {
             ),
             "{error}"
         );
+    }
+
+    /// A parser that counts the lines that the endpoint flushes, and reports
+    /// a parse error for each line `bad`.
+    struct LineCounter {
+        lines: Arc<AtomicUsize>,
+    }
+
+    /// The lines of one chunk.  Flushing them adds them to `lines`.
+    struct Lines {
+        count: usize,
+        lines: Arc<AtomicUsize>,
+    }
+
+    impl InputBuffer for Lines {
+        fn flush(&mut self) -> anyhow::Result<()> {
+            self.lines
+                .fetch_add(std::mem::take(&mut self.count), Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn len(&self) -> BufferSize {
+            BufferSize {
+                records: self.count,
+                bytes: 0,
+            }
+        }
+
+        fn hash(&self, _hasher: &mut dyn std::hash::Hasher) {}
+
+        fn take_some(&mut self, _n: usize) -> Option<Box<dyn InputBuffer>> {
+            unreachable!("the queue does not split entries")
+        }
+    }
+
+    impl Parser for LineCounter {
+        fn parse(
+            &mut self,
+            data: &[u8],
+            _metadata: Option<ConnectorMetadata>,
+        ) -> (Option<Box<dyn InputBuffer>>, Vec<ParseError>) {
+            let mut errors = Vec::new();
+            let mut count = 0;
+            for line in data.split(|c| *c == b'\n').filter(|line| !line.is_empty()) {
+                count += 1;
+                if line == b"bad" {
+                    errors.push(ParseError::text_envelope_error(
+                        "bad line".into(),
+                        "bad",
+                        None,
+                    ));
+                }
+            }
+            let buffer = (count > 0).then(|| {
+                Box::new(Lines {
+                    count,
+                    lines: self.lines.clone(),
+                }) as Box<dyn InputBuffer>
+            });
+            (buffer, errors)
+        }
+
+        fn stage(&self, _buffers: Vec<Box<dyn InputBuffer>>) -> Box<dyn StagedBuffers> {
+            unreachable!("the test does not flush the queue")
+        }
+
+        fn splitter(&self) -> Box<dyn Splitter> {
+            Box::new(LineSplitter)
+        }
+
+        fn fork(&self) -> Box<dyn Parser> {
+            unreachable!("the endpoint parses on one thread")
+        }
+    }
+
+    /// Opens an HTTP input endpoint named `name`, which starts paused.
+    /// Returns it with the number of lines that it flushed, which
+    /// [flushed_lines] updates.
+    fn open_line_counter(name: &str) -> (HttpInputEndpoint, Arc<AtomicUsize>) {
+        open_line_counter_with(name, None)
+    }
+
+    /// Like [open_line_counter], with the `resume_info` of a checkpoint.
+    fn open_line_counter_with(
+        name: &str,
+        resume_info: Option<serde_json::Value>,
+    ) -> (HttpInputEndpoint, Arc<AtomicUsize>) {
+        let lines = Arc::new(AtomicUsize::new(0));
+        let endpoint = HttpInputEndpoint::new(HttpInputConfig {
+            name: name.to_string(),
+        });
+        // A broken body reports an error that is not fatal.
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new(|fatal, error| assert!(!fatal, "{error}"))));
+        endpoint
+            .open(
+                Box::new(consumer),
+                Box::new(LineCounter {
+                    lines: lines.clone(),
+                }),
+                Relation::empty(),
+                resume_info,
+            )
+            .unwrap();
+        (endpoint, lines)
+    }
+
+    /// Flushes the queue of `endpoint`, as a step would, and returns the
+    /// number of lines that it flushed so far.
+    fn flushed_lines(endpoint: &HttpInputEndpoint, lines: &AtomicUsize) -> usize {
+        let guard = endpoint.inner.details.lock().unwrap();
+        let queue = &guard.as_ref().unwrap().queue;
+        while !queue.is_empty() {
+            queue.flush_with_aux();
+        }
+        lines.load(Ordering::Acquire)
+    }
+
+    /// A request body made of `parts`.
+    fn body(parts: &[&str]) -> impl Stream<Item = Result<Bytes, PayloadError>> + Unpin + use<> {
+        stream::iter(
+            parts
+                .iter()
+                .map(|part| Ok(Bytes::from(part.to_string())))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A request body made of `parts` that then breaks, as when the client
+    /// hangs up.
+    fn broken_body(
+        parts: &[&str],
+    ) -> impl Stream<Item = Result<Bytes, PayloadError>> + Unpin + use<> {
+        body(parts).chain(stream::iter([Err(PayloadError::Incomplete(None))]))
+    }
+
+    fn key(key: &str) -> Option<IdempotencyKey> {
+        Some(IdempotencyKey::parse(key.as_bytes()).unwrap())
+    }
+
+    /// A second request with the key of an applied request is not applied,
+    /// and gets the answer of the first one.
+    #[tokio::test]
+    async fn idempotency_key_applies_data_once() {
+        let (endpoint, lines) = open_line_counter("key-once");
+        for _ in 0..2 {
+            endpoint
+                .complete_request(body(&["a\nb\n", "c\n"]), true, None, key("k"))
+                .await
+                .unwrap();
+            assert_eq!(flushed_lines(&endpoint, &lines), 3);
+        }
+
+        // The same data in other pieces is the same request.
+        endpoint
+            .complete_request(body(&["a\n", "b\nc\n"]), true, None, key("k"))
+            .await
+            .unwrap();
+        assert_eq!(flushed_lines(&endpoint, &lines), 3);
+
+        // Another key, or no key, applies the data again.
+        endpoint
+            .complete_request(body(&["a\nb\nc\n"]), true, None, key("other"))
+            .await
+            .unwrap();
+        endpoint
+            .complete_request(body(&["a\nb\nc\n"]), true, None, None)
+            .await
+            .unwrap();
+        assert_eq!(flushed_lines(&endpoint, &lines), 9);
+    }
+
+    /// A second request with the key of an applied request, but other data or
+    /// other connector metadata, is refused.
+    #[tokio::test]
+    async fn idempotency_key_with_other_data_is_refused() {
+        let (endpoint, lines) = open_line_counter("key-other-data");
+        let metadata = || Some(RequestMetadata::parse(r#"{"a": 1}"#).unwrap());
+        endpoint
+            .complete_request(body(&["a\n"]), true, metadata(), key("k"))
+            .await
+            .unwrap();
+        for (data, metadata) in [("b\n", metadata()), ("a\n", None)] {
+            let error = endpoint
+                .complete_request(body(&[data]), true, metadata, key("k"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, PipelineError::IdempotencyKeyMismatch { .. }),
+                "{error}"
+            );
+        }
+        assert_eq!(flushed_lines(&endpoint, &lines), 1);
+    }
+
+    /// A second request with the key of a request that had parse errors gets
+    /// the same errors, and is not applied.
+    #[tokio::test]
+    async fn idempotency_key_repeats_parse_errors() {
+        let (endpoint, lines) = open_line_counter("key-parse-errors");
+        for _ in 0..2 {
+            let error = endpoint
+                .complete_request(body(&["a\nbad\n"]), true, None, key("k"))
+                .await
+                .unwrap_err();
+            let PipelineError::ParseErrors { num_errors, errors } = error else {
+                panic!("{error}")
+            };
+            assert_eq!((num_errors, errors.len()), (1, 1));
+            assert_eq!(flushed_lines(&endpoint, &lines), 2);
+        }
+    }
+
+    /// A request that fails before it pushes data leaves its key free, so
+    /// that a retry applies the data.
+    #[tokio::test]
+    async fn idempotency_key_of_failed_request_is_free() {
+        let (endpoint, lines) = open_line_counter("key-failed");
+        // The body breaks before the end of its first line.
+        endpoint
+            .complete_request(broken_body(&["a"]), true, None, key("k"))
+            .await
+            .unwrap_err();
+        assert_eq!(flushed_lines(&endpoint, &lines), 0);
+        endpoint
+            .complete_request(body(&["a\n"]), true, None, key("k"))
+            .await
+            .unwrap();
+        assert_eq!(flushed_lines(&endpoint, &lines), 1);
+    }
+
+    /// A request with a key pushes its data as one queue entry at the end of
+    /// its body.  So a request whose body breaks pushes nothing and frees its
+    /// key, and a retry applies all of the data.
+    #[tokio::test]
+    async fn idempotency_key_pushes_all_or_nothing() {
+        let (endpoint, lines) = open_line_counter("key-atomic");
+        endpoint
+            .complete_request(broken_body(&["a\n", "b\n", "c"]), true, None, key("k"))
+            .await
+            .unwrap_err();
+        assert_eq!(endpoint._queue_len(), 0);
+        assert_eq!(flushed_lines(&endpoint, &lines), 0);
+
+        endpoint
+            .complete_request(body(&["a\n", "b\n", "c\n"]), true, None, key("k"))
+            .await
+            .unwrap();
+        assert_eq!(endpoint._queue_len(), 1);
+        assert_eq!(flushed_lines(&endpoint, &lines), 3);
+
+        // Without a key, each chunk is an entry of its own.
+        endpoint
+            .complete_request(body(&["a\n", "b\n", "c\n"]), true, None, None)
+            .await
+            .unwrap();
+        assert!(endpoint._queue_len() > 1);
+        assert_eq!(flushed_lines(&endpoint, &lines), 6);
+    }
+
+    /// A key from a checkpoint expires 24 h after its request ended, even on
+    /// a host that booted since then.
+    #[tokio::test]
+    async fn checkpointed_key_expires_by_its_end_time() {
+        let checkpointed = |key: &str, ended_ms: i64| CheckpointedKey {
+            key: key.to_string(),
+            ended_ms,
+            // Matches no body, so a request with a key that is still there
+            // is refused.
+            outcome: Outcome {
+                fingerprint: 0,
+                num_errors: 0,
+                errors: Vec::new(),
+            },
+        };
+        let resume_info = serde_json::to_value(HttpResumeInfo {
+            idempotency_keys: vec![
+                checkpointed("old", 0),
+                checkpointed("new", chrono::Utc::now().timestamp_millis() - 3_600_000),
+            ],
+        })
+        .unwrap();
+        let (endpoint, lines) = open_line_counter_with("key-expiry", Some(resume_info));
+
+        let error = endpoint
+            .complete_request(body(&["a\n"]), true, None, key("new"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, PipelineError::IdempotencyKeyMismatch { .. }),
+            "{error}"
+        );
+        endpoint
+            .complete_request(body(&["a\n"]), true, None, key("old"))
+            .await
+            .unwrap();
+        assert_eq!(flushed_lines(&endpoint, &lines), 1);
+    }
+
+    /// A request that is dropped, as when actix drops the handler of a
+    /// client that went away, leaves its key free.
+    #[tokio::test]
+    async fn idempotency_key_of_dropped_request_is_free() {
+        let (endpoint, lines) = open_line_counter("key-dropped");
+        // The endpoint is paused, so the request waits until the timeout
+        // drops it.
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            endpoint.complete_request(body(&["a\n"]), false, None, key("k")),
+        )
+        .await
+        .unwrap_err();
+        endpoint
+            .complete_request(body(&["a\n"]), true, None, key("k"))
+            .await
+            .unwrap();
+        assert_eq!(flushed_lines(&endpoint, &lines), 1);
+    }
+
+    /// A second request with the key of a request that waits for the paused
+    /// endpoint is refused as in progress, without pushing data.  After the
+    /// first request ends, a request with the key gets its outcome.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idempotency_key_of_running_request_is_in_progress() {
+        let (endpoint, lines) = open_line_counter("key-in-progress");
+        let first = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move {
+                endpoint
+                    .complete_request(body(&["a\n"]), false, None, key("k"))
+                    .await
+            }
+        });
+        // Let the first request claim the key.
+        wait(|| endpoint.inner.keys.lock().unwrap().len() == 1, 10_000).unwrap();
+
+        // Even with `force`, the second request does not push.
+        let error = endpoint
+            .complete_request(body(&["a\n"]), true, None, key("k"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, PipelineError::IdempotencyKeyInProgress { .. }),
+            "{error}"
+        );
+        assert_eq!(flushed_lines(&endpoint, &lines), 0);
+
+        endpoint.request(InputReaderCommand::Extend);
+        first.await.unwrap().unwrap();
+        endpoint
+            .complete_request(body(&["a\n"]), true, None, key("k"))
+            .await
+            .unwrap();
+        assert_eq!(flushed_lines(&endpoint, &lines), 1);
     }
 }
