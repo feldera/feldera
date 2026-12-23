@@ -78,6 +78,7 @@ import org.dbsp.sqlCompiler.circuit.DBSPCircuit;
 import org.dbsp.sqlCompiler.circuit.annotation.Annotations;
 import org.dbsp.sqlCompiler.circuit.annotation.JoinStrategy;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAsofJoinOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPAtomicSumOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPAggregateZeroOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.DBSPDeclaration;
@@ -1289,17 +1290,19 @@ public class CalciteToDBSPCompiler extends RelVisitor
             first = false;
         }
 
-        DBSPSumOperator sum = new DBSPSumOperator(node, inputs);
+        // The inputs may produce their rows in different steps of a transaction.
+        // A DBSPSumOperator would let its readers evaluate rows that the subtraction removes.
+        DBSPAtomicSumOperator difference = new DBSPAtomicSumOperator(node, inputs);
         final DBSPSimpleOperator result;
-        this.addOperator(sum);
+        this.addOperator(difference);
         if (minus.all) {
-            DBSPDifferentiateOperator diff = new DBSPDifferentiateOperator(node, sum.outputPort());
+            DBSPDifferentiateOperator diff = new DBSPDifferentiateOperator(node, difference.outputPort());
             this.addOperator(diff);
             DBSPPositiveOperator pos = new DBSPPositiveOperator(node, diff.outputPort());
             this.addOperator(pos);
             result = new DBSPIntegrateOperator(node.getFinal(), pos.outputPort());
         } else {
-            result = new DBSPStreamDistinctOperator(node.getFinal(), sum.outputPort());
+            result = new DBSPStreamDistinctOperator(node.getFinal(), difference.outputPort());
         }
         this.assignOperator(minus, result);
     }
@@ -2346,20 +2349,22 @@ public class CalciteToDBSPCompiler extends RelVisitor
         DBSPSimpleOperator neg = new DBSPNegateOperator(node, right.outputPort());
         this.addOperator(neg);
         inputs.add(neg.outputPort());
-        DBSPSumOperator sum = new DBSPSumOperator(node, inputs);
-        this.addOperator(sum);
+        // 'right' may produce its rows in a later step of a transaction than 'left'.
+        // A DBSPSumOperator would let its readers evaluate rows of 'left' that 'right' removes.
+        DBSPAtomicSumOperator difference = new DBSPAtomicSumOperator(node, inputs);
+        this.addOperator(difference);
         if (!needsDistinct)
-            return sum;
+            return difference;
 
         final DBSPSimpleOperator result;
         if (all) {
-            DBSPDifferentiateOperator diff = new DBSPDifferentiateOperator(node, sum.outputPort());
+            DBSPDifferentiateOperator diff = new DBSPDifferentiateOperator(node, difference.outputPort());
             this.addOperator(diff);
             DBSPPositiveOperator pos = new DBSPPositiveOperator(node, diff.outputPort());
             this.addOperator(pos);
             result = new DBSPIntegrateOperator(node.getFinal(), pos.outputPort());
         } else {
-            result = new DBSPStreamDistinctOperator(node.getFinal(), sum.outputPort());
+            result = new DBSPStreamDistinctOperator(node.getFinal(), difference.outputPort());
         }
         this.addOperator(result);
         return result;

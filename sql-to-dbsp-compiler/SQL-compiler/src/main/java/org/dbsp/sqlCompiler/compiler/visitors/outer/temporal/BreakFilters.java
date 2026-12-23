@@ -2,7 +2,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.temporal;
 
 import org.dbsp.sqlCompiler.circuit.OutputPort;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
-import org.dbsp.sqlCompiler.circuit.operator.DBSPSubtractOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPNegateOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSumOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Simplify;
@@ -62,10 +62,6 @@ public class BreakFilters extends CircuitCloneVisitor {
                         new DBSPFilterOperator(filter.getRelNode(), second, input);
                 this.addOperator(secondFilter);
 
-                DBSPSumOperator sum = new DBSPSumOperator(
-                        filter.getRelNode(), firstFilter.outputPort(), secondFilter.outputPort());
-                this.addOperator(sum);
-
                 boolean nullable = bin.left.getType().mayBeNull || bin.right.getType().mayBeNull;
                 DBSPClosureExpression and =
                         new DBSPBinaryExpression(first.getNode(), DBSPTypeBool.create(nullable), DBSPOpcode.AND,
@@ -74,10 +70,16 @@ public class BreakFilters extends CircuitCloneVisitor {
                         new DBSPFilterOperator(filter.getRelNode(), and, input);
                 this.addOperator(thirdFilter);
 
-                DBSPSubtractOperator sub = new DBSPSubtractOperator(
-                        filter.getRelNode(), sum.outputPort(), thirdFilter.outputPort());
+                DBSPNegateOperator negated =
+                        new DBSPNegateOperator(filter.getRelNode(), thirdFilter.outputPort());
+                this.addOperator(negated);
+
+                // The sum does not need to be atomic: a row of filter(a && b) is also in filter(a)
+                // and in filter(b), so the subtraction does not remove rows from the result.
                 // Notice that no DISTINCT is necessary
-                this.map(filter, sub);
+                DBSPSumOperator sum = new DBSPSumOperator(filter.getRelNode(),
+                        firstFilter.outputPort(), secondFilter.outputPort(), negated.outputPort());
+                this.map(filter, sum);
                 return;
             }
         }

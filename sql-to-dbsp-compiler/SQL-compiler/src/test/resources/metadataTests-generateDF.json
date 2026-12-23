@@ -131,7 +131,7 @@
       ],
       "persistent_id": "846f657032b4a8d58432c4914cec8b21e5acac396342f15bde80158d2ef91b4d"
     }, "s7": {
-      "operation": "atomic_sum",
+      "operation": "sum",
       "inputs": [
         { "node": "s6", "output": 0 },
         { "node": "s5", "output": 0 },
@@ -143,11 +143,23 @@
       "positions": [
         {"start_line_number":2,"start_column":25,"end_line_number":2,"end_column":33}
       ],
-      "persistent_id": "179258bf40fafaebeee5addd1a59a1afbdba805e708f1c35df5a6518a78f125c"
+      "persistent_id": "a89d8d8781f82a31c0fe12020a1748681d5b98b35284bb92d79934e6330b6257"
     }, "s8": {
-      "operation": "inspect",
+      "operation": "accumulate_concat_zsets",
       "inputs": [
         { "node": "s7", "output": 0 }
+      ],
+      "calcite": {
+        "partial": 3
+      },
+      "positions": [
+        {"start_line_number":2,"start_column":25,"end_line_number":2,"end_column":33}
+      ],
+      "persistent_id": "61fc8ab8e24846dc2cdd0c87e7dcb11dd68bd7dce7e92e599aa3d33075bc3ac3"
+    }, "s9": {
+      "operation": "inspect",
+      "inputs": [
+        { "node": "s8", "output": 0 }
       ],
       "view": "v",
       "calcite": {
@@ -156,8 +168,8 @@
       "positions": [
         {"start_line_number":2,"start_column":1,"end_line_number":2,"end_column":40}
       ],
-      "persistent_id": "1fc18cb208f340bccdf5a06a3bca5c0404aef83fb1bff81674fdae89f4aa8875"
-    }, "s9": {
+      "persistent_id": "7c8676a8e4fbef65729752b1198c2d4e8dfde4872f66ccf2fe594bc6f18ea259"
+    }, "s10": {
       "operation": "incremental_constant",
       "inputs": [],
       "calcite": {
@@ -165,10 +177,10 @@
       },
       "positions": [],
       "persistent_id": "f11bcf8ec65979e96fa2b731905e9ce3c0652db849b907c7887295c8241eb2a6"
-    }, "s10": {
+    }, "s11": {
       "operation": "inspect",
       "inputs": [
-        { "node": "s9", "output": 0 }
+        { "node": "s10", "output": 0 }
       ],
       "view": "error_view",
       "calcite": {

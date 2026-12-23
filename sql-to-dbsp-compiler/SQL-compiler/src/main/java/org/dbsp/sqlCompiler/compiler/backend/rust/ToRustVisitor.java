@@ -1981,9 +1981,16 @@ public class ToRustVisitor extends CircuitVisitor {
 
     @Override
     public VisitDecision preorder(DBSPAtomicSumOperator operator) {
-        // Implement as a pair of operators:
-        // - accumulate_concat_zsets
-        // - shard
+        throw new InternalCompilerError("Should have been lowered", operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPSubtractOperator operator) {
+        throw new InternalCompilerError("Should have been lowered", operator);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPAccumulateConcatOperator operator) {
         this.computeHash(operator);
         this.innerVisitor.setOperatorContext(operator);
         DBSPType streamType = this.streamType(operator);
@@ -1992,18 +1999,13 @@ public class ToRustVisitor extends CircuitVisitor {
                 .append(operator.getNodeName(this.preferHash))
                 .append(": ");
         streamType.accept(this.innerVisitor);
-        this.builder.append(" = circuit.accumulate_concat_zsets")
-                .append("(&[");
-        for (int i = 0; i < operator.inputs.size(); i++) {
-            if (i > 0)
-                this.builder.append(", ");
-            this.builder.append("(").append(this.getInputName(operator, i))
-                    .append(".clone(), true)");
-        }
-        this.builder.append("])")
-                .newline()
+        this.builder.append(" = circuit.")
+                .append(operator.operation)
+                .append("(&[(")
+                .append(this.getInputName(operator, 0))
+                .append(".shard(), true)])")
                 .append(this.markDistinct(operator))
-                .append(".shard();");
+                .append(";");
         this.tagStream(operator);
         this.innerVisitor.setOperatorContext(null);
         return VisitDecision.STOP;
