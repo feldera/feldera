@@ -10,6 +10,8 @@ Source edition can be found on github.
 
 ## Unreleased
 
+## v0.400.0
+
 - Pipeline status: `connector_stats` in `deployment_runtime_status_details`
   now lists the connectors that have a fatal error (`failed`) and the
   connectors that are unhealthy (`unhealthy`).  Before, a connector could
