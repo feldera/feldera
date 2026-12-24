@@ -11929,3 +11929,67 @@ async fn pipeline_config_program_info_takes_the_circuit_ir() {
         LARGE_CIRCUIT_IR_BYTES / MIB
     );
 }
+
+/// `get_pipeline_program_info_text` returns the stored JSON text unchanged, `None` for a
+/// pipeline without program information, and an error for an unknown pipeline.
+#[tokio::test]
+async fn get_pipeline_program_info_text_returns_stored_text() {
+    let handle = test_setup().await;
+    let tenant_id = TenantRecord::default().id;
+    // Text that the manager does not write: key order, spaces and escapes are kept.
+    let program_info_text =
+        r#" {"schema": {"inputs": [], "outputs": []}, "main_rust": "fn \u006dain() {}"} "#;
+    for name in ["compiled", "not_compiled"] {
+        let mut descr = PipelineDescr::test_descr();
+        descr.name = name.to_string();
+        handle
+            .db
+            .new_pipeline(tenant_id, Uuid::now_v7(), "v0", descr)
+            .await
+            .unwrap();
+    }
+    handle
+        .db
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE pipeline SET program_info = $1 WHERE name = 'compiled'",
+            &[&program_info_text],
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        handle
+            .db
+            .get_pipeline_program_info_text(tenant_id, "compiled")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(program_info_text)
+    );
+    assert_eq!(
+        handle
+            .db
+            .get_pipeline_program_info_text(tenant_id, "not_compiled")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // An unknown pipeline, and a pipeline of another tenant.
+    let other_tenant = TenantId(Uuid::now_v7());
+    for (tenant_id, name) in [(tenant_id, "missing"), (other_tenant, "compiled")] {
+        let error = handle
+            .db
+            .get_pipeline_program_info_text(tenant_id, name)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, DBError::UnknownPipelineName { pipeline_name } if pipeline_name == name),
+            "{name}: {error:?}"
+        );
+    }
+}

@@ -743,6 +743,26 @@ mod tests {
         ));
     }
 
+    /// A lineage that this manager cannot read does not make the program information
+    /// invalid, and is kept as it is.
+    #[test]
+    fn program_info_validation_ignores_lineage() {
+        for lineage in [
+            json!({"version": [2, 0], "relations": "a new shape"}),
+            json!({"relations": 5}),
+            json!([1, "a"]),
+        ] {
+            let value = json!({
+                "schema": {"inputs": [], "outputs": []},
+                "input_connectors": {},
+                "output_connectors": {},
+                "dataflow": {"calcite_plan": {}, "mir": {}, "lineage": lineage},
+            });
+            let program_info = validate_program_info(&value).unwrap();
+            assert_eq!(program_info.dataflow.unwrap().lineage, Some(lineage));
+        }
+    }
+
     #[test]
     fn deployment_config_validation() {
         // PipelineConfig -> JSON -> PipelineConfig is the same as original

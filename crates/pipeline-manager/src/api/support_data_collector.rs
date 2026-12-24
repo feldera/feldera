@@ -1,5 +1,7 @@
 use crate::api::endpoints::config::Configuration;
-use crate::api::endpoints::pipeline_interaction::extract_pipeline_dataflow_graph;
+use crate::api::endpoints::pipeline_interaction::{
+    extract_pipeline_dataflow_graph, extract_pipeline_lineage,
+};
 use crate::api::error::ApiError;
 use crate::api::main::ServerState;
 use crate::db::error::DBError;
@@ -103,6 +105,11 @@ pub struct SupportBundleParameters {
     /// configuration the SQL program, the UDF code, the generated Rust code,
     /// and the code excerpts in the compiler messages. The dataflow graph is a
     /// separate item, controlled by `dataflow_graph`.
+    ///
+    /// When the bundle includes the source code (`pipeline_config` and
+    /// `source_code` are both true), it also includes the lineage of the
+    /// program as `lineage.json`. The file holds `null` for a program compiled
+    /// before the compiler computed lineage.
     #[serde(default = "collect")]
     pub source_code: bool,
 
@@ -138,6 +145,13 @@ pub struct SupportBundleParameters {
     /// Whether to collect the pipeline monitor event history (default: true)
     #[serde(default = "collect")]
     pub pipeline_events: bool,
+}
+
+impl SupportBundleParameters {
+    /// Whether the bundle includes the program source code and its lineage.
+    fn includes_source_code(&self) -> bool {
+        self.pipeline_config && self.source_code
+    }
 }
 
 impl Default for SupportBundleParameters {
@@ -654,12 +668,13 @@ pub struct SupportBundleData {
     pub system_config: BundleResult<Vec<u8>>,
     pub dataflow_graph: BundleResult<Vec<u8>>,
     pub pipeline_events: BundleResult<Vec<u8>>,
+    pub lineage: BundleResult<Vec<u8>>,
 }
 
 impl SupportBundleData {
     /// Current stored collection version; the exported file schemas stay the same.
     pub const fn current_version() -> u32 {
-        6
+        7
     }
 
     /// Collections at this version or later were written with this scrub;
@@ -682,6 +697,7 @@ impl SupportBundleData {
             system_config: Ok(vec![16, 17, 18]),
             dataflow_graph: Ok(vec![19, 20, 21]),
             pipeline_events: Ok(b"[]".to_vec()),
+            lineage: Ok(b"null".to_vec()),
         }
     }
 }
@@ -721,6 +737,8 @@ impl<'de> serde::Deserialize<'de> for SupportBundleData {
             dataflow_graph: Option<BundleResult<Vec<u8>>>,
             #[serde(default)]
             pipeline_events: Option<BundleResult<Vec<u8>>>,
+            #[serde(default)]
+            lineage: Option<BundleResult<Vec<u8>>>,
         }
 
         let helper = Helper::deserialize(deserializer)?;
@@ -742,6 +760,7 @@ impl<'de> serde::Deserialize<'de> for SupportBundleData {
             system_config: helper.system_config.unwrap_or_else(missing_field_error),
             dataflow_graph: helper.dataflow_graph.unwrap_or_else(missing_field_error),
             pipeline_events: helper.pipeline_events.unwrap_or_else(missing_field_error),
+            lineage: helper.lineage.unwrap_or_else(missing_field_error),
         })
     }
 }
@@ -768,6 +787,7 @@ impl SupportBundleData {
             system_config,
             dataflow_graph,
             pipeline_events,
+            lineage,
         ) = tokio::join!(
             // Profiles can be very large: fetching them one after another keeps the
             // pipeline memory bounded.
@@ -831,6 +851,13 @@ impl SupportBundleData {
                     skipped()
                 }
             },
+            async {
+                if params.includes_source_code() {
+                    Self::collect_lineage(state, tenant_id, pipeline_name).await
+                } else {
+                    skipped()
+                }
+            },
         );
 
         Ok(SupportBundleData {
@@ -846,6 +873,7 @@ impl SupportBundleData {
             system_config,
             dataflow_graph,
             pipeline_events,
+            lineage,
         }
         .redact_diagnostics())
     }
@@ -869,6 +897,7 @@ impl SupportBundleData {
             &mut self.system_config,
             &mut self.dataflow_graph,
             &mut self.pipeline_events,
+            &mut self.lineage,
         ] {
             redact_failure_reason(result);
         }
@@ -1019,6 +1048,17 @@ impl SupportBundleData {
             .await
             .map_err(|e| e.to_string())
             .map(json_prettify)
+    }
+
+    async fn collect_lineage(
+        state: &ServerState,
+        tenant_id: TenantId,
+        pipeline_name: &str,
+    ) -> BundleResult<Vec<u8>> {
+        let lineage = extract_pipeline_lineage(state, tenant_id, pipeline_name)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::to_vec(&lineage).map_err(|e| format!("Failed to serialize lineage: {e}"))
     }
 
     /// Snapshot the pipeline monitor event history via the database. Bypasses
@@ -1236,6 +1276,25 @@ impl SupportBundleData {
             }
         } else {
             summary.skipped("pipeline_events.json");
+        }
+
+        // The lineage goes with the source code. Bundle data of version 6 or
+        // older has no lineage: a bundle with source code then shows the
+        // lineage as failed, with the "missing field" message.
+        if params.includes_source_code() {
+            match &self.lineage {
+                Ok(content) => {
+                    let _ = add_to_zip("lineage.json", Bytes(content, Deflated));
+                    summary.collected("lineage.json");
+                }
+                Err(e) => {
+                    if e != SKIPPED_BY_USER {
+                        summary.failed("lineage.json", e.clone());
+                    }
+                }
+            }
+        } else {
+            summary.skipped("lineage.json");
         }
 
         Ok(summary)
@@ -1868,6 +1927,7 @@ mod tests {
             system_config: Ok(vec![10, 11, 12]),
             dataflow_graph: Ok(vec![13, 14, 15]),
             pipeline_events: Ok(vec![16, 17, 18]),
+            lineage: Ok(b"null".to_vec()),
         };
 
         let serialized = rmp_serde::to_vec(&original).unwrap();
@@ -1951,6 +2011,10 @@ mod tests {
         );
         assert_eq!(
             deserialized.pipeline_events,
+            Err("Missing from data source (field was added in newer version)".to_string())
+        );
+        assert_eq!(
+            deserialized.lineage,
             Err("Missing from data source (field was added in newer version)".to_string())
         );
     }
@@ -2257,6 +2321,7 @@ mod tests {
             system_config: Ok(vec![16, 17, 18]),
             dataflow_graph: Ok(vec![19, 20, 21]),
             pipeline_events: Ok(vec![22, 23, 24]),
+            lineage: Ok(b"null".to_vec()),
         };
 
         // Test with all parameters enabled
@@ -2275,10 +2340,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(summary.collected.len(), 9);
+        assert_eq!(summary.collected.len(), 10);
         assert_eq!(summary.failed.len(), 0);
         assert_eq!(summary.skipped.len(), 0);
-        assert_eq!(zip_entries.len(), 9);
+        assert_eq!(zip_entries.len(), 10);
 
         // The gzip-compressed JSON profile goes into the bundle as is,
         // stored rather than deflated.
@@ -2323,10 +2388,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(summary.collected.len(), 4);
+        // The lineage goes with the source code.
+        assert_eq!(summary.collected.len(), 5);
         assert_eq!(summary.failed.len(), 0);
         assert_eq!(summary.skipped.len(), 5);
-        assert_eq!(zip_entries.len(), 4);
+        assert_eq!(zip_entries.len(), 5);
     }
 
     #[tokio::test]
@@ -3539,9 +3605,12 @@ mod tests {
         .await
         .unwrap();
 
-        // Only pipeline_config and dataflow_graph should have actual data
+        // Only pipeline_config, dataflow_graph and the lineage should have actual
+        // data. The lineage goes with the source code. The test dataflow graph has
+        // no lineage.
         assert!(bundle.pipeline_config.is_ok());
         assert!(bundle.dataflow_graph.is_ok());
+        assert_eq!(bundle.lineage, Ok(b"null".to_vec()));
 
         // All others should be skipped
         assert_eq!(
@@ -3559,5 +3628,220 @@ mod tests {
             bundle.system_config.unwrap_err(),
             SKIPPED_BY_USER.to_string()
         );
+
+        // Test 4: Without the source code, the bundle has no lineage.
+        let params_no_source_code = SupportBundleParameters {
+            source_code: false,
+            ..params_custom
+        };
+        let bundle = SupportBundleData::collect(
+            &state,
+            &http_client,
+            tenant_id,
+            pipeline_name,
+            &params_no_source_code,
+        )
+        .await
+        .unwrap();
+        assert!(bundle.pipeline_config.is_ok());
+        assert_eq!(bundle.lineage.unwrap_err(), SKIPPED_BY_USER.to_string());
+    }
+
+    /// The bundle has the lineage only when it has the source code, also in the
+    /// background collections. A `lineage` parameter from an older client has no
+    /// effect.
+    #[test]
+    fn support_bundle_parameters_lineage() {
+        use actix_web::web::Query;
+        assert!(SupportBundleParameters::default().includes_source_code());
+        let query = |text: &str| Query::<SupportBundleParameters>::from_query(text).unwrap();
+        assert!(query("").includes_source_code());
+        assert!(query("lineage=false").includes_source_code());
+        assert!(!query("source_code=false").includes_source_code());
+        assert!(!query("pipeline_config=false").includes_source_code());
+        assert!(!query("source_code=false&lineage=true").includes_source_code());
+    }
+
+    /// The lineage entry for each state of the collected lineage and of the
+    /// source code parameters. Bundle data of version 6 or older has no lineage.
+    #[tokio::test]
+    async fn push_to_zip_lineage() {
+        const MISSING: &str = "Missing from data source (field was added in newer version)";
+        let lineage =
+            br#"{"version":[1,0],"kinds":["D:I"],"relations":[],"columns":[],"rows":[]}"#.to_vec();
+        /// (collected lineage, `pipeline_config` and `source_code` parameters,
+        /// summary list, failure reason)
+        type Case = (
+            BundleResult<Vec<u8>>,
+            (bool, bool),
+            &'static str,
+            Option<&'static str>,
+        );
+        let cases: [Case; 6] = [
+            (Ok(lineage.clone()), (true, true), "collected", None),
+            (Ok(lineage.clone()), (true, false), "skipped", None),
+            (Ok(lineage.clone()), (false, true), "skipped", None),
+            (
+                Err(MISSING.to_string()),
+                (true, true),
+                "failed",
+                Some(MISSING),
+            ),
+            (Err(SKIPPED_BY_USER.to_string()), (true, true), "none", None),
+            (
+                Err(SKIPPED_BY_USER.to_string()),
+                (true, false),
+                "skipped",
+                None,
+            ),
+        ];
+        for (collected, (pipeline_config, source_code), list, reason) in cases {
+            let case = format!(
+                "{collected:?}, pipeline_config={pipeline_config}, source_code={source_code}"
+            );
+            let mut data = SupportBundleData::test_data();
+            data.lineage = collected.clone();
+            let params = SupportBundleParameters {
+                pipeline_config,
+                source_code,
+                ..SupportBundleParameters::default()
+            };
+            let mut entries = Vec::new();
+            let summary = data
+                .push_to_zip(
+                    &mut |filename, content| {
+                        entries.push((filename.to_string(), entry_data(content)));
+                        Ok(())
+                    },
+                    &params,
+                )
+                .await
+                .unwrap();
+            let entry = entries.iter().find(|(name, _)| name == "lineage.json");
+            let failure = summary.failed.iter().find(|f| f.file == "lineage.json");
+            let lists = (
+                summary.collected.contains(&"lineage.json".to_string()),
+                failure.is_some(),
+                summary.skipped.contains(&"lineage.json".to_string()),
+            );
+            let expected = match list {
+                "collected" => (true, false, false),
+                "failed" => (false, true, false),
+                "skipped" => (false, false, true),
+                _ => (false, false, false),
+            };
+            assert_eq!(lists, expected, "{case}");
+            assert_eq!(failure.map(|f| f.reason.as_str()), reason, "{case}");
+            match (list, entry) {
+                ("collected", Some((_, (content, method)))) => {
+                    assert_eq!(content, &lineage, "{case}");
+                    assert_eq!(*method, zip::CompressionMethod::Deflated, "{case}");
+                }
+                ("collected", None) => panic!("{case}: no lineage.json"),
+                (_, Some(_)) => panic!("{case}: lineage.json in the bundle"),
+                (_, None) => {}
+            }
+        }
+    }
+
+    /// `collect` with the source code reads the lineage of each kind of stored
+    /// program information.
+    #[actix_web::test]
+    async fn collect_lineage() {
+        crate::ensure_default_crypto_provider();
+        let (db, _temp_dir) = setup_pg().await;
+        let db: Arc<crate::db::storage_postgres::StoragePostgres> = Arc::new(db);
+        let state: Arc<ServerState> = Arc::new(ServerState::test_state(db.clone()).await);
+        let tenant_id = TenantRecord::default().id;
+        // A field that this version does not know is kept: the lineage is not parsed.
+        let lineage = json!({
+            "version": [1, 1],
+            "kinds": ["D:I"],
+            "relations": [{"name": "t", "kind": "table", "columns": ["id"]}],
+            "columns": [[[]]],
+            "rows": [[]],
+            "connectors": [[{"name": "c", "transport": "datagen", "external": false}]],
+            "a_newer_field": [1, {"x": 2}]
+        });
+        let mut dataflow = test_dataflow_value();
+        dataflow["lineage"] = lineage.clone();
+        /// (pipeline, program_info, lineage or a part of the error)
+        type Case = (&'static str, Option<String>, Result<Vec<u8>, &'static str>);
+        // The manager stores no lineage that it cannot read, but the bundle serves what is
+        // stored, for example from a program that an older version compiled.
+        let unreadable = json!({"version": [2, 0], "relations": 5});
+        let mut unreadable_dataflow = test_dataflow_value();
+        unreadable_dataflow["lineage"] = unreadable.clone();
+        let cases: [Case; 6] = [
+            (
+                "with_lineage",
+                Some(json!({ "dataflow": dataflow }).to_string()),
+                Ok(serde_json::to_vec(&lineage).unwrap()),
+            ),
+            (
+                "unreadable_lineage",
+                Some(json!({ "dataflow": unreadable_dataflow }).to_string()),
+                Ok(serde_json::to_vec(&unreadable).unwrap()),
+            ),
+            (
+                "without_lineage",
+                Some(json!({ "dataflow": test_dataflow_value() }).to_string()),
+                Ok(b"null".to_vec()),
+            ),
+            (
+                "without_dataflow",
+                Some(json!({ "main_rust": "" }).to_string()),
+                Err("Dataflow graph is missing from pipeline"),
+            ),
+            ("not_compiled", None, Err("has not been compiled yet")),
+            (
+                "malformed",
+                Some(r#"{"dataflow": {"lineage": [}"#.to_string()),
+                Err("Invalid program info"),
+            ),
+        ];
+        let params = SupportBundleParameters {
+            collect: true,
+            limit: Some(1),
+            circuit_profile: false,
+            heap_profile: false,
+            metrics: false,
+            logs: false,
+            stats: false,
+            pipeline_config: true,
+            source_code: true,
+            system_config: false,
+            dataflow_graph: false,
+            pipeline_events: false,
+            no_user_data: false,
+        };
+        let http_client = awc::Client::default();
+        for (name, program_info, expected) in cases {
+            let mut descr = PipelineDescr::test_descr();
+            descr.name = name.to_string();
+            db.new_pipeline(tenant_id, Uuid::now_v7(), "v0", descr)
+                .await
+                .unwrap();
+            db.pool
+                .get()
+                .await
+                .unwrap()
+                .execute(
+                    "UPDATE pipeline SET program_info = $1 WHERE name = $2",
+                    &[&program_info, &name],
+                )
+                .await
+                .unwrap();
+            let bundle = SupportBundleData::collect(&state, &http_client, tenant_id, name, &params)
+                .await
+                .unwrap();
+            match expected {
+                Ok(content) => assert_eq!(bundle.lineage, Ok(content), "{name}"),
+                Err(message) => {
+                    let error = bundle.lineage.unwrap_err();
+                    assert!(error.contains(message), "{name}: {error}");
+                }
+            }
+        }
     }
 }

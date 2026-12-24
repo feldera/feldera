@@ -19,7 +19,7 @@ use crate::db::types::utils::{validate_program_config, validate_program_info};
 use crate::db::types::version::Version;
 use crate::error::source_error;
 use crate::has_unstable_feature;
-use feldera_ir::Dataflow;
+use feldera_ir::{Dataflow, Lineage};
 use feldera_types::config::PipelineConfigProgramInfo;
 use feldera_types::error::DetailedError;
 use futures_util::StreamExt;
@@ -965,7 +965,7 @@ pub(crate) async fn perform_sql_compilation(
 
         // Read dataflow.json
         let dataflow_str = read_file_content(&output_dataflow_file_path).await?;
-        let dataflow: Dataflow = serde_json::from_str(&dataflow_str).map_err(|e| {
+        let mut dataflow: Dataflow = serde_json::from_str(&dataflow_str).map_err(|e| {
             SqlCompilationError::SystemError(
                 CommonError::json_deserialization_error(
                     "dataflow.json from SQL compiler into struct Dataflow".to_string(),
@@ -974,6 +974,8 @@ pub(crate) async fn perform_sql_compilation(
                 .to_string(),
             )
         })?;
+
+        drop_invalid_lineage(&mut dataflow, pipeline_id);
 
         // For IR-only compilation (used to compute diffs), skip packaging the
         // generated Rust: only the schema, dataflow, and connectors are needed.
@@ -1064,6 +1066,22 @@ pub(crate) enum ValidateProgramResponse {
     /// A system error prevented validation (e.g., the runtime-specific SQL
     /// compiler could not be downloaded).
     SystemError { error: String },
+}
+
+/// Checks the lineage that the SQL compiler wrote, once and leniently. A lineage that this
+/// manager cannot read is dropped with a warning: no lineage problem fails the compilation.
+/// After this check, the manager stores and serves the lineage JSON as it is.
+fn drop_invalid_lineage(dataflow: &mut Dataflow, pipeline_id: PipelineId) {
+    let Some(lineage) = &dataflow.lineage else {
+        return;
+    };
+    if let Err(error) = Lineage::from_json(lineage) {
+        warn!(
+            pipeline_id = %pipeline_id,
+            "The SQL compiler wrote a lineage that is not valid. It is not stored: {error}"
+        );
+        dataflow.lineage = None;
+    }
 }
 
 /// Validate `program_code` by running the SQL compiler, without creating a
@@ -1246,6 +1264,7 @@ pub(crate) async fn cleanup_sql_compilation(
 
 #[cfg(test)]
 mod test {
+    use super::{Dataflow, PipelineId, Uuid, drop_invalid_lineage};
     use crate::auth::TenantRecord;
 
     /// At the SQL stage, a Gen-2 program with Rust UDFs waits for the Rust compiler to build
@@ -1280,6 +1299,72 @@ mod test {
         let pipeline = test.get_pipeline(tenant_id, toml_only).await;
         assert_eq!(pipeline.program_status, ProgramStatus::Success);
         assert!(pipeline.program_info_integrity_checksum.is_some());
+    }
+
+    /// A lineage that this manager can read is kept as the compiler wrote it, with the
+    /// fields that it does not know. Another lineage is dropped, and is no error. A program
+    /// without lineage stays without lineage.
+    #[test]
+    fn invalid_lineage_is_dropped() {
+        let pipeline_id = PipelineId(Uuid::nil());
+        let valid = serde_json::json!({
+            "version": [1, 4], "kinds": ["D:I"], "relations": [], "columns": [], "rows": [],
+            "a_newer_field": 1
+        });
+        let invalid = [
+            serde_json::json!({"version": [2, 0], "relations": []}),
+            serde_json::json!({"kinds": ["D:I"], "relations": [], "columns": [], "rows": []}),
+            serde_json::json!({"version": [1, 0], "relations": 5}),
+            // The version is no `[major, minor]` pair.
+            serde_json::json!({"version": [1], "kinds": ["D:I"], "relations": [],
+                               "columns": [], "rows": []}),
+            serde_json::json!({"version": "1.0", "kinds": ["D:I"], "relations": [],
+                               "columns": [], "rows": []}),
+            // The lineage is no object.
+            serde_json::Value::Null,
+            serde_json::json!([1, 0]),
+        ];
+        let mut dataflow = Dataflow::new(Default::default(), Default::default());
+        drop_invalid_lineage(&mut dataflow, pipeline_id);
+        assert_eq!(dataflow.lineage, None);
+        dataflow.lineage = Some(valid.clone());
+        drop_invalid_lineage(&mut dataflow, pipeline_id);
+        assert_eq!(dataflow.lineage, Some(valid));
+        for lineage in invalid {
+            dataflow.lineage = Some(lineage.clone());
+            drop_invalid_lineage(&mut dataflow, pipeline_id);
+            assert_eq!(dataflow.lineage, None, "{lineage}");
+        }
+    }
+
+    /// A lineage of the next minor version is kept: the unknown items of its open tuples
+    /// and its unknown fields are in the stored JSON, in the order of the compiler.
+    /// The JSON text is compact, because the manager does not keep the whitespace.
+    #[test]
+    fn valid_lineage_is_stored_as_the_compiler_wrote_it() {
+        let lineage_text = r#"{"zz_newer":{"b":1,"a":[2,1]},"version":[1,1,"x"],
+            "kinds":["D:I","D:T","I:Z"],
+            "relations":[{"name":"t","kind":"a_new_kind","columns":["c"],"extra":null}],
+            "columns":[[[[0,0,2,{"masked":true}]]]],"rows":[[]],"aa_first":true}"#;
+        let dataflow_text =
+            format!(r#"{{"calcite_plan":{{}},"mir":{{}},"lineage":{lineage_text}}}"#);
+        let mut dataflow: Dataflow = serde_json::from_str(&dataflow_text).unwrap();
+        drop_invalid_lineage(&mut dataflow, PipelineId(Uuid::nil()));
+        let stored = serde_json::to_string(&dataflow.lineage).unwrap();
+        let compact: String = {
+            let mut out = String::new();
+            let mut in_string = false;
+            for c in lineage_text.chars() {
+                if c == '"' {
+                    in_string = !in_string;
+                }
+                if in_string || !c.is_whitespace() {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        assert_eq!(stored, compact);
     }
 
     /// A jar unaccessed past the retention window is removed, a recently
