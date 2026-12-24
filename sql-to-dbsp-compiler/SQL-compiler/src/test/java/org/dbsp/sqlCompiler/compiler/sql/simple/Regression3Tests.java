@@ -2236,4 +2236,63 @@ public class Regression3Tests extends SqlIoTest {
                  8  |NULL   |NULL       | false
                  9  |NULL   |NULL       | false""");
     }
+
+    @Test
+    public void issue8505() {
+        // Needs CALCITE-7969.  On Postgres, with t0 = (1, 2, 3) and t1 = (3), (100), (200),
+        // the values of e are: 3, 200 for v0; 3 for v1; 3, 7, 8 for v2; none for v3
+        String error = "Not yet implemented: It looks like the compiler could not decorrelate this query.";
+        String tables = """
+                CREATE TABLE t0 (a INT, b INT, c INT);
+                CREATE TABLE t1 (x INT);
+                """;
+        this.statementsFailingInCompilation(tables + """
+                CREATE VIEW v0 AS SELECT a, b, c, e
+                FROM t0, UNNEST(ARRAY[c, (SELECT MAX(x) FROM t1)]) AS u (e);""", error);
+        this.statementsFailingInCompilation(tables + """
+                CREATE VIEW v1 AS SELECT a, b, c, e
+                FROM t0, UNNEST(ARRAY[CASE WHEN 3 IN (SELECT x FROM t1) THEN c ELSE 0 END]) AS u (e);""", error);
+        // The array uses the columns of a VALUES with a single row after optimizations
+        this.statementsFailingInCompilation(tables + """
+                CREATE VIEW v2 AS SELECT a, b, c, e
+                FROM t0, UNNEST((SELECT ARRAY[c, y, z] FROM (VALUES (5, 6), (7, 8)) AS w (y, z) WHERE y = 7)) AS u (e);""",
+                error);
+        // The subquery that computes the array has a filter on an outer column
+        this.statementsFailingInCompilation(tables + """
+                CREATE VIEW v3 AS SELECT a, b, c, e
+                FROM t0, UNNEST((SELECT ARRAY[c, y] FROM (SELECT 7 AS y) AS w WHERE a > 3)) AS u (e);""", error);
+        // The compiler used to fail with "Index in row out of bounds", since the outer table has a single column
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t0 (c INT);
+                CREATE TABLE t1 (x INT);
+                CREATE VIEW v AS SELECT c, e
+                FROM t0, UNNEST(ARRAY[c, (SELECT MAX(x) FROM t1)]) AS u (e);""", error);
+    }
+
+    @Test
+    public void issue8505supported() {
+        // Validated on Postgres
+        // The array uses no outer column
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (a INT);
+                CREATE TABLE t1 (x INT);
+                CREATE VIEW v AS SELECT a, e FROM t0, UNNEST(ARRAY[3 IN (SELECT x FROM t1)]) AS u (e);""");
+        ccs.stepWeightOne("""
+                INSERT INTO t0 VALUES (1), (5);
+                INSERT INTO t1 VALUES (3), (100);""", """
+                 a | e
+                -------
+                 1 | true
+                 5 | true""");
+        // This LogicalCorrelate remains in the optimized plan
+        ccs = this.getCCS("""
+                CREATE TABLE t0 (a INT, arr INT ARRAY);
+                CREATE VIEW v AS SELECT a, e
+                FROM t0, LATERAL (SELECT e FROM UNNEST(arr) AS u (e) WHERE e > t0.a) AS q;""");
+        ccs.stepWeightOne("INSERT INTO t0 VALUES (1, ARRAY[0, 1, 2]), (5, ARRAY[4, 9]);", """
+                 a | e
+                -------
+                 1 | 2
+                 5 | 9""");
+    }
 }
