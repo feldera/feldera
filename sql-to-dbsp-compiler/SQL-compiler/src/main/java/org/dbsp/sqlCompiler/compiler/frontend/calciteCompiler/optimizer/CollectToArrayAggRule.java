@@ -4,11 +4,14 @@ import com.google.common.collect.ImmutableList;
 import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.plan.RelRule;
+import org.apache.calcite.rel.RelCollation;
 import org.apache.calcite.rel.RelCollations;
+import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Collect;
 import org.apache.calcite.rel.core.CorrelationId;
+import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rel.logical.LogicalAggregate;
 import org.apache.calcite.rel.logical.LogicalProject;
@@ -23,6 +26,7 @@ import org.apache.calcite.util.ImmutableBitSet;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlArrayAggFunction;
 import org.dbsp.util.Utilities;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
@@ -54,6 +58,8 @@ import java.util.Set;
  *       LogicalFilter(condition=[=($1, $cor0.id)])
  * </pre>
  *
+ * <p>A Sort becomes the order of the ARRAY_AGG; a Sort with a LIMIT also stays in the plan.
+ *
  * <p>Decorrelation gives NULL for the ARRAY_AGG of a correlation value without rows;
  * COALESCE replaces the NULL with an empty array. */
 public class CollectToArrayAggRule
@@ -61,13 +67,6 @@ public class CollectToArrayAggRule
         implements TransformationRule {
     public CollectToArrayAggRule() {
         super(CONFIG);
-    }
-
-    /** True if the plan contains a Sort with sort keys */
-    private boolean hasSortWithKeys(RelNode node) {
-        if (node instanceof Sort sort && !sort.getCollation().getFieldCollations().isEmpty())
-            return true;
-        return node.getInputs().stream().anyMatch(this::hasSortWithKeys);
     }
 
     @Override
@@ -78,35 +77,52 @@ public class CollectToArrayAggRule
         final Set<CorrelationId> variables = RelOptUtil.getVariablesUsed(input);
         if (variables.isEmpty())
             return;
-        // Decorrelation does not remap the sort keys of an ARRAY_AGG, so the array would lose its order.
-        // The Sort of an ORDER BY on a column that is not selected is under a Project.
-        // https://issues.apache.org/jira/browse/CALCITE-7974
-        if (this.hasSortWithKeys(input))
-            return;
 
-        RelNode aggregateInput = collect.getInput().stripped();
-
-        // RelBuilder would simplify away the COALESCE when the ARRAY_AGG type is NOT NULL
         final RexBuilder rexBuilder = collect.getCluster().getRexBuilder();
         final RelDataType arrayType = collect.getRowType().getFieldList().get(0).getType();
         final RelDataType elementType = arrayType.getComponentType();
         Utilities.enforce(elementType != null);
 
-        final String fieldName = collect.getFieldName();
-        if (aggregateInput.getRowType().getFieldCount() > 1) {
-            // The element is the ROW of all input fields
-            final List<RexNode> fields = rexBuilder.identityProjects(aggregateInput.getRowType());
-            final RexNode row = rexBuilder.makeCall(elementType, SqlStdOperatorTable.ROW, fields);
-            aggregateInput = LogicalProject.create(aggregateInput, List.of(), List.of(row), List.of(fieldName), Set.of());
+        // The array has one element for each row
+        RelNode rows = collect.getInput().stripped();
+        // Computed from a row; the element is the field, or the ROW of all fields
+        List<RexNode> fields = rexBuilder.identityProjects(rows.getRowType());
+        RelCollation order = RelCollations.EMPTY;
+        if (rows instanceof Project project && project.getInput().stripped() instanceof Sort sort) {
+            // An ORDER BY on a column that is not selected
+            fields = project.getProjects();
+            rows = sort;
         }
+        if (rows instanceof Sort sort) {
+            order = sort.getCollation();
+            if (RelOptUtil.isPureOrder(sort))
+                rows = sort.getInput().stripped();
+        }
+
+        // The input of the aggregate has the element, followed by the sort keys
+        final List<RexNode> aggregated = new ArrayList<>();
+        aggregated.add(fields.size() == 1 ? fields.get(0) :
+                rexBuilder.makeCall(elementType, SqlStdOperatorTable.ROW, fields));
+        final List<RelFieldCollation> keys = new ArrayList<>();
+        for (RelFieldCollation key : order.getFieldCollations()) {
+            final RexNode field = rexBuilder.makeInputRef(rows, key.getFieldIndex());
+            int index = aggregated.indexOf(field);
+            if (index < 0) {
+                index = aggregated.size();
+                aggregated.add(field);
+            }
+            keys.add(key.withFieldIndex(index));
+        }
+        final RelNode aggregateInput = call.builder().push(rows).project(aggregated).build();
 
         final AggregateCall arrayAgg = AggregateCall.create(
                 SqlParserPos.ZERO, SqlArrayAggFunction.INSTANCE, false, false, false,
                 ImmutableList.of(), ImmutableList.of(0), -1,
-                null, RelCollations.EMPTY, true, aggregateInput, null, fieldName);
+                null, RelCollations.of(keys), true, aggregateInput, null, collect.getFieldName());
         final RelNode aggregate = LogicalAggregate.create(
                 aggregateInput, List.of(), ImmutableBitSet.of(), null, List.of(arrayAgg));
 
+        // RelBuilder would simplify away the COALESCE when the ARRAY_AGG type is NOT NULL
         final RexNode emptyArray = rexBuilder.makeCall(
                 arrayType, SqlStdOperatorTable.ARRAY_VALUE_CONSTRUCTOR, List.of());
         final RexNode array = rexBuilder.makeCall(
