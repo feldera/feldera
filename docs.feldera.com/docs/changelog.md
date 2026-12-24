@@ -10,6 +10,26 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Enterprise images: the API server, Kubernetes runner, pipeline executor and
+  compiler server images move from Ubuntu to Chainguard's Wolfi base images,
+  which removes nearly all operating system findings that image scanners
+  report.
+  - The API server and Kubernetes runner images have no shell and run as user
+    65532 instead of root. `kubectl exec` into them no longer works; the
+    [FIPS page](/get-started/enterprise/fips) shows how to check their
+    cryptographic module with a debug container.
+  - The API server drains its connections before it stops only on Kubernetes
+    1.30 or later, where its pre-stop hook uses the kubelet's sleep action. On
+    older clusters a rolling upgrade can fail requests that reach an API
+    server pod while it stops.
+  - Downgrade: pipelines compiled by this version or later do not start on the
+    pipeline executor of an earlier version. After a downgrade, compile them
+    again with the earlier version, for example with `fda update-runtime
+    <pipeline>` or the
+    [`/update_runtime`](/api/#operation/post_update_runtime) endpoint.
+    Pipelines compiled before the upgrade keep running after it and after a
+    downgrade.
+
 - Behavior change (Kafka input connector): a fault-tolerant pipeline that
   resumes from a checkpoint whose Kafka offsets are no longer in the topic
   now fails to start, as

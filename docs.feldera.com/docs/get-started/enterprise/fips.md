@@ -152,13 +152,21 @@ kubectl exec -n feldera pipeline-<pipeline-id>-0 -- sh -c \
   'grep -a -o -m1 "GOFIPS140=v[0-9.]*" /usr/local/bin/rclone; grep -a -o -m1 "fips140=on" /usr/local/bin/rclone'
 ```
 
-The API server and Kubernetes runner images have no shell. A debug container that shares
-the process namespace of the container reads their module through `/proc/1/root`. It
-needs permission to update `pods/ephemeralcontainers`, and `--profile=general` grants it
-the `SYS_PTRACE` capability that reading another user's `/proc/1/root` requires:
+The API server and Kubernetes runner images have no shell. A debug container that runs as
+their user (65532) and shares the process namespace of the container reads their module
+through `/proc/1/root`. It reads a file and traces nothing, so it is not one of the tracing
+tools that the debugging row above rules out: the `restricted` profile drops every
+capability, `SYS_PTRACE` included, and passes the Pod Security `restricted` level.
+
+- It needs permission to update `pods/ephemeralcontainers`.
+- The debug container stays in the pod spec until the pod is recreated, for example by
+  `kubectl rollout restart deployment/feldera-api-server`.
+- In an air-gapped cluster, point `--image` at a mirrored `busybox`.
 
 ```bash
 pod=$(kubectl get pods -n feldera -l feldera.service=feldera-api-server -o name | head -1)
-kubectl debug -n feldera -it "$pod" --image=busybox --target=feldera-api-server --profile=general -- \
+echo '{"securityContext": {"runAsUser": 65532, "runAsGroup": 65532}}' > debug-user.json
+kubectl debug -n feldera -it "$pod" --image=busybox --target=feldera-api-server \
+  --profile=restricted --custom=debug-user.json -- \
   grep -a -o -m1 "AWS-LC FIPS [0-9.]*" /proc/1/root/opt/aws-lc-fips/lib/libcrypto-awslcfips4.so.0
 ```
