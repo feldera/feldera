@@ -18,7 +18,7 @@ public class ImplementChains extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPChainOperator node) {
-        DBSPChainOperator.ComputationChain chain = node.chain.shrinkMaps(this.compiler);
+        DBSPChainOperator.ComputationChain chain = node.chain.removeIdentities().shrinkMaps(this.compiler);
         while (true) {
             var newChain = chain.shrinkMapFilterMap(this.compiler);
             if (newChain == chain)
