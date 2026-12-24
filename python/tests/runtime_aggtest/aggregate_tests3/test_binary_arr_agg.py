@@ -7,7 +7,7 @@ class aggtst_binary_array_agg_value(TstView):
         self.data = [
             {
                 "c1": [
-                    bytes.fromhex("0c1620"),
+                    bytes.fromhex("0c162028"),
                     bytes.fromhex("17382115"),
                     bytes.fromhex("17382115"),
                     bytes.fromhex("312b541d"),
@@ -31,7 +31,7 @@ class aggtst_binary_array_agg_gby(TstView):
         self.data = [
             {
                 "id": 0,
-                "c1": [bytes.fromhex("0c1620"), bytes.fromhex("17382115")],
+                "c1": [bytes.fromhex("0c162028"), bytes.fromhex("17382115")],
                 "c2": [None, bytes.fromhex("37424d58")],
             },
             {
@@ -52,7 +52,7 @@ class aggtst_binary_array_agg_distinct(TstView):
         self.data = [
             {
                 "c1": [
-                    bytes.fromhex("0c1620"),
+                    bytes.fromhex("0c162028"),
                     bytes.fromhex("17382115"),
                     bytes.fromhex("312b541d"),
                 ],
@@ -75,7 +75,7 @@ class aggtst_binary_array_agg_distinct_gby(TstView):
         self.data = [
             {
                 "id": 0,
-                "c1": [bytes.fromhex("0c1620"), bytes.fromhex("17382115")],
+                "c1": [bytes.fromhex("0c162028"), bytes.fromhex("17382115")],
                 "c2": [None, bytes.fromhex("37424d58")],
             },
             {

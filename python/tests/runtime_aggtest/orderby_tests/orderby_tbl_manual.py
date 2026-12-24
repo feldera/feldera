@@ -24,8 +24,8 @@ class orderby_tbl_manual_binary_ts(TstTable):
                       c1 BINARY(4),
                       c2 TIMESTAMP)"""
         self.data = [
-            {"c1": [12, 22, 32], "c2": None},
-            {"c1": [12, 22, 32], "c2": "1987-06-05 06:43:00"},
+            {"c1": [12, 22, 32, 40], "c2": None},
+            {"c1": [12, 22, 32, 40], "c2": "1987-06-05 06:43:00"},
             {"c1": None, "c2": "2020-06-21 14:00:00"},
             {"c1": [23, 56, 33, 21], "c2": "2014-11-05 08:27:00"},
             {"c1": [23, 56, 33, 21], "c2": "2020-06-21 14:00:00"},
@@ -42,8 +42,8 @@ class orderby_binary_ts_v(TstView):
     def __init__(self):
         self.data = [
             {"c1": bytes.fromhex("0a0c1c0e"), "c2": ts("2007-12-15T20:20:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": ts("1987-06-05T06:43:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": None},
+            {"c1": bytes.fromhex("0c162028"), "c2": ts("1987-06-05T06:43:00")},
+            {"c1": bytes.fromhex("0c162028"), "c2": None},
             {"c1": bytes.fromhex("17382115"), "c2": ts("2020-06-21T14:00:00")},
             {"c1": bytes.fromhex("17382115"), "c2": ts("2014-11-05T08:27:00")},
             {"c1": bytes.fromhex("2022160c"), "c2": ts("2014-11-05T08:27:00")},

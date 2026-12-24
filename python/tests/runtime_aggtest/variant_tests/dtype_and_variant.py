@@ -558,8 +558,8 @@ class varnttst_binary_tbl(TstTable):
         self.data = [
             {
                 "id": 0,
-                "binary": [12, 22, 32],
-                "vbinary": [23, 56, 33, 21],
+                "binary": [12, 22, 32, 40],
+                "vbinary": [23, 56, 33],
             },
             {
                 "id": 1,
@@ -573,7 +573,7 @@ class varnttst_binary_to_variant(TstView):
     def __init__(self):
         # checked manually
         self.data = [
-            {"id": 0, "binary_varnt": "[12,22,32]", "vbinary_varnt": "[23,56,33,21]"},
+            {"id": 0, "binary_varnt": "[12,22,32,40]", "vbinary_varnt": "[23,56,33]"},
             {"id": 1, "binary_varnt": None, "vbinary_varnt": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW binary_to_variant AS SELECT
@@ -589,8 +589,8 @@ class varnttst_variant_to_binary(TstView):
         self.data = [
             {
                 "id": 0,
-                "binary": bytes.fromhex("0c162000"),
-                "vbinary": bytes.fromhex("17382115"),
+                "binary": bytes.fromhex("0c162028"),
+                "vbinary": bytes.fromhex("173821"),
             },
             {"id": 1, "binary": None, "vbinary": None},
         ]
@@ -607,8 +607,8 @@ class varnttst_variant_to_otherbinary(TstView):
         self.data = [
             {
                 "id": 0,
-                "bin_to_vbin": bytes.fromhex("0c1620"),
-                "vbin_to_bin": bytes.fromhex("17382115"),
+                "bin_to_vbin": bytes.fromhex("0c162028"),
+                "vbin_to_bin": bytes.fromhex("17382100"),
             },
             {"id": 1, "bin_to_vbin": None, "vbin_to_bin": None},
         ]
