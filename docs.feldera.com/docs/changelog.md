@@ -11,9 +11,7 @@ Source edition can be found on github.
 ## Unreleased
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
-  compiler server images move from Ubuntu to Chainguard's Wolfi base images,
-  which removes nearly all operating system findings that image scanners
-  report.
+  compiler server images move from Ubuntu to Wolfi base images.
   - The API server and Kubernetes runner images have no shell and run as user
     65532 instead of root. `kubectl exec` into them no longer works; the
     [FIPS page](/get-started/enterprise/fips) shows how to check their
