@@ -1,3 +1,4 @@
+from tests import runs_on_gen2
 from tests.runtime_aggtest.aggtst_base import TstView, TstTable
 
 
@@ -61,9 +62,10 @@ class varnttst_arr_of_arr_cmpxunnest_varnt(TstView):
 class varnttst_arr_of_arr_cmpxunnest_varnt2(TstView):
     def __init__(self):
         # checked manually
+        integer_type = "BIGINT" if runs_on_gen2() else "BIGINT UNSIGNED"
         self.data = [
             {"id": 0, "arr_val": "NULL", "idx": 1},
-            {"id": 1, "arr_val": "BIGINT UNSIGNED", "idx": 1},
+            {"id": 1, "arr_val": integer_type, "idx": 1},
         ]
         self.sql = """CREATE MATERIALIZED VIEW arr_of_arr_cmpxunnest_varnt2 AS SELECT
                       id,  TYPEOF(arr_val) AS arr_val, idx
