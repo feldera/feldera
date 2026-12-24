@@ -109,8 +109,8 @@ class orderby_binary_timestamp7(TstView):
         # checked manually
         self.data = [
             {"c1": bytes.fromhex("0a0c1c0e"), "c2": ts("2007-12-15T20:20:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": ts("1987-06-05T06:43:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": None},
+            {"c1": bytes.fromhex("0c162028"), "c2": ts("1987-06-05T06:43:00")},
+            {"c1": bytes.fromhex("0c162028"), "c2": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW orderby_binary_timestamp7 AS
                        SELECT c1, c2
@@ -123,8 +123,8 @@ class orderby_binary_timestamp8(TstView):
     def __init__(self):
         self.data = [
             {"c1": bytes.fromhex("0a0c1c0e"), "c2": ts("2007-12-15T20:20:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": ts("1987-06-05T06:43:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": None},
+            {"c1": bytes.fromhex("0c162028"), "c2": ts("1987-06-05T06:43:00")},
+            {"c1": bytes.fromhex("0c162028"), "c2": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW orderby_binary_timestamp8 AS
                        SELECT c1, c2
@@ -137,8 +137,8 @@ class orderby_binary_timestamp9(TstView):
     def __init__(self):
         self.data = [
             {"c1": bytes.fromhex("0a0c1c0e"), "c2": ts("2007-12-15T20:20:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": ts("1987-06-05T06:43:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": None},
+            {"c1": bytes.fromhex("0c162028"), "c2": ts("1987-06-05T06:43:00")},
+            {"c1": bytes.fromhex("0c162028"), "c2": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW orderby_binary_timestamp9 AS
                        SELECT c1, c2
@@ -234,8 +234,8 @@ class orderby_binary_timestamp16(TstView):
     def __init__(self):
         self.data = [
             {"c1": bytes.fromhex("0a0c1c0e"), "c2": ts("2007-12-15T20:20:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": ts("1987-06-05T06:43:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": None},
+            {"c1": bytes.fromhex("0c162028"), "c2": ts("1987-06-05T06:43:00")},
+            {"c1": bytes.fromhex("0c162028"), "c2": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW orderby_binary_timestamp16 AS
                        SELECT c1, c2
@@ -247,8 +247,8 @@ class orderby_binary_timestamp17(TstView):
     def __init__(self):
         self.data = [
             {"c1": bytes.fromhex("0a0c1c0e"), "c2": ts("2007-12-15T20:20:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": ts("1987-06-05T06:43:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": None},
+            {"c1": bytes.fromhex("0c162028"), "c2": ts("1987-06-05T06:43:00")},
+            {"c1": bytes.fromhex("0c162028"), "c2": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW orderby_binary_timestamp17 AS
                        SELECT c1, c2
@@ -260,8 +260,8 @@ class orderby_binary_timestamp18(TstView):
     def __init__(self):
         self.data = [
             {"c1": bytes.fromhex("0a0c1c0e"), "c2": ts("2007-12-15T20:20:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": ts("1987-06-05T06:43:00")},
-            {"c1": bytes.fromhex("0c1620"), "c2": None},
+            {"c1": bytes.fromhex("0c162028"), "c2": ts("1987-06-05T06:43:00")},
+            {"c1": bytes.fromhex("0c162028"), "c2": None},
         ]
         self.sql = """CREATE MATERIALIZED VIEW orderby_binary_timestamp18 AS
                        SELECT c1, c2

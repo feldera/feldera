@@ -4,7 +4,7 @@ from tests.runtime_aggtest.aggtst_base import TstView
 class aggtst_binary_min_value(TstView):
     def __init__(self):
         # checked manually
-        self.data = [{"c1": bytes.fromhex("0c1620"), "c2": bytes.fromhex("2022160c")}]
+        self.data = [{"c1": bytes.fromhex("0c162028"), "c2": bytes.fromhex("2022160c")}]
         self.sql = """CREATE MATERIALIZED VIEW binary_min AS SELECT
                       MIN(c1) AS c1, MIN(c2) AS c2
                       FROM binary_tbl"""
@@ -14,7 +14,7 @@ class aggtst_binary_min_gby(TstView):
     def __init__(self):
         # checked manually
         self.data = [
-            {"id": 0, "c1": bytes.fromhex("0c1620"), "c2": bytes.fromhex("37424d58")},
+            {"id": 0, "c1": bytes.fromhex("0c162028"), "c2": bytes.fromhex("37424d58")},
             {"id": 1, "c1": bytes.fromhex("17382115"), "c2": bytes.fromhex("2022160c")},
         ]
         self.sql = """CREATE MATERIALIZED VIEW binary_min_gby AS SELECT
@@ -26,7 +26,7 @@ class aggtst_binary_min_gby(TstView):
 class aggtst_binary_min_distinct(TstView):
     def __init__(self):
         # checked manually
-        self.data = [{"c1": bytes.fromhex("0c1620"), "c2": bytes.fromhex("2022160c")}]
+        self.data = [{"c1": bytes.fromhex("0c162028"), "c2": bytes.fromhex("2022160c")}]
         self.sql = """CREATE MATERIALIZED VIEW binary_min_distinct AS SELECT
                       MIN(DISTINCT c1) AS c1, MIN(DISTINCT c2) AS c2
                       FROM binary_tbl"""
@@ -36,7 +36,7 @@ class aggtst_binary_min_distinct_gby(TstView):
     def __init__(self):
         # checked manually
         self.data = [
-            {"id": 0, "c1": bytes.fromhex("0c1620"), "c2": bytes.fromhex("37424d58")},
+            {"id": 0, "c1": bytes.fromhex("0c162028"), "c2": bytes.fromhex("37424d58")},
             {"id": 1, "c1": bytes.fromhex("17382115"), "c2": bytes.fromhex("2022160c")},
         ]
         self.sql = """CREATE MATERIALIZED VIEW binary_min_distinct_gby AS SELECT
