@@ -158,15 +158,20 @@ through `/proc/1/root`. It reads a file and traces nothing, so it is not one of 
 tools that the debugging row above rules out: the `restricted` profile drops every
 capability, `SYS_PTRACE` included, and passes the Pod Security `restricted` level.
 
+- It needs kubectl 1.31 or later, where `--custom` is on by default. Without `--custom`,
+  the `restricted` profile requires a non-root user that the `busybox` image does not
+  set, and the debug container does not start.
 - It needs permission to update `pods/ephemeralcontainers`.
 - The debug container stays in the pod spec until the pod is recreated, for example by
-  `kubectl rollout restart deployment/feldera-api-server`.
+  `kubectl rollout restart deployment/feldera-api-server deployment/feldera-kubernetes-runner`.
 - In an air-gapped cluster, point `--image` at a mirrored `busybox`.
 
 ```bash
-pod=$(kubectl get pods -n feldera -l feldera.service=feldera-api-server -o name | head -1)
 echo '{"securityContext": {"runAsUser": 65532, "runAsGroup": 65532}}' > debug-user.json
-kubectl debug -n feldera -it "$pod" --image=busybox --target=feldera-api-server \
-  --profile=restricted --custom=debug-user.json -- \
-  grep -a -o -m1 "AWS-LC FIPS [0-9.]*" /proc/1/root/opt/aws-lc-fips/lib/libcrypto-awslcfips4.so.0
+for component in api-server kubernetes-runner; do
+  pod=$(kubectl get pods -n feldera -l feldera.service=feldera-$component -o name | head -1)
+  kubectl debug -n feldera -it "$pod" --image=busybox --target=feldera-$component \
+    --profile=restricted --custom=debug-user.json -- \
+    grep -a -o -m1 "AWS-LC FIPS [0-9.]*" /proc/1/root/opt/aws-lc-fips/lib/libcrypto-awslcfips4.so.0
+done
 ```
