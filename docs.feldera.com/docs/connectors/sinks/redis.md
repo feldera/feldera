@@ -26,6 +26,16 @@ You must ensure that the selected columns form a **unique key**. Using a non-uni
 * `key_separator` - Separator used to join multiple components into a single key.
   `:` by default.
 * TLS parameters. See [TLS](#tls).
+* `max_retries` - Maximum number of retries after a failed attempt to write a
+  batch or to make the first connection. `10` by default. `0` disables
+  retries. `null` retries a batch until it succeeds or the pipeline stops.
+  Even with `null`, the connector retries the first connection at most 10
+  times. See [Connection and retries](#connection-and-retries).
+* `timeout` - Time limit for each network operation, as a duration string
+  such as `"10s"`. `"10s"` by default. The connector waits at most this long
+  to connect to Redis, and to send 8 MiB of a batch. It waits for the reply to
+  a batch for as long as Redis is busy: see
+  [Connection and retries](#connection-and-retries).
 
 ### Format parameters
 
@@ -151,3 +161,97 @@ form this key by defining the `key_separator` field in the connector definition.
 
 The key will be as follows: `c0:c1`
 
+## Connection and retries
+
+The connector writes each batch of updates as one Redis transaction
+(`MULTI`/`EXEC`) on one long-lived connection. It opens a new connection only
+after an error, after it sent a value larger than about 16 MiB, or when the
+connection was idle for more than 60 seconds, because a firewall, NAT gateway,
+or load balancer can drop an idle connection without notice.
+
+The connector sends a large batch in parts of about 8 MiB, and Redis replies to
+each part. Redis replies to the last part only after it runs the full
+transaction, which can take longer than `timeout`. When no reply arrives for
+`timeout`, the connector sends a `PING` on a new connection:
+
+| `PING` result | What it means | What the connector does |
+|---|---|---|
+| No answer, or a `BUSY` error | Redis is busy | Shows as unhealthy and continues to wait |
+| Any other answer | Redis is not busy, so the first connection is lost | Retries the batch on the new connection |
+| Cannot connect | Redis cannot be reached | Retries the batch |
+
+On a slow network, we recommend that you increase `timeout`, so that 8 MiB, or
+a larger single value, can reach Redis within this time. Otherwise the
+connector takes the slow connection for a lost one.
+
+When a write fails because of a network error, a lost connection, or a
+temporary server state (`LOADING`, `READONLY` or `NOREPLICAS` after a failover,
+`OOM`, `MISCONF`, or `BUSY`), the connector opens a new connection and writes
+the batch again. The connector also retries the first connection when the
+pipeline starts.
+
+| Retry  | Wait before the retry                    |
+|--------|------------------------------------------|
+| 1      | None                                     |
+| 2      | 0.5s                                     |
+| 3      | 1s                                       |
+| 4 to 7 | Twice the previous wait                  |
+| 8+     | 32s                                      |
+
+Each wait also has up to 25% random jitter, but no wait is longer than 32s.
+
+Retrying is safe because a batch only sets and deletes keys: writing the same
+batch twice leaves Redis in the same state as writing it once. This holds even
+when Redis applied the first attempt but its reply was lost.
+
+The network can also deliver a lost attempt late, after a newer batch. To
+prevent this, the connector closes the lost connection on the server with
+`CLIENT KILL` before it writes again. This needs Redis 6.2 or later, and a user
+that can run `CLIENT INFO` and `CLIENT KILL`. Without them, a late attempt can,
+in rare cases, replace the value of a key with an older value.
+
+With `max_retries` set to `0`, the connector sends a `PING` before each batch,
+and replaces a connection that the server closed since the last batch.
+
+While the connector waits or retries, its output accumulates in a queue. If
+the queue fills up, the pipeline pauses until the connector catches up.
+Stopping the pipeline ends any wait immediately.
+
+While retries fail, the connector shows as unhealthy in the pipeline
+statistics, with the last error. It shows as healthy again once Redis responds.
+
+When the retries are used up, or the error is one that a retry cannot fix,
+such as a wrong password or a TLS certificate that is not trusted, the
+connector reports an error:
+
+* At startup, the error stops the pipeline. With `max_retries: null`, the
+  connector retries the first connection at most 10 times, so that an error
+  such as a wrong host name does not keep the pipeline in the initializing
+  state.
+* After startup, the batch is lost, and the pipeline continues with the next
+  batch.
+
+The connector is not fault tolerant.
+
+### Large batches
+
+Redis 7.4 and later limit the size of a transaction. If the commands that a
+transaction queues are larger than the server's `client-query-buffer-limit`
+(1 GiB by default), Redis closes the connection and discards the transaction.
+A large batch, such as the first output of a backfill, can be larger than this
+limit. Redis counts each `SET` as the length of its key and value plus 27
+bytes, and each `DEL` as the length of its key plus 19 bytes. Redis versions
+before 7.4 do not apply this limit to transactions.
+
+When a batch larger than 1 MiB loses its connection, the connector reads the
+server version with `INFO server`, and the limit with
+`CONFIG GET client-query-buffer-limit`:
+
+| Result | What the connector does |
+|---|---|
+| The batch is larger than the limit | Does not retry the batch. It reports an error that gives the size of the batch and the limit, and the batch is lost. |
+| The batch is within the limit, or Redis is older than 7.4 | Retries the batch, as after any lost connection. |
+| Refused, for example because the user cannot run `CONFIG` | Retries the batch. If the batch is too large, each retry fails the same way. The error gives the size of the batch. |
+
+To write such a batch, raise `client-query-buffer-limit` on the Redis server,
+for example with `CONFIG SET client-query-buffer-limit 2gb`.

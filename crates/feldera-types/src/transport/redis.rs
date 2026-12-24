@@ -1,7 +1,27 @@
 use super::tls::TlsConfig;
 use crate::secret::Secret;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+use crate::duration::ConfigDuration;
+
+/// Default time limit for each network operation of the Redis output connector.
+pub const DEFAULT_REDIS_TIMEOUT: ConfigDuration = ConfigDuration::from_secs(10);
+
+/// Ten retries take about two minutes in total (0s, 0.5s, 1s, ..., up to 32s):
+/// enough time for a Redis restart or failover, but short enough that a server
+/// that stays down does not stall the pipeline for long. Set `max_retries` to
+/// `null` for no limit.
+fn default_max_retries() -> Option<u32> {
+    Some(10)
+}
+
+// The default as the OpenAPI schema shows it.
+fn default_timeout() -> String {
+    DEFAULT_REDIS_TIMEOUT.to_string()
+}
 
 /// Redis output connector configuration.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
@@ -22,6 +42,64 @@ pub struct RedisOutputConfig {
     #[serde(flatten)]
     #[schema(inline)]
     pub tls: TlsConfig,
+
+    /// Maximum number of times to retry a failed batch, or a failed first
+    /// connection, after the first attempt.
+    ///
+    /// The connector writes each batch as one Redis transaction (`MULTI`/`EXEC`)
+    /// on one long-lived connection. If an attempt fails because of a network
+    /// error, a lost connection, or a temporary server condition such as
+    /// `LOADING`, `READONLY` (after a failover), or `OOM`, the connector opens a
+    /// new connection and tries again. The first retry starts immediately. Each
+    /// later retry waits twice as long as the one before it, starting at 0.5s
+    /// and capped at 32s. The connector also retries the first connection when
+    /// the pipeline starts.
+    ///
+    /// Retrying is safe because a batch only sets and deletes keys: writing the
+    /// same batch twice leaves Redis in the same state as writing it once. This
+    /// holds even when Redis applied the first attempt but its reply was lost.
+    ///
+    /// While the connector retries, its output accumulates in a queue. If the
+    /// queue fills up, the pipeline pauses until the connector catches up.
+    ///
+    /// Set to `0` to disable retries, or to `null` to retry a batch until it
+    /// succeeds or the pipeline stops. With `null`, the connector still retries
+    /// the first connection at most 10 times, so that an error such as a wrong
+    /// host name stops the pipeline at startup.
+    ///
+    /// The connector does not retry an error that a retry cannot fix, such as
+    /// a wrong password, an untrusted TLS certificate, or a command that Redis
+    /// rejects. After such an error, or when the connector runs out of
+    /// retries, it reports an error:
+    ///
+    /// - At startup, the error stops the pipeline.
+    /// - After startup, the connector drops the batch, and the pipeline
+    ///   continues with the next batch.
+    ///
+    /// The connector reports itself as unhealthy when a retry fails, and as
+    /// healthy again once Redis responds. Defaults to `10`.
+    #[serde(default = "default_max_retries")]
+    #[schema(default = default_max_retries)]
+    pub max_retries: Option<u32>,
+
+    /// Time limit for each network operation, for example `10s`.
+    ///
+    /// The connector waits at most this long to connect to Redis, and to send
+    /// each part of about 8 MiB of a batch. Redis replies to a batch only after
+    /// it runs the whole transaction, so the connector waits longer for that
+    /// reply while Redis is busy. On a slow network, increase this value.
+    ///
+    /// Stopping the pipeline ends any wait immediately. Defaults to `10s`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, default = default_timeout)]
+    pub timeout: Option<ConfigDuration>,
+}
+
+impl RedisOutputConfig {
+    /// The time limit in effect for each network operation.
+    pub fn timeout(&self) -> Duration {
+        self.timeout.unwrap_or(DEFAULT_REDIS_TIMEOUT).into()
+    }
 }
 
 fn default_separator() -> String {
