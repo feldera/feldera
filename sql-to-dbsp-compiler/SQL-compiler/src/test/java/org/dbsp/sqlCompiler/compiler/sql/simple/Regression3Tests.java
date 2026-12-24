@@ -2295,4 +2295,32 @@ public class Regression3Tests extends SqlIoTest {
                  1 | 2
                  5 | 9""");
     }
+
+    @Test
+    public void lateralProjectionOverUnnest() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (a INT, arr INT ARRAY);
+                CREATE VIEW v AS SELECT a, d, f
+                FROM t0, LATERAL (SELECT e + a AS d, a AS f FROM UNNEST(arr) AS u (e)) AS q;""");
+        ccs.stepWeightOne("INSERT INTO t0 VALUES (10, ARRAY[1, 2]), (20, ARRAY[5, NULL]), (30, NULL);", """
+                 a  | d  | f
+                --------------
+                 10 | 11 | 10
+                 10 | 12 | 10
+                 20 | 25 | 20
+                 20 |NULL| 20""");
+        ccs = this.getCCS("""
+                CREATE TABLE t0 (a INT, b INT, arr INT ARRAY);
+                CREATE VIEW v AS SELECT b, d, p
+                FROM t0, LATERAL (
+                    SELECT e * a + b AS d, o + b AS p FROM UNNEST(arr) WITH ORDINALITY AS u (e, o)) AS q;""");
+        ccs.stepWeightOne("INSERT INTO t0 VALUES (10, 1, ARRAY[1, 2]), (20, 2, ARRAY[5, NULL]);", """
+                 b | d   | p
+                -------------
+                 1 | 11  | 2
+                 1 | 21  | 3
+                 2 | 102 | 3
+                 2 |NULL | 4""");
+    }
 }
