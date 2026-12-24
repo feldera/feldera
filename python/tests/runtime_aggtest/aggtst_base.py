@@ -1,9 +1,12 @@
 """Run multiple Python tests in a single pipeline"""
 
 import hashlib
+import math
 import re
+import struct
 import unittest
 import warnings
+from decimal import Decimal, InvalidOperation
 from typing import Dict, TypeAlias
 
 from feldera import Pipeline, PipelineBuilder
@@ -23,6 +26,76 @@ JSON: TypeAlias = dict[str, "JSON"] | list["JSON"] | str | int | float | bool | 
 
 DEBUG = False
 APPEND_ONLY = False
+
+# libm implementations (glibc releases, CPU architectures) round
+# transcendental functions differently in the last place or two.
+MAX_FLOAT_ULPS = 4
+
+
+def as_double(value) -> float | None:
+    """The double `value` holds or renders; None for any other value.
+
+    A string qualifies only as the shortest rendering of a finite double, so
+    integers and DECIMAL results with more digits than a double holds still
+    compare exactly.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = float(value)
+        if not math.isfinite(parsed) or Decimal(repr(parsed)) != Decimal(value):
+            return None
+    except (ValueError, InvalidOperation):
+        return None
+    return parsed
+
+
+def ulp_distance(a: float, b: float) -> int:
+    """The number of doubles between `a` and `b`, counting one of them."""
+
+    def ordered_bits(x: float) -> int:
+        bits = struct.unpack("<q", struct.pack("<d", x))[0]
+        return bits if bits >= 0 else -(bits & 0x7FFF_FFFF_FFFF_FFFF)
+
+    return abs(ordered_bits(a) - ordered_bits(b))
+
+
+def values_match(received, expected) -> bool:
+    """Equal values, or doubles at most MAX_FLOAT_ULPS apart, also nested."""
+    if isinstance(received, dict) and isinstance(expected, dict):
+        return received.keys() == expected.keys() and all(
+            values_match(received[key], expected[key]) for key in expected
+        )
+    if isinstance(received, (list, tuple)) and type(received) is type(expected):
+        return len(received) == len(expected) and all(
+            map(values_match, received, expected)
+        )
+    if received == expected:
+        return True
+    if type(received) is not type(expected):
+        return False
+    received_double, expected_double = as_double(received), as_double(expected)
+    if received_double is None or expected_double is None:
+        return False
+    return ulp_distance(received_double, expected_double) <= MAX_FLOAT_ULPS
+
+
+def rows_match(received_rows: list, expected_rows: list) -> bool:
+    """The rows pair up one to one, in any order, under `values_match`."""
+    if len(received_rows) != len(expected_rows):
+        return False
+    unmatched = list(received_rows)
+    for expected_row in expected_rows:
+        index = next(
+            (i for i, row in enumerate(unmatched) if values_match(row, expected_row)),
+            None,
+        )
+        if index is None:
+            return False
+        unmatched.pop(index)
+    return True
 
 
 def sql_hash(sql: str, length: int = 8) -> str:
@@ -123,15 +196,24 @@ class View(SqlObject):
         self.local = View.sqlObject_is_local(sql)
 
     def assert_result(self, data, expected, msg):
-        """Compare the data received and expected data and raise an error if they don't match"""
+        """Raise an error unless the received rows match the expected rows in any order.
+
+        Doubles match within MAX_FLOAT_ULPS units in the last place.
+        """
         # Sorting data received and expected data by string representation to ensure consistent sequence order between them
         sorted_data = sorted(data, key=lambda x: str(x))
         sorted_expected = sorted(expected, key=lambda x: str(x))
 
-        if sorted_data != sorted_expected:
+        if sorted_data == sorted_expected:
+            return
+        if not rows_match(sorted_data, sorted_expected):
             raise AssertionError(
                 f"{msg}\nExpected:\n{sorted_expected}\nReceived:\n{sorted_data}"
             )
+        print(
+            f"View `{self.name}` matches within {MAX_FLOAT_ULPS} ulps, not exactly:"
+            f"\nExpected:\n{sorted_expected}\nReceived:\n{sorted_data}"
+        )
 
     def validate(self, pipeline: Pipeline):
         """Check that the data received matches the expected data"""
