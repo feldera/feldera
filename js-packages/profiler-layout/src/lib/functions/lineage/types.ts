@@ -109,6 +109,10 @@ export interface LineageGraph {
    */
   cellUp: Csr
   cellDown: Csr
+  /** Parallel to `cellUp.targets`: an index into `edgeKinds`. An edge from a row node to its columns has no meaning here. */
+  cellUpKinds: Uint16Array
+  /** The kind codes of the lineage, such as `D:I`. */
+  edgeKinds: readonly LineageKind[]
   /** `cellUp` and `cellDown` plus the row-only edges, from the row node of the source to the row node of the view. */
   allCellUp: Csr
   allCellDown: Csr

@@ -37,6 +37,23 @@ const buildCsr = (nodeCount: number, pairs: Int32Array, isReversed: boolean): Cs
   return { offsets, targets }
 }
 
+/** Orders one value per pair of `pairs` like the targets of the reversed `csr` of the same pairs. */
+const orderLikeReversedCsr = (csr: Csr, pairs: Int32Array, values: Uint16Array): Uint16Array => {
+  const fill = csr.offsets.slice(0, -1)
+  const ordered = new Uint16Array(values.length)
+  for (let i = 0; i < values.length; i++) {
+    ordered[fill[pairs[2 * i + 1]]++] = values[i]
+  }
+  return ordered
+}
+
+/** The kind index of an edge. An absent index is 0, and a bad one gives an index with no kind. */
+const kindIndexOf = (edge: LineageEdge): number => {
+  const kind = edge[2] ?? 0
+  return Number.isInteger(kind) && kind >= 0 && kind < NO_KIND ? kind : NO_KIND
+}
+const NO_KIND = 0xffff
+
 /**
  * Groups the connectors by direction and origin. A connector with no origin is a group of one.
  * Connectors are in relation order, so the connectors and relations of each group are ascending.
@@ -180,19 +197,24 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
     rowEdgeCount += rowEdges[r].length
   }
   const cellEdges = new Int32Array(2 * (columnEdgeCount + rowEdgeCount + columnCount))
+  const cellEdgeKinds = new Uint16Array(cellEdges.length / 2)
   let columnCursor = 0
   let rowCursor = 2 * columnEdgeCount
   for (let r = 0; r < relationCount; r++) {
     for (let c = 0; c < columnEdges[r].length; c++) {
       for (const edge of columnEdges[r][c]) {
-        cellEdges[columnCursor++] = upstreamColumnId(edge, r)
-        cellEdges[columnCursor++] = columnOffset[r] + c
+        cellEdges[columnCursor] = upstreamColumnId(edge, r)
+        cellEdges[columnCursor + 1] = columnOffset[r] + c
+        cellEdgeKinds[columnCursor / 2] = kindIndexOf(edge)
+        columnCursor += 2
         addRelationEdge(edge[0], r)
       }
     }
     for (const edge of rowEdges[r]) {
-      cellEdges[rowCursor++] = upstreamColumnId(edge, r)
-      cellEdges[rowCursor++] = columnCount + r
+      cellEdges[rowCursor] = upstreamColumnId(edge, r)
+      cellEdges[rowCursor + 1] = columnCount + r
+      cellEdgeKinds[rowCursor / 2] = kindIndexOf(edge)
+      rowCursor += 2
       addRelationEdge(edge[0], r)
     }
   }
@@ -237,6 +259,7 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
     allCellEdges[cellEdges.length + i] = columnCount + rowOnlyEdges[i]
   }
   const spans = relations.map(decodeRelationSpans)
+  const cellUp = buildCsr(cellCount, cellEdges, true)
   return {
     relationCount,
     names: relations.map((relation) => relation.name),
@@ -253,7 +276,9 @@ export const parseLineage = (lineage: Lineage): LineageGraph => {
     rowOnlyEdges,
     allRelationUp: buildCsr(relationCount, allRelationEdges, true),
     allRelationDown: buildCsr(relationCount, allRelationEdges, false),
-    cellUp: buildCsr(cellCount, cellEdges, true),
+    cellUp,
+    cellUpKinds: orderLikeReversedCsr(cellUp, cellEdges, cellEdgeKinds),
+    edgeKinds: lineage.kinds ?? [],
     cellDown: buildCsr(cellCount, cellEdges, false),
     allCellUp: buildCsr(cellCount, allCellEdges, true),
     allCellDown: buildCsr(cellCount, allCellEdges, false),

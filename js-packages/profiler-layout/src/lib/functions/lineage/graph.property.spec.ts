@@ -85,9 +85,12 @@ describe('parseLineage on random valid v1 lineages', () => {
     })
   })
 
-  it('gives the same graph when kind indexes and trailing tuple items are removed', () => {
+  it('gives the same graph, except the edge kinds, when kind indexes and trailing tuple items are removed', () => {
     eachSeed((_seed, model) => {
-      expect(parseLineage(model.lineage)).toEqual(parseLineage(model.plain))
+      const { cellUpKinds, ...graph } = parseLineage(model.lineage)
+      const { cellUpKinds: plainKinds, ...plain } = parseLineage(model.plain)
+      expect(graph).toEqual(plain)
+      expect(cellUpKinds).toHaveLength(plainKinds.length)
     })
   })
 

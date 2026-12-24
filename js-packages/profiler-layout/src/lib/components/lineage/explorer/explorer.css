@@ -1,0 +1,236 @@
+/* The graph of the lineage explorer. Lichen marks only what is lit or selected. */
+.lineage-explorer {
+  --lin-lit: var(--color-status-jade-dot);
+  --lin-stone: #d7d7cc;
+  --lin-edge: #b9b7a8;
+  --lin-wash: #ecedd9;
+  --lin-mark: #ddddc1;
+  --lin-moss: #46462e;
+  --lin-moss-text: #faf9f6;
+  --lin-muted: var(--color-surface-600);
+  --lin-shadow: 0 12px 32px -16px rgb(32 31 30 / 0.28);
+}
+.lineage-explorer:where(.dark, .dark *) {
+  --lin-stone: #45443e;
+  --lin-edge: #5f5d53;
+  --lin-wash: #2c3122;
+  --lin-mark: #464d33;
+  --lin-moss: #a8bc83;
+  --lin-moss-text: #201f1e;
+  --lin-muted: var(--color-surface-400);
+  --lin-shadow: 0 12px 32px -12px rgb(0 0 0 / 0.7);
+}
+
+.lin-link {
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: var(--lin-stone);
+  text-underline-offset: 3px;
+}
+.lin-link:hover {
+  text-decoration-color: currentColor;
+}
+
+.lin-canvas {
+  background-color: var(--color-page);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath d='M20 17v6M17 20h6' stroke='%23969664' stroke-opacity='.38' stroke-width='.8'/%3E%3C/svg%3E");
+  cursor: grab;
+  touch-action: none;
+}
+.lin-canvas.is-dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+.lin-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+.lin-world.is-moving {
+  transition: transform 0.32s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.lin-edges {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+}
+.lin-edges path {
+  fill: none;
+  stroke: var(--lin-edge);
+  stroke-width: 1.25;
+  transition: opacity 0.15s;
+}
+.lin-edges path.is-lit {
+  stroke: var(--lin-lit);
+  stroke-width: 2.25;
+  stroke-linecap: round;
+}
+.lin-edges path.is-condition {
+  stroke-dasharray: 5 5;
+}
+.lin-edges path.is-dim {
+  opacity: 0.25;
+}
+.lin-edges path.is-drawn {
+  stroke-dasharray: 1;
+  animation: lin-draw 0.45s ease-out var(--lin-delay, 0s) both;
+}
+.lin-edges circle {
+  fill: var(--lin-lit);
+  stroke: var(--color-page);
+  stroke-width: 1.5;
+}
+@keyframes lin-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes lin-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+.lin-node {
+  position: absolute;
+  top: 0;
+  left: 0;
+  font-size: 13px;
+  transition:
+    transform 0.38s cubic-bezier(0.2, 0.7, 0.2, 1),
+    opacity 0.15s;
+}
+.lin-node.is-new {
+  animation: lin-appear 0.3s;
+}
+.lin-node.is-dim {
+  opacity: 0.35;
+}
+.lin-card {
+  background: var(--color-panel);
+  border: 1px solid var(--lin-stone);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgb(32 31 30 / 0.05);
+}
+.lin-card.is-dashed {
+  border-style: dashed;
+}
+.lin-card.is-lit,
+.lin-card:hover {
+  border-color: var(--lin-lit);
+}
+.lin-card.is-focus {
+  border: 1.5px solid var(--lin-moss);
+  box-shadow: var(--lin-shadow);
+}
+.lin-card.is-selected {
+  border: 1.5px solid var(--lin-lit);
+  box-shadow:
+    0 0 0 4px var(--lin-wash),
+    var(--lin-shadow);
+}
+.lin-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 48px;
+  padding: 0 11px;
+  border-radius: 7px;
+  text-align: left;
+}
+.lin-head > .fd {
+  font-size: 16px;
+  color: var(--lin-muted);
+}
+.lin-head small,
+.lin-row small {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--lin-muted);
+}
+.is-selected > .lin-head {
+  background: var(--lin-wash);
+}
+.is-selected > .lin-head > .fd {
+  color: var(--lin-lit);
+}
+.is-focus > .lin-head {
+  background: var(--lin-moss);
+  color: var(--lin-moss-text);
+  border-radius: 6px 6px 0 0;
+}
+.is-focus > .lin-head > .fd,
+.is-focus > .lin-head small {
+  color: inherit;
+  opacity: 0.85;
+}
+.lin-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 27px;
+  padding: 0 11px;
+  border-top: 1px solid var(--color-line);
+  text-align: left;
+}
+button.lin-row:hover {
+  background: var(--color-toolbar);
+}
+.lin-row.is-selected {
+  background: var(--lin-mark);
+  box-shadow: inset 3px 0 var(--lin-lit);
+  font-weight: 600;
+}
+.lin-row.is-dim {
+  opacity: 0.45;
+}
+.lin-fold {
+  border-style: dashed;
+  background: var(--color-inset);
+}
+.lin-fold:hover {
+  background: var(--lin-wash);
+}
+.lin-expand {
+  position: absolute;
+  top: 11px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--lin-stone);
+  border-radius: 13px;
+  background: var(--color-panel);
+  font-size: 12px;
+  font-weight: 600;
+}
+.lin-expand:hover {
+  border-color: var(--lin-lit);
+  color: var(--lin-lit);
+}
+.lin-marks rect {
+  fill: var(--lin-stone);
+  transition: fill 0.15s;
+}
+.lin-marks rect.is-lit {
+  fill: var(--lin-lit);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lin-world,
+  .lin-node,
+  .lin-edges path {
+    animation: none !important;
+    transition: none !important;
+  }
+}
