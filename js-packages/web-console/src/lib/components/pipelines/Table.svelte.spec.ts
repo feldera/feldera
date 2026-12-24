@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import { useLayoutSettings } from '#lib/compositions/layout/useLayoutSettings.svelte.ts'
+import type { ConnectorStats } from '#lib/services/manager/index.ts'
 import type { PipelineThumb } from '#lib/services/pipelineManager.ts'
 import { permissionsOf } from '#lib/services/rbac.ts'
 
@@ -779,6 +780,119 @@ describe('Table — row link', () => {
     hit.click()
 
     await expect.element(page.getByLabelText('Select alpha')).toBeChecked()
+  })
+})
+
+describe('Table — connector problems', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableColumnWidths.value = {}
+  })
+
+  const withStats = (name: string, connector_stats?: ConnectorStats): PipelineThumb => ({
+    ...thumb(name),
+    status: 'Running',
+    deploymentRuntimeStatusDetails: { connector_stats }
+  })
+  const problems = (name: string) =>
+    page.getByTestId(`box-row-${name}`).getByTestId('box-connector-problems')
+
+  it('marks only the pipelines with failed or unhealthy connectors, until they recover', async () => {
+    const others = [
+      // Errors alone are not a problem of the connector. Older pipelines send only this count.
+      withStats('bravo', { num_errors: 5 }),
+      withStats('charlie'),
+      { ...withStats('delta'), deploymentRuntimeStatusDetails: null }
+    ]
+    const screen = mountTable([
+      withStats('alpha', { num_errors: 1, failed: ['t.a', 'v.b'], unhealthy: ['t.c'] }),
+      withStats('echo', { num_errors: 0, unhealthy: ['t.d'] }),
+      ...others
+    ])
+
+    await expect.element(problems('alpha')).toHaveAccessibleName('2 connectors failed, 1 unhealthy')
+    await expect.element(problems('alpha')).toHaveTextContent('3')
+    await expect.element(problems('echo')).toHaveAccessibleName('1 connector unhealthy')
+    expect(page.getByTestId('box-connector-problems').elements()).toHaveLength(2)
+
+    await screen.rerender({ pipelines: [withStats('alpha', { num_errors: 1 }), ...others] })
+    await expect.element(page.getByTestId('box-connector-problems')).not.toBeInTheDocument()
+  })
+
+  it('links to the pipeline and lists the connectors on keyboard focus', async () => {
+    mountTable([withStats('alpha', { num_errors: 1, failed: ['v.sink'], unhealthy: ['t.source'] })])
+    await expect
+      .element(problems('alpha'))
+      .toHaveAttribute('href', expect.stringMatching(/\/pipelines\/alpha\/$/))
+    ;(problems('alpha').element() as HTMLElement).focus()
+
+    await expect.element(page.getByText('v.sink')).toBeVisible()
+    await expect.element(page.getByText('t.source')).toBeVisible()
+  })
+
+  it.each([
+    { width: 64, count: 9, shown: '9', icon: true },
+    { width: 64, count: 10, shown: '10', icon: false },
+    { width: 64, count: 100, shown: '99+', icon: false },
+    { width: 80, count: 99, shown: '99', icon: true },
+    { width: 80, count: 1234, shown: '99+', icon: true }
+  ])('does not cut $count problems in a $width px status column', async (expected) => {
+    const { width, count, shown, icon } = expected
+    // The fallback font is narrower than the font of the app.
+    expect(await document.fonts.load('500 12px "DM Sans Variable"')).not.toHaveLength(0)
+    useLayoutSettings().pipelinesTableColumnWidths.value = { status: width }
+    const failed = Array.from({ length: count }, (_, i) => `v.sink_${i}`)
+    mountTable([withStats('alpha', { num_errors: count, failed })])
+    const chip = problems('alpha')
+    await expect.element(chip).toHaveAccessibleName(`${count} connectors failed`)
+    const element = chip.element()
+    expect(element.textContent?.trim()).toBe(shown)
+    expect(element.querySelector('.fd') !== null).toBe(icon)
+
+    const box = element.getBoundingClientRect()
+    // The parent cuts what does not fit.
+    const visible = element.parentElement!.getBoundingClientRect()
+    expect(box.left).toBeGreaterThanOrEqual(visible.left)
+    expect(box.right).toBeLessThanOrEqual(visible.right + 0.1)
+  })
+})
+
+describe('Table — on a phone', () => {
+  const nameWidth = () => headerCell('Pipeline name').getBoundingClientRect().width
+  beforeEach(async () => {
+    localStorage.clear()
+    useLayoutSettings().pipelinesTableColumnWidths.value = {}
+    await page.viewport(320, 844)
+  })
+  afterEach(async () => {
+    useLayoutSettings().pipelinesTableColumnWidths.value = {}
+    await page.viewport(414, 896)
+  })
+
+  it('shows the connector problems without scrolling sideways', async () => {
+    await document.fonts.load('500 12px "DM Sans Variable"')
+    const failed = Array.from({ length: 100 }, (_, i) => `v.sink_${i}`)
+    mountTable([
+      {
+        ...thumb('alpha'),
+        status: 'Running',
+        deploymentRuntimeStatusDetails: { connector_stats: { num_errors: 100, failed } }
+      }
+    ])
+    const chip = page.getByTestId('box-connector-problems')
+    await expect.element(chip).toBeVisible()
+    expect(chip.element().getBoundingClientRect().right).toBeLessThanOrEqual(320)
+  })
+
+  it('narrows only the default width of the name', async () => {
+    mountTable([thumb('alpha')])
+    await expect.poll(nameWidth).toBeCloseTo(128, 0)
+    await page.viewport(1280, 844)
+    await expect.poll(nameWidth).toBeCloseTo(240, 0)
+
+    useLayoutSettings().pipelinesTableColumnWidths.value = { name: 300 }
+    await page.viewport(320, 844)
+    await expect.poll(nameWidth).toBeCloseTo(300, 0)
   })
 })
 
