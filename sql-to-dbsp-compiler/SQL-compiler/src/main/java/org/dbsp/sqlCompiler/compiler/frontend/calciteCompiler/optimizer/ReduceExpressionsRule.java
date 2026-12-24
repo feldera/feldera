@@ -50,6 +50,7 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexLocalRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexOver;
+import org.apache.calcite.rex.RexPermuteInputsShuttle;
 import org.apache.calcite.rex.RexProgram;
 import org.apache.calcite.rex.RexProgramBuilder;
 import org.apache.calcite.rex.RexRangeRef;
@@ -71,6 +72,7 @@ import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.Pair;
 import org.apache.calcite.util.Util;
+import org.apache.calcite.util.mapping.Mappings;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
@@ -501,6 +503,22 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
     private static final RexExecutor NO_EVALUATION =
             (rexBuilder, constExps, reducedValues) -> reducedValues.addAll(constExps);
 
+    /** The predicates with the types of the input fields of {@code rel} in their input references.
+     * The predicates that Calcite infers for an INTERSECT or a join can have a nullable type for
+     * a NOT NULL field.  With the correct type, Calcite does not infer that such a field is NULL. */
+    private static RelOptPredicateList withFieldTypes(RelNode rel, RelOptPredicateList predicates) {
+        if (predicates.constantMap.isEmpty())
+            return predicates;
+        final RelNode[] inputs = rel.getInputs().toArray(new RelNode[0]);
+        int fieldCount = 0;
+        for (RelNode input : inputs)
+            fieldCount += input.getRowType().getFieldCount();
+        final RexShuttle shuttle =
+                new RexPermuteInputsShuttle(Mappings.createIdentity(fieldCount), true, inputs);
+        return RelOptPredicateList.of(rel.getCluster().getRexBuilder(),
+                shuttle.visitList(predicates.pulledUpPredicates));
+    }
+
     /**
      * Reduces a list of expressions.
      *
@@ -536,6 +554,7 @@ public abstract class ReduceExpressionsRule<C extends org.apache.calcite.rel.rul
     protected static boolean reduceExpressions(RelNode rel, List<RexNode> expList,
                                                RelOptPredicateList predicates, boolean unknownAsFalse,
                                                boolean matchNullability, boolean treatDynamicCallsAsConstant) {
+        predicates = withFieldTypes(rel, predicates);
         final RelOptCluster cluster = rel.getCluster();
         final RexBuilder rexBuilder = cluster.getRexBuilder();
         final List<RexNode> originExpList = Lists.newArrayList(expList);

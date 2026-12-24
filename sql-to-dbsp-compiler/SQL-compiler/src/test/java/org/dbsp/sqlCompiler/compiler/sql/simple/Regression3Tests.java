@@ -1412,6 +1412,29 @@ public class Regression3Tests extends SqlIoTest {
                  2 | false | true  | false""");
     }
 
+    /** Calcite infers that a NOT NULL column of the INTERSECT or of the join is NULL */
+    @Test
+    public void issue8458NotNullColumnIsNull() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t0 (i0 INT NOT NULL PRIMARY KEY);
+                CREATE VIEW v AS WITH w AS (SELECT i0, NULL FROM t0 INTERSECT SELECT NULL, NULL)
+                SELECT i0 - ABS(2) AS r FROM w;
+                CREATE VIEW j AS SELECT i0 - ABS(2) AS r FROM t0 WHERE i0 IN (SELECT CAST(NULL AS INT) FROM t0);
+                CREATE VIEW g AS SELECT i0 + ABS(1) AS g, COUNT(*) AS c
+                FROM (SELECT i0 FROM t0 INTERSECT SELECT NULL) AS w WHERE i0 > ABS(1) GROUP BY i0 + ABS(1);""");
+        ccs.stepMultiView("INSERT INTO t0 VALUES (1), (2);", Map.of(
+                "v", """
+                 r | weight
+                ------------""",
+                "j", """
+                 r | weight
+                ------------""",
+                "g", """
+                 g | c | weight
+                ----------------"""));
+    }
+
     @Test
     public void issue8458SetOpNullColumn() {
         // Validated on Postgres
