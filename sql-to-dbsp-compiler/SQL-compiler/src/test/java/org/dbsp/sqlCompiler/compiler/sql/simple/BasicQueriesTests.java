@@ -56,6 +56,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeGeoPoint;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import java.math.BigDecimal;
@@ -145,6 +146,23 @@ public class BasicQueriesTests extends BaseSQLTests {
 
     public void testQuery(String query, Change expectedOutput) {
         this.testQueryBase(query, new InputOutputChange(INPUT, expectedOutput).toStream());
+    }
+
+    boolean isOrderByIgnored() {
+        return this.testCompiler().options.languageOptions.ignoreOrderBy;
+    }
+
+    /** Skips a test of the order of a view's rows when the compiler ignores a final ORDER BY. */
+    void assumeOrderByIsKept() {
+        Assume.assumeFalse("The compiler ignores a final ORDER BY", this.isOrderByIgnored());
+    }
+
+    /** Tests a query that ends in ORDER BY and LIMIT.  The view holds one array with the sorted
+     * rows, or the rows themselves when the compiler ignores a final ORDER BY. */
+    void testLimitQuery(String query, DBSPTupleExpression... sortedRows) {
+        this.testQuery(query, this.isOrderByIgnored() ?
+                new DBSPZSetExpression(sortedRows) :
+                new DBSPZSetExpression(new DBSPArrayExpression(sortedRows)));
     }
 
     @Test
@@ -1079,6 +1097,7 @@ public class BasicQueriesTests extends BaseSQLTests {
 
     @Test
     public void orderbyTest() {
+        this.assumeOrderByIsKept();
         String query = "SELECT * FROM T ORDER BY T.COL2";
         this.testQuery(query, new DBSPZSetExpression(
                 new DBSPArrayExpression(E1, E0)
@@ -1087,23 +1106,18 @@ public class BasicQueriesTests extends BaseSQLTests {
 
     @Test
     public void limitTest() {
-        String query = "SELECT * FROM T ORDER BY T.COL2 LIMIT 1";
-        this.testQuery(query, new DBSPZSetExpression(
-                new DBSPArrayExpression(E1)));
+        this.testLimitQuery("SELECT * FROM T ORDER BY T.COL2 LIMIT 1", E1);
     }
 
     @Test
     public void limitTest2() {
-        String query = "SELECT * FROM T ORDER BY T.COL2 LIMIT 3";
-        this.testQuery(query, new DBSPZSetExpression(
-                new DBSPArrayExpression(E1, E0)));
+        this.testLimitQuery("SELECT * FROM T ORDER BY T.COL2 LIMIT 3", E1, E0);
     }
 
     @Test
     public void limitTestColumn() {
-        String query = "SELECT T.COL1 FROM T ORDER BY T.COL2 LIMIT 1";
-        this.testQuery(query, new DBSPZSetExpression(
-                new DBSPArrayExpression(new DBSPTupleExpression(new DBSPI32Literal(10)))));
+        this.testLimitQuery("SELECT T.COL1 FROM T ORDER BY T.COL2 LIMIT 1",
+                new DBSPTupleExpression(new DBSPI32Literal(10)));
     }
 
     @Test
@@ -1118,6 +1132,7 @@ public class BasicQueriesTests extends BaseSQLTests {
 
     @Test
     public void orderbyDescendingTest() {
+        this.assumeOrderByIsKept();
         String query = "SELECT * FROM T ORDER BY T.COL2 DESC";
         this.testQuery(query, new DBSPZSetExpression(
                 new DBSPArrayExpression(E0, E1)
@@ -1126,6 +1141,7 @@ public class BasicQueriesTests extends BaseSQLTests {
 
     @Test
     public void orderby2Test() {
+        this.assumeOrderByIsKept();
         String query = "SELECT * FROM T ORDER BY T.COL2, T.COL1";
         this.testQuery(query, new DBSPZSetExpression(
                 new DBSPArrayExpression(E1, E0)
