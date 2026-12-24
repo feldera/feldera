@@ -1796,7 +1796,7 @@ public class Regression3Tests extends SqlIoTest {
                 "w_const", one));
     }
 
-    @Test @Ignore("https://issues.apache.org/jira/browse/CALCITE-8047")
+    @Test
     public void issue8421() {
         // Validated on Postgres
         var ccs = this.getCCS("""
@@ -1899,6 +1899,88 @@ public class Regression3Tests extends SqlIoTest {
                  n | weight
                 ------------
                  0 | 1""");
+    }
+
+    @Test
+    public void issue8452() {
+        // Validated on Postgres, with explicit casts of s
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT NOT NULL, s VARCHAR);
+                CREATE VIEW v AS SELECT id, o, e
+                FROM t, UNNEST(ARRAY[SIGN(s), ABS(s), s + 1]) WITH ORDINALITY AS u (e, o);""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (1, '1'), (2, '-2'), (3, NULL);", """
+                 id | o | e
+                ------------
+                 1  | 1 | 1
+                 1  | 2 | 1
+                 1  | 3 | 2
+                 2  | 1 | -1
+                 2  | 2 | 2
+                 2  | 3 | -1
+                 3  | 1 |NULL
+                 3  | 2 |NULL
+                 3  | 3 |NULL""");
+    }
+
+    @Test
+    public void issue8453() {
+        // Validated on Postgres, with string_to_array(s, ',')::INT[] for the SPLIT
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT NOT NULL, i INT, s VARCHAR);
+                CREATE VIEW v AS SELECT id, i = ANY(SPLIT('1,2', ',')) AS a, i = ANY(SPLIT(s, ',')) AS b FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (1, 1, '1,2'), (2, 3, '1,2'), (3, NULL, '1'), (4, 5, NULL);", """
+                 id | a     | b
+                --------------------
+                 1  | true  | true
+                 2  | false | false
+                 3  |NULL   |NULL
+                 4  | false |NULL""");
+    }
+
+    @Test
+    public void issue8454() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (i INT NOT NULL);
+                CREATE VIEW v AS SELECT ARRAY_AGG(DISTINCT i) FILTER (WHERE i > 5) AS d, COUNT(*) AS c FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (2), (7), (7);", """
+                 d   | c
+                ---------
+                 {7} | 3""");
+    }
+
+    @Test
+    public void issue8457() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (i INT NOT NULL);
+                CREATE VIEW v AS SELECT i,
+                    10 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e)) AS a,
+                    (10 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS TRUE AS b,
+                    (10 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS NOT TRUE AS c,
+                    (3 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS TRUE AS d
+                FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (4);", """
+                 i | a  | b     | c    | d
+                -----------------------------
+                 4 |NULL| false | true | true""");
+    }
+
+    @Test
+    public void issue8105() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (id INT NOT NULL PRIMARY KEY, grp INT, v VARCHAR);
+                CREATE VIEW v AS SELECT t.id,
+                    (SELECT ARRAY_AGG(u.v ORDER BY u.v DESC) FROM t u WHERE u.grp = t.id) AS a
+                FROM t;""").withStringTrim();
+        ccs.stepWeightOne("INSERT INTO t VALUES (1, NULL, 'a'), (2, 1, 'b'), (3, 1, 'c'), (4, 1, 'd');", """
+                 id | a
+                ----------------
+                 1  | { d, c, b}
+                 2  |NULL
+                 3  |NULL
+                 4  |NULL""");
     }
 
     @Test
