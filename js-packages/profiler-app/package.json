@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "deps": "bun ../../scripts/check-bun-version.ts && bun run --filter common-lib --filter triage-types --filter profiler-lib --filter common-ui --filter profiler-layout --filter @feldera/vite-plugin-monaco-editor build:self",
+    "deps": "bun ../../scripts/check-bun-version.ts && bun run --filter common-lib --filter triage-types --filter profiler-lib --filter common-ui --filter virtual-flow --filter profiler-layout --filter @feldera/vite-plugin-monaco-editor build:self",
     "dev": "bun run deps && vite --host",
     "build": "bun run deps && bun run build:self",
     "build:self": "vite build",
@@ -18,6 +18,7 @@
     "@feldera/vite-plugin-monaco-editor": "workspace:*",
     "@monaco-editor/loader": "1.7.0",
     "@svelte-bin/clipboard": "0.1.4",
+    "@xyflow/svelte": "^2.1.0",
     "common-lib": "workspace:*",
     "common-ui": "workspace:*",
     "d3-format": "3.1.2",

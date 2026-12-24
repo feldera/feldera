@@ -1,3 +1,9 @@
+<script lang="ts" module>
+  // Counts the lineages that all instances of this component showed. All lineage diagrams share
+  // one Full layout cache, so each lineage needs its own `cacheKey`.
+  let lineageCount = 0
+</script>
+
 <script lang="ts">
   import { Switch } from '@skeletonlabs/skeleton-svelte'
   import type { ZipItem } from 'but-unzip'
@@ -31,10 +37,9 @@
     MetricOption,
     NodeAttributes,
     ProfilerCallbacks,
-    SourcePositionRange,
     WorkerOption
   } from 'profiler-lib'
-  import { MetricDescriptions } from 'profiler-lib'
+  import { MetricDescriptions, SourcePositionRange } from 'profiler-lib'
   import { createRawSnippet, type Snippet, untrack } from 'svelte'
   import type { TriageResults } from 'triage-types'
   import {
@@ -43,11 +48,13 @@
     readVersions,
     shortenVersion
   } from '../functions/globalMetrics'
+  import type { LineageGraph, SourceSpan } from '../functions/lineage/types'
   import { createLookupCoordinator, type SearchProgress } from '../functions/lookup'
   import { levelMetrics, metricToSelect } from '../functions/metricLevel'
   import { type AnalysisView, isNodeView, metricsModeOf } from '../functions/metricsMode'
   import type { SourceFile } from '../functions/processZipBundle'
   import { severityLabel, uniqueCategories, uniqueSeverities } from '../functions/triage'
+  import LineageDiagram from './lineage/LineageDiagram.svelte'
   import MetricSelect from './MetricSelect.svelte'
   import type { MetricsMode } from './MetricsView.svelte'
   import ProfilerDiagram from './ProfilerDiagram.svelte'
@@ -55,14 +62,17 @@
   import ProfileTimestampSelector from './ProfileTimestampSelector.svelte'
   import ConfigTab from './tabs/ConfigTab.svelte'
   import ConnectorsTab from './tabs/ConnectorsTab.svelte'
+  import DataflowTab, { type GraphTabProps } from './tabs/DataflowTab.svelte'
   import HealthTab from './tabs/HealthTab.svelte'
   import IssuesTab from './tabs/IssuesTab.svelte'
+  import LineageTab from './tabs/LineageTab.svelte'
   import LogsTab from './tabs/LogsTab.svelte'
   import MetricsTab, { type AnalysisTabProps } from './tabs/MetricsTab.svelte'
   import SourceTab, { type SourceTabProps } from './tabs/SourceTab.svelte'
 
   const TABS = ['Metrics', 'Connectors', 'Health', 'Logs', 'Config', 'Issues'] as const
   type AnalysisTab = (typeof TABS)[number]
+  type GraphTab = 'Dataflow' | 'Data Lineage'
 
   interface Props {
     /** The circuit profile to draw. It must not be a deep `$state` object, because reads through
@@ -89,6 +99,10 @@
     /** Pipeline source files from the bundle's `pipeline_config.json`, `program.sql` first. Each
      *  file gets a tab in the code panel. */
     sourceFiles?: SourceFile[]
+    /** The program lineage from the bundle, shown in the Data Lineage tab */
+    lineage?: LineageGraph
+    /** The reason why `processProfileFiles` could not read the lineage of the bundle */
+    lineageError?: string
     triageResults: TriageResults
     /** Palette the circuit diagram is drawn with; follows the application theme */
     theme?: DiagramTheme
@@ -118,6 +132,8 @@
     runtimeConfig,
     pipelineEvents,
     sourceFiles = [],
+    lineage,
+    lineageError,
     triageResults,
     theme = 'light',
     profileFiles,
@@ -131,6 +147,9 @@
   }: Props = $props()
 
   const hasProfile = $derived(profile !== undefined)
+  const hasLineage = $derived(lineage !== undefined || lineageError !== undefined)
+  // Without a profile and a lineage, the graph panel shows only its header.
+  const hasGraphPanel = $derived(hasProfile || hasLineage)
   // Without a profile, the Metrics tab can only show the global stats from `stats.json`.
   const hasMetrics = $derived(hasProfile || buildGlobalMetrics(globalMetrics).length > 0)
   const versions = $derived(readVersions(globalMetrics))
@@ -240,6 +259,10 @@
   // Monaco model with the same URI, which Monaco rejects. Each layout branch renders only a
   // placeholder.
   const sourcePanelRect = usePersistentRect()
+
+  // The lineage diagram also renders once in an overlay at the root, so it keeps its layout and
+  // selection when the layout toggles.
+  const lineageRect = usePersistentRect()
 
   const lookup = createLookupCoordinator()
 
@@ -418,6 +441,65 @@
     }
   })
 
+  // Graph panel (Dataflow / Data Lineage) tab spec.
+  let graphCurrentTab = $state<GraphTab>('Dataflow')
+  // The lineage diagram is mounted when the user first opens its tab, and then stays mounted.
+  let isLineageOpened = $state(false)
+  $effect(() => {
+    if (graphCurrentTab === 'Data Lineage') {
+      isLineageOpened = true
+    }
+  })
+  const lineageCacheKey = $derived(lineage ? `bundle-lineage-${++lineageCount}` : '')
+  const graphTabProps = $derived<GraphTabProps>({
+    diagramRect,
+    lineageRect,
+    diagramError: error,
+    lineage,
+    lineageError
+  })
+  const graphTabs = $derived<TabSpec<GraphTabProps>[]>([
+    {
+      id: 'Dataflow',
+      label: dataflowLabel,
+      title: hasProfile
+        ? 'Show the dataflow graph of the circuit operators'
+        : 'This bundle has no circuit profile',
+      panel: DataflowTab,
+      keepAlive: true,
+      tabBarEnd: dataflowTabBarEnd,
+      disabled: !hasProfile
+    },
+    {
+      id: 'Data Lineage',
+      label: lineageLabel,
+      title: hasLineage
+        ? 'Show how the data flows between the tables, views and connectors'
+        : 'This bundle has no data lineage',
+      panel: LineageTab,
+      keepAlive: true,
+      disabled: !hasLineage
+    }
+  ])
+  $effect.pre(() => {
+    if (graphTabs.find((t) => t.id === graphCurrentTab)?.disabled) {
+      graphCurrentTab = (graphTabs.find((t) => !t.disabled)?.id as GraphTab) ?? graphCurrentTab
+    }
+  })
+
+  /** Select the span of a lineage node in the code panel. */
+  function revealLineageSpan([startLine, startColumn, endLine, endColumn]: SourceSpan) {
+    const range = new SourcePositionRange({
+      start_line_number: startLine,
+      start_column: startColumn,
+      end_line_number: endLine,
+      end_column: endColumn
+    })
+    highlightRanges = [range]
+    sourceCurrentTab = 'program.sql'
+    onHighlightSourceRanges?.([range])
+  }
+
   // Analysis panel (Metrics / Connectors / Health / Logs / Config / Issues) tab spec.
   const analysisTabProps = $derived<AnalysisTabProps>({
     metricsMode,
@@ -502,10 +584,10 @@
 
 <!-- ── Graph panel (dataflow graph) ────────────────────────────────────────── -->
 {#snippet graphPanel()}
-  <!-- Clip only with a profile: without one the panel is short and clipping would hide the
-       "Load profile" dropdown that overflows it. -->
+  <!-- Clip the panel only when it shows a graph. Without a graph the panel is short, and
+       clipping would hide the "Load profile" dropdown that overflows it. -->
   <div
-    class="flex flex-col rounded-container bg-surface-50-950 {hasProfile
+    class="bundle-layout-graph-panel flex flex-col rounded-container bg-surface-50-950 {hasGraphPanel
       ? 'h-full overflow-hidden'
       : 'overflow-visible'}"
   >
@@ -537,46 +619,48 @@
         <p class="text-surface-800-200">|</p>
         <p class="text-surface-800-200" title={profileError}>{missingDataNotice}</p>
       {/if}
-      {#if hasProfile}
-        <div class="ml-auto">
-          <input
-            bind:this={nodeSearchInput}
-            bind:value={nodeSearchQuery}
-            type="text"
-            placeholder="Search node"
-            title="Search for a node by ID, by table or view name, or by a substring of a persistent ID"
-            onkeydown={(e) => {
-              if (e.key === 'Enter') {
-                handleSearch()
-              } else if (e.key === 'Escape') {
-                nodeSearchInput?.blur()
-              }
-            }}
-            class="input h-6 w-36 text-sm"
-          />
-        </div>
-      {/if}
       {#if headerEnd}
-        <div class="flex items-center {hasProfile ? '' : 'ml-auto'}">
+        <div class="ml-auto flex items-center">
           {@render headerEnd()}
         </div>
       {/if}
     </div>
-    <!-- Diagram slot. The actual <ProfilerDiagram> is rendered once outside the layout-
-         toggle as a <PersistentContent> overlay so it survives the sqlPanelFullHeight
-         layout toggle without re-initialising the Visualizer. The `use:` action mirrors
-         this div's bounding rect onto the shared handle. -->
-    {#if hasProfile}
-      <div use:diagramRect.placeholder class="relative min-h-0 flex-1 bg-white-dark">
-        {#if error}
-          <div
-            class="absolute inset-x-4 top-4 z-10 rounded border border-red-300 bg-white p-3 font-mono text-sm text-red-600 shadow"
-          >
-            {error}
-          </div>
-        {/if}
+    <!-- The tab panels hold placeholders. The diagrams render once as <PersistentContent>
+         overlays outside the layout branches, so they survive the sqlPanelFullHeight toggle. -->
+    {#if hasGraphPanel}
+      <div class="min-h-0 flex-1" data-testid="graph-tabs">
+        <TabsPanel
+          tabs={graphTabs}
+          bind:currentTab={graphCurrentTab}
+          tabProps={graphTabProps}
+          tabLabelVariant="underline"
+          framed={false}
+        />
       </div>
     {/if}
+  </div>
+{/snippet}
+
+{#snippet dataflowLabel()}Dataflow{/snippet}
+{#snippet lineageLabel()}Data Lineage{/snippet}
+
+{#snippet dataflowTabBarEnd()}
+  <div class="ml-auto flex items-center px-2">
+    <input
+      bind:this={nodeSearchInput}
+      bind:value={nodeSearchQuery}
+      type="text"
+      placeholder="Search node"
+      title="Search for a node by ID, by table or view name, or by a substring of a persistent ID"
+      onkeydown={(e) => {
+        if (e.key === 'Enter') {
+          handleSearch()
+        } else if (e.key === 'Escape') {
+          nodeSearchInput?.blur()
+        }
+      }}
+      class="input h-6 w-36 text-sm"
+    />
   </div>
 {/snippet}
 
@@ -746,7 +830,7 @@
      A bundle without code also uses this layout when sqlPanelFullHeight is set. -->
 {#if !sqlPanelFullHeight || !hasSourceCode}
   <PaneGroup direction="vertical" class="!overflow-visible h-full">
-    {#if hasProfile}
+    {#if hasGraphPanel}
       <Pane
         order={1}
         defaultSize={graphPaneDefaultSize}
@@ -755,7 +839,7 @@
       >
         {@render graphPanel()}
       </Pane>
-      <PaneResizer class="pane-divider-horizontal my-2" />
+      <PaneResizer class="bundle-layout-divider pane-divider-horizontal my-2" />
     {:else}
       <div class="mb-4">
         {@render graphPanel()}
@@ -767,7 +851,7 @@
           <Pane defaultSize={50} minSize={codePaneMinSize} class="!overflow-visible">
             <div use:sourcePanelRect.placeholder class="h-full"></div>
           </Pane>
-          <PaneResizer class="pane-divider-vertical mx-1.5" />
+          <PaneResizer class="bundle-layout-divider pane-divider-vertical mx-1.5" />
           <Pane minSize={20} class="!overflow-visible">
             {@render analysisPanel()}
           </Pane>
@@ -783,10 +867,10 @@
     <Pane defaultSize={40} minSize={codePaneMinSize} class="!overflow-visible">
       <div use:sourcePanelRect.placeholder class="h-full"></div>
     </Pane>
-    <PaneResizer class="pane-divider-vertical mx-1.5" />
+    <PaneResizer class="bundle-layout-divider pane-divider-vertical mx-1.5" />
     <Pane minSize={20} class="!overflow-visible">
       <PaneGroup direction="vertical" class="!overflow-visible h-full">
-        {#if hasProfile}
+        {#if hasGraphPanel}
           <Pane
             order={1}
             defaultSize={graphPaneDefaultSize}
@@ -795,7 +879,7 @@
           >
             {@render graphPanel()}
           </Pane>
-          <PaneResizer class="pane-divider-horizontal my-2" />
+          <PaneResizer class="bundle-layout-divider pane-divider-horizontal my-2" />
         {:else}
           <div class="mb-4">
             {@render graphPanel()}
@@ -821,6 +905,20 @@
       {callbacks}
       {theme}
     />
+  </PersistentContent>
+{/if}
+
+<!-- Persistent lineage diagram overlay, like the ProfilerDiagram overlay above. -->
+{#if lineage && lineage.relationCount > 0 && isLineageOpened}
+  <PersistentContent persistent={lineageRect} class="overflow-hidden bg-white-dark">
+    {#key lineage}
+      <LineageDiagram
+        graph={lineage}
+        modeStorageKey="profiler/lineageMode"
+        cacheKey={lineageCacheKey}
+        onrevealspan={revealLineageSpan}
+      />
+    {/key}
   </PersistentContent>
 {/if}
 

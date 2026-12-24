@@ -109,7 +109,12 @@ const browserTestProject = ({
       ui: false,
       // Without the UI, the tested page is scaled down only when its viewport
       // (`page.viewport()` in a test) is larger than this browser window.
-      provider: playwright({ contextOptions: { viewport: { width: 1920, height: 1080 } } }),
+      provider: playwright({
+        contextOptions: { viewport: { width: 1920, height: 1080 } },
+        // With DISPLAY set, the headless browser tries to use that X server for WebGL, and gets no WebGL2.
+        // With an empty DISPLAY, WebGL2 runs on SwiftShader.
+        launchOptions: { env: { ...process.env, DISPLAY: '' } }
+      }),
       instances: [{ browser: 'chromium', headless: true }],
       expect: {
         toMatchScreenshot: {

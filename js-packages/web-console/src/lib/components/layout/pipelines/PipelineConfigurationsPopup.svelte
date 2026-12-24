@@ -18,10 +18,13 @@
 
   const {
     pipeline,
-    pipelineBusy
+    pipelineBusy,
+    hasButton = true
   }: {
     pipeline: WritablePipeline<true>
     pipelineBusy: boolean
+    /** Without the button, the parent opens the dialog with `open`. */
+    hasButton?: boolean
   } = $props()
 
   const globalDialog = useGlobalDialog()
@@ -54,6 +57,11 @@
   })
 
   const goBackToConfig = () => {
+    globalDialog.dialog = pipelineConfigurationsDialog
+  }
+
+  export function open() {
+    pendingJsonValues = null
     globalDialog.dialog = pipelineConfigurationsDialog
   }
 
@@ -110,14 +118,13 @@
   }
 </script>
 
-<button
-  class="fd fd-settings btn-icon btn-icon-sm preset-outlined-surface-200-800 text-[16px]"
-  onclick={() => {
-    pendingJsonValues = null
-    globalDialog.dialog = pipelineConfigurationsDialog
-  }}
-  aria-label="Pipeline actions"
-></button>
+{#if hasButton}
+  <button
+    class="fd fd-settings btn-icon btn-icon-sm preset-outlined-surface-200-800 text-[16px]"
+    onclick={open}
+    aria-label="Pipeline actions"
+  ></button>
+{/if}
 <!-- <button
   class="group flex flex-nowrap items-center gap-2 rounded px-2 text-[20px] preset-tonal-surface hover:preset-filled-surface-100-900 sm:gap-3 sm:px-3"
   onclick={() => (globalDialog.dialog = pipelineConfigurationsDialog)}

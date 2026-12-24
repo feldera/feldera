@@ -30,6 +30,7 @@ import {
   consolidatePipelineStatus,
   getExtendedPipeline,
   getPipelines,
+  getPipelineLineage,
   getPipelineThumb,
   getSamplyProfile,
   getStagedProgramDiff,
@@ -369,5 +370,56 @@ describe('staged program', () => {
     const err = (await catchRejection(getStagedProgramDiff('p'))) as Error
     expect(err).toBeInstanceOf(Error)
     expect((err.cause as ErrorResponse).error_code).toBe('StagedProgramNotCompiled')
+  })
+})
+
+describe('getPipelineLineage', () => {
+  const stubFetch = (response: Response) => {
+    const fetch = vi.fn().mockResolvedValue(response)
+    vi.stubGlobal('fetch', Object.assign(fetch, { preconnect: () => {} }))
+    return fetch
+  }
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' }
+    })
+  const lineage = { version: [1, 0], kinds: ['D:I'], relations: [], columns: [], rows: [] }
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('asks for the lineage only, with the signal of the caller, and returns the lineage', async () => {
+    const fetch = stubFetch(json({ sources: [], lineage }))
+    const controller = new AbortController()
+    expect(await getPipelineLineage('my pipe', { signal: controller.signal })).toEqual(lineage)
+    const request = fetch.mock.calls[0][0] as Request
+    const url = new URL(request.url)
+    expect(url.pathname).toMatch(/\/v0\/pipelines\/my%20pipe\/dataflow_graph$/)
+    expect(url.searchParams.get('lineage_only')).toBe('true')
+    controller.abort()
+    expect(request.signal.aborted).toBe(true)
+  })
+
+  it.each([
+    ['no lineage field', { sources: [] }],
+    ['a null lineage', { lineage: null }]
+  ])('returns null for a dataflow graph with %s', async (_name, body) => {
+    stubFetch(json(body))
+    expect(await getPipelineLineage('p')).toBeNull()
+  })
+
+  it('rejects with an Error when the pipeline does not exist', async () => {
+    stubFetch(
+      new Response(
+        JSON.stringify({ message: 'Unknown pipeline name', error_code: 'UnknownPipelineName' }),
+        {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' }
+        }
+      )
+    )
+    const error = await catchRejection(getPipelineLineage('p'))
+    expect(error).toBeInstanceOf(Error)
+    expect((error as Error).message).toContain('Unknown pipeline name')
   })
 })

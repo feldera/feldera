@@ -50,6 +50,7 @@
   import { useCodeEditorSettings } from '#lib/compositions/pipelines/useCodeEditorSettings.svelte.ts'
   import { felderaCompilerMarkerSource } from '#lib/functions/pipelines/monaco.ts'
   import { computeLineChanges } from '#lib/functions/pipelines/lineChanges.ts'
+  import type { FileTab } from '#lib/components/pipelines/editor/FileTabs.svelte'
   import type { Snippet } from '#lib/types/svelte.ts'
 
   void MonacoImports // Explicitly import all monaco-editor esm modules
@@ -65,8 +66,9 @@
     statusBarEnd,
     toolBarStart,
     toolBarEnd,
-    fileTab,
+    fileTabs,
     beforeTextArea,
+    cover,
     autoSave,
     showDiff = false,
     confirmSave = async () => true,
@@ -99,13 +101,13 @@
     codeEditor: Snippet<[textEditor: Snippet, statusBar: Snippet, isReadOnly: boolean]>
     statusBarCenter?: Snippet
     statusBarEnd?: Snippet<[downstreamChanged: boolean]>
-    /** Rendered before the file tabs, at the start of the tab row. */
+    /** Rendered before the file tabs, at the start of the toolbar. */
     toolBarStart?: Snippet
-    toolBarEnd?: Snippet<[{ saveFile: () => void }]>
-    fileTab: Snippet<
-      [text: string, onclick: () => void, isCurrent: boolean, isSaved: boolean, isChanged: boolean]
-    >
+    toolBarEnd?: Snippet<[{ saveFile: () => void; toolBarWidth: number }]>
+    fileTabs: Snippet<[tabs: FileTab[], toolBarWidth: number]>
     beforeTextArea?: Snippet
+    /** Rendered over the editor, which stays mounted to keep its state. Hides the file tabs. */
+    cover?: Snippet
     /** Whether edits save on their own. Defaults to the user's Autosave setting. */
     autoSave?: boolean
     /** Show the diff with `original` instead of the editor, for a file that has one. */
@@ -167,6 +169,7 @@
   const { editorFontSize, autoSaveFiles, showMinimap, showStickyScroll } = useCodeEditorSettings()
 
   let isFocused = $state(false)
+  let toolBarWidth = $state(0)
 
   $effect(() => {
     if (!editorRef) return
@@ -447,31 +450,38 @@
 {@render codeEditor(textEditor, statusBar, isReadOnly)}
 {#snippet textEditor()}
   <div class="flex h-full flex-col">
-    <!-- A grey 40px tab bar: the file tabs are cells divided by 1px lines, and the open one
-         is white and covers the bar's bottom line, so it joins the editor below. -->
-    <div class="flex flex-row-reverse flex-wrap items-center border-b border-line bg-toolbar">
-      {@render toolBarEnd?.({ saveFile: _saveFile })}
-      <div class="mr-auto flex flex-nowrap items-start self-start">
-        {@render toolBarStart?.()}
-        {#each files as file}
-          {@render fileTab(
-            file.name,
-            () => (currentFileName = file.name),
-            file.name === currentFileName,
-            !(openFiles[getFilePath(file)]?.sync.downstreamChanged ?? false),
-            changedFileNames.includes(file.name)
-          )}
-        {/each}
-      </div>
+    <!-- One 40px row with a bottom line. Its parts get its width, to fit in every panel size. -->
+    <div
+      class="bg-white-dark flex h-[41px] items-stretch border-b border-line"
+      bind:clientWidth={toolBarWidth}
+      data-testid="box-editor-toolbar"
+    >
+      {@render toolBarStart?.()}
+      {#if !cover}
+        {@render fileTabs(
+          files.map((file) => ({
+            name: file.name,
+            isCurrent: file.name === currentFileName,
+            isSaved: !(openFiles[getFilePath(file)]?.sync.downstreamChanged ?? false),
+            isChanged: changedFileNames.includes(file.name),
+            onclick: () => (currentFileName = file.name)
+          })),
+          toolBarWidth
+        )}
+      {/if}
+      {@render toolBarEnd?.({ saveFile: _saveFile, toolBarWidth })}
     </div>
-    {@render beforeTextArea?.()}
+    {#if !cover}
+      {@render beforeTextArea?.()}
+    {/if}
     <!-- Monaco rounds its height down to whole pixels; the editor's own background fills the
          leftover sliver, so it doesn't read as a second line above the status bar. -->
     <div class="relative flex-1 bg-white dark:bg-dark">
       <!-- Connector definitions in the pipeline code can contain credentials. PostHog session
            replays show the text under `ph-mask` as asterisks. -->
       <div
-        class="ph-mask absolute h-full w-full"
+        class="ph-mask absolute isolate h-full w-full"
+        inert={cover !== undefined}
         onkeydown={(e) => {
           if (e.code === 'Period' && e.key === ':') {
             // Workaround for Firefox browser when using AZERTY layout
@@ -549,6 +559,11 @@
               minimap: { enabled: false }
             }}
           />
+        </div>
+      {/if}
+      {#if cover}
+        <div class="absolute inset-0 z-10 bg-page">
+          {@render cover()}
         </div>
       {/if}
     </div>

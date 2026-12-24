@@ -21,9 +21,9 @@ import {
   getDemos,
   getExtendedPipeline,
   getPipelineCheckpoints,
-  getPipelineDataflowGraph,
   getPipelineEvent,
   getPipelineEvents,
+  getPipelineLineage,
   getPipelineStats,
   getPipelines,
   getPipelineThumb,
@@ -307,9 +307,9 @@ export const usePipelineManager = (options?: FetchOptions) => {
         getCheckpointSyncStatus,
         (pipelineName) => `Failed to fetch checkpoint sync status for ${pipelineName}`
       ),
-      getPipelineDataflowGraph: reportError(
-        getPipelineDataflowGraph,
-        (pipelineName) => `Failed to load dataflow graph of pipeline ${pipelineName}`
+      getPipelineLineage: reportError(
+        getPipelineLineage,
+        (pipelineName) => `Failed to load the lineage of pipeline ${pipelineName}`
       ),
       getPipelineSupportBundle
     }

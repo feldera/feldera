@@ -39,7 +39,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
 -->
 
 <script lang="ts">
-  import { Popover, Tooltip, useIsTablet } from 'common-ui'
+  import { Popover, Tooltip } from 'common-ui'
   import { fade } from 'svelte/transition'
   import { match, P } from 'ts-pattern'
   import IconLoader from '#assets/icons/generic/loader-alt.svg?component'
@@ -77,6 +77,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
     getDeploymentStatusLabel,
     isPipelineShutdown
   } from '#lib/functions/pipelines/status.ts'
+  import { type ToolbarLayout, toolbarLayout } from '#lib/functions/pipelines/toolbarLayout.ts'
   import { resolve } from '#lib/functions/svelte.ts'
   import { captureEvent } from '#lib/services/analytics.ts'
   import { bookADemoUrl } from '#lib/services/calendly.ts'
@@ -93,6 +94,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
     onActionSuccess,
     saveFile,
     onRevertStaged,
+    layout = toolbarLayout(Infinity),
     class: _class = ''
   }: {
     pipeline: WritablePipeline<true>
@@ -105,6 +107,8 @@ groups related actions into multi-action dropdowns when multiple options are ava
     saveFile: () => Promise<boolean>
     /** Discards the staged program. The "..." menu offers it while the pipeline has one. */
     onRevertStaged?: () => void
+    /** Which labels and buttons have room. The others move into the "..." menu. */
+    layout?: ToolbarLayout
     class?: string
   } = $props()
 
@@ -448,16 +452,24 @@ groups related actions into multi-action dropdowns when multiple options are ava
   // Every button in the action bar is the 24px size. Labelled ones fit their content; only
   // the spacer that stands in for a missing action keeps a fixed width.
   const longClass = 'btn-sm'
-  const longSpacerClass = 'w-[104px] sm:w-[136px]'
+  const longSpacerClass = $derived(layout.hasLabels ? 'w-[136px]' : 'hidden')
   const shortColor = 'preset-tonal-surface'
   // The secondary actions (pause, stop, force stop, cancel start) are outlined; the start
   // actions keep the filled primary style.
   const basicBtnColor = 'preset-outlined-surface-200-800'
   const importantBtnColor = 'preset-filled-primary-500'
 
-  // Below the tablet breakpoint the labelled buttons show only their icon.
-  const isTablet = useIsTablet()
-  const labelledClass = $derived(isTablet.current ? shortClass : longClass)
+  const storageLabels = {
+    InUse: 'Storage in use',
+    Clearing: 'Clearing storage…',
+    Cleared: 'Storage cleared'
+  }
+
+  // Without room, the labelled buttons show only their icon.
+  const labelledClass = $derived(layout.hasLabels ? longClass : shortClass)
+  const startClass = $derived(layout.hasStartLabel ? longClass : shortClass)
+
+  let configurations = $state<ReturnType<typeof PipelineConfigurationsPopup>>()
 
   const { postPipelineAction } = getPipelineAction()
   const pipelineActionCallbacks = usePipelineActionCallbacks()
@@ -712,7 +724,9 @@ groups related actions into multi-action dropdowns when multiple options are ava
 {#if !deleted}
   <div data-testid="box-action-buttons" class={'flex flex-nowrap items-center gap-2 ' + _class}>
     {#each active as name}
-      {@render actions[name]()}
+      {#if layout.hasLabels || name !== '_storage_indicator'}
+        {@render actions[name]()}
+      {/if}
     {/each}
   </div>
 {/if}
@@ -828,6 +842,44 @@ groups related actions into multi-action dropdowns when multiple options are ava
         transition:fade={{ duration: 100 }}
         class="bg-white-dark absolute top-full right-0 z-30 mt-1 flex w-44 flex-col justify-stretch rounded p-1 shadow-md dark:border dark:border-surface-950-50/10"
       >
+        {#if !layout.hasLabels}
+          {@const { storageStatus, status } = pipeline.current}
+          <div class="flex h-9 items-center gap-2 px-3 text-surface-600-400">
+            <span
+              class="fd {storageStatus === 'Cleared'
+                ? 'fd-database-off'
+                : 'fd-database'} text-[16px]"
+            ></span>
+            {storageLabels[storageStatus]}
+          </div>
+          {#if storageStatus === 'InUse' && canExec.allowed}
+            <button
+              class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left disabled:opacity-50"
+              disabled={!isPipelineShutdown(status)}
+              onclick={() => {
+                close()
+                globalDialog.dialog = clearDialog
+              }}
+            >
+              <span class="fd fd-eraser text-[16px]"></span>
+              Clear storage
+            </button>
+            {#if !isPipelineShutdown(status)}
+              <Tooltip placement="top">Stop the pipeline to clear its storage.</Tooltip>
+            {/if}
+          {/if}
+          <button
+            class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left"
+            onclick={() => {
+              close()
+              configurations?.open()
+            }}
+          >
+            <span class="fd fd-settings text-[16px]"></span>
+            Settings
+          </button>
+          <div class="my-1 h-px bg-surface-950-50/10" aria-hidden="true"></div>
+        {/if}
         <button
           class="hover-bg flex h-9 items-center gap-2 rounded px-3 text-left disabled:opacity-50"
           disabled={!pipelineList.pipelines || unsavedChanges}
@@ -890,9 +942,9 @@ groups related actions into multi-action dropdowns when multiple options are ava
   <div>
     <button
       aria-label={text}
-      title={isTablet.current ? text : undefined}
+      title={layout.hasStartLabel ? undefined : text}
       class:disabled
-      class="{buttonClass} {labelledClass} {importantBtnColor}"
+      class="{buttonClass} {startClass} {importantBtnColor}"
       onclick={async () => {
         if (!action) {
           return
@@ -902,7 +954,7 @@ groups related actions into multi-action dropdowns when multiple options are ava
       }}
     >
       <span class="fd fd-play {iconClass}"></span>
-      {#if !isTablet.current}
+      {#if layout.hasStartLabel}
         <span>{text}</span>
       {/if}
     </button>
@@ -967,10 +1019,10 @@ groups related actions into multi-action dropdowns when multiple options are ava
     class="{buttonClass} {labelledClass} {basicBtnColor}"
     onclick={buttonConfigs._pause.onclick}
     aria-label="Pause"
-    title={isTablet.current ? 'Pause' : undefined}
+    title={layout.hasLabels ? undefined : 'Pause'}
   >
     <span class="fd fd-pause {iconClass}"></span>
-    {#if !isTablet.current}
+    {#if layout.hasLabels}
       <span>Pause</span>
     {/if}
   </button>
@@ -984,10 +1036,10 @@ groups related actions into multi-action dropdowns when multiple options are ava
         globalDialog.dialog = stopDialog
       }}
       aria-label="Stop"
-      title={isTablet.current ? 'Stop' : undefined}
+      title={layout.hasLabels ? undefined : 'Stop'}
     >
       <span class="fd fd-square {iconClass}"></span>
-      {#if !isTablet.current}
+      {#if layout.hasLabels}
         <span>Stop</span>
       {/if}
     </button>
@@ -1022,21 +1074,22 @@ groups related actions into multi-action dropdowns when multiple options are ava
     class="{buttonClass} {labelledClass} {basicBtnColor}"
     onclick={() => (globalDialog.dialog = killDialog)}
     aria-label="Force Stop"
-    title={isTablet.current ? 'Force Stop' : undefined}
+    title={layout.hasLabels ? undefined : 'Force Stop'}
   >
     <span class="fd fd-square-power {iconClass}"></span>
-    {#if !isTablet.current}
+    {#if layout.hasLabels}
       <span>Force Stop</span>
     {/if}
   </button>
 {/snippet}
 {#snippet _saveFile()}
-  <div class="-mr-2 block sm:hidden"></div>
-  <div class="hidden sm:flex">
+  <!-- In a narrow toolbar, Save shows only while there is something to save. -->
+  <div class={layout.hasLabels || unsavedChanges ? 'flex' : 'hidden'}>
     <button
       class="{buttonClass} {shortClass} {basicBtnColor} fd fd-save {iconClass}"
       class:disabled={!unsavedChanges}
       onclick={saveFile}
+      aria-label="Save"
     >
     </button>
   </div>
@@ -1049,9 +1102,9 @@ groups related actions into multi-action dropdowns when multiple options are ava
   </Tooltip>
 {/snippet}
 {#snippet _unschedule()}
-  <!-- TODO: add support for a short size when in mobile -->
   <button
-    class="{buttonClass} {longClass} {basicBtnColor}"
+    class="{buttonClass} {labelledClass} {basicBtnColor}"
+    aria-label="Cancel start"
     onclick={async () => {
       // The pipeline does not run before the compilation ends, so the kill needs no
       // confirmation.
@@ -1063,7 +1116,11 @@ groups related actions into multi-action dropdowns when multiple options are ava
       )
     }}
   >
-    Cancel start
+    {#if layout.hasLabels}
+      Cancel start
+    {:else}
+      <span class="fd fd-x {iconClass}"></span>
+    {/if}
   </button>
   <Tooltip class="whitespace-nowrap" placement="top">
     The pipeline is scheduled to start automatically after compilation
@@ -1072,11 +1129,16 @@ groups related actions into multi-action dropdowns when multiple options are ava
 
 {#snippet _cancel_staged_start()}
   <button
-    class="{buttonClass} {longClass} {basicBtnColor}"
+    class="{buttonClass} {labelledClass} {basicBtnColor}"
+    aria-label="Cancel start"
     onclick={() => stagedRestart.cancel(pipeline.current.id)}
     data-testid="btn-cancel-staged-start"
   >
-    Cancel start
+    {#if layout.hasLabels}
+      Cancel start
+    {:else}
+      <span class="fd fd-x {iconClass}"></span>
+    {/if}
   </button>
   <Tooltip class="whitespace-nowrap" placement="top">
     The pipeline starts with your changes when they compile
@@ -1084,9 +1146,15 @@ groups related actions into multi-action dropdowns when multiple options are ava
 {/snippet}
 
 {#snippet _configurations()}
-  <PipelineConfigurationsPopup {pipeline} pipelineBusy={editConfigDisabled}
+  <PipelineConfigurationsPopup
+    bind:this={configurations}
+    {pipeline}
+    pipelineBusy={editConfigDisabled}
+    hasButton={layout.hasLabels}
   ></PipelineConfigurationsPopup>
-  {#if !canWriteConfig.allowed}
+  {#if !layout.hasLabels}
+    <!-- The "..." menu opens the settings. -->
+  {:else if !canWriteConfig.allowed}
     <Tooltip placement="top">You have read-only access to the configuration</Tooltip>
   {:else if editConfigDisabled}
     <Tooltip placement="top">{editSettingsDisabledReason(pipeline.current.status)}</Tooltip>
@@ -1101,15 +1169,19 @@ groups related actions into multi-action dropdowns when multiple options are ava
   <div class={longSpacerClass}></div>
 {/snippet}
 {#snippet _spinner()}
-  <div class="flex sm:hidden">
-    {@render _spinner_short()}
-  </div>
-  <div class="hidden sm:flex">
+  {#if layout.hasLabels}
     {@render _status_spinner()}
-  </div>
+  {:else}
+    {@render _spinner_short()}
+  {/if}
 {/snippet}
 {#snippet _spinner_short()}
-  <div class="pointer-events-none {buttonClass} {shortClass} {basicBtnColor}">
+  <div
+    class="{buttonClass} {shortClass} {basicBtnColor} cursor-default"
+    role="status"
+    aria-label={getDeploymentStatusLabel(pipeline.current.status)}
+    title={getDeploymentStatusLabel(pipeline.current.status)}
+  >
     <IconLoader class="h-4 flex-none animate-spin fill-surface-950-50"></IconLoader>
   </div>
 {/snippet}
@@ -1130,7 +1202,9 @@ groups related actions into multi-action dropdowns when multiple options are ava
       class="flex h-6 items-center gap-1 rounded-sm px-2 text-sm leading-4 text-nowrap {basicBtnColor}"
     >
       <IconLoader class="h-4 w-4 flex-none animate-spin fill-current"></IconLoader>
-      Clearing storage…
+      {#if layout.hasStorageLabel}
+        {storageLabels.Clearing}
+      {/if}
     </div>
     <Tooltip placement="top">Clearing pipeline storage, including any checkpoints.</Tooltip>
   {:else if storageStatus === 'InUse' && canExec.allowed}
@@ -1138,8 +1212,8 @@ groups related actions into multi-action dropdowns when multiple options are ava
       class="flex h-6 items-center gap-1 rounded-sm pl-2 text-sm leading-4 text-nowrap text-surface-700-300 {basicBtnColor}"
     >
       <span class="fd fd-database text-[16px]"></span>
-      {#if !isTablet.current}
-        <span>Storage in use</span>
+      {#if layout.hasStorageLabel}
+        <span>{storageLabels.InUse}</span>
       {/if}
       <div class="ml-1 flex h-full border-l border-surface-200-800">
         <button
@@ -1163,8 +1237,8 @@ groups related actions into multi-action dropdowns when multiple options are ava
     >
       <span class="fd {storageStatus === 'InUse' ? 'fd-database' : 'fd-database-off'} text-[16px]"
       ></span>
-      {#if !isTablet.current}
-        <span>{storageStatus === 'InUse' ? 'Storage in use' : 'Storage cleared'}</span>
+      {#if layout.hasStorageLabel}
+        <span>{storageLabels[storageStatus]}</span>
       {/if}
     </div>
     <Tooltip placement="top">

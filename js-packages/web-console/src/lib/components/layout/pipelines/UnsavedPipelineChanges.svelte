@@ -17,6 +17,7 @@
 <script lang="ts">
   import GenericDialog from '#lib/components/dialogs/GenericDialog.svelte'
   import { useGlobalDialog } from '#lib/compositions/layout/useGlobalDialog.svelte.ts'
+  import { lineageUrl } from '#lib/functions/lineage/lineageLocation.ts'
   import { beforeNavigate, goto } from '$app/navigation'
 
   const globalDialog = useGlobalDialog()
@@ -48,7 +49,8 @@
       const toUrl = navigation.to?.url
       return fromUrl && toUrl
         ? fromUrl.pathname === toUrl.pathname &&
-            fromUrl.search === toUrl.search &&
+            // The editor stays mounted when the lineage opens, closes or changes.
+            lineageUrl(fromUrl, null).search === lineageUrl(toUrl, null).search &&
             fromUrl.hash === toUrl.hash
         : false
     })()

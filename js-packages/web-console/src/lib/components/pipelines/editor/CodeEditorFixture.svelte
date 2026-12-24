@@ -67,8 +67,10 @@
     {#snippet codeEditor(textEditor)}
       {@render textEditor()}
     {/snippet}
-    {#snippet fileTab(text, _onClick, _isCurrent, _isSaved, isChanged)}
-      <span data-testid="box-fixture-tab" data-changed={isChanged}>{text}</span>
+    {#snippet fileTabs(tabs)}
+      {#each tabs as { name, isChanged }}
+        <span data-testid="box-fixture-tab" data-changed={isChanged}>{name}</span>
+      {/each}
     {/snippet}
   </CodeEditor>
 </div>

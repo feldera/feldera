@@ -46,6 +46,14 @@ describe('UnsavedPipelineChanges', () => {
     expect(globalDialog.dialog).not.toBeNull()
   })
 
+  it('does not show the dialog when the lineage opens, but does for other parameters', async () => {
+    render(UnsavedPipelineChanges, { unsavedChanges: true })
+    await goto('/pipelines/before/?view=lineage&at=orders')
+    expect(nav.cancel).not.toHaveBeenCalled()
+    await goto('/pipelines/before/?other=1')
+    expect(nav.cancel).toHaveBeenCalled()
+  })
+
   it('does not show the dialog for the navigation after a rename', async () => {
     render(UnsavedPipelineChanges, { unsavedChanges: true })
     await gotoWithoutUnsavedGuard('/pipelines/after/')
