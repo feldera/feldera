@@ -1,5 +1,5 @@
 /**
- * Tab states of the Data Lineage tab and the refetch rule: one fetch per program version.
+ * States of the Lineage view and the refetch rule: one fetch per program version.
  * Only the pipeline manager API is mocked.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,7 +10,7 @@ vi.mock('#lib/compositions/usePipelineManager.svelte.ts', () => ({
   usePipelineManager: () => ({ silence: () => ({ getPipelineLineage }) })
 }))
 
-import TabDataLineage from './TabDataLineage.svelte'
+import PipelineLineage from './PipelineLineage.svelte'
 
 const lineage = {
   version: [1, 0],
@@ -22,9 +22,15 @@ const lineage = {
 const pipelineOf = (status: unknown, programVersion = 1) => ({
   current: { name: 'p', status, programVersion } as any
 })
+const props = {
+  location: {},
+  onnavigate: vi.fn(),
+  onrevealspan: vi.fn(),
+  onopencode: vi.fn()
+}
 const text = () => document.body.textContent ?? ''
 
-describe('TabDataLineage', () => {
+describe('PipelineLineage', () => {
   afterEach(() => vi.clearAllMocks())
 
   it.each([
@@ -32,20 +38,20 @@ describe('TabDataLineage', () => {
     ['Stopped', 'SqlError', 'Fix the SQL errors']
   ])('shows the message for a program status', async (_n, programStatus, message) => {
     const status = programStatus === 'SqlError' ? 'SqlError' : { Queued: { cause: 'x' } }
-    render(TabDataLineage, { pipeline: pipelineOf(status) } as any)
+    render(PipelineLineage, { pipeline: pipelineOf(status), ...props } as any)
     await expect.poll(text).toContain(message)
     expect(getPipelineLineage).not.toHaveBeenCalled()
   })
 
   it('shows the absent message when the dataflow has no lineage', async () => {
     getPipelineLineage.mockResolvedValue(null)
-    render(TabDataLineage, { pipeline: pipelineOf('Stopped') } as any)
+    render(PipelineLineage, { pipeline: pipelineOf('Stopped'), ...props } as any)
     await expect.poll(text).toContain('compiled before lineage support')
   })
 
   it('shows the error and retries', async () => {
     getPipelineLineage.mockRejectedValueOnce(new Error('boom')).mockResolvedValue(lineage)
-    render(TabDataLineage, { pipeline: pipelineOf('Stopped') } as any)
+    render(PipelineLineage, { pipeline: pipelineOf('Stopped'), ...props } as any)
     await expect.poll(text).toContain('Cannot load the data lineage: boom')
     document.querySelector<HTMLButtonElement>('button')!.click()
     await expect.poll(() => getPipelineLineage.mock.calls.length).toBe(2)
@@ -55,7 +61,7 @@ describe('TabDataLineage', () => {
     getPipelineLineage.mockResolvedValue(lineage)
     // The tab gets a reactive holder, like the real pipeline store.
     const pipeline = $state(pipelineOf('Stopped', 1))
-    render(TabDataLineage, { pipeline } as any)
+    render(PipelineLineage, { pipeline, ...props } as any)
     await expect.poll(() => getPipelineLineage.mock.calls.length).toBe(1)
     pipeline.current = { ...pipeline.current }
     await new Promise((r) => setTimeout(r, 50))
@@ -66,20 +72,20 @@ describe('TabDataLineage', () => {
 
   it('requests the lineage and shows the diagram', async () => {
     getPipelineLineage.mockResolvedValue(lineage)
-    render(TabDataLineage, { pipeline: pipelineOf('Stopped') } as any)
+    render(PipelineLineage, { pipeline: pipelineOf('Stopped'), ...props } as any)
     await expect
-      .poll(() => document.querySelector('[data-testid="lineage-diagram"]'))
+      .poll(() => document.querySelector('[data-testid="box-lineage-explorer"]'))
       .not.toBeNull()
     expect(getPipelineLineage).toHaveBeenCalledWith('p', { signal: expect.any(AbortSignal) })
   })
 })
 
-describe('TabDataLineage with unusual responses', () => {
+describe('PipelineLineage with unusual responses', () => {
   afterEach(() => vi.clearAllMocks())
 
-  // The test container has no height, so the diagram shows no nodes. An empty lineage shows a text instead.
+  // The test container has no height, so the graph shows no nodes. An empty lineage shows a text instead.
   const emptyLineage = { version: [1, 0], kinds: ['D:I'], relations: [], columns: [], rows: [] }
-  const diagram = () => document.querySelector('[data-testid="lineage-diagram"]')
+  const diagram = () => document.querySelector('[data-testid="box-lineage-explorer"]')
   /** A promise that the test resolves later. */
   const deferred = <T>() => {
     let resolve!: (value: T) => void
@@ -94,7 +100,7 @@ describe('TabDataLineage with unusual responses', () => {
     ['CompilingRust', { CompilingRust: {} }, 'compiled before lineage support']
   ])('fetches only when the SQL is compiled: %s', async (_name, status, message) => {
     getPipelineLineage.mockResolvedValue(null)
-    render(TabDataLineage, { pipeline: pipelineOf(status) } as any)
+    render(PipelineLineage, { pipeline: pipelineOf(status), ...props } as any)
     await expect.poll(text).toContain(message)
     expect(getPipelineLineage).toHaveBeenCalledTimes(message.startsWith('The SQL') ? 0 : 1)
   })
@@ -102,7 +108,7 @@ describe('TabDataLineage with unusual responses', () => {
   it('fetches when the SQL compilation ends', async () => {
     getPipelineLineage.mockResolvedValue(null)
     const pipeline = $state(pipelineOf({ CompilingSql: {} }))
-    render(TabDataLineage, { pipeline } as any)
+    render(PipelineLineage, { pipeline, ...props } as any)
     await expect.poll(text).toContain('The SQL program is compiling')
     pipeline.current = { ...pipeline.current, status: { SqlCompiled: {} } }
     await expect.poll(text).toContain('compiled before lineage support')
@@ -113,7 +119,7 @@ describe('TabDataLineage with unusual responses', () => {
     const first = deferred<unknown>()
     getPipelineLineage.mockReturnValueOnce(first.promise).mockResolvedValueOnce(lineage)
     const pipeline = $state(pipelineOf('Stopped', 1))
-    render(TabDataLineage, { pipeline } as any)
+    render(PipelineLineage, { pipeline, ...props } as any)
     await expect.poll(text).toContain('Loading lineage')
     pipeline.current = { ...pipeline.current, programVersion: 2 }
     await expect.poll(diagram).not.toBeNull()
@@ -132,7 +138,7 @@ describe('TabDataLineage with unusual responses', () => {
       .mockReturnValueOnce(new Promise((_, reject) => (rejectFirst = reject)))
       .mockResolvedValueOnce(lineage)
     const pipeline = $state(pipelineOf('Stopped', 1))
-    render(TabDataLineage, { pipeline } as any)
+    render(PipelineLineage, { pipeline, ...props } as any)
     pipeline.current = { ...pipeline.current, programVersion: 2 }
     await expect.poll(diagram).not.toBeNull()
     rejectFirst(new DOMException('aborted', 'AbortError'))
@@ -154,19 +160,26 @@ describe('TabDataLineage with unusual responses', () => {
     ]
   ])('shows a lineage with %s as an error, and not an exception', async (_name, bad, reason) => {
     getPipelineLineage.mockResolvedValue(bad)
-    render(TabDataLineage, { pipeline: pipelineOf('Stopped') } as any)
+    render(PipelineLineage, { pipeline: pipelineOf('Stopped'), ...props } as any)
     await expect.poll(text).toContain(`Cannot load the data lineage: ${reason}`)
   })
 
   it('shows a rejection that is not an Error', async () => {
     getPipelineLineage.mockRejectedValue('plain text')
-    render(TabDataLineage, { pipeline: pipelineOf('Stopped') } as any)
+    render(PipelineLineage, { pipeline: pipelineOf('Stopped'), ...props } as any)
     await expect.poll(text).toContain('Cannot load the data lineage: plain text')
+  })
+
+  it('leads from the SQL errors to the code', async () => {
+    render(PipelineLineage, { pipeline: pipelineOf('SqlError'), ...props } as any)
+    await expect.poll(text).toContain('Fix the SQL errors')
+    document.querySelector<HTMLButtonElement>('[data-testid="btn-lineage-go-to-code"]')!.click()
+    expect(props.onopencode).toHaveBeenCalledOnce()
   })
 
   it('explains a program with no tables or views', async () => {
     getPipelineLineage.mockResolvedValue(emptyLineage)
-    render(TabDataLineage, { pipeline: pipelineOf('Stopped') } as any)
+    render(PipelineLineage, { pipeline: pipelineOf('Stopped'), ...props } as any)
     await expect.poll(text).toContain('The program has no tables or views.')
     expect(diagram()).toBeNull()
   })
@@ -174,7 +187,7 @@ describe('TabDataLineage with unusual responses', () => {
   it('shows the SQL error message without a request, also for a compiled program version', async () => {
     const pipeline = $state(pipelineOf('Stopped'))
     getPipelineLineage.mockResolvedValue(lineage)
-    render(TabDataLineage, { pipeline } as any)
+    render(PipelineLineage, { pipeline, ...props } as any)
     await expect.poll(() => getPipelineLineage.mock.calls.length).toBe(1)
     pipeline.current = { ...pipeline.current, status: 'SqlError', programVersion: 2 }
     await expect.poll(text).toContain('Fix the SQL errors')

@@ -6,18 +6,21 @@
 <script lang="ts">
   import Actions from '#lib/components/pipelines/list/Actions.svelte'
   import type { WritablePipeline } from '#lib/compositions/useWritablePipeline.svelte.ts'
+  import type { ToolbarLayout } from '#lib/functions/pipelines/toolbarLayout.ts'
   import type { ExtendedPipeline } from '#lib/services/pipelineManager.ts'
 
   let {
     pipeline: pipelineProp,
     deleted = false,
     unsavedChanges = false,
-    onRevertStaged
+    onRevertStaged,
+    layout
   }: {
     pipeline: { current: ExtendedPipeline }
     deleted?: boolean
     unsavedChanges?: boolean
     onRevertStaged?: () => void
+    layout?: ToolbarLayout
   } = $props()
 
   const pipeline: WritablePipeline<true> = {
@@ -43,4 +46,5 @@
   {unsavedChanges}
   saveFile={async () => true}
   {onRevertStaged}
+  {layout}
 ></Actions>

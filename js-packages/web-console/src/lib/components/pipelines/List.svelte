@@ -14,12 +14,15 @@
     pipelines = $bindable(),
     onclose,
     onaction,
+    linkSearch = '',
     tagsLayout = 'right'
   }: {
     pipelineName: string
     pipelines: PipelineThumb[] | undefined
     onclose?: () => void
     onaction?: () => void
+    /** The query of each link, to open every pipeline in the same view. */
+    linkSearch?: string
     /** The place of the tag list. See `tagsLayout` in `PipelineSearch`. */
     tagsLayout?: 'right' | 'below'
   } = $props()
@@ -79,7 +82,7 @@
           : 'hover-bg'}"
         aria-current={pipelineName === pipeline.name ? 'page' : undefined}
         onclick={onaction}
-        href={resolve(`/pipelines/${encodeURI(pipeline.name)}/`)}
+        href={resolve(`/pipelines/${encodeURI(pipeline.name)}/`) + linkSearch}
       >
         <div class="min-w-0 overflow-hidden py-1 overflow-ellipsis whitespace-nowrap">
           {pipeline.name}
