@@ -1951,19 +1951,19 @@ public class Regression3Tests extends SqlIoTest {
 
     @Test
     public void issue8457() {
-        // Validated on Postgres
+        // Validated on Postgres.  Each sub-query is different, since the bug does not
+        // appear if the same sub-query is also used without IS TRUE
         var ccs = this.getCCS("""
                 CREATE TABLE t (i INT NOT NULL);
                 CREATE VIEW v AS SELECT i,
-                    10 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e)) AS a,
-                    (10 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS TRUE AS b,
-                    (10 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS NOT TRUE AS c,
-                    (3 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS TRUE AS d
+                    (10 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS TRUE AS a,
+                    (11 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS NOT TRUE AS b,
+                    (3 IN (SELECT e FROM UNNEST(ARRAY[NULL, 3]) AS u (e))) IS TRUE AS c
                 FROM t;""");
         ccs.stepWeightOne("INSERT INTO t VALUES (4);", """
-                 i | a  | b     | c    | d
-                -----------------------------
-                 4 |NULL| false | true | true""");
+                 i | a     | b    | c
+                -----------------------
+                 4 | false | true | true""");
     }
 
     @Test
