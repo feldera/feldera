@@ -3,12 +3,13 @@
   import { dateMax } from 'common-lib/date'
   import { formatDateTime } from 'common-lib/format'
   import { type NamesInUnion, unionName } from 'common-lib/union'
-  import { Popover, Tooltip } from 'common-ui'
+  import { Popover, Tooltip, useIsMobile } from 'common-ui'
   import type { StatusTone } from 'common-ui/statusTone'
   import { errorTextClass } from 'common-ui/statusTone'
   import { fade } from 'svelte/transition'
   import { match } from 'ts-pattern'
   import Popup from '#lib/components/common/Popup.svelte'
+  import ConnectorProblemsChip from '#lib/components/pipelines/list/ConnectorProblemsChip.svelte'
   import PipelineStatus from '#lib/components/pipelines/list/PipelineStatus.svelte'
   import PipelineSearch from '#lib/components/pipelines/PipelineSearch.svelte'
   import ColumnResizer from '#lib/components/pipelines/table/ColumnResizer.svelte'
@@ -143,8 +144,10 @@
   // `MESSAGE_MIN_WIDTH` until the user resizes it, is the least it takes; past that the table
   // outgrows the page and scrolls sideways.
   const { pipelinesTableColumnWidths } = useLayoutSettings()
-  const defaultColumnWidths = {
-    name: 240,
+  const isMobile = useIsMobile()
+  const defaultColumnWidths = $derived({
+    // Narrower on a phone, so the connector problems in Status are on the first screen.
+    name: isMobile.current ? 128 : 240,
     storage: 80,
     status: 136,
     // About two and a half chips of 10-character tags (each about 100px) and the cell padding.
@@ -153,7 +156,7 @@
     errors: 96,
     statusChanged: 152,
     deployedOn: 192
-  }
+  })
   type ResizableColumn = keyof typeof defaultColumnWidths | 'message'
   const CHECKBOX_WIDTH = 40
   const MESSAGE_MIN_WIDTH = 120
@@ -490,8 +493,19 @@
             </td>
             <td class="px-3 {rowTd} text-left"
               >{@render pipelineLink(pipeline.name)}
-              <div class="relative w-fit max-w-full overflow-hidden">
-                <PipelineStatus status={pipeline.status}></PipelineStatus>
+              <!-- In a narrow column the status is cut before the connector problems are. On a phone
+                they come first, because the screen can end before the status does. -->
+              <div
+                class="relative flex w-fit max-w-full items-center gap-1 overflow-hidden max-sm:flex-row-reverse"
+              >
+                <div class="flex min-w-0 overflow-hidden">
+                  <PipelineStatus status={pipeline.status}></PipelineStatus>
+                </div>
+                <ConnectorProblemsChip
+                  {pipeline}
+                  href={resolve(`/pipelines/${encodeURI(pipeline.name)}/`)}
+                  narrow={columnWidth('status') < 80}
+                ></ConnectorProblemsChip>
               </div></td
             >
             <td class="{rowTd} whitespace-pre-wrap">

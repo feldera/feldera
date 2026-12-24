@@ -51,7 +51,9 @@
     deleted = false,
     hiddenTabs,
     currentTab = $bindable(null),
-    unsavedChanges = false
+    unsavedChanges = false,
+    revealConnectors,
+    onConnectorsRevealed
   }: {
     pipeline: { current: ExtendedPipeline }
     metrics: { current: PipelineMetrics }
@@ -59,6 +61,9 @@
     hiddenTabs: string[]
     currentTab: MonitoringTabs | null
     unsavedChanges?: boolean
+    /** Connectors that the Runtime tab brings into view, by endpoint name. */
+    revealConnectors?: string[]
+    onConnectorsRevealed?: () => void
   } = $props()
 
   const pipelineName = $derived(pipeline.current.name)
@@ -205,6 +210,8 @@
     logSearch,
     logSearchBar,
     unsavedChanges,
+    revealConnectors,
+    onConnectorsRevealed: () => onConnectorsRevealed?.(),
     onLogMatchCountChange: (count: number) => (logMatchCount = count)
   })
   $effect(() => {
@@ -224,6 +231,9 @@
   })
   $effect(() => {
     tabProps.unsavedChanges = unsavedChanges
+  })
+  $effect(() => {
+    tabProps.revealConnectors = revealConnectors
   })
 </script>
 
