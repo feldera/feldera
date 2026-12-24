@@ -28,6 +28,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.google.common.collect.ImmutableList;
 import org.apache.calcite.adapter.jdbc.JdbcTableScan;
 import org.apache.calcite.plan.RelOptTable;
+import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.prepare.RelOptTableImpl;
 import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
@@ -402,7 +403,12 @@ public class CalciteToDBSPCompiler extends RelVisitor
             right = filter.getInput();
         return right instanceof Uncollect uncollect
                 && uncollect.getInput() instanceof LogicalProject uncollectInput
-                && uncollectInput.getProjects().size() == 1;
+                && uncollectInput.getProjects().size() == 1
+                // visitCorrelate evaluates this projection on the rows of the left input, so the
+                // projection must have a single input row and must not read the fields of that row
+                && uncollectInput.getInput() instanceof LogicalValues values
+                && values.getTuples().size() == 1
+                && RelOptUtil.InputFinder.bits(uncollectInput.getProjects().get(0)).isEmpty();
     }
 
     /** True if the plan contains a correlate that the compiler cannot
