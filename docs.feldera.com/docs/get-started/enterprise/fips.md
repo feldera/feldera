@@ -145,9 +145,20 @@ To check the modules inside an image:
 
 ```bash
 # The AWS-LC module reports its version when it is loaded
-kubectl exec -n feldera deploy/feldera-api-server -- \
+kubectl exec -n feldera statefulset/feldera-compiler-server -- \
   grep -a -o -m1 "AWS-LC FIPS [0-9.]*" /opt/aws-lc-fips/lib/libcrypto-awslcfips4.so.0
 # rclone reports the Go module and its default mode
 kubectl exec -n feldera pipeline-<pipeline-id>-0 -- sh -c \
   'grep -a -o -m1 "GOFIPS140=v[0-9.]*" /usr/local/bin/rclone; grep -a -o -m1 "fips140=on" /usr/local/bin/rclone'
+```
+
+The API server and Kubernetes runner images have no shell. A debug container that shares
+the process namespace of the container reads their module through `/proc/1/root`. It
+needs permission to update `pods/ephemeralcontainers`, and `--profile=general` grants it
+the `SYS_PTRACE` capability that reading another user's `/proc/1/root` requires:
+
+```bash
+pod=$(kubectl get pods -n feldera -l feldera.service=feldera-api-server -o name | head -1)
+kubectl debug -n feldera -it "$pod" --image=busybox --target=feldera-api-server --profile=general -- \
+  grep -a -o -m1 "AWS-LC FIPS [0-9.]*" /proc/1/root/opt/aws-lc-fips/lib/libcrypto-awslcfips4.so.0
 ```
