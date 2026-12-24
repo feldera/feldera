@@ -1210,4 +1210,35 @@ public class IncrementalRegression2Tests extends SqlIoTest {
                 ----------------
                  1 | 2 | 1""");
     }
+
+    @Test
+    public void issue8490() {
+        // The rows 3 and 4 have negative weights in the difference between a and b, until b loses them
+        var ccs = this.getCCS("""
+                CREATE TABLE a(i INT);
+                CREATE TABLE b(i INT);
+                CREATE VIEW v AS SELECT DISTINCT i FROM (SELECT i FROM a EXCEPT ALL SELECT i FROM b);""");
+        SetOpTests.assertNoPositive(ccs);
+        // The contents of v after each step validated on Postgres
+        ccs.step("""
+                INSERT INTO a VALUES (1), (1), (1), (2), (3);
+                INSERT INTO b VALUES (1), (3), (3), (4);""", """
+                 i | weight
+                ------------
+                 1 | 1
+                 2 | 1""");
+        ccs.step("""
+                INSERT INTO b VALUES (1), (1);
+                REMOVE FROM b VALUES (3), (3);""", """
+                 i | weight
+                ------------
+                 1 | -1
+                 3 | 1""");
+        ccs.step("""
+                INSERT INTO a VALUES (2), (4);
+                REMOVE FROM b VALUES (4);""", """
+                 i | weight
+                ------------
+                 4 | 1""");
+    }
 }

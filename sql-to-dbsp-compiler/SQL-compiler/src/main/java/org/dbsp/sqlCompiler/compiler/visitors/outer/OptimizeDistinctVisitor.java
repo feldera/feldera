@@ -31,6 +31,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.keys.PositiveAnalysis;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
+import javax.annotation.Nullable;
 import java.util.List;
 
 public class OptimizeDistinctVisitor extends CircuitCloneVisitor {
@@ -57,19 +58,44 @@ public class OptimizeDistinctVisitor extends CircuitCloneVisitor {
         operator.accept(this.positive);
     }
 
+    /** The input of the chain of identity maps that produces {@code port}; {@code port} if there are none */
+    static OutputPort skipIdentityMaps(OutputPort port) {
+        while (port.node().is(DBSPMapOperator.class) && RemoveIdentityOperators.isIdentityOperator(port.node()))
+            port = port.node().inputs.get(0);
+        return port;
+    }
+
+    /** The collection x if {@code port} is produced by integrate(positive(differentiate(x))), which
+     * keeps the rows of x with positive weights; null otherwise.  Identity maps can be anywhere
+     * between these operators: SELECT DISTINCT creates one. */
+    @Nullable
+    static OutputPort positiveSource(OutputPort port) {
+        OutputPort integral = skipIdentityMaps(port);
+        if (!integral.node().is(DBSPIntegrateOperator.class))
+            return null;
+        OutputPort positive = skipIdentityMaps(integral.node().inputs.get(0));
+        if (!positive.node().is(DBSPPositiveOperator.class))
+            return null;
+        OutputPort changes = skipIdentityMaps(positive.node().inputs.get(0));
+        if (!changes.node().is(DBSPDifferentiateOperator.class))
+            return null;
+        return changes.node().inputs.get(0);
+    }
+
     @Override
     public void postorder(DBSPStreamDistinctOperator distinct) {
         // distinct (distinct) = distinct
         OutputPort input = this.mapped(distinct.input());
+        OutputPort positiveSource = positiveSource(input);
         if (input.node().is(DBSPStreamDistinctOperator.class) ||
             input.node().is(DBSPDistinctOperator.class) ||
             !this.multisets.isMultiset(input)) {
             this.map(distinct.outputPort(), input, false);
             return;
-        } else if (input.node().is(DBSPPositiveOperator.class)) {
-            // distinct(positive(x)) = distinct(x)
+        } else if (positiveSource != null) {
+            // distinct(integrate(positive(differentiate(x)))) = distinct(x)
             DBSPSimpleOperator newDistinct = distinct
-                    .withInputs(Linq.list(input.simpleNode().inputs.get(0)), false)
+                    .withInputs(Linq.list(positiveSource), false)
                     .to(DBSPSimpleOperator.class);
             this.map(distinct, newDistinct);
             return;
@@ -96,12 +122,9 @@ public class OptimizeDistinctVisitor extends CircuitCloneVisitor {
 
     @Override
     public void postorder(DBSPPositiveOperator operator) {
-        OutputPort input = this.mapped(operator.input());
-        if (input.node().is(DBSPPositiveOperator.class)
-            || input.node().is(DBSPStreamDistinctOperator.class)) {
-            // positive(distinct(x)) = distinct(x), whose weights are all 1;
-            // positive(positive(x)) = positive(x)
-            this.map(operator.outputPort(), input, false);
+        if (this.positive.isDefinitelyPositive(operator.input())) {
+            // positive(x) = x if x has no negative weights
+            this.map(operator.outputPort(), this.mapped(operator.input()), false);
             return;
         }
         super.postorder(operator);
