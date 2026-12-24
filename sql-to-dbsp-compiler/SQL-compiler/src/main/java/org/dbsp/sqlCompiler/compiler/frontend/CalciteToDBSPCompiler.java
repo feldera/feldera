@@ -189,7 +189,6 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPShortIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
-import org.dbsp.sqlCompiler.ir.expression.DBSPArrayExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.statement.DBSPFunctionItem;
 import org.dbsp.sqlCompiler.ir.statement.DBSPItem;
@@ -2221,42 +2220,6 @@ public class CalciteToDBSPCompiler extends RelVisitor
         this.addOperator(index);
 
         switch (collect.getCollectionType()) {
-            case ARRAY: {
-                // specialized version of ARRAY_AGG
-                boolean flatten = inputRowType.size() == 1;
-                Utilities.enforce(type.getFieldType(0).is(DBSPTypeArray.class));
-                DBSPTypeArray arrayType = type.getFieldType(0).to(DBSPTypeArray.class);
-                DBSPType elementType = arrayType.getElementType();
-                Utilities.enforce(elementType.sameType(flatten ? inputRowType.getFieldType(0) : inputRowType));
-                DBSPType accumulatorType = arrayType.innerType();
-
-                row = inputRowType.ref().var();
-                DBSPExpression empty = DBSPArrayExpression.emptyWithElementType(elementType, type.mayBeNull);
-                DBSPExpression zero = new DBSPApplyExpression("vec!", accumulatorType);
-                DBSPVariablePath accumulator = accumulatorType.var();
-                String functionName;
-
-                functionName = "array_agg" + arrayType.nullableSuffix();
-                DBSPExpression increment = new DBSPApplyExpression(
-                        node, functionName, DBSPTypeVoid.INSTANCE,
-                        accumulator.borrow(true),
-                        ExpressionCompiler.expandTuple(
-                                node, flatten ? row.deref().field(0) : row.deref().applyCloneIfNeeded()),
-                        this.compiler.weightVar,
-                        new DBSPBoolLiteral(false),
-                        new DBSPBoolLiteral(true));
-                DBSPTypeUser semigroup = new DBSPTypeUser(
-                        node, SEMIGROUP, "ConcatSemigroup", false, accumulatorType);
-                DBSPVariablePath p = accumulatorType.var();
-                String convertName = "to_array";
-                if (arrayType.mayBeNull)
-                    convertName += "N";
-                DBSPClosureExpression post = new DBSPApplyExpression(convertName, arrayType, p).closure(p);
-                agg = new NonLinearAggregate(
-                        node, zero, increment.closure(accumulator, row, this.compiler.weightVar), post,
-                        empty, semigroup);
-                break;
-            }
             case MAP: {
                 Utilities.enforce(type.getFieldType(0).is(DBSPTypeMap.class));
                 DBSPTypeMap mapType = type.getFieldType(0).to(DBSPTypeMap.class);
@@ -2288,7 +2251,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 DBSPClosureExpression post = new DBSPApplyExpression(convertName, mapType, p).closure(p);
                 agg = new NonLinearAggregate(
                         node, zero, increment.closure(accumulator, row, this.compiler.weightVar), post,
-                        new DBSPApplyMethodExpression(convertName, mapType, zero), semigroup);
+                        new DBSPApplyExpression(convertName, mapType, zero), semigroup);
                 break;
             }
             default:
@@ -2300,9 +2263,14 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 node, new DBSPTypeIndexedZSet(node, DBSPTypeTuple.EMPTY, type), null, aggregate, index.outputPort());
         this.addOperator(aggregateOperator);
 
-        DBSPSimpleOperator deindex = new DBSPDeindexOperator(node.getFinal(), node, aggregateOperator.outputPort());
-        Utilities.enforce(type.sameType(deindex.getOutputZSetElementType()));
-        this.assignOperator(collect, deindex);
+        DBSPSimpleOperator deindex = new DBSPDeindexOperator(node, node, aggregateOperator.outputPort());
+        this.addOperator(deindex);
+
+        // A Collect produces one row also for an empty input
+        DBSPTupleExpression zeroRow = new DBSPTupleExpression(node, type, agg.getEmptySetResult());
+        DBSPSimpleOperator zero = new DBSPAggregateZeroOperator(node.getFinal(), zeroRow, deindex.outputPort());
+        Utilities.enforce(type.sameType(zero.getOutputZSetElementType()));
+        this.assignOperator(collect, zero);
     }
 
     @Nullable
