@@ -19,16 +19,27 @@ public class RemoveNoops extends CircuitCloneWithGraphsVisitor {
         super(compiler, graphs);
     }
 
-    /** True if a GC operator garbage-collects the integral of the stream that {@code noop} reads,
-     * and a consumer of {@code noop} keeps an integral of its input: without the noop the
-     * consumer shares the garbage-collected integral.
+    /** True if a GC operator garbage-collects the integral of the stream {@code port}. */
+    boolean garbageCollected(OutputPort port) {
+        return Linq.any(this.getGraph().getSuccessors(port.node()),
+                s -> s.node().is(IGCOperator.class) && s.node().to(IGCOperator.class).garbageCollects(port));
+    }
+
+    /** True if a consumer of {@code noop} keeps an integral of its input, and a GC operator
+     * garbage-collects the integral of the stream that {@code noop} reads: without the noop the
+     * consumer shares the garbage-collected integral.  In a chain of noops this visitor can remove
+     * the noops before {@code noop}, so the function checks the streams that all of them read.
      * @param destinations  The consumers of {@code noop}. */
     boolean separatesFromGC(DBSPNoopOperator noop, List<Port<DBSPOperator>> destinations) {
+        if (!Linq.any(destinations, d -> SeparateIntegrators.hasPreIntegrator(d.node(), d.port())))
+            return false;
         OutputPort input = noop.input();
-        boolean garbageCollected = Linq.any(this.getGraph().getSuccessors(input.node()),
-                s -> s.node().is(IGCOperator.class) && s.node().to(IGCOperator.class).garbageCollects(input));
-        return garbageCollected &&
-                Linq.any(destinations, d -> SeparateIntegrators.hasPreIntegrator(d.node(), d.port()));
+        while (!this.garbageCollected(input)) {
+            if (!input.node().is(DBSPNoopOperator.class))
+                return false;
+            input = input.node().inputs.get(0);
+        }
+        return true;
     }
 
     @Override
