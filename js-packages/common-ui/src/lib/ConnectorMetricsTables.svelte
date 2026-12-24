@@ -3,7 +3,7 @@
   import { count } from 'common-lib/array'
   import { formatDuration, formatQty } from 'common-lib/format'
   import { humanSize } from 'common-lib/string'
-  import type { Snippet } from 'svelte'
+  import { type Snippet, tick, untrack } from 'svelte'
   import type { HTMLAttributes } from 'svelte/elements'
   import ClipboardCopyButton from './ClipboardCopyButton.svelte'
   import type {
@@ -23,7 +23,9 @@
 
   let {
     metrics,
-    onConnectorSelect
+    onConnectorSelect,
+    reveal,
+    onRevealed
   }: {
     metrics: { current: ConnectorMetrics }
     /**
@@ -36,6 +38,13 @@
       direction: 'input' | 'output',
       filter: ConnectorErrorFilter
     ) => void
+    /**
+     * Endpoint names of connectors to bring into view. Shows and expands the rows of all of them,
+     * then scrolls to the first one and focuses its error or health icon. Waits until `metrics`
+     * has one of them.
+     */
+    reveal?: string[]
+    onRevealed?: () => void
   } = $props()
 
   // Calculated from individual connectors, so that a relation's color
@@ -137,6 +146,61 @@
     }
     expandedViews = new Set(expandedViews)
   }
+
+  const connectorNameElements = new Map<string, HTMLElement>()
+
+  $effect(() => {
+    if (!reveal?.length) {
+      return
+    }
+    const relationsToReveal = (
+      data: Map<string, { connectors: { endpointName: string }[] }>
+    ): string[] =>
+      [...data]
+        .filter(([, { connectors }]) => connectors.some((c) => reveal.includes(c.endpointName)))
+        .map(([relation]) => relation)
+    const tables = relationsToReveal(metrics.current.tables)
+    const views = relationsToReveal(metrics.current.views)
+    if (!tables.length && !views.length) {
+      return
+    }
+    untrack(() => {
+      // The health filter hides a connector that failed without reporting its health.
+      if (tables.length) {
+        tableHealthFilter = 'all'
+        expandedTables = new Set([...expandedTables, ...tables])
+      }
+      if (views.length) {
+        viewHealthFilter = 'all'
+        expandedViews = new Set([...expandedViews, ...views])
+      }
+    })
+    let cancelled = false
+    tick().then(() => {
+      // A withdrawn request leaves `reveal` undefined.
+      if (cancelled || !reveal) {
+        return
+      }
+      const row = reveal
+        .map((name) => connectorNameElements.get(name))
+        .find((element) => element !== undefined)
+        ?.closest('tr')
+      if (!row) {
+        return
+      }
+      // The icon of a fatal error is after the icon of other errors.
+      const icon =
+        [...row.querySelectorAll<HTMLElement>('[role=button]')].at(-1) ??
+        row.querySelector<HTMLElement>('[tabindex="0"]')
+      // A row can be wider than the screen. Scrolling to it would also move the page sideways.
+      ;(icon ?? row).scrollIntoView({ block: 'center', inline: 'nearest' })
+      icon?.focus({ preventScroll: true })
+      onRevealed?.()
+    })
+    return () => {
+      cancelled = true
+    }
+  })
 
   const inputHasErrors = (connector: AggregatedInputEndpointMetrics['connectors'][0]) =>
     (connector.metrics.num_transport_errors ?? 0) > 0 ||
@@ -294,7 +358,18 @@
 {/snippet}
 
 {#snippet connectorName(name: string)}
-  <span class="relative h-[18px] min-w-0 flex-1 overflow-hidden">
+  <span
+    {@attach (element) => {
+      connectorNameElements.set(name, element)
+      return () => {
+        // The row can move, such as when its table expands. Keep the element of the new row.
+        if (connectorNameElements.get(name) === element) {
+          connectorNameElements.delete(name)
+        }
+      }
+    }}
+    class="relative h-[18px] min-w-0 flex-1 overflow-hidden"
+  >
     <span class="absolute inset-0 overflow-hidden text-left text-nowrap text-ellipsis" dir="rtl">
       {name}
     </span>
@@ -309,6 +384,7 @@
     data-testid="box-unhealthy-chip"
     role="img"
     aria-label="Unhealthy"
+    tabindex="0"
     class="fd fd-triangle-alert absolute top-1/2 right-full mr-1 -translate-y-1/2 cursor-pointer text-[16px] leading-none text-(--latency-slow)"
   ></span>
   <Popover class="z-20 max-w-lg text-sm">

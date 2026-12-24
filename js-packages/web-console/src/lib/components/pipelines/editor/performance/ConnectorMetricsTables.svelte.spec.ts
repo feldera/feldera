@@ -1,7 +1,8 @@
 import { microseconds } from 'common-lib/duration'
 import { ConnectorMetricsTables } from 'common-ui'
+import { flushSync } from 'svelte'
 import { describe, expect, it, vi } from 'vitest'
-import { page } from 'vitest/browser'
+import { page, userEvent } from 'vitest/browser'
 import { render } from 'vitest-browser-svelte'
 import type { PipelineMetrics } from '#lib/functions/pipelineMetrics.ts'
 import { accumulatePipelineMetrics } from '#lib/functions/pipelineMetrics.ts'
@@ -983,6 +984,99 @@ describe('ConnectorMetricsTables.svelte', () => {
       // The single row is the relation aggregate; it must not sum the percentiles.
       await expect.element(page.getByText('8 ms')).toBeInTheDocument()
       expect(page.getByText('10 ms').elements()).toHaveLength(0)
+    })
+  })
+
+  describe('Reveal', () => {
+    const fatalOutput = (view: string, endpoint_name: string) =>
+      makeOutputStatus(view, {
+        endpoint_name,
+        fatal_error: 'Write failed',
+        metrics: makeOutputMetrics({ num_transport_errors: 1 })
+      })
+
+    it('shows a failed connector that the health filter hides in a collapsed view', async () => {
+      const metrics = buildMetrics(
+        makeStatus([
+          makeOutputStatus('v', {
+            endpoint_name: 'v.slow',
+            health: { status: 'Unhealthy', description: 'retrying' }
+          }),
+          fatalOutput('v', 'v.failed')
+        ])
+      )
+      const onConnectorSelect = vi.fn()
+      const onRevealed = vi.fn()
+      const screen = render(ConnectorMetricsTables, { metrics, onConnectorSelect })
+      await clickHealthFilter('unhealthy')
+      await expect.element(page.getByText('v.slow')).toBeInTheDocument()
+      await expect.element(page.getByText('v.failed')).not.toBeInTheDocument()
+
+      await screen.rerender({ reveal: ['v.failed', 'v.slow'], onRevealed })
+
+      const row = page.getByTestId('box-connector-row-v.failed')
+      await expect.element(row.getByTestId('btn-icon-output-errors')).toHaveFocus()
+      await expect.element(page.getByTestId('box-connector-row-v.slow')).toBeInTheDocument()
+      expect(onRevealed).toHaveBeenCalledOnce()
+      await userEvent.keyboard('{Enter}')
+      expect(onConnectorSelect).toHaveBeenCalledWith('v', 'v.failed', 'output', 'all')
+    })
+
+    it('does not move the page sideways when the row is wider than the screen', async () => {
+      // An app that is wider than the screen, as the console is on a small phone.
+      const app = document.createElement('div')
+      app.style.cssText = `width: ${innerWidth + 70}px; padding: 1000px 20px`
+      document.body.append(app)
+      const onRevealed = vi.fn()
+      const metrics = buildMetrics(makeStatus([fatalOutput('v', 'v.failed')]))
+      render(
+        ConnectorMetricsTables,
+        { metrics, reveal: ['v.failed'], onRevealed },
+        { baseElement: app }
+      )
+      await expect.poll(() => onRevealed.mock.calls.length).toBe(1)
+      const position = [scrollX, scrollY > 0]
+      app.remove()
+      expect(position).toEqual([0, true])
+    })
+
+    it('does nothing when the request is withdrawn before the rows update', async () => {
+      const metrics = buildMetrics(makeStatus([fatalOutput('v', 'v.failed')]))
+      const onRevealed = vi.fn()
+      const rejections: unknown[] = []
+      const onRejection = (e: PromiseRejectionEvent) => {
+        e.preventDefault()
+        rejections.push(e.reason)
+      }
+      window.addEventListener('unhandledrejection', onRejection)
+      const screen = render(ConnectorMetricsTables, { metrics, onRevealed })
+
+      const requested = screen.rerender({ reveal: ['v.failed'] })
+      flushSync()
+      const withdrawn = screen.rerender({ reveal: undefined })
+      flushSync()
+      await Promise.all([requested, withdrawn])
+      // The browser reports an unhandled rejection in a later task.
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      window.removeEventListener('unhandledrejection', onRejection)
+
+      expect(rejections).toEqual([])
+      expect(onRevealed).not.toHaveBeenCalled()
+    })
+
+    it('waits until the metrics have the connector', async () => {
+      const onRevealed = vi.fn()
+      const screen = render(ConnectorMetricsTables, {
+        metrics: buildMetrics(makeStatus([], [makeInputStatus('t', { endpoint_name: 't.ok' })])),
+        reveal: ['v.failed'],
+        onRevealed
+      })
+      await expect.element(page.getByText('t.ok')).toBeInTheDocument()
+      expect(onRevealed).not.toHaveBeenCalled()
+
+      await screen.rerender({ metrics: buildMetrics(makeStatus([fatalOutput('v', 'v.failed')])) })
+
+      await expect.poll(() => onRevealed.mock.calls.length).toBe(1)
     })
   })
 })
