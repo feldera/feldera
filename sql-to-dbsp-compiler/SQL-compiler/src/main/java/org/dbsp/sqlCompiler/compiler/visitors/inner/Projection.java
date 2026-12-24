@@ -344,6 +344,24 @@ public class Projection extends InnerVisitor {
         return VisitDecision.CONTINUE;
     }
 
+    /** A body that copies the entire row of a parameter uses all the fields of the row, in order */
+    @Override
+    public void postorder(DBSPClosureExpression expression) {
+        DBSPExpression body = expression.body;
+        if (body.is(DBSPCloneExpression.class))
+            body = body.to(DBSPCloneExpression.class).expression;
+        DBSPTypeTupleBase row = body.getType().as(DBSPTypeTupleBase.class);
+        if (row == null || !body.is(DBSPDerefExpression.class))
+            return;
+        if (row.mayBeNull) {
+            // The function also copies a NULL row
+            this.notOnlyFields();
+            return;
+        }
+        for (int i = 0; i < row.size(); i++)
+            this.field(body, i);
+    }
+
     @Override
     public void startVisit(IDBSPInnerNode node) {
         this.resolver.apply(node);

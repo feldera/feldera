@@ -14,6 +14,7 @@ import org.dbsp.sqlCompiler.compiler.visitors.inner.Expensive;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Simplify;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.RemoveIdentityOperators;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBlockExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
@@ -238,6 +239,12 @@ public class DBSPChainOperator extends DBSPUnaryOperator implements ILinear {
                 builder.append(op.toString()).newline();
             builder.decrease().newline();
             return builder.toString();
+        }
+
+        /** Remove the identity functions, which have no effect in a chain */
+        public ComputationChain removeIdentities() {
+            return new ComputationChain(this.inputType, Linq.where(this.computations,
+                    c -> !RemoveIdentityOperators.isIdentityFunction(c.closure())));
         }
 
         /** Compose pairs of maps that can be efficiently composed, taking into advantage
