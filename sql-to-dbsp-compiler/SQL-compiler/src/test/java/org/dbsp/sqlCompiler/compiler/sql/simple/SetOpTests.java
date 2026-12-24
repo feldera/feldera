@@ -4,6 +4,7 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPConstantOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFilterOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPPositiveOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSinkOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
@@ -14,6 +15,8 @@ import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
+
+import java.util.Map;
 
 /** End-to-end tests for SQL set operations: UNION, UNION ALL, INTERSECT, INTERSECT ALL, EXCEPT.
  * Some tests are from set-op.iq */
@@ -707,6 +710,93 @@ public class SetOpTests extends ScottBaseTests {
                 CREATE TABLE t(ts TIMESTAMP, a INT);
                 CREATE LOCAL VIEW v0 AS SELECT DISTINCT a FROM t WHERE ts >= NOW() - INTERVAL 1 DAY;
                 CREATE VIEW v1 AS SELECT * FROM v0 WHERE a < 10;""");
+    }
+
+    static void assertNoPositive(CompilerCircuit cc) {
+        cc.visit(new CircuitVisitor(cc.compiler) {
+            @Override
+            public void postorder(DBSPPositiveOperator operator) {
+                Assert.fail("Unexpected operator " + operator);
+            }
+        });
+    }
+
+    /** DISTINCT removes the rows with negative weights, so EXCEPT ALL does not need to.
+     * Validated on Postgres */
+    @Test
+    public void issue8490() {
+        var ccs = this.getCCS("""
+                CREATE TABLE a(i INT);
+                CREATE TABLE b(i INT);
+                CREATE VIEW v AS SELECT DISTINCT i FROM (SELECT i FROM a EXCEPT ALL SELECT i FROM b);""");
+        assertNoPositive(ccs);
+        ccs.stepWeightOne("""
+                INSERT INTO a VALUES (1), (1), (1), (2), (3);
+                INSERT INTO b VALUES (1), (3), (3), (4);""", """
+                 i
+                ---
+                 1
+                 2""");
+    }
+
+    /** The row 0 is only in the table that EXCEPT ALL subtracts, so the filter does not divide by 0.
+     * Validated on Postgres */
+    @Test
+    public void testDistinctExceptAllFilter() {
+        var ccs = this.getCCS("""
+                CREATE TABLE a(i INT);
+                CREATE TABLE b(i INT);
+                CREATE LOCAL VIEW w AS SELECT DISTINCT i FROM (SELECT i FROM a EXCEPT ALL SELECT i FROM b);
+                CREATE VIEW v AS SELECT i FROM w WHERE 10 / i < 10;""");
+        assertNoPositive(ccs);
+        ccs.stepWeightOne("""
+                INSERT INTO a VALUES (-1), (1), (2), (2), (3);
+                INSERT INTO b VALUES (0), (3);""", """
+                 i
+                ---
+                 -1
+                 2""");
+    }
+
+    /** Only view d can read EXCEPT ALL without the positive operator.  In view p a row with a negative
+     * weight could cancel a different row with the same i.  Validated on Postgres */
+    @Test
+    public void testPositiveIsNeeded() {
+        var ccs = this.getCCS("""
+                CREATE TABLE a(i INT, j INT);
+                CREATE TABLE b(i INT, j INT);
+                CREATE LOCAL VIEW e AS SELECT i, j FROM a EXCEPT ALL SELECT i, j FROM b;
+                CREATE VIEW m AS SELECT i, j FROM e;
+                CREATE VIEW d AS SELECT DISTINCT i, j FROM e;
+                CREATE VIEW p AS SELECT DISTINCT i FROM e;
+                CREATE VIEW x AS SELECT DISTINCT i, j FROM (SELECT i, j FROM a INTERSECT ALL SELECT i, j FROM b);""");
+        ccs.stepMultiView("""
+                INSERT INTO a VALUES (1, 1), (2, 2), (4, 4), (4, 4);
+                INSERT INTO b VALUES (1, 1), (1, 1), (2, 3), (3, 3);""", Map.of("m", """
+                 i | j | weight
+                ----------------
+                 2 | 2 | 1
+                 4 | 4 | 2""", "d", """
+                 i | j | weight
+                ----------------
+                 2 | 2 | 1
+                 4 | 4 | 1""", "p", """
+                 i | weight
+                ------------
+                 2 | 1
+                 4 | 1""", "x", """
+                 i | j | weight
+                ----------------
+                 1 | 1 | 1"""));
+    }
+
+    /** No row of t is NULL, so EXCEPT ALL subtracts nothing from the result of DISTINCT */
+    @Test
+    public void testExceptAllNothing() {
+        CompilerCircuit cc = this.getCC("""
+                CREATE TABLE t(i INT NOT NULL);
+                CREATE VIEW v AS SELECT DISTINCT i FROM t EXCEPT ALL SELECT NULL;""");
+        assertNoPositive(cc);
     }
 
     /**
