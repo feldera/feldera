@@ -673,6 +673,38 @@ public class OtherTests extends BaseSQLTests implements IWritesLogs { // interfa
     }
 
     @Test
+    public void insertNullIntoNotNull() {
+        String table = "CREATE TABLE t(x INT NOT NULL, y INT);\n";
+        String message = "Column 'x' of table 't' does not allow NULL";
+        this.statementsFailingInCompilation(table + "INSERT INTO t VALUES(NULL, 1);", message);
+        this.statementsFailingInCompilation(table + "INSERT INTO t VALUES(1, 2), (CAST(NULL AS INT), 3);", message);
+        this.statementsFailingInCompilation(table + "INSERT INTO t(y, x) VALUES(1, NULL);", message);
+        this.statementsFailingInCompilation(table + "REMOVE FROM t VALUES(NULL, 1);", message);
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t(m MAP<VARCHAR, INT>);
+                INSERT INTO t VALUES(MAP[CAST(NULL AS VARCHAR), 1]);""",
+                "MAP key cannot be NULL");
+    }
+
+    @Test
+    public void insertIgnoredInPipeline() {
+        // Statements that the simulation of INSERT rejects only produce a warning
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.options.ioOptions.testing = false;
+        compiler.options.ioOptions.quiet = false;
+        compiler.options.languageOptions.throwOnError = false;
+        compiler.submitStatementsForCompilation("""
+                CREATE TABLE t(x INT NOT NULL);
+                CREATE TABLE e(x INT NOT NULL);
+                INSERT INTO t VALUES(NULL);
+                INSERT INTO t SELECT x FROM e WHERE x > 1;""");
+        compiler.getFinalCircuit(true);
+        Assert.assertEquals(0, compiler.messages.exitCode);
+        TestUtil.assertMessagesContain(compiler.messages,
+                "warning: Statement ignored: INSERT has no effect in a pipeline definition");
+    }
+
+    @Test
     public void testRemove() {
         DBSPCompiler compiler = this.testCompiler();
         compiler.submitStatementForCompilation("CREATE TABLE T(I INTEGER, S VARCHAR)");

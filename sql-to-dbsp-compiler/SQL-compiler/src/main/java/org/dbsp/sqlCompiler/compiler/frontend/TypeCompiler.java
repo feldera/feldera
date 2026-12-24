@@ -471,7 +471,8 @@ public class TypeCompiler implements ICompilerComponent {
                     }
                     RelDataType vt = Objects.requireNonNull(dt.getValueType());
                     DBSPType valueType = this.convertType(context, vt, asStruct);
-                    return new DBSPTypeMap(keyType, valueType, dt.isNullable());
+                    // A MAP key is never NULL; a MAP constructor checks its keys at runtime
+                    return new DBSPTypeMap(keyType.withMayBeNull(false), valueType, dt.isNullable());
                 }
                 case MULTISET:
                 case DISTINCT:
