@@ -87,8 +87,10 @@ public final class Gen2Runner {
 
     /** Compiles the program's IR for the Gen-2 engine, as the platform does. */
     static void adjustOptions(CompilerOptions options) {
-        if (isEnabled())
+        if (isEnabled()) {
             options.ioOptions.gen2 = true;
+            options.languageOptions.ignoreOrderBy = true;
+        }
     }
 
     /** Compiles the program.  When the runner is enabled the circuit is incremental, as the
