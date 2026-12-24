@@ -1984,6 +1984,25 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     @Test
+    public void searchInSearch() {
+        // The simplified plan has a SEARCH (NOT IN) whose operand contains a SEARCH (BETWEEN).
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (i INT);
+                CREATE VIEW v AS SELECT i,
+                    ((CASE WHEN i BETWEEN 0 AND 10 THEN 5 ELSE i END) + 1) NOT IN (3, 6, 9) AS r
+                FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (-3), (2), (8), (11), (NULL);", """
+                 i  | r
+                ------------
+                 -3 | true
+                 2  | false
+                 8  | false
+                 11 | true
+                NULL|NULL""");
+    }
+
+    @Test
     public void issue8431() {
         // Validated on Postgres
         var ccs = this.getCCS("""

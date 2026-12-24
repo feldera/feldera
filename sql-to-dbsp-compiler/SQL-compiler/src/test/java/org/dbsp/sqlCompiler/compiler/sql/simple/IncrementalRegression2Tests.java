@@ -969,20 +969,33 @@ public class IncrementalRegression2Tests extends SqlIoTest {
 
     @Test
     public void issue2555OrderBy() {
-        // Postgres accepts these queries
-        this.statementsFailingInCompilation("""
-                CREATE TABLE T(id INT NOT NULL PRIMARY KEY, grp INT, v VARCHAR);
+        var ccs = this.getCCS("""
+                CREATE TABLE T(id INT NOT NULL PRIMARY KEY, grp INT, v INT);
                 CREATE VIEW V AS SELECT t.id,
-                  ARRAY(SELECT u.v FROM T u WHERE u.grp = t.id ORDER BY u.v) AS c
-                FROM T t;""",
-                "Not yet implemented: It looks like the compiler could not decorrelate this query.");
-        // The ORDER BY column is not selected
-        this.statementsFailingInCompilation("""
-                CREATE TABLE T(id INT NOT NULL PRIMARY KEY, grp INT, v VARCHAR);
-                CREATE VIEW V AS SELECT t.id,
-                  ARRAY(SELECT u.v FROM T u WHERE u.grp = t.id ORDER BY u.id) AS c
-                FROM T t;""",
-                "Not yet implemented: It looks like the compiler could not decorrelate this query.");
+                  ARRAY(SELECT u.v FROM T u WHERE u.grp = t.id ORDER BY u.v) AS a,
+                  ARRAY(SELECT u.v FROM T u WHERE u.grp = t.id ORDER BY u.id DESC) AS b,
+                  ARRAY(SELECT u.v + 1 FROM T u WHERE u.grp = t.id ORDER BY u.v % 3 DESC, u.id) AS c,
+                  ARRAY(SELECT u.id, u.v FROM T u WHERE u.grp = t.id ORDER BY u.v DESC) AS d,
+                  ARRAY(SELECT u.v FROM T u WHERE u.grp = t.id ORDER BY u.v LIMIT 2) AS e
+                FROM T t;""");
+        // Validated on Postgres, with ROW(u.id, u.v) for d, NULLS FIRST for the ascending keys
+        // and NULLS LAST for the descending keys
+        ccs.stepWeightOne("INSERT INTO T VALUES (1, NULL, 5), (2, 1, 7), (3, 1, NULL), (4, 1, 4), (5, 1, 8), (6, 2, 9);", """
+                 id | a            | b            | c            | d                                 | e
+                ------------------------------------------------------------------------------------------------
+                 1  | {NULL,4,7,8} | {8,4,NULL,7} | {9,8,5,NULL} | { {5,8}, {2,7}, {4,4}, {3,NULL} } | {NULL,4}
+                 2  | {9}          | {9}          | {10}         | { {6,9} }                         | {9}
+                 3  | {}           | {}           | {}           | {}                                | {}
+                 4  | {}           | {}           | {}           | {}                                | {}
+                 5  | {}           | {}           | {}           | {}                                | {}
+                 6  | {}           | {}           | {}           | {}                                | {}""");
+        ccs.step("REMOVE FROM T VALUES (2, 1, 7); INSERT INTO T VALUES (7, 1, 3);", """
+                 id | a            | b            | c            | d                                 | e        | weight
+                ---------------------------------------------------------------------------------------------------------
+                 1  | {NULL,4,7,8} | {8,4,NULL,7} | {9,8,5,NULL} | { {5,8}, {2,7}, {4,4}, {3,NULL} } | {NULL,4} | -1
+                 1  | {NULL,3,4,8} | {3,8,4,NULL} | {9,5,4,NULL} | { {5,8}, {4,4}, {7,3}, {3,NULL} } | {NULL,3} | 1
+                 2  | {9}          | {9}          | {10}         | { {6,9} }                         | {9}      | -1
+                 7  | {}           | {}           | {}           | {}                                | {}       | 1""");
     }
 
     /** Counts the binary joins and collects the star joins of a circuit */
