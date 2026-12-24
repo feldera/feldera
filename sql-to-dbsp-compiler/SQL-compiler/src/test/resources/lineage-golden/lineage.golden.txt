@@ -1,0 +1,782 @@
+# The lineage of the programs in this directory. DataLineageGoldenTests writes this file, see its documentation.
+
+=== projections.sql ===
+
+const_eq.a <- (none)
+const_eq.b <- (none)
+const_eq[rows] <- t.a I:F
+const_eq[rows] <- t.b I:F
+
+join_eq.a <- t.a D:I
+join_eq.x <- u.x D:I
+join_eq[rows] <- t.a I:J
+join_eq[rows] <- u.x I:J
+
+coalesce_v.r <- t.a D:T
+coalesce_v.r <- t.b D:T
+coalesce_v.n <- t.a D:T
+coalesce_v.n <- t.b I:C
+coalesce_v.i <- t.a I:C
+coalesce_v.i <- t.b D:T
+
+case_simple.r <- t.a I:C
+case_simple.r <- t.b D:T
+
+and_or.r <- t.a D:T
+and_or.r <- t.b D:T
+
+lambda_v.r <- t.arr D:T
+
+lambda_outer.r <- t.b D:T
+lambda_outer.r <- t.arr D:T
+
+item_v.r <- t.arr D:T
+item_v.s <- t.m D:T
+
+cast_v.r <- t.a D:T
+
+dup_v.a1 <- t.a D:I
+dup_v.a2 <- t.a D:I
+
+star_v.a <- t.a D:I
+star_v.b <- t.b D:I
+star_v.c <- t.c D:I
+star_v.ts <- t.ts D:I
+star_v.arr <- t.arr D:I
+star_v.m <- t.m D:I
+
+now_v.a <- t.a D:I
+now_v[rows] <- t.ts I:F
+
+ctor_v.r <- t.a D:T
+ctor_v.r <- t.b D:T
+ctor_v.rr <- t.a D:T
+ctor_v.rr <- t.c D:T
+ctor_v.mm <- t.a D:T
+
+proj_pred.a <- t.a D:I
+proj_pred.pos <- t.b D:T
+proj_pred[rows] <- t.b I:F
+
+nn.a <- n.a D:I
+nn[rows] <- n.a I:F
+
+noop_cast.a <- n.a D:I
+
+case_true.p <- n.a D:T
+
+case_same.p <- n.b D:I
+
+case_null.p <- n.a D:T
+
+cte_v.a1 <- t.a D:T
+cte_v[rows] <- t.b I:F
+cte_v[rows] <- t.c I:F
+
+lv.a <- t.a D:I
+lv.b1 <- t.b D:T
+lv[rows] <- t.c I:F
+
+over_local.b1 <- lv.b1 D:I
+over_local[rows] <- lv.a I:F
+
+lateness_v.a <- t.a D:I
+lateness_v.ts <- t.ts D:I
+
+=== joins.sql ===
+
+j_left.a <- t.a D:I
+j_left.x <- u.x D:I
+j_left[rows] <- t.a I:J
+j_left[rows] <- u.x I:J
+j_left[rows] <- u.y I:F
+
+j_left_pk.a <- t.a D:I
+j_left_pk.v <- t.a I:J
+j_left_pk.v <- pk.k I:J
+j_left_pk.v <- pk.v D:I
+
+j_right_pk.v <- u.x I:J
+j_right_pk.v <- pk.k I:J
+j_right_pk.v <- pk.v D:I
+j_right_pk.x <- u.x D:I
+
+j_right.a <- t.a D:I
+j_right.x <- u.x D:I
+j_right[rows] <- t.a I:J
+j_right[rows] <- u.x I:J
+
+j_full.a <- t.a D:I
+j_full.x <- u.x D:I
+j_full[rows] <- t.a I:J
+j_full[rows] <- u.x I:J
+
+j_full_pk.a <- t.a D:I
+j_full_pk.v <- pk.v D:I
+j_full_pk[rows] <- t.a I:J
+j_full_pk[rows] <- pk.k I:J
+
+j_cross.a <- t.a D:I
+j_cross[row-only read] <- u
+
+j_three.a <- t.a D:I
+j_three.p <- w.p D:I
+j_three[rows] <- t.a I:J
+j_three[rows] <- u.x I:J
+j_three[rows] <- u.y I:J
+j_three[rows] <- w.q I:J
+
+j_star.x <- u.x D:I
+j_star.y <- u.y D:I
+j_star.ts <- u.ts D:I
+j_star.z <- u.z D:I
+j_star.p <- w.p D:I
+j_star.q <- w.q D:I
+j_star[rows] <- u.x I:J
+j_star[rows] <- w.p I:J
+
+self_join.a <- t.a D:I
+self_join.b <- t.b D:I
+self_join[rows] <- t.a I:J
+self_join[rows] <- t.b I:J
+
+const_join_proj.b <- (none)
+const_join_proj.y <- u.y D:I
+const_join_proj[rows] <- t.b I:F
+const_join_proj[rows] <- t.b I:J
+const_join_proj[rows] <- u.y I:J
+
+values_join.a <- t.a D:I
+values_join.k <- (none)
+values_join[rows] <- t.a I:J
+
+j_asof.a <- t.a D:I
+j_asof.z <- t.a I:J
+j_asof.z <- t.ts I:J
+j_asof.z <- u.x I:J
+j_asof.z <- u.ts I:J
+j_asof.z <- u.z D:I
+
+j_lateral.a <- t.a D:I
+j_lateral.x <- u.x D:I
+j_lateral[rows] <- t.b I:J
+j_lateral[rows] <- u.y I:F
+j_lateral[rows] <- u.y I:J
+
+j_in_list.a <- t.a D:I
+j_in_list[rows] <- t.b I:F
+
+sub_on.a <- t.a D:I
+sub_on[rows] <- t.a I:J
+sub_on[rows] <- t.b I:J
+sub_on[rows] <- u.x I:J
+sub_on[rows] <- u.z I:F
+sub_on[rows] <- u.z I:J
+
+count_join.c <- t.c D:I
+count_join.n <- u.x D:A
+count_join[rows] <- t.b I:J
+count_join[rows] <- t.c I:G
+count_join[rows] <- u.y I:J
+
+=== subqueries.sql ===
+
+j_semi.a <- t.a D:I
+j_semi[rows] <- t.a I:J
+j_semi[rows] <- u.x I:J
+
+j_anti.a <- t.a D:I
+j_anti[rows] <- t.a I:F
+j_anti[rows] <- u.x I:F
+
+j_exists.a <- t.a D:I
+j_exists[rows] <- t.a I:J
+j_exists[rows] <- t.a I:G
+j_exists[rows] <- t.b I:J
+j_exists[rows] <- t.b I:G
+j_exists[rows] <- u.x I:J
+j_exists[rows] <- u.y I:J
+
+j_notexists.a <- t.a D:I
+j_notexists[rows] <- t.a I:F
+j_notexists[rows] <- u.x I:F
+
+j_exists_nocorr.a <- t.a D:I
+j_exists_nocorr[row-only read] <- u
+
+j_scalar.a <- t.a D:I
+j_scalar.mx <- t.b I:J
+j_scalar.mx <- u.x D:A
+j_scalar.mx <- u.y I:G
+
+j_scalar_nc.a <- t.a D:I
+j_scalar_nc.mx <- u.x D:A
+
+count_sub.c <- t.c D:I
+count_sub.n <- t.b I:J
+count_sub.n <- u.y I:G
+
+sub_limit.a <- t.a D:I
+sub_limit.fx <- t.b I:J
+sub_limit.fx <- u.x D:I
+sub_limit.fx <- u.y I:W
+sub_limit.fx <- u.z I:W
+
+sub_having.c <- t.c D:I
+sub_having.s <- t.a D:A
+sub_having[rows] <- t.a I:J
+sub_having[rows] <- t.c I:G
+sub_having[rows] <- u.x I:J
+
+in_sub_select.a <- t.a D:I
+in_sub_select.isin <- t.a D:T
+in_sub_select.isin <- u.x D:A
+
+exists_select.a <- t.a D:I
+exists_select.ex <- t.a I:J
+exists_select.ex <- u.x I:J
+
+sub_in_case.r <- t.a I:J
+sub_in_case.r <- t.b D:T
+sub_in_case.r <- u.x I:J
+
+some_sub.a <- t.a D:I
+some_sub[rows] <- t.a I:J
+some_sub[rows] <- t.b I:J
+some_sub[rows] <- u.x I:J
+some_sub[rows] <- u.y I:J
+
+array_sub.a <- t.a D:I
+array_sub.xs <- t.b I:J
+array_sub.xs <- u.x D:A
+array_sub.xs <- u.y I:G
+array_sub[rows] <- t.b I:J
+
+collect_nc.a <- t.a D:I
+collect_nc.xs <- u.x D:A
+
+map_sub.a <- t.a D:I
+map_sub.mm <- u.x D:A
+map_sub.mm <- u.y D:A
+
+=== aggregates.sql ===
+
+g_basic.c <- t.c D:I
+g_basic.s <- t.a D:A
+g_basic.n <- (none)
+g_basic.nb <- t.b D:A
+g_basic[rows] <- t.c I:G
+
+g_global.n <- (none)
+g_global[row-only read] <- t
+
+g_global_where.n <- t.b I:F
+
+g_empty_keys.n <- t.b I:F
+
+cnt_where_group.c <- t.c D:I
+cnt_where_group.n <- (none)
+cnt_where_group[rows] <- t.b I:F
+cnt_where_group[rows] <- t.c I:G
+
+g_having.c <- t.c D:I
+g_having.s <- t.a D:A
+g_having[rows] <- t.b I:F
+g_having[rows] <- t.c I:G
+
+g_distinct.c <- t.c D:I
+g_distinct.d <- t.a D:A
+g_distinct.s <- t.b D:A
+g_distinct[rows] <- t.c I:G
+
+g_distinct2.d <- t.a D:A
+g_distinct2.e <- t.b D:A
+
+agg_distinct_filter.c <- t.c D:I
+agg_distinct_filter.n <- t.a D:A
+agg_distinct_filter.n <- t.b I:G
+agg_distinct_filter[rows] <- t.c I:G
+
+g_count_distinct_star.n <- t.a I:F
+g_count_distinct_star.n <- t.c D:A
+
+g_sets.a <- t.a D:I
+g_sets.b <- t.b D:I
+g_sets.s <- u.z D:A
+g_sets.g <- t.a D:A
+g_sets[rows] <- t.a I:J
+g_sets[rows] <- t.a I:G
+g_sets[rows] <- t.b I:G
+g_sets[rows] <- u.x I:J
+
+g_rollup.a <- t.a D:I
+g_rollup.b <- t.b D:I
+g_rollup.n <- (none)
+g_rollup[rows] <- t.a I:G
+g_rollup[rows] <- t.b I:G
+
+g_cube.a <- t.a D:I
+g_cube.b <- t.b D:I
+g_cube.n <- (none)
+g_cube[rows] <- t.a I:G
+g_cube[rows] <- t.b I:G
+
+g_select_distinct.a <- t.a D:I
+g_select_distinct.b <- t.b D:I
+g_select_distinct[rows] <- t.a I:G
+g_select_distinct[rows] <- t.b I:G
+
+dedup.a <- t.a D:I
+dedup[rows] <- t.a I:G
+dedup[rows] <- t.b I:G
+
+g_arg_min.c <- t.c D:I
+g_arg_min.am <- t.a D:A
+g_arg_min.am <- t.b D:A
+g_arg_min[rows] <- t.c I:G
+
+g_array_agg.c <- t.c D:I
+g_array_agg.aa <- t.a D:A
+g_array_agg.aa <- t.b D:A
+g_array_agg[rows] <- t.c I:G
+
+g_filter.c <- t.c D:I
+g_filter.s <- t.a D:A
+g_filter.s <- t.b I:C
+g_filter.n <- t.ts I:C
+g_filter[rows] <- t.c I:G
+
+g_sum_case.c <- t.c D:I
+g_sum_case.s <- t.a D:A
+g_sum_case.s <- t.b I:C
+g_sum_case[rows] <- t.c I:G
+
+agg_case_cond.c <- t.c D:I
+agg_case_cond.mx <- t.a D:A
+agg_case_cond.mx <- t.b I:C
+agg_case_cond[rows] <- t.c I:G
+
+sum_if.c <- t.c D:I
+sum_if.s <- t.a D:A
+sum_if.s <- t.b I:C
+sum_if[rows] <- t.c I:G
+
+g_expr_key.k <- t.a D:T
+g_expr_key.k <- t.b D:T
+g_expr_key.n <- (none)
+g_expr_key[rows] <- t.a I:G
+g_expr_key[rows] <- t.b I:G
+
+g_const_key.k <- (none)
+g_const_key.s <- t.a D:A
+
+g_avg.c <- t.c D:I
+g_avg.av <- t.a D:A
+g_avg.sd <- t.a D:A
+g_avg[rows] <- t.c I:G
+
+g_any.c <- t.c D:I
+g_any.bo <- t.a D:A
+g_any.ev <- t.b D:A
+g_any[rows] <- t.c I:G
+
+nested_agg.ms <- t.a D:A
+nested_agg.ms <- t.c I:G
+
+nested_sum_sum.b <- t.b D:I
+nested_sum_sum.ss <- t.a D:A
+nested_sum_sum[rows] <- t.b I:G
+nested_sum_sum[rows] <- t.c I:G
+
+nested_min_min.b <- t.b D:I
+nested_min_min.ms <- t.a D:A
+nested_min_min[rows] <- t.b I:G
+nested_min_min[rows] <- t.c I:G
+
+nested_avg_sum.b <- t.b D:I
+nested_avg_sum.av <- t.a D:A
+nested_avg_sum.av <- t.c I:G
+nested_avg_sum[rows] <- t.b I:G
+
+nested_count.b <- t.b D:I
+nested_count.n <- t.c I:G
+nested_count[rows] <- t.b I:G
+
+agg_lambda.c <- t.c D:I
+agg_lambda.s <- t.b D:A
+agg_lambda.s <- t.arr D:A
+agg_lambda[rows] <- t.c I:G
+
+grp_lambda.k <- t.b D:T
+grp_lambda.k <- t.arr D:T
+grp_lambda.n <- (none)
+grp_lambda[rows] <- t.b I:G
+grp_lambda[rows] <- t.arr I:G
+
+=== windows.sql ===
+
+w_sum.a <- t.a D:I
+w_sum.s <- t.b D:A
+w_sum[rows] <- t.c I:W
+w_sum[rows] <- t.ts I:W
+
+w_lag.a <- t.a D:I
+w_lag.l <- t.b D:T
+w_lag[rows] <- t.c I:W
+w_lag[rows] <- t.ts I:W
+
+w_lag_default.a <- t.a D:I
+w_lag_default.l <- t.b D:T
+w_lag_default[rows] <- t.c I:W
+w_lag_default[rows] <- t.ts I:W
+
+lag_offset_col.a <- t.a D:I
+lag_offset_col.l <- t.b D:T
+lag_offset_col[rows] <- t.c I:W
+lag_offset_col[rows] <- t.ts I:W
+
+first_v.a <- t.a D:I
+first_v.l <- t.b D:T
+first_v[rows] <- t.c I:W
+first_v[rows] <- t.ts I:W
+
+w_topk.a <- t.a D:I
+w_topk.b <- t.b D:I
+w_topk.c <- t.c D:I
+w_topk.rn <- (none)
+w_topk[rows] <- t.b I:W
+w_topk[rows] <- t.c I:W
+
+w_topk_norn.a <- t.a D:I
+w_topk_norn.c <- t.c D:I
+w_topk_norn[rows] <- t.b I:W
+w_topk_norn[rows] <- t.c I:W
+
+topk_hidden.a <- t.a D:I
+topk_hidden[rows] <- t.b I:W
+topk_hidden[rows] <- t.c I:W
+
+w_rank.a <- t.a D:I
+w_rank[rows] <- t.b I:W
+w_rank[rows] <- t.c I:W
+
+w_expr_arg.a <- t.a D:I
+w_expr_arg.s <- t.a D:A
+w_expr_arg.s <- t.b D:A
+w_expr_arg[rows] <- t.c I:W
+w_expr_arg[rows] <- t.ts I:W
+
+w_case_arg.a <- t.a D:I
+w_case_arg.s <- t.a D:A
+w_case_arg.s <- t.b I:C
+w_case_arg[rows] <- t.c I:W
+w_case_arg[rows] <- t.ts I:W
+
+w_count_star.a <- t.a D:I
+w_count_star.n <- (none)
+w_count_star[rows] <- t.c I:W
+w_count_star[rows] <- t.ts I:W
+
+w_rows.a <- t.a D:I
+w_rows.s <- t.b D:A
+w_rows[rows] <- t.a I:W
+
+window_in_select.a <- t.a D:I
+window_in_select.d <- t.b D:A
+window_in_select[rows] <- t.c I:W
+
+lag_window_filter.a <- t.a D:I
+lag_window_filter.b <- t.b D:I
+lag_window_filter[rows] <- t.b I:F
+lag_window_filter[rows] <- t.c I:W
+lag_window_filter[rows] <- t.ts I:W
+
+=== setops.sql ===
+
+s_union.a <- t.a D:I
+s_union.a <- u.x D:I
+s_union.b <- t.b D:I
+s_union.b <- u.y D:I
+s_union[rows] <- t.a I:G
+s_union[rows] <- t.b I:G
+s_union[rows] <- u.x I:G
+s_union[rows] <- u.y I:G
+
+s_union_all.a <- t.a D:I
+s_union_all.a <- u.x D:I
+s_union_all.b <- t.b D:I
+s_union_all.b <- u.y D:I
+
+s_union_const.a <- t.a D:I
+s_union_const[row-only read] <- u
+
+union_filter.a <- t.a D:I
+union_filter.a <- u.x D:I
+union_filter[rows] <- t.b I:F
+union_filter[rows] <- u.y I:F
+
+un_null.a <- n.a D:I
+un_null.a <- nu.x D:I
+
+un_type.b <- n.b D:T
+un_type.b <- nu.y D:I
+
+s_intersect.a <- t.a D:I
+s_intersect.b <- t.b D:I
+s_intersect[rows] <- t.a I:G
+s_intersect[rows] <- t.b I:G
+s_intersect[rows] <- u.x I:F
+s_intersect[rows] <- u.y I:F
+
+s_intersect_all.a <- t.a D:I
+s_intersect_all.b <- t.b D:I
+s_intersect_all[rows] <- u.x I:F
+s_intersect_all[rows] <- u.y I:F
+
+s_except.a <- t.a D:I
+s_except.b <- t.b D:I
+s_except[rows] <- t.a I:G
+s_except[rows] <- t.b I:G
+s_except[rows] <- u.x I:F
+s_except[rows] <- u.y I:F
+
+s_except_all.a <- t.a D:I
+s_except_all.b <- t.b D:I
+s_except_all[rows] <- u.x I:F
+s_except_all[rows] <- u.y I:F
+
+s_three.a <- t.a D:I
+s_three[rows] <- t.a I:G
+s_three[rows] <- u.x I:F
+s_three[rows] <- w.p I:F
+
+minus_dup.a <- t.a D:I
+minus_dup[rows] <- t.a I:F
+minus_dup[rows] <- t.a I:G
+minus_dup[rows] <- t.b I:F
+
+s_sort.a <- t.a D:I
+s_sort.b <- t.b D:I
+s_sort[rows] <- t.c I:S
+
+s_sort_offset.a <- t.a D:I
+s_sort_offset[rows] <- t.b I:S
+
+s_sort_nolimit.a <- t.a D:I
+
+s_limit_nosort.a <- t.a D:I
+
+s_limit_tie.a <- t.a D:I
+s_limit_tie[rows] <- t.b I:S
+
+limit_hidden.a <- t.a D:I
+
+limit_hidden2.a <- t.a D:I
+limit_hidden2[rows] <- t.b I:S
+
+sort_lambda.a <- t.a D:I
+sort_lambda[rows] <- t.b I:S
+sort_lambda[rows] <- t.arr I:S
+
+s_values.k <- (none)
+s_values.l <- (none)
+
+=== collections.sql ===
+
+n_unnest.a <- t.a D:I
+n_unnest.e <- t.arr D:T
+n_unnest[rows] <- t.arr I:J
+
+n_unnest_ord.a <- t.a D:I
+n_unnest_ord.e <- t.arr D:T
+n_unnest_ord.o <- t.arr D:T
+n_unnest_ord[rows] <- t.arr I:J
+
+n_unnest_left.a <- t.a D:I
+n_unnest_left.e <- t.arr D:T
+n_unnest_left[rows] <- t.arr I:J
+
+n_unnest_filter.a <- t.a D:I
+n_unnest_filter.e <- t.arr D:T
+n_unnest_filter[rows] <- t.b I:F
+n_unnest_filter[rows] <- t.arr I:F
+n_unnest_filter[rows] <- t.arr I:J
+
+n_unnest_map.a <- t.a D:I
+n_unnest_map.k <- t.m D:T
+n_unnest_map.v <- t.m D:T
+n_unnest_map[rows] <- t.m I:J
+
+unnest_expr.a <- t.a D:I
+unnest_expr.e <- t.a D:T
+unnest_expr.e <- t.b D:T
+unnest_expr[rows] <- t.a I:J
+unnest_expr[rows] <- t.b I:J
+
+unnest_after_join.x <- u.x D:I
+unnest_after_join.e <- t.arr D:T
+unnest_after_join[rows] <- t.a I:J
+unnest_after_join[rows] <- t.arr I:J
+unnest_after_join[rows] <- u.x I:J
+
+nested_unnest.a <- t.a D:I
+nested_unnest.e2 <- t.nested D:T
+nested_unnest[rows] <- t.nested I:J
+
+unnest_proj.a <- t.a D:I
+unnest_proj.eb <- t.b D:T
+unnest_proj.eb <- t.arr D:T
+unnest_proj[rows] <- t.c I:F
+unnest_proj[rows] <- t.arr I:J
+
+lambda_exists.r <- t.b D:T
+lambda_exists.r <- t.arr D:T
+
+lambda_where.a <- t.a D:I
+lambda_where[rows] <- t.b I:F
+lambda_where[rows] <- t.arr I:F
+
+lambda_reduce.fl <- t.a D:T
+lambda_reduce.fl <- t.arr D:T
+
+join_lambda.a <- t.a D:I
+join_lambda[rows] <- t.arr I:J
+join_lambda[rows] <- u.x I:J
+
+n_tumble.a <- t.a D:I
+n_tumble.b <- t.b D:I
+n_tumble.c <- t.c D:I
+n_tumble.ts <- t.ts D:I
+n_tumble.arr <- t.arr D:I
+n_tumble.arr2 <- t.arr2 D:I
+n_tumble.m <- t.m D:I
+n_tumble.nested <- t.nested D:I
+n_tumble.window_start <- t.ts D:T
+n_tumble.window_end <- t.ts D:T
+
+n_tumble_agg.window_start <- t.ts D:T
+n_tumble_agg.s <- t.a D:A
+n_tumble_agg[rows] <- t.ts I:G
+
+n_hop.a <- t.a D:I
+n_hop.window_start <- t.ts D:T
+n_hop.window_end <- t.ts D:T
+
+n_tumble_sub.a <- t.a D:I
+n_tumble_sub.ts <- t.ts D:I
+n_tumble_sub.window_start <- t.ts D:T
+n_tumble_sub.window_end <- t.ts D:T
+n_tumble_sub[rows] <- t.b I:F
+
+hop_agg.window_start <- u.ts D:T
+hop_agg.window_end <- u.ts D:T
+hop_agg.n <- (none)
+hop_agg[rows] <- u.ts I:G
+
+tumble_off.x <- u.x D:I
+tumble_off.y <- u.y D:I
+tumble_off.ts <- u.ts D:I
+tumble_off.z <- u.z D:I
+tumble_off.window_start <- u.ts D:T
+tumble_off.window_end <- u.ts D:T
+
+=== relations.sql ===
+
+reach.src <- edges.src D:I
+reach.src <- reach.src D:I
+reach.dst <- edges.dst D:I
+reach[rows] <- edges.src I:J
+reach[rows] <- edges.src I:G
+reach[rows] <- edges.dst I:G
+reach[rows] <- reach.src I:G
+reach[rows] <- reach.dst I:J
+
+cnt.n <- (none)
+cnt[row-only read] <- reach
+
+errs.table_or_view_name <- error_view.table_or_view_name D:I
+errs.message <- error_view.message D:I
+errs[rows] <- error_view.message I:F
+
+err_cnt.n <- (none)
+err_cnt[row-only read] <- error_view
+
+mv.src <- edges.src D:I
+mv.w <- edges.w D:I
+mv[rows] <- edges.w I:F
+
+over_mv.src <- mv.src D:I
+over_mv.a <- t.a D:I
+over_mv[rows] <- t.a I:J
+over_mv[rows] <- mv.w I:J
+
+=== format.sql ===
+{
+  "version": [1, 0],
+  "kinds": ["D:I", "D:T", "D:A", "I:C", "I:F", "I:J", "I:G", "I:S", "I:W"],
+  "relations": [
+    {"name": "t", "kind": "table", "columns": ["a", "b", "c"], "span": [3, 14, 0, 14], "column_spans": [[0, 16, 0, 16], [0, 32, 0, 32], [0, 56, 0, 56]]},
+    {"name": "one", "kind": "table", "columns": ["k"], "span": [4, 14, 0, 16], "column_spans": [[0, 18, 0, 18]]},
+    {"name": "v1", "kind": "view", "columns": ["a", "s"], "span": [7, 13, 0, 14], "column_spans": [[0, 26, 0, 26], [0, 29, 0, 38]]},
+    {"name": "v2", "kind": "view", "columns": ["x", "y"], "span": [9, 13, 0, 14], "column_spans": [[0, 17, 0, 17], [0, 20, 0, 20]]},
+    {"name": "v3", "kind": "view", "columns": ["a", "b", "c", "z"], "span": [11, 13, 0, 14], "column_spans": [[0, 26, 0, 26], [0, 26, 0, 26], [0, 26, 0, 26], [0, 29, 0, 38]]},
+    {"name": "v4", "kind": "view", "columns": ["k"], "span": [12, 13, 0, 14], "column_spans": [[0, 26, 0, 26]]},
+    {"name": "v5", "kind": "view", "columns": ["a"], "span": [14, 13, 0, 14], "column_spans": [[0, 27, 0, 27]]},
+    {"name": "v6", "kind": "view", "columns": ["aa"], "span": [16, 13, 0, 14], "column_spans": [[0, 54, 0, 60]]},
+    {"name": "v7", "kind": "view", "columns": ["EXPR$0", "EXPR$1"], "span": [18, 13, 0, 14], "column_spans": [null, null]},
+    {"name": "v8", "kind": "view", "columns": ["a", "b", "c", "k"], "span": [20, 13, 0, 14], "column_spans": [[0, 26, 0, 28], [0, 26, 0, 28], [0, 26, 0, 28], [0, 31, 0, 35]]},
+    {"name": "v9", "kind": "view", "columns": ["a"], "span": [22, 13, 0, 14], "column_spans": [[0, 26, 0, 26]]},
+    {"name": "v10", "kind": "view", "columns": ["b", "a"], "span": [24, 13, 0, 15], "column_spans": [[0, 27, 0, 27], [0, 30, 0, 30]]},
+    {"name": "v11", "kind": "view", "columns": ["c", "s"], "span": [26, 13, 0, 15], "column_spans": [[1, 3, 0, 3], [1, 3, 0, 13]]},
+    {"name": "v12", "kind": "view", "columns": ["n"], "span": [31, 13, 0, 15], "column_spans": [[0, 27, 0, 39]]}
+  ],
+  "columns": [
+    [[], [], []],
+    [[]],
+    [[[0,0]], [[0,1,1]]],
+    [[[0,0]], [[0,1]]],
+    [[[0,0]], [[0,1]], [[0,2]], [[0,0,1]]],
+    [[[1,0]]],
+    [[[0,0],[1,0]]],
+    [[[0,0]]],
+    [[], []],
+    [[[0,0]], [[0,1]], [[0,2]], [[1,0]]],
+    [[[0,0]]],
+    [[[0,1]], [[0,0]]],
+    [[[0,2]], [[0,1,2]]],
+    [[]]
+  ],
+  "rows": [
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [[0,0,6],[0,0,7],[1,0,6],[1,0,7]],
+    [],
+    [],
+    [],
+    [[0,0,6]],
+    [],
+    [[0,2,6]],
+    []
+  ],
+  "connectors": [
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    [],
+    []
+  ],
+  "row_only_reads": [[13,1]]
+}

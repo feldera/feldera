@@ -58,4 +58,31 @@ public class TestUtilities {
         final var compressed2 = threeZero.compress(Set.of(2));
         Assert.assertEquals("[2, 0]", compressed2.toString());
     }
+
+    static String pointerRange(String json, String pointer) {
+        return String.valueOf(Utilities.jsonPointerRange(json, pointer));
+    }
+
+    @Test
+    public void testJsonPointerRange() {
+        String json = """
+                [{"a": 1, "b": [true, {"c": "x"}]},
+                 "s", []]""";
+        // The range of an object or an array goes from its first to its last character.
+        Assert.assertEquals("1:2--1:34", pointerRange(json, "/0"));
+        Assert.assertEquals("1:16--1:33", pointerRange(json, "/0/b"));
+        Assert.assertEquals("1:23--1:32", pointerRange(json, "/0/b/1"));
+        Assert.assertEquals("2:7--2:8", pointerRange(json, "/2"));
+        // The range of a scalar has only its first character.
+        Assert.assertEquals("1:8--1:8", pointerRange(json, "/0/a"));
+        Assert.assertEquals("1:29--1:29", pointerRange(json, "/0/b/1/c"));
+        Assert.assertEquals("2:2--2:2", pointerRange(json, "/1"));
+        Assert.assertEquals("1:1--2:9", pointerRange(json, ""));
+        // A pointer that is not found, or JSON that is not valid, gives null.
+        for (String pointer: new String[] { "/3", "/0/z", "/0/a/0", "0", "/-1" })
+            Assert.assertEquals(pointer, "null", pointerRange(json, pointer));
+        Assert.assertEquals("null", pointerRange("[{\"a\": ", "/0/a"));
+        Assert.assertEquals("null", pointerRange("[1, ", "/1"));
+        Assert.assertEquals("null", pointerRange("", ""));
+    }
 }
