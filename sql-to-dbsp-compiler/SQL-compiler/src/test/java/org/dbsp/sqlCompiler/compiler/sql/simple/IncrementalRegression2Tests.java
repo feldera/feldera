@@ -998,6 +998,58 @@ public class IncrementalRegression2Tests extends SqlIoTest {
                  7  | {}           | {}           | {}           | {}                                | {}       | 1""");
     }
 
+    @Test
+    public void subQueryOrderBy() {
+        // ARRAY sub-queries without correlation
+        var ccs = this.getCCS("""
+                CREATE TABLE T(id INT NOT NULL PRIMARY KEY, v INT);
+                CREATE VIEW V AS SELECT
+                  ARRAY(SELECT v FROM T ORDER BY v DESC) AS a,
+                  ARRAY(SELECT v FROM T ORDER BY id DESC) AS b,
+                  ARRAY(SELECT id, v FROM T ORDER BY v, id DESC) AS c,
+                  ARRAY(SELECT v FROM T ORDER BY v DESC LIMIT 2) AS d;""");
+        // Validated on Postgres, with ROW(id, v) for c, NULLS FIRST for the ascending keys
+        // and NULLS LAST for the descending keys
+        ccs.stepWeightOne("INSERT INTO T VALUES (1, 5), (2, 7), (3, NULL), (4, 4), (5, 7);", """
+                 a              | b              | c                                        | d
+                ----------------------------------------------------------------------------------
+                 {7,7,5,4,NULL} | {7,4,NULL,7,5} | { {3,NULL}, {4,4}, {1,5}, {5,7}, {2,7} } | {7,7}""");
+        ccs.step("REMOVE FROM T VALUES (2, 7); INSERT INTO T VALUES (6, 9);", """
+                 a              | b              | c                                        | d     | weight
+                -------------------------------------------------------------------------------------------
+                 {7,7,5,4,NULL} | {7,4,NULL,7,5} | { {3,NULL}, {4,4}, {1,5}, {5,7}, {2,7} } | {7,7} | -1
+                 {9,7,5,4,NULL} | {9,7,4,NULL,5} | { {3,NULL}, {4,4}, {1,5}, {5,7}, {6,9} } | {9,7} | 1""");
+    }
+
+    @Test
+    public void subQueryEmptyInput() {
+        // An empty ARRAY or MAP sub-query must not remove the rows of T
+        var ccs = this.getCCS("""
+                CREATE TABLE T(id INT NOT NULL);
+                CREATE TABLE U(v INT NOT NULL);
+                CREATE VIEW V AS SELECT id, ARRAY(SELECT v FROM U) AS a, CARDINALITY(MAP(SELECT v, v + 1 FROM U)) AS m FROM T;""");
+        // The ARRAY column is validated on Postgres, which has no MAP
+        ccs.stepWeightOne("INSERT INTO T VALUES (1), (2);", """
+                 id | a  | m
+                -------------
+                 1  | {} | 0
+                 2  | {} | 0""");
+        ccs.step("INSERT INTO U VALUES (3);", """
+                 id | a   | m | weight
+                -----------------------
+                 1  | {}  | 0 | -1
+                 2  | {}  | 0 | -1
+                 1  | {3} | 1 | 1
+                 2  | {3} | 1 | 1""");
+        ccs.step("REMOVE FROM U VALUES (3);", """
+                 id | a   | m | weight
+                -----------------------
+                 1  | {}  | 0 | 1
+                 2  | {}  | 0 | 1
+                 1  | {3} | 1 | -1
+                 2  | {3} | 1 | -1""");
+    }
+
     /** Counts the binary joins and collects the star joins of a circuit */
     static class CountJoins extends CircuitVisitor {
         int binaryJoins = 0;

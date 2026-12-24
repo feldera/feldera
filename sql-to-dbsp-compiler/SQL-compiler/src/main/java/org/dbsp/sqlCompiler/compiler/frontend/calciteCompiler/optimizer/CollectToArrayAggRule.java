@@ -10,7 +10,6 @@ import org.apache.calcite.rel.RelFieldCollation;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.AggregateCall;
 import org.apache.calcite.rel.core.Collect;
-import org.apache.calcite.rel.core.CorrelationId;
 import org.apache.calcite.rel.core.Project;
 import org.apache.calcite.rel.core.Sort;
 import org.apache.calcite.rel.logical.LogicalAggregate;
@@ -31,8 +30,8 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Rewrites a Collect that builds an ARRAY from an input that uses correlation variables
- * into an ARRAY_AGG aggregate.  The Calcite decorrelators cannot decorrelate a Collect:
+ * Rewrites a Collect that builds an ARRAY into an ARRAY_AGG aggregate.
+ * The Calcite decorrelators cannot decorrelate a Collect:
  * https://issues.apache.org/jira/browse/CALCITE-7975
  *
  * <p>The plan of an {@code ARRAY(subquery)} contains a Collect.
@@ -72,12 +71,6 @@ public class CollectToArrayAggRule
     @Override
     public void onMatch(RelOptRuleCall call) {
         final Collect collect = call.rel(0);
-        final RelNode input = CalciteOptimizer.stripRecursively(collect.getInput());
-        // The variables that the input uses, but does not define
-        final Set<CorrelationId> variables = RelOptUtil.getVariablesUsed(input);
-        if (variables.isEmpty())
-            return;
-
         final RexBuilder rexBuilder = collect.getCluster().getRexBuilder();
         final RelDataType arrayType = collect.getRowType().getFieldList().get(0).getType();
         final RelDataType elementType = arrayType.getComponentType();
