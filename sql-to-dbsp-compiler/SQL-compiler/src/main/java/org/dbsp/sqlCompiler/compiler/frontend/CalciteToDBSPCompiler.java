@@ -500,9 +500,12 @@ public class CalciteToDBSPCompiler extends RelVisitor
             Utilities.enforce(ordinalityIndexType.is(DBSPTypeBaseType.class));
         }
 
-        // Right projections are applied after uncollect
+        // The right projections are applied to each element in the flatmap, unless they use
+        // fields of the left input; then they are applied to the result of the flatmap
         List<DBSPClosureExpression> rightProjections = null;
-        if (rightProject != null) {
+        boolean projectAfterFlatmap = rightProject != null
+                && Linq.any(rightProject.getProjects(), RexUtil::containsCorrelation);
+        if (rightProject != null && !projectAfterFlatmap) {
             rightProjections = new ArrayList<>(rightProject.getProjects().size());
             for (RexNode proj: rightProject.getProjects()) {
                 DBSPVariablePath eVar = new DBSPVariablePath(uncollectElementType.ref());
@@ -529,12 +532,12 @@ public class CalciteToDBSPCompiler extends RelVisitor
                 Linq.range(0, leftElementType.size()),
                 rightProjections, ordinalityIndexType, uncollect.isOuter, new IdShuffle(shuffleSize));
 
-        DBSPTypeFunction functionType = new DBSPTypeFunction(type, leftElementType.ref());
-        Utilities.enforce(flatmap.getType().sameType(functionType),
-                () -> "Expected type to be\n" + functionType + "\nbut it is\n" + flatmap.getType());
+        DBSPType flatmapRowType = flatmap.getType().to(DBSPTypeFunction.class).resultType;
+        Utilities.enforce(projectAfterFlatmap || flatmapRowType.sameType(type),
+                () -> "Expected type to be\n" + type + "\nbut it is\n" + flatmapRowType);
         DBSPSimpleOperator result = new DBSPFlatMapOperator(
                 new LastRel(correlate, SourcePositionRange.INVALID),
-                flatmap, TypeCompiler.makeZSet(type), left.outputPort());
+                flatmap, TypeCompiler.makeZSet(flatmapRowType), left.outputPort());
         if (rightFilter != null) {
             // This is a specialized version of visit(LogicalFilter)
             DBSPVariablePath t = type.ref().var();
@@ -551,6 +554,28 @@ public class CalciteToDBSPCompiler extends RelVisitor
             this.addOperator(result);
             result = new DBSPFilterOperator(
                     new LastRel(correlate, SourcePositionRange.INVALID), condition, result.outputPort());
+        } else if (projectAfterFlatmap) {
+            // The result of the flatmap has the fields of the left input, followed by the unnested fields
+            int leftSize = leftElementType.size();
+            DBSPVariablePath row = flatmapRowType.ref().var();
+            ExpressionCompiler expressionCompiler = new ShiftingExpressionCompiler(
+                    rightProject, row, this.compiler, -leftSize);
+            List<DBSPExpression> columns = new ArrayList<>();
+            for (int i = 0; i < leftSize; i++)
+                columns.add(row.deref().field(i).applyCloneIfNeeded());
+            for (RexNode proj: rightProject.getProjects()) {
+                DBSPExpression column = expressionCompiler.compile(proj);
+                DBSPType expectedType = type.getFieldType(columns.size());
+                if (!column.getType().sameType(expectedType))
+                    // Calcite's optimizations do not preserve types
+                    column = ExpressionCompiler.expandTupleCast(column.getNode(), column, expectedType);
+                columns.add(column);
+            }
+            this.addOperator(result);
+            result = new DBSPMapOperator(
+                    new LastRel(correlate, SourcePositionRange.INVALID),
+                    new DBSPTupleExpression(node, columns).closure(row),
+                    TypeCompiler.makeZSet(type), result.outputPort());
         }
 
         Utilities.enforce(type.sameType(result.getOutputZSetElementType()));
