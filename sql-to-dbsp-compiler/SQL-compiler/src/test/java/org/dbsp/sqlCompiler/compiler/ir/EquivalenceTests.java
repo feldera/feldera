@@ -15,13 +15,16 @@ import org.dbsp.sqlCompiler.compiler.visitors.inner.ResolveReferences;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.InnerCSE;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPArrayExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBlockExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCloneExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPGeoPointConstructor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPMapExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPPathExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPReturnExpression;
@@ -29,6 +32,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPStaticExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTimeAddSub;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
+import org.dbsp.sqlCompiler.ir.expression.DBSPVariantExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPShortIntervalLiteral;
@@ -41,10 +45,12 @@ import org.dbsp.sqlCompiler.ir.statement.DBSPStaticItem;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeGeoPoint;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeShortInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeLazy;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeMap;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utf8String;
 import org.junit.Assert;
@@ -673,6 +679,49 @@ public class EquivalenceTests {
         List<DBSPStaticItem> declarations = assertFirstFieldIsStatic(compiler, closure);
         Assert.assertEquals(1, declarations.size());
         assertResolves(compiler, declarations.get(0).expression.initializer);
+    }
+
+    @Test
+    public void testConstantConstructors() {
+        // |t| Tup(h(ARRAY[f("x"), f("y")]), t.0), and the same for a MAP, a GEOMETRY point, and a VARIANT.
+        // The value built from constants is constant, so the call is constant:
+        // static S0 = h(ARRAY[f("x"), f("y")]);
+        // |t| Tup(S0.clone(), t.0)
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPExpression x = b.call("f", b.lit("x"));
+        DBSPExpression y = b.call("f", b.lit("y"));
+        for (DBSPExpression constructor : Linq.list(
+                new DBSPArrayExpression(x, y),
+                new DBSPMapExpression(new DBSPTypeMap(b.i32(), b.i32(), false), Linq.list(x, y)),
+                new DBSPGeoPointConstructor(CalciteObject.EMPTY, x, y, DBSPTypeGeoPoint.INSTANCE),
+                new DBSPVariantExpression(new DBSPArrayExpression(x, y)))) {
+            DBSPClosureExpression closure = b.closure(b.tup(b.i32()), t -> b.tuple(
+                    b.call("h", constructor), b.field(t, 0)));
+            List<DBSPStaticItem> declarations = assertFirstFieldIsStatic(compiler, closure);
+            Assert.assertEquals(1, declarations.size());
+            Assert.assertTrue(EquivalenceContext.equiv(
+                    b.call("h", constructor), declarations.get(0).expression.initializer));
+        }
+    }
+
+    @Test
+    public void testConstructorsThatStay() {
+        // |t| Tup(ARRAY[f("x"), t.0], (VARIANT)null)
+        // The array depends on the row, so only its first element becomes a static.
+        // There is no static for a NULL value.
+        // static S0 = f("x");
+        // |t| Tup(ARRAY[S0.clone(), t.0], (VARIANT)null)
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPExpression x = b.call("f", b.lit("x"));
+        DBSPVariablePath t = b.refVar(b.tup(b.i32()));
+        DBSPExpression none = new DBSPVariantExpression(null, true);
+        DBSPClosureExpression closure = b.tuple(new DBSPArrayExpression(x, b.field(t, 0)), none).closure(t);
+        ImplementStatics statics = new ImplementStatics(compiler, true);
+        DBSPExpression result = statics.apply(closure).to(DBSPExpression.class);
+        Assert.assertEquals(1, statics.newDeclarations.size());
+        DBSPExpression x0 = statics.newDeclarations.get(0).getReference().applyClone();
+        Assert.assertTrue(EquivalenceContext.equiv(
+                b.tuple(new DBSPArrayExpression(x0, b.field(t, 0)), none).closure(t), result));
     }
 
     @Test

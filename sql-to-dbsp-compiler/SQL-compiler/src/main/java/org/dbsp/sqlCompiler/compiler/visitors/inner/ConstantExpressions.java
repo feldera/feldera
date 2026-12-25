@@ -34,6 +34,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPSomeExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnaryExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnwrapExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
+import org.dbsp.sqlCompiler.ir.expression.DBSPVariantExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
 import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
@@ -42,7 +43,9 @@ import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Logger;
 
+import javax.annotation.Nullable;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /** Builds a list with all expressions that are "constant".
@@ -76,6 +79,16 @@ public class ConstantExpressions extends InnerVisitor {
             if (!this.isConstant(e))
                 return false;
         return true;
+    }
+
+    /** True if 'expression' is constant; a null field describes a NULL value, which is constant */
+    boolean isNullOrConstant(@Nullable DBSPExpression expression) {
+        return expression == null || this.isConstant(expression);
+    }
+
+    /** True if all elements of a collection are constant; a null list describes a NULL collection */
+    boolean allConstant(@Nullable List<DBSPExpression> elements) {
+        return elements == null || Linq.all(elements, this::isConstant);
     }
 
     void setConstant(DBSPExpression expression) {
@@ -247,13 +260,13 @@ public class ConstantExpressions extends InnerVisitor {
             throw new CompilationError("Could not infer a type for array elements; " +
                     "please specify it using CAST(array AS X ARRAY)", expression.getNode());
         }
-        if (expression.isConstant())
+        if (this.allConstant(expression.data))
             this.setConstant(expression);
     }
 
     @Override
     public void postorder(DBSPMapExpression expression) {
-        if (expression.isConstant())
+        if (this.allConstant(expression.keys) && this.allConstant(expression.values))
             this.setConstant(expression);
     }
 
@@ -265,7 +278,13 @@ public class ConstantExpressions extends InnerVisitor {
 
     @Override
     public void postorder(DBSPGeoPointConstructor expression) {
-        if (expression.isConstant())
+        if (this.isNullOrConstant(expression.left) && this.isNullOrConstant(expression.right))
+            this.setConstant(expression);
+    }
+
+    @Override
+    public void postorder(DBSPVariantExpression expression) {
+        if (this.isNullOrConstant(expression.value))
             this.setConstant(expression);
     }
 

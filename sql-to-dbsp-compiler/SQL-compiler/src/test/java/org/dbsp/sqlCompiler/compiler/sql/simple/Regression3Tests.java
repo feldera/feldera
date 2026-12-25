@@ -16,8 +16,10 @@ import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPArrayExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPMapExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPStaticExpression;
 import org.junit.Assert;
 import org.junit.Ignore;
@@ -2433,7 +2435,7 @@ public class Regression3Tests extends SqlIoTest {
     }
 
     /** Check that the MAP operators only clone statics to produce constant columns:
-     * they contain no casts, function calls, or error handlers. */
+     * they contain no casts, function calls, error handlers, arrays, or maps. */
     static void assertConstantsAreStatic(CompilerCircuit cc) {
         InnerVisitor computations = new InnerVisitor(cc.compiler) {
             @Override
@@ -2453,6 +2455,16 @@ public class Regression3Tests extends SqlIoTest {
 
             @Override
             public void postorder(DBSPHandleErrorExpression expression) {
+                Assert.fail("Computed for every row: " + expression);
+            }
+
+            @Override
+            public void postorder(DBSPArrayExpression expression) {
+                Assert.fail("Computed for every row: " + expression);
+            }
+
+            @Override
+            public void postorder(DBSPMapExpression expression) {
                 Assert.fail("Computed for every row: " + expression);
             }
         };
@@ -2484,6 +2496,26 @@ public class Regression3Tests extends SqlIoTest {
                 --------------------------
                  1 | 3 |  0 | 2 | { 3, 4 }
                  2 | 3 | 10 | 2 | { 3, 4 }""");
+        assertConstantsAreStatic(ccs);
+    }
+
+    @Test
+    public void issue8524() {
+        var ccs = this.getCCS("""
+                CREATE TYPE pt AS (x INT, y INT);
+                CREATE TABLE t (a INT NOT NULL);
+                CREATE VIEW v AS SELECT a,
+                    ARRAY[CAST(PARSE_JSON('1') AS INT), CAST(PARSE_JSON('2') AS INT)] AS arr,
+                    MAP[1, CAST(PARSE_JSON('10') AS INT), 2, CAST(PARSE_JSON('20') AS INT)][a] AS m,
+                    ST_DISTANCE(ST_POINT(CAST(PARSE_JSON('3') AS DOUBLE), 0e0), ST_POINT(0e0, 4e0)) AS d,
+                    TO_JSON(CAST(CAST(PARSE_JSON('{"x": 1, "y": 2}') AS pt) AS VARIANT)) AS j,
+                    TO_JSON(CAST(ARRAY[CAST(1 AS VARIANT), PARSE_JSON('2')] AS VARIANT)) AS e
+                FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (1), (2);", """
+                 a | arr      | m  | d | j            | e
+                -------------------------------------------
+                 1 | { 1, 2 } | 10 | 5 | {"x":1,"y":2}| [1,2]
+                 2 | { 1, 2 } | 20 | 5 | {"x":1,"y":2}| [1,2]""");
         assertConstantsAreStatic(ccs);
     }
 }
