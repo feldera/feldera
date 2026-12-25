@@ -228,7 +228,7 @@ jobs:
       # behind the triage gate)
       - name: Debug the failure and report it
         timeout-minutes: 75
-        uses: anthropics/claude-code-action@8cf3482550831fb35a4fc3fbf7ca139cf8028b4c # v1.0.233
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           settings: ${{ vars.CLAUDE_SETTINGS_JSON }}
           anthropic_federation_rule_id: fdrl_012Ldki1r2iLWz2gPUGJScLL
