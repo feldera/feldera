@@ -87,10 +87,6 @@ Usage: sql-to-dbsp [options] Input file to compile
     --js, -js
       Emit a JSON file containing the schema of all views and tables in thes
       specified file.
-    --lenient
-      Lenient SQL validation.  If true it allows duplicate column names in a
-      view
-      Default: false
     --no-restrict-io
       Do not restrict the types of columns allowed in tables and views
       Default: false
@@ -177,20 +173,6 @@ Here is a description of the non-obvious command-line options:
      clause, or `ORDER BY` clauses followed by `LIMIT` clauses.  The
      use of this flag is recommended with the `-i` flag that
      incrementalizes the compiler output.
-
---lenient: Some SQL queries generate output views having multiple columns
-     with the same name.  Such views can cause problems with other tools
-     that interface with the compiler outputs.  By default, the compiler will
-     emit an error when given such views.  For example, the following definition:
-
-     `CREATE VIEW V AS SELECT T.COL2, S.COL2 from T, S`
-
-     will create a view with two columns named `COL2`.  The workaround is to
-     explicitly name the view columns, e.g.:
-
-     `CREATE VIEW V AS SELECT T.COL2 AS TCOL2, S.COL2 AS SCOL2 from T, S`
-
-     Using the `--lenient` flag will only emit warnings, but compile such programs.
 
 --plan: Generates a JSON structure for each view compiled, representing the Calcite
      optimized plan for computing the view

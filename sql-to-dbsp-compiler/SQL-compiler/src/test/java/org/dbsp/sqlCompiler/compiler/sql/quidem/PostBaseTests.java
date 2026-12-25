@@ -11,7 +11,6 @@ public class PostBaseTests extends SqlIoTest {
     public CompilerOptions testOptions() {
         CompilerOptions options = super.testOptions();
         options.languageOptions.ignoreOrderBy = true;
-        options.languageOptions.lenient = true;
         return options;
     }
 

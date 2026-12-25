@@ -604,7 +604,6 @@ public class DBSPExecutor extends SqlSltTestExecutor {
                 CompilerOptions compilerOptions = new CompilerOptions();
                 compilerOptions.languageOptions.incrementalize = incremental.get();
                 compilerOptions.languageOptions.throwOnError = options.stopAtFirstError;
-                compilerOptions.languageOptions.lenient = true;
                 compilerOptions.languageOptions.generateInputForEveryTable = true;
                 compilerOptions.ioOptions.verbosity = options.verbosity;
                 compilerOptions.languageOptions.unaryPlusNoop = true;
