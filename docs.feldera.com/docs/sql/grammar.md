@@ -841,6 +841,19 @@ irrespective of their position in the SQL program.
   obtained by converting the warning name by replacing all spaces with
   underscores.  Example `SET FELDERA_IGNORE_WARNING_UNUSED_COLUMN = ON`.
 
+- `FELDERA_ALLOW_DUPLICATE_COLUMNS` - allows a query to produce two
+  columns with the same name.  The default is `ON`: the compiler adds a
+  number to a repeated name.  If the value is `OFF`, the compiler does
+  not change the names, and a repeated name is an error in a view and in
+  a common table expression.  In a subquery in the `FROM` clause, it is
+  an error to refer to a repeated name.  A list of column names, as in
+  `CREATE VIEW v(a, b) AS ...`, prevents the error.
+
+  For example, if `t` and `s` both have the columns `id` and `x`, the
+  view `CREATE VIEW v AS SELECT * FROM t JOIN s ON t.id = s.id` has the
+  columns `id`, `x`, `id0`, and `x0`.  With `SET
+  FELDERA_ALLOW_DUPLICATE_COLUMNS = OFF` the compiler rejects this view.
+
 ### Experimental options
 
 In addition, various "temporary" variables may be introduced (and

@@ -12,9 +12,11 @@ import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelectKeyword;
 import org.apache.calcite.sql.fun.SqlInOperator;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.validate.SelectScope;
 import org.apache.calcite.sql.validate.SqlValidatorCatalogReader;
 import org.apache.calcite.sql.validate.SqlValidatorImpl;
 import org.apache.calcite.sql.validate.SqlValidatorScope;
+import org.apache.calcite.sql.validate.SqlValidatorUtil;
 import org.apache.calcite.util.Optionality;
 import org.dbsp.sqlCompiler.compiler.Documentation;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
@@ -25,7 +27,12 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer.RejectUn
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.util.Utilities;
 
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.UnaryOperator;
 
 /** Extension of Calcite's validator. 
@@ -46,13 +53,31 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
 
     /** Maps a position in the statement to the position reported to the user */
     private final UnaryOperator<SqlParserPos> sourcePositionRemap;
+    /** False if the program sets FELDERA_ALLOW_DUPLICATE_COLUMNS to OFF */
+    private final BooleanSupplier allowDuplicateColumns;
 
     public FelderaSqlValidator(
             SqlOperatorTable operatorTable, SqlValidatorCatalogReader catalogReader,
             RelDataTypeFactory typeFactory, Config config,
-            UnaryOperator<SqlParserPos> sourcePositionRemap) {
+            UnaryOperator<SqlParserPos> sourcePositionRemap, BooleanSupplier allowDuplicateColumns) {
         super(operatorTable, catalogReader, typeFactory, config);
         this.sourcePositionRemap = sourcePositionRemap;
+        this.allowDuplicateColumns = allowDuplicateColumns;
+    }
+
+    /** Add a column from the expansion of {@code *} to a SELECT list.  Calcite renames the column
+     * if its name is already in the list; restore the name if duplicate columns are not allowed. */
+    @Override
+    protected void addToSelectList(
+            List<SqlNode> list, Set<String> aliases, List<Map.Entry<String, RelDataType>> fields,
+            SqlNode column, SelectScope scope, boolean includeSystemVars) {
+        super.addToSelectList(list, aliases, fields, column, scope, includeSystemVars);
+        if (this.allowDuplicateColumns.getAsBoolean())
+            return;
+        String name = Objects.requireNonNull(SqlValidatorUtil.alias(column));
+        RelDataType type = Utilities.last(fields).getValue();
+        list.set(list.size() - 1, column);
+        fields.set(fields.size() - 1, Map.entry(name, type));
     }
 
     @Override
