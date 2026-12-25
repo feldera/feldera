@@ -125,7 +125,7 @@ public class ResolveReferencesTests extends BaseSQLTests {
         // The only test that needs the resolver itself, for the flag
         ResolveReferences resolver = new ResolveReferences(this.testCompiler(), true);
         resolver.apply(expression);
-        Assert.assertTrue(resolver.freeVariablesFound);
+        Assert.assertTrue(resolver.hasFreeVariables());
         Assert.assertNull(resolver.reference.get(free));
 
         Assert.assertThrows(InternalCompilerError.class,

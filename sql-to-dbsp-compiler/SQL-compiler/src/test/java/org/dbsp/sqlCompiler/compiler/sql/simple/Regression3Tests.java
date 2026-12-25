@@ -2,6 +2,7 @@ package org.dbsp.sqlCompiler.compiler.sql.simple;
 
 import org.dbsp.sqlCompiler.circuit.operator.DBSPDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPFlatMapIndexOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceTableOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamDistinctOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStreamJoinOperator;
@@ -11,7 +12,13 @@ import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.TestUtil;
 import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuit;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
+import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
+import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPCastExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPStaticExpression;
 import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
@@ -2423,5 +2430,60 @@ public class Regression3Tests extends SqlIoTest {
                  1 | 21  | 3
                  2 | 102 | 3
                  2 |NULL | 4""");
+    }
+
+    /** Check that the MAP operators only clone statics to produce constant columns:
+     * they contain no casts, function calls, or error handlers. */
+    static void assertConstantsAreStatic(CompilerCircuit cc) {
+        InnerVisitor computations = new InnerVisitor(cc.compiler) {
+            @Override
+            public VisitDecision preorder(DBSPStaticExpression expression) {
+                return VisitDecision.STOP;
+            }
+
+            @Override
+            public void postorder(DBSPApplyExpression expression) {
+                Assert.fail("Computed for every row: " + expression);
+            }
+
+            @Override
+            public void postorder(DBSPCastExpression expression) {
+                Assert.fail("Computed for every row: " + expression);
+            }
+
+            @Override
+            public void postorder(DBSPHandleErrorExpression expression) {
+                Assert.fail("Computed for every row: " + expression);
+            }
+        };
+        int[] maps = new int[1];
+        cc.visit(new CircuitVisitor(cc.compiler) {
+            @Override
+            public void postorder(DBSPMapOperator operator) {
+                maps[0]++;
+                computations.apply(operator.getFunction());
+            }
+        });
+        Assert.assertNotEquals(0, maps[0]);
+    }
+
+    @Test
+    public void issue8523() {
+        var ccs = this.getCCS("""
+                CREATE TYPE pt AS (x INT, y INT);
+                CREATE TABLE t (a INT NOT NULL);
+                CREATE VIEW v AS SELECT a,
+                    CAST(PARSE_JSON('{"x": 1, "y": 2}')['x'] AS INT)
+                        + CAST(PARSE_JSON('{"x": 1, "y": 2}')['y'] AS INT) AS s,
+                    CASE WHEN a > 1 THEN CAST(PARSE_JSON('{"x": 1, "y": 2}')['x'] AS INT) * 10 ELSE 0 END AS c,
+                    (CAST(PARSE_JSON('{"x": 1, "y": 2}') AS pt)).y AS p,
+                    TRANSFORM(ARRAY[1, 2], x -> x + CAST(PARSE_JSON('{"x": 1, "y": 2}')['y'] AS INT)) AS l
+                FROM t;""");
+        ccs.stepWeightOne("INSERT INTO t VALUES (1), (2);", """
+                 a | s | c  | p | l
+                --------------------------
+                 1 | 3 |  0 | 2 | { 3, 4 }
+                 2 | 3 | 10 | 2 | { 3, 4 }""");
+        assertConstantsAreStatic(ccs);
     }
 }
