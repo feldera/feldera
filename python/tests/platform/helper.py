@@ -37,7 +37,7 @@ from tests import (
     TEST_CLIENT,
     unique_pipeline_name,
 )
-from tests.utils import wait_for_condition, wait_for_records
+from tests.utils import runs_on_gen2, wait_for_condition, wait_for_records
 
 API_PREFIX = "/v0"
 
@@ -385,6 +385,15 @@ def wait_for_program_success(
         timeout_s=timeout_s,
         poll_interval_s=poll_interval_s,
     )
+
+
+def compilation_refreshes() -> int:
+    """
+    By how much the compilation of a program without UDFs increases the
+    `refresh_version` of its pipeline: by one when it reaches `SqlCompiled`,
+    which Gen-2 skips, and by one when it reaches `Success`.
+    """
+    return 1 if runs_on_gen2() else 2
 
 
 def wait_until_compiled(pipeline, timeout_s: float = 600.0) -> None:

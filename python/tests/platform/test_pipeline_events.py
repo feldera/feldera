@@ -2,7 +2,7 @@ from datetime import datetime
 from feldera import PipelineBuilder
 from feldera.enums import PipelineStatus, BootstrapPolicy
 from feldera.rest.errors import FelderaAPIError
-from tests import TEST_CLIENT
+from tests import TEST_CLIENT, runs_on_gen2
 from .helper import gen_pipeline_name
 
 
@@ -203,7 +203,7 @@ def test_events(pipeline_name):
 
     # fmt: off
     actual = remove_consecutive_duplicates(events_status_limited)
-    assert actual == [
+    expected = [
         ("Stopped", "Stopped", None, None, False, "Success", "InUse"),
         ("Stopped", "Stopped", None, None, True, "Success", "InUse"),
         ("Stopping", "Stopped", None, None, True, "Success", "InUse"),
@@ -240,3 +240,8 @@ def test_events(pipeline_name):
         ("Stopped", "Stopped", None, None, False, "Pending", "Cleared"),
     ]
     # fmt: on
+    if runs_on_gen2():
+        # Gen-2 compiles Rust only for a program with UDFs, so its compilation
+        # goes from `CompilingSql` to `Success`.
+        expected = [e for e in expected if e[5] not in ("SqlCompiled", "CompilingRust")]
+    assert actual == expected

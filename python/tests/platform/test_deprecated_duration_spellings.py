@@ -15,7 +15,7 @@ from feldera.pipeline import Pipeline
 from feldera.testutils import FELDERA_TEST_NUM_HOSTS, FELDERA_TEST_NUM_WORKERS
 
 from tests import TEST_CLIENT
-from tests.platform.helper import PipelineTestCase, get_pipeline
+from tests.platform.helper import PipelineTestCase, api_url, get_pipeline, put_json
 
 # A runtime configuration in the spellings a pre-rename release wrote: the unit
 # lives in the key name, and the value is a bare number.
@@ -45,9 +45,9 @@ def _create_raw(pipeline_name: str, runtime_config: dict) -> Pipeline:
     current names before sending them, and the point of these tests is what
     the server does with the older keys.
     """
-    TEST_CLIENT.http.put(
-        path=f"/pipelines/{pipeline_name}",
-        body={
+    response = put_json(
+        api_url(f"/pipelines/{pipeline_name}"),
+        {
             "name": pipeline_name,
             "description": "",
             "program_code": SQL,
@@ -55,6 +55,7 @@ def _create_raw(pipeline_name: str, runtime_config: dict) -> Pipeline:
             "runtime_config": runtime_config,
         },
     )
+    assert response.ok, response.text
     TEST_CLIENT._wait_for_compilation(pipeline_name)
     return Pipeline.get(pipeline_name, TEST_CLIENT)
 

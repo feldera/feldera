@@ -6,6 +6,7 @@ from .helper import (
     put_json,
     patch_json,
     delete,
+    compilation_refreshes,
     wait_for_program_success,
     gen_pipeline_name,
     cleanup_pipeline,
@@ -378,7 +379,8 @@ def test_refresh_version(pipeline_name):
 
     wait_for_program_success(pipeline_name, expected_program_version=1)
     obj = get(f"{API_PREFIX}/pipelines/{pipeline_name}").json()
-    assert obj["refresh_version"] == 3
+    compiled_version = 1 + compilation_refreshes()
+    assert obj["refresh_version"] == compiled_version
 
     # Patch program_code
     r = patch_json(
@@ -387,11 +389,12 @@ def test_refresh_version(pipeline_name):
     )
     assert r.status_code == HTTPStatus.OK
     obj = r.json()
-    assert obj["refresh_version"] == 4
+    patched_version = compiled_version + 1
+    assert obj["refresh_version"] == patched_version
 
     wait_for_program_success(pipeline_name, expected_program_version=2)
     obj = get(f"{API_PREFIX}/pipelines/{pipeline_name}").json()
-    assert obj["refresh_version"] == 6
+    assert obj["refresh_version"] == patched_version + compilation_refreshes()
 
 
 @gen_pipeline_name
