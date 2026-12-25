@@ -85,6 +85,7 @@
     "image-size": "^2.0.4",
     "tapable": "^2.3.3",
     "tinypool": "^2.1.2",
-    "css-what": "8.1.0"
+    "css-what": "8.1.0",
+    "parse5": "8.1.1"
   }
 }
