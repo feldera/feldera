@@ -115,9 +115,8 @@ import static org.apache.calcite.util.Util.first;
 import static java.util.Objects.requireNonNull;
 
 /**
- * We don't want everything from the Calcite {@link ConvertletTable},
- * so here we remove some stuff.  This file is a slightly modified copy of the
- * corresponding file from Calcite.  See comments for the actual changes.
+ * Started as a copy of Calcite's {@code StandardConvertletTable} (Calcite commit 7e6fad900, 2025-09-30).
+ * The two have diverged; a comment that starts with "Differs from Calcite" marks each difference.
  */
 @SuppressWarnings("ALL")
 public class ConvertletTable extends ReflectiveConvertletTable {
@@ -154,17 +153,12 @@ public class ConvertletTable extends ReflectiveConvertletTable {
 
         // Register convertlets for specific objects.
         registerOp(CAST, this::convertCast);
+        // Differs from Calcite: SqlSafeCastFunction is a Feldera function
         registerOp(SqlSafeCastFunction.INSTANCE, this::convertCast);
         registerOp(SqlLibraryOperators.SAFE_CAST, this::convertCast);
         registerOp(SqlLibraryOperators.TRY_CAST, this::convertCast);
         registerOp(SqlLibraryOperators.INFIX_CAST, this::convertCast);
-        /*
-        The following two are deliberately removed.
-        registerOp(SqlStdOperatorTable.IS_DISTINCT_FROM,
-                (cx, call) -> convertIsDistinctFrom(cx, call, false));
-        registerOp(SqlStdOperatorTable.IS_NOT_DISTINCT_FROM,
-                (cx, call) -> convertIsDistinctFrom(cx, call, true));
-         */
+        // Differs from Calcite: Calcite expands IS [NOT] DISTINCT FROM
 
         registerOp(SqlStdOperatorTable.PLUS, this::convertPlus);
 
@@ -207,11 +201,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         registerOp(SqlLibraryOperators.RTRIM,
                 new ConvertletTable.TrimConvertlet(SqlTrimFunction.Flag.TRAILING));
 
-        // Removed GREATEST and LEAST - they are inefficient for many arguments
-        // registerOp(SqlLibraryOperators.GREATEST, new ConvertletTable.GreatestConvertlet());
-        // registerOp(SqlLibraryOperators.GREATEST_PG, new ConvertletTable.GreatestPgConvertlet());
-        // registerOp(SqlLibraryOperators.LEAST, new ConvertletTable.GreatestConvertlet());
-        // registerOp(SqlLibraryOperators.LEAST_PG, new ConvertletTable.GreatestPgConvertlet());
+        // Differs from Calcite: Calcite expands GREATEST and LEAST into a CASE, which is inefficient for
+        // many arguments
         registerOp(SqlLibraryOperators.SUBSTR_BIG_QUERY,
                 new ConvertletTable.SubstrConvertlet(SqlLibrary.BIG_QUERY));
         registerOp(SqlLibraryOperators.SUBSTR_MYSQL,
@@ -255,8 +246,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         QUANTIFY_OPERATORS.forEach(operator ->
                 registerOp(operator, ConvertletTable::convertQuantifyOperator));
 
-        // Removed NVL (and its alias IFNULL)
-        // registerOp(SqlLibraryOperators.NVL, ConvertletTable::convertNvl);
+        // Differs from Calcite: Calcite expands NVL and its alias IFNULL into a CASE; Feldera compiles
+        // them as COALESCE
         registerOp(SqlLibraryOperators.NVL2, ConvertletTable::convertNvl2);
         registerOp(SqlLibraryOperators.DECODE,
                 ConvertletTable::convertDecode);
@@ -301,6 +292,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                         call.operand(1).toString(), false));
         // "ITEM"
         registerOp(SqlStdOperatorTable.ITEM, this::convertItem);
+        // Differs from Calcite: Calcite registers COLON, for the "variant:path" syntax (CALCITE-7448)
+
         // "AS" has no effect, so expand "x AS id" into "x".
         registerOp(SqlStdOperatorTable.AS,
                 (cx, call) -> cx.convertExpression(call.operand(0)));
@@ -310,6 +303,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                 (cx, call) -> cx.convertExpression(call.operand(0)));
 
         // Expand "CAST NOT NULL(x)" into "CAST(x AS INTEGER NOT NULL)"
+        // Differs from Calcite: Calcite uses the type of x, not the type of the call (CALCITE-7233)
         registerOp(SqlInternalOperators.CAST_NOT_NULL,
                 (cx, call) ->
                         cx.getRexBuilder().makeCast(
@@ -320,15 +314,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         registerOp(SqlStdOperatorTable.CONVERT, this::convertCharset);
         registerOp(SqlLibraryOperators.CONVERT_ORACLE, this::convertCharset);
         registerOp(SqlStdOperatorTable.TRANSLATE, this::translateCharset);
-        /*
-        Deliberately removed.
-        // "SQRT(x)" is equivalent to "POWER(x, .5)"
-        registerOp(SqlStdOperatorTable.SQRT,
-                (cx, call) -> cx.convertExpression(
-                        SqlStdOperatorTable.POWER.createCall(pos,
-                                call.operand(0),
-                                SqlLiteral.createExactNumeric("0.5", pos))));
-         */
+        // Differs from Calcite: Calcite expands SQRT(x) into POWER(x, .5)
 
         // "STRPOS(string, substring) is equivalent to
         // "POSITION(substring IN string)"
@@ -359,28 +345,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         // Similarly STDDEV_POP and STDDEV_SAMP, VAR_POP and VAR_SAMP.
         registerOp(SqlStdOperatorTable.AVG,
                 new ConvertletTable.AvgVarianceConvertlet(SqlKind.AVG));
-        // Feldera computes the variance and covariance of FP values without the sums of
-        // products, which cancel catastrophically when the values are large and close.
-        // registerOp(SqlStdOperatorTable.STDDEV_POP,
-        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_POP));
-        // registerOp(SqlStdOperatorTable.STDDEV_SAMP,
-        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_SAMP));
-        // registerOp(SqlStdOperatorTable.STDDEV,
-        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.STDDEV_SAMP));
-        // registerOp(SqlStdOperatorTable.VAR_POP,
-        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_POP));
-        // registerOp(SqlStdOperatorTable.VAR_SAMP,
-        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_SAMP));
-        // registerOp(SqlStdOperatorTable.VARIANCE,
-        //         new ConvertletTable.AvgVarianceConvertlet(SqlKind.VAR_SAMP));
-        // registerOp(SqlStdOperatorTable.COVAR_POP,
-        //         new ConvertletTable.RegrCovarianceConvertlet(SqlKind.COVAR_POP));
-        // registerOp(SqlStdOperatorTable.COVAR_SAMP,
-        //         new ConvertletTable.RegrCovarianceConvertlet(SqlKind.COVAR_SAMP));
-        // registerOp(SqlStdOperatorTable.REGR_SXX,
-        //         new ConvertletTable.RegrCovarianceConvertlet(SqlKind.REGR_SXX));
-        // registerOp(SqlStdOperatorTable.REGR_SYY,
-        //         new ConvertletTable.RegrCovarianceConvertlet(SqlKind.REGR_SYY));
+        // Differs from Calcite: Calcite expands the STDDEV, VAR, COVAR, REGR_SXX and REGR_SYY aggregates
+        // into sums of products, which cancel catastrophically for FP values that are large and close
 
         final SqlRexConvertlet floorCeilConvertlet = new ConvertletTable.FloorCeilConvertlet();
         registerOp(SqlStdOperatorTable.FLOOR, floorCeilConvertlet);
@@ -568,7 +534,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                 SqlLiteral.createInterval(1, "1", intervalQualifier,
                         call.getParserPosition());
         final SqlCall multiply =
-                SqlStdOperatorTable.MULTIPLY.createCall(call.getParserPosition(), n,
+                SqlStdOperatorTable.CHECKED_MULTIPLY.createCall(call.getParserPosition(), n,
                         literal);
         return cx.convertExpression(multiply);
     }
@@ -779,19 +745,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         if (right instanceof SqlIntervalQualifier) {
             final SqlIntervalQualifier intervalQualifier =
                     (SqlIntervalQualifier) right;
-            // Calcite converts a cast of an interval literal into a literal with the same value,
-            // the runtime truncates the value to the last field of the target type
-            // if (left instanceof SqlIntervalLiteral) {
-            //     RexLiteral sourceInterval =
-            //             (RexLiteral) cx.convertExpression(left);
-            //     BigDecimal sourceValue =
-            //             (BigDecimal) sourceInterval.getValue();
-            //     RexLiteral castedInterval =
-            //             rexBuilder.makeIntervalLiteral(sourceValue,
-            //                     intervalQualifier);
-            //     return castToValidatedType(
-            //             call.getParserPosition(), call, castedInterval, validator, rexBuilder, safe);
-            // } else if (left instanceof SqlNumericLiteral) {
+            // Differs from Calcite: Calcite converts a cast of an interval literal into a literal with the
+            // same value; the Feldera runtime truncates the value to the last field of the target type
             if (left instanceof SqlNumericLiteral) {
                 RexLiteral sourceInterval =
                         (RexLiteral) cx.convertExpression(left);
@@ -799,8 +754,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                         requireNonNull(sourceInterval.getValueAs(BigDecimal.class),
                                 "sourceValue");
                 if (intervalQualifier.getUnit() != TimeUnit.SECOND)
-                    // A unit other than the second holds no fraction: the runtime truncates the
-                    // number toward zero first
+                    // Differs from Calcite: a unit other than the second holds no fraction, so the number is
+                    // truncated toward zero first
                     sourceValue = sourceValue.setScale(0, RoundingMode.DOWN);
                 final BigDecimal multiplier = intervalQualifier.getUnit().multiplier;
                 RexLiteral castedInterval =
@@ -815,14 +770,26 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                     call.getParserPosition(), call, value, validator, rexBuilder, safe);
         }
 
-        // A NULL literal operand already has the target type, so convertCast returns it without a CAST call.
-        // Under GROUP BY NULL the operand converts to a reference to the group key, whose type is NULL,
-        // and convertCast builds the CAST call.
-        if (SqlUtil.isNullLiteral(left, false) && arg instanceof RexLiteral) {
-            validator.setValidatedNodeType(left, arg.getType());
-            return arg;
-        }
         final SqlDataTypeSpec dataType = (SqlDataTypeSpec) right;
+        // Under GROUP BY NULL, arg is a reference to the group key and not a literal; it needs a CAST call
+        if (SqlUtil.isNullLiteral(left, false) && arg instanceof RexLiteral) {
+            // Differs from Calcite: Calcite derives the type of the literal with SqlCastFunction.deriveType
+            RelDataType literalType = arg.getType();
+            // The validator gives the operand of an explicit CAST the target type, but the operand of an
+            // implicit CAST keeps the type NULL
+            if (literalType.getSqlTypeName() == SqlTypeName.NULL) {
+                RelDataType castType = validator.getValidatedNodeTypeIfKnown(call);
+                // The validator does not record the type of an implicit CAST in an ARRAY or MAP constructor.
+                // Do not use deriveType in the other cases: it gives an incorrect type for an INTERVAL.
+                if (castType == null)
+                    castType = dataType.deriveType(validator);
+                literalType = typeFactory.createTypeWithNullability(castType, true);
+            }
+            validator.setValidatedNodeType(left, literalType);
+            // The result is a literal with the target type, without a CAST call
+            return rexBuilder.makeNullLiteral(literalType);
+        }
+        // Differs from Calcite: SqlSafeCastFunction derives the type of a safe cast
         RelDataType type;
         if (kind == SqlKind.SAFE_CAST)
             type = SqlSafeCastFunction.deriveType(cx.getTypeFactory(), arg.getType(), dataType.deriveType(validator));
@@ -862,6 +829,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         final boolean floor = call.getKind() == SqlKind.FLOOR;
         final SqlParserPos pos = call.getParserPosition();
         // Rewrite floor, ceil of interval
+        // Differs from Calcite: Calcite rewrites every interval expression, not only a literal (CALCITE-7692)
         if (call.operandCount() == 1
                 && call.operand(0) instanceof SqlIntervalLiteral) {
             final SqlIntervalLiteral literal = call.operand(0);
@@ -984,6 +952,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                 // ignore - reciprocal is not an integer
             }
         }
+        // Differs from Calcite: Calcite uses divideInt, which loses the fraction
         return divide(pos, rexBuilder, res, rexBuilder.makeExactLiteral(val));
     }
 
@@ -1013,8 +982,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
 
         final RelDataType resType =
                 cx.getValidator().getValidatedNodeType(call);
-        // (a - b) unit converts a and b to whole units of the last field of the interval
-        // qualifier before subtracting them
+        // Differs from Calcite: (a - b) unit converts a and b to whole units of the last field of the
+        // interval qualifier before subtracting them
         final List<RexNode> operands = ImmutableList.of(
                 floorToLastField(rexBuilder, exprs.get(0), resType),
                 floorToLastField(rexBuilder, exprs.get(1), resType));
@@ -1227,6 +1196,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
             SqlCall call) {
         final SqlOperator op = call.getOperator();
         final RexBuilder rexBuilder = cx.getRexBuilder();
+        // Differs from Calcite: Calcite converts a chain of AND or OR calls without recursion (CALCITE-5845)
         SqlOperandTypeChecker operandTypeChecker = op.getOperandTypeChecker();
         final SqlOperandTypeChecker.Consistency consistency =
                 operandTypeChecker == null
@@ -1235,74 +1205,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         final List<RexNode> exprs = convertOperands(cx, call, consistency);
         RelDataType type = rexBuilder.deriveReturnType(op, exprs);
 
-        /*
-        Deliberately removed.
-
-        Calcite expands 'ROW (x0, x1, ...) = ROW (y0, y1, ...)' into
-        'x0 = y0 AND x1 = y1 AND ...'.  Feldera rejects '=' between ROW values
-
-        // Expand 'ROW (x0, x1, ...) = ROW (y0, y1, ...)'
-        // to 'x0 = y0 AND x1 = y1 AND ...'
-        // If there are casts to ROW, apply them fieldwise:
-        // 'CAST(ROW(x0, x1) AS (t0, t1)) = ROW(y0, y1)' becomes
-        // 'CAST(x0 as t0) = y0 AND CAST(x1 as t1) = y1'
-        if (op.kind == SqlKind.EQUALS) {
-            // For every cast one list with the types of all fields
-            ArrayDeque<List<RelDataTypeField>> leftTypes = new ArrayDeque<>();
-            ArrayDeque<List<RelDataTypeField>> rightTypes = new ArrayDeque<>();
-            RexNode expr0 = exprs.get(0);
-            RexNode expr1 = exprs.get(1);
-            while (expr0.getKind() == SqlKind.CAST) {
-                RexCall cast = (RexCall) expr0;
-                if (cast.type.getSqlTypeName() == SqlTypeName.ROW) {
-                    expr0 = ((RexCall) expr0).operands.get(0);
-                    leftTypes.add(cast.type.getFieldList());
-                } else {
-                    break;
-                }
-            }
-            while (expr1.getKind() == SqlKind.CAST) {
-                RexCall cast = (RexCall) expr1;
-                if (cast.type.getSqlTypeName() == SqlTypeName.ROW) {
-                    expr1 = ((RexCall) expr1).operands.get(0);
-                    rightTypes.add(cast.type.getFieldList());
-                } else {
-                    break;
-                }
-            }
-            if (expr0.getKind() == SqlKind.ROW && expr1.getKind() == SqlKind.ROW) {
-                final RexCall call0 = (RexCall) expr0;
-                final RexCall call1 = (RexCall) expr1;
-
-                List<RexNode> expr0Operands = call0.getOperands();
-                // Insert the casts in reverse order
-                while (!leftTypes.isEmpty()) {
-                    List<RexNode> converted = new ArrayList<>();
-                    List<RelDataTypeField> types = leftTypes.removeLast();
-                    Pair.forEach(types, expr0Operands, (x, y) ->
-                            converted.add(
-                                    rexBuilder.makeAbstractCast(
-                                            call.getParserPosition(), x.getType(), y, false)));
-                    expr0Operands = converted;
-                }
-                List<RexNode> expr1Operands = call1.getOperands();
-                while (!rightTypes.isEmpty()) {
-                    List<RexNode> converted = new ArrayList<>();
-                    List<RelDataTypeField> types = rightTypes.removeLast();
-                    Pair.forEach(types, expr1Operands, (x, y) ->
-                            converted.add(
-                                    rexBuilder.makeAbstractCast(
-                                            call.getParserPosition(), x.getType(), y, false)));
-                    expr1Operands = converted;
-                }
-
-                final List<RexNode> eqList = new ArrayList<>();
-                Pair.forEach(expr0Operands, expr1Operands, (x, y) ->
-                        eqList.add(rexBuilder.makeCall(call.getParserPosition(), op, x, y)));
-                return RexUtil.composeConjunction(rexBuilder, eqList);
-            }
-        }
-        */
+        // Differs from Calcite: Calcite expands 'ROW (x0, x1, ...) = ROW (y0, y1, ...)' into
+        // 'x0 = y0 AND x1 = y1 AND ...'; Feldera rejects '=' between ROW values
         return rexBuilder.makeCall(call.getParserPosition(), type, op, RexUtil.flatten(exprs, op));
     }
 
@@ -1778,8 +1682,8 @@ public class ConvertletTable extends ReflectiveConvertletTable {
             final SqlNode sum0;
             final SqlNode sum1;
             final SqlNode count;
-            // Calcite's version of this expansion generates internal 2-argument
-            // calls SUM(x, guard); we generate an a CASE statment.
+            // Differs from Calcite: Calcite generates internal 2-argument calls SUM(x, guard);
+            // guardedSum generates a CASE
             if (dependent == null) {
                 sumArgSquared = SqlStdOperatorTable.SUM.createCall(pos, argSquared);
                 sum0 = guardedSum(pos, arg0, arg1, highPrecision);
@@ -1975,6 +1879,7 @@ public class ConvertletTable extends ReflectiveConvertletTable {
             final SqlNode avgSumSquaredCasted =
                     getCastedSqlNode(avgSumSquared, highPrecision, pos,
                             cx.convertExpression(avgSumSquared));
+            // Differs from Calcite: Calcite replaces a negative difference with 0 (CALCITE-7986)
             final SqlNode diff =
                     SqlStdOperatorTable.MINUS.createCall(pos, sumArgSquaredCasted,
                             avgSumSquaredCasted);
