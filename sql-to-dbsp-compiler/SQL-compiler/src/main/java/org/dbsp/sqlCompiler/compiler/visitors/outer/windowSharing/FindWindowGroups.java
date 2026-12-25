@@ -97,12 +97,7 @@ public class FindWindowGroups extends CircuitVisitor {
     @Override
     public void endVisit() {
         // A shared input keeps every field its members need, so a small group pays that width
-        // for little reuse.  The same threshold decides whether filters are reordered, and a
-        // threshold of 0 turns both off.
-        if (this.compiler().metadata.windowSharingDisabled()) {
-            super.endVisit();
-            return;
-        }
+        // for little reuse.
         int threshold = this.compiler().metadata.windowSharingThreshold();
         for (List<Candidate> group : this.windowGroupCandidates.values()) {
             if (group.size() < threshold)

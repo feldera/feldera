@@ -15,6 +15,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.List;
 import java.util.function.BiFunction;
 
 /** Tests for {@link ReorderTemporalFilters}. */
@@ -165,6 +166,28 @@ public class ReorderTemporalFiltersTests extends SqlIoTest {
         WindowInputStats shared = WindowInputStats.windows(this.getCC(twoViews(2)));
         Assert.assertEquals(2, shared.leftInputIds.size());
         Assert.assertEquals(1, shared.distinctInputCount());
+    }
+
+    /** Issue 8521: a threshold of 0 gives the same windows as a threshold that no group reaches. */
+    @Test
+    public void zeroThresholdDisablesSharing() {
+        // The views are written with the temporal conjunct first.
+        // In the second program the views read different columns.
+        for (String column : List.of("a", "b")) {
+            String program = """
+                    CREATE TABLE T(a INT, b INT, ts TIMESTAMP);
+                    CREATE VIEW V1 AS SELECT a FROM T WHERE ts >= NOW() - INTERVAL 1 HOURS AND a > 1;
+                    CREATE VIEW V2 AS SELECT $ FROM T WHERE ts >= NOW() - INTERVAL 2 HOURS AND $ > 2;"""
+                    .replace("$", column);
+            for (int threshold : new int[] { 0, 1000 }) {
+                WindowInputStats windows = WindowInputStats.windows(this.getCC(
+                        "SET feldera_window_sharing_threshold = " + threshold + ";\n" + program));
+                Assert.assertEquals(2, windows.leftInputIds.size());
+                Assert.assertEquals(2, windows.distinctInputCount());
+                // The non-temporal conjunct runs before the window, so the window keeps one column
+                Assert.assertEquals(List.of(1, 1), windows.leftInputValueWidth);
+            }
+        }
     }
 
     @Test

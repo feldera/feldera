@@ -6,7 +6,6 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.Conditional;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
 import org.dbsp.sqlCompiler.compiler.frontend.ExpressionCompiler;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.CanonicalForm;
@@ -45,8 +44,8 @@ import java.util.function.Predicate;
  * - when detecting large groups of such filters, it reorders them such that
  *   the shared temporal filter is implemented first, the non-temporal
  *   components next, and the remaining temporal filters last.
- * If a filter does not contain temporal filter conjuncts or does not
- * share a source with other similar filters, it is left alone. */
+ * In a filter outside such a group the temporal components go last.
+ * A filter without temporal components is left alone. */
 public class ReorderTemporalFilters extends Passes {
     /** Where the temporal conjuncts of a filter should be moved. */
     public enum FilterOrderPolicy {
@@ -60,9 +59,8 @@ public class ReorderTemporalFilters extends Passes {
         Graph graph = new Graph(compiler);
         this.add(graph);
         Scan scan = new Scan(compiler, graph.getGraphs());
-        this.add(new Conditional(compiler, scan, () -> !compiler.metadata.windowSharingDisabled()));
-        this.add(new Conditional(compiler, new Reorder(compiler, scan.chosenConjunct),
-                () -> !compiler.metadata.windowSharingDisabled()));
+        this.add(scan);
+        this.add(new Reorder(compiler, scan.chosenConjunct));
     }
 
     /** The WRAP_BOOL around `expression`, or null if there is none. */
