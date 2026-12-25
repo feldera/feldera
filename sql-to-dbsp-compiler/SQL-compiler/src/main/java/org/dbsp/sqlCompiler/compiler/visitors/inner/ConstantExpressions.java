@@ -3,6 +3,8 @@ package org.dbsp.sqlCompiler.compiler.visitors.inner;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
+import org.dbsp.sqlCompiler.ir.IDBSPDeclaration;
+import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyMethodExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPArrayExpression;
@@ -16,11 +18,14 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPConstructorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPDerefExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPEnumValue;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPFieldExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPGeoPointConstructor;
 import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIndexedZSetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIsNullExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPMapExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPPathExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPQualifyTypeExpression;
@@ -28,21 +33,38 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPQuestionExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPSomeExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnaryExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPUnwrapExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLiteral;
+import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Logger;
 
 import java.util.HashSet;
+import java.util.Set;
 
-/** Builds a list with all expressions that are "constant" */
+/** Builds a list with all expressions that are "constant".
+ * A variable is considered constant if a let binds it to a constant value. */
 public class ConstantExpressions extends InnerVisitor {
     final HashSet<Long> constants;
+    /** The declarations of the variables holding constant values */
+    final Set<IDBSPDeclaration> constantVariables;
+    /** Finds the declaration of each variable */
+    final ResolveReferences resolver;
 
     public ConstantExpressions(DBSPCompiler compiler) {
         super(compiler);
         this.constants = new HashSet<>();
+        this.constantVariables = new HashSet<>();
+        this.resolver = new ResolveReferences(compiler, true);
+    }
+
+    @Override
+    public void startVisit(IDBSPInnerNode node) {
+        this.resolver.apply(node);
+        super.startVisit(node);
     }
 
     public boolean isConstant(DBSPExpression expression) {
@@ -67,6 +89,43 @@ public class ConstantExpressions extends InnerVisitor {
     @Override
     public void postorder(DBSPLiteral literal) {
         this.setConstant(literal);
+    }
+
+    @Override
+    public void postorder(DBSPVariablePath variable) {
+        IDBSPDeclaration declaration = this.resolver.reference.get(variable);
+        if (declaration != null && this.constantVariables.contains(declaration))
+            this.setConstant(variable);
+    }
+
+    @Override
+    public VisitDecision preorder(DBSPLetExpression expression) {
+        expression.initializer.accept(this);
+        // The consumer reads the variable
+        if (this.isConstant(expression.initializer))
+            this.constantVariables.add(expression);
+        expression.consumer.accept(this);
+        if (this.allConstant(expression.initializer, expression.consumer))
+            this.setConstant(expression);
+        return VisitDecision.STOP;
+    }
+
+    @Override
+    public void postorder(DBSPLetStatement statement) {
+        if (statement.initializer != null && !statement.mutable && this.isConstant(statement.initializer))
+            this.constantVariables.add(statement);
+    }
+
+    @Override
+    public void postorder(DBSPLazyExpression expression) {
+        if (this.isConstant(expression.expression))
+            this.setConstant(expression);
+    }
+
+    @Override
+    public void postorder(DBSPFieldExpression expression) {
+        if (this.isConstant(expression.expression))
+            this.setConstant(expression);
     }
 
     @Override
@@ -144,7 +203,7 @@ public class ConstantExpressions extends InnerVisitor {
     public void postorder(DBSPClosureExpression expression) {
         ResolveReferences resolve = new ResolveReferences(this.compiler, true);
         resolve.apply(expression);
-        if (!resolve.freeVariablesFound)
+        if (Linq.all(resolve.freeVariables, this::isConstant))
             this.setConstant(expression);
     }
 

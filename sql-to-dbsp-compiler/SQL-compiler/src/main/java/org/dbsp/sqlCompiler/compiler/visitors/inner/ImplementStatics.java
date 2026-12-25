@@ -7,9 +7,11 @@ import org.dbsp.sqlCompiler.ir.IDBSPDeclaration;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBaseTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBlockExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPCloneExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPDerefExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPFieldExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
@@ -23,8 +25,10 @@ import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
 import org.dbsp.sqlCompiler.ir.statement.DBSPStatement;
 import org.dbsp.sqlCompiler.ir.statement.DBSPStaticItem;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeFunction;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRef;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeLazy;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
@@ -36,7 +40,8 @@ import java.util.Map;
 
 /** Use static values when possible.  If 'declare' is true, creates declarations for static values
  * and replaces their uses with PathExpressions that refer to the declarations.
- * A variable bound to a lazy cell with a constant value is replaced by a static. */
+ * A static replaces each variable that a let binds to a constant value.  The static for an expression
+ * that reads such variables refers to their statics. */
 public class ImplementStatics extends ExpressionTranslator {
     // Yes, we extend ExpressionTranslator, but we override some preorder methods.
     // This is counterintuitive, but we want the default translator behavior,
@@ -50,14 +55,17 @@ public class ImplementStatics extends ExpressionTranslator {
     @Nullable
     ConstantExpressions constants = null;
     final ResolveReferences resolver;
-    /** Maps the declaration of each variable bound to a lazy cell with a constant value
-     * to a reference to the static that replaces the cell */
-    final Map<IDBSPDeclaration, DBSPExpression> constantCells;
+    /** Maps the declaration of a constant variable to a reference to the static that replaces the variable */
+    final Map<IDBSPDeclaration, DBSPExpression> variableStatics;
 
-    /** Used to renumber indexes in {@link org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression}.
+    /** Converts an expression to the initializer of a static.
+     * <ul>
+     * <li>Renumbers the indexes in {@link DBSPHandleErrorExpression}.
      * These expressions hold an index within the operator they belong to; when made global, the index
-     * has to be recomputed. */
-    static class RenumberErrorHandlers extends ExpressionTranslator {
+     * has to be recomputed.
+     * <li>Replaces the variables declared outside the expression with their statics.
+     * </ul> */
+    class MakeInitializer extends ExpressionTranslator {
         int index;
 
         @Override
@@ -68,9 +76,27 @@ public class ImplementStatics extends ExpressionTranslator {
             this.translationMap.putNew(node, translation);
         }
 
-        public RenumberErrorHandlers(DBSPCompiler compiler) {
+        public MakeInitializer(DBSPCompiler compiler) {
             super(compiler);
             this.index = 0;
+        }
+
+        @Override
+        public VisitDecision preorder(DBSPDerefExpression expression) {
+            DBSPExpression value = ImplementStatics.this.staticValue(expression);
+            if (value == null)
+                return super.preorder(expression);
+            this.map(expression, value);
+            return VisitDecision.STOP;
+        }
+
+        @Override
+        public VisitDecision preorder(DBSPVariablePath var) {
+            DBSPExpression value = ImplementStatics.this.staticValue(var);
+            if (value == null)
+                return super.preorder(var);
+            this.map(var, value);
+            return VisitDecision.STOP;
         }
 
         @Override
@@ -82,16 +108,16 @@ public class ImplementStatics extends ExpressionTranslator {
         }
     }
 
-    final RenumberErrorHandlers renumber;
+    final MakeInitializer makeInitializer;
 
     public ImplementStatics(DBSPCompiler compiler, boolean declare) {
         super(compiler);
         this.canonical = new ArrayList<>();
         this.newDeclarations = new ArrayList<>();
         this.declare = declare;
-        this.renumber = new RenumberErrorHandlers(compiler);
+        this.makeInitializer = new MakeInitializer(compiler);
         this.resolver = new ResolveReferences(compiler, false);
-        this.constantCells = new HashMap<>();
+        this.variableStatics = new HashMap<>();
     }
 
     @Override
@@ -108,7 +134,7 @@ public class ImplementStatics extends ExpressionTranslator {
             this.constants = new ConstantExpressions(this.compiler);
             this.constants.apply(expression);
             this.resolver.apply(expression);
-            this.constantCells.clear();
+            this.variableStatics.clear();
         }
         return VisitDecision.CONTINUE;
     }
@@ -139,36 +165,65 @@ public class ImplementStatics extends ExpressionTranslator {
         return super.preorder(expression);
     }
 
-    /** True if {@code type} is a reference or a tuple with a reference field. */
-    static boolean hasReference(DBSPType type) {
-        if (type.is(DBSPTypeRef.class))
-            return true;
+    /** True if a static can hold values of this type.
+     * A static cannot hold a reference to a temporary value, a closure, or a lazy cell. */
+    static boolean isValidStaticType(DBSPType type) {
+        if (type.is(DBSPTypeRef.class) || type.is(DBSPTypeFunction.class) || type.is(DBSPTypeLazy.class))
+            return false;
         DBSPTypeTupleBase tuple = type.as(DBSPTypeTupleBase.class);
-        return tuple != null && Linq.any(tuple.tupFields, ImplementStatics::hasReference);
+        return tuple == null || Linq.all(tuple.tupFields, ImplementStatics::isValidStaticType);
     }
 
-    /** True if a static should hold the value of 'expression': a static can hold the value,
-     * and computing it once saves work. */
+    /** A reference to the static that replaces 'var', or null if no static replaces 'var' */
+    @Nullable
+    DBSPExpression getStatic(DBSPVariablePath var) {
+        IDBSPDeclaration declaration = this.resolver.reference.get(var);
+        return declaration == null ? null : this.variableStatics.get(declaration);
+    }
+
+    /** True if a static can compute 'expression': the expression is constant, a static can hold its value,
+     * and statics replace all the variables declared outside the expression. */
+    boolean canBeStatic(DBSPExpression expression) {
+        if (this.constants == null ||
+                !this.constants.isConstant(expression) ||
+                !isValidStaticType(expression.getType()))
+            return false;
+        ResolveReferences resolve = new ResolveReferences(this.compiler, true);
+        resolve.apply(expression);
+        return Linq.all(resolve.freeVariables, var -> this.getStatic(var) != null);
+    }
+
+    /** True if 'expression' only reads a variable or a field of a variable */
+    static boolean readsVariable(DBSPExpression expression) {
+        while (true) {
+            if (expression.is(DBSPCloneExpression.class))
+                expression = expression.to(DBSPCloneExpression.class).expression;
+            else if (expression.is(DBSPDerefExpression.class))
+                expression = expression.to(DBSPDerefExpression.class).expression;
+            else if (expression.is(DBSPFieldExpression.class))
+                expression = expression.to(DBSPFieldExpression.class).expression;
+            else
+                return expression.is(DBSPVariablePath.class);
+        }
+    }
+
+    /** True if a static should compute 'expression': a static can do it, and computing the value once saves work. */
     boolean shouldBeStatic(DBSPExpression expression) {
-        if (expression.is(DBSPClosureExpression.class) ||
-                expression.is(DBSPPathExpression.class) ||
-                expression.is(DBSPLiteral.class))
+        if (expression.is(DBSPPathExpression.class) ||
+                expression.is(DBSPLiteral.class) ||
+                readsVariable(expression))
             return false;
-        // A tuple with a closure field is the second argument of MAP_CONVERT
         DBSPBaseTupleExpression tuple = expression.as(DBSPBaseTupleExpression.class);
-        if (tuple != null &&
-                (tuple.fields == null || Linq.any(tuple.fields, f -> f.is(DBSPClosureExpression.class))))
+        if (tuple != null && tuple.fields == null)
             return false;
-        // A static cannot hold a reference to a temporary value
-        return this.constants != null && this.constants.isConstant(expression) &&
-                !hasReference(expression.getType());
+        return this.canBeStatic(expression);
     }
 
     /** Create a static that holds the value of 'expression'; return a reference to the static */
     DBSPExpression makeStatic(DBSPExpression expression) {
-        DBSPExpression renumbered = this.renumber.apply(expression).to(DBSPExpression.class);
-        String name = DBSPStaticExpression.generateName(renumbered, this.operatorContext, this.compiler);
-        DBSPStaticExpression stat = new DBSPStaticExpression(expression.getNode(), renumbered, name);
+        DBSPExpression initializer = this.makeInitializer.apply(expression).to(DBSPExpression.class);
+        String name = DBSPStaticExpression.generateName(initializer, this.operatorContext, this.compiler);
+        DBSPStaticExpression stat = new DBSPStaticExpression(expression.getNode(), initializer, name);
         if (!this.declare)
             return stat;
         DBSPStaticItem item = new DBSPStaticItem(stat);
@@ -190,28 +245,27 @@ public class ImplementStatics extends ExpressionTranslator {
         return VisitDecision.STOP;
     }
 
-    /** If 'initializer' is a lazy cell of the form {@code LazyCell::new(|| e)}, and a static
-     * should hold 'e', make a static for 'e'.  The static then replaces the cell as the value of
-     * the variable that 'declaration' declares.
-     * @param declaration A let statement or a let expression that binds 'initializer' to a variable.
-     * @return True if 'initializer' is such a cell. */
-    boolean makeCellStatic(IDBSPDeclaration declaration, @Nullable DBSPExpression initializer) {
+    /** Replace the variable that 'declaration' declares with a static, if a static can compute its value.
+     * @param declaration A let statement or a let expression that binds 'initializer' to an immutable variable.
+     * @return True if a static replaces the variable. */
+    boolean makeVariableStatic(IDBSPDeclaration declaration, DBSPExpression initializer) {
         // A node shared by two parents is visited twice
-        if (this.constantCells.containsKey(declaration))
+        if (this.variableStatics.containsKey(declaration))
             return true;
-        if (initializer == null || !initializer.is(DBSPLazyExpression.class))
+        // If the variable is a lazy cell, the static computes the value inside the cell
+        DBSPLazyExpression cell = initializer.as(DBSPLazyExpression.class);
+        DBSPExpression value = cell == null ? initializer : cell.expression;
+        if (!this.canBeStatic(value))
             return false;
-        DBSPExpression value = initializer.to(DBSPLazyExpression.class).expression;
-        if (!this.shouldBeStatic(value))
-            return false;
-        Utilities.putNew(this.constantCells, declaration, this.makeStatic(value));
+        Utilities.putNew(this.variableStatics, declaration, this.makeStatic(value));
         return true;
     }
 
     @Override
     public VisitDecision preorder(DBSPLetStatement statement) {
-        if (this.makeCellStatic(statement, statement.initializer)) {
-            // A static replaces the cell that 'statement' declares;
+        if (statement.initializer != null && !statement.mutable &&
+                this.makeVariableStatic(statement, statement.initializer)) {
+            // A static replaces the variable that 'statement' declares;
             // the translation of the enclosing block does not contain 'statement'
             return VisitDecision.STOP;
         }
@@ -220,7 +274,12 @@ public class ImplementStatics extends ExpressionTranslator {
 
     @Override
     public VisitDecision preorder(DBSPLetExpression expression) {
-        if (this.done(expression) || !this.makeCellStatic(expression, expression.initializer))
+        if (this.done(expression))
+            return VisitDecision.STOP;
+        if (this.shouldBeStatic(expression))
+            // One static holds the value of the entire expression
+            return this.preorder((DBSPExpression) expression);
+        if (!this.makeVariableStatic(expression, expression.initializer))
             return super.preorder(expression);
         expression.consumer.accept(this);
         this.map(expression, this.getE(expression.consumer));
@@ -234,7 +293,7 @@ public class ImplementStatics extends ExpressionTranslator {
         List<DBSPStatement> statements = new ArrayList<>();
         for (DBSPStatement statement : expression.contents) {
             DBSPLetStatement let = statement.as(DBSPLetStatement.class);
-            if (let != null && this.constantCells.containsKey(let))
+            if (let != null && this.variableStatics.containsKey(let))
                 continue;
             statements.add(this.get(statement).to(DBSPStatement.class));
         }
@@ -242,34 +301,41 @@ public class ImplementStatics extends ExpressionTranslator {
         this.map(expression, new DBSPBlockExpression(statements, last));
     }
 
-    /** If 'expression' is a variable bound to a lazy cell whose value became a static,
-     * return a reference to the static; otherwise return null. */
+    /** The translation of (*p) if a static replaces the lazy cell 'p', otherwise null */
     @Nullable
-    DBSPExpression staticOfCell(DBSPExpression expression) {
-        DBSPVariablePath var = expression.as(DBSPVariablePath.class);
-        if (var == null)
+    DBSPExpression staticValue(DBSPDerefExpression expression) {
+        DBSPVariablePath var = expression.expression.as(DBSPVariablePath.class);
+        DBSPExpression stat = var == null ? null : this.getStatic(var);
+        return stat == null ? null : this.useStatic(stat.deepCopy());
+    }
+
+    /** The translation of 'var' if a static replaces it, otherwise null */
+    @Nullable
+    DBSPExpression staticValue(DBSPVariablePath var) {
+        DBSPExpression stat = this.getStatic(var);
+        if (stat == null)
             return null;
-        IDBSPDeclaration declaration = this.resolver.reference.get(var);
-        if (declaration == null)
-            return null;
-        return this.constantCells.get(declaration);
+        Utilities.enforce(!var.getType().is(DBSPTypeLazy.class),
+                () -> "Lazy cell " + var + " is used without a dereference");
+        return this.useStatic(stat.deepCopy());
     }
 
     @Override
     public VisitDecision preorder(DBSPDerefExpression expression) {
-        // (*p) becomes a clone of the static, as any other constant
-        DBSPExpression stat = this.staticOfCell(expression.expression);
-        if (stat == null)
+        DBSPExpression value = this.staticValue(expression);
+        if (value == null)
             return super.preorder(expression);
-        this.map(expression, this.useStatic(stat.deepCopy()));
+        this.map(expression, value);
         return VisitDecision.STOP;
     }
 
     @Override
-    public void postorder(DBSPVariablePath var) {
-        Utilities.enforce(this.staticOfCell(var) == null,
-                () -> "Lazy cell " + var + " is used without a dereference");
-        super.postorder(var);
+    public VisitDecision preorder(DBSPVariablePath var) {
+        DBSPExpression value = this.staticValue(var);
+        if (value == null)
+            return super.preorder(var);
+        this.map(var, value);
+        return VisitDecision.STOP;
     }
 
     VisitDecision replaceLiteral(DBSPLiteral expression) {

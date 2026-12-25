@@ -23,7 +23,9 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
+import org.dbsp.sqlCompiler.ir.expression.DBSPPathExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPReturnExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPStaticExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTimeAddSub;
 import org.dbsp.sqlCompiler.ir.expression.DBSPTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
@@ -34,6 +36,7 @@ import org.dbsp.sqlCompiler.ir.path.DBSPPath;
 import org.dbsp.sqlCompiler.ir.path.DBSPSimplePathSegment;
 import org.dbsp.sqlCompiler.ir.statement.DBSPExpressionStatement;
 import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
+import org.dbsp.sqlCompiler.ir.statement.DBSPStaticItem;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
@@ -45,6 +48,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.math.BigDecimal;
+import java.util.List;
 
 /** Unit tests for expression equivalence.
  * The alpha-equivalence tests build variables by hand: they need specific
@@ -499,7 +503,9 @@ public class EquivalenceTests {
     @Test
     public void testConstantCellBecomesStatic() {
         // |t| Tup(f("x"), f("x"), t.0)
-        // CSE binds f("x") to a lazy cell; the static that holds f("x") replaces the cell.
+        // CSE binds f("x") to a lazy cell; the static that holds f("x") replaces the cell:
+        // static S0 = f("x");
+        // |t| Tup(S0.clone(), S0.clone(), t.0)
         DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
         DBSPVariablePath t = b.refVar(b.tup(b.i32()));
         DBSPClosureExpression closure = b.tuple(
@@ -512,7 +518,9 @@ public class EquivalenceTests {
     @Test
     public void testConstantCellInLetStatement() {
         // |t| { let p = LazyCell::new(|| f("x")); Tup(*p, *p, t.0) }
-        // The static that holds f("x") replaces the cell, and the block loses its let statement.
+        // The static that holds f("x") replaces the cell, and the block loses its let statement:
+        // static S0 = f("x");
+        // |t| { Tup(S0.clone(), S0.clone(), t.0) }
         DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
         DBSPVariablePath t = b.refVar(b.tup(b.i32()));
         DBSPVariablePath p = new DBSPTypeLazy(b.i32()).var();
@@ -528,7 +536,9 @@ public class EquivalenceTests {
     @Test
     public void testConstantCellInNestedClosure() {
         // |t| { let p = LazyCell::new(|| f("x")); Tup(*p, g(t.0, |u| u + *p)) }
-        // The inner closure reads the cell of the outer closure.
+        // The inner closure reads the cell of the outer closure:
+        // static S0 = f("x");
+        // |t| Tup(S0.clone(), g(t.0, |u| u + S0.clone()))
         DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
         DBSPVariablePath t = b.refVar(b.tup(b.i32()));
         DBSPVariablePath p = new DBSPTypeLazy(b.i32()).var();
@@ -546,7 +556,8 @@ public class EquivalenceTests {
     @Test
     public void testCellWithClosureStays() {
         // |t| { let p = LazyCell::new(|| |u| u); let q = LazyCell::new(|| Tup(1, |u| u)); Tup(t.0, *p, *q) }
-        // A static never holds a closure or a tuple with a closure field, so both cells stay.
+        // A static never holds a closure or a tuple with a closure field, so both cells stay,
+        // and there are no statics.
         DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
         DBSPVariablePath t = b.refVar(b.tup(b.i32()));
         DBSPExpression closureValue = b.lambda(b.i32(), u -> u);
@@ -561,6 +572,103 @@ public class EquivalenceTests {
             IDBSPInnerNode result = new ImplementStatics(compiler, declare).apply(closure);
             assertCseVariables(compiler, result, 2);
         }
+    }
+
+    /** Apply ImplementStatics to 'closure', which returns a tuple.
+     * The first field of the result only clones a static, and the result has no lazy cells.
+     * @return The declarations created. */
+    static List<DBSPStaticItem> assertFirstFieldIsStatic(DBSPCompiler compiler, IDBSPInnerNode closure) {
+        List<DBSPStaticItem> declarations = List.of();
+        for (boolean declare : new boolean[] { false, true }) {
+            ImplementStatics statics = new ImplementStatics(compiler, declare);
+            DBSPClosureExpression result = statics.apply(closure).to(DBSPClosureExpression.class);
+            assertCseVariables(compiler, result, 0);
+            assertResolves(compiler, result);
+            DBSPExpression body = result.body;
+            if (body.is(DBSPBlockExpression.class))
+                body = body.to(DBSPBlockExpression.class).lastExpression;
+            Assert.assertNotNull(body);
+            DBSPExpression field = body.to(DBSPTupleExpression.class).get(0)
+                    .to(DBSPCloneExpression.class).expression;
+            Assert.assertTrue(declare ? field.is(DBSPPathExpression.class) : field.is(DBSPStaticExpression.class));
+            declarations = statics.newDeclarations;
+        }
+        return declarations;
+    }
+
+    @Test
+    public void testExpressionOverConstantVariable() {
+        // The static for h(p, p) refers to the static that replaces p, declared before it:
+        // static S0 = f("x");
+        // static S1 = h(S0.clone(), S0.clone());
+        // |t| Tup(S1.clone(), t.0)
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPVariablePath t = b.refVar(b.tup(b.i32()));
+        // |t| { let p = LazyCell::new(|| f("x")) in Tup(h(*p, *p), t.0) }, made by CSE
+        IDBSPInnerNode cell = cse(compiler, b.tuple(
+                b.call("h", b.call("f", b.lit("x")), b.call("f", b.lit("x"))), b.field(t, 0)).closure(t));
+        assertCseVariables(compiler, cell, 1);
+        // |t| { let p = f("x") in Tup(h(p, p), t.0) }
+        DBSPExpression let = b.let(b.call("f", b.lit("x")),
+                p -> b.tuple(b.call("h", p, p.deepCopy()), b.field(t, 0))).closure(t);
+        // |t| { let p = f("x"); Tup(h(p, p), t.0) }
+        DBSPExpression block = b.block(b.call("f", b.lit("x")),
+                p -> b.tuple(b.call("h", p, p.deepCopy()), b.field(t, 0))).closure(t);
+        for (IDBSPInnerNode closure : Linq.list(cell, let, block)) {
+            List<DBSPStaticItem> declarations = assertFirstFieldIsStatic(compiler, closure);
+            Assert.assertEquals(2, declarations.size());
+            DBSPExpression first = declarations.get(0).getReference().applyClone();
+            Assert.assertTrue(EquivalenceContext.equiv(
+                    b.call("h", first, first.deepCopy()), declarations.get(1).expression.initializer));
+        }
+    }
+
+    @Test
+    public void testClosureOverConstantVariable() {
+        // |t| { let p = LazyCell::new(|| f("x")); Tup(g(1, |u| u + *p), t.0) }
+        // The inner closure captures only a constant, so the call of g is constant:
+        // static S0 = f("x");
+        // static S1 = g(1, |u| u + S0.clone());
+        // |t| Tup(S1.clone(), t.0)
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPVariablePath t = b.refVar(b.tup(b.i32()));
+        DBSPVariablePath p = new DBSPTypeLazy(b.i32()).var();
+        DBSPClosureExpression inner = b.lambda(b.i32(), u -> b.add(u, p.deref()));
+        DBSPClosureExpression closure = new DBSPLetExpression(p, new DBSPLazyExpression(b.call("f", b.lit("x"))),
+                b.tuple(b.call("g", b.lit(1), inner), b.field(t, 0))).closure(t);
+        Assert.assertEquals(2, assertFirstFieldIsStatic(compiler, closure).size());
+    }
+
+    @Test
+    public void testConstantLetExpression() {
+        // |t| Tup(h({ let p = f("x") in p + p }), t.0)
+        // One static holds the value of the call, and its initializer keeps the variable:
+        // static S0 = h({ let p = f("x") in p + p });
+        // |t| Tup(S0.clone(), t.0)
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPClosureExpression closure = b.closure(b.tup(b.i32()), t -> b.tuple(
+                b.call("h", b.let(b.call("f", b.lit("x")), p -> b.add(p, p.deepCopy()))), b.field(t, 0)));
+        List<DBSPStaticItem> declarations = assertFirstFieldIsStatic(compiler, closure);
+        Assert.assertEquals(1, declarations.size());
+        assertResolves(compiler, declarations.get(0).expression.initializer);
+    }
+
+    @Test
+    public void testVariablesThatStay() {
+        // |t| { let mut p = 1; let q = h(t.0); Tup(h(p), h(q)) }
+        // A mutable variable is not constant, and neither is a value that depends on the row,
+        // so there are no statics.
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPVariablePath t = b.refVar(b.tup(b.i32()));
+        DBSPVariablePath p = b.i32().var();
+        DBSPVariablePath q = b.i32().var();
+        DBSPClosureExpression closure = new DBSPBlockExpression(Linq.list(
+                new DBSPLetStatement(p.variable, b.lit(1), true),
+                new DBSPLetStatement(q.variable, b.call("h", b.field(t, 0)))),
+                b.tuple(b.call("h", p), b.call("h", q))).closure(t);
+        ImplementStatics statics = new ImplementStatics(compiler, true);
+        Assert.assertTrue(EquivalenceContext.equiv(closure, statics.apply(closure).to(DBSPExpression.class)));
+        Assert.assertTrue(statics.newDeclarations.isEmpty());
     }
 
     @Test

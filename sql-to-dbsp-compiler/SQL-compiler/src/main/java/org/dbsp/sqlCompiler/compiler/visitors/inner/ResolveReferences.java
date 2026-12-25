@@ -14,6 +14,9 @@ import org.dbsp.sqlCompiler.ir.statement.DBSPLetStatement;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.util.Utilities;
 
+import java.util.ArrayList;
+import java.util.List;
+
 /** Resolves the variable references by pointing each variable reference
  * to a declaration that introduced the variable. */
 public class ResolveReferences extends InnerVisitor {
@@ -21,11 +24,12 @@ public class ResolveReferences extends InnerVisitor {
     public final ReferenceMap reference;
     /** If true allow "free variables" that have no declarations */
     public final boolean allowFreeVariables;
-    boolean freeVariablesFound;
+    /** The variables declared nowhere in the visited node */
+    final List<DBSPVariablePath> freeVariables;
 
     /** True after a visit that met a variable declared nowhere in the visited node */
     public boolean hasFreeVariables() {
-        return this.freeVariablesFound;
+        return !this.freeVariables.isEmpty();
     }
 
     public ResolveReferences(DBSPCompiler compiler, boolean allowFreeVariables) {
@@ -33,7 +37,7 @@ public class ResolveReferences extends InnerVisitor {
         this.substitutionContext = new Scopes<>();
         this.reference = new ReferenceMap();
         this.allowFreeVariables = allowFreeVariables;
-        this.freeVariablesFound = false;
+        this.freeVariables = new ArrayList<>();
     }
 
     @Override
@@ -43,7 +47,7 @@ public class ResolveReferences extends InnerVisitor {
             if (!this.allowFreeVariables) {
                 throw new InternalCompilerError("Could not resolve " + variable);
             } else {
-                this.freeVariablesFound = true;
+                this.freeVariables.add(variable);
                 return VisitDecision.STOP;
             }
         }
@@ -109,7 +113,7 @@ public class ResolveReferences extends InnerVisitor {
         this.substitutionContext.clear();
         this.substitutionContext.newContext();
         this.reference.clear();
-        this.freeVariablesFound = false;
+        this.freeVariables.clear();
         super.startVisit(node);
     }
 
