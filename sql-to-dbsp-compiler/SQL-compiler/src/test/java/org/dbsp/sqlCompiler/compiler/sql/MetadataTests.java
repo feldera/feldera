@@ -22,7 +22,9 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateTableStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.DeclareViewStatement;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
+import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuit;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.TestSerialize;
+import org.dbsp.sqlCompiler.compiler.visitors.outer.WindowInputStats;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
@@ -775,6 +777,24 @@ public class MetadataTests extends BaseSQLTests {
                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^""");
         // The second list does not name RemoveUselessLeftJoins, so the pass runs
         TestUtil.assertMessagesContain(compiler, "LEFT JOIN has no effect");
+    }
+
+    /** A negative FELDERA_WINDOW_SHARING_THRESHOLD produces a warning, and the default applies. */
+    @Test
+    public void negativeWindowSharingThreshold() {
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation("""
+                SET FELDERA_WINDOW_SHARING_THRESHOLD = -1;
+                CREATE TABLE t(a INT, ts TIMESTAMP);
+                CREATE VIEW v1 AS SELECT a FROM t WHERE a > 1 AND ts >= NOW() - INTERVAL 1 HOURS;
+                CREATE VIEW v2 AS SELECT a FROM t WHERE a > 2 AND ts >= NOW() - INTERVAL 2 HOURS;""");
+        CompilerCircuit cc = new CompilerCircuit(compiler);
+        TestUtil.assertMessagesContain(compiler, """
+                warning: Invalid setting: Variable 'feldera_window_sharing_threshold' must be a positive integer; -1 is ignored
+                    1|SET FELDERA_WINDOW_SHARING_THRESHOLD = -1;
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^""");
+        // Two windows are fewer than the default threshold
+        Assert.assertEquals(2, WindowInputStats.windows(cc).distinctInputCount());
     }
 
     static final String DUPLICATE_COLUMNS_TABLES = """

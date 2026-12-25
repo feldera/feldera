@@ -199,13 +199,14 @@ public class ProgramMetadata implements IJson {
      * input, unless {@link #WINDOW_SHARING_THRESHOLD} says otherwise. */
     public static final int DEFAULT_WINDOW_SHARING_THRESHOLD = 10;
 
+    /** The number of temporal filters that must share an input before their windows share it;
+     * {@link Integer#MAX_VALUE} if no windows should share an input. */
     public int windowSharingThreshold() {
-        return this.intValue(WINDOW_SHARING_THRESHOLD, DEFAULT_WINDOW_SHARING_THRESHOLD);
-    }
-
-    /** True when no windows should share an input. */
-    public boolean windowSharingDisabled() {
-        return this.windowSharingThreshold() == 0;
+        int value = this.intValue(WINDOW_SHARING_THRESHOLD, DEFAULT_WINDOW_SHARING_THRESHOLD);
+        if (value < 0)
+            // The SET statement has reported a warning
+            return DEFAULT_WINDOW_SHARING_THRESHOLD;
+        return value == 0 ? Integer.MAX_VALUE : value;
     }
 
     public boolean noStarJoins() {
