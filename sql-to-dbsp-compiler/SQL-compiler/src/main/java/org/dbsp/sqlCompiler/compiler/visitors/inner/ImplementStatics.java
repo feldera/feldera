@@ -176,11 +176,17 @@ public class ImplementStatics extends ExpressionTranslator {
         return item.getReference();
     }
 
+    /** The expression that uses the value of a static: Rust clones the value, and the Gen-2 circuit
+     * has no {@code clone()}. */
+    DBSPExpression useStatic(DBSPExpression stat) {
+        return this.compiler.options.ioOptions.gen2 ? stat : stat.applyClone();
+    }
+
     @Override
     public VisitDecision preorder(DBSPExpression expression) {
         if (!this.shouldBeStatic(expression))
             return VisitDecision.CONTINUE;
-        this.map(expression, this.makeStatic(expression).applyClone());
+        this.map(expression, this.useStatic(this.makeStatic(expression)));
         return VisitDecision.STOP;
     }
 
@@ -255,7 +261,7 @@ public class ImplementStatics extends ExpressionTranslator {
         DBSPExpression stat = this.staticOfCell(expression.expression);
         if (stat == null)
             return super.preorder(expression);
-        this.map(expression, stat.deepCopy().applyClone());
+        this.map(expression, this.useStatic(stat.deepCopy()));
         return VisitDecision.STOP;
     }
 
@@ -289,7 +295,7 @@ public class ImplementStatics extends ExpressionTranslator {
                 canonical = stat;
             }
         }
-        this.map(expression, canonical.applyClone());
+        this.map(expression, this.useStatic(canonical));
         return VisitDecision.STOP;
     }
 

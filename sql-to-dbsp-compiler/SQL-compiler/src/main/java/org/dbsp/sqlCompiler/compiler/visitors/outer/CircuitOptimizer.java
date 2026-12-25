@@ -254,20 +254,18 @@ public class CircuitOptimizer extends Passes {
         // The canonical form is needed if we want the Merkle hashes to be "stable".
         this.add(new CanonicalForm(compiler).getCircuitRewriter(false));
         this.add(new ConstantViews(compiler));
-        // A static spares the Rust code from rebuilding a constant on every call; the Gen-2 engine
-        // evaluates a closure over a whole batch, and a constant kept inline leaves the closure
-        // self-contained.
-        this.add(new Conditional(compiler,
-                new StaticDeclarations(compiler, new ImplementStatics(compiler, !options.ioOptions.multiCrates())),
-                () -> !options.ioOptions.gen2));
+        // Before the Merkle hashes, so that they hash the circuit the Gen-2 engine reads.  Before the
+        // statics, because no pass can change a static: its name is the hash of its value.
+        this.add(new Conditional(compiler, new Gen2Passes(compiler), () -> options.ioOptions.gen2));
+        // The Gen-2 circuit is one document, whatever the number of crates for the Rust code
+        boolean declareStatics = options.ioOptions.gen2 || !options.ioOptions.multiCrates();
+        this.add(new StaticDeclarations(compiler, new ImplementStatics(compiler, declareStatics)));
         // From now on we cannot really change the graph anymore.
 
         // this.add(new TestSerialize(compiler));
         this.add(new CheckHints(compiler));
         this.add(new ComparatorDeclarations(compiler, new DeclareComparators(compiler)));
         this.add(new RemoveUnusedFunctions(compiler));
-        // Before the Merkle hashes, so that they hash the circuit the Gen-2 engine reads
-        this.add(new Conditional(compiler, new Gen2Passes(compiler), () -> options.ioOptions.gen2));
         this.add(new CompactNames(compiler));
         this.add(new MerkleHashes(compiler));
         this.add(new TagRegions(compiler));
