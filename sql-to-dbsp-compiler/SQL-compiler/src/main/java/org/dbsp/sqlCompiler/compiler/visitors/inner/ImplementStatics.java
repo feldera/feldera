@@ -211,10 +211,8 @@ public class ImplementStatics extends ExpressionTranslator {
     boolean shouldBeStatic(DBSPExpression expression) {
         if (expression.is(DBSPPathExpression.class) ||
                 expression.is(DBSPLiteral.class) ||
+                expression.isNone() ||
                 readsVariable(expression))
-            return false;
-        DBSPBaseTupleExpression tuple = expression.as(DBSPBaseTupleExpression.class);
-        if (tuple != null && tuple.fields == null)
             return false;
         return this.canBeStatic(expression);
     }
