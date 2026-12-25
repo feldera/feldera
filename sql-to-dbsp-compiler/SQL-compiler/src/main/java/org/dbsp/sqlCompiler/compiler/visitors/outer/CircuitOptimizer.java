@@ -285,6 +285,9 @@ public class CircuitOptimizer extends Passes {
      * no other reference, so the input circuit can be freed while the passes run. */
     public DBSPCircuit optimize(AtomicReference<DBSPCircuit> input) {
         DBSPCircuit result = this.apply(Objects.requireNonNull(input.getAndSet(null)));
+        if (this.compiler.hasErrors())
+            // The first error stops the passes, so 'result' may not be incremental yet
+            return result;
         boolean requested = this.compiler.options.languageOptions.incrementalize;
         Utilities.enforce(result.incremental == requested, () -> "The circuit is " +
                 (result.incremental ? "" : "not ") + "incremental, but the compilation " +
