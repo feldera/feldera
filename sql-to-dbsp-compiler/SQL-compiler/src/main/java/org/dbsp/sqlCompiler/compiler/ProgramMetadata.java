@@ -56,6 +56,7 @@ public class ProgramMetadata implements IJson {
             DBSPCompiler.WARNINGS_ARE_ERRORS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.AVOID_STAR_JOINS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.DISABLE_OPTIMIZATIONS.toLowerCase(Locale.ENGLISH),
+            ProgramMetadata.ALLOW_DUPLICATE_COLUMNS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.ENFORCE_POSITIVE_INPUTS.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.LAZY_UPSERT.toLowerCase(Locale.ENGLISH),
             ProgramMetadata.WINDOW_SHARING_THRESHOLD.toLowerCase(Locale.ENGLISH)
@@ -180,6 +181,10 @@ public class ProgramMetadata implements IJson {
     public static final String AVOID_STAR_JOINS = "FELDERA_AVOID_STAR_JOINS";
     /** A comma-separated list of the optimization passes that the compiler skips. */
     public static final String DISABLE_OPTIMIZATIONS = "FELDERA_DISABLE_OPTIMIZATIONS";
+    /** Allows a query to produce two columns with the same name; the compiler renames the second.
+     * On by default.  When set to {@code false}, the compiler does not rename columns, and a view
+     * or a common table expression with two such columns is an error. */
+    public static final String ALLOW_DUPLICATE_COLUMNS = "FELDERA_ALLOW_DUPLICATE_COLUMNS";
     /** When set to {@code true}, inserts a weight-validation check after every
      * input table that has no primary key. */
     public static final String ENFORCE_POSITIVE_INPUTS = "ENFORCE_POSITIVE_INPUTS";
@@ -220,6 +225,11 @@ public class ProgramMetadata implements IJson {
             return List.of();
         List<String> names = Linq.map(Arrays.asList(value.toJavaString().split(",")), String::trim);
         return Linq.where(names, name -> !name.isEmpty());
+    }
+
+    /** True unless the program sets {@link #ALLOW_DUPLICATE_COLUMNS} to a false value. */
+    public boolean allowDuplicateColumns() {
+        return !this.isExplicitlyOff(ALLOW_DUPLICATE_COLUMNS);
     }
 
     /** Returns {@code true} if weight validation should be inserted after

@@ -706,6 +706,7 @@ public class DBSPCompiler implements IWritesLogs, ICompilerComponent, IErrorRepo
             // so they are compiled before the other statements are even validated:
             // validation emits warnings which the settings may silence or turn into errors.
             this.compileSqlSettings(parsed);
+            this.sqlToRelCompiler.setAllowDuplicateColumns(this.metadata.allowDuplicateColumns());
             parsed = Linq.map(parsed, this.sqlToRelCompiler::postParsingProcess);
             if (this.hasErrors())
                 return null;

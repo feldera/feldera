@@ -47,6 +47,7 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -776,6 +777,111 @@ public class MetadataTests extends BaseSQLTests {
                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^""");
         // The second list does not name RemoveUselessLeftJoins, so the pass runs
         TestUtil.assertMessagesContain(compiler, "LEFT JOIN has no effect");
+    }
+
+    static final String DUPLICATE_COLUMNS_TABLES = """
+            CREATE TABLE t1(x1 INT, x2 INT);
+            CREATE TABLE t2(x1 INT, x2 INT);
+            CREATE TABLE t3(x1 INT, x10 INT);
+            CREATE TABLE t4(x1 BIGINT, y INT);
+            """;
+
+    /** Issue 3363: a view can have two columns with the same name, unless the program
+     * sets FELDERA_ALLOW_DUPLICATE_COLUMNS to OFF. */
+    @Test
+    public void duplicateColumns() {
+        String view = "CREATE VIEW v AS SELECT * FROM t1 JOIN t2 ON t1.x1 = t2.x1;";
+        for (String setting : List.of("", "SET FELDERA_ALLOW_DUPLICATE_COLUMNS = ON;")) {
+            DBSPCompiler compiler = this.testCompiler();
+            compiler.submitStatementsForCompilation(setting + DUPLICATE_COLUMNS_TABLES + view);
+            getCircuit(compiler);
+            for (var message : compiler.messages.messages)
+                Assert.assertNotEquals("Unknown setting", message.errorType);
+        }
+
+        // The setting applies wherever it appears, here after the view
+        this.statementsFailingInCompilation(
+                DUPLICATE_COLUMNS_TABLES + view + "\nSET FELDERA_ALLOW_DUPLICATE_COLUMNS = OFF;", """
+                error: Duplicate column: View 'v' has several columns with the same name: 'x1', 'x2'.
+                Use AS to give each column a different name; the program does not allow duplicate names, because it sets FELDERA_ALLOW_DUPLICATE_COLUMNS to OFF
+                    5|CREATE VIEW v AS SELECT * FROM t1 JOIN t2 ON t1.x1 = t2.x1;
+                                  ^""");
+    }
+
+    /** The duplicate names that FELDERA_ALLOW_DUPLICATE_COLUMNS = OFF reports in each view. */
+    @Test
+    public void rejectDuplicateColumns() {
+        String[][] queries = {
+                { "SELECT t1.x1, t2.x1 FROM t1, t2", "'x1'" },
+                { "SELECT t1.x1 AS a, t2.x2 AS a FROM t1, t2", "'a'" },
+                { "SELECT *, x2 + 1 AS x1 FROM t1", "'x1'" },
+                // The columns are x1, x2, x1, x10
+                { "SELECT * FROM t1, t3", "'x1'" },
+                // USING merges the columns x1 of t3 and t4
+                { "SELECT * FROM t1 JOIN t2 USING (x1)", "'x2'" },
+                { "SELECT * FROM t1 CROSS JOIN (t3 JOIN t4 USING (x1))", "'x1'" },
+                { "SELECT x1 AS b, b FROM t1 FULL JOIN t4 USING (x1)", "'b'" },
+                // The first query names the columns of a UNION
+                { "SELECT * FROM t1, t3 UNION ALL SELECT x1, x2, x1 AS a, x2 AS b FROM t1", "'x1'" },
+                // The UNION casts the columns x1 to BIGINT
+                { "SELECT * FROM t1, t3 UNION ALL SELECT x1, y, x1 AS a, y AS b FROM t4", "'x1'" },
+        };
+        StringBuilder program = new StringBuilder("SET FELDERA_ALLOW_DUPLICATE_COLUMNS = OFF;\n" + DUPLICATE_COLUMNS_TABLES);
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < queries.length; i++) {
+            program.append("CREATE VIEW v").append(i).append(" AS ").append(queries[i][0]).append(";\n");
+            expected.add("View 'v" + i + "' has several columns with the same name: " + queries[i][1] + ".");
+        }
+        DBSPCompiler compiler = this.chattyCompiler();
+        compiler.submitStatementsForCompilation(program.toString());
+        compiler.getFinalCircuit(true);
+
+        List<String> reported = compiler.messages.messages.stream()
+                .filter(message -> message.errorType.equals("Duplicate column"))
+                .map(message -> message.message.lines().findFirst().orElseThrow())
+                .toList();
+        Assert.assertEquals(expected, reported);
+    }
+
+    /** With FELDERA_ALLOW_DUPLICATE_COLUMNS = OFF, the columns of a common table expression
+     * or of a sub-query have the names that they have in the tables. */
+    @Test
+    public void rejectDuplicateColumnsInSubquery() {
+        String[][] queries = {
+                { "WITH s AS (SELECT * FROM t3, t4) SELECT y FROM s",
+                  "Column has duplicate column name 'x1' and no column list specified" },
+                { "SELECT * FROM (SELECT * FROM t1, t2) s", "Column 'x1' is ambiguous" },
+                { "SELECT x1 FROM (SELECT * FROM t1, t2) s", "Column 'x1' is ambiguous" },
+                { "SELECT x10 FROM (SELECT * FROM t1, t2) s", "Column 'x10' not found in any table" },
+        };
+        for (String[] query : queries)
+            this.statementsFailingInCompilation("SET FELDERA_ALLOW_DUPLICATE_COLUMNS = OFF;\n" +
+                    DUPLICATE_COLUMNS_TABLES + "CREATE VIEW v AS " + query[0] + ";", query[1]);
+    }
+
+    /** FELDERA_ALLOW_DUPLICATE_COLUMNS = OFF accepts these views. */
+    @Test
+    public void acceptDistinctColumns() {
+        this.getCC("SET FELDERA_ALLOW_DUPLICATE_COLUMNS = OFF;\n" + DUPLICATE_COLUMNS_TABLES + """
+                CREATE VIEW v0 AS SELECT * FROM t1 NATURAL JOIN t2;
+                -- With ON, x10 is also the name of t4.x1 before USING removes it
+                CREATE VIEW v1 AS SELECT *, 5 AS x10 FROM t1 JOIN t4 USING (x1);
+                CREATE VIEW v2 AS SELECT x1, x2 AS "X1" FROM t1;
+                CREATE VIEW v3 AS SELECT * EXCLUDE (t2.x1, t2.x2) FROM t1, t2;
+                -- The program names the columns
+                CREATE VIEW v4(a, b, c, d) AS SELECT * FROM t1, t2;
+                CREATE VIEW v5 AS SELECT a FROM (SELECT * FROM t1, t2) AS s(a, b, c, d);
+                CREATE VIEW v6 AS WITH s(a, b, c, d) AS (SELECT * FROM t1, t2) SELECT a FROM s;
+                -- The names of these columns have no effect
+                CREATE VIEW v7 AS SELECT x1 FROM t1 WHERE EXISTS (SELECT * FROM t2, t3 WHERE t2.x1 = t1.x1);
+                CREATE VIEW v8 AS SELECT x1, x2 FROM t1 UNION ALL SELECT x1, x1 FROM t2;
+                CREATE VIEW v9 AS SELECT x1 AS b, x1 FROM t1 UNION ALL SELECT x1, y FROM t4;
+                CREATE VIEW v10 AS SELECT x1::BIGINT, x1 FROM t1;
+                -- No query refers to a repeated name
+                CREATE VIEW v11 AS SELECT COUNT(*) FROM (SELECT * FROM t1, t2) s;
+                -- The columns of the sub-query are x1, x2, x10
+                CREATE VIEW v12 AS SELECT x10 FROM (
+                    SELECT * FROM t1 JOIN t2 USING (x1, x2) JOIN t3 USING (x1)) s;""");
     }
 
     /** A name that is not a pass, or a pass name with the wrong case, produces a warning. */

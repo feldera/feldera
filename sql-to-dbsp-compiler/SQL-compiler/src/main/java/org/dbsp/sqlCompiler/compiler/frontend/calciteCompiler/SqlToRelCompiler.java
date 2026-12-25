@@ -137,6 +137,7 @@ import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.Documentation;
 import org.dbsp.sqlCompiler.compiler.IErrorReporter;
+import org.dbsp.sqlCompiler.compiler.ProgramMetadata;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.errors.SourceFileContents;
@@ -191,7 +192,6 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDecimal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTime;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestampTz;
-import org.dbsp.util.FreshName;
 import org.dbsp.util.ICastable;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.Linq;
@@ -210,6 +210,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -278,6 +279,8 @@ public class SqlToRelCompiler implements IWritesLogs {
      * Shared among sub-compilers that are used to compile generated SQL.
      * Unused declarations are reported at the end of compilation. */
     private final UsedDeclarations usedDeclarations;
+    /** True if a view can have two columns with the same name */
+    private boolean allowDuplicateColumns = true;
     // Changing this may break all sorts of things.  Calcite is very brittle to this kind of stuff.
     public static final Casing UNQUOTED_CASING = Casing.TO_LOWER;
     // Other databases that have this null collation:
@@ -437,6 +440,7 @@ public class SqlToRelCompiler implements IWritesLogs {
         this.rootSchema.add(this.calciteCatalog.schemaName, this.calciteCatalog);
         this.usedViewDeclarations = new HashSet<>(source.usedViewDeclarations);
         this.usedDeclarations = source.usedDeclarations;
+        this.allowDuplicateColumns = source.allowDuplicateColumns;
         this.definedViews = new HashSet<>(source.definedViews);
         this.extraValidator = source.extraValidator;
         this.relBuilder = source.relBuilder;
@@ -455,6 +459,10 @@ public class SqlToRelCompiler implements IWritesLogs {
         Lookup<? extends SchemaPlus> subSchemas = source.subSchemas();
         for (String name: source.subSchemas().getNames(LikePattern.any()))
             this.rootSchema.add(name, Objects.requireNonNull(subSchemas.get(name)));
+    }
+
+    public void setAllowDuplicateColumns(boolean allow) {
+        this.allowDuplicateColumns = allow;
     }
 
     public CustomFunctions getCustomFunctions() {
@@ -795,7 +803,8 @@ public class SqlToRelCompiler implements IWritesLogs {
                 validatorConfig,
                 // The lambda reads the remap when the validator reports an error:
                 // a clone of this compiler replaces the remap after it creates its validator
-                position -> this.sourcePositionRemap.apply(position)
+                position -> this.sourcePositionRemap.apply(position),
+                () -> this.allowDuplicateColumns
         );
         this.converter = new FelderaSqlToRelConverter(
                 (type, query, schema, path) -> null,
@@ -1643,6 +1652,24 @@ public class SqlToRelCompiler implements IWritesLogs {
         }
     }
 
+    /** Report an error if the query of a view produces two columns with the same name */
+    private void checkDuplicateColumns(SqlIdentifier viewName, RelRoot query) {
+        Set<String> names = new HashSet<>();
+        Set<String> duplicates = new LinkedHashSet<>();
+        for (String name : query.fields.rightList()) {
+            if (!names.add(name))
+                duplicates.add(name);
+        }
+        if (duplicates.isEmpty())
+            return;
+        this.errorReporter.reportError(new SourcePositionRange(viewName.getParserPosition()),
+                "Duplicate column",
+                "View " + Utilities.singleQuote(viewName.getSimple()) + " has several columns with the same name: " +
+                        duplicates.stream().map(Utilities::singleQuote).collect(Collectors.joining(", ")) +
+                        ".\nUse AS to give each column a different name; the program does not allow duplicate names," +
+                        " because it sets " + ProgramMetadata.ALLOW_DUPLICATE_COLUMNS + " to OFF");
+    }
+
     @Nullable
     public List<RelColumnMetadata> createViewColumnsMetadata(
             CalciteObject node, SqlIdentifier viewName, RelRoot relRoot, @Nullable SqlNodeList columnNames,
@@ -1660,15 +1687,13 @@ public class SqlToRelCompiler implements IWritesLogs {
                             " but query computes " + relRoot.fields.size() + " columns");
             return null;
         }
-        int index = 0;
+        if (columnNames == null && !this.allowDuplicateColumns)
+            this.checkDuplicateColumns(viewName, relRoot);
         boolean error = false;
-        Map<String, RelDataTypeField> colByName = new HashMap<>();
+        Set<String> names = new HashSet<>();
         List<RelDataTypeField> fieldList = rowType.getFieldList();
-        FreshName generator = new FreshName(colByName.keySet());
-        for (Map.Entry<Integer, String> fieldPairs : relRoot.fields) {
-            String queryFieldName = fieldPairs.getValue();
+        for (int index = 0; index < relRoot.fields.size(); index++) {
             RelDataTypeField field = fieldList.get(index);
-            Objects.requireNonNull(field);
             boolean nameIsQuoted;
             SqlIdentifier id = null;
             if (columnNames != null) {
@@ -1691,13 +1716,13 @@ public class SqlToRelCompiler implements IWritesLogs {
                 }
             } else {
                 String name = field.getName();
+                Utilities.enforce(names.add(name), () -> "SqlToRelConverter must give distinct names to columns");
                 // This is a heuristic
                 nameIsQuoted = ProgramIdentifier.needsQuotes(name);
             }
 
-            String actualColumnName = field.getName();
             if (id == null)
-                id = new SqlIdentifier(actualColumnName, SqlParserPos.ZERO);
+                id = new SqlIdentifier(field.getName(), SqlParserPos.ZERO);
             ProgramIdentifier colIdentifier = ProgramIdentifier.fromSqlId(id);
             RexNode lateness = null;
             if (perColumnLateness.containsKey(colIdentifier)) {
@@ -1706,32 +1731,11 @@ public class SqlToRelCompiler implements IWritesLogs {
                 lateness = this.validateLateness(id, typeSpec, sqlLateness.getLateness(), sources);
             }
 
-            if (colByName.containsKey(actualColumnName)) {
-                if (!this.options.languageOptions.lenient) {
-                    this.errorReporter.reportError(position,
-                            "Duplicate column",
-                            "View " + Utilities.singleQuote(viewName.getSimple()) +
-                                    " contains two columns with the same name " + Utilities.singleQuote(queryFieldName) + "\n" +
-                                    "You can allow this behavior using the --lenient compiler flag");
-                    error = true;
-                } else {
-                    this.errorReporter.reportWarning(position,
-                            "Duplicate column",
-                            "View " + Utilities.singleQuote(viewName.getSimple()) +
-                                    " contains two columns with the same name " + Utilities.singleQuote(queryFieldName) + "\n" +
-                                    "Some columns will be renamed in the produced output.");
-                }
-                // Rename field to avoid duplicates
-                actualColumnName = generator.freshName(actualColumnName, false);
-                field = new RelDataTypeFieldImpl(actualColumnName, field.getIndex(), field.getType());
-            }
-            colByName.put(actualColumnName, field);
             RelColumnMetadata meta = new RelColumnMetadata(node,
                     field, false, nameIsQuoted, lateness, null, null);
             if (kind != SqlCreateView.ViewKind.LOCAL && !this.options.languageOptions.unrestrictedIOTypes)
                 this.validateColumnType(true, position, field.getType(), field.getName(), viewName);
             columns.add(meta);
-            index++;
         }
         if (error)
             return null;
