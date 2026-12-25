@@ -16,6 +16,7 @@ from .helper import (
     post_json,
     put_json,
     http_request,
+    compilation_refreshes,
     wait_for_program_success,
     gen_pipeline_name,
     get_pipeline,
@@ -705,7 +706,7 @@ def test_refresh_version_due_to_status_changes(pipeline_name):
         TEST_CLIENT.http.get(f"/pipelines/{pipeline_name}?selector=status")[
             "refresh_version"
         ]
-        == 3
+        == 1 + compilation_refreshes()
     )
     pipeline.start()
     time.sleep(30.0)

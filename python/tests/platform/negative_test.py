@@ -4,7 +4,7 @@ from feldera.testutils import (
     FELDERA_TEST_NUM_WORKERS,
     FELDERA_TEST_NUM_HOSTS,
 )
-from tests import TEST_CLIENT
+from tests import TEST_CLIENT, runs_on_gen2
 from tests.platform.helper import PipelineTestCase
 from feldera.runtime_config import RuntimeConfig
 
@@ -96,7 +96,11 @@ Code snippet:
         pipeline = Pipeline.get(name, TEST_CLIENT)
         err = pipeline.program_error()
         assert err["sql_compilation"]["exit_code"] == 0
-        assert err["rust_compilation"]["exit_code"] == 0
+        if runs_on_gen2():
+            # Gen-2 compiles Rust only for a program with UDFs.
+            assert err["rust_compilation"] is None
+        else:
+            assert err["rust_compilation"]["exit_code"] == 0
         pipeline.stop(force=True)
         pipeline.clear_storage()
 

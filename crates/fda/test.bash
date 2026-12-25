@@ -72,7 +72,11 @@ fda apikey list
 fda apikey delete a
 
 echo "base64 = '0.22.1'" > udf.toml
-echo "use feldera_sqllib::F32;" > udf.rs
+if [ "${FELDERA_RUNTIME_VERSION:-}" = gen2 ]; then
+  echo "use feldera_udf::prelude::*;" > udf.rs
+else
+  echo "use feldera_sqllib::F32;" > udf.rs
+fi
 cat > program.sql <<EOF
 CREATE TABLE example ( id INT NOT NULL PRIMARY KEY ) WITH ('materialized' = 'true', 'connectors' = '[{ "name": "c", "transport": { "name": "datagen", "config": { "plan": [{ "limit": 1 }] } } }]');
 CREATE VIEW example_count WITH ('connectors' = '[{ "name": "c", "transport": { "name": "file_output", "config": { "path": "bla" } }, "format": { "name": "csv" } }]') AS ( SELECT COUNT(*) AS num_rows FROM example );
@@ -81,8 +85,10 @@ EOF
 fda create p1 program.sql
 fda copy p1 p2
 compare_output "fda program get p1" "fda program get p2"
-fda program set-config p1 --profile dev
-fda program set-config p1 --profile optimized
+# `set-config` replaces the whole program config, so it needs the runtime version again.
+runtime_version=(${FELDERA_RUNTIME_VERSION:+--runtime-version "$FELDERA_RUNTIME_VERSION"})
+fda program set-config p1 --profile dev "${runtime_version[@]}"
+fda program set-config p1 --profile optimized "${runtime_version[@]}"
 fda program config p1
 fda program status p1
 fda events p1
