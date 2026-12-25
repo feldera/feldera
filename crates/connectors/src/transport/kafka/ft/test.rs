@@ -1738,7 +1738,13 @@ fn misconfigured_tls_error() {
             json!({"security.protocol": "SSL", "initialization_timeout": "3s"}),
         );
         let error = format!("{error:#}");
-        assert!(error.contains("SSL handshake failed"), "{kind:?}: {error}");
+        // Depending on timing, librdkafka omits "SSL handshake failed" from the
+        // error, but the error always ends with the connection state, for
+        // example "(after 0ms in state SSL_HANDSHAKE)".
+        assert!(
+            error.contains("in state SSL_HANDSHAKE"),
+            "{kind:?}: {error}"
+        );
         assert!(
             error.contains("when the connector's `initialization_timeout` of 3s passed"),
             "{kind:?}: {error}"
