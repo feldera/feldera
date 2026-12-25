@@ -8,6 +8,7 @@ mod engine;
 mod mock_input_consumer;
 mod mock_output_callbacks;
 mod mock_output_consumer;
+mod panic;
 mod updates;
 mod wait;
 mod zset;
@@ -21,6 +22,7 @@ pub use mock_input_consumer::{
 };
 pub use mock_output_callbacks::MockOutputCallbacks;
 pub use mock_output_consumer::MockOutputConsumer;
+pub use panic::{PanicSite, clear_panic, maybe_panic, panic_after};
 pub use updates::{Updates, WEIGHT_COLUMN};
 pub use wait::{async_wait, default_timeout_ms, wait};
 pub use zset::ZSet;

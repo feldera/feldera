@@ -69,7 +69,8 @@ use log::{debug, info, trace, warn};
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
@@ -600,6 +601,9 @@ enum QueueEntry {
     /// restart from this point, may re-emit rows (at-least-once).  A
     /// distributed snapshot's transaction stays open instead.
     Rollback,
+
+    /// Keeps the resume info of the entry before it.
+    Keep,
 }
 
 /// How often follow mode polls the catalog for new snapshots.
@@ -1340,11 +1344,15 @@ impl IcebergInputReader {
         thread::Builder::new()
             .name("iceberg-input-tokio-wrapper".to_string())
             .spawn(move || {
-                TOKIO.block_on(async {
-                    let _ = endpoint_clone
-                        .worker_task(input_stream, schema, receiver, init_status_sender)
-                        .await;
-                })
+                let worker = endpoint_clone.clone().worker_task(
+                    input_stream,
+                    schema,
+                    receiver,
+                    init_status_sender,
+                );
+                if catch_unwind(AssertUnwindSafe(|| TOKIO.block_on(worker))).is_err() {
+                    endpoint_clone.report_panic();
+                }
             })
             .expect("failed to spawn iceberg-input tokio wrapper thread");
 
@@ -1459,6 +1467,9 @@ struct IcebergInputEndpointInner {
 
     /// Transaction label that `snapshot_transaction_starts` already counts. Groups count a label once.
     counted_snapshot_transaction: Mutex<Option<String>>,
+
+    /// Set after `open` succeeds. A panic before that makes `open` fail.
+    opened: AtomicBool,
 }
 
 #[derive(Default)]
@@ -1532,7 +1543,28 @@ impl IcebergInputEndpointInner {
             startup_choice: Mutex::new(None),
             started_snapshot_transaction: Mutex::new(None),
             counted_snapshot_transaction: Mutex::new(None),
+            opened: AtomicBool::new(false),
         }
+    }
+
+    /// Fails the connector after the worker panics.
+    fn report_panic(&self) {
+        if !self.opened.load(Ordering::Acquire) {
+            return;
+        }
+        // A queued entry can open a transaction after the fatal error. This commit ends it.
+        // Queued rows of the failed read carry no resume info, so they keep the barrier.
+        self.queue.push_entry(
+            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Keep)
+                .with_commit_transaction(true),
+            Vec::new(),
+        );
+        let message = "the Iceberg reader stopped after a panic. The pipeline log shows where the panic occurred";
+        self.consumer.report_diagnostic(
+            true,
+            ConnectorDiagnostic::from_anyhow(anyhow!(message), &self.redactor),
+            None,
+        );
     }
 
     /// The columns of the SQL table. The worker task sets them when it starts.
@@ -1600,18 +1632,24 @@ impl IcebergInputEndpointInner {
             }
             QueueEntry::ResumeInfo(None) => false,
             QueueEntry::Rollback => checkpoint_requested,
+            QueueEntry::Keep => false,
         };
 
         let (total, _, consumed_aux) = self.queue.flush_with_aux_until(&stop_at);
 
         // The resume point is that of the last checkpointable boundary consumed;
         // if none was consumed, keep the previously reported status.
-        let resume_status = match consumed_aux.last() {
+        let resume_status = match consumed_aux
+            .iter()
+            .rev()
+            .find(|(_ts, entry)| !matches!(entry, QueueEntry::Keep))
+        {
             None => self.last_resume_status.lock().unwrap().clone(),
             Some((_ts, QueueEntry::ResumeInfo(resume_info))) => resume_info.clone(),
             Some((_ts, QueueEntry::Rollback)) => {
                 Some(self.last_checkpointable_status.lock().unwrap().clone())
             }
+            Some((_ts, QueueEntry::Keep)) => unreachable!(),
         };
 
         self.last_resume_status
@@ -1641,7 +1679,7 @@ impl IcebergInputEndpointInner {
                         timestamp,
                         resume_info.map(|m| serde_json::to_value(m).unwrap()),
                     )),
-                    QueueEntry::Rollback => None,
+                    QueueEntry::Rollback | QueueEntry::Keep => None,
                 })
                 .collect(),
         );
@@ -3277,6 +3315,7 @@ impl IcebergInputEndpointInner {
         // After this point, the thread should continue running until it receives a
         // shutdown command from the controller.
         let _ = init_status_sender.send(Ok(())).await;
+        self.opened.store(true, Ordering::Release);
 
         self.start_distributed_snapshot_transaction(unstarted, &mut receiver)
             .await;
@@ -3906,6 +3945,12 @@ impl IcebergInputEndpointInner {
         self.consumer
             .update_connector_health(ConnectorHealth::healthy());
 
+        #[cfg(feature = "testing")]
+        feldera_adapterlib::test::maybe_panic(
+            feldera_adapterlib::test::PanicSite::Read,
+            self.config.metadata_location.as_deref().unwrap_or_default(),
+        );
+
         self.drain_batch_stream(stream, polarity, transaction, None, input_stream, receiver)
             .await
     }
@@ -3930,6 +3975,8 @@ impl IcebergInputEndpointInner {
         let queue = self.queue.clone();
         let num_parsers = self.config.num_parsers() as usize;
         let fields = self.sql_fields();
+        #[cfg(feature = "testing")]
+        let table = self.config.metadata_location.clone().unwrap_or_default();
 
         // Job queue that parses record batches on the parser pool and pushes the
         // resulting buffers to the input queue in enqueue order.
@@ -3948,7 +3995,14 @@ impl IcebergInputEndpointInner {
             move || {
                 let fields = fields.clone();
                 let mut input_stream = input_stream.fork();
+                #[cfg(feature = "testing")]
+                let table = table.clone();
                 Box::new(move |((batch, file), timestamp): (FileBatch, _)| {
+                    #[cfg(feature = "testing")]
+                    feldera_adapterlib::test::maybe_panic(
+                        feldera_adapterlib::test::PanicSite::Parse,
+                        &table,
+                    );
                     let rows = file.map(|file| (file, batch.num_rows() as u64));
                     let (buffer, errors) =
                         Self::parse_record_batch(batch, polarity, &fields, input_stream.as_mut());
@@ -5698,11 +5752,17 @@ mod distributed_tests {
         /// The description of each unhealthy report.
         pub(super) unhealthy: Arc<Mutex<Vec<String>>>,
 
+        /// The number of health reports, healthy or not.
+        health_updates: Arc<Mutex<usize>>,
+
         /// For each transaction started, whether every host starts it.
         started: Arc<Mutex<Vec<bool>>>,
 
         /// The number of transactions committed.
         committed: Arc<Mutex<usize>>,
+
+        /// Each error reported, and whether it is fatal.
+        errors: Arc<Mutex<Vec<(bool, String)>>>,
 
         /// Act like a multihost pipeline with no transaction open, so that a
         /// connector that requests a transaction waits for it.
@@ -5749,8 +5809,11 @@ mod distributed_tests {
         fn completion_watcher(&self) -> Option<tokio::sync::watch::Receiver<Completion>> {
             None
         }
-        fn error(&self, _fatal: bool, _error: AnyError, _tag: Option<&'static str>) {}
+        fn error(&self, fatal: bool, error: AnyError, _tag: Option<&'static str>) {
+            self.errors.lock().unwrap().push((fatal, error.to_string()));
+        }
         fn update_connector_health(&self, health: ConnectorHealth) {
+            *self.health_updates.lock().unwrap() += 1;
             if let Some(description) = health.description {
                 self.unhealthy.lock().unwrap().push(description);
             }
@@ -5783,6 +5846,84 @@ mod distributed_tests {
 
     fn endpoint_in_mode(mode: &str, shard: Option<InputShard>) -> IcebergInputEndpointInner {
         endpoint(json!({"mode": mode}), shard, None, Consumer::default())
+    }
+
+    /// A panic between reads keeps the last complete position.
+    #[test]
+    fn panic_between_reads_keeps_the_position() {
+        let endpoint = endpoint(json!({"mode": "snapshot"}), None, None, Consumer::default());
+        endpoint
+            .opened
+            .store(true, std::sync::atomic::Ordering::Release);
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(
+                Utc::now(),
+                QueueEntry::ResumeInfo(Some(super::IcebergResumeInfo::initial())),
+            ),
+            Vec::new(),
+        );
+        endpoint.queue(false);
+
+        endpoint.report_panic();
+        while !endpoint.queue.is_empty() {
+            endpoint.queue(false);
+        }
+
+        assert!(endpoint.last_resume_status.lock().unwrap().is_some());
+    }
+
+    /// A panic commits the open transaction, makes the connector a checkpoint barrier, and fails it.
+    #[test]
+    fn panic_commits_the_queued_transaction() {
+        let consumer = Consumer::default();
+        let endpoint = endpoint(json!({"mode": "snapshot"}), None, None, consumer.clone());
+        endpoint
+            .opened
+            .store(true, std::sync::atomic::Ordering::Release);
+        // A complete position, then part of the next read.
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(
+                Utc::now(),
+                QueueEntry::ResumeInfo(Some(super::IcebergResumeInfo::initial())),
+            ),
+            Vec::new(),
+        );
+        endpoint.queue(false);
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None))
+                .with_start_transaction(Some(Some("snapshot".to_string()))),
+            Vec::new(),
+        );
+
+        endpoint.report_panic();
+        while !endpoint.queue.is_empty() {
+            endpoint.queue(false);
+        }
+
+        assert!(endpoint.last_resume_status.lock().unwrap().is_none());
+        assert_eq!(consumer.started.lock().unwrap().len(), 1);
+        assert_eq!(*consumer.committed.lock().unwrap(), 1);
+        // A fatal error leaves the health as it is.
+        assert_eq!(*consumer.health_updates.lock().unwrap(), 0);
+        assert_eq!(
+            *consumer.errors.lock().unwrap(),
+            vec![(
+                true,
+                "the Iceberg reader stopped after a panic. The pipeline log shows where the panic occurred".to_string()
+            )]
+        );
+    }
+
+    /// A panic before `open` returns reports nothing, because `open` fails.
+    #[test]
+    fn panic_before_open_reports_nothing() {
+        let consumer = Consumer::default();
+        let endpoint = endpoint(json!({"mode": "snapshot"}), None, None, consumer.clone());
+
+        endpoint.report_panic();
+
+        assert!(endpoint.queue.is_empty());
+        assert!(consumer.errors.lock().unwrap().is_empty());
     }
 
     /// The endpoint's datafusion session carries the snapshot read concurrency.

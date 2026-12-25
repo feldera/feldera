@@ -117,6 +117,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Write as _};
 use std::future::Future;
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -1130,11 +1131,14 @@ impl DeltaTableInputReader {
             thread::Builder::new()
                 .name(format!("{endpoint_name}-delta-input-tokio-wrapper"))
                 .spawn(move || {
-                    TOKIO.block_on(async {
-                        let _ = endpoint_clone
-                            .worker_task(input_stream, receiver, init_status_sender)
-                            .await;
-                    })
+                    let worker = endpoint_clone.clone().worker_task(
+                        input_stream,
+                        receiver,
+                        init_status_sender,
+                    );
+                    if catch_unwind(AssertUnwindSafe(|| TOKIO.block_on(worker))).is_err() {
+                        endpoint_clone.report_panic();
+                    }
                 })
                 .expect("failed to spawn delta connector tokio wrapper thread");
 
@@ -1923,6 +1927,9 @@ struct DeltaTableInputEndpointInner {
     /// The label of the last snapshot transaction that the metric
     /// `snapshot_transaction_starts` counted.
     counted_snapshot_transaction: Mutex<Option<Option<String>>>,
+
+    /// Set after `open` succeeds. A panic before that makes `open` fail.
+    opened: AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -1938,6 +1945,9 @@ enum QueueEntry {
     /// if any, will be committed, except for a distributed snapshot's
     /// transaction, which stays open.
     Rollback,
+
+    /// Keeps the resume info of the entry before it.
+    Keep,
 }
 
 impl DeltaTableInputEndpointInner {
@@ -1996,6 +2006,7 @@ impl DeltaTableInputEndpointInner {
             startup_choice: Mutex::new(None),
             started_snapshot_transaction: Mutex::new(None),
             counted_snapshot_transaction: Mutex::new(None),
+            opened: AtomicBool::new(false),
         };
         // In a statement of its own, so that the lock is released before the window is
         // continued.
@@ -2158,15 +2169,21 @@ impl DeltaTableInputEndpointInner {
             }
             QueueEntry::ResumeInfo(None) => false,
             QueueEntry::Rollback => checkpoint_requested,
+            QueueEntry::Keep => false,
         };
 
         let (total, _, resume_info) = self.queue.flush_with_aux_until(&stop_at);
-        let resume_status = match resume_info.last() {
+        let resume_status = match resume_info
+            .iter()
+            .rev()
+            .find(|(_ts, entry)| !matches!(entry, QueueEntry::Keep))
+        {
             None => self.last_resume_status.lock().unwrap().clone(),
             Some((_ts, QueueEntry::ResumeInfo(resume_info))) => resume_info.clone(),
             Some((_ts, QueueEntry::Rollback)) => {
                 Some(self.last_checkpointable_status.lock().unwrap().clone())
             }
+            Some((_ts, QueueEntry::Keep)) => unreachable!(),
         };
 
         self.last_resume_status
@@ -2202,7 +2219,7 @@ impl DeltaTableInputEndpointInner {
                             serde_json::to_value(m).unwrap()
                         }),
                     )),
-                    QueueEntry::Rollback => None,
+                    QueueEntry::Rollback | QueueEntry::Keep => None,
                 })
                 .collect(),
         );
@@ -2274,6 +2291,28 @@ impl DeltaTableInputEndpointInner {
             state.transaction = self.new_follow_transaction_label();
         }
         state.transaction.clone()
+    }
+
+    /// Fails the connector after the worker panics.
+    fn report_panic(&self) {
+        if !self.opened.load(Ordering::Acquire) {
+            return;
+        }
+        // A queued entry can open a transaction after the fatal error. This commit ends it.
+        // Queued rows of the failed read carry no resume info, so they keep the barrier.
+        self.queue.push_entry(
+            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Keep)
+                .with_commit_transaction(true),
+            Vec::new(),
+        );
+        self.consumer.report_diagnostic(
+            true,
+            ConnectorDiagnostic::from_anyhow(
+                anyhow!("the Delta Lake reader stopped after a panic. The pipeline log shows where the panic occurred"),
+                &self.redactor,
+            ),
+            None,
+        );
     }
 
     fn reset_catchup_follow_state(&self) {
@@ -3556,6 +3595,7 @@ impl DeltaTableInputEndpointInner {
         // After this point, the thread should continue running until it receives a
         // shutdown command from the controller.
         let _ = init_status_sender.send(Ok(())).await;
+        self.opened.store(true, Ordering::Release);
 
         self.start_distributed_snapshot_transaction(&mut receiver)
             .await;
@@ -4837,6 +4877,12 @@ impl DeltaTableInputEndpointInner {
         self.consumer
             .update_connector_health(ConnectorHealth::healthy());
 
+        #[cfg(any(test, feature = "testing"))]
+        feldera_adapterlib::test::maybe_panic(
+            feldera_adapterlib::test::PanicSite::Read,
+            &self.config.uri,
+        );
+
         let mut num_batches = 0;
         let mut total_records = 0usize;
 
@@ -4844,6 +4890,8 @@ impl DeltaTableInputEndpointInner {
 
         let num_parsers = self.config.num_parsers() as usize;
         let fields = Arc::new(self.schema.fields.clone());
+        #[cfg(any(test, feature = "testing"))]
+        let uri = self.config.uri.clone();
 
         // Create a job queue to efficiently parse record batches retrieved by the query.
         let job_queue = JobQueue::<
@@ -4855,8 +4903,15 @@ impl DeltaTableInputEndpointInner {
                 let polarity = polarity.clone();
                 let fields = fields.clone();
                 let mut input_stream = input_stream.fork();
+                #[cfg(any(test, feature = "testing"))]
+                let uri = uri.clone();
 
                 Box::new(move |(batch, timestamp)| {
+                    #[cfg(any(test, feature = "testing"))]
+                    feldera_adapterlib::test::maybe_panic(
+                        feldera_adapterlib::test::PanicSite::Parse,
+                        &uri,
+                    );
                     let (parsed_buffer, errors) =
                         Self::parse_record_batch(batch, &polarity, &fields, input_stream.as_mut());
                     let staged_buffer = parsed_buffer.map(|buffer| {
@@ -4890,6 +4945,8 @@ impl DeltaTableInputEndpointInner {
             let batch = match batch {
                 Ok(batch) => batch,
                 Err(e) => {
+                    // A parse panic before this error must fail the connector, so wait for the running parses.
+                    job_queue.discard().await;
                     drop(job_queue);
                     // We don't have a way to rollback the transaction at this point. The best
                     // we can do is commit the transaction so it doesn't block the pipeline.
@@ -8659,6 +8716,109 @@ pub mod distributed_snapshot_tests {
                 assert!(!consumer.state().transaction_in_progress, "{case}");
             }
         })
+    }
+
+    /// A panic between reads keeps the last complete position.
+    #[test]
+    fn panic_between_reads_keeps_the_position() {
+        let consumer = MockInputConsumer::new();
+        consumer.on_error(Some(Box::new(|_, _| {})));
+        let endpoint = endpoint_with_consumer(
+            json!({"uri": "/tmp/t", "mode": "follow", "transaction_mode": "always"}),
+            None,
+            None,
+            consumer,
+        );
+        endpoint
+            .opened
+            .store(true, std::sync::atomic::Ordering::Release);
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(
+                Utc::now(),
+                QueueEntry::ResumeInfo(Some(DeltaResumeInfo::initial())),
+            ),
+            Vec::new(),
+        );
+        endpoint.queue(false);
+
+        endpoint.report_panic();
+        while !endpoint.queue.is_empty() {
+            endpoint.queue(false);
+        }
+
+        assert!(endpoint.last_resume_status.lock().unwrap().is_some());
+    }
+
+    /// A panic commits the open transaction, makes the connector a checkpoint barrier, and fails it.
+    #[test]
+    fn panic_commits_the_queued_transaction() {
+        let consumer = MockInputConsumer::new();
+        let errors = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let errors_clone = errors.clone();
+        consumer.on_error(Some(Box::new(move |fatal, error| {
+            errors_clone
+                .lock()
+                .unwrap()
+                .push((fatal, error.to_string()));
+        })));
+        let endpoint = endpoint_with_consumer(
+            json!({"uri": "/tmp/t", "mode": "follow", "transaction_mode": "always"}),
+            None,
+            None,
+            consumer.clone(),
+        );
+        endpoint
+            .opened
+            .store(true, std::sync::atomic::Ordering::Release);
+        // A complete position, then part of the next read.
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(
+                Utc::now(),
+                QueueEntry::ResumeInfo(Some(DeltaResumeInfo::initial())),
+            ),
+            Vec::new(),
+        );
+        endpoint.queue(false);
+        endpoint.queue.push_entry(
+            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None))
+                .with_start_transaction(Some(Some("follow-1".to_string()))),
+            Vec::new(),
+        );
+
+        endpoint.report_panic();
+        while !endpoint.queue.is_empty() {
+            endpoint.queue(false);
+        }
+
+        assert!(!consumer.state().transaction_in_progress);
+        // A fatal error leaves the health as it is.
+        assert!(consumer.state().health.is_empty());
+        assert!(endpoint.last_resume_status.lock().unwrap().is_none());
+        assert_eq!(
+            *errors.lock().unwrap(),
+            vec![(
+                true,
+                "the Delta Lake reader stopped after a panic. The pipeline log shows where the panic occurred"
+                    .to_string()
+            )]
+        );
+    }
+
+    /// A panic before `open` returns reports nothing, because `open` fails.
+    #[test]
+    fn panic_before_open_reports_nothing() {
+        let consumer = MockInputConsumer::new();
+        let endpoint = endpoint_with_consumer(
+            json!({"uri": "/tmp/t", "mode": "follow", "transaction_mode": "always"}),
+            None,
+            None,
+            consumer.clone(),
+        );
+
+        endpoint.report_panic();
+
+        assert!(endpoint.queue.is_empty());
+        assert!(consumer.state().endpoint_error.is_none());
     }
 
     /// Only the home host follows the log.

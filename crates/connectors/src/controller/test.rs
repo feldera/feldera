@@ -7887,6 +7887,98 @@ pub fn failed_connector_with_buffered_input_does_not_spin_the_circuit(
     );
 }
 
+/// After a fatal error, a queued commit ends a queued transaction and reports no second error.
+#[engine_test]
+pub fn commit_after_fatal_error_reports_no_second_error(engine: &dyn PipelineTestEngine) {
+    init_test_logger();
+    let config: PipelineConfig = serde_json::from_value(json!({
+        "name": "test",
+        "workers": 4,
+        "clock_resolution_usecs": null,
+    }))
+    .unwrap();
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let errors_clone = errors.clone();
+    let controller = engine
+        .controller(
+            &identity(&[None, None]),
+            &config,
+            Box::new(move |e, _| errors_clone.lock().unwrap().push(e.to_string())),
+        )
+        .unwrap();
+    controller.start();
+
+    let consumer = |name: &str, stream: &str| {
+        let endpoint = TransactionalInputEndpoint::new();
+        let config = serde_json::from_value(json!({
+            "stream": stream,
+            "transport": {"name": "file_input", "config": {"path": "unused"}},
+            "format": {"name": "csv"},
+        }))
+        .unwrap();
+        controller
+            .add_input_endpoint(name, config, Box::new(endpoint.clone()), None)
+            .unwrap();
+        endpoint
+            .details
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .queue
+            .consumer
+            .clone()
+    };
+
+    let failed = consumer("failed", "test_input1");
+    failed.start_transaction(Some("t"));
+    failed.error(true, anyhow!("injected fatal reader failure"), None);
+    failed.commit_transaction();
+    assert_eq!(
+        *errors.lock().unwrap(),
+        vec!["FATAL error on input endpoint 'failed': injected fatal reader failure".to_string()]
+    );
+
+    // A start entry that was queued before the fatal error still opens a transaction.
+    let phase = || {
+        controller
+            .inner
+            .transaction_info
+            .lock()
+            .unwrap()
+            .initiators
+            .initiated_by_connectors
+            .get("failed")
+            .map(|phase| phase.phase)
+    };
+    let committing = || {
+        controller
+            .inner
+            .transaction_info
+            .lock()
+            .unwrap()
+            .transaction_state
+            .is_committing()
+    };
+    wait(|| phase().is_none() && !committing(), 10_000).unwrap();
+    failed.start_transaction(Some("queued"));
+    assert_eq!(phase(), Some(TransactionPhase::Started));
+    failed.commit_transaction();
+    assert_ne!(phase(), Some(TransactionPhase::Started));
+    let reported = errors.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+
+    let healthy = consumer("healthy", "test_input2");
+    healthy.commit_transaction();
+    let errors = errors.lock().unwrap().clone();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[1].contains("connector attempted to commit a transaction, but failed"),
+        "{errors:?}"
+    );
+    controller.stop().unwrap();
+}
+
 impl InputEndpoint for TransactionalInputEndpoint {
     fn fault_tolerance(&self) -> Option<FtModel> {
         None
