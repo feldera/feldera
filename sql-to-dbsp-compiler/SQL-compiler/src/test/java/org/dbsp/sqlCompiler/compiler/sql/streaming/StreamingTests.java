@@ -4514,4 +4514,29 @@ public class StreamingTests extends StreamingTestBase {
                 ------------------------------------------
                  eve  | 1999-01-02 | 2025-01-02 | -1""");
     }
+
+    /** Check that the compiler reports exactly one error for 'program', which contains 'message' */
+    void assertOneError(String program, String message) {
+        DBSPCompiler compiler = this.testCompiler();
+        compiler.options.languageOptions.throwOnError = false;
+        compiler.submitStatementsForCompilation(program);
+        compiler.getFinalCircuit(true);
+        String messages = compiler.messages.toString();
+        Assert.assertEquals(messages, 1, compiler.messages.errorCount());
+        Assert.assertTrue(messages, messages.contains(message));
+    }
+
+    @Test
+    public void errorInFirstPasses() {
+        // These errors stop the optimizer before it makes the circuit incremental
+        this.assertOneError("""
+                CREATE TABLE t (a INT, ts TIMESTAMP DEFAULT NOW());
+                CREATE VIEW v AS SELECT * FROM t;""",
+                "Default value for column 'ts' must be a compile-time constant");
+        this.assertOneError("""
+                CREATE FUNCTION g() RETURNS TIMESTAMP AS NOW();
+                CREATE TABLE t (a INT);
+                CREATE VIEW v AS SELECT g() AS c FROM t;""",
+                "Non-deterministic user-defined functions are not supported: 'g'");
+    }
 }
