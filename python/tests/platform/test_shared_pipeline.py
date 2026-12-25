@@ -29,6 +29,23 @@ from .helper import (
 )
 
 
+def without_live_values(profile):
+    """The circuit profile without what changes while the pipeline is idle: the
+    times, the percentages, which can be shares of a time, and the memory use of
+    each host."""
+    if isinstance(profile, list):
+        return [without_live_values(value) for value in profile]
+    if not isinstance(profile, dict):
+        return profile
+    if profile.get("type") in ("duration", "percent"):
+        return {"type": profile["type"]}
+    return {
+        key: without_live_values(value)
+        for key, value in profile.items()
+        if key != "memory_used_bytes"
+    }
+
+
 class TestPipeline(SharedTestPipeline):
     result = None
 
@@ -1167,14 +1184,9 @@ class TestPipeline(SharedTestPipeline):
         except json.JSONDecodeError:
             self.fail("circuit_json_profile (identity) did not return valid JSON")
 
-        # Both should return the same profile data, except each host's
-        # `memory_used_bytes`, which is live cgroup memory use and can
-        # legitimately change between the two requests.
-        for data in (data_gzip, data_plain):
-            if isinstance(data, dict):
-                for host in data.get("hosts", []):
-                    host.pop("memory_used_bytes", None)
-        assert data_gzip == data_plain, (
+        # Both should return the same profile data, except the values that
+        # change between the two requests.
+        assert without_live_values(data_gzip) == without_live_values(data_plain), (
             "Compressed and uncompressed responses returned different data"
         )
 
