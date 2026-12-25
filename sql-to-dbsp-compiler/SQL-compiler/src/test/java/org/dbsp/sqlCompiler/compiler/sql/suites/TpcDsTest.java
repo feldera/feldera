@@ -16,7 +16,6 @@ public class TpcDsTest extends BaseSQLTests {
         options.languageOptions.incrementalize = true;
         options.languageOptions.optimizationLevel = 2;
         options.languageOptions.ignoreOrderBy = true;
-        options.languageOptions.lenient = true;
         options.ioOptions.quiet = true;  // lots of warnings
         return options;
     }

@@ -63,9 +63,6 @@ public class CompilerOptions implements IDiff<CompilerOptions>, IValidate {
         @Parameter(names = "--streaming",
                 description = "Compiling a streaming program, where only inserts are allowed")
         public boolean streaming = false;
-        @Parameter(names = "--lenient",
-                description = "Lenient SQL validation.  If true it allows duplicate column names in a view.")
-        public boolean lenient = false;
         @Parameter(names = "--no-restrict-io",
                 description = "Do not restrict the types of columns allowed in tables and views")
         public boolean unrestrictedIOTypes = false;
@@ -93,7 +90,6 @@ public class CompilerOptions implements IDiff<CompilerOptions>, IValidate {
                     ",\n\tgenerateInputForEveryTable=" + this.generateInputForEveryTable +
                     ",\n\tignoreOrderBy=" + this.ignoreOrderBy +
                     ",\n\tincrementalize=" + this.incrementalize +
-                    ",\n\tlenient=" + this.lenient +
                     ",\n\toptimizationLevel=" + this.optimizationLevel +
                     ",\n\toutputsAreSets=" + this.outputsAreSets +
                     ",\n\tthrowOnError=" + this.throwOnError +

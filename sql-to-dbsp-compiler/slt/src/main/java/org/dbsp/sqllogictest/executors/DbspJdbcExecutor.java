@@ -285,7 +285,6 @@ public class DbspJdbcExecutor extends DBSPExecutor {
                         .as(DBSPExecutor.class);
                 CompilerOptions compilerOptions = Objects.requireNonNull(dbsp).compilerOptions;
                 compilerOptions.languageOptions.throwOnError = options.stopAtFirstError;
-                compilerOptions.languageOptions.lenient = true;
                 compilerOptions.ioOptions.emitHandles = true;
                 DbspJdbcExecutor result = new DbspJdbcExecutor(
                         Objects.requireNonNull(inner), options, compilerOptions);

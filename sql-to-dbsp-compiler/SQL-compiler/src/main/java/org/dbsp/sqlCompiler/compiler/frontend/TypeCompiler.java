@@ -358,17 +358,11 @@ public class TypeCompiler implements ICompilerComponent {
         DBSPTypeStruct struct;
         if (dt.isStruct()) {
             List<DBSPTypeStruct.Field> fields = new ArrayList<>();
-            FreshName fieldNameGen = new FreshName(new HashSet<>());
             int index = 0;
             for (RelDataTypeField field : dt.getFieldList()) {
                 DBSPType type = this.convertType(context, field.getType(), asStruct);
-                String fieldName = field.getName();
-                if (this.compiler().options.languageOptions.lenient)
-                    // If we are not lenient and names are duplicated
-                    // we will get an exception below where we create the struct.
-                    fieldName = fieldNameGen.freshName(fieldName, true);
                 fields.add(new DBSPTypeStruct.Field(
-                        CalciteObject.create(dt), new ProgramIdentifier(fieldName), index++, type));
+                        CalciteObject.create(dt), new ProgramIdentifier(field.getName()), index++, type));
             }
             struct = new DBSPTypeStruct(node, new ProgramIdentifier("", false), fields, nullable);
             if (asStruct) {

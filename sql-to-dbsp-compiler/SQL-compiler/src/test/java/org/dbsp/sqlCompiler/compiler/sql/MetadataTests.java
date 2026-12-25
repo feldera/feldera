@@ -23,10 +23,8 @@ import org.dbsp.sqlCompiler.compiler.frontend.statements.CreateTableStatement;
 import org.dbsp.sqlCompiler.compiler.frontend.statements.DeclareViewStatement;
 import org.dbsp.sqlCompiler.compiler.sql.tools.BaseSQLTests;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.TestSerialize;
-import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
-import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeIndexedZSet;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeZSet;
 import org.dbsp.util.HashString;
 import org.dbsp.util.Linq;
@@ -1148,29 +1146,6 @@ public class MetadataTests extends BaseSQLTests {
     }
 
     @Test
-    public void nullKey() {
-        String ddl = """
-               CREATE TABLE T (
-                  COL1 INT PRIMARY KEY
-               );
-               CREATE VIEW V AS SELECT * FROM T;""";
-        DBSPCompiler compiler = this.testCompiler();
-        compiler.options.languageOptions.throwOnError = false;
-        compiler.options.languageOptions.lenient = true;  // produces warning for primary key
-        compiler.options.ioOptions.quiet = false; // show warnings
-        compiler.submitStatementsForCompilation(ddl);
-        DBSPCircuit circuit = getCircuit(compiler);
-        TestUtil.assertMessagesContain(compiler, "PRIMARY KEY cannot be nullable");
-        IInputOperator t = circuit.getInput(new ProgramIdentifier("t", false));
-        Assert.assertNotNull(t);
-        DBSPType ix = t.getDataOutputType().to(DBSPTypeIndexedZSet.class).elementType;
-        Assert.assertTrue(ix.is(DBSPTypeTuple.class));
-        DBSPTypeTuple tuple = ix.to(DBSPTypeTuple.class);
-        // The type should not be nullable despite the declaration
-        Assert.assertFalse(tuple.tupFields[0].mayBeNull);
-    }
-
-    @Test
     public void casing() throws IOException, InterruptedException, SQLException {
         String sql = """
                 CREATE TABLE "T" (COL1 INT NOT NULL);
@@ -1711,10 +1686,6 @@ public class MetadataTests extends BaseSQLTests {
                     --js, -js
                       Emit a JSON file containing the schema of all views and tables in the\s
                       specified file.
-                    --lenient
-                      Lenient SQL validation.  If true it allows duplicate column names in a\s
-                      view.\s
-                      Default: false
                     --no-restrict-io
                       Do not restrict the types of columns allowed in tables and views
                       Default: false

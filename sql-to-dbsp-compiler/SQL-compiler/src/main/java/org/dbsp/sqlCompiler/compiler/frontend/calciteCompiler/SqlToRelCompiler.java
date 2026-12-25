@@ -1580,14 +1580,10 @@ public class SqlToRelCompiler implements IWritesLogs {
             SourcePositionRange position = new SourcePositionRange(typeSpec.getParserPosition());
             if (isPrimaryKey) {
                 if (type.isNullable()) {
-                    // This is either an error or a warning, depending on the value of the 'lenient' flag
-                    this.errorReporter.reportProblem(position,
-                            this.options.languageOptions.lenient, false,
+                    this.errorReporter.reportError(position,
                             "PRIMARY KEY cannot be nullable",
                             "PRIMARY KEY column " + Utilities.singleQuote(name.getSimple()) +
                                     " has type " + type + ", which is nullable");
-                    // Correct the type to be not-null
-                    type = this.specToRel(typeSpec, true);
                 }
                 SqlTypeName tn = type.getSqlTypeName();
                 if (tn == SqlTypeName.ARRAY ||
