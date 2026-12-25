@@ -38,6 +38,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.EliminateStructs;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.ExpressionTranslator;
+import org.dbsp.sqlCompiler.compiler.visitors.inner.ImplementStatics;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.CreateRuntimeErrorWrappers;
 import org.dbsp.sqlCompiler.ir.DBSPFunction;
@@ -1200,6 +1201,49 @@ public class ToRustInnerVisitor extends InnerVisitor {
         }
     }
 
+    /** Generate the closure that computes the default value of a column for each record.
+     * Statics hold the parts of the value that do not depend on the connector metadata.
+     * @param fieldType Type of the field of the record that holds the column. */
+    void generateDefaultValue(DBSPExpression defaultValue, DBSPType fieldType) {
+        RewriteConnectorMetadata rewrite = new RewriteConnectorMetadata(this.compiler);
+        DBSPExpression value = rewrite.apply(CreateRuntimeErrorWrappers.wrapCasts(this.compiler, defaultValue))
+                .to(DBSPExpression.class);
+        ImplementStatics statics = new ImplementStatics(this.compiler, true);
+        DBSPClosureExpression closure = statics.apply(value.closure(RewriteConnectorMetadata.var))
+                .to(DBSPClosureExpression.class);
+        this.builder.append("|")
+                .append(RewriteConnectorMetadata.variableName())
+                .append(": &Option<SqlVariant>| {")
+                .increase();
+        // 'newDeclarations' has one declaration for each use of a value
+        Set<String> declared = new HashSet<>();
+        for (DBSPStaticItem item : statics.newDeclarations) {
+            if (declared.add(item.getName()))
+                item.accept(this);
+        }
+        DBSPTypeOption option = fieldType.as(DBSPTypeOption.class);
+        DBSPType columnType = option == null ? fieldType : option.typeArgs[0];
+        if (value.getType().sameType(columnType)) {
+            this.builder.append("Some(");
+            closure.body.accept(this);
+            this.builder.append(".into())");
+        } else {
+            // The value contains tuples, but the record contains structs
+            this.builder.append("let value = ");
+            closure.body.accept(this);
+            this.builder.append(";").newline()
+                    .append("let value: ");
+            columnType.accept(this);
+            this.builder.append(" = ");
+            this.generateInto("value", value.getType(), columnType);
+            this.builder.append(";").newline()
+                    .append("Some(value.into())");
+        }
+        this.builder.newline()
+                .decrease()
+                .append("}");
+    }
+
     /**
      * Generate calls to the Rust macros that generate serialization and deserialization code
      * for the struct. */
@@ -1251,16 +1295,7 @@ public class ToRustInnerVisitor extends InnerVisitor {
                 if (isOption)
                     this.builder.append(")");
             } else {
-                RewriteConnectorMetadata rw = new RewriteConnectorMetadata(this.compiler);
-                final IDBSPInnerNode defaultValue = rw.apply(
-                        CreateRuntimeErrorWrappers.wrapCasts(this.compiler, meta.defaultValue));
-                String variable = RewriteConnectorMetadata.variableName();
-                this.builder.append("|")
-                        .append(variable)
-                        .append(": &Option<SqlVariant>| ");
-                this.builder.append("Some(");
-                defaultValue.accept(this);
-                this.builder.append(".into())");
+                this.generateDefaultValue(meta.defaultValue, field.type);
             }
 
             if (isOption && user.typeArgs[0].mayBeNull) {

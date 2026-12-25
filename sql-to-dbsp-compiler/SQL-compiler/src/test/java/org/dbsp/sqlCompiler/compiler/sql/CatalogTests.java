@@ -87,6 +87,51 @@ public class CatalogTests extends BaseSQLTests {
         Assert.assertTrue(rust.contains("connector_metadata: &Option<SqlVariant>"));
     }
 
+    /** The parts of a default value that do not depend on the connector metadata are computed once,
+     * in the initializer of a static. */
+    @Test
+    public void issue8525() {
+        // The primary key adds a second struct with the same default values
+        var ccs = this.getCCS("""
+                CREATE TABLE T(
+                  ID INT NOT NULL PRIMARY KEY,
+                  J VARIANT DEFAULT PARSE_JSON('{"a": 1}'),
+                  C VARIANT DEFAULT COALESCE(CONNECTOR_METADATA()['topic'], PARSE_JSON('"none"')),
+                  R VARIANT DEFAULT CONNECTOR_METADATA()[TO_JSON(PARSE_JSON('1'))][TO_JSON(PARSE_JSON('1'))],
+                  M VARIANT DEFAULT CONNECTOR_METADATA()
+                );""");
+        int initializers = 0;
+        for (String line : ccs.getRustSources().split("\n")) {
+            boolean initializer = line.contains(".init(move || ");
+            if (line.contains("parse_json_")) {
+                Assert.assertTrue(line, initializer);
+                initializers++;
+            }
+            if (line.contains("*connector_metadata"))
+                Assert.assertFalse(line, initializer);
+        }
+        // J, C, and R have one static each, in two structs
+        Assert.assertEquals(6, initializers);
+    }
+
+    /** Default values of columns with structured types */
+    @Test
+    public void structuredDefaultValues() {
+        String columns = """
+                  N S DEFAULT NULL,
+                  D S DEFAULT S(1, 'x'),
+                  R S NOT NULL DEFAULT S(1, 'x'),
+                  W ROW(P INT, Q ROW(X INT, Y INT)) DEFAULT ROW(1, ROW(2, 3)),
+                  L S ARRAY DEFAULT ARRAY[S(1, 'x'), S(2, 'y')],
+                  M MAP<VARCHAR, S> DEFAULT MAP['k', S(1, 'x')],
+                  C S DEFAULT S(CAST(CONNECTOR_METADATA()['x'] AS INT), 'x'));
+                """;
+        // The primary key adds a struct where each column is optional
+        this.getCCS("CREATE TYPE S AS (P INT, Q VARCHAR);\n" +
+                "CREATE TABLE T(A INT, " + columns +
+                "CREATE TABLE K(A INT NOT NULL PRIMARY KEY, " + columns);
+    }
+
     @Test
     public void issue4019a() {
         this.getCCS("""

@@ -2941,7 +2941,7 @@ public class MetadataTests extends BaseSQLTests {
         if (messages.errorCount() > 0)
             throw new RuntimeException(messages.toString());
         String rust = Utilities.readFile(Paths.get(BaseSQLTests.TEST_FILE_PATH));
-        Assert.assertTrue(rust.contains("connector_metadata: &Option<SqlVariant>| Some(indexFVN_("));
+        Assert.assertTrue(rust.contains("Some(indexFVN_(&(*connector_metadata).clone(), "));
         BaseSQLTests.compileAndTestRust(false);
     }
 
