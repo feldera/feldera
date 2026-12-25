@@ -250,21 +250,20 @@ public class CircuitOptimizer extends Passes {
         // The canonical form is needed if we want the Merkle hashes to be "stable".
         this.add(new CanonicalForm(compiler).getCircuitRewriter(false));
         this.add(new ConstantViews(compiler));
-        // A static spares the Rust code from rebuilding a constant on every call; the Gen-2 engine
-        // evaluates a closure over a whole batch, and a constant kept inline leaves the closure
-        // self-contained.
+        // Before the Merkle hashes, so that they hash the circuit the Gen-2 engine reads.  Before the
+        // statics, because no pass can change a static: its name is the hash of its value.  A
+        // harvest renders the circuit as Rust and applies these passes to its own copy of the IR.
+        this.add(new Conditional(compiler, new Gen2Passes(compiler),
+                () -> options.ioOptions.gen2 && !ExpressionOracleHarvest.isEnabled()));
+        // The closures that a harvest records hold their constants
         this.add(new Conditional(compiler,
                 new StaticDeclarations(compiler, new ImplementStatics(compiler, !options.ioOptions.multiCrates())),
-                () -> !ExpressionOracleHarvest.usesGen2ExpressionShape(options)));
+                () -> !ExpressionOracleHarvest.isEnabled()));
         // From now on we cannot really change the graph anymore.
 
         // this.add(new TestSerialize(compiler));
         this.add(new CheckHints(compiler));
         this.add(new ComparatorDeclarations(compiler, new DeclareComparators(compiler)));
-        // Before the Merkle hashes, so that they hash the circuit the Gen-2 engine reads.  A
-        // harvest renders the circuit as Rust and applies these passes to its own copy of the IR.
-        this.add(new Conditional(compiler, new Gen2Passes(compiler),
-                () -> options.ioOptions.gen2 && !ExpressionOracleHarvest.isEnabled()));
         this.add(new CompactNames(compiler));
         this.add(new MerkleHashes(compiler));
         this.add(new TagRegions(compiler));

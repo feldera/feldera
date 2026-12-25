@@ -25,8 +25,7 @@ import java.util.Objects;
 import java.util.Set;
 
 /** The circuit compiled for the Gen-2 engine ({@code --gen2}) carries no Rust-codegen
- * artifacts: it has no {@code TYPEDBOX}, no {@code TypedBox<T, _>}, and no {@code clone()}, a
- * constant stays where it is used instead of moving to a {@code static} declaration, and an
+ * artifacts: it has no {@code TYPEDBOX}, no {@code TypedBox<T, _>}, and no {@code clone()}, and an
  * aggregate operator keeps its per-aggregate list instead of one fold over a tuple accumulator.
  * The {@code --jit} circuit keeps the Rust forms. */
 public class Gen2JsonTests extends SqlIoTest {
@@ -59,10 +58,10 @@ public class Gen2JsonTests extends SqlIoTest {
             CREATE VIEW w AS SELECT region, SUM(score) OVER (
                 PARTITION BY region ORDER BY ts RANGE BETWEEN INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) FROM t;""";
 
-    /** A string and a decimal constant, which the Rust backend hoists into statics. */
+    /** A string, a decimal and a computed constant. */
     static final String CONSTANT_PROGRAM = """
             CREATE TABLE sales(region VARCHAR NOT NULL, price DECIMAL(10, 2));
-            CREATE VIEW labelled AS SELECT region || '-suffix', price * 1.25 FROM sales;""";
+            CREATE VIEW labelled AS SELECT region || '-suffix', price * 1.25, PARSE_JSON('{"a": 1}') FROM sales;""";
 
     /** Views that compile to the expressions whose type follows from their children: IS NULL, a
      * sort, a top-k with comparators, aggregates, a fallible cast, a common subexpression bound
@@ -137,6 +136,8 @@ public class Gen2JsonTests extends SqlIoTest {
     public void gen2JsonDropsClone() {
         String json = this.circuitJson(FOLD_PROGRAM, true);
         Assert.assertFalse(json.contains("DBSPCloneExpression"));
+        // Not even where it uses a static
+        Assert.assertFalse(this.circuitJson(CONSTANT_PROGRAM, true).contains("DBSPCloneExpression"));
         // The cloned field access is still the argument of the step.
         Assert.assertTrue(json.contains("\"array_aggN\""));
     }
@@ -210,19 +211,9 @@ public class Gen2JsonTests extends SqlIoTest {
     }
 
     @Test
-    public void jitJsonHoistsConstantsIntoStatics() {
-        String json = this.circuitJson(CONSTANT_PROGRAM, false);
-        Assert.assertTrue(json.contains("\"DBSPStaticExpression\""));
-    }
-
-    @Test
-    public void gen2JsonKeepsConstantsInline() {
-        String json = this.circuitJson(CONSTANT_PROGRAM, true);
-        Assert.assertFalse(json.contains("DBSPStaticItem"));
-        Assert.assertFalse(json.contains("DBSPStaticExpression"));
-        // The constants are still in the projection, as literals.
-        Assert.assertTrue(json.contains("-suffix"));
-        Assert.assertTrue(json.contains("\"DBSPDecimalLiteral\""));
+    public void jsonHoistsConstantsIntoStatics() {
+        for (boolean gen2 : new boolean[] { false, true })
+            Assert.assertEquals(3, occurrences(this.circuitJson(CONSTANT_PROGRAM, gen2), "\"DBSPStaticItem\""));
     }
 
     /** The circuit after every pass, the Gen-2 passes included, decodes from the JSON it writes. */
@@ -274,8 +265,8 @@ public class Gen2JsonTests extends SqlIoTest {
     }
 
     /** Every expression in the JSON has a type, also an expression whose type follows from its
-     * children, such as a field projection.  The Rust circuit keeps the clones and the statics
-     * that the Gen-2 circuit drops, and an incremental circuit keeps its aggregates. */
+     * children, such as a field projection.  The Rust circuit keeps the clones that the Gen-2
+     * circuit drops, and an incremental circuit keeps its aggregates. */
     @Test
     public void jsonGivesEveryExpressionAType() throws JsonProcessingException {
         Set<String> seen = new HashSet<>();
