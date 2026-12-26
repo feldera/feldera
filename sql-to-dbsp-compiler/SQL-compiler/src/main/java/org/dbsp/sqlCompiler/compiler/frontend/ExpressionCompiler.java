@@ -1915,13 +1915,17 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         DBSPExpression sep = ops.get(0);
                         if (ops.size() == 1)
                             return sep.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
-                        DBSPExpression accumulator = DBSPStringLiteral.none(type.withMayBeNull(true));
-                        for (int i = 1; i < ops.size(); i++) {
-                            this.ensureString(ops, i);
-                            accumulator = compileFunction(
-                                    call, node, type, Linq.list(sep, accumulator, ops.get(i)), 3);
-                        }
-                        return accumulator.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
+                        // Same as ARRAY_TO_STRING(ARRAY[string1, ..., stringN], sep)
+                        List<DBSPExpression> strings = Linq.list(ops.subList(1, ops.size()));
+                        DBSPType stringType = DBSPTypeString.varchar(
+                                Linq.any(strings, s -> s.getType().mayBeNull));
+                        strings = Linq.map(strings,
+                                s -> s.cast(node, stringType, DBSPCastExpression.CastType.SqlUnsafe));
+                        DBSPExpression array = new DBSPArrayExpression(
+                                node, new DBSPTypeArray(stringType, false), strings);
+                        DBSPExpression result = compileFunction(
+                                "array_to_string", node, type, Linq.list(array, sep), 2, 3);
+                        return result.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
                     }
                     case "variantnull":
                         return compileFunction("variantnull_fv", node, type, ops, 0);
