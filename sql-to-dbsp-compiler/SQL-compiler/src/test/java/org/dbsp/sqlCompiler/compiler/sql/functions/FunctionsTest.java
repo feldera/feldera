@@ -1004,7 +1004,7 @@ public class FunctionsTest extends SqlIoTest {
     @Test
     public void testRoundDecimalDecimal() {
         this.queryFailingInCompilation("SELECT round(15.1, 1.0)",
-                "Cannot apply 'ROUND' to arguments of type 'ROUND(<DECIMAL(3, 1)>, <DECIMAL(2, 1)>)'.");
+                "Cannot apply 'round' to arguments of type 'round(<DECIMAL(3, 1)>, <DECIMAL(2, 1)>)'.");
     }
 
     @Test
@@ -1869,7 +1869,7 @@ public class FunctionsTest extends SqlIoTest {
 
     @Test
     public void testRoundBigInt() {
-        this.queryFailingInCompilation("SELECT round(123.123, 2::bigint)", "Cannot apply 'ROUND' to arguments of type");
+        this.queryFailingInCompilation("SELECT round(123.123, 2::bigint)", "Cannot apply 'round' to arguments of type");
         this.queryFailingInCompilation("select truncate(5678.123451,1::bigint)", "Cannot apply 'TRUNCATE' to arguments of type");
     }
 

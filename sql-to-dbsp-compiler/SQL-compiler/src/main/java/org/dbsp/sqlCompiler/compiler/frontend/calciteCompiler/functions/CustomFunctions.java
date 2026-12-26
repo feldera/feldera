@@ -109,6 +109,7 @@ public class CustomFunctions {
         this.functions.add(ParseTimestampFunction.INSTANCE);
         this.functions.add(RegexpReplaceFunction.INSTANCE);
         this.functions.add(RlikeFunction.INSTANCE);
+        this.functions.add(RoundFunction.INSTANCE);
         this.functions.add(PadFunction.RPAD);
         this.functions.add(SqlSafeCastFunction.INSTANCE);
         this.functions.add(SequenceFunction.INSTANCE);
@@ -375,6 +376,35 @@ public class CustomFunctions {
         }
     }
 
+    /** Calcite gives ROUND the type of its argument, which may be one digit too short: ROUND(9.9) is 10 */
+    static class RoundFunction extends NonOptimizedFunction {
+        static final RoundFunction INSTANCE = new RoundFunction();
+
+        private RoundFunction() {
+            super("ROUND", RoundFunction::returnType, OperandTypes.NUMERIC.or(OperandTypes.NUMERIC_INT32),
+                    SqlFunctionCategory.NUMERIC,
+                    "float#round,float#round2,decimal#round,decimal#round2",
+                    """
+                    runtime_aggtest/illarg_tests2/test_numeric_type_fn.py|
+                    runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""");
+        }
+
+        static RelDataType returnType(SqlOperatorBinding binding) {
+            if (binding.getOperandCount() == 1)
+                // A DECIMAL result has no fraction, so it has space for the additional digit
+                return requireNonNull(ReturnTypes.ARG0_OR_EXACT_NO_SCALE.inferReturnType(binding));
+            RelDataType type = requireNonNull(ReturnTypes.ARG0_NULLABLE.inferReturnType(binding));
+            return SqlTypeUtil.isDecimal(type) ? addDigit(binding.getTypeFactory(), type) : type;
+        }
+
+        /** The DECIMAL type with the scale of {@code type} and one more digit, if there is such a type */
+        static RelDataType addDigit(RelDataTypeFactory factory, RelDataType type) {
+            int precision = Math.min(type.getPrecision() + 1, DBSPTypeDecimal.MAX_PRECISION);
+            RelDataType result = factory.createSqlType(SqlTypeName.DECIMAL, precision, type.getScale());
+            return factory.createTypeWithNullability(result, type.isNullable());
+        }
+    }
+
     /** Calcite gives SIGN the type of its argument, which may not hold 1 or -1, e.g. DECIMAL(4, 4) */
     static class SignFunction extends NonOptimizedFunction {
         static final SignFunction INSTANCE = new SignFunction();
@@ -604,7 +634,8 @@ public class CustomFunctions {
             RelDataType type0 = operandTypes.get(0);
             boolean anyNull = type0.isNullable() || operandTypes.get(1).isNullable();
             if (type0.getSqlTypeName() == SqlTypeName.DECIMAL)
-                return opBinding.getTypeFactory().createTypeWithNullability(type0, anyNull);
+                return RoundFunction.addDigit(opBinding.getTypeFactory(),
+                        opBinding.getTypeFactory().createTypeWithNullability(type0, anyNull));
             int precision = DBSPTypeDecimal.MAX_PRECISION;
             int scale;
             if (SqlTypeName.INT_TYPES.contains(type0.getSqlTypeName()))

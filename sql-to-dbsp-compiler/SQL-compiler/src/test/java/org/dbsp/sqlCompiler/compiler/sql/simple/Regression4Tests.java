@@ -302,4 +302,27 @@ public class Regression4Tests extends SqlIoTest {
                  -1 |  1 | -1 |  1 |  1 | -1 | 1
                     |  1 |    |    |    | -1 | 1""");
     }
+
+    /** The result of ROUND and BROUND can have one more digit than the argument */
+    @Test
+    public void issue8556() {
+        // Validated on Postgres; BROUND validated on DuckDB, using ROUND_EVEN
+        var ccs = this.getCCS("""
+                CREATE TABLE t (d DECIMAL(4, 1), n INT, f DECIMAL(4, 4), w DECIMAL(38, 1));
+                CREATE VIEW v AS SELECT ROUND(d) AS r, ROUND(d, 0) AS r0, ROUND(d, -1) AS r1, ROUND(d, -3) AS r3,
+                ROUND(d, -4) AS r4, ROUND(d, n) AS rn, BROUND(d, 0) AS b, ROUND(f) AS f, ROUND(f, 2) AS f2, ROUND(w) AS w
+                FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES
+                (999.9, 0, 0.9999, 9999999999999999999999999999999999999.9),
+                (-999.9, -2, -0.9999, -9999999999999999999999999999999999999.5),
+                (2.5, 1, 0.5, 2.5), (-2.4, 5, -0.4999, 0.4), (NULL, 0, NULL, NULL);""", """
+                 r     | r0    | r1    | r3    | r4 | rn    | b     | f  | f2   | w | weight
+                -----------------------------------------------------------------------------
+                  1000 |  1000 |  1000 |  1000 | 0  |  1000 |  1000 |  1 |  1   |  10000000000000000000000000000000000000 | 1
+                 -1000 | -1000 | -1000 | -1000 | 0  | -1000 | -1000 | -1 | -1   | -10000000000000000000000000000000000000 | 1
+                     3 |     3 |     0 |     0 | 0  |   2.5 |     2 |  1 |  0.5 | 3 | 1
+                    -2 |    -2 |     0 |     0 | 0  |  -2.4 |    -2 |  0 | -0.5 | 0 | 1
+                       |       |       |       |    |       |       |    |      |   | 1""");
+    }
 }
