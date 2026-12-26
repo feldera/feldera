@@ -353,4 +353,20 @@ public class Regression4Tests extends SqlIoTest {
         this.runtimeConstantFail("SELECT ROUND(2147483647, -1)",
                 "Error converting DECIMAL(38,0) 2147483650 to INTEGER");
     }
+
+    /** TRUNC of an integer has the type of its argument, like TRUNCATE; the type was DOUBLE */
+    @Test
+    public void truncInteger() {
+        // Validated on DuckDB, where // divides integers
+        var ccs = this.getCCS("""
+                CREATE TABLE t (i INT, b BIGINT);
+                CREATE VIEW v AS SELECT CAST(TRUNC(i, 1) / 2 AS VARCHAR) AS h, CAST(TRUNC(b) AS VARCHAR) AS b,
+                CAST(TRUNC(b, -1) AS VARCHAR) AS b1
+                FROM t;""").withStringTrim();
+        ccs.step("INSERT INTO t VALUES (125, 9007199254740993), (NULL, NULL);", """
+                 h  | b                | b1               | weight
+                ------------------------------------------------
+                 62 | 9007199254740993 | 9007199254740990 | 1
+                NULL|NULL              |NULL              | 1""");
+    }
 }

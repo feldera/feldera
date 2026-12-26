@@ -117,6 +117,7 @@ public class CustomFunctions {
         this.functions.add(SplitPartFunction.INSTANCE);
         this.functions.add(ToIntFunction.INSTANCE);
         this.functions.add(ToJsonFunction.INSTANCE);
+        this.functions.add(TruncFunction.INSTANCE);
         this.functions.add(TryParseJsonFunction.INSTANCE);
         this.functions.add(VariantFilterFunction.DEEP);
         this.functions.add(VariantFilterFunction.INSTANCE);
@@ -402,6 +403,18 @@ public class CustomFunctions {
             int precision = Math.min(type.getPrecision() + 1, DBSPTypeDecimal.MAX_PRECISION);
             RelDataType result = factory.createSqlType(SqlTypeName.DECIMAL, precision, type.getScale());
             return factory.createTypeWithNullability(result, type.isNullable());
+        }
+    }
+
+    /** Another name for TRUNCATE.  Calcite's TRUNC converts integers to DOUBLE. */
+    static class TruncFunction extends CalciteFunctionClone {
+        static final TruncFunction INSTANCE = new TruncFunction();
+
+        private TruncFunction() {
+            super("TRUNC", SqlStdOperatorTable.TRUNCATE, "decimal#trunc,float#trunc",
+                    """
+                    runtime_aggtest/illarg_tests2/test_{date_time_fn,numeric_type_fn}.py|
+                    runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""");
         }
     }
 

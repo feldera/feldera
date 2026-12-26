@@ -26,6 +26,9 @@ Source edition can be found on github.
   - `ROUND(value, digits)` and `BROUND(value, digits)` have type
     `DECIMAL(p + 1, s)`, or `DECIMAL(38, s)` if `p` is 38.
 
+- Behavior change (SQL): `TRUNC` of a signed integer has the type of its
+  argument, like `TRUNCATE`. The type was `DOUBLE`.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

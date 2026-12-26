@@ -691,12 +691,6 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
             new Func(SqlLibraryOperators.SAFE_OFFSET, "SAFE_OFFSET", SqlLibrary.BIG_QUERY, "",
                     "runtime_aggtest/illarg_tests/test_arr_map_type_fn.py", false),
             // new Func(SqlLibraryOperators.ORDINAL, "ORDINAL", SqlLibrary.BIG_QUERY, "array", FunctionDocumentation.NO_FILE, false),
-            new Func(SqlLibraryOperators.TRUNC_BIG_QUERY, "TRUNC", SqlLibrary.BIG_QUERY,
-                    "decimal#trunc,float#trunc",
-                    """
-                    runtime_aggtest/illarg_tests2/test_{date_time_fn,numeric_type_fn}.py|
-                    runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py
-                    """, false),
             new Func(SqlLibraryOperators.MAP_CONTAINS_KEY, "MAP_CONTAINS_KEY", SqlLibrary.SPARK,
                     "map#map_contains_key",
                     "runtime_aggtest/illarg_tests/test_arr_map_type_fn.py", false),
