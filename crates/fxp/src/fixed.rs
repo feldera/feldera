@@ -447,6 +447,15 @@ impl<const P: usize, const S: usize> Fixed<P, S> {
             .unwrap_or_else(|| panic!("Could not round value {} to {} digits", self, n))
     }
 
+    /// Returns this value rounded to the nearest integer, with type `Fixed<P, 0>`.
+    /// This cannot overflow.
+    ///
+    /// If the value is halfway between two integers, rounds away from zero.
+    pub fn int_round(&self) -> Fixed<P, 0> {
+        let rounded = round_inner(self.0, S as i32, 0, Halfway::AwayFromZero).unwrap();
+        Fixed::<P, 0>::new(rounded / Self::scale(), 0i32).unwrap()
+    }
+
     /// Returns this value rounded to `n` digits after the decimal point, or
     /// `None` if rounding caused overflow, `n` may be negative.  If the value
     /// is halfway between two integers, rounds toward an even least significant
@@ -1439,7 +1448,7 @@ mod test {
 
     use num_traits::{CheckedAdd, CheckedDiv, CheckedMul, CheckedSub};
 
-    use crate::{Fixed, OutOfRange};
+    use crate::{Fixed, OutOfRange, pow10};
 
     type F = Fixed<10, 2>;
     fn f(n: f64) -> F {
@@ -2071,6 +2080,22 @@ mod test {
         test(-99_999_999.1, Some(-99_999_999.0));
         test(-99_999_999.5, None);
         test(-99_999_999.6, None);
+    }
+
+    #[test]
+    fn int_round() {
+        fn test<const P: usize, const S: usize>(value: Fixed<P, S>, expected: i128) {
+            assert_eq!(value.int_round().0, expected);
+            assert_eq!((-value).int_round().0, -expected);
+        }
+        test(Fixed::<3, 1>::new(24, 1).unwrap(), 2);
+        test(Fixed::<3, 1>::new(25, 1).unwrap(), 3);
+        // The result has one more digit before the decimal point.
+        test(Fixed::<3, 1>::MAX, 100);
+        test(Fixed::<38, 1>::MAX, pow10(37));
+        test(Fixed::<38, 38>::MAX, 1);
+        // The value has no fraction.
+        test(Fixed::<38, 0>::MAX, pow10(38) - 1);
     }
 
     #[test]

@@ -19,6 +19,13 @@ Source edition can be found on github.
 - Behavior change (SQL): `SIGN` of a `DECIMAL` value has type `DECIMAL(1, 0)`
   instead of the type of its argument, which cannot always hold 1 or -1.
 
+- Behavior change (SQL): the result of `ROUND` and `BROUND` of a
+  `DECIMAL(p, s)` value has a different type, because rounding can add a
+  digit.
+  - `ROUND(value)` has type `DECIMAL(p, 0)`, like `CEIL` and `FLOOR`.
+  - `ROUND(value, digits)` and `BROUND(value, digits)` have type
+    `DECIMAL(p + 1, s)`, or `DECIMAL(38, s)` if `p` is 38.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
