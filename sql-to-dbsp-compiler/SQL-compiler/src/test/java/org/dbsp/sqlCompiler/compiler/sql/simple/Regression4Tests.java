@@ -118,4 +118,24 @@ public class Regression4Tests extends SqlIoTest {
                  0.0e100 | 0 | 0 | 0 | 1
                  0e-39   | 0 | 0 | 0 | 1""");
     }
+
+    /** OVERLAY replaces the rest of the value when FROM + FOR is larger than an INT */
+    @Test
+    public void issue8579() {
+        // Validated on HSQLDB; Postgres reports an overflow for the last two rows
+        var ccs = this.getCCS("""
+                CREATE TABLE t (s VARCHAR, b VARBINARY, n INT);
+                CREATE VIEW v AS SELECT n, OVERLAY(s PLACING 'XX' FROM 2 FOR n) AS s, OVERLAY(b PLACING x'FFEE' FROM 2 FOR n) AS b
+                FROM t;""").withStringTrim();
+        ccs.step("""
+                INSERT INTO t VALUES
+                ('hello', x'0102030405', 3), ('hello', x'0102030405', 2147483645),
+                ('hello', x'0102030405', 2147483646), ('hello', x'0102030405', 2147483647);""", """
+                 n          | s    | b        | weight
+                ---------------------------------------
+                 3          | hXXo | 01ffee05 | 1
+                 2147483645 | hXX  | 01ffee   | 1
+                 2147483646 | hXX  | 01ffee   | 1
+                 2147483647 | hXX  | 01ffee   | 1""");
+    }
 }
