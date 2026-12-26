@@ -2018,7 +2018,7 @@ mod test {
     use crate::{auth::fetch_jwk_oidc_keys, config::CommonConfig};
     use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
     use rsa::pkcs8::EncodePublicKey;
-    use rsa::{RsaPrivateKey, RsaPublicKey};
+    use rsa::{PrivateKey, PublicKey};
 
     /// The session endpoint is the one route a login with no resolvable acting
     /// tenant may reach, so the console can drive its tenant picker. The
@@ -2054,7 +2054,7 @@ mod test {
     }
 
     async fn setup(claim: OidcClaim) -> (String, DecodingKey) {
-        let rsa = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let rsa = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("rsa01".to_owned());
 
@@ -2066,7 +2066,7 @@ mod test {
         )
         .unwrap();
         let decoding_key = DecodingKey::from_rsa_pem(
-            RsaPublicKey::from(&rsa)
+            PublicKey::from(&rsa)
                 .to_public_key_pem(LineEnding::LF)
                 .unwrap()
                 .as_bytes(),
@@ -2606,11 +2606,11 @@ mod test {
     fn jwks_and_token() -> (serde_json::Value, String) {
         use rsa::traits::PublicKeyParts;
 
-        let rsa = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let rsa = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let b64 = |bytes: Vec<u8>| super::URL_SAFE_NO_PAD.encode(bytes);
         let jwks = serde_json::json!({ "keys": [{
             "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rsa01",
-            "n": b64(rsa.n().to_bytes_be()), "e": b64(rsa.e().to_bytes_be()),
+            "n": b64(rsa.n_bytes().into()), "e": b64(rsa.e_bytes().into()),
         }] });
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("rsa01".to_string());
@@ -2915,14 +2915,14 @@ mod test {
         const TRUSTED: &str = "https://trusted.example.com";
         const SLOW: &str = "https://slow.example.com";
         const OPERATOR: &str = "https://operator.example.com";
-        let pem = |rsa: &RsaPrivateKey| {
+        let pem = |rsa: &PrivateKey| {
             EncodingKey::from_rsa_pem(rsa.to_pkcs1_pem(LineEnding::LF).unwrap().as_bytes()).unwrap()
         };
-        let issuer_rsa = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let issuer_rsa = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let issuer_key = pem(&issuer_rsa);
-        let forged_key = pem(&RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap());
+        let forged_key = pem(&PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap());
         let public_key = DecodingKey::from_rsa_pem(
-            RsaPublicKey::from(&issuer_rsa)
+            PublicKey::from(&issuer_rsa)
                 .to_public_key_pem(LineEnding::LF)
                 .unwrap()
                 .as_bytes(),
@@ -3087,7 +3087,7 @@ mod test {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let rsa = RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
+        let rsa = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
         let b64 = |bytes: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let issuer = MockServer::start().await;
         let floor = super::FEDERATED_REJECTION_FLOOR;
@@ -3107,7 +3107,7 @@ mod test {
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({ "keys": [{
                 "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "rsa01",
-                "n": b64(rsa.n().to_bytes_be()), "e": b64(rsa.e().to_bytes_be()),
+                "n": b64(rsa.n_bytes().into()), "e": b64(rsa.e_bytes().into()),
             }] })),
             )
             .mount(&issuer)
