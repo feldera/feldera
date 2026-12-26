@@ -17,7 +17,7 @@ use feldera_types::error::debug_detail;
 use feldera_types::panic_summary::panic_with_summary;
 use feldera_types::{deserialize_without_context, serialize_without_context};
 use itertools::Itertools;
-use like::{Escape, Like};
+use like::Escape;
 use md5::{Digest, Md5};
 use regex::Regex;
 use rkyv::{
@@ -329,9 +329,66 @@ pub fn trim_trailing_s_s(remove: SqlString, value: SqlString) -> SqlString {
 
 some_polymorphic_function2!(trim_trailing, s, SqlString, s, SqlString, SqlString);
 
+/// True if `value` matches the `LIKE` pattern `pattern`.  If `ESCAPED`, a backslash turns the
+/// next character of the pattern into a literal, as in the result of `escape_pattern`.
+fn like_matches<const ESCAPED: bool>(value: &str, pattern: &str) -> bool {
+    let (value, pattern) = (value.as_bytes(), pattern.as_bytes());
+    // The offset of the character that follows the one at offset `v` of `value`
+    let next_char = |v: usize| {
+        let is_continuation = |byte: &&u8| (**byte & 0xC0) == 0x80;
+        v + 1 + value[v + 1..].iter().take_while(is_continuation).count()
+    };
+    // The offset of the literal byte for the pattern element at `p`
+    let literal = |p: usize| {
+        if ESCAPED && pattern[p] == b'\\' {
+            p + 1
+        } else {
+            p
+        }
+    };
+    // The first offset in `value`, starting at `v`, where the pattern element at `p` can match
+    let find = |v: usize, p: usize| match pattern[p] {
+        b'%' | b'_' => v,
+        _ => {
+            let byte = pattern[literal(p)];
+            let distance = value[v..].iter().position(|b| *b == byte);
+            distance.map_or(value.len(), |distance| v + distance)
+        }
+    };
+
+    let (mut v, mut p) = (0, 0);
+    // The offsets after the last '%'.  The '%'s before the last one never have to match more.
+    let mut after_percent = None;
+    while v < value.len() {
+        match pattern.get(p) {
+            Some(b'%') => {
+                p += 1;
+                if p == pattern.len() {
+                    return true;
+                }
+                v = find(v, p);
+                after_percent = Some((v, p));
+            }
+            Some(b'_') => (v, p) = (next_char(v), p + 1),
+            Some(_) if pattern[literal(p)] == value[v] => (v, p) = (v + 1, literal(p) + 1),
+            _ => {
+                let Some((percent_v, percent_p)) = after_percent else {
+                    return false;
+                };
+                // The last '%' matches more characters
+                p = percent_p;
+                v = find(next_char(percent_v), p);
+                after_percent = Some((v, p));
+            }
+        }
+    }
+    // The rest of the pattern must match the empty string
+    pattern[p..].iter().all(|byte| *byte == b'%')
+}
+
 #[doc(hidden)]
 pub fn like2__(value: SqlString, pattern: SqlString) -> bool {
-    Like::<false>::like(value.str(), pattern.str()).unwrap()
+    like_matches::<false>(value.str(), pattern.str())
 }
 
 some_function2!(like2, SqlString, SqlString, bool);
@@ -363,7 +420,7 @@ fn escape_pattern(operator: &str, pattern: &SqlString, escape: &SqlString) -> St
 #[doc(hidden)]
 pub fn like3___(value: SqlString, pattern: SqlString, escape: SqlString) -> bool {
     let escaped = escape_pattern("LIKE", &pattern, &escape);
-    Like::<true>::like(value.str(), &escaped).unwrap()
+    like_matches::<true>(value.str(), &escaped)
 }
 
 some_function3!(like3, SqlString, SqlString, SqlString, bool);
@@ -371,11 +428,7 @@ some_function3!(like3, SqlString, SqlString, SqlString, bool);
 #[doc(hidden)]
 pub fn ilike2__(value: SqlString, pattern: SqlString) -> bool {
     // Convert both the value and the pattern to lowercase for case-insensitive comparison
-    Like::<false>::like(
-        value.str().to_lowercase().as_str(),
-        pattern.str().to_lowercase().as_str(),
-    )
-    .unwrap()
+    like_matches::<false>(&value.str().to_lowercase(), &pattern.str().to_lowercase())
 }
 
 some_function2!(ilike2, SqlString, SqlString, bool);
@@ -384,11 +437,7 @@ some_function2!(ilike2, SqlString, SqlString, bool);
 pub fn ilike3___(value: SqlString, pattern: SqlString, escape: SqlString) -> bool {
     // The escape character is case-sensitive, so convert to lowercase after escaping
     let escaped = escape_pattern("ILIKE", &pattern, &escape);
-    Like::<true>::like(
-        value.str().to_lowercase().as_str(),
-        escaped.to_lowercase().as_str(),
-    )
-    .unwrap()
+    like_matches::<true>(&value.str().to_lowercase(), &escaped.to_lowercase())
 }
 
 some_function3!(ilike3, SqlString, SqlString, SqlString, bool);
@@ -1156,8 +1205,9 @@ some_polymorphic_function2!(xxhash, s, SqlString, i64, i64, i64);
 #[cfg(test)]
 mod test {
     use crate::SqlString;
-    use crate::string::{ilike3___, like3___};
+    use crate::string::{ilike3___, like_matches, like3___};
     use feldera_types::panic_summary::catch_with_summary;
+    use like::Like;
     use rkyv::{option::ArchivedOption, string::ArchivedString};
 
     /// The panic for an invalid escape quotes the pattern in its message, and not in its summary.
@@ -1191,6 +1241,43 @@ mod test {
                     "Invalid pattern in {operator} [value withheld] ESCAPE [value withheld]: {reason}"
                 )
             );
+        }
+    }
+
+    /// All the strings with at most `length` elements of `alphabet`
+    fn strings(alphabet: &[&str], length: usize) -> Vec<String> {
+        let mut result = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..length {
+            let end = result.len();
+            for i in start..end {
+                for element in alphabet {
+                    result.push(format!("{}{element}", result[i]));
+                }
+            }
+            start = end;
+        }
+        result
+    }
+
+    /// Validated on the crate `like`, a translation of the Postgres implementation
+    #[test]
+    fn like_agrees_with_the_like_crate() {
+        // 'é' and 'è' differ only in their second byte
+        let values = strings(&["a", "é", "è", "%", "\\"], 4);
+        for pattern in strings(&["a", "é", "%", "_", "\\"], 4) {
+            for value in &values {
+                let expected = Like::<false>::like(value.as_str(), &pattern).unwrap();
+                let actual = like_matches::<false>(value, &pattern);
+                assert_eq!(actual, expected, "'{value}' LIKE '{pattern}'");
+            }
+        }
+        for pattern in strings(&["a", "é", "%", "_", "\\%", "\\\\"], 4) {
+            for value in &values {
+                let expected = Like::<true>::like(value.as_str(), &pattern).unwrap();
+                let actual = like_matches::<true>(value, &pattern);
+                assert_eq!(actual, expected, "'{value}' LIKE '{pattern}' ESCAPE '\\'");
+            }
         }
     }
 
