@@ -59,6 +59,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 /** Serializes an inner node as a JSON string.
@@ -464,6 +465,9 @@ public class ToJsonInnerVisitor extends InnerVisitor {
         if (node.value != null) {
             this.property("value");
             this.stream.append(node.value.toString());
+            // The UTC time.  The reader of the JSON may have other time zone data than this JVM.
+            this.property("micros");
+            this.stream.append(Objects.requireNonNull(node.getMicros()).toString());
         }
         super.postorder(node);
     }

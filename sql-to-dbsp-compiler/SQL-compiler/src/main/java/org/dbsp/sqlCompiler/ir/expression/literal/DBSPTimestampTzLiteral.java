@@ -105,6 +105,9 @@ public final class DBSPTimestampTzLiteral extends DBSPLiteral {
         }
     }
 
+    /** Microseconds since 1970-01-01 00:00:00 UTC, according to the time zone data of this JVM.
+     * A local time that the zone has twice, when the clocks go back, is the earlier one.  Calcite
+     * rejects a local time that the zone skips, when the clocks go forward. */
     @Nullable
     public Long getMicros() {
         if (this.value == null)
