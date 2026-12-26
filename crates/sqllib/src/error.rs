@@ -15,7 +15,7 @@ use thiserror::Error;
 /// | [`Self::with_summary`] | The given summary |
 /// | [`Self::without_values`], [`Self::fixed`] | The message: it has no value |
 /// | [`Self::from_string`], [`Self::from_strng`] | None: the message can quote values |
-#[derive(Error, Debug)]
+#[derive(Clone, Error, Debug)]
 pub enum SqlRuntimeError {
     /// An error whose message can quote values of the data.
     #[error("{0}")]
