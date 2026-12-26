@@ -361,12 +361,11 @@ some_polymorphic_function2!(truncate [const P: usize, const S: usize], SqlDecima
 #[doc(hidden)]
 pub fn sign_SqlDecimal<const P: usize, const S: usize>(
     value: SqlDecimal<P, S>,
-) -> SqlDecimal<P, S> {
-    // unwrap should always be safe
-    value.sign().convert().unwrap()
+) -> SqlDecimal<1, 0> {
+    value.sign()
 }
 
-some_polymorphic_function1!(sign [const P: usize, const S: usize], SqlDecimal, SqlDecimal<P, S>, SqlDecimal<P, S>);
+some_polymorphic_function1!(sign [const P: usize, const S: usize], SqlDecimal, SqlDecimal<P, S>, SqlDecimal<1, 0>);
 
 #[doc(hidden)]
 pub fn decimal_to_integer_<const P: usize, const S: usize>(dec: SqlDecimal<P, S>) -> i128 {
