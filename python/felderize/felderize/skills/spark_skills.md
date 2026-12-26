@@ -453,7 +453,7 @@ GROUP BY CAST(v['user_id'] AS VARCHAR);
 | `CEIL(x)` | Same | → [GBD-CEIL-FLOOR] |
 | `FLOOR(x)` | Same | → [GBD-CEIL-FLOOR] |
 | `ROUND(x, d)` | Same | |
-| `BROUND(x, d)` | Same | Banker's rounding (half-to-even); Feldera supports decimal only. When Spark uses `bround(col, n)::Decimal(p,s)`, translate as `CAST(BROUND(col, n) AS DECIMAL(p,s))` — the cast applies to the **result**, never the input. **Never drop the `::Decimal` cast** — always preserve it on the BROUND result. |
+| `BROUND(x, d)` | Same | Banker's rounding (half-to-even) of a `DECIMAL` or an integer. If `x` is a `FLOAT` or `DOUBLE`, cast it to `DECIMAL`, and cast the result back to the type of `x`: `CAST(BROUND(CAST(x AS DECIMAL(38, 18)), d) AS DOUBLE)`. When Spark uses `bround(col, n)::Decimal(p,s)`, translate as `CAST(BROUND(col, n) AS DECIMAL(p,s))` — this cast applies to the **result**, and a `FLOAT` or `DOUBLE` input still needs its own cast. **Never drop the `::Decimal` cast** — always preserve it on the BROUND result. |
 | `MOD(a, b)` / `a % b` | Same | Supported for both integer and DECIMAL |
 | `LN(x)` | `LN(GREATEST(x, 0))` | Guard against negative input. → [GBD-LOG-DOMAIN] |
 | `LOG10(x)` | `LOG10(GREATEST(x, 0))` | Guard against negative input. → [GBD-LOG-DOMAIN] |

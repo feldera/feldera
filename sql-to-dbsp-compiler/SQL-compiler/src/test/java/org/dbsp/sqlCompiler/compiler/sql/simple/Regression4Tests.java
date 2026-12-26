@@ -393,4 +393,24 @@ public class Regression4Tests extends SqlIoTest {
                     "Supported form(s): DATEDIFF(<unit>, <DATE>, <DATE>)\n" +
                     "TIMESTAMPDIFF(<unit>, <TIMESTAMP>, <TIMESTAMP>)");
     }
+
+    /** BROUND needs exact values: REAL and DOUBLE cannot represent most ties */
+    @Test
+    public void issue8560() {
+        // Validated on DuckDB, using ROUND_EVEN
+        var ccs = this.getCCS("""
+                CREATE TABLE t (d DOUBLE, r REAL, i INT, u INT UNSIGNED);
+                CREATE VIEW v AS SELECT BROUND(CAST(d AS DECIMAL(10, 4)), 1) AS d, BROUND(CAST(r AS DECIMAL(10, 4)), 1) AS r,
+                BROUND(i, -1) AS i, BROUND(u, -1) AS u, BROUND(NULL, 1) AS n FROM t;""");
+        ccs.step("INSERT INTO t VALUES (45.55, 11.25, 25, 35), (0.5, -11.25, -35, 45);", """
+                 d    | r     | i   | u  | n | weight
+                -------------------------------------
+                 45.6 |  11.2 |  20 | 40 |   | 1
+                  0.5 | -11.2 | -40 | 40 |   | 1""");
+        for (String argument: Linq.list("d", "r", "45.55e0", "i + d"))
+            this.statementsFailingInCompilation(
+                    "CREATE TABLE t (d DOUBLE, r REAL, i INT);\n" +
+                    "CREATE VIEW v AS SELECT BROUND(" + argument + ", 1) FROM t;",
+                    "Supported form(s): DECIMAL, INTEGER");
+    }
 }

@@ -32,6 +32,9 @@ Source edition can be found on github.
 - Behavior change (SQL): `DATEDIFF(HOUR, left, right)` of `TIMESTAMP` values
   is an error; it ignored the time of the values. Use `TIMESTAMPDIFF`.
 
+- Behavior change (SQL): `BROUND` of a `REAL` or `DOUBLE` value is an error;
+  it ignored the fraction of the value. Cast the value to `DECIMAL` first.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
