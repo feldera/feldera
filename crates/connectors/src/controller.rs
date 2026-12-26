@@ -12916,15 +12916,25 @@ impl InputConsumer for InputProbe {
             .controller
             .commit_transaction_from_connector(&self.endpoint_name)
         {
-            self.controller.input_transport_error(
-                self.endpoint_id,
-                &self.endpoint_name,
-                false,
-                anyhow!(format!(
-                    "connector attempted to commit a transaction, but failed: {error}"
-                )),
-                Some("connector_commit_transaction"),
-            );
+            // A fatal error already ended this transaction (see `error`).
+            let ended_by_failure = matches!(error, ControllerError::NoTransactionInProgress)
+                && self
+                    .controller
+                    .status
+                    .input_status()
+                    .get(&self.endpoint_id)
+                    .is_some_and(|status| status.fatal_error.lock().unwrap().is_some());
+            if !ended_by_failure {
+                self.controller.input_transport_error(
+                    self.endpoint_id,
+                    &self.endpoint_name,
+                    false,
+                    anyhow!(format!(
+                        "connector attempted to commit a transaction, but failed: {error}"
+                    )),
+                    Some("connector_commit_transaction"),
+                );
+            }
         }
 
         self.transaction_in_progress.store(false, Ordering::Release);

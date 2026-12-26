@@ -854,6 +854,86 @@ pub fn localfs_input_test_snapshot_groups_bad_filter(engine: &dyn PipelineTestEn
     pipeline.stop().unwrap();
 }
 
+/// A read or parse panic fails the connector and ends its transaction (#6029).
+#[engine_test(cfg(feature = "iceberg-tests-fs"))]
+pub fn localfs_input_test_reader_panic(engine: &dyn PipelineTestEngine) {
+    use feldera_adapterlib::test::{PanicSite, clear_panic, panic_after};
+    use feldera_types::suspend::{PermanentSuspendError, SuspendError};
+    use std::time::Duration;
+
+    let data = data(4 * GROUP_TEST_ROWS_PER_FILE);
+    let (metadata_path, _files) = create_localfs_table_of_files(&data);
+    for (site, operations) in [(PanicSite::Read, 0), (PanicSite::Parse, 1)] {
+        panic_after(site, &metadata_path, operations);
+        let output_file = NamedTempFile::new().unwrap();
+        let (pipeline, errors) = iceberg_input_pipeline_with_storage(
+            engine,
+            &lateness_relation(),
+            &[],
+            json!({"metadata_location": metadata_path, "mode": "snapshot",
+                   "transaction_mode": "snapshot", "num_parsers": 1}),
+            &output_file.path().display().to_string(),
+            None,
+            false,
+        );
+        pipeline.start();
+
+        let error = errors
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{site:?}: the panic did not fail the connector"));
+        assert!(
+            error.contains("the Iceberg reader stopped after a panic"),
+            "{site:?}: {error}"
+        );
+        let status = || pipeline.input_endpoint_status("test_input1").unwrap();
+        assert!(status().fatal_error.is_some(), "{site:?}");
+        // A read panic queues nothing. A parse panic stops after the earlier batches.
+        wait(
+            || {
+                let records = status().metrics.total_records;
+                pipeline.api_status(false).global_metrics.transaction_status
+                    == TransactionStatus::NoTransaction
+                    && status().metrics.buffered_records == 0
+                    && match site {
+                        PanicSite::Read => records == 0,
+                        PanicSite::Parse => records > 0 && records < data.len() as u64,
+                    }
+            },
+            30_000,
+        )
+        .unwrap_or_else(|_| {
+            panic!(
+                "{site:?}: the transaction stayed open, or the input did not stop at the panic ({} records)",
+                status().metrics.total_records
+            )
+        });
+        // Rows of the failed read are in the circuit, so no checkpoint may resume before them.
+        // A panic between reads keeps the last complete position.
+        let barrier = || {
+            matches!(pipeline.can_checkpoint(), Err(SuspendError::Permanent(errors))
+                if errors.iter().any(|e| matches!(e, PermanentSuspendError::FailedInputEndpointBarrier(_))))
+        };
+        if site == PanicSite::Parse {
+            wait(barrier, 30_000)
+                .unwrap_or_else(|_| panic!("{site:?}: a checkpoint is possible after the panic"));
+        }
+        // The result must last, also after the panic entry is flushed.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert_eq!(
+            barrier(),
+            site == PanicSite::Parse,
+            "{site:?}: wrong checkpoint barrier after the panic"
+        );
+        assert!(
+            errors.recv_timeout(Duration::from_secs(1)).is_err(),
+            "{site:?}: a second error"
+        );
+
+        pipeline.stop().unwrap();
+        clear_panic(site, &metadata_path);
+    }
+}
+
 /// `snapshot_last_task` of the completed frontier, if any.
 fn snapshot_group_position(pipeline: &Controller) -> Option<Value> {
     pipeline

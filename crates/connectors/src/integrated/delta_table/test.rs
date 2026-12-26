@@ -11170,6 +11170,179 @@ pub fn snapshot_chunks_transaction_test(engine: &dyn PipelineTestEngine) {
     })
 }
 
+/// A read or parse panic fails the connector and ends its transaction (#6029).
+#[engine_test]
+pub fn reader_panic_fails_the_connector_test(engine: &dyn PipelineTestEngine) {
+    use feldera_adapterlib::test::{PanicSite, clear_panic, panic_after};
+    use feldera_types::adapter_stats::TransactionStatus;
+    use feldera_types::suspend::{PermanentSuspendError, SuspendError};
+
+    const ROWS_PER_FILE: i64 = 2;
+
+    run_async(async {
+        init_logging();
+        for (config, site, operations, records) in [
+            (json!({"mode": "snapshot"}), PanicSite::Read, 0, 0),
+            (
+                json!({"mode": "follow", "version": 0, "transaction_mode": "catchup"}),
+                PanicSite::Read,
+                1,
+                ROWS_PER_FILE,
+            ),
+            (
+                // One parser, so that only the first batch parses.
+                json!({"mode": "snapshot", "batch_size": 1, "num_parsers": 1}),
+                PanicSite::Parse,
+                1,
+                1,
+            ),
+            (
+                // Version 0 completes, and one row of version 1 is read.
+                json!({"mode": "follow", "version": 0, "batch_size": 1, "num_parsers": 1}),
+                PanicSite::Parse,
+                3,
+                3,
+            ),
+        ] {
+            let table_dir = TempDir::new().unwrap();
+            let table_uri = table_dir.path().display().to_string();
+            write_table_of_files(&table_uri, 3, ROWS_PER_FILE).await;
+            panic_after(site, &table_uri, operations);
+
+            let errors = Arc::new(Mutex::new(Vec::new()));
+            let errors_clone = errors.clone();
+            let output_file = NamedTempFile::new().unwrap();
+            let pipeline = try_delta_table_input_pipeline(
+                engine,
+                &table_uri,
+                &relation(),
+                &serde_json::from_value(config.clone()).unwrap(),
+                &output_file.path().display().to_string(),
+                Box::new(move |error, _| errors_clone.lock().unwrap().push(error.to_string())),
+            )
+            .unwrap();
+            pipeline.start();
+
+            let fatal_error = || {
+                pipeline
+                    .input_endpoint_status(DELTA_TEST_INPUT_ENDPOINT)
+                    .unwrap()
+                    .fatal_error
+            };
+            wait(|| fatal_error().is_some(), 30_000)
+                .unwrap_or_else(|_| panic!("{config}: the panic did not fail the connector"));
+            assert!(
+                fatal_error()
+                    .unwrap()
+                    .contains("the Delta Lake reader stopped after a panic"),
+                "{config}: {:?}",
+                fatal_error()
+            );
+            wait(
+                || {
+                    let metrics = pipeline
+                        .input_endpoint_status(DELTA_TEST_INPUT_ENDPOINT)
+                        .unwrap()
+                        .metrics;
+                    pipeline.api_status(false).global_metrics.transaction_status
+                        == TransactionStatus::NoTransaction
+                        && metrics.total_records == records as u64
+                        && metrics.buffered_records == 0
+                },
+                30_000,
+            )
+            .unwrap_or_else(|_| {
+                panic!("{config}: the transaction stayed open, or rows read before the panic are missing")
+            });
+            // Rows of the failed read are in the circuit, so no checkpoint may resume before them.
+            // A panic between reads keeps the last complete position.
+            let barrier = || {
+                matches!(pipeline.can_checkpoint(), Err(SuspendError::Permanent(errors))
+                    if errors.iter().any(|e| matches!(e, PermanentSuspendError::FailedInputEndpointBarrier(_))))
+            };
+            if site == PanicSite::Parse {
+                wait(barrier, 30_000).unwrap_or_else(|_| {
+                    panic!("{config}: a checkpoint is possible after the panic")
+                });
+            }
+            // The result must last, also after the panic entry is flushed.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            assert_eq!(
+                barrier(),
+                site == PanicSite::Parse,
+                "{config}: wrong checkpoint barrier after the panic"
+            );
+            // The controller records the fatal error before it calls the callback.
+            wait(|| !errors.lock().unwrap().is_empty(), 30_000)
+                .unwrap_or_else(|_| panic!("{config}: no error was reported"));
+            let errors = errors.lock().unwrap().clone();
+            assert_eq!(errors.len(), 1, "{config}: {errors:?}");
+            assert!(
+                errors[0].contains("the Delta Lake reader stopped after a panic"),
+                "{config}: {errors:?}"
+            );
+
+            pipeline.stop().unwrap();
+            clear_panic(site, &table_uri);
+        }
+    })
+}
+
+/// A parse panic that still runs when the read fails must fail the connector.
+#[engine_test]
+pub fn parse_panic_then_read_error_fails_the_connector_test(engine: &dyn PipelineTestEngine) {
+    use feldera_adapterlib::test::{PanicSite, clear_panic, panic_after};
+
+    run_async(async {
+        init_logging();
+        let table_dir = TempDir::new().unwrap();
+        let table_uri = table_dir.path().display().to_string();
+        write_table_of_files(&table_uri, 2, 1).await;
+        // The reader takes the newest file first, so the file of version 1 is read second.
+        let log =
+            std::fs::read_to_string(table_dir.path().join(format!("_delta_log/{:020}.json", 1)))
+                .unwrap();
+        let hidden = log
+            .lines()
+            .find_map(|line| {
+                let action: Value = serde_json::from_str(line).unwrap();
+                action["add"]["path"].as_str().map(str::to_string)
+            })
+            .unwrap();
+        let restore = hide_file(table_dir.path(), &hidden);
+        panic_after(PanicSite::Parse, &table_uri, 0);
+
+        let config = json!({"mode": "snapshot", "scan_parallelism": 1, "num_parsers": 1,
+                            "batch_size": 1, "max_retries": 0, "transaction_mode": "none"});
+        let output_file = NamedTempFile::new().unwrap();
+        let pipeline = try_delta_table_input_pipeline(
+            engine,
+            &table_uri,
+            &relation(),
+            &serde_json::from_value(config).unwrap(),
+            &output_file.path().display().to_string(),
+            Box::new(|_, _| {}),
+        )
+        .unwrap();
+        pipeline.start();
+        let fatal_error = || {
+            pipeline
+                .input_endpoint_status(DELTA_TEST_INPUT_ENDPOINT)
+                .unwrap()
+                .fatal_error
+        };
+        wait(|| fatal_error().is_some(), 30_000).expect("the connector did not fail");
+        let error = fatal_error().unwrap();
+        pipeline.stop().unwrap();
+        clear_panic(PanicSite::Parse, &table_uri);
+        restore();
+        assert!(
+            error.contains("the Delta Lake reader stopped after a panic"),
+            "the parse panic was lost: {error}"
+        );
+    })
+}
+
 /// A snapshot read in groups of files finds files whose paths hold a
 /// partition value that the path must percent-encode.
 #[engine_test]
