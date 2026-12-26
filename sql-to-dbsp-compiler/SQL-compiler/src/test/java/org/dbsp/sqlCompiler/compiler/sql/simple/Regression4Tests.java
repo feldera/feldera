@@ -175,4 +175,23 @@ public class Regression4Tests extends SqlIoTest {
                  zabb | false | true  | zabb | X    | zX  | 1
                  abbc | false | true  | abbc | aXXc | Xc  | 1""");
     }
+
+    /** TIMESTAMP_TRUNC to QUARTER of a nullable value */
+    @Test
+    public void issue8581Quarter() {
+        // Validated on Postgres, using DATE_TRUNC in time zone UTC
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a TIMESTAMP, z TIMESTAMP WITH TIME ZONE);
+                CREATE VIEW v AS SELECT TIMESTAMP_TRUNC(a, QUARTER) AS a, TIMESTAMP_TRUNC(z, QUARTER) AS z FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES
+                ('2024-05-17 10:20:30.5', TIMESTAMP WITH TIME ZONE '2024-05-17 10:20:30.5 UTC'),
+                ('2024-12-31 12:00:00', TIMESTAMP WITH TIME ZONE '2024-06-30 23:00:00 America/New_York'),
+                (NULL, NULL);""", """
+                 a                   | z                       | weight
+                -------------------------------------------------------
+                 2024-04-01 00:00:00 | 2024-04-01 00:00:00 UTC | 1
+                 2024-10-01 00:00:00 | 2024-07-01 00:00:00 UTC | 1
+                NULL                 |NULL                     | 1""");
+    }
 }

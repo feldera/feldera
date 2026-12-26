@@ -3873,6 +3873,7 @@ some_polymorphic_function1!(timestamp_trunc_millennium, Timestamp, Timestamp, Ti
 some_polymorphic_function1!(timestamp_trunc_century, Timestamp, Timestamp, Timestamp);
 some_polymorphic_function1!(timestamp_trunc_decade, Timestamp, Timestamp, Timestamp);
 some_polymorphic_function1!(timestamp_trunc_year, Timestamp, Timestamp, Timestamp);
+some_polymorphic_function1!(timestamp_trunc_quarter, Timestamp, Timestamp, Timestamp);
 some_polymorphic_function1!(timestamp_trunc_month, Timestamp, Timestamp, Timestamp);
 some_polymorphic_function1!(timestamp_trunc_week, Timestamp, Timestamp, Timestamp);
 some_polymorphic_function1!(timestamp_trunc_day, Timestamp, Timestamp, Timestamp);
@@ -3899,6 +3900,12 @@ some_polymorphic_function1!(
     TimestampTz
 );
 some_polymorphic_function1!(timestamp_trunc_year, TimestampTz, TimestampTz, TimestampTz);
+some_polymorphic_function1!(
+    timestamp_trunc_quarter,
+    TimestampTz,
+    TimestampTz,
+    TimestampTz
+);
 some_polymorphic_function1!(timestamp_trunc_month, TimestampTz, TimestampTz, TimestampTz);
 some_polymorphic_function1!(timestamp_trunc_week, TimestampTz, TimestampTz, TimestampTz);
 some_polymorphic_function1!(timestamp_trunc_day, TimestampTz, TimestampTz, TimestampTz);
