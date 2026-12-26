@@ -155,4 +155,24 @@ public class Regression4Tests extends SqlIoTest {
                  3      | true | false | true | true | 1
                  100000 | true | false | true | true | 1""");
     }
+
+    /** Bugs of the regex crates: negated Unicode properties, and wrong positions of a match */
+    @Test
+    public void issue8576() {
+        // Validated on DuckDB, which writes \P{L} for \p{gc!=Letter}
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a VARCHAR);
+                CREATE VIEW v AS SELECT a, a RLIKE '\\p{gc!=Letter}' AS l, a RLIKE '\\p{sc!=Greek}' AS g,
+                REGEXP_REPLACE(a, '\\p{gc!=Letter}', '.') AS r,
+                REGEXP_REPLACE(a, '.abb|b', 'X') AS x, REGEXP_REPLACE(a, 'ab*b|ab*c', 'X') AS y
+                FROM t;""").withStringTrim();
+        ccs.step("INSERT INTO t VALUES ('!!'), ('αβγ'), ('a1β'), ('zabb'), ('abbc');", """
+                 a    | l     | g     | r    | x    | y   | weight
+                ---------------------------------------------------
+                 !!   | true  | true  | ..   | !!   | !!  | 1
+                 αβγ  | false | false | αβγ  | αβγ  | αβγ | 1
+                 a1β  | true  | true  | a.β  | a1β  | a1β | 1
+                 zabb | false | true  | zabb | X    | zX  | 1
+                 abbc | false | true  | abbc | aXXc | Xc  | 1""");
+    }
 }
