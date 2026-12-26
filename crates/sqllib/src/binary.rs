@@ -618,7 +618,7 @@ pub fn binary_overlay4____(
     } else {
         let mut result = binary_substring3___(source.clone(), 1, position - 1);
         result.data.append(&mut replacement.data);
-        let mut substr = binary_substring2__(source, position + remove);
+        let mut substr = binary_substring2__(source, position.saturating_add(remove));
         result.data.append(&mut substr.data);
         result
     }

@@ -494,7 +494,7 @@ pub fn overlay4____(
     } else {
         let start = substring3_impl(source.str(), 1, position - 1);
         let middle = replacement.str();
-        let end = substring2_impl(source.str(), position + remove);
+        let end = substring2_impl(source.str(), position.saturating_add(remove));
         SqlString::from_concat(&[start, middle, end])
     }
 }
