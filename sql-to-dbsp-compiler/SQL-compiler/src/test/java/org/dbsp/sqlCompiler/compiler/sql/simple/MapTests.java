@@ -269,4 +269,28 @@ public class MapTests extends SqlIoTest {
                 -----------------
                  a | 1 | 1  | 1""");
     }
+
+    /** Lookups in maps with nullable keys.  Validated on DuckDB */
+    @Test
+    public void lookupNullableKeys() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(I INT, K VARCHAR, N INT NOT NULL, J INT);
+                CREATE VIEW V AS SELECT
+                  I, K, N, J,
+                  MAP[I, 1][N] AS A,
+                  MAP[I, 1][J] AS B,
+                  MAP[K, J]['x'] AS C,
+                  (CASE WHEN N > 1 THEN MAP[I, J] END)[N] AS D,
+                  (CASE WHEN N > 1 THEN MAP[I, 1] END)[J] AS E,
+                  MAP_CONTAINS_KEY(MAP[I, 1], N) AS F,
+                  MAP_CONTAINS_KEY(MAP[I, 1], J) AS G
+                FROM T;""");
+        ccs.step("INSERT INTO T VALUES (1, 'x', 1, 1), (2, 'x', 2, 2), (2, 'y', 1, NULL), (3, 'x', 3, NULL);", """
+                 I | K | N | J | A | B | C | D | E | F     | G    | weight
+                -----------------------------------------------------------
+                 1 | x| 1 | 1 | 1 | 1 | 1 |   |   | true  | true | 1
+                 2 | x| 2 | 2 | 1 | 1 | 2 | 2 | 1 | true  | true | 1
+                 2 | y| 1 |   |   |   |   |   |   | false |      | 1
+                 3 | x| 3 |   | 1 |   |   |   |   | true  |      | 1""");
+    }
 }
