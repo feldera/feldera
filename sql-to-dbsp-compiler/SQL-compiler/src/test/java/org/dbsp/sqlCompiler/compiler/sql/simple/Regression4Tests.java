@@ -1,6 +1,7 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Map;
@@ -63,5 +64,38 @@ public class Regression4Tests extends SqlIoTest {
                   0.01 |  0.5 |  0.2 |  0.025 |  0.00 | 1
                  -0.01 |  0.0 |  0.6 |  0.000 |  0.01 | 1
                   0.01 | -0.5 | -0.2 | -0.025 |  0.00 | 1""");
+    }
+
+    /** MOD and % of floating point values do not convert the operands to DECIMAL */
+    @Test
+    public void issue8574FloatingPoint() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE t (d DOUBLE, e DOUBLE, r REAL, s REAL, i INT);
+                CREATE VIEW v AS SELECT
+                CAST(d % e AS VARCHAR) AS de, CAST(MOD(d, e) AS VARCHAR) AS mde, CAST(r % s AS VARCHAR) AS rs,
+                CAST(d % i AS VARCHAR) AS di, CAST(i % d AS VARCHAR) AS id, CAST(d % 2.5 AS VARCHAR) AS dc,
+                CAST(1e0 % 1e-1 AS VARCHAR) AS c, 1.0 % 0.1 AS x
+                FROM t;""").withStringTrim();
+        ccs.step("""
+                INSERT INTO t VALUES
+                (5.5, 2, 7.5, 2, 4), (-5.5, 2, -7.5, 2, -4), (1e20, 3, 0.5, 0, 7), (1, 1e-20, NULL, 2, 3),
+                (1, 0, 6, 0.25, NULL);""", """
+                 de                    | mde                   | rs   | di   | id   | dc   | c                   | x | weight
+                -------------------------------------------------------------------------------------------------------------
+                 1.5                   | 1.5                   | 1.5  | 1.5  | 4.0  | 0.5  | 0.09999999999999995 | 0 | 1
+                 -1.5                  | -1.5                  | -1.5 | -1.5 | -4.0 | -0.5 | 0.09999999999999995 | 0 | 1
+                 1.0                   | 1.0                   | NaN  | 2.0  | 7.0  | 0.0  | 0.09999999999999995 | 0 | 1
+                 6.728545790431356e-21 | 6.728545790431356e-21 |NULL  | 1.0  | 0.0  | 1.0  | 0.09999999999999995 | 0 | 1
+                 NaN                   | NaN                   | 0.0  |NULL  |NULL  | 1.0  | 0.09999999999999995 | 0 | 1""");
+    }
+
+    /** A floating point modulus by zero is NaN, so there is no warning about a division by zero */
+    @Test
+    public void issue8574NoWarning() {
+        var ccs = this.getCCS("""
+                CREATE TABLE t (d DOUBLE);
+                CREATE VIEW v AS SELECT d % 0e0 AS r FROM t;""");
+        Assert.assertEquals(0, ccs.compiler.messages.warningCount());
     }
 }

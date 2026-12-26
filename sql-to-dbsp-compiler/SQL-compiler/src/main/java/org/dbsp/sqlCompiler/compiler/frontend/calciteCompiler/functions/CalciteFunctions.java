@@ -81,7 +81,7 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                     runtime_aggtest/unsigned_int_tests/test_un_int_supported_functions.py""", false),
             new Func(SqlStdOperatorTable.DIVIDE, "/", SqlLibrary.STANDARD, "operators#muldiv",
                     "runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py", false),
-            new Func(SqlStdOperatorTable.PERCENT_REMAINDER, "%", SqlLibrary.STANDARD, "operators#muldiv",
+            new Func(CustomFunctions.PercentRemainderOperator.INSTANCE, "%", SqlLibrary.STANDARD, "operators#muldiv",
                     "runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py", false),
             new Func(SqlStdOperatorTable.DIVIDE_INTEGER, "/", SqlLibrary.STANDARD, "operators#muldiv",
                     "runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py", false),
@@ -367,11 +367,6 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                     runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""", false),
             new Func(SqlStdOperatorTable.SQRT, "SQRT", SqlLibrary.STANDARD, "float#sqrt",
                     """
-                    runtime_aggtest/illarg_tests2/test_numeric_type_fn.py|
-                    runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""", false),
-            new Func(SqlStdOperatorTable.MOD, "MOD", SqlLibrary.STANDARD, "integer#mod",
-                    """
-                    runtime_aggtest/negative_tests/test_neg_arithmetic.py|
                     runtime_aggtest/illarg_tests2/test_numeric_type_fn.py|
                     runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""", false),
             new Func(SqlStdOperatorTable.LN, "LN", SqlLibrary.STANDARD, "float#ln",
@@ -759,6 +754,7 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
     /** Return all the functions supported from Calcite's libraries */
     public SqlOperatorTable getFunctions() {
         List<SqlOperator> operators = new ArrayList<>();
+        operators.add(CustomFunctions.PercentRemainderOperator.INSTANCE);
         for (Func func: this.toLoad) {
             if (func.library != SqlLibrary.STANDARD)
                 operators.add(func.function);
@@ -766,10 +762,13 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
         return SqlOperatorTables.chain(
                 // Every standard library function that CustomFunctions defines again must be hidden here.
                 // The lookup finds this table first, so otherwise the Calcite function is used.
-                // These are the JSON_* functions and ABS.
+                // These are the JSON_* functions, ABS, MOD, and %.
                 new HidingOperatorTable(
                         SqlLibraryOperatorTableFactory.INSTANCE.getOperatorTable(SqlLibrary.STANDARD),
-                        operator -> operator.getName().startsWith("JSON_") || operator == SqlStdOperatorTable.ABS),
+                        operator -> operator.getName().startsWith("JSON_") ||
+                                operator == SqlStdOperatorTable.ABS ||
+                                operator == SqlStdOperatorTable.MOD ||
+                                operator == SqlStdOperatorTable.PERCENT_REMAINDER),
                 new CaseInsensitiveOperatorTable(
                         SpatialOperatorTable.instance().getOperatorList()),
                 new CaseInsensitiveOperatorTable(operators));

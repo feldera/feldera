@@ -4,6 +4,7 @@ import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.sql.SqlBinaryOperator;
 import org.apache.calcite.sql.SqlCallBinding;
 import org.apache.calcite.sql.SqlFunction;
 import org.apache.calcite.sql.SqlFunctionCategory;
@@ -30,6 +31,7 @@ import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDecimal;
+import org.dbsp.util.Linq;
 import org.dbsp.util.Utilities;
 
 import javax.annotation.Nullable;
@@ -99,6 +101,7 @@ public class CustomFunctions {
         this.functions.add(MakeTimestampFunction.INSTANCE);
         this.functions.add(MapKeysFunction.INSTANCE);
         this.functions.add(MapValuesFunction.INSTANCE);
+        this.functions.add(ModFunction.INSTANCE);
         this.functions.add(NowFunction.INSTANCE);
         this.functions.add(ParseDateFunction.INSTANCE);
         this.functions.add(ParseJsonFunction.INSTANCE);
@@ -313,6 +316,61 @@ public class CustomFunctions {
                     "datetime#make_timestamp",
                     FunctionDocumentation.NO_FILE
             );
+        }
+    }
+
+    /** The MOD function of Calcite, extended to REAL and DOUBLE operands */
+    public static class ModFunction extends NonOptimizedFunction {
+        public static final ModFunction INSTANCE = new ModFunction();
+
+        private ModFunction() {
+            super("MOD", SqlKind.MOD, ModFunction::returnType, new ModOperandTypes(),
+                    SqlFunctionCategory.NUMERIC, "integer#mod",
+                    """
+                    runtime_aggtest/negative_tests/test_neg_arithmetic.py|
+                    runtime_aggtest/illarg_tests2/test_numeric_type_fn.py|
+                    runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""");
+        }
+
+        /** True if the result is a floating point value */
+        public static boolean isApproximate(List<RelDataType> operandTypes) {
+            return Linq.any(operandTypes, SqlTypeUtil::isApproximateNumeric);
+        }
+
+        static RelDataType returnType(SqlOperatorBinding binding) {
+            SqlReturnTypeInference inference = isApproximate(binding.collectOperandTypes()) ?
+                    ReturnTypes.LEAST_RESTRICTIVE : ReturnTypes.NULLABLE_MOD;
+            return Objects.requireNonNull(inference.inferReturnType(binding));
+        }
+    }
+
+    /** Checks the operands of {@link ModFunction} and {@link PercentRemainderOperator} */
+    static class ModOperandTypes implements SqlOperandTypeChecker {
+        @Override
+        public boolean checkOperandTypes(SqlCallBinding binding, boolean throwOnFailure) {
+            SqlOperandTypeChecker checker = ModFunction.isApproximate(binding.collectOperandTypes()) ?
+                    OperandTypes.NUMERIC_NUMERIC : OperandTypes.EXACT_NUMERIC_EXACT_NUMERIC;
+            return checker.checkOperandTypes(binding, throwOnFailure);
+        }
+
+        @Override
+        public SqlOperandCountRange getOperandCountRange() {
+            return SqlOperandCountRanges.of(2);
+        }
+
+        @Override
+        public String getAllowedSignatures(SqlOperator op, String opName) {
+            return OperandTypes.NUMERIC_NUMERIC.getAllowedSignatures(op, opName);
+        }
+    }
+
+    /** The % operator: another syntax for {@link ModFunction} */
+    public static class PercentRemainderOperator extends SqlBinaryOperator {
+        public static final PercentRemainderOperator INSTANCE = new PercentRemainderOperator();
+
+        private PercentRemainderOperator() {
+            // Same precedence as the Calcite operator
+            super("%", SqlKind.MOD, 60, true, ModFunction::returnType, null, new ModOperandTypes());
         }
     }
 

@@ -103,6 +103,8 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions.ModFunction;
+import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.CustomFunctions.PercentRemainderOperator;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions.SqlSafeCastFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -143,7 +145,6 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                 SqlStdOperatorTable.IS_NOT_NULL);
         addAlias(SqlLibraryOperators.NULL_SAFE_EQUAL,
                 SqlStdOperatorTable.IS_NOT_DISTINCT_FROM);
-        addAlias(SqlStdOperatorTable.PERCENT_REMAINDER, SqlStdOperatorTable.MOD);
         addAlias(SqlLibraryOperators.IFNULL, SqlLibraryOperators.NVL);
         addAlias(SqlLibraryOperators.REGEXP_SUBSTR, SqlLibraryOperators.REGEXP_EXTRACT);
         addAlias(SqlLibraryOperators.ENDSWITH, SqlLibraryOperators.ENDS_WITH);
@@ -155,6 +156,9 @@ public class ConvertletTable extends ReflectiveConvertletTable {
         registerOp(CAST, this::convertCast);
         // Differs from Calcite: SqlSafeCastFunction is a Feldera function
         registerOp(SqlSafeCastFunction.INSTANCE, this::convertCast);
+        // Differs from Calcite: MOD and % are Feldera functions
+        registerOp(ModFunction.INSTANCE, ConvertletTable::convertMod);
+        registerOp(PercentRemainderOperator.INSTANCE, ConvertletTable::convertMod);
         registerOp(SqlLibraryOperators.SAFE_CAST, this::convertCast);
         registerOp(SqlLibraryOperators.TRY_CAST, this::convertCast);
         registerOp(SqlLibraryOperators.INFIX_CAST, this::convertCast);
@@ -921,6 +925,15 @@ public class ConvertletTable extends ReflectiveConvertletTable {
             SqlExtractFunction op,
             SqlCall call) {
         return convertFunction(cx, (SqlFunction) call.getOperator(), call);
+    }
+
+    /** Converts MOD and % of exact numbers to the MOD of Calcite, which the optimizer can evaluate.
+        Calcite does not support mod for floating point. */
+    private static RexNode convertMod(SqlRexContext cx, SqlCall call) {
+        List<RexNode> operands = convertOperands(cx, call, SqlOperandTypeChecker.Consistency.NONE);
+        SqlOperator operator = ModFunction.isApproximate(RexUtil.types(operands)) ?
+                ModFunction.INSTANCE : SqlStdOperatorTable.MOD;
+        return cx.getRexBuilder().makeCall(call.getParserPosition(), operator, operands);
     }
 
     @SuppressWarnings("unused")
