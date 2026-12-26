@@ -260,7 +260,10 @@ The following abbreviations can be used as well:
 |<a id="timestamp_minute"></a>`MINUTE(timestamp)` | `EXTRACT(MINUTE FROM timestamp)` |
 |<a id="timestamp_second"></a>`SECOND(timestamp)` | `EXTRACT(SECOND FROM timestamp)` |
 
-`DATEDIFF` is a synonym for `TIMESTAMPDIFF`.
+`DATEDIFF(`*unit*`, left, right)` computes the same result as
+`TIMESTAMPDIFF` for two `DATE` values, for units of an `HOUR` or longer.
+For units of a `DAY` or longer the arguments can also be `TIMESTAMP`
+values, which are converted to `DATE`, so their time is ignored.
 
 Values of type `TIMESTAMP` can be compared using `=`, `<>`, `!=`, `<`,
 `>`, `<=`, `>=`, `<=>`, `BETWEEN`; the result is a Boolean.
