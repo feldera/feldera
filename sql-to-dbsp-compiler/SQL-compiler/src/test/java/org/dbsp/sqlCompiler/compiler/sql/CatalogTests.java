@@ -114,6 +114,21 @@ public class CatalogTests extends BaseSQLTests {
         Assert.assertEquals(6, initializers);
     }
 
+    /** CI compiles this program to several crates: the crate of each table needs the functions
+     * and the tuples that only the default values use. */
+    @Test
+    public void functionsInDefaultValues() {
+        this.getCCS("""
+                CREATE TYPE S AS (a0 INT, a1 INT, a2 INT, a3 INT, a4 INT, a5 INT,
+                                  a6 INT, a7 INT, a8 INT, a9 INT, a10 INT, a11 INT);
+                CREATE FUNCTION G(x INT) RETURNS INT AS x + 1;
+                CREATE FUNCTION H(s S) RETURNS INT AS s.a1;
+                CREATE TABLE T(A INT, D INT DEFAULT G(4));
+                CREATE TABLE U(A INT, D INT DEFAULT H(S(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)));
+                CREATE TABLE P(A INT NOT NULL PRIMARY KEY, D INT DEFAULT G(4));
+                CREATE TABLE L(A INT NOT NULL PRIMARY KEY LATENESS 5, D INT DEFAULT G(4));""");
+    }
+
     /** Default values of columns with structured types */
     @Test
     public void structuredDefaultValues() {

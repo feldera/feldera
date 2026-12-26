@@ -9,7 +9,9 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSourceBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewBaseOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPViewDeclarationOperator;
+import org.dbsp.sqlCompiler.circuit.operator.IInputOperator;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
+import org.dbsp.sqlCompiler.compiler.InputColumnMetadata;
 import org.dbsp.sqlCompiler.compiler.backend.rust.BaseRustCodeGenerator;
 import org.dbsp.sqlCompiler.compiler.backend.rust.RustFileWriter;
 import org.dbsp.sqlCompiler.compiler.backend.rust.RustWriter;
@@ -17,7 +19,6 @@ import org.dbsp.sqlCompiler.compiler.backend.rust.ToRustVisitor;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
 import org.dbsp.sqlCompiler.compiler.visitors.VisitDecision;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
-import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitPostfix;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.IDBSPNode;
@@ -177,11 +178,23 @@ public class MultiCrates {
         }
     }
 
+    /** Apply 'visitor' to all the expressions in the crate of 'operator'.
+     * The crate of a table also computes the default values of the columns. */
+    static void visitExpressions(InnerVisitor visitor, DBSPOperator operator) {
+        operator.accept(visitor.getCircuitVisitor(false));
+        IInputOperator input = operator.as(IInputOperator.class);
+        if (input == null)
+            return;
+        for (InputColumnMetadata column : input.getMetadata().getColumns()) {
+            if (column.defaultValue != null)
+                visitor.apply(column.defaultValue);
+        }
+    }
+
     boolean usesGlobals(DBSPOperator operator) {
         Utilities.enforce(this.declarationMap != null);
         UsesGlobals finder = new UsesGlobals(this.compiler, this.declarationMap);
-        CircuitVisitor visitor = finder.getCircuitVisitor(false);
-        operator.accept(visitor);
+        visitExpressions(finder, operator);
         if (finder.found)
             return true;
 
@@ -202,10 +215,9 @@ public class MultiCrates {
             op.addDependency(this.globals);
         RustWriter.StructuresUsed locallyUsed = new RustWriter.StructuresUsed();
         RustWriter.FindInnerResources finder = new RustWriter.FindInnerResources(compiler, locallyUsed);
-        CircuitVisitor circuitFinder = finder.getCircuitVisitor(false);
         if (!operator.is(DBSPNestedOperator.class)) {
             finder.setOperatorContext(operator);
-            operator.accept(circuitFinder);
+            visitExpressions(finder, operator);
         }
 
         for (var input : operator.inputs) {
