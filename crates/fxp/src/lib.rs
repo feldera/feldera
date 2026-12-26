@@ -35,6 +35,8 @@ use std::{cmp::Ordering, io::Write, num::IntErrorKind};
 
 use smallvec::{Array, SmallVec};
 
+use crate::u256::I256;
+
 #[cfg(feature = "dbsp")]
 mod dbsp_impl;
 
@@ -365,6 +367,26 @@ const fn div_ceil(x: i128, y: i128) -> i128 {
     // so we can re-use the algorithm from div_floor, just adding 1.
     let correction = 1 + ((x ^ y) >> (i128::BITS - 1));
     if r != 0 { d + correction } else { d }
+}
+
+/// Returns `(value * 10**shift) % divisor`, with the sign of `value`.
+///
+/// # Panic
+///
+/// Panics if `divisor` is zero or `shift > 38`.
+fn scaled_rem(value: i128, shift: usize, divisor: i128) -> i128 {
+    let factor = pow10(shift);
+    let value = value % divisor;
+    match value.checked_mul(factor) {
+        Some(product) => product % divisor,
+        None => {
+            let product = I256::from_product(value, factor);
+            // `|value| < |divisor|`, so the quotient is less than `factor`
+            let quotient = product.narrowing_div(divisor).unwrap();
+            let remainder = product + I256::from_product(-quotient, divisor);
+            remainder.narrowing_div(1).unwrap()
+        }
+    }
 }
 
 /// Returns `value * 10**exponent`, rounding to even if `exponent` is negative,

@@ -9,7 +9,8 @@ use num_traits::{CheckedAdd, CheckedDiv, CheckedMul, CheckedSub, One, Zero};
 
 use crate::{
     Halfway, OutOfRange, ParseDecimalError, checked_pow10, debug_decimal, display_decimal,
-    div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, pow10, round_inner, u256::I256,
+    div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, pow10, round_inner, scaled_rem,
+    u256::I256,
 };
 
 /// Decimal real number with fixed precision and scale.
@@ -362,21 +363,29 @@ impl<const P: usize, const S: usize> Fixed<P, S> {
     }
 
     /// Remainder, as defined for `remainder` in [General Decimal Arithmetic].
-    /// Returns `None` if `other` is zero.
+    /// The result is exact if `S1` is at least the scale of both operands, and
+    /// otherwise rounded toward zero.  Returns `None` if `other` is zero or the
+    /// result is not representable in the result type.
     ///
     /// [General Decimal Arithmetic]: https://speleotrove.com/decimal/decarith.pdf
     pub fn checked_rem<const P0: usize, const S0: usize, const P1: usize, const S1: usize>(
         self,
         other: Fixed<P0, S0>,
     ) -> Option<Fixed<P1, S1>> {
-        let neg = self.is_negative();
-        let left = self.abs();
-        let right = other.abs();
-        let div: Self = left.checked_div_generic(right)?;
-        let trunc: Self = div.trunc();
-        let mul: Self = right.checked_mul_generic(trunc)?;
-        let rem: Fixed<P1, S1> = left.checked_sub_generic(mul)?;
-        Some(if neg { rem.neg() } else { rem })
+        if other.0 == 0 {
+            return None;
+        }
+        // The remainder of the two values, as integers with the larger of the two scales
+        let remainder = if S < S0 {
+            scaled_rem(self.0, S0 - S, other.0)
+        } else {
+            match other.0.checked_mul(pow10(S - S0)) {
+                Some(divisor) => self.0 % divisor,
+                // The divisor is larger than any dividend
+                None => self.0,
+            }
+        };
+        Fixed::try_new_with_exponent(remainder, S1 as i32 - S.max(S0) as i32)
     }
 
     /// Returns the absolute value.  This is an exact calculation that cannot
@@ -2323,5 +2332,53 @@ mod test {
         assert_eq!(F2::new_round_even(435, 3).unwrap().to_string(), "0.44");
         assert_eq!(F2::new_round_even(435, 4).unwrap().to_string(), "0.04");
         assert_eq!(F2::new_round_even(435, 5).unwrap().to_string(), "0");
+    }
+
+    /// Checks `left % right` and the results for the other signs of the operands:
+    /// the remainder has the sign of the dividend.
+    fn check_rem<
+        const P0: usize,
+        const S0: usize,
+        const P1: usize,
+        const S1: usize,
+        const P2: usize,
+        const S2: usize,
+    >(
+        left: &str,
+        right: &str,
+        expected: &str,
+    ) {
+        let left = Fixed::<P0, S0>::from_str(left).unwrap();
+        let right = Fixed::<P1, S1>::from_str(right).unwrap();
+        let expected = Fixed::<P2, S2>::from_str(expected).unwrap();
+        assert_eq!(left.checked_rem(right), Some(expected));
+        assert_eq!(left.checked_rem(-right), Some(expected));
+        assert_eq!((-left).checked_rem(right), Some(-expected));
+        assert_eq!((-left).checked_rem(-right), Some(-expected));
+    }
+
+    // Validated on Postgres
+    #[test]
+    fn checked_rem() {
+        // The divisor has more fraction digits than the dividend
+        check_rem::<38, 0, 10, 2, 10, 2>("1", "0.33", "0.01");
+        check_rem::<3, 0, 2, 1, 2, 1>("3", "2.5", "0.5");
+        check_rem::<5, 2, 5, 3, 5, 3>("0.15", "0.125", "0.025");
+        // The quotient does not fit in the type of the dividend
+        check_rem::<3, 0, 1, 1, 1, 1>("765", "0.7", "0.6");
+        check_rem::<5, 2, 5, 2, 5, 2>("100", "0.03", "0.01");
+        // The dividend has more fraction digits than the divisor
+        check_rem::<5, 3, 3, 0, 5, 3>("17.125", "5", "2.125");
+        // The scaled dividend needs 256 bits
+        check_rem::<38, 0, 38, 37, 38, 37>(
+            "99999999999999999999999999999999999999",
+            "7.0000000000000000000000000000000000003",
+            "3.7142857142857142857142857142857142861",
+        );
+        // The scaled divisor does not fit in 128 bits
+        check_rem::<38, 38, 38, 0, 38, 38>("0.5", "99999999999999999999999999999999999999", "0.5");
+
+        let zero = Fixed::<5, 2>::ZERO;
+        assert_eq!(f(1.23).checked_rem::<5, 2, 5, 2>(zero), None);
     }
 }
