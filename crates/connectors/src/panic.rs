@@ -89,16 +89,61 @@ fn panic_location(info: &PanicHookInfo<'_>) -> String {
     )
 }
 
-/// What the default hook prints after the message: the backtrace when
-/// `RUST_BACKTRACE` asks for one, else the note that says how to get it.
-/// The frames hold no payload, so they are safe to print.
+/// What follows the message: the backtrace when `RUST_BACKTRACE` asks for one,
+/// else the note that says how to get it.
 fn backtrace_note() -> String {
     let backtrace = Backtrace::capture();
     match backtrace.status() {
-        BacktraceStatus::Captured => format!("stack backtrace:\n{backtrace}"),
+        BacktraceStatus::Captured => captured_backtrace(&backtrace),
         _ => "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
             .to_string(),
     }
+}
+
+/// The frames of `backtrace` with their addresses, and the address where the
+/// executable is loaded. `addr2line` can resolve a frame from the log with the
+/// difference of the two. The frames hold no payload, so they are safe to print.
+fn captured_backtrace(backtrace: &Backtrace) -> String {
+    // Only the alternate form has the addresses.
+    let frames = format!("stack backtrace:\n{backtrace:#}");
+    match load_address() {
+        Some(address) => format!(
+            "{}\nnote: the executable is loaded at {address:#x}, subtract it from an address for addr2line",
+            frames.trim_end()
+        ),
+        None => frames,
+    }
+}
+
+/// What the loader added to the addresses in the file of the executable. It
+/// differs in each process.
+#[cfg(target_os = "linux")]
+fn load_address() -> Option<usize> {
+    use libc::{c_int, c_void, dl_iterate_phdr, dl_phdr_info, size_t};
+
+    /// Stores the address of the first object, which is the executable, and
+    /// ends the iteration.
+    unsafe extern "C" fn store_first(
+        object: *mut dl_phdr_info,
+        _object_size: size_t,
+        address: *mut c_void,
+    ) -> c_int {
+        // SAFETY: `dl_iterate_phdr` passes a valid `object`, and `address` is
+        // the `Option<usize>` below, which nothing else uses during the call.
+        unsafe { *address.cast::<Option<usize>>() = Some((*object).dlpi_addr as usize) };
+        1
+    }
+
+    let mut address: Option<usize> = None;
+    // SAFETY: `store_first` has the signature that `dl_iterate_phdr` expects,
+    // does not unwind, and gets a pointer that is valid during the call.
+    unsafe { dl_iterate_phdr(Some(store_first), (&raw mut address).cast()) };
+    address
+}
+
+#[cfg(not(target_os = "linux"))]
+fn load_address() -> Option<usize> {
+    None
 }
 
 #[cfg(test)]
@@ -135,6 +180,26 @@ mod tests {
             note.starts_with("stack backtrace:\n") || note.contains("RUST_BACKTRACE=1"),
             "{note}"
         );
+    }
+
+    /// The log of a panic is enough to resolve its frames: each has an address,
+    /// and the load address is where the executable is mapped.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_backtrace_has_the_addresses_of_its_frames_and_of_the_executable() {
+        let log = super::captured_backtrace(&std::backtrace::Backtrace::force_capture());
+        let first_frame = log.lines().find(|line| line.starts_with("   0: ")).unwrap();
+        let address = first_frame.split_whitespace().nth(1).unwrap();
+        assert!(address.starts_with("0x"), "{log}");
+
+        let executable = std::env::current_exe().unwrap();
+        let mappings = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let first_mapping = mappings
+            .lines()
+            .find(|mapping| mapping.ends_with(executable.to_str().unwrap()))
+            .unwrap();
+        let (start, _) = first_mapping.split_once('-').unwrap();
+        assert!(log.contains(&format!("loaded at 0x{start},")), "{log}");
     }
 
     /// The hook does not wait for the lock of the standard error: here the
