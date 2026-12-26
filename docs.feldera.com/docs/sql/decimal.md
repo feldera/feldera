@@ -124,7 +124,7 @@ But invalid casts such as: ``CAST('1234.1234' AS DECIMAL(6, 3))`` will throw a r
   </tr>
   <tr>
     <td><a id="sign"></a><code>SIGN(value)</code></td>
-    <td>The "sign" function: -1, 0, or 1 showing if value is &lt;0, =0, or &gt;0 (result is a <code>DECIMAL</code> value).</td>
+    <td>The "sign" function: -1, 0, or 1 showing if value is &lt;0, =0, or &gt;0 (result is a <code>DECIMAL(1, 0)</code> value).</td>
   </tr>
   <tr>
     <td><a id="truncate"></a><code>TRUNCATE(value)</code></td>

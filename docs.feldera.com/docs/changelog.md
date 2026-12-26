@@ -16,6 +16,9 @@ Source edition can be found on github.
   - The type of the result is `REAL` or `DOUBLE` instead of `DECIMAL`.
   - Modulus by zero returns `NaN` instead of a runtime error.
 
+- Behavior change (SQL): `SIGN` of a `DECIMAL` value has type `DECIMAL(1, 0)`
+  instead of the type of its argument, which cannot always hold 1 or -1.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

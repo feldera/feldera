@@ -112,6 +112,7 @@ public class CustomFunctions {
         this.functions.add(PadFunction.RPAD);
         this.functions.add(SqlSafeCastFunction.INSTANCE);
         this.functions.add(SequenceFunction.INSTANCE);
+        this.functions.add(SignFunction.INSTANCE);
         this.functions.add(SplitPartFunction.INSTANCE);
         this.functions.add(ToIntFunction.INSTANCE);
         this.functions.add(ToJsonFunction.INSTANCE);
@@ -371,6 +372,28 @@ public class CustomFunctions {
         private PercentRemainderOperator() {
             // Same precedence as the Calcite operator
             super("%", SqlKind.MOD, 60, true, ModFunction::returnType, null, new ModOperandTypes());
+        }
+    }
+
+    /** Calcite gives SIGN the type of its argument, which may not hold 1 or -1, e.g. DECIMAL(4, 4) */
+    static class SignFunction extends NonOptimizedFunction {
+        static final SignFunction INSTANCE = new SignFunction();
+
+        private SignFunction() {
+            super("SIGN", SignFunction::returnType, OperandTypes.NUMERIC, SqlFunctionCategory.NUMERIC,
+                    "decimal#sign",
+                    """
+                    runtime_aggtest/illarg_tests2/test_numeric_type_fn.py|
+                    runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""");
+        }
+
+        static RelDataType returnType(SqlOperatorBinding binding) {
+            RelDataType type = binding.getOperandType(0);
+            if (!SqlTypeUtil.isDecimal(type))
+                return type;
+            RelDataTypeFactory factory = binding.getTypeFactory();
+            RelDataType result = factory.createSqlType(SqlTypeName.DECIMAL, 1, 0);
+            return factory.createTypeWithNullability(result, type.isNullable());
         }
     }
 

@@ -421,10 +421,6 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                     """
                     runtime_aggtest/illarg_tests2/test_numeric_type_fn.py|
                     runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""", false),
-            new Func(SqlStdOperatorTable.SIGN, "SIGN", SqlLibrary.STANDARD, "decimal#sign",
-                    """
-                    runtime_aggtest/illarg_tests2/test_numeric_type_fn.py|
-                    runtime_aggtest/unsigned_int_tests/test_un_int_arith_fn.py""", false),
             new Func(SqlStdOperatorTable.SIN, "SIN", SqlLibrary.STANDARD, "float#sin",
                      """
                     runtime_aggtest/illarg_tests2/test_numeric_type_fn.py|
@@ -762,12 +758,13 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
         return SqlOperatorTables.chain(
                 // Every standard library function that CustomFunctions defines again must be hidden here.
                 // The lookup finds this table first, so otherwise the Calcite function is used.
-                // These are the JSON_* functions, ABS, MOD, and %.
+                // These are the JSON_* functions, ABS, MOD, SIGN, and %.
                 new HidingOperatorTable(
                         SqlLibraryOperatorTableFactory.INSTANCE.getOperatorTable(SqlLibrary.STANDARD),
                         operator -> operator.getName().startsWith("JSON_") ||
                                 operator == SqlStdOperatorTable.ABS ||
                                 operator == SqlStdOperatorTable.MOD ||
+                                operator == SqlStdOperatorTable.SIGN ||
                                 operator == SqlStdOperatorTable.PERCENT_REMAINDER),
                 new CaseInsensitiveOperatorTable(
                         SpatialOperatorTable.instance().getOperatorList()),
