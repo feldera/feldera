@@ -310,6 +310,10 @@ impl<const P: usize, const S: usize> Fixed<P, S> {
     pub(super) fn try_new_with_exponent(value: i128, exponent: i32) -> Option<Self> {
         // Non-generic inner function to reduce monomorphization cost.
         fn inner(value: i128, exponent: i32) -> Option<i128> {
+            if value == 0 {
+                // The power of 10 may be out of range
+                return Some(0);
+            }
             Some(match exponent.cmp(&0) {
                 Ordering::Less => {
                     // Divide by a negative exponent.
@@ -2278,6 +2282,7 @@ mod test {
 
         type F2 = Fixed<11, 2>;
         assert_eq!(F2::new(435, -7), None);
+        assert_eq!(F2::new(0, -40), Some(F2::ZERO));
         assert_eq!(F2::new(435, -6).unwrap().to_string(), "435000000");
         assert_eq!(F2::new(435, -5).unwrap().to_string(), "43500000");
         assert_eq!(F2::new(435, -4).unwrap().to_string(), "4350000");

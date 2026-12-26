@@ -225,12 +225,7 @@ fn parse_decimal(s: &str, scale: i32) -> Result<(i128, i32), ParseDecimalError> 
                 exponent = match exponent.checked_add(e) {
                     Some(exponent) => exponent,
                     None => {
-                        if e > 0 {
-                            // Don't see any way that `value` can be
-                            // zero, since we only have a positive
-                            // `exponent` if `value` would otherwise
-                            // overflow.
-                            debug_assert_ne!(value, 0);
+                        if e > 0 && value != 0 {
                             return Err(ParseDecimalError::OutOfRange);
                         } else {
                             return Ok((0, 0));
@@ -392,6 +387,10 @@ fn scaled_rem(value: i128, shift: usize, divisor: i128) -> i128 {
 /// Returns `value * 10**exponent`, rounding to even if `exponent` is negative,
 /// or `None` if the result would be out of range for `i128`.
 fn i128_mul_pow10_round_even(value: i128, exponent: i32) -> Option<i128> {
+    if value == 0 {
+        // The power of 10 may be out of range
+        return Some(0);
+    }
     Some(match exponent.cmp(&0) {
         Ordering::Less => {
             // Divide by a negative exponent.
@@ -487,6 +486,9 @@ mod test {
             ("1e999999999999999", Err(ParseDecimalError::OutOfRange)),
             // This value positively overflows the exponent but the value is 0.
             ("0e999999999999999", Ok(0.0)),
+            // The value is 0 but the power of 10 does not fit in `i128`.
+            ("0e39", Ok(0.0)),
+            ("-0.0e2147483647", Ok(0.0)),
             // This value negatively overflows the exponent.
             ("1e-999999999999999", Ok(0.0)),
             // This value overflows the range of `i128` as an integer, which
