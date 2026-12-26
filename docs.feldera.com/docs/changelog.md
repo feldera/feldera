@@ -10,6 +10,8 @@ Source edition can be found on github.
 
 ## Unreleased
 
+## v0.401.0
+
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
   compiler server images move from Ubuntu to Wolfi base images.
   - The API server and Kubernetes runner images have no shell and run as user
