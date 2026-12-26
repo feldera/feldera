@@ -2465,10 +2465,15 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 // the rust code has signature: (Vec<T>, T)
                 // so if elements of the vector are nullable and T is an Option type
                 // therefore we need to wrap arg1 in Some
+                DBSPExpression key = arg1;
                 if (keyType.mayBeNull) {
                     arg1 = new DBSPApplyExpression(arg1.getNode(), "Some", arg1.type.withMayBeNull(true), arg1);
                 }
                 DBSPExpression exp = new DBSPApplyExpression(node, method, resultType, arg0, arg1);
+                if (keyType.mayBeNull && key.type.mayBeNull) {
+                    // The function looks up Some(NULL) like any other key, but the result for a NULL key is NULL
+                    exp = new DBSPIfExpression(node, key.is_null(), resultType.none(), exp);
+                }
                 return exp.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
             }
             case ARRAY_DISTINCT: {

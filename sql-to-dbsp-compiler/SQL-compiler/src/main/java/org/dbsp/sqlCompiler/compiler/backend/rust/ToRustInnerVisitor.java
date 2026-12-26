@@ -1865,7 +1865,14 @@ public class ToRustInnerVisitor extends InnerVisitor {
                 }
                 this.builder.append(", ");
                 this.visitingChild = 1;
+                boolean nullableIndex = expression.right.getType().mayBeNull;
+                // A map with nullable keys holds each key in an Option, so a key to look up needs one too
+                boolean wrap = map.getKeyType().mayBeNull;
+                if (wrap)
+                    this.builder.append(nullableIndex ? "(" : "Some(");
                 expression.right.accept(this);
+                if (wrap)
+                    this.builder.append(nullableIndex ? ").map(Some)" : ")");
                 this.builder.append(")");
                 break;
             }
