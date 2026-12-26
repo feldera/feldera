@@ -116,7 +116,7 @@ But invalid casts such as: ``CAST('1234.1234' AS DECIMAL(6, 3))`` will throw a r
   </tr>
   <tr>
     <td><a id="round"></a><code>ROUND(value)</code></td>
-    <td>same as <code>ROUND(value, 0)</code>.</td>
+    <td>Round the value to the nearest integer. Ties (values ending in .5) round away from zero (result is a <code>DECIMAL</code> value with scale 0).</td>
   </tr>
   <tr>
     <td><a id="round2"></a><code>ROUND(value, digits)</code></td>

@@ -1612,6 +1612,13 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                                     DBSPCastExpression.CastType.SqlUnsafe);
                         }
 
+                        if (leftType.is(DBSPTypeDecimal.class)) {
+                            if (opName.equals("round") && call.operandCount() == 1)
+                                return compilePolymorphicFunction(true, call, node, type, ops, 1);
+                            // The result of ROUND can have more digits than the argument
+                            left = left.cast(node, type.withMayBeNull(leftType.mayBeNull),
+                                    DBSPCastExpression.CastType.SqlUnsafe);
+                        }
                         return compilePolymorphicFunction(true, call, node, type, Linq.list(left, right), 2);
                     }
                     case "abs": {
@@ -1868,10 +1875,9 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         validateArgCount(node, opName, ops.size(), 2);
                         this.ensureInteger(node, ops, 1);
                         DBSPExpression op0 = ops.get(0);
-                        if (!op0.getType().is(DBSPTypeDecimal.class)) {
-                            op0 = op0.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
-                            ops.set(0, op0);
-                        }
+                        // The result can have more digits than the argument
+                        ops.set(0, op0.cast(node, type.withMayBeNull(op0.getType().mayBeNull),
+                                DBSPCastExpression.CastType.SqlUnsafe));
                         return compilePolymorphicFunction(false, call, node, type, ops, 2);
                     }
                     case "replace": {

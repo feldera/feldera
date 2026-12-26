@@ -290,7 +290,7 @@ some_polymorphic_function1!(trunc [const P: usize, const S: usize], SqlDecimal, 
 pub fn round_SqlDecimal<const P: usize, const S: usize>(
     value: SqlDecimal<P, S>,
 ) -> SqlDecimal<P, 0> {
-    value.convert_round_even::<P, 0>().unwrap()
+    value.int_round()
 }
 
 some_polymorphic_function1!(round [const P: usize, const S: usize], SqlDecimal, SqlDecimal<P, S>, SqlDecimal<P, 0>);
