@@ -1,14 +1,17 @@
 package org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.functions;
 
+import org.apache.calcite.avatica.util.TimeUnitRange;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlBinaryOperator;
+import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlCallBinding;
 import org.apache.calcite.sql.SqlFunction;
 import org.apache.calcite.sql.SqlFunctionCategory;
 import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlIntervalQualifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.SqlOperandCountRange;
@@ -26,6 +29,8 @@ import org.apache.calcite.sql.type.SqlTypeFamily;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeTransforms;
 import org.apache.calcite.sql.type.SqlTypeUtil;
+import org.apache.calcite.sql.validate.SqlValidator;
+import org.apache.calcite.sql.validate.SqlValidatorScope;
 import org.apache.calcite.util.Util;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
@@ -77,6 +82,7 @@ public class CustomFunctions {
         this.functions.add(ChrFunction.INSTANCE);
         this.functions.add(ConnectorMetadataFunction.INSTANCE);
         this.functions.add(ConvertTimezoneFunction.INSTANCE);
+        this.functions.add(DateDiffFunction.INSTANCE);
         this.functions.add(DivNullFunction.INSTANCE);
         this.functions.add(FiniteOrNullFunction.INSTANCE);
         this.functions.add(FormatDateFunction.INSTANCE);
@@ -344,6 +350,60 @@ public class CustomFunctions {
             SqlReturnTypeInference inference = isApproximate(binding.collectOperandTypes()) ?
                     ReturnTypes.LEAST_RESTRICTIVE : ReturnTypes.NULLABLE_MOD;
             return Objects.requireNonNull(inference.inferReturnType(binding));
+        }
+    }
+
+    /** Checks the operands of {@link DateDiffFunction} */
+    static class DateDiffOperandTypes implements SqlOperandTypeChecker {
+        static final SqlOperandTypeChecker DATES =
+                family(SqlTypeFamily.ANY, SqlTypeFamily.DATE, SqlTypeFamily.DATE);
+
+        @Override
+        public boolean checkOperandTypes(SqlCallBinding binding, boolean throwOnFailure) {
+            // The implicit cast of a TIMESTAMP to DATE loses the hours
+            if (binding.operand(0) instanceof SqlIntervalQualifier unit
+                    && unit.timeUnitRange == TimeUnitRange.HOUR
+                    && (SqlTypeUtil.isTimestamp(binding.getOperandType(1)) ||
+                        SqlTypeUtil.isTimestamp(binding.getOperandType(2)))) {
+                if (throwOnFailure)
+                    throw binding.newValidationSignatureError();
+                return false;
+            }
+            return DATES.checkOperandTypes(binding, throwOnFailure);
+        }
+
+        @Override
+        public SqlOperandCountRange getOperandCountRange() {
+            return SqlOperandCountRanges.of(3);
+        }
+
+        @Override
+        public String getAllowedSignatures(SqlOperator op, String opName) {
+            return "DATEDIFF(<unit>, <DATE>, <DATE>)\nTIMESTAMPDIFF(<unit>, <TIMESTAMP>, <TIMESTAMP>)";
+        }
+    }
+
+    /** Calcite's DATEDIFF accepts TIMESTAMP values for HOUR, but ignores their time */
+    static class DateDiffFunction extends NonOptimizedFunction {
+        static final DateDiffFunction INSTANCE = new DateDiffFunction();
+
+        private DateDiffFunction() {
+            super("DATEDIFF", SqlKind.TIMESTAMP_DIFF, SqlLibraryOperators.DATEDIFF.getReturnTypeInference(),
+                    new DateDiffOperandTypes(), SqlFunctionCategory.TIMEDATE,
+                    "datetime#date_timestampdiff,datetime#timestamp_timestampdiff", FunctionDocumentation.NO_FILE);
+        }
+
+        // Copied from Calcite's DATEDIFF
+        @Override
+        public void validateCall(SqlCall call, SqlValidator validator,
+                                 SqlValidatorScope scope, SqlValidatorScope operandScope) {
+            super.validateCall(call, validator, scope, operandScope);
+            SqlIntervalQualifier unit = call.operand(0);
+            validator.validateTimeFrame(unit);
+            if (unit.timeFrameName == null && unit.timeUnitRange.startUnit.multiplier == null)
+                // Some units, such as DOW, cannot be used in date arithmetic
+                throw validator.newValidationError(unit, RESOURCE.invalidTimeFrameInOperation(
+                        unit.timeUnitRange.toString(), this.getName()));
         }
     }
 
