@@ -98,4 +98,24 @@ public class Regression4Tests extends SqlIoTest {
                 CREATE VIEW v AS SELECT d % 0e0 AS r FROM t;""");
         Assert.assertEquals(0, ccs.compiler.messages.warningCount());
     }
+
+    /** A zero with a large exponent is a valid DECIMAL */
+    @Test
+    public void issue8577() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a VARCHAR);
+                CREATE VIEW v AS SELECT a, CAST(a AS DECIMAL(10, 2)) AS c, SAFE_CAST(a AS DECIMAL(12, 2)) AS s,
+                CAST(a AS DECIMAL(38, 38)) AS w
+                FROM t;""").withStringTrim();
+        ccs.step("INSERT INTO t VALUES ('0e1'), ('0e36'), ('0e37'), ('-0e39'), ('0.0e100'), ('0e-39');", """
+                 a       | c | s | w | weight
+                ------------------------------
+                 0e1     | 0 | 0 | 0 | 1
+                 0e36    | 0 | 0 | 0 | 1
+                 0e37    | 0 | 0 | 0 | 1
+                 -0e39   | 0 | 0 | 0 | 1
+                 0.0e100 | 0 | 0 | 0 | 1
+                 0e-39   | 0 | 0 | 0 | 1""");
+    }
 }
