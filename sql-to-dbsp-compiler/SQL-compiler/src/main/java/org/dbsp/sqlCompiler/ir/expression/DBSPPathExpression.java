@@ -79,7 +79,9 @@ public final class DBSPPathExpression extends DBSPExpression {
         DBSPPathExpression otherExpression = other.as(DBSPPathExpression.class);
         if (otherExpression == null)
             return false;
-        return this.path.equivalent(otherExpression.path);
+        // Statics that differ only in the width of a VARCHAR have the same name
+        return this.type.sameType(otherExpression.type) &&
+                this.path.equivalent(otherExpression.path);
     }
 
     @SuppressWarnings("unused")

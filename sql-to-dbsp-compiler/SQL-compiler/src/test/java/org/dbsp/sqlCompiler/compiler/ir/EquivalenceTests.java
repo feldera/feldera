@@ -30,6 +30,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.DBSPZSetExpression;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPBoolLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPShortIntervalLiteral;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPStringLiteral;
 import org.dbsp.sqlCompiler.ir.path.DBSPPath;
 import org.dbsp.sqlCompiler.ir.path.DBSPSimplePathSegment;
 import org.dbsp.sqlCompiler.ir.statement.DBSPExpressionStatement;
@@ -38,9 +39,11 @@ import org.dbsp.sqlCompiler.ir.type.DBSPType;
 import org.dbsp.sqlCompiler.ir.type.DBSPTypeCode;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeShortInterval;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeLazy;
 import org.dbsp.util.Linq;
+import org.dbsp.util.Utf8String;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -281,6 +284,25 @@ public class EquivalenceTests {
                 timeAddSub(days, DBSPOpcode.SUB, b.field(t, 0), b.field(t, 1)),
                 timeAddSub(seconds, DBSPOpcode.SUB, b.field(t, 0), b.field(t, 1)));
         assertCseVariables(compiler, cse(compiler, tuple.closure(t)), 0);
+    }
+
+    /** A reference to the static that holds 'low' as a VARCHAR(width) */
+    static DBSPExpression staticVarchar(DBSPCompiler compiler, int width) {
+        DBSPType type = DBSPTypeString.create(CalciteObject.EMPTY, width, false, false);
+        return new ImplementStatics(compiler, true)
+                .apply(new DBSPStringLiteral(CalciteObject.EMPTY, type, Utf8String.fromJava("low")))
+                .to(DBSPExpression.class);
+    }
+
+    @Test
+    public void testStaticsWithDifferentTypes() {
+        // The Rust type of a VARCHAR has no width, so both statics have the same name
+        DBSPCompiler compiler = new DBSPCompiler(new CompilerOptions());
+        DBSPExpression varchar4 = staticVarchar(compiler, 4);
+        DBSPExpression varchar5 = staticVarchar(compiler, 5);
+        Assert.assertEquals(varchar4.toString(), varchar5.toString());
+        Assert.assertFalse(EquivalenceContext.equiv(varchar4, varchar5));
+        Assert.assertTrue(EquivalenceContext.equiv(varchar4, staticVarchar(compiler, 4)));
     }
 
     @Test
