@@ -1,7 +1,7 @@
 use super::{
     Action, BatchQueue, BatchQueueEntry, ControllerInner, EndpointId, FtState, IDLE_STEP_INTERVAL,
     LastCheckpoint, OutputEndpointDescr, QueuedOutput, StepSelection, StepTrigger,
-    TransactionPhase, TransactionState,
+    TransactionState,
     journal::{InputChecksums, InputLog, StepMetadata},
     stats::CompletionToken,
 };
@@ -3820,21 +3820,21 @@ pub fn a_stop_during_a_step_commits_nothing(engine: &dyn PipelineTestEngine) {
             start_api_transaction(&controller);
         }
 
-        // The stop comes while a step waits for the endpoint's input, once the
-        // commit of the transaction of the API was asked for.
+        // The stop comes while a step waits for the endpoint's input.  The
+        // request to commit the transaction of the API comes in the same step:
+        // an earlier request can start the commit in a step that already has
+        // its input, and no step asks for input during a commit.
         let stopped_at = Arc::new(Mutex::new(None));
         *controller.inner.collect_input_hook.lock().unwrap() = Some(Box::new({
             let (stopped_at, calls) = (stopped_at.clone(), calls.clone());
             move |inner, names| {
-                let commit_asked = inner
-                    .transaction_info
-                    .lock()
-                    .unwrap()
-                    .initiators
-                    .initiated_by_api
-                    == Some(TransactionPhase::Committed);
-                if !names.contains(&COMMIT_STATE_INPUT) || (case == "api" && !commit_asked) {
+                if !names.contains(&COMMIT_STATE_INPUT) {
                     return false;
+                }
+                if case == "api" {
+                    inner
+                        .start_commit_transaction_from_api(TransactionToCommit::Open)
+                        .unwrap();
                 }
                 inner.stop();
                 *stopped_at.lock().unwrap() = Some(calls.lock().unwrap().len());
@@ -3842,11 +3842,6 @@ pub fn a_stop_during_a_step_commits_nothing(engine: &dyn PipelineTestEngine) {
             }
         }));
         manual.push("2,true,,foo\n");
-        if case == "api" {
-            controller
-                .start_commit_transaction(TransactionToCommit::Open)
-                .unwrap();
-        }
         controller.request_step();
         wait(
             || stopped_at.lock().unwrap().is_some(),
