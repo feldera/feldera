@@ -76,7 +76,7 @@ class illarg_concatws_fn(TstView):
             {"id": 1, "str": "かわいい@55"},
             {"id": 2, "str": "¯\\_(ツ)_/¯@55"},
             {"id": 3, "str": "h@pP√ @55"},
-            {"id": 4, "str": "@55"},
+            {"id": 4, "str": "55"},
         ]
         self.sql = """CREATE MATERIALIZED VIEW concatws_fn AS SELECT
                       id,

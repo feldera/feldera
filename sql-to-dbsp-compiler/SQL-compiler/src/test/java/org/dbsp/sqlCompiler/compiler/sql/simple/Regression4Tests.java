@@ -224,4 +224,27 @@ public class Regression4Tests extends SqlIoTest {
                  3 | 7  | 8  | true  | 7  | 8  | 8  | 1
                  4 |    |    |       |    |    |    | 1""");
     }
+
+    /** CONCAT_WS ignores a NULL argument in any position */
+    @Test
+    public void issue8558() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (n INT, s VARCHAR, a VARCHAR, b VARCHAR, c VARCHAR);
+                CREATE VIEW v AS SELECT n, CONCAT_WS(',', a, b, c) AS abc, CONCAT_WS(s, a, b, c) AS sabc,
+                CONCAT_WS(',', a, 'x') AS ax, CONCAT_WS(',', a) AS a, CONCAT_WS(',', 5, a) AS i FROM t;""").withStringTrim();
+        ccs.step("""
+                INSERT INTO t VALUES
+                (1, ',', 'a', 'b', 'c'), (2, ',', NULL, 'b', 'c'), (3, ',', NULL, NULL, 'c'), (4, ',', 'a', NULL, 'c'),
+                (5, ',', NULL, NULL, NULL), (6, NULL, 'a', 'b', 'c'), (7, '', NULL, '', 'c');""", """
+                 n | abc   | sabc  | ax  | a | i   | weight
+                --------------------------------------------
+                 1 | a,b,c | a,b,c | a,x | a | 5,a | 1
+                 2 | b,c   | b,c   | x   |   | 5   | 1
+                 3 | c     | c     | x   |   | 5   | 1
+                 4 | a,c   | a,c   | a,x | a | 5,a | 1
+                 5 |       |       | x   |   | 5   | 1
+                 6 | a,b,c |NULL   | a,x | a | 5,a | 1
+                 7 | ,c    | c     | x   |   | 5   | 1""");
+    }
 }
