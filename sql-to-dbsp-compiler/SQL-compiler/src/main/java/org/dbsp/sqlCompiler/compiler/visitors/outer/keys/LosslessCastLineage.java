@@ -49,14 +49,6 @@ class LosslessCastLineage extends Lineage.InnerLineage {
             this.unhandled(expression);
     }
 
-    /** True if {@code to} holds every value of {@code from}. */
-    static boolean holdsAllValues(DBSPTypeInteger from, DBSPTypeInteger to) {
-        if (from.signed == to.signed)
-            return to.getWidth() >= from.getWidth();
-        // An unsigned type holds no negative value
-        return to.signed && to.getWidth() > from.getWidth();
-    }
-
     /** True if {@code cast} changes neither the value nor how it compares: a non-fixed string
      * cast to a VARCHAR with unlimited precision, or a cast between integer types.
      * A cast to a VARCHAR with a precision truncates, and a value can be longer than the
@@ -75,8 +67,7 @@ class LosslessCastLineage extends Lineage.InnerLineage {
         }
         if (!from.is(DBSPTypeInteger.class) || !to.is(DBSPTypeInteger.class))
             return false;
-        return !cast.safe.isSafe()
-                || holdsAllValues(from.to(DBSPTypeInteger.class), to.to(DBSPTypeInteger.class));
+        return !cast.safe.isSafe() || DBSPCastExpression.holdsAllValues(from, to);
     }
 
     /** A lossless cast carries the lineage of its source.  Every other cast follows the strict

@@ -31,6 +31,7 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.ICompilerComponent;
 import org.dbsp.sqlCompiler.compiler.ViewColumnMetadata;
+import org.dbsp.sqlCompiler.compiler.errors.BaseCompilerException;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.errors.SourcePositionRange;
 import org.dbsp.sqlCompiler.compiler.errors.UnimplementedException;
@@ -283,6 +284,16 @@ public class TypeCompiler implements ICompilerComponent {
             }
         }
         throw new UnimplementedException("Cast from " + right + " to " + left, left.getNode());
+    }
+
+    /** True if '=' can compare values of types {@code left} and {@code right} */
+    static boolean comparable(CalciteObject node, DBSPType left, DBSPType right) {
+        try {
+            reduceType(node, left, right, "", true);
+            return true;
+        } catch (BaseCompilerException ignored) {
+            return false;
+        }
     }
 
     public static RelDataType removeDuplicateFields(RelDataType rowType) {

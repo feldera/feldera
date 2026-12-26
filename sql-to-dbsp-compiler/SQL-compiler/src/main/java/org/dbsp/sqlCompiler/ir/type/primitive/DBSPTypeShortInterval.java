@@ -75,6 +75,16 @@ public class DBSPTypeShortInterval
     }
 
     @Override
+    public long resolution() {
+        return switch (this.units) {
+            case DAYS -> 86_400_000_000L;
+            case HOURS, DAYS_TO_HOURS -> 3_600_000_000L;
+            case MINUTES, HOURS_TO_MINUTES, DAYS_TO_MINUTES -> 60_000_000L;
+            case SECONDS, DAYS_TO_SECONDS, HOURS_TO_SECONDS, MINUTES_TO_SECONDS -> 1L;
+        };
+    }
+
+    @Override
     public void accept(InnerVisitor visitor) {
         VisitDecision decision = visitor.preorder(this);
         if (decision.stop()) return;

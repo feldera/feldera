@@ -62,12 +62,38 @@ values](comparisons.md#comparing-complex-values).
 
 | Function               | Description                                                                                           | Example                                                              |
 |------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------|
-| _map_`[`_key_`]`       | Returns the element in the map with the specified key. If there is no such key, the result is `NULL`.  | `MAP['x', 4, 'y', 3]['x']` => 4 |
+| _map_`[`_key_`]`       | Returns the element in the map with the specified key. If there is no such key, the result is `NULL`. See [the type of the key](#the-type-of-the-key).  | `MAP['x', 4, 'y', 3]['x']` => 4 |
 | <a id="cardinality"></a>`CARDINALITY`(map)     | Returns the number of key-value pairs in the map.                                                      | `CARDINALITY(MAP['x', 4])` => 1 |
 | <a id="map_concat"></a>`MAP_CONCAT`(map1, map2) | Returns a map with the elements in both maps; keys in the second map win. Returns `NULL` if any argument is `NULL` | `MAP_CONCAT(MAP['x', 4], MAP['y', 2])` => `MAP['x', 4, 'y', 2]` |
-| <a id="map_contains_key"></a>`MAP_CONTAINS_KEY`(map, key) | Returns true when the map has an item with the specified key; `NULL` if any argument is `NULL`.  | `MAP_CONTAINS_KEY(MAP['x', 4], 'x')` => `true` |
+| <a id="map_contains_key"></a>`MAP_CONTAINS_KEY`(map, key) | Returns true when the map has an item with the specified key; `NULL` if any argument is `NULL`. See [the type of the key](#the-type-of-the-key).  | `MAP_CONTAINS_KEY(MAP['x', 4], 'x')` => `true` |
 | <a id="map_keys"></a>`MAP_KEYS`(map) | Returns a sorted ARRAY of the appropriate type with all the keys of the MAP.  | `MAP_KEYS(MAP['x', 4, 'y', 5])` => `['x', 'y']` |
 | <a id="map_values"></a>`MAP_VALUES`(map) | Returns an ARRAY of the appropriate type with all the values of the MAP sorted by the order of the keys.  | `MAP_VALUES(MAP['x', 4, 'y', 5])` => `[4, 5]` |
+
+### The type of the key
+
+In _map_`[`_key_`]`, _key_ can have a type that is different from the
+type of the keys of the map.  For a map with the type `MAP<K, V>`,
+`map[key]` is equivalent to:
+
+```sql
+CASE WHEN SAFE_CAST(key AS K) = key
+     THEN map[SAFE_CAST(key AS K)]
+END
+```
+
+The result is `NULL` if the [`SAFE_CAST`](casts.md#safe-casts) fails,
+or if it produces a value that is not equal to _key_.  The spaces that a
+cast to `CHAR(n)` adds do not make the values different.
+
+| Expression                | Result | Conversion of the key                    |
+|---------------------------|--------|------------------------------------------|
+| `MAP[1, 10][1.0]`         | `10`   | `1.0` is equal to the `INTEGER` 1        |
+| `MAP[1, 10][1.5]`         | `NULL` | `1.5` is not equal to the `INTEGER` 1    |
+| `MAP[1, 10][3000000000]`  | `NULL` | `3000000000` is too large for `INTEGER`  |
+| `MAP['x', 1]['xy']`       | `NULL` | `'xy'` is not equal to the `CHAR(1)` 'x' |
+
+`MAP_CONTAINS_KEY` converts the key in the same way; it returns `false`
+when `map[key]` returns `NULL` for one of these reasons.
 
 ## The `UNNEST` Operator
 
