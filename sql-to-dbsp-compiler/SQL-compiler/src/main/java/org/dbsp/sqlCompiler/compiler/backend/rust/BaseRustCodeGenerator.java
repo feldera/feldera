@@ -131,7 +131,6 @@ public abstract class BaseRustCodeGenerator implements ICodeGenerator {
                     group::WithCustomOrd,
                     time_series::{RelRange, RelOffset, OrdPartitionedIndexedZSet, OrdPartitionedOverStream},
                     MaxSemigroup,
-                    MinSemigroup,
                     CmpFunc,
                 },
                 define_inner_star_join, define_inner_star_join_index, define_inner_star_join_flatmap,

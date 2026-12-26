@@ -1311,6 +1311,43 @@ where
     }
 }
 
+/// Semigroup of MIN and ARG_MIN, which ignore NULL values: None is the minimum of no values.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct MinSemigroup<T>(PhantomData<T>);
+
+#[doc(hidden)]
+impl<T> Semigroup<Option<T>> for MinSemigroup<Option<T>>
+where
+    T: Ord + Clone,
+{
+    #[doc(hidden)]
+    fn combine(left: &Option<T>, right: &Option<T>) -> Option<T> {
+        match (left, right) {
+            (None, _) => right.clone(),
+            (_, None) => left.clone(),
+            (Some(x), Some(y)) => Some(std::cmp::min(x, y).clone()),
+        }
+    }
+}
+
+/// The first field is the compared value of ARG_MIN, and the second one is its result.
+#[doc(hidden)]
+impl<K, V> Semigroup<(Option<K>, V)> for MinSemigroup<(Option<K>, V)>
+where
+    K: Ord + Clone,
+    V: Ord + Clone,
+{
+    #[doc(hidden)]
+    fn combine(left: &(Option<K>, V), right: &(Option<K>, V)) -> (Option<K>, V) {
+        match (&left.0, &right.0) {
+            (None, Some(_)) => right.clone(),
+            (Some(_), None) => left.clone(),
+            _ => std::cmp::min(left, right).clone(),
+        }
+    }
+}
+
 /// Bitwise operations that merge the partial results of BIT_AND, BIT_OR, and BIT_XOR.
 #[doc(hidden)]
 pub trait BitAggregate {
