@@ -692,7 +692,8 @@ public class CustomFunctions {
         private BroundFunction() {
             super("BROUND",
                     BroundFunction::broundReturnType,
-                    sequence("DECIMAL, INTEGER", OperandTypes.family(SqlTypeFamily.NUMERIC),
+                    // REAL and DOUBLE cannot represent most ties exactly
+                    sequence("DECIMAL, INTEGER", OperandTypes.family(SqlTypeFamily.EXACT_NUMERIC),
                             typeName(SqlTypeName.INTEGER)
                                     .or(typeName(SqlTypeName.BIGINT))
                                     .or(typeName(SqlTypeName.SMALLINT)
@@ -709,13 +710,8 @@ public class CustomFunctions {
             if (type0.getSqlTypeName() == SqlTypeName.DECIMAL)
                 return RoundFunction.addDigit(opBinding.getTypeFactory(),
                         opBinding.getTypeFactory().createTypeWithNullability(type0, anyNull));
-            int precision = DBSPTypeDecimal.MAX_PRECISION;
-            int scale;
-            if (SqlTypeName.INT_TYPES.contains(type0.getSqlTypeName()))
-                scale = 0;
-            else
-                scale = type0.getScale();
-            RelDataType resultType = opBinding.getTypeFactory().createSqlType(SqlTypeName.DECIMAL, precision, scale);
+            RelDataType resultType = opBinding.getTypeFactory().createSqlType(
+                    SqlTypeName.DECIMAL, DBSPTypeDecimal.MAX_PRECISION, 0);
             return opBinding.getTypeFactory().createTypeWithNullability(resultType, anyNull);
         }
     }
