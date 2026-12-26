@@ -1,6 +1,7 @@
 package org.dbsp.sqlCompiler.compiler.sql.simple;
 
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
+import org.dbsp.util.Linq;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -368,5 +369,28 @@ public class Regression4Tests extends SqlIoTest {
                 ------------------------------------------------
                  62 | 9007199254740993 | 9007199254740990 | 1
                 NULL|NULL              |NULL              | 1""");
+    }
+
+    /** DATEDIFF ignores the time of a TIMESTAMP, so it cannot compute the HOUR difference */
+    @Test
+    public void issue8557() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a TIMESTAMP, b TIMESTAMP, c DATE, d DATE);
+                CREATE VIEW v AS SELECT DATEDIFF(HOUR, CAST(a AS DATE), CAST(b AS DATE)) AS h,
+                DATEDIFF(HOUR, c, d) AS hd, DATEDIFF(DAY, a, b) AS d FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES
+                ('2024-01-31 23:00:00', '2024-02-01 01:00:00', '2024-01-31', '2024-02-02');""", """
+                 h  | hd | d | weight
+                ----------------------
+                 24 | 48 | 1 | 1""");
+        String table = "CREATE TABLE t (a TIMESTAMP, d DATE, z TIMESTAMP WITH TIME ZONE);\n";
+        for (String arguments: Linq.list("a, a", "a, d", "d, a", "z, d",
+                "TIMESTAMP '2024-01-31 10:00:00', TIMESTAMP '2024-01-31 15:00:00'"))
+            this.statementsFailingInCompilation(
+                    table + "CREATE VIEW v AS SELECT DATEDIFF(HOUR, " + arguments + ") FROM t;",
+                    "Supported form(s): DATEDIFF(<unit>, <DATE>, <DATE>)\n" +
+                    "TIMESTAMPDIFF(<unit>, <TIMESTAMP>, <TIMESTAMP>)");
     }
 }

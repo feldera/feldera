@@ -29,6 +29,9 @@ Source edition can be found on github.
 - Behavior change (SQL): `TRUNC` of a signed integer has the type of its
   argument, like `TRUNCATE`. The type was `DOUBLE`.
 
+- Behavior change (SQL): `DATEDIFF(HOUR, left, right)` of `TIMESTAMP` values
+  is an error; it ignored the time of the values. Use `TIMESTAMPDIFF`.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and
