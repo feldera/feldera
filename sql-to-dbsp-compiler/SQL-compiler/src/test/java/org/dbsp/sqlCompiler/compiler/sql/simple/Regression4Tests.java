@@ -264,4 +264,23 @@ public class Regression4Tests extends SqlIoTest {
                  -7.5 | 2.5 | -3    | -1.5  | 2    |    |   | 1
                   1   | 8   | 0.125 | -0.25 | -0.5 | 0  |   | 1""");
     }
+
+    /** FORMAT_TIMESTAMP of a TIMESTAMP WITH TIME ZONE */
+    @Test
+    public void issue8581FormatTimestamp() {
+        // Validated on DuckDB in time zone UTC; DuckDB writes %z as +00
+        var ccs = this.getCCS("""
+                CREATE TABLE t (z TIMESTAMP WITH TIME ZONE, n TIMESTAMP WITH TIME ZONE NOT NULL, f VARCHAR);
+                CREATE VIEW v AS SELECT FORMAT_TIMESTAMP('%Y-%m-%d %H:%M:%S %z', z) AS z,
+                FORMAT_TIMESTAMP('%Y-%m-%d %Z', n) AS n, FORMAT_TIMESTAMP(f, n) AS f FROM t;""").withStringTrim();
+        ccs.step("""
+                INSERT INTO t VALUES
+                (TIMESTAMP WITH TIME ZONE '2024-06-30 23:00:00 America/New_York',
+                 TIMESTAMP WITH TIME ZONE '2024-06-30 23:00:00 America/New_York', '%d.%m.%Y'),
+                (NULL, TIMESTAMP WITH TIME ZONE '2024-05-17 10:20:30 UTC', NULL);""", """
+                 z                         | n              | f          | weight
+                ------------------------------------------------------------------
+                 2024-07-01 03:00:00 +0000 | 2024-07-01 UTC | 01.07.2024 | 1
+                NULL                       | 2024-05-17 UTC |NULL        | 1""");
+    }
 }

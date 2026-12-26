@@ -521,6 +521,8 @@ We support the following functions for formatting and parsing date-like values:
 | <a id="parse_time"></a>      `PARSE_TIME`       | string_format, string    | TIME      | `PARSE_TIME('%H:%M', '10:10')` => `10:10:00` |
 | <a id="parse_timestamp"></a> `PARSE_TIMESTAMP`  | string_format, string    | TIMESTAMP | `PARSE_TIMESTAMP('%Y-%m-%d %H:%M:%S', '2020-10-01 00:00:00')` => `2020-10-01 00:00:00` |
 
+`FORMAT_TIMESTAMP` writes a `TIMESTAMP WITH TIME ZONE` value in the UTC time zone.
+
 If the string cannot be parsed according to the specified format:
 
 - a runtime error is produced if the format is incorrect for producing
