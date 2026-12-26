@@ -1,7 +1,7 @@
 import unittest
 
 from feldera import PipelineBuilder
-from tests import TEST_CLIENT
+from tests import TEST_CLIENT, runs_on_gen2
 from tests.platform.helper import PipelineTestCase
 from feldera.runtime_config import Resources, RuntimeConfig
 from feldera.testutils import FELDERA_TEST_NUM_WORKERS, FELDERA_TEST_NUM_HOSTS
@@ -95,6 +95,38 @@ impl PreprocessorFactory for LoggerPreprocessorFactory {
 
         toml = """
 tracing = { version = "0.1.40" }
+"""
+        if runs_on_gen2():
+            udfs = """
+use tracing::info;
+use std::sync::{Arc, Mutex};
+use feldera_udf::prelude::*;
+use feldera_udf::{Context, Preprocessor, serde_json};
+
+pub struct Logger {
+   count: Arc<Mutex<u64>>,
+}
+
+#[feldera_udf(preprocessor = "logger")]
+impl Preprocessor for Logger {
+    fn create(_config: &serde_json::Value) -> Result<Self, UdfError> {
+        Ok(Logger { count: Arc::new(Mutex::new(0)) })
+    }
+
+    fn fork(&self) -> Self {
+        Logger { count: Arc::clone(&self.count) }
+    }
+
+    fn process(&mut self, data: &[u8], _: &mut Context) -> Result<Vec<u8>, UdfError> {
+        let mut count = self.count.lock().unwrap();
+        *count += data.len() as u64;
+        // Log a message if the counter has crossed a Megabyte boundary
+        if *count / (1024 * 1024) > (*count - data.len() as u64) / (1024 * 1024) {
+            info!("Processed {} bytes of data", *count);
+        }
+        Ok(data.to_vec())
+    }
+}
 """
 
         pipeline = PipelineBuilder(

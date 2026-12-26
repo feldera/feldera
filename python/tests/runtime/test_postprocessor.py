@@ -4,7 +4,7 @@ import unittest
 
 from confluent_kafka import Consumer, KafkaError
 from feldera import PipelineBuilder
-from tests import KAFKA_BOOTSTRAP, TEST_CLIENT
+from tests import KAFKA_BOOTSTRAP, TEST_CLIENT, runs_on_gen2
 from tests.kafka import (
     create_topic,
     delete_topic_best_effort,
@@ -147,6 +147,40 @@ impl PostprocessorFactory for ScalePostprocessorFactory {
 
         toml = """
 tracing = { version = "0.1.40" }
+"""
+        if runs_on_gen2():
+            udfs = r"""
+use feldera_udf::prelude::*;
+use feldera_udf::{Postprocessor, serde_json};
+use tracing::info;
+
+pub struct Scale;
+
+/// Postprocessor that multiplies the value of "sum" in each JSON record by 10.
+/// Records arrive in insert_delete format: {"insert":{"sum":X}} or {"delete":{"sum":X}}.
+#[feldera_udf(postprocessor = "scale")]
+impl Postprocessor for Scale {
+    fn create(_config: &serde_json::Value) -> Result<Self, UdfError> {
+        Ok(Scale)
+    }
+
+    fn push_buffer(&mut self, data: &[u8]) -> Result<Vec<u8>, UdfError> {
+        let mut result = Vec::with_capacity(data.len());
+        for line in data.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+            let mut record: serde_json::Value = serde_json::from_slice(line)?;
+            info!("before {:?}", record);
+            for key in ["insert", "delete"] {
+                if let Some(n) = record[key]["sum"].as_i64() {
+                    record[key]["sum"] = (n * 10).into();
+                }
+            }
+            info!("after {:?}", record);
+            serde_json::to_writer(&mut result, &record)?;
+            result.push(b'\n');
+        }
+        Ok(result)
+    }
+}
 """
 
         pipeline = PipelineBuilder(
