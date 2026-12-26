@@ -138,4 +138,21 @@ public class Regression4Tests extends SqlIoTest {
                  2147483646 | hXX  | 01ffee   | 1
                  2147483647 | hXX  | 01ffee   | 1""");
     }
+
+    /** A LIKE pattern with many '%' does not overflow the stack */
+    @Test
+    public void issue8555() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE t (n INT);
+                CREATE VIEW v AS SELECT n,
+                REPEAT('a', n) LIKE REPEAT('%a', n) AS l, REPEAT('a', n) LIKE REPEAT('%a', n) || 'a' AS f,
+                REPEAT('A', n) ILIKE REPEAT('%a', n) AS i, REPEAT('%', n) LIKE REPEAT('%#%', n) ESCAPE '#' AS e
+                FROM t;""");
+        ccs.step("INSERT INTO t VALUES (3), (100000);", """
+                 n      | l    | f     | i    | e    | weight
+                ----------------------------------------------
+                 3      | true | false | true | true | 1
+                 100000 | true | false | true | true | 1""");
+    }
 }
