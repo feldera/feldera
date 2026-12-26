@@ -283,4 +283,23 @@ public class Regression4Tests extends SqlIoTest {
                  2024-07-01 03:00:00 +0000 | 2024-07-01 UTC | 01.07.2024 | 1
                 NULL                       | 2024-05-17 UTC |NULL        | 1""");
     }
+
+    /** SIGN of a DECIMAL type that cannot hold 1 */
+    @Test
+    public void issue8578() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a DECIMAL(4, 4), b DECIMAL(38, 38) NOT NULL, c DECIMAL(10, 2), i INT, d DOUBLE);
+                CREATE VIEW v AS SELECT SIGN(a) AS a, SIGN(b) AS b, SIGN(c) AS c, SIGN(i) AS i, SIGN(d) AS d, SIGN(-0.5) AS e
+                FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES (0.5, -0.1, 99999999.99, -3, -1.5), (0, 0, 0, 0, 0), (-0.0001, 0.1, -12.34, 7, 2.5),
+                (NULL, 0.1, NULL, NULL, NULL);""", """
+                 a  | b  | c  | i  | d  | e  | weight
+                --------------------------------------
+                  1 | -1 |  1 | -1 | -1 | -1 | 1
+                  0 |  0 |  0 |  0 |  0 | -1 | 1
+                 -1 |  1 | -1 |  1 |  1 | -1 | 1
+                    |  1 |    |    |    | -1 | 1""");
+    }
 }
