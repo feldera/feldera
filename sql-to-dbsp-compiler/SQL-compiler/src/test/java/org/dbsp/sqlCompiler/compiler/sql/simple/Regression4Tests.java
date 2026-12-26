@@ -194,4 +194,34 @@ public class Regression4Tests extends SqlIoTest {
                  2024-10-01 00:00:00 | 2024-07-01 00:00:00 UTC | 1
                 NULL                 |NULL                     | 1""");
     }
+
+    /** MIN, EVERY, and ARG_MIN over a window ignore the NULL values in the frame */
+    @Test
+    public void issue8575() {
+        // Validated on DuckDB
+        var ccs = this.getCCS("""
+                CREATE TABLE t (g INT, n INT NOT NULL, x INT, y INT, b BOOLEAN);
+                CREATE VIEW v AS SELECT g, mi, ma, ev, am, mf, mr FROM (
+                   SELECT g, n,
+                   MIN(x) OVER (PARTITION BY g ORDER BY n) AS mi,
+                   MAX(x) OVER (PARTITION BY g ORDER BY n) AS ma,
+                   EVERY(b) OVER (PARTITION BY g ORDER BY n) AS ev,
+                   ARG_MIN(x, y) OVER (PARTITION BY g ORDER BY n) AS am,
+                   MIN(x) FILTER (WHERE n > 1) OVER (PARTITION BY g ORDER BY n) AS mf,
+                   MIN(x) OVER (PARTITION BY g ORDER BY n ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS mr
+                   FROM t
+                ) WHERE n = 3;""");
+        ccs.step("""
+                INSERT INTO t VALUES
+                (1, 1, NULL, NULL, NULL), (1, 2, 4, 5, TRUE), (1, 3, 5, 4, TRUE),
+                (2, 1, 1, NULL, TRUE), (2, 2, 2, 5, NULL), (2, 3, 3, 4, FALSE),
+                (3, 1, 7, 3, TRUE), (3, 2, NULL, NULL, NULL), (3, 3, 8, 4, TRUE),
+                (4, 1, NULL, NULL, NULL), (4, 2, NULL, NULL, NULL), (4, 3, NULL, NULL, NULL);""", """
+                 g | mi | ma | ev    | am | mf | mr | weight
+                ---------------------------------------------
+                 1 | 4  | 5  | true  | 5  | 4  | 4  | 1
+                 2 | 1  | 3  | false | 3  | 2  | 2  | 1
+                 3 | 7  | 8  | true  | 7  | 8  | 8  | 1
+                 4 |    |    |       |    |    |    | 1""");
+    }
 }
