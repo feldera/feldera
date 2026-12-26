@@ -247,4 +247,21 @@ public class Regression4Tests extends SqlIoTest {
                  6 | a,b,c |NULL   | a,x | a | 5,a | 1
                  7 | ,c    | c     | x   |   | 5   | 1""");
     }
+
+    /** DIV_NULL of DECIMAL values that cannot be NULL */
+    @Test
+    public void issue8581DivNull() {
+        // Validated on Postgres, using a / NULLIF(b, 0)
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a DECIMAL(5, 2) NOT NULL, b DECIMAL(5, 2) NOT NULL, i INT NOT NULL, n DECIMAL(5, 2));
+                CREATE VIEW v AS SELECT a, b, DIV_NULL(a, b) AS ab, DIV_NULL(a, i) AS ai, DIV_NULL(i, b) AS ib,
+                DIV_NULL(n, b) AS nb, DIV_NULL(1.5, 0.0) AS c FROM t;""");
+        ccs.step("INSERT INTO t VALUES (1.5, 0.5, 2, 3), (1, 0, 0, 1), (-7.5, 2.5, 5, NULL), (1, 8, -4, 0);", """
+                 a    | b   | ab    | ai    | ib   | nb | c | weight
+                -----------------------------------------------------
+                  1.5 | 0.5 | 3     | 0.75  | 4    | 6  |   | 1
+                  1   | 0   |       |       |      |    |   | 1
+                 -7.5 | 2.5 | -3    | -1.5  | 2    |    |   | 1
+                  1   | 8   | 0.125 | -0.25 | -0.5 | 0  |   | 1""");
+    }
 }
