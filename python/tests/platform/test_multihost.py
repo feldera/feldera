@@ -3,7 +3,7 @@ import json
 from feldera.enums import FaultToleranceModel, PipelineStatus
 from feldera.pipeline_builder import PipelineBuilder
 from feldera.runtime_config import RuntimeConfig
-from tests import KAFKA_BOOTSTRAP, TEST_CLIENT, enterprise_only
+from tests import KAFKA_BOOTSTRAP, TEST_CLIENT, enterprise_only, runs_on_gen2
 from tests.kafka import kafka_producer, kafka_topics
 from .helper import gen_pipeline_name, wait_for_condition
 from feldera.testutils import FELDERA_TEST_NUM_WORKERS, FELDERA_TEST_NUM_HOSTS
@@ -140,6 +140,28 @@ impl PreprocessorFactory for ExamplePreprocessorFactory {
     }
 }
 """
+    if runs_on_gen2():
+        udf_rust = """
+use feldera_udf::prelude::*;
+use feldera_udf::{Context, Preprocessor, serde_json};
+
+pub struct Example;
+
+#[feldera_udf(preprocessor = "example")]
+impl Preprocessor for Example {
+    fn create(_config: &serde_json::Value) -> Result<Self, UdfError> {
+        Ok(Example)
+    }
+
+    fn fork(&self) -> Self {
+        Example
+    }
+
+    fn process(&mut self, data: &[u8], _: &mut Context) -> Result<Vec<u8>, UdfError> {
+        Ok(data.to_vec())
+    }
+}
+"""
 
     pipeline = PipelineBuilder(
         TEST_CLIENT,
@@ -219,6 +241,24 @@ impl PostprocessorFactory for ExamplePostprocessorFactory {
         _config: &PostprocessorConfig,
     ) -> Result<Box<dyn Postprocessor>, PostprocessorCreateError> {
         Ok(Box::new(ExamplePostprocessor))
+    }
+}
+"""
+    if runs_on_gen2():
+        udf_rust = """
+use feldera_udf::prelude::*;
+use feldera_udf::{Postprocessor, serde_json};
+
+pub struct Example;
+
+#[feldera_udf(postprocessor = "example")]
+impl Postprocessor for Example {
+    fn create(_config: &serde_json::Value) -> Result<Self, UdfError> {
+        Ok(Example)
+    }
+
+    fn push_buffer(&mut self, data: &[u8]) -> Result<Vec<u8>, UdfError> {
+        Ok(data.to_vec())
     }
 }
 """
