@@ -52,6 +52,14 @@ For: ``mod = x % y``
 Division by zero returns Infinity (or `NaN` in case of `0e0 / 0e0`).
 Modulus by zero returns `NaN`.
 
+`MOD(x, y)` is the same as `x % y`.
+
+The result of a modulus can be very different from the expected decimal
+result, because the operands are approximations.  For example, the
+`DOUBLE` value closest to 0.1 is slightly larger than 0.1, so
+`1e0 % 1e-1` is `0.09999999999999995` and not 0.  Use `DECIMAL` operands
+for an exact result: `1.0 % 0.1` is 0.
+
 Casting a string to a floating-point value produces a runtime error
 when parsing fails.  `SAFE_CAST` returns `NULL` instead.
 

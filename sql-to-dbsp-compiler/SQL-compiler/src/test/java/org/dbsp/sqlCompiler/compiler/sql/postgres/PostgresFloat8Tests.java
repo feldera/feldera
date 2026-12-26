@@ -1104,29 +1104,30 @@ FROM (SELECT 10*cosd(a), 10*sind(a)
 
     @Test
     public void testModulo() {
+        // Validated on DuckDB
         this.qst("""
                 select 1.12::DOUBLE % 0.3::DOUBLE;
                  ?column?
-                ----------
-                     0.22
+                ---------------------
+                  0.22000000000000014
                 (1 row)
 
                 select 1.12::DOUBLE % -0.3::DOUBLE;
                  ?column?
-                ----------
-                     0.22
+                ---------------------
+                  0.22000000000000014
                 (1 row)
 
                 select -1.12::DOUBLE % 0.3::DOUBLE;
                  ?column?
-                ----------
-                    -0.22
+                ---------------------
+                 -0.22000000000000014
                 (1 row)
 
                 select -1.12::DOUBLE % -0.3::DOUBLE;
                  ?column?
-                ----------
-                    -0.22
+                ---------------------
+                 -0.22000000000000014
                 (1 row)
                 """
         );

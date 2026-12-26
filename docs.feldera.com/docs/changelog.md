@@ -10,6 +10,12 @@ Source edition can be found on github.
 
 ## Unreleased
 
+- Behavior change (SQL): `%` and `MOD` with a `REAL` or `DOUBLE` operand
+  compute a floating point value. The operands were converted to `DECIMAL`
+  before.
+  - The type of the result is `REAL` or `DOUBLE` instead of `DECIMAL`.
+  - Modulus by zero returns `NaN` instead of a runtime error.
+
 ## v0.401.0
 
 - Enterprise images: the API server, Kubernetes runner, pipeline executor and

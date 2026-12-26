@@ -881,7 +881,8 @@ public class Simplify extends ExpressionTranslator {
                     // NULL % 1 is NULL, and 5.5 % 1 is 0.5
                     if (iRightType.isOne(rightLit) && !leftMayBeNull && leftType.is(DBSPTypeInteger.class)) {
                         result = iRightType.getZero();
-                    } else if (iRightType.isZero(rightLit)) {
+                    } else if (iRightType.isZero(rightLit) && !rightType.is(DBSPTypeFP.class)) {
+                        // No warning for floats, where the result is NaN
                         this.compiler.reportWarning(expression.getSourcePosition(),
                                 "Division by zero",
                                 " Modulus by constant zero value as divisor."
