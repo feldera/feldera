@@ -18,9 +18,13 @@ import org.dbsp.util.Utilities;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -264,6 +268,33 @@ public class Gen2JsonTests extends SqlIoTest {
         Assert.assertTrue(json.contains("\"DBSPVariantExpression\""));
         // The mapper fails on a duplicate key
         Utilities.deterministicObjectMapper().readTree(json);
+    }
+
+    /** A TIMESTAMP WITH TIME ZONE literal has its UTC time next to its text. */
+    @Test
+    public void jsonTimestampTzLiteralHasItsUtcTime() throws JsonProcessingException {
+        Map<String, String> expected = Map.of(
+                "2020-01-01 00:00:00 UTC", "2020-01-01T00:00:00Z",
+                "1969-12-31 23:59:59.5 UTC", "1969-12-31T23:59:59.500Z",
+                "2020-01-01 12:34:56 GMT+05:30:15", "2020-01-01T07:04:41Z",
+                "2100-07-01 00:00:00 America/New_York", "2100-07-01T04:00:00Z",
+                // The clocks go back from 02:00 to 01:00
+                "2024-11-03 01:30:00 America/New_York", "2024-11-03T05:30:00Z");
+        DBSPCompiler compiler = this.compile("""
+                CREATE TABLE t(ts TIMESTAMP WITH TIME ZONE);
+                CREATE VIEW v AS SELECT
+                    ts > TIMESTAMP WITH TIME ZONE '2020-01-01 00:00:00 UTC',
+                    ts > TIMESTAMP WITH TIME ZONE '1969-12-31 23:59:59.5 UTC',
+                    ts > TIMESTAMP WITH TIME ZONE '2020-01-01 12:34:56 +05:30:15',
+                    ts > TIMESTAMP WITH TIME ZONE '2100-07-01 00:00:00 America/New_York',
+                    ts > TIMESTAMP WITH TIME ZONE '2024-11-03 01:30:00 America/New_York'
+                FROM t;""", true, true);
+        JsonNode json = Utilities.deterministicObjectMapper().readTree(this.circuitJson(compiler));
+        Map<String, String> actual = new HashMap<>();
+        for (JsonNode literal : json.findParents("micros"))
+            actual.put(literal.get("value").asText(),
+                    Instant.EPOCH.plus(literal.get("micros").asLong(), ChronoUnit.MICROS).toString());
+        Assert.assertEquals(expected, actual);
     }
 
     /** True if {@code simpleName} names a subclass of {@link DBSPExpression}. */
