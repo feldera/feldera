@@ -530,7 +530,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         DBSPType leftType = left.getType();
         DBSPType rightType = right.getType();
         boolean anyNull = leftType.mayBeNull || rightType.mayBeNull;
-        DBSPType typeWithNull = type.withMayBeNull(anyNull);
+        // DIV_NULL can return NULL even if no operand is nullable
+        DBSPType typeWithNull = type.withMayBeNull(anyNull || opcode == DBSPOpcode.DIV_NULL);
 
         Utilities.enforce(opcode != DBSPOpcode.DIV_NULL || type.mayBeNull,
                 () -> "DIV_NULL should produce a nullable result");
