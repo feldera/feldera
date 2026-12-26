@@ -98,9 +98,13 @@ But invalid casts such as: ``CAST('1234.1234' AS DECIMAL(6, 3))`` will throw a r
     <td>absolute value</td>
   </tr>
   <tr>
-    <td><a id="bround"></a><code>BROUND(decimal, digits)</code></td>
-    <td>Performs banker's rounding to the specified number of decimal digits after the decimal point.
-        Negative values for "digits" are supported (result is a <code>DECIMAL</code> value).</td>
+    <td><a id="bround"></a><code>BROUND(value, digits)</code></td>
+    <td>Banker's rounding: the multiple of 10<sup>-digits</sup> that is closest to <code>value</code>.
+        If two multiples are equally close, the result is the one with an even last digit:
+        <code>BROUND(1.25, 1)</code> is <code>1.2</code> and <code>BROUND(1.35, 1)</code> is <code>1.4</code>.
+        <code>digits</code> is an integer value, which may be negative: <code>BROUND(25, -1)</code> is <code>20</code>.
+        <code>value</code> is a <code>DECIMAL</code> or an integer; cast a <code>REAL</code> or <code>DOUBLE</code>
+        value to <code>DECIMAL</code> first. The result is a <code>DECIMAL</code> value.</td>
   </tr>
   <tr>
     <td><a id="ceil"></a><code>CEIL(value)</code></td>

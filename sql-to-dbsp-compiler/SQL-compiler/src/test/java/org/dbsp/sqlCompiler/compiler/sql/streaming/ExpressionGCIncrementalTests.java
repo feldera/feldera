@@ -79,7 +79,8 @@ public class ExpressionGCIncrementalTests extends StreamingTestBase {
                     Key.of("POWER(2, ts / 100)"), Key.of("POWER(0.5, ts / 100)"),
                     Key.of("CBRT(ts)"), Key.of("EXP(ts / 100)"), Key.of("ATAN(ts)"), Key.of("SINH(ts / 100)"),
                     Key.of("ASINH(ts)"), Key.of("TANH(ts / 100)"), Key.of("DEGREES(ts)"), Key.of("RADIANS(ts)"),
-                    Key.of("BROUND(ts, -1)"), Key.of("TRUNC(ts, -1)"),
+                    new Key("BROUND of ts as DECIMAL", "BROUND(CAST(ts AS DECIMAL(12, 2)), -1)", "T"),
+                    Key.of("TRUNC(ts, -1)"),
                     Key.of("GREATEST(ts, x)"), Key.of("GREATEST(ts, 120)"), Key.of("GREATEST_IGNORE_NULLS(ts, x)"),
                     Key.of("LEAST(ts, ts + 1)"), Key.of("LEAST_IGNORE_NULLS(ts, ts + 1)"),
                     Key.of("LEAST(ts, x)"), Key.of("LEAST_IGNORE_NULLS(ts, x)"),
@@ -164,7 +165,7 @@ public class ExpressionGCIncrementalTests extends StreamingTestBase {
             TANH(ts / 100)                 | K      | K      | K      | K
             DEGREES(ts)                    | K      | K      | K      | K
             RADIANS(ts)                    | K      | K      | K      | K
-            BROUND(ts, -1)                 | K      | K      | K      | K
+            BROUND of ts as DECIMAL        | K      | K      | K      | K
             TRUNC(ts, -1)                  | K      | K      | K      | K
             GREATEST(ts, x)                | K      | K      | K      | K
             GREATEST(ts, 120)              | K      | K      | K      | K

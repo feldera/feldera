@@ -688,7 +688,7 @@ public class PostgresFloat8Tests extends SqlIoTest {
                 (3 rows)
                 
                 -- adapted for BROUND; not a Postgres function
-                SELECT f.f1, bround(f.f1, 1) AS round_f1
+                SELECT f.f1, bround(CAST(f.f1 AS DECIMAL(10, 4)), 1) AS round_f1
                    FROM FLOAT8_TBL f
                    WHERE abs(f1) < 10000;
                           f1          |       round_f1

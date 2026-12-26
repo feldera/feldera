@@ -56,7 +56,7 @@ public class FunctionsTest extends SqlIoTest {
                  10 | 20 | 30
                 (1 row)
 
-                SELECT BROUND(11, -4), BROUND(11.25e0, 1), BROUND(0, CAST(1 AS TINYINT));
+                SELECT BROUND(11, -4), BROUND(CAST(11.25e0 AS DECIMAL(4, 2)), 1), BROUND(0, CAST(1 AS TINYINT));
                  a   |    b | c
                 ----------------
                  0   | 11.2 | 0
