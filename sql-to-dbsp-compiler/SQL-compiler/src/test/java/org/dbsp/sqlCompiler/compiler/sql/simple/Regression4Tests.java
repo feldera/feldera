@@ -325,4 +325,32 @@ public class Regression4Tests extends SqlIoTest {
                     -2 |    -2 |     0 |     0 | 0  |  -2.4 |    -2 |  0 | -0.5 | 0 | 1
                        |       |       |       |    |       |       |    |      |   | 1""");
     }
+
+    /** ROUND and TRUNC of an integer with a negative number of digits */
+    @Test
+    public void issue8559() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (i INT, n INT, u BIGINT UNSIGNED);
+                CREATE VIEW v AS SELECT ROUND(i, -1) AS r1, ROUND(i, n) AS rn, ROUND(i, 2) AS r2, ROUND(i, NULL) AS rnull,
+                TRUNC(i, -2) AS t2, TRUNCATE(i, n) AS tn, TRUNC(u, -1) AS u1
+                FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES (125, -1, 18446744073709551615), (-125, -2, 9), (1250, -3, 10), (99, -2, 0),
+                (-7, 0, 4), (7, 3, 4), (2147483644, -10, 4), (5, NULL, 4), (NULL, -1, NULL);""", """
+                 r1         | rn   | r2         | rnull | t2         | tn   | u1                   | weight
+                -------------------------------------------------------------------------------------------
+                        130 |  130 |        125 |       |        100 |  120 | 18446744073709551610 | 1
+                       -130 | -100 |       -125 |       |       -100 | -100 |                    0 | 1
+                       1250 | 1000 |       1250 |       |       1200 | 1000 |                   10 | 1
+                        100 |  100 |         99 |       |          0 |    0 |                    0 | 1
+                        -10 |   -7 |         -7 |       |          0 |   -7 |                    0 | 1
+                         10 |    7 |          7 |       |          0 |    7 |                    0 | 1
+                 2147483640 |    0 | 2147483644 |       | 2147483600 |    0 |                    0 | 1
+                         10 |      |          5 |       |          0 |      |                    0 | 1
+                            |      |            |       |            |      |                      | 1""");
+        // The rounded value 2147483650 is not an INTEGER; DuckDB fails too
+        this.runtimeConstantFail("SELECT ROUND(2147483647, -1)",
+                "Error converting DECIMAL(38,0) 2147483650 to INTEGER");
+    }
 }

@@ -68,6 +68,7 @@ import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.Scopes;
 import org.dbsp.sqlCompiler.ir.DBSPParameter;
+import org.dbsp.sqlCompiler.ir.IsNumericLiteral;
 import org.dbsp.sqlCompiler.ir.expression.DBSPApplyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBaseTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPBinaryExpression;
@@ -116,6 +117,7 @@ import org.dbsp.sqlCompiler.ir.type.IsDateType;
 import org.dbsp.sqlCompiler.ir.type.IsIntervalType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeFunction;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRawTuple;
+import org.dbsp.sqlCompiler.ir.type.IHasZero;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeAny;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeRef;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBaseType;
@@ -1588,13 +1590,6 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         DBSPType leftType = left.getType();
                         DBSPType rightType = right.getType();
 
-                        if (leftType.is(DBSPTypeInteger.class)) {
-                            this.compiler.reportWarning(node.getPositionRange(),
-                                    "Useless operation",
-                                    Utilities.singleQuote(opName) + " applied to integer value does nothing");
-                            return left;
-                        }
-
                         if (rightType.is(DBSPTypeNull.class) ||
                                 (right.is(DBSPLiteral.class) && right.to(DBSPLiteral.class).isNull())) {
                             return this.warnAlwaysNull(node, type);
@@ -1604,6 +1599,20 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                             throw new UnimplementedException(Utilities.singleQuote(opName) +
                                     " with 2 arguments expects a constant integer second argument", node);
 
+                        DBSPType roundedType = type;
+                        if (leftType.is(DBSPTypeInteger.class)) {
+                            IsNumericLiteral digits = right.as(IsNumericLiteral.class);
+                            if (digits != null &&
+                                    (digits.gt0() || rightType.to(IHasZero.class).isZero(right.to(DBSPLiteral.class)))) {
+                                this.compiler.reportWarning(node.getPositionRange(),
+                                        "Useless operation",
+                                        Utilities.singleQuote(opName) + " applied to integer value does nothing");
+                                return left;
+                            }
+                            // A negative number of digits changes an integer; compute the result as a DECIMAL
+                            roundedType = new DBSPTypeDecimal(node, DBSPTypeDecimal.MAX_PRECISION, 0, type.mayBeNull);
+                        }
+
                         // convert to int32
                         DBSPTypeInteger rightInt = rightType.to(DBSPTypeInteger.class);
                         if (rightInt.getWidth() != 32) {
@@ -1612,14 +1621,15 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                                     DBSPCastExpression.CastType.SqlUnsafe);
                         }
 
-                        if (leftType.is(DBSPTypeDecimal.class)) {
+                        if (roundedType.is(DBSPTypeDecimal.class)) {
                             if (opName.equals("round") && call.operandCount() == 1)
                                 return compilePolymorphicFunction(true, call, node, type, ops, 1);
                             // The result of ROUND can have more digits than the argument
-                            left = left.cast(node, type.withMayBeNull(leftType.mayBeNull),
+                            left = left.cast(node, roundedType.withMayBeNull(leftType.mayBeNull),
                                     DBSPCastExpression.CastType.SqlUnsafe);
                         }
-                        return compilePolymorphicFunction(true, call, node, type, Linq.list(left, right), 2);
+                        return compilePolymorphicFunction(true, call, node, roundedType, Linq.list(left, right), 2)
+                                .cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
                     }
                     case "abs": {
                         String opName1 = getCallName(call);
