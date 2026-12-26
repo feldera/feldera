@@ -1192,14 +1192,14 @@ public class CastTests extends SqlIoTest {
                 CREATE TABLE TS(V VARCHAR, A VARCHAR ARRAY);
                 CREATE VIEW W AS SELECT
                   CAST(V AS INT) + 1 AS I, SAFE_CAST(V AS INT) AS J,
-                  CHAR_LENGTH(CAST(V AS CHAR(1))) AS L,
+                  MAP['1', 10][V] AS M, CHAR_LENGTH(CAST(V AS CHAR(1))) AS L,
                   CAST(A AS INT ARRAY)[1] AS X, SAFE_CAST(A AS INT ARRAY)[2] AS Y
                 FROM TS;""");
         ccs.step("INSERT INTO TS VALUES ('1', ARRAY['5', '6']), ('12', ARRAY['7']), (NULL, NULL);", """
-                 I  | J  | L | X | Y | weight
-                -----------------------------
-                 2  | 1  | 1 | 5 | 6 | 1
-                 13 | 12 | 1 | 7 |   | 1
-                    |    |   |   |   | 1""");
+                 I  | J  | M  | L | X | Y | weight
+                ----------------------------------
+                 2  | 1  | 10 | 1 | 5 | 6 | 1
+                 13 | 12 |    | 1 | 7 |   | 1
+                    |    |    |   |   |   | 1""");
     }
 }

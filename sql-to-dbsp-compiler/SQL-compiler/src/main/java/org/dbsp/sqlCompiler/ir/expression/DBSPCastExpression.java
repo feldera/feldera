@@ -31,19 +31,25 @@ import org.dbsp.sqlCompiler.compiler.visitors.inner.EquivalenceContext;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.InnerVisitor;
 import org.dbsp.sqlCompiler.ir.IDBSPInnerNode;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.type.IsIntervalType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBinary;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDate;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDecimal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeDouble;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeFP;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeLongInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeReal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeShortInterval;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTime;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestampTz;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeNull;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVariant;
+import org.dbsp.sqlCompiler.ir.type.primitive.IHasPrecision;
+import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeSqlResult;
 import org.dbsp.util.IIndentStream;
 import org.dbsp.util.Utilities;
@@ -69,6 +75,10 @@ public final class DBSPCastExpression extends DBSPExpression {
         /** Represents a high-level SAFE_CAST(x as type) expression.  Result type must always be nullable,
          * since on failure the cast returns NULL. */
         SqlSafe,
+        /** Equivalent to IF SAFE_CAST(x AS type) = x THEN SAFE_CAST(x AS type) ELSE NULL: the value of the type
+         * that is equal to x, or NULL if there is no such value.  The spaces that a cast to CHAR(n) adds do
+         * not make the values different. */
+        SqlExact,
 
         /** A Rust cast which converts a result of type SqlResult[T] to a value of type T.
          * Used to implement unsafe SQL CASTs.  Later these casts are replaced with {@link DBSPHandleErrorExpression},
@@ -93,7 +103,7 @@ public final class DBSPCastExpression extends DBSPExpression {
         Saturating;
 
         public boolean isSql() {
-            return this == SqlUnsafe || this == SqlSafe;
+            return this == SqlUnsafe || this == SqlSafe || this == SqlExact;
         }
 
         public boolean isUnwrap() {
@@ -101,7 +111,7 @@ public final class DBSPCastExpression extends DBSPExpression {
         }
 
         public boolean isSafe() {
-            return this == SqlSafe || this == UnwrapResultSafe;
+            return this == SqlSafe || this == SqlExact || this == UnwrapResultSafe;
         }
 
         public CastType getUnwrap() {
@@ -195,8 +205,14 @@ public final class DBSPCastExpression extends DBSPExpression {
      * a SAFE_CAST returns NULL instead.  True for every conversion not known to succeed for all
      * arguments. */
     public boolean canFail() {
-        DBSPType from = this.source.getType();
-        DBSPType to = this.type;
+        if (this.safe == CastType.SqlExact)
+            return !holdsAllValues(this.source.getType(), this.type);
+        return canFail(this.source.getType(), this.type);
+    }
+
+    /** True if the conversion from type {@code from} to type {@code to} fails for some argument, or
+     * is not known to succeed for all arguments. */
+    private static boolean canFail(DBSPType from, DBSPType to) {
         if (from.sameTypeIgnoringNullability(to))
             return false;
         // The date and time types convert to TIMESTAMP, and a TIMESTAMP converts to a DATE,
@@ -208,7 +224,7 @@ public final class DBSPCastExpression extends DBSPExpression {
             return false;
         if (fromTimestamp && to.is(DBSPTypeDate.class))
             return false;
-        // A cast between two units keeps the value of the interval
+        // A cast between two units truncates the interval
         boolean shortIntervals = from.is(DBSPTypeShortInterval.class) && to.is(DBSPTypeShortInterval.class);
         boolean longIntervals = from.is(DBSPTypeLongInterval.class) && to.is(DBSPTypeLongInterval.class);
         if (shortIntervals || longIntervals)
@@ -246,6 +262,55 @@ public final class DBSPCastExpression extends DBSPExpression {
             return toDecimal.scale < fromDecimal.scale ||
                     toDecimal.precision - toDecimal.scale < fromDecimal.precision - fromDecimal.scale;
         return true;
+    }
+
+    /** True if a string or binary type with length {@code to} holds the values with length {@code from} */
+    private static boolean holdsLength(int from, int to) {
+        return to == IHasPrecision.UNLIMITED_PRECISION ||
+                (from != IHasPrecision.UNLIMITED_PRECISION && from <= to);
+    }
+
+    /** True if type {@code to} holds every value of type {@code from}, ignoring nullability.  The
+     * padding that a fixed length adds does not count as a change.  False for every pair of types
+     * not known to have this property. */
+    public static boolean holdsAllValues(DBSPType from, DBSPType to) {
+        if (from.sameTypeIgnoringNullability(to) || from.is(DBSPTypeNull.class) || to.is(DBSPTypeVariant.class))
+            return true;
+        if (from.is(DBSPTypeArray.class) && to.is(DBSPTypeArray.class))
+            return holdsAllValues(from.to(DBSPTypeArray.class).getElementType(),
+                    to.to(DBSPTypeArray.class).getElementType());
+        if (from.is(DBSPTypeTupleBase.class) && to.is(DBSPTypeTupleBase.class)) {
+            DBSPTypeTupleBase fromTuple = from.to(DBSPTypeTupleBase.class);
+            DBSPTypeTupleBase toTuple = to.to(DBSPTypeTupleBase.class);
+            if (fromTuple.size() != toTuple.size())
+                return false;
+            for (int i = 0; i < fromTuple.size(); i++)
+                if (!holdsAllValues(fromTuple.getFieldType(i), toTuple.getFieldType(i)))
+                    return false;
+            return true;
+        }
+        if (from.is(DBSPTypeString.class) && to.is(DBSPTypeString.class))
+            return holdsLength(from.to(DBSPTypeString.class).precision, to.to(DBSPTypeString.class).precision);
+        if (from.is(DBSPTypeBinary.class) && to.is(DBSPTypeBinary.class))
+            return holdsLength(from.to(DBSPTypeBinary.class).precision, to.to(DBSPTypeBinary.class).precision);
+        if (from.is(IsIntervalType.class) && to.is(IsIntervalType.class))
+            return from.code == to.code &&
+                    from.to(IsIntervalType.class).resolution() >= to.to(IsIntervalType.class).resolution();
+        if (isTimestamp(to))
+            return isTimestamp(from) || from.is(DBSPTypeDate.class);
+
+        DBSPTypeInteger fromInteger = from.as(DBSPTypeInteger.class);
+        DBSPTypeDecimal fromDecimal = from.as(DBSPTypeDecimal.class);
+        if (to.is(DBSPTypeFP.class)) {
+            int significantBits = to.is(DBSPTypeDouble.class) ? 53 : 24;
+            return from.is(DBSPTypeReal.class) ||
+                    (fromInteger != null && fromInteger.getWidth() <= significantBits);
+        }
+        if (to.is(DBSPTypeInteger.class))
+            return (fromInteger != null || (fromDecimal != null && fromDecimal.scale == 0)) && !canFail(from, to);
+        if (to.is(DBSPTypeDecimal.class))
+            return (fromInteger != null || fromDecimal != null) && !canFail(from, to);
+        return false;
     }
 
     @Override

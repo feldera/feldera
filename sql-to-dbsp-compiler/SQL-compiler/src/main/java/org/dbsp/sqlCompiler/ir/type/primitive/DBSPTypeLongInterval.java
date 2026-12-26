@@ -66,6 +66,11 @@ public class DBSPTypeLongInterval
     }
 
     @Override
+    public long resolution() {
+        return this.units == Units.YEARS ? 12 : 1;
+    }
+
+    @Override
     public IIndentStream toString(IIndentStream builder) {
         return super.toString(builder)
                 .append("(")

@@ -45,6 +45,7 @@ import org.apache.calcite.sql.SqlSyntax;
 import org.apache.calcite.sql.fun.SqlQuantifyOperator;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.type.SqlTypeUtil;
 import org.apache.calcite.util.DateString;
 import org.apache.calcite.util.TimeString;
@@ -94,6 +95,7 @@ import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI16Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI32Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI64Literal;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPI8Literal;
+import org.dbsp.sqlCompiler.ir.expression.literal.DBSPIntLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPShortIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPLongIntervalLiteral;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPKeywordLiteral;
@@ -158,6 +160,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Function;
 
 import static org.dbsp.sqlCompiler.ir.type.DBSPTypeCode.*;
 
@@ -1167,6 +1170,94 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         return new DBSPApplyExpression(node, "check_map_keyN", key.getType(), key);
     }
 
+    /** Name of the warning; silenced by {@code SET FELDERA_IGNORE_WARNING_SEARCHED_VALUE_TYPE = ON} */
+    private static final String SEARCHED_VALUE_TYPE = "Searched value type";
+
+    /** True if {@code expression} is a constant integer or DECIMAL that {@code type} can represent */
+    private static boolean isNumberOfType(DBSPExpression expression, DBSPType type) {
+        BigDecimal value = null;
+        if (expression.is(DBSPIntLiteral.class) && !expression.to(DBSPLiteral.class).isNull())
+            value = new BigDecimal(Objects.requireNonNull(expression.to(DBSPIntLiteral.class).getValue()));
+        else if (expression.is(DBSPDecimalLiteral.class))
+            value = expression.to(DBSPDecimalLiteral.class).value;
+        if (value == null)
+            return false;
+        value = value.stripTrailingZeros();
+        int integerDigits = value.precision() - value.scale();
+        if (type.is(DBSPTypeInteger.class))
+            return value.scale() <= 0 && type.to(DBSPTypeInteger.class)
+                    .getLiteral(CalciteObject.EMPTY, value.toBigInteger()) != null;
+        if (type.is(DBSPTypeDecimal.class)) {
+            DBSPTypeDecimal decimal = type.to(DBSPTypeDecimal.class);
+            return value.scale() <= decimal.scale && integerDigits <= decimal.precision - decimal.scale;
+        }
+        return false;
+    }
+
+    /** True if {@code type} may have no value that is equal to {@code value} */
+    private static boolean mayNotRepresent(DBSPExpression value, DBSPType type) {
+        DBSPType valueType = value.getType();
+        if (!type.is(DBSPTypeBaseType.class))
+            // The parts of the value can be NULL, while the parts of 'type' cannot
+            return !type.sameTypeIgnoringNullability(valueType);
+        // '=' also converts an exact number to floating point
+        boolean comparedAsFloat = type.is(DBSPTypeFP.class) &&
+                (valueType.is(DBSPTypeInteger.class) || valueType.is(DBSPTypeDecimal.class));
+        return !comparedAsFloat && !DBSPCastExpression.holdsAllValues(valueType, type) && !isNumberOfType(value, type);
+    }
+
+    /** Converts {@code value} to {@code elementType}, the type of the elements of the container that
+     * {@code call} searches; for a MAP these are the keys.  The container is the first argument of the call.
+     * The result is NULL if {@code value} is NULL or is not equal to any value of type {@code elementType}. */
+    private DBSPExpression convertSearched(
+            CalciteObject node, RexCall call, DBSPExpression value, DBSPType elementType) {
+        DBSPType resultType = elementType.withMayBeNull(true);
+        if (DBSPCastExpression.holdsAllValues(value.getType(), elementType))
+            // Only a NULL inside the value can make the conversion fail
+            return value.cast(node, resultType, DBSPCastExpression.CastType.SqlSafe);
+        RelDataType container = call.operands.get(0).getType();
+        boolean map = container.getSqlTypeName() == SqlTypeName.MAP;
+        RelDataType element = map ? container.getKeyType() : container.getComponentType();
+        this.compiler.reportWarning(argumentPosition(node, value), SEARCHED_VALUE_TYPE,
+                "The value has type " + call.operands.get(1).getType() + ", but the " +
+                        (map ? "keys of the MAP" : "elements of the ARRAY") + " have type " + element +
+                        "; a value that " + element + " cannot represent is not found");
+        return value.cast(node, resultType, DBSPCastExpression.CastType.SqlExact);
+    }
+
+    /** Implements {@code call}, which searches a value in a container that may have no element with the
+     * type of the value.
+     * @param type         Type of the result.
+     * @param elementType  Type of the elements of the container.
+     * @param absent       Result when no value of type {@code elementType} is equal to {@code value}.
+     * @param search       Creates a search for its argument, which has type {@code elementType}. */
+    private DBSPExpression searchConverted(
+            CalciteObject node, RexCall call, DBSPType type, DBSPExpression value, DBSPType elementType,
+            DBSPExpression absent, Function<DBSPExpression, DBSPExpression> search) {
+        DBSPExpression converted = this.convertSearched(node, call, value, elementType);
+        DBSPExpression isAbsent = converted.is_null();
+        if (!elementType.mayBeNull) {
+            converted = converted.neverFailsUnwrap(node);
+        } else if (value.getType().mayBeNull) {
+            // The conversion of NULL is NULL, which can be an element
+            isAbsent = new DBSPBinaryExpression(node, isAbsent.getType(), DBSPOpcode.AND, isAbsent, value.is_null().not());
+        }
+        return new DBSPIfExpression(node, isAbsent,
+                absent.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe),
+                search.apply(converted).cast(node, type, DBSPCastExpression.CastType.SqlUnsafe));
+    }
+
+    /** {@code value}, or NULL if any of the {@code containers} is NULL */
+    private static DBSPExpression nullIfAnyNull(DBSPExpression value, DBSPExpression... containers) {
+        for (DBSPExpression container : containers) {
+            if (container.getType().mayBeNull) {
+                value = value.someIfNeeded();
+                value = new DBSPIfExpression(value.getNode(), container.is_null(), value.getType().none(), value);
+            }
+        }
+        return value;
+    }
+
     /** A lambda parameter name that no enclosing lambda binds */
     private String freshLambdaParameter() {
         String name = "element";
@@ -1904,11 +1995,12 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         DBSPTypeArray arg1Vec = arg1.getType().to(DBSPTypeArray.class);
                         DBSPType arg1ElemType = arg1Vec.getElementType();
 
-                        // if the two arrays are of different types of elements
                         if (!arg0ElemType.sameType(arg1ElemType)) {
-                            // they can only differ in nullability; make them both nullable
-                            arg0 = this.ensureArrayElementsOfType(node, arg0, arg0ElemType.withMayBeNull(true));
-                            arg1 = this.ensureArrayElementsOfType(node, arg1, arg0ElemType.withMayBeNull(true));
+                            // The validator accepts only elements that differ in nullability, length, or precision
+                            DBSPType commonType = TypeCompiler.reduceType(node, arg0ElemType, arg1ElemType,
+                                    "Cannot find common type of the arrays", true).withMayBeNull(true);
+                            arg0 = this.ensureArrayElementsOfType(node, arg0, commonType);
+                            arg1 = this.ensureArrayElementsOfType(node, arg1, commonType);
                             ops.set(0, arg0);
                             ops.set(1, arg1);
                         }
@@ -1932,17 +2024,19 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                             return this.warnAlwaysNull(node, type);
                         }
 
-                        if (!elemType.sameTypeIgnoringNullability(arg1.type)) {
-                            arg1 = arg1.cast(node, elemType.withMayBeNull(arg1.type.mayBeNull),
-                                    DBSPCastExpression.CastType.SqlUnsafe);
-                        }
-
-                        String method = getCallName(call) +
-                                arg0.type.nullableUnderlineSuffix() +
-                                elemType.nullableUnderlineSuffix() +
-                                arg1.type.nullableUnderlineSuffix();
-                        DBSPExpression exp = new DBSPApplyExpression(node, method, type, arg0, arg1);
-                        return exp.cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
+                        DBSPType resultType = type;
+                        Function<DBSPExpression, DBSPExpression> remove = element -> {
+                            String method = getCallName(call) +
+                                    arg0.type.nullableUnderlineSuffix() +
+                                    elemType.nullableUnderlineSuffix() +
+                                    element.type.nullableUnderlineSuffix();
+                            return new DBSPApplyExpression(node, method, resultType, arg0, element);
+                        };
+                        // ARRAY_REMOVE accepts types that cannot be compared, e.g., VARIANT and INTEGER
+                        if (TypeCompiler.comparable(node, elemType, arg1.type) && mayNotRepresent(arg1, elemType))
+                            return this.searchConverted(node, call, type, arg1, elemType, arg0, remove);
+                        return remove.apply(arg1.cast(node, elemType.withMayBeNull(arg1.type.mayBeNull),
+                                DBSPCastExpression.CastType.SqlUnsafe));
                     }
                     case "array_exists": {
                         validateArgCount(node, operationName, ops.size(), 2);
@@ -2230,10 +2324,12 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     Utilities.enforce(name.equals("ITEM"));
                     this.checkFloatingPointEquality(node, "MAP[key]", call.operands.get(0).getType().getKeyType());
                     DBSPTypeMap map = collectionType.to(DBSPTypeMap.class);
-                    // A NULL index gives a NULL result
-                    DBSPType indexType = map.getKeyType().withMayBeNull(index.getType().mayBeNull);
-                    index = index.applyCloneIfNeeded()
-                            .cast(node, indexType, DBSPCastExpression.CastType.SqlUnsafe);
+                    index = index.applyCloneIfNeeded();
+                    DBSPType keyType = map.getKeyType();
+                    index = mayNotRepresent(index, keyType) ?
+                            this.convertSearched(node, call, index, keyType) :
+                            index.cast(node, keyType.withMayBeNull(index.getType().mayBeNull),
+                                    DBSPCastExpression.CastType.SqlUnsafe);
                     opcode = DBSPOpcode.MAP_INDEX;
                     elementType = map.getValueType();
                 } else if (collectionType.is(DBSPTypeVariant.class)) {
@@ -2410,6 +2506,17 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                     return this.warnAlwaysNull(node, type);
                 }
 
+                // A constant array is converted only once
+                if (!RexUtil.isConstant(call.operands.get(0)) && mayNotRepresent(arg1, elemType)) {
+                    DBSPExpression array = arg0;
+                    DBSPType resultType = type.withMayBeNull(array.getType().mayBeNull);
+                    DBSPExpression absent = call.getKind() == SqlKind.ARRAY_CONTAINS ?
+                            new DBSPBoolLiteral(false) : new DBSPI64Literal(0);
+                    return this.searchConverted(node, call, type, arg1, elemType, nullIfAnyNull(absent, array), element ->
+                            new DBSPApplyExpression(node, getArrayOrMapCallName(call, array),
+                                    resultType, array, element));
+                }
+
                 if (elemType.mayBeNull && !arg1.type.mayBeNull) {
                     arg1 = arg1.some();
                 }
@@ -2444,6 +2551,17 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 // If argument is null for certain, return null
                 if (arg1.type.is(DBSPTypeNull.class)) {
                     return this.warnAlwaysNull(node, type);
+                }
+
+                // A constant map is converted only once
+                if (!RexUtil.isConstant(call.operands.get(0)) && mayNotRepresent(arg1, keyType)) {
+                    DBSPExpression absent = nullIfAnyNull(new DBSPBoolLiteral(false), arg0, arg1);
+                    boolean nullableKeys = keyType.mayBeNull;
+                    DBSPExpression container = arg0;
+                    DBSPType resultType = type.withMayBeNull(container.getType().mayBeNull);
+                    return this.searchConverted(node, call, type, arg1, keyType.withMayBeNull(false), absent, key ->
+                            new DBSPApplyExpression(node, getArrayOrMapCallName(call, container, key),
+                                    resultType, container, nullableKeys ? key.some() : key));
                 }
 
                 // The key and the map's keys can differ inside, such as an INT ARRAY against

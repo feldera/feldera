@@ -3,6 +3,7 @@ package org.dbsp.sqlCompiler.compiler.visitors.outer.expandCasts;
 import org.dbsp.sqlCompiler.compiler.DBSPCompiler;
 import org.dbsp.sqlCompiler.compiler.errors.CompilationError;
 import org.dbsp.sqlCompiler.compiler.errors.InternalCompilerError;
+import org.dbsp.sqlCompiler.compiler.frontend.ExpressionCompiler;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.ProgramIdentifier;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.visitors.inner.ExpressionTranslator;
@@ -14,18 +15,24 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPClosureExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPFailExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPIfExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPOpcode;
 import org.dbsp.sqlCompiler.ir.expression.DBSPRawTupleExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPVariablePath;
 import org.dbsp.sqlCompiler.ir.expression.literal.DBSPUSizeLiteral;
 import org.dbsp.sqlCompiler.ir.path.DBSPPath;
 import org.dbsp.sqlCompiler.ir.type.DBSPType;
+import org.dbsp.sqlCompiler.ir.type.IsNumericType;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeStruct;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTuple;
 import org.dbsp.sqlCompiler.ir.type.derived.DBSPTypeTupleBase;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeAny;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBaseType;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeBool;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeFP;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeInteger;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeNull;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeVariant;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeArray;
 import org.dbsp.sqlCompiler.ir.type.user.DBSPTypeMap;
@@ -254,6 +261,33 @@ public class ExpandSafeCasts extends ExpressionTranslator {
         return result;
     }
 
+    /** Expands a {@link DBSPCastExpression.CastType#SqlExact} cast of 'source' into a safe cast and a comparison */
+    static DBSPExpression expandExact(CalciteObject node, DBSPExpression source, DBSPType type) {
+        DBSPType sourceType = source.getType();
+        // A cast between integers fails instead of changing the value
+        boolean integers = sourceType.is(DBSPTypeInteger.class) && type.is(DBSPTypeInteger.class);
+        if (integers || DBSPCastExpression.holdsAllValues(sourceType, type))
+            return source.cast(node, type, SAFE);
+
+        // A cast to CHAR(n) adds spaces, so compare as VARCHAR(n)
+        DBSPTypeString string = type.as(DBSPTypeString.class);
+        DBSPType comparedType = string == null ? type :
+                DBSPTypeString.create(type.getNode(), string.precision, false, true);
+        DBSPVariablePath converted = comparedType.var();
+        DBSPExpression compared = converted.applyCloneIfNeeded();
+        if (sourceType.is(DBSPTypeFP.class) && type.is(IsNumericType.class) && !type.is(DBSPTypeFP.class))
+            // The SQL '=' converts an exact number to the floating point type
+            compared = compared.cast(node, sourceType.withMayBeNull(true), DBSPCastExpression.CastType.SqlUnsafe);
+        DBSPExpression same = ExpressionCompiler.makeBinaryExpression(node, DBSPTypeBool.create(true),
+                DBSPOpcode.EQ, compared, source.deepCopy().applyCloneIfNeeded());
+        DBSPExpression none = type.none();
+        // The comparison can fail if the conversion fails, because it can cast the source to the same type
+        DBSPExpression result = new DBSPIfExpression(node, converted.is_null(), none,
+                new DBSPIfExpression(node, same.wrapBoolIfNeeded(),
+                        converted.applyCloneIfNeeded().cast(node, type, SAFE), none));
+        return new DBSPLetExpression(converted, source.cast(node, comparedType, SAFE), result);
+    }
+
     @Override
     public void postorder(DBSPCastExpression expression) {
         if (this.getEN(expression) != null) {
@@ -272,6 +306,12 @@ public class ExpandSafeCasts extends ExpressionTranslator {
             result = source.cast(expression.getNode(), type, castType);
             this.map(expression, result);
             this.pop(expression);
+            return;
+        }
+        if (castType == DBSPCastExpression.CastType.SqlExact) {
+            // The next application of this visitor expands the safe cast in the result
+            this.pop(expression);
+            this.map(expression, expandExact(node, source, type));
             return;
         }
 

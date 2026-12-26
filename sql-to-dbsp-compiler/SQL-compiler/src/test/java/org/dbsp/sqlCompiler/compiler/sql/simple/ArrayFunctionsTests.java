@@ -7,6 +7,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.stream.Collectors;
+import java.util.Map;
 import java.util.stream.IntStream;
 
 public class ArrayFunctionsTests extends SqlIoTest {
@@ -2056,5 +2057,66 @@ public class ArrayFunctionsTests extends SqlIoTest {
                 "Cannot apply 'array_filter' to arguments of type");
         this.queryFailingInCompilation("SELECT array_filter(array(), x -> true)",
                 "Could not infer a type for array elements");
+    }
+
+    /** Searches for values that the type of the elements may not represent */
+    @Test
+    public void searchWiderValue() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ID INT, A INT ARRAY, S VARCHAR(2) ARRAY, C CHAR(2) ARRAY,
+                               E INT NOT NULL, B BIGINT, D DECIMAL(10, 2), K VARCHAR);
+                CREATE VIEW V AS SELECT ID,
+                  ARRAY_REMOVE(A, B) AS RB, ARRAY_REMOVE(A, D) AS RD, ARRAY_REMOVE(ARRAY[E], B) AS RE,
+                  ARRAY_REMOVE(S, K) AS RS, ARRAY_REMOVE(C, K) AS RC
+                FROM T;
+                CREATE VIEW W AS SELECT ID,
+                  ARRAY_CONTAINS(A, B) AS CB, ARRAY_CONTAINS(A, D) AS CD, ARRAY_CONTAINS(ARRAY[E], B) AS CE,
+                  ARRAY_CONTAINS(S, K) AS CS, ARRAY_POSITION(A, B) AS PB, ARRAY_POSITION(A, D) AS PD,
+                  ARRAY_POSITION(ARRAY[E], B) AS PE, ARRAY_POSITION(S, K) AS PS
+                FROM T;""");
+        ccs.stepMultiView("""
+                INSERT INTO T VALUES
+                  (0, ARRAY[1, 2, NULL], ARRAY['a', 'ab', NULL], ARRAY['a', 'ab'], 1, 1, 2.0, 'ab'),
+                  (1, ARRAY[1, 2, NULL], ARRAY['a', 'ab', NULL], ARRAY['a', 'ab'], 1, 3000000000, 1.5, 'abc'),
+                  (2, ARRAY[1, 2, NULL], ARRAY['a', 'ab', NULL], ARRAY['a', 'ab'], 1, NULL, NULL, NULL),
+                  (3, ARRAY[1, 2, NULL], ARRAY['a', 'ab', NULL], ARRAY['a', 'ab'], 1, 2, 1.0, 'a'),
+                  (4, NULL, NULL, NULL, 1, 3000000000, 1.5, 'abc');""", Map.of("v", """
+                 ID | RB            | RD            | RE   | RS             | RC          | weight
+                ----------------------------------------------------------------------------------
+                 0  | { 2, NULL}    | { 1, NULL}    | {}   | { a,NULL}      | { a }       | 1
+                 1  | { 1, 2, NULL} | { 1, 2, NULL} | { 1} | { a, ab,NULL}  | { a , ab}   | 1
+                 2  | { 1, 2}       | { 1, 2}       | { 1} | { a, ab}       | { a , ab}   | 1
+                 3  | { 1, NULL}    | { 2, NULL}    | { 1} | { ab,NULL}     | { ab}       | 1
+                 4  |NULL           |NULL           | { 1} |NULL            |NULL         | 1""", "w", """
+                 ID | CB    | CD    | CE    | CS    | PB | PD | PE | PS | weight
+                ---------------------------------------------------------------
+                 0  | true  | true  | true  | true  | 1  | 2  | 1  | 2  | 1
+                 1  | false | false | false | false | 0  | 0  | 0  | 0  | 1
+                 2  | true  | true  | false | true  | 3  | 3  | 0  | 3  | 1
+                 3  | true  | true  | false | true  | 2  | 1  | 0  | 1  | 1
+                 4  |       |       | false |       |    |    | 0  |    | 1"""));
+    }
+
+    /** The compiler rejects arrays with different element types, but the elements can have
+     * different lengths or precisions */
+    @Test
+    public void overlapDifferentLengths() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ID INT, S VARCHAR(2) ARRAY, K VARCHAR, D DECIMAL(5, 1) ARRAY, X DECIMAL(10, 2));
+                CREATE VIEW V AS SELECT ID,
+                  ARRAYS_OVERLAP(S, ARRAY[K]) AS A, ARRAYS_OVERLAP(ARRAY[K], S) AS B,
+                  ARRAYS_OVERLAP(ARRAY[K], ARRAY['ab', 'abcd']) AS C,
+                  ARRAYS_OVERLAP(D, ARRAY[X]) AS E
+                FROM T;""");
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES
+                  (0, ARRAY['ab'], 'ab', ARRAY[1.5], 1.5),
+                  (1, ARRAY['ab'], 'abc', ARRAY[1.5], 1.51),
+                  (2, ARRAY['x'], 'abcd', ARRAY[1.5], 12345678.5);""", """
+                 ID | A     | B     | C     | E
+                ------------------------------------
+                 0  | true  | true  | true  | true
+                 1  | false | false | false | false
+                 2  | false | false | true  | false""");
     }
 }
