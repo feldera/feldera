@@ -144,6 +144,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeLongInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeNull;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeReal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestampTz;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.Linq;
 import org.dbsp.util.Logger;
@@ -1853,10 +1854,15 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         return compilePolymorphicFunction(true, call, node, type, ops, 2);
                     }
                     case "format_date":
-                    case "format_timestamp":
                     case "format_time": {
                         this.checkFormatArg(node, ops, 0);
                         return compileFunction(call, node, type, ops, 2);
+                    }
+                    case "format_timestamp": {
+                        this.checkFormatArg(node, ops, 0);
+                        String function = ops.get(1).getType().is(DBSPTypeTimestampTz.class) ?
+                                "format_timestamp_tz" : "format_timestamp";
+                        return compileFunction(function, node, type, ops, 2);
                     }
                     case "bround": {
                         validateArgCount(node, opName, ops.size(), 2);

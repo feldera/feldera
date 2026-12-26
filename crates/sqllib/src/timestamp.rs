@@ -3553,6 +3553,14 @@ pub fn format_timestamp__(format: SqlString, date: Timestamp) -> SqlString {
 some_function2!(format_timestamp, SqlString, Timestamp, SqlString);
 
 #[doc(hidden)]
+pub fn format_timestamp_tz__(format: SqlString, date: TimestampTz) -> SqlString {
+    let date = Timestamp::from(date).to_dateTime();
+    SqlString::from(date.format(format.str()).to_string())
+}
+
+some_function2!(format_timestamp_tz, SqlString, TimestampTz, SqlString);
+
+#[doc(hidden)]
 pub fn parse_date__(format: SqlString, st: SqlString) -> Option<Date> {
     let nd = NaiveDate::parse_from_str(st.str(), format.str());
     match nd {
