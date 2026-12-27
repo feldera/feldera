@@ -13,6 +13,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPDerefExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPFieldExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPIsNullExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPPathExpression;
@@ -105,6 +106,14 @@ public class ImplementStatics extends ExpressionTranslator {
             DBSPExpression result = new DBSPHandleErrorExpression(
                     expression.getNode(), this.index++, expression.runtimeBehavior, source, expression.hasSourcePosition);
             this.map(expression, result);
+        }
+
+        @Override
+        public void postorder(DBSPIsNullExpression expression) {
+            // is_null() removes the clone() of a static that replaces a variable.  InnerRewriteVisitor
+            // does the same, and it must not change the initializer, because the name is its hash.
+            DBSPExpression source = this.getE(expression.expression);
+            this.map(expression, source.is_null());
         }
     }
 

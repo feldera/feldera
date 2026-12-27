@@ -2210,4 +2210,19 @@ public class ArrayFunctionsTests extends SqlIoTest {
                  1  | false | false | false | false
                  2  | false | false | true  | false""");
     }
+
+    /** ARRAY_CONTAINS with a ROW element type and a literal ROW argument */
+    @Test
+    public void containsRowLiteral() {
+        var ccs = this.getCCS("""
+                CREATE TYPE user_def AS(i1 INT, v1 VARCHAR NULL);
+                CREATE TABLE T(ID INT, UDT user_def);
+                CREATE VIEW V AS SELECT ID, ARRAY_CONTAINS(ARRAY[UDT], (4, 'cat')) AS R FROM T;""");
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES (0, (4, 'cat')), (1, (4, 'dog'));""", """
+                 ID | R
+                -----------
+                 0  | true
+                 1  | false""");
+    }
 }
