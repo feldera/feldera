@@ -7,6 +7,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.stream.Collectors;
+import java.util.Map;
 import java.util.stream.IntStream;
 
 public class ArrayFunctionsTests extends SqlIoTest {
@@ -2056,5 +2057,157 @@ public class ArrayFunctionsTests extends SqlIoTest {
                 "Cannot apply 'array_filter' to arguments of type");
         this.queryFailingInCompilation("SELECT array_filter(array(), x -> true)",
                 "Could not infer a type for array elements");
+    }
+
+    /** Searches for values that the type of the elements may not represent */
+    @Test
+    public void searchWiderValue() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ID INT, A INT ARRAY, S VARCHAR(2) ARRAY, C CHAR(2) ARRAY,
+                               E INT NOT NULL, B BIGINT, D DECIMAL(10, 2), K VARCHAR);
+                CREATE VIEW V AS SELECT ID,
+                  ARRAY_REMOVE(A, B) AS RB, ARRAY_REMOVE(A, D) AS RD, ARRAY_REMOVE(ARRAY[E], B) AS RE,
+                  ARRAY_REMOVE(S, K) AS RS, ARRAY_REMOVE(C, K) AS RC
+                FROM T;
+                CREATE VIEW W AS SELECT ID,
+                  ARRAY_CONTAINS(A, B) AS CB, ARRAY_CONTAINS(A, D) AS CD, ARRAY_CONTAINS(ARRAY[E], B) AS CE,
+                  ARRAY_CONTAINS(S, K) AS CS, ARRAY_POSITION(A, B) AS PB, ARRAY_POSITION(A, D) AS PD,
+                  ARRAY_POSITION(ARRAY[E], B) AS PE, ARRAY_POSITION(S, K) AS PS
+                FROM T;""");
+        ccs.stepMultiView("""
+                INSERT INTO T VALUES
+                  (0, ARRAY[1, 2, NULL], ARRAY['a', 'ab', NULL], ARRAY['a', 'ab'], 1, 1, 2.0, 'ab'),
+                  (1, ARRAY[1, 2, NULL], ARRAY['a', 'ab', NULL], ARRAY['a', 'ab'], 1, 3000000000, 1.5, 'abc'),
+                  (2, ARRAY[1, 2, NULL], ARRAY['a', 'ab', NULL], ARRAY['a', 'ab'], 1, NULL, NULL, NULL),
+                  (3, ARRAY[1, 2, NULL], ARRAY['a', 'ab', NULL], ARRAY['a', 'ab'], 1, 2, 1.0, 'a'),
+                  (4, NULL, NULL, NULL, 1, 3000000000, 1.5, 'abc');""", Map.of("v", """
+                 ID | RB            | RD            | RE   | RS             | RC          | weight
+                ----------------------------------------------------------------------------------
+                 0  | { 2, NULL}    | { 1, NULL}    | {}   | { a,NULL}      | { a }       | 1
+                 1  | { 1, 2, NULL} | { 1, 2, NULL} | { 1} | { a, ab,NULL}  | { a , ab}   | 1
+                 2  | { 1, 2}       | { 1, 2}       | { 1} | { a, ab}       | { a , ab}   | 1
+                 3  | { 1, NULL}    | { 2, NULL}    | { 1} | { ab,NULL}     | { ab}       | 1
+                 4  |NULL           |NULL           | { 1} |NULL            |NULL         | 1""", "w", """
+                 ID | CB    | CD    | CE    | CS    | PB | PD | PE | PS | weight
+                ---------------------------------------------------------------
+                 0  | true  | true  | true  | true  | 1  | 2  | 1  | 2  | 1
+                 1  | false | false | false | false | 0  | 0  | 0  | 0  | 1
+                 2  | true  | true  | false | true  | 3  | 3  | 0  | 3  | 1
+                 3  | true  | true  | false | true  | 2  | 1  | 0  | 1  | 1
+                 4  |       |       | false |       |    |    | 0  |    | 1"""));
+    }
+
+    /** Like '=', a search compares a REAL and a DECIMAL as REAL.  Validated on DuckDB,
+     * where a search for NULL returns NULL */
+    @Test
+    public void searchReal() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(C DECIMAL(10, 2), R REAL, AR REAL ARRAY, AC DECIMAL(10, 2) ARRAY);
+                CREATE VIEW V AS SELECT C,
+                  ARRAY_CONTAINS(AR, C) AS CR, ARRAY_CONTAINS(AC, R) AS CC,
+                  ARRAY_POSITION(AR, C) AS PR, ARRAY_POSITION(AC, R) AS PC,
+                  CARDINALITY(ARRAY_REMOVE(AR, C)) AS RR, ARRAY_REMOVE(AC, R) AS RC
+                FROM T;
+                CREATE VIEW W AS SELECT C,
+                  ARRAY_CONTAINS(ARRAY[CAST(0.1 AS REAL)], C) AS CR, ARRAY_CONTAINS(ARRAY[0.1, 0.5], R) AS CC,
+                  ARRAY_POSITION(ARRAY[CAST(0.1 AS REAL)], C) AS PR, ARRAY_POSITION(ARRAY[0.1, 0.5], R) AS PC,
+                  CARDINALITY(ARRAY_REMOVE(ARRAY[CAST(0.1 AS REAL)], C)) AS RR, ARRAY_REMOVE(ARRAY[0.1, 0.5], R) AS RC
+                FROM T;""");
+        ccs.stepMultiView("""
+                INSERT INTO T VALUES
+                  (0.1, 0.1, ARRAY[CAST(0.1 AS REAL), CAST(0.5 AS REAL)], ARRAY[0.1, 0.5]),
+                  (0.11, 0.11, ARRAY[CAST(0.1 AS REAL), CAST(0.5 AS REAL)], ARRAY[0.1, 0.5]),
+                  (NULL, NULL, ARRAY[CAST(0.1 AS REAL), CAST(0.5 AS REAL)], ARRAY[0.1, 0.5]);""", Map.of("v", """
+                 C    | CR    | CC    | PR | PC | RR | RC            | weight
+                --------------------------------------------------------------
+                 0.10 | true  | true  | 1  | 1  | 1  | { 0.50}       | 1
+                 0.11 | false | false | 0  | 0  | 2  | { 0.10, 0.50} | 1
+                      | false | false | 0  | 0  | 2  | { 0.10, 0.50} | 1""", "w", """
+                 C    | CR    | CC    | PR | PC | RR | RC          | weight
+                ------------------------------------------------------------
+                 0.10 | true  | true  | 1  | 1  | 0  | { 0.5}      | 1
+                 0.11 | false | false | 0  | 0  | 1  | { 0.1, 0.5} | 1
+                      | false | false | 0  | 0  | 1  | { 0.1, 0.5} | 1"""));
+    }
+
+    /** DECIMAL types with the maximum precision: no type can represent all values of A and X, and
+     * the type of B can represent all values of Y.  Validated on DuckDB */
+    @Test
+    public void searchLargeDecimal() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(A DECIMAL(38, 0) ARRAY, X DECIMAL(38, 10), B DECIMAL(38, 10) ARRAY, Y DECIMAL(10, 2));
+                CREATE VIEW V AS SELECT
+                  X, ARRAY_REMOVE(A, X) AS R, ARRAY_CONTAINS(B, Y) AS C, ARRAYS_OVERLAP(B, ARRAY[Y]) AS O
+                FROM T;""");
+        ccs.step("""
+                INSERT INTO T VALUES
+                  (ARRAY[1, 2], 2, ARRAY[1, 2.5], 2.5),
+                  (ARRAY[1, 2], 1.5, ARRAY[1, 2.5], 2.25);""", """
+                 X            | R       | C     | O     | weight
+                -------------------------------------------------
+                 2.0000000000 | { 1}    | true  | true  | 1
+                 1.5000000000 | { 1, 2} | false | false | 1""");
+    }
+
+    /** ARRAY_REMOVE accepts a VARIANT or a string that does not convert to the type of the elements */
+    @Test
+    public void removeInconvertible() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ID INT, A INT ARRAY, U UUID ARRAY, V VARCHAR ARRAY, S VARCHAR);
+                CREATE VIEW Z AS SELECT ID,
+                  ARRAY_REMOVE(A, CAST(S AS VARIANT)) AS RA, CARDINALITY(ARRAY_REMOVE(U, S)) AS RU,
+                  CARDINALITY(ARRAY_REMOVE(V, U[1])) AS RV
+                FROM T;""");
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES
+                  (0, ARRAY[1, NULL], ARRAY[UUID '550e8400-e29b-41d4-a716-446655440000'],
+                   ARRAY['550e8400-e29b-41d4-a716-446655440000'], '550E8400-E29B-41D4-A716-446655440000'),
+                  (1, ARRAY[1, NULL], ARRAY[UUID '550e8400-e29b-41d4-a716-446655440000', NULL], ARRAY['zz'], '1'),
+                  (2, ARRAY[1, NULL], ARRAY[UUID '550e8400-e29b-41d4-a716-446655440000', NULL], NULL, NULL);""", """
+                 ID | RA         | RU | RV
+                ---------------------------
+                 0  | { 1, NULL} | 0  | 0
+                 1  | { NULL}    | 2  | 1
+                 2  | { 1}       | 1  |""");
+    }
+
+    /** ARRAY_REMOVE needs a cast to the type of the elements; the other functions need a type in
+     * which they can compare the value with the elements */
+    @Test
+    public void searchIncomparable() {
+        for (String[] test : new String[][] {
+                { "ARRAY_CONTAINS(A, W)", "Implicit conversion between INT and VARIANT not supported" },
+                { "ARRAY_POSITION(U, S)", "Implicit conversion between UUID and VARCHAR not supported" },
+                { "MAP_CONTAINS_KEY(M, W)", "Implicit conversion between INT and VARIANT not supported" },
+                { "ARRAY_REMOVE(D, I)", "DATE is not comparable to INTEGER" },
+                { "ARRAY_REMOVE(A, X)", "INTEGER is not comparable to TIME" }}) {
+            this.statementsFailingInCompilation("""
+                    CREATE TABLE T(A INT ARRAY, U UUID ARRAY, D DATE ARRAY, M MAP<INT, INT>,
+                                   W VARIANT, S VARCHAR, I INT, X TIME);
+                    CREATE VIEW Z AS SELECT\s""" + test[0] + " AS R FROM T;", test[1]);
+        }
+    }
+
+    /** The compiler rejects arrays with different element types, but the elements can have
+     * different lengths or precisions */
+    @Test
+    public void overlapDifferentLengths() {
+        var ccs = this.getCCS("""
+                CREATE TABLE T(ID INT, S VARCHAR(2) ARRAY, K VARCHAR, D DECIMAL(5, 1) ARRAY, X DECIMAL(10, 2));
+                CREATE VIEW V AS SELECT ID,
+                  ARRAYS_OVERLAP(S, ARRAY[K]) AS A, ARRAYS_OVERLAP(ARRAY[K], S) AS B,
+                  ARRAYS_OVERLAP(ARRAY[K], ARRAY['ab', 'abcd']) AS C,
+                  ARRAYS_OVERLAP(D, ARRAY[X]) AS E
+                FROM T;""");
+        ccs.stepWeightOne("""
+                INSERT INTO T VALUES
+                  (0, ARRAY['ab'], 'ab', ARRAY[1.5], 1.5),
+                  (1, ARRAY['ab'], 'abc', ARRAY[1.5], 1.51),
+                  (2, ARRAY['x'], 'abcd', ARRAY[1.5], 12345678.5);""", """
+                 ID | A     | B     | C     | E
+                ------------------------------------
+                 0  | true  | true  | true  | true
+                 1  | false | false | false | false
+                 2  | false | false | true  | false""");
     }
 }

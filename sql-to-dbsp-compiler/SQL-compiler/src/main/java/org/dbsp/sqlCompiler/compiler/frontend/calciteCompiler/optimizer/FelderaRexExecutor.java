@@ -4,6 +4,7 @@ import org.apache.calcite.DataContexts;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexExecutorImpl;
+import org.apache.calcite.rex.RexFieldAccess;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
@@ -33,6 +34,15 @@ public class FelderaRexExecutor extends RexExecutorImpl {
             SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE,
             SqlTypeName.TIMESTAMP_TZ,
             SqlTypeName.VARIANT);
+
+    // Calcite does not evaluate operations on these types.  It compares the values in a
+    // container as Java objects, where numbers of different types are different: e.g.,
+    // Calcite evaluates MAP[1, 10][1.0] to NULL, and Feldera to 10.
+    private static final EnumSet<SqlTypeName> CONTAINERS = EnumSet.of(
+            SqlTypeName.ARRAY,
+            SqlTypeName.MAP,
+            SqlTypeName.MULTISET,
+            SqlTypeName.ROW);
 
     FelderaRexExecutor() {
         super(DataContexts.EMPTY);
@@ -76,7 +86,7 @@ public class FelderaRexExecutor extends RexExecutorImpl {
             return true;
         for (RexNode operand : call.getOperands()) {
             SqlTypeName operandType = operand.getType().getSqlTypeName();
-            if (notEvaluated(operandType))
+            if (notEvaluated(operandType) || CONTAINERS.contains(operandType))
                 return true;
             // Calcite computes on REAL and DOUBLE operands with the IEEE 754 rules,
             // and Feldera stores -0 as +0 and treats all NaNs as equal: e.g., Calcite
@@ -90,6 +100,9 @@ public class FelderaRexExecutor extends RexExecutorImpl {
     /** True if Calcite evaluates the expression and all its sub-expressions as Feldera does */
     static boolean evaluatedAsFeldera(RexNode expression) {
         if (notEvaluated(expression.getType().getSqlTypeName()))
+            return false;
+        if (expression instanceof RexFieldAccess)
+            // Reads a field of a ROW
             return false;
         if (expression instanceof RexCall call) {
             if (callNotEvaluated(call))
