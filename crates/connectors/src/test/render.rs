@@ -9,7 +9,7 @@ use arrow::datatypes::{
     Int64Type, Time64NanosecondType, TimestampMicrosecondType, UInt8Type, UInt16Type, UInt32Type,
     UInt64Type,
 };
-use chrono::{DateTime, NaiveTime, TimeDelta};
+use feldera_datetime::{Date, DateTime, Time};
 use feldera_types::program_schema::{ColumnType, Relation, SqlType};
 use serde_json::{Map, Value};
 
@@ -100,27 +100,31 @@ pub fn json_value(column: &ColumnType, array: &dyn Array, index: usize) -> Value
             .expect("a VARIANT holds JSON text in the published form"),
         SqlType::Date => {
             let days = array.as_primitive::<Date32Type>().value(index);
-            let date = DateTime::UNIX_EPOCH.date_naive() + TimeDelta::days(days.into());
+            let date = Date::from_epoch_days(days.into()).unwrap();
             Value::from(date.format("%Y-%m-%d").to_string())
         }
         SqlType::Time => {
             let nanos = array.as_primitive::<Time64NanosecondType>().value(index);
-            let time = NaiveTime::MIN + TimeDelta::nanoseconds(nanos);
+            let time = Time::from_second_of_day(
+                (nanos / 1_000_000_000) as u32,
+                (nanos % 1_000_000_000) as u32,
+            )
+            .unwrap();
             Value::from(time.format("%H:%M:%S%.f").to_string())
         }
         SqlType::Timestamp => {
             let micros = array
                 .as_primitive::<TimestampMicrosecondType>()
                 .value(index);
-            let timestamp = DateTime::from_timestamp_micros(micros).unwrap();
+            let timestamp = DateTime::from_epoch_micros(micros).unwrap();
             Value::from(timestamp.format("%F %T%.f").to_string())
         }
         SqlType::TimestampTz => {
             let micros = array
                 .as_primitive::<TimestampMicrosecondType>()
                 .value(index);
-            let timestamp = DateTime::from_timestamp_micros(micros).unwrap();
-            Value::from(timestamp.format("%F %T%.f%:z").to_string())
+            let timestamp = DateTime::from_epoch_micros(micros).unwrap();
+            Value::from(timestamp.format_utc("%F %T%.f%:z").to_string())
         }
         SqlType::Binary | SqlType::Varbinary => {
             Value::from(array.as_binary::<i64>().value(index).to_vec())

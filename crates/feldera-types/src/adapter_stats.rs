@@ -1,5 +1,6 @@
 use bytemuck::NoUninit;
-use chrono::{DateTime, SecondsFormat, Utc};
+use feldera_datetime::rfc3339;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
@@ -137,14 +138,26 @@ pub struct CompletedWatermark {
     #[schema(value_type = Object)]
     pub metadata: JsonValue,
     /// Timestamp when the data was ingested from the wire.
-    #[serde(serialize_with = "serialize_timestamp_micros")]
-    pub ingested_at: DateTime<Utc>,
+    #[serde(
+        serialize_with = "rfc3339::serialize_micros",
+        deserialize_with = "rfc3339::deserialize"
+    )]
+    #[schema(value_type = String, format = DateTime)]
+    pub ingested_at: Timestamp,
     /// Timestamp when the data was processed by the circuit.
-    #[serde(serialize_with = "serialize_timestamp_micros")]
-    pub processed_at: DateTime<Utc>,
+    #[serde(
+        serialize_with = "rfc3339::serialize_micros",
+        deserialize_with = "rfc3339::deserialize"
+    )]
+    #[schema(value_type = String, format = DateTime)]
+    pub processed_at: Timestamp,
     /// Timestamp when all outputs produced from this input have been pushed to all output endpoints.
-    #[serde(serialize_with = "serialize_timestamp_micros")]
-    pub completed_at: DateTime<Utc>,
+    #[serde(
+        serialize_with = "rfc3339::serialize_micros",
+        deserialize_with = "rfc3339::deserialize"
+    )]
+    #[schema(value_type = String, format = DateTime)]
+    pub completed_at: Timestamp,
 }
 
 /// A watermark that the circuit has taken in.
@@ -157,11 +170,19 @@ pub struct CircuitInputWatermark {
     #[schema(value_type = Object)]
     pub metadata: JsonValue,
     /// Timestamp when the data was ingested from the wire.
-    #[serde(serialize_with = "serialize_timestamp_micros")]
-    pub ingested_at: DateTime<Utc>,
+    #[serde(
+        serialize_with = "rfc3339::serialize_micros",
+        deserialize_with = "rfc3339::deserialize"
+    )]
+    #[schema(value_type = String, format = DateTime)]
+    pub ingested_at: Timestamp,
     /// Timestamp when the circuit finished the step that took the data in.
-    #[serde(serialize_with = "serialize_timestamp_micros")]
-    pub processed_at: DateTime<Utc>,
+    #[serde(
+        serialize_with = "rfc3339::serialize_micros",
+        deserialize_with = "rfc3339::deserialize"
+    )]
+    #[schema(value_type = String, format = DateTime)]
+    pub processed_at: Timestamp,
 }
 
 /// Whether a connector can send or receive data now.
@@ -224,8 +245,12 @@ pub const INVALID_BYTES_MARKER: &str = "Invalid bytes:";
 #[derive(Debug, Default, Deserialize, Serialize, ToSchema, Clone, PartialEq, Eq)]
 pub struct ConnectorError {
     /// Timestamp when the error occurred, serialized as RFC3339 with microseconds.
-    #[serde(serialize_with = "serialize_timestamp_micros")]
-    pub timestamp: DateTime<Utc>,
+    #[serde(
+        serialize_with = "rfc3339::serialize_micros",
+        deserialize_with = "rfc3339::deserialize"
+    )]
+    #[schema(value_type = String, format = DateTime)]
+    pub timestamp: Timestamp,
 
     /// Sequence number of the error.
     ///
@@ -483,7 +508,7 @@ impl ExternalInputEndpointStatus {
 /// A watermark that marks a frontier in an input connector's status.
 trait Frontier {
     /// Timestamp when the data was ingested from the wire.
-    fn ingested_at(&self) -> DateTime<Utc>;
+    fn ingested_at(&self) -> Timestamp;
 
     /// Metadata that describes the position in the input stream.
     fn metadata(&self) -> &JsonValue;
@@ -493,7 +518,7 @@ trait Frontier {
 }
 
 impl Frontier for CompletedWatermark {
-    fn ingested_at(&self) -> DateTime<Utc> {
+    fn ingested_at(&self) -> Timestamp {
         self.ingested_at
     }
 
@@ -507,7 +532,7 @@ impl Frontier for CompletedWatermark {
 }
 
 impl Frontier for CircuitInputWatermark {
-    fn ingested_at(&self) -> DateTime<Utc> {
+    fn ingested_at(&self) -> Timestamp {
         self.ingested_at
     }
 
@@ -873,15 +898,15 @@ pub struct ExternalGlobalControllerMetrics {
     /// This is the elapsed time since `start_time`.
     pub uptime_msecs: u64,
     /// Time at which the pipeline process started, in seconds since the epoch.
-    #[serde(with = "chrono::serde::ts_seconds")]
+    #[serde(with = "rfc3339::epoch_seconds")]
     #[schema(value_type = u64)]
-    pub start_time: DateTime<Utc>,
+    pub start_time: Timestamp,
     /// Uniquely identifies the pipeline process that started at start_time.
     pub incarnation_uuid: Uuid,
     /// Time at which the pipeline process from which we resumed started, in seconds since the epoch.
-    #[serde(with = "chrono::serde::ts_seconds")]
+    #[serde(with = "rfc3339::epoch_seconds")]
     #[schema(value_type = u64)]
-    pub initial_start_time: DateTime<Utc>,
+    pub initial_start_time: Timestamp,
     /// Current storage usage in bytes.
     pub storage_bytes: u64,
     /// Storage usage integrated over time, in megabytes * seconds.
@@ -1019,27 +1044,14 @@ impl From<&ExternalGlobalControllerMetrics> for HostMetrics {
     }
 }
 
-fn serialize_timestamp_micros<S>(
-    timestamp: &DateTime<Utc>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.serialize_str(&timestamp.to_rfc3339_opts(SecondsFormat::Micros, true))
-}
-
 #[cfg(test)]
 mod tests {
     use super::ConnectorError;
-    use chrono::{DateTime, Utc};
 
     #[test]
     fn connector_error_timestamp_serializes_with_microsecond_precision() {
         let error = ConnectorError {
-            timestamp: DateTime::parse_from_rfc3339("2026-03-08T05:26:42.442438448Z")
-                .unwrap()
-                .with_timezone(&Utc),
+            timestamp: "2026-03-08T05:26:42.442438448Z".parse().unwrap(),
             index: 1,
             tag: None,
             message: "boom".to_string(),
@@ -1105,7 +1117,7 @@ mod tests {
     }
 
     mod merge {
-        use chrono::{DateTime, TimeZone, Utc};
+        use jiff::Timestamp;
 
         use crate::adapter_stats::{
             CircuitInputWatermark, CompletedWatermark, ConnectorError, ConnectorHealth,
@@ -1115,8 +1127,8 @@ mod tests {
         };
         use serde_json::{Value, json};
 
-        fn time(secs: i64) -> DateTime<Utc> {
-            Utc.timestamp_opt(secs, 0).unwrap()
+        fn time(secs: i64) -> Timestamp {
+            Timestamp::from_second(secs).unwrap()
         }
 
         fn error(secs: i64, message: &str) -> ConnectorError {
@@ -1228,7 +1240,7 @@ mod tests {
         fn merge_metadata(
             hosts: Vec<(bool, Option<(i64, Value)>)>,
             kind: FrontierMerge,
-        ) -> Option<(DateTime<Utc>, Value)> {
+        ) -> Option<(Timestamp, Value)> {
             let mut statuses = hosts.into_iter().map(|(eoi, f)| {
                 let mut s = status();
                 s.metrics.end_of_input = eoi;

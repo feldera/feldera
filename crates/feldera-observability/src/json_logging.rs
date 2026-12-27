@@ -1,6 +1,8 @@
 use crate::log_redaction::{LineRedactor, RedactingMakeWriter};
-use chrono::Utc;
 use colored::{ColoredString, Colorize};
+use feldera_datetime::DateTime;
+use feldera_datetime::rfc3339::Fraction;
+use jiff::Timestamp;
 use serde_json::{Map, Value};
 use std::io;
 use tracing::Subscriber;
@@ -229,7 +231,7 @@ impl tracing::field::Visit for SerdeVisitor {
 }
 
 fn now_timestamp() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+    DateTime::from(Timestamp::now()).to_rfc3339_z(Fraction::Micros)
 }
 
 /// True when structured JSON logging is requested via `FELDERA_LOG_JSON`.

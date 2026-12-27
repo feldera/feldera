@@ -1,7 +1,6 @@
 use crate::errors::journal::ControllerError;
 use anyhow::{Error as AnyError, anyhow};
 use arrow::array::Array;
-use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use datafusion::common::ScalarValue;
 use datafusion::common::arrow::array::{AsArray, RecordBatch};
 use datafusion::execution::SessionStateBuilder;
@@ -14,6 +13,7 @@ use datafusion::sql::sqlparser::ast::{Expr, visit_expressions};
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::Token;
+use feldera_datetime::{Date, DateTime, OffsetDateTime};
 use feldera_types::config::PipelineConfig;
 use feldera_types::constants::DATAFUSION_TEMP_DIR;
 use feldera_types::coordination::OrderKey;
@@ -537,20 +537,18 @@ pub fn timestamp_order_key(timestamp_column: &Field, raw: &str) -> Result<OrderK
         SqlType::Timestamp => {
             let timestamp = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
                 .into_iter()
-                .find_map(|format| NaiveDateTime::parse_from_str(raw, format).ok())
-                .map(|timestamp| timestamp.and_utc())
+                .find_map(|format| DateTime::parse(raw, format).ok())
                 .or_else(|| {
-                    DateTime::parse_from_rfc3339(raw)
+                    OffsetDateTime::parse_rfc3339(raw)
                         .ok()
-                        .map(|timestamp| timestamp.to_utc())
+                        .map(OffsetDateTime::utc)
                 })
                 .ok_or_else(error)?;
-            Ok(OrderKey::from_i64(timestamp.timestamp_micros()))
+            Ok(OrderKey::from_i64(timestamp.epoch_micros()))
         }
         SqlType::Date => {
-            let date = NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| error())?;
-            let days = date.signed_duration_since(NaiveDate::default()).num_days();
-            Ok(OrderKey::from_i64(days))
+            let date = Date::parse(raw, "%Y-%m-%d").map_err(|_| error())?;
+            Ok(OrderKey::from_i64(i64::from(date.epoch_days())))
         }
         SqlType::UTinyInt | SqlType::USmallInt | SqlType::UInt | SqlType::UBigInt => {
             Ok(OrderKey::U64(raw.parse().map_err(|_| error())?))
@@ -750,19 +748,19 @@ mod tests {
     /// waterline subtracts the interval from a timestamp.
     #[tokio::test]
     async fn lateness_in_months_is_the_shortest_length() {
-        use chrono::{Months, NaiveDate};
+        use feldera_datetime::Date;
 
-        let days = |months: u32| {
+        let days = |months: i64| {
             let mut min = i64::MAX;
-            let mut date = NaiveDate::from_ymd_opt(1960, 1, 1).unwrap();
-            let end = NaiveDate::from_ymd_opt(2120, 1, 1).unwrap();
+            let mut date = Date::new(1960, 1, 1).unwrap();
+            let end = Date::new(2120, 1, 1).unwrap();
             while date < end {
-                let forward = date.checked_add_months(Months::new(months)).unwrap();
-                let backward = date.checked_sub_months(Months::new(months)).unwrap();
+                let forward = date.checked_add_months(months).unwrap();
+                let backward = date.checked_add_months(-months).unwrap();
                 min = min
-                    .min((forward - date).num_days())
-                    .min((date - backward).num_days());
-                date = date.succ_opt().unwrap();
+                    .min((forward.epoch_days() - date.epoch_days()).into())
+                    .min((date.epoch_days() - backward.epoch_days()).into());
+                date = date.checked_add_days(1).unwrap();
             }
             min
         };

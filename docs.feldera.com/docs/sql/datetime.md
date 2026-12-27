@@ -538,9 +538,7 @@ to obtain all elements required for building the result.  For example,
 since the `%I` element does not have enough information to infer
 whether the hour is AM or PM (an extra `%p` element is needed).
 
-The format string recognizes the following format specifiers; this
-definition follows the Rust `strftime` spec:
-https://docs.rs/chrono/latest/chrono/format/strftime/index.html
+The format string recognizes the following format specifiers.
 
 ## Date Specifiers
 

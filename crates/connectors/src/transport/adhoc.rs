@@ -10,7 +10,6 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::Schema;
 use atomic::Atomic;
 use bytes::Bytes;
-use chrono::Utc;
 use datafusion::execution::SendableRecordBatchStream;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
@@ -21,6 +20,7 @@ use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::adhoc::AdHocInputConfig;
 use futures::future::{BoxFuture, FutureExt};
 use futures_util::StreamExt;
+use jiff::Timestamp;
 use parquet::arrow::AsyncArrowWriter;
 use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::basic::Compression;
@@ -131,7 +131,7 @@ impl AdHocInputEndpoint {
         schema: &Arc<Schema>,
         arrow_inserter: &mut Box<dyn ArrowStream>,
     ) -> AnyResult<u64> {
-        let timestamp = Utc::now();
+        let timestamp = Timestamp::now();
 
         arrow_inserter.insert(&batch, &None)?;
         let buffer = arrow_inserter.take_all();

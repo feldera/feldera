@@ -1371,8 +1371,7 @@ fn assorted_rows(max_rows: usize) -> BoxedStrategy<Updates> {
                 "id" => any::<i64>().prop_map(JsonValue::from).boxed(),
                 "dt" => (0..100_000i64)
                     .prop_map(|days| {
-                        let date = chrono::DateTime::UNIX_EPOCH.date_naive()
-                            + chrono::TimeDelta::days(days);
+                        let date = feldera_datetime::Date::from_epoch_days(days).unwrap();
                         JsonValue::from(date.to_string())
                     })
                     .boxed(),

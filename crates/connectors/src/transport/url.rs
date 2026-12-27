@@ -12,7 +12,6 @@ use anyhow::{Result as AnyResult, anyhow, bail};
 use awc::error::HeaderValue;
 use awc::{Client, ClientResponse, Connector, http::header::HeaderMap};
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{InputCommandReceiver, Resume, Watermark};
@@ -21,6 +20,7 @@ use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::url::UrlInputConfig;
 use futures::{StreamExt, future::OptionFuture};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::thread;
 use std::{
@@ -365,7 +365,7 @@ impl UrlInputReader {
             consumer.replayed(total, hasher.finish());
         }
 
-        let mut queue = VecDeque::<(Range<u64>, Box<dyn InputBuffer>, DateTime<Utc>)>::new();
+        let mut queue = VecDeque::<(Range<u64>, Box<dyn InputBuffer>, Timestamp)>::new();
 
         // The time at which we will disconnect from the server, if we are
         // paused when this time arrives.
@@ -386,7 +386,7 @@ impl UrlInputReader {
 
             // Use timestamp before we start reading data from the stream as ingestion timestamp
             // for all records derived from the next input chunk.
-            let timestamp = Utc::now();
+            let timestamp = Timestamp::now();
 
             select! {
                 _ = disconnect, if deadline.is_some() => {

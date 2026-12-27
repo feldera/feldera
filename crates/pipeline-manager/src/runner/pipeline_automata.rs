@@ -25,7 +25,6 @@ use crate::runner::pipeline_executor::{PipelineExecutor, ProvisionStatus};
 use crate::runner::pipeline_logs::{
     FollowRequest, LogMessage, LogsSender, start_thread_pipeline_logs,
 };
-use chrono::{DateTime, Utc};
 use feldera_types::config::LegacySpelling;
 use feldera_types::config::{DynamicConfig, DynamicResources, PipelineConfig};
 use feldera_types::error::DetailedError;
@@ -34,6 +33,7 @@ use feldera_types::runtime_status::{
     ExtendedRuntimeStatus, RuntimeDesiredStatus, RuntimeStatus, RuntimeStatusDetails,
     StorageStatusDetails,
 };
+use jiff::Timestamp;
 use reqwest::{Method, StatusCode};
 use semver::Version;
 use serde_json::json;
@@ -126,10 +126,8 @@ fn program_config_is_gen2(program_config: &serde_json::Value) -> bool {
 /// Whether more than `duration` has passed between `since` and `now`. A
 /// duration longer than `i64::MAX` milliseconds never passes; cast to `i64` it
 /// would go negative and pass at once.
-fn elapsed_exceeds(since: DateTime<Utc>, now: DateTime<Utc>, duration: Duration) -> bool {
-    let elapsed = now
-        .timestamp_millis()
-        .saturating_sub(since.timestamp_millis());
+fn elapsed_exceeds(since: Timestamp, now: Timestamp, duration: Duration) -> bool {
+    let elapsed = now.as_millisecond().saturating_sub(since.as_millisecond());
     i64::try_from(duration.as_millis()).is_ok_and(|duration| elapsed > duration)
 }
 
@@ -1697,7 +1695,7 @@ impl<T: PipelineExecutor> PipelineAutomaton<T> {
                 // Provisioning can time out if it takes too long
                 if elapsed_exceeds(
                     pipeline.deployment_resources_status_since,
-                    Utc::now(),
+                    Timestamp::now(),
                     provisioning_timeout,
                 ) {
                     error!(
@@ -2362,10 +2360,10 @@ mod test {
     #[test]
     fn a_huge_provisioning_timeout_never_passes() {
         use super::elapsed_exceeds;
-        use chrono::{TimeDelta, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use std::time::Duration;
-        let since = Utc::now();
-        let later = since + TimeDelta::seconds(2);
+        let since = Timestamp::now();
+        let later = since + SignedDuration::from_secs(2);
         assert!(elapsed_exceeds(since, later, Duration::from_secs(1)));
         assert!(!elapsed_exceeds(since, later, Duration::from_secs(3)));
         assert!(!elapsed_exceeds(

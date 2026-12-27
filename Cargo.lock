@@ -4369,7 +4369,6 @@ dependencies = [
  "async-stream",
  "atomic",
  "binrw",
- "chrono",
  "clap",
  "core_affinity",
  "crc32c",
@@ -4400,6 +4399,7 @@ dependencies = [
  "inventory",
  "itertools 0.14.0",
  "jemalloc_pprof",
+ "jiff 1.1.1",
  "libc",
  "lz4_flex 0.13.1",
  "memory-stats",
@@ -4507,6 +4507,7 @@ dependencies = [
  "etl",
  "feldera-adapterlib",
  "feldera-datagen",
+ "feldera-datetime",
  "feldera-iceberg",
  "feldera-ir",
  "feldera-macros",
@@ -4535,6 +4536,7 @@ dependencies = [
  "inventory",
  "itertools 0.14.0",
  "jemalloc_pprof",
+ "jiff 1.1.1",
  "libc",
  "libtest-mimic",
  "metrics-process",
@@ -4551,7 +4553,7 @@ dependencies = [
  "parquet-variant-compute",
  "parquet-variant-json",
  "postgres",
- "postgres-types 0.2.14 (registry+https://github.com/rust-lang/crates.io-index)",
+ "postgres-types 0.2.15",
  "pretty_assertions",
  "proptest",
  "rand 0.8.6",
@@ -4580,7 +4582,7 @@ dependencies = [
  "test_bin",
  "threadpool",
  "tokio",
- "tokio-postgres 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-postgres 0.7.19",
  "tokio-postgres-rustls",
  "tokio-stream",
  "tokio-util",
@@ -4660,7 +4662,7 @@ dependencies = [
  "deadpool 0.12.3",
  "getrandom 0.2.16",
  "tokio",
- "tokio-postgres 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-postgres 0.7.19",
  "tracing",
 ]
 
@@ -5484,7 +5486,7 @@ dependencies = [
  "sqlx",
  "sysinfo 0.39.6",
  "tokio",
- "tokio-postgres 0.7.18 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
+ "tokio-postgres 0.7.18",
  "tokio-stream",
  "tokio-util",
  "tracing",
@@ -5501,7 +5503,7 @@ dependencies = [
  "serde",
  "sqlx",
  "thiserror 2.0.18",
- "tokio-postgres 0.7.18 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
+ "tokio-postgres 0.7.18",
  "url",
 ]
 
@@ -5523,7 +5525,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
- "tokio-postgres 0.7.18 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
+ "tokio-postgres 0.7.18",
  "tokio-rustls",
  "tracing",
  "x509-cert",
@@ -5635,15 +5637,16 @@ version = "0.402.0"
 dependencies = [
  "anyhow",
  "arrow",
- "chrono",
  "clap",
  "clap_complete",
  "directories",
+ "feldera-datetime",
  "feldera-rest-api",
  "feldera-types",
  "futures",
  "futures-util",
  "itertools 0.14.0",
+ "jiff 1.1.1",
  "json_to_table",
  "log",
  "ordered-float 4.6.0",
@@ -5687,15 +5690,16 @@ dependencies = [
  "async-channel 2.5.0",
  "aws-sdk-dynamodb",
  "bytemuck",
- "chrono",
  "datafusion",
  "datafusion-functions-json",
  "dyn-clone",
  "erased-serde 0.3.31",
+ "feldera-datetime",
  "feldera-fxp",
  "feldera-storage",
  "feldera-types",
  "futures",
+ "jiff 1.1.1",
  "num-derive",
  "num-traits",
  "proptest",
@@ -5744,14 +5748,15 @@ version = "0.402.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
- "chrono",
  "crossbeam",
  "fake",
  "feldera-adapterlib",
+ "feldera-datetime",
  "feldera-fxp",
  "feldera-storage",
  "feldera-types",
  "governor",
+ "jiff 1.1.1",
  "num-traits",
  "rand 0.8.6",
  "rand_distr",
@@ -5802,10 +5807,10 @@ dependencies = [
  "async-trait",
  "atomic",
  "bytemuck",
- "chrono",
  "crc32fast",
  "datafusion",
  "feldera-adapterlib",
+ "feldera-datetime",
  "feldera-sqllib",
  "feldera-storage",
  "feldera-types",
@@ -5816,6 +5821,7 @@ dependencies = [
  "iceberg-catalog-s3tables",
  "iceberg-datafusion",
  "iceberg-storage-opendal",
+ "jiff 1.1.1",
  "log",
  "opendal",
  "parquet-variant",
@@ -5882,8 +5888,9 @@ dependencies = [
 name = "feldera-observability"
 version = "0.402.0"
 dependencies = [
- "chrono",
  "colored",
+ "feldera-datetime",
+ "jiff 1.1.1",
  "memory-stats",
  "serde_json",
  "sysinfo 0.39.6",
@@ -5897,7 +5904,7 @@ name = "feldera-rest-api"
 version = "0.402.0"
 dependencies = [
  "bytes",
- "chrono",
+ "feldera-datetime",
  "feldera-types",
  "http 1.4.2",
  "log",
@@ -5956,9 +5963,9 @@ dependencies = [
  "base58",
  "base64 0.22.1",
  "chrono",
- "chrono-tz",
  "dbsp",
  "derive_more 1.0.0",
+ "feldera-datetime",
  "feldera-fxp",
  "feldera-macros",
  "feldera-size-of",
@@ -5967,6 +5974,7 @@ dependencies = [
  "geo",
  "hex",
  "itertools 0.14.0",
+ "jiff 1.1.1",
  "lexical-core",
  "like",
  "md-5 0.10.6",
@@ -6021,14 +6029,15 @@ dependencies = [
  "anyhow",
  "arrow-schema",
  "bytemuck",
- "chrono",
  "clap",
  "csv",
  "enum-map",
  "erased-serde 0.3.31",
+ "feldera-datetime",
  "feldera-ir",
  "feldera-size-of",
  "itertools 0.14.0",
+ "jiff 1.1.1",
  "libc",
  "log",
  "num-format",
@@ -6065,7 +6074,7 @@ dependencies = [
  "rkyv",
  "serde",
  "serde_json",
- "tokio-postgres 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-postgres 0.7.19",
 ]
 
 [[package]]
@@ -9289,7 +9298,7 @@ checksum = "9e024e787d4b99c9f2c1e7f84e0da059ad4ca935e60916a830b5a3e0030d5aa1"
 dependencies = [
  "rust-ini 0.18.0",
  "thiserror 1.0.69",
- "tokio-postgres 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-postgres 0.7.19",
 ]
 
 [[package]]
@@ -9434,7 +9443,6 @@ dependencies = [
  "bytestring",
  "cached",
  "change-detection",
- "chrono",
  "clap",
  "colored",
  "compare",
@@ -9443,6 +9451,7 @@ dependencies = [
  "dirs 5.0.1",
  "fdlimit",
  "feldera-cloud1-client",
+ "feldera-datetime",
  "feldera-ir",
  "feldera-mtls",
  "feldera-observability",
@@ -9453,6 +9462,7 @@ dependencies = [
  "hex",
  "indoc",
  "itertools 0.14.0",
+ "jiff 1.1.1",
  "jsonwebtoken",
  "libc",
  "nix 0.29.0",
@@ -9485,7 +9495,7 @@ dependencies = [
  "tikv-jemallocator",
  "time",
  "tokio",
- "tokio-postgres 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-postgres 0.7.19",
  "tokio-postgres-rustls",
  "tokio-stream",
  "toml",
@@ -9642,28 +9652,27 @@ dependencies = [
  "futures-util",
  "log",
  "tokio",
- "tokio-postgres 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-postgres 0.7.19",
 ]
 
 [[package]]
 name = "postgres-derive"
-version = "0.4.9"
+version = "0.4.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d9d9089bb0ce62f4b5d52a0be0f4acfb35738b979380670d3dea85fe38d6ddd"
+checksum = "f3def401f8155d891598ce4c20522c8305c416aa5ed41c0654301c4c0201fea2"
 dependencies = [
  "heck 0.5.0",
  "proc-macro2",
  "quote",
- "syn 2.0.117",
+ "syn 3.0.3",
 ]
 
 [[package]]
 name = "postgres-protocol"
 version = "0.6.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08808e3c483c46e999108051c78334f473d5adb59d78bb80a1268c7e6aa6c514"
+source = "git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e#8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "byteorder",
  "bytes",
  "fallible-iterator",
@@ -9677,8 +9686,9 @@ dependencies = [
 
 [[package]]
 name = "postgres-protocol"
-version = "0.6.12"
-source = "git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e#8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e"
+version = "0.6.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
 dependencies = [
  "base64 0.23.1",
  "byteorder",
@@ -9702,25 +9712,9 @@ dependencies = [
  "futures-util",
  "memchr",
  "pin-project-lite",
- "postgres-protocol 0.6.12 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
- "postgres-types 0.2.14 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
- "tokio-postgres 0.7.18 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
-]
-
-[[package]]
-name = "postgres-types"
-version = "0.2.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
-dependencies = [
- "bytes",
- "chrono",
- "fallible-iterator",
- "postgres-derive",
- "postgres-protocol 0.6.12 (registry+https://github.com/rust-lang/crates.io-index)",
- "serde_core",
- "serde_json",
- "uuid",
+ "postgres-protocol 0.6.12",
+ "postgres-types 0.2.14",
+ "tokio-postgres 0.7.18",
 ]
 
 [[package]]
@@ -9731,7 +9725,23 @@ dependencies = [
  "bytes",
  "chrono",
  "fallible-iterator",
- "postgres-protocol 0.6.12 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
+ "postgres-protocol 0.6.12",
+ "serde_core",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "postgres-types"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3902ad2ac8331c9df9985aeeb2f8b194fbbdae9d9ad5f00c33e9cf6aa1536a08"
+dependencies = [
+ "bytes",
+ "fallible-iterator",
+ "jiff 1.1.1",
+ "postgres-derive",
+ "postgres-protocol 0.6.13",
  "serde_core",
  "serde_json",
  "uuid",
@@ -10879,7 +10889,7 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
  "tokio",
- "tokio-postgres 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-postgres 0.7.19",
  "url",
  "walkdir",
 ]
@@ -12720,6 +12730,7 @@ dependencies = [
  "enum-map",
  "erased-serde 0.3.31",
  "feldera-adapterlib",
+ "feldera-datetime",
  "feldera-ir",
  "feldera-macros",
  "feldera-size-of",
@@ -12728,6 +12739,7 @@ dependencies = [
  "feldera-types",
  "inventory",
  "itertools 0.14.0",
+ "jiff 1.1.1",
  "num-bigint 0.4.8",
  "parquet",
  "parquet-variant",
@@ -13416,32 +13428,6 @@ dependencies = [
 [[package]]
 name = "tokio-postgres"
 version = "0.7.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a528f7d280f6d5b9cd149635c8705b0dd049754bc67d81d31fa25169a93809d3"
-dependencies = [
- "async-trait",
- "byteorder",
- "bytes",
- "fallible-iterator",
- "futures-channel",
- "futures-util",
- "log",
- "parking_lot 0.12.4",
- "percent-encoding",
- "phf 0.13.1",
- "pin-project-lite",
- "postgres-protocol 0.6.12 (registry+https://github.com/rust-lang/crates.io-index)",
- "postgres-types 0.2.14 (registry+https://github.com/rust-lang/crates.io-index)",
- "rand 0.10.4",
- "socket2 0.6.5",
- "tokio",
- "tokio-util",
- "whoami",
-]
-
-[[package]]
-name = "tokio-postgres"
-version = "0.7.18"
 source = "git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e#8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e"
 dependencies = [
  "async-trait",
@@ -13455,8 +13441,34 @@ dependencies = [
  "percent-encoding",
  "phf 0.13.1",
  "pin-project-lite",
- "postgres-protocol 0.6.12 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
- "postgres-types 0.2.14 (git+https://github.com/supabase/rust-postgres?rev=8086f1fd19bd9abc0da86ba80f8b7dbdd676cb3e)",
+ "postgres-protocol 0.6.12",
+ "postgres-types 0.2.14",
+ "rand 0.10.4",
+ "socket2 0.6.5",
+ "tokio",
+ "tokio-util",
+ "whoami",
+]
+
+[[package]]
+name = "tokio-postgres"
+version = "0.7.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe2abe36f278f336bb3c4204c0e700afe15769872a68df39d4c1351e33a2cf69"
+dependencies = [
+ "async-trait",
+ "byteorder",
+ "bytes",
+ "fallible-iterator",
+ "futures-channel",
+ "futures-util",
+ "log",
+ "parking_lot 0.12.4",
+ "percent-encoding",
+ "phf 0.13.1",
+ "pin-project-lite",
+ "postgres-protocol 0.6.13",
+ "postgres-types 0.2.15",
  "rand 0.10.4",
  "socket2 0.6.5",
  "tokio",
@@ -13473,7 +13485,7 @@ dependencies = [
  "rustls",
  "sha2 0.11.0",
  "tokio",
- "tokio-postgres 0.7.18 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tokio-postgres 0.7.19",
  "tokio-rustls",
  "x509-cert",
 ]

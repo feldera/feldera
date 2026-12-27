@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::Range;
 
+use feldera_datetime::DateTime;
 use feldera_fxp::DynamicDecimal;
 use feldera_types::variant::{VariantDecimal4, VariantDecimal8, VariantDecimal16, VariantValue};
 
@@ -33,7 +34,6 @@ use crate::flat_variant::{
     TAG_UBIGINT, TAG_UINT, TAG_USMALLINT, TAG_UTINYINT, TAG_UUID, TAG_VARIANT_NULL, Writer,
     build_document_infallible, flat_variant_object_key, payload_array,
 };
-use crate::timestamp::without_leap_second;
 use crate::variant_binary::{MAX_VARIANT_DEPTH, unencodable_variant, variant_too_deep};
 use crate::{Date, SqlRuntimeError, Time, Timestamp, TimestampTz};
 
@@ -111,18 +111,18 @@ fn encode_flat_variant(w: &mut Writer, value: &VariantValue) -> Range<usize> {
         VariantValue::Decimal16(v) => encode_flat_decimal(w, v.integer(), v.scale()),
         VariantValue::String(v) => w.scalar(TAG_STRING, v.as_bytes()),
         VariantValue::Binary(v) => w.scalar(TAG_BINARY, v),
-        VariantValue::Date(v) => w.scalar(TAG_DATE, &Date::from_date(*v).days().to_le_bytes()),
+        VariantValue::Date(v) => w.scalar(TAG_DATE, &Date::from_jiff(*v).days().to_le_bytes()),
         VariantValue::Time(v) => {
-            let time = Time::from_time(*v);
+            let time = Time::from_jiff(*v);
             w.scalar(TAG_TIME, &time.nanoseconds().to_le_bytes())
         }
         VariantValue::TimestampMicros(v) | VariantValue::TimestampNanos(v) => {
-            let micros = without_leap_second(*v).timestamp_micros();
+            let micros = DateTime::from(*v).epoch_micros();
             let timestamp = TimestampTz::clamped_from_microseconds(micros);
             w.scalar(TAG_TIMESTAMP_TZ, &timestamp.microseconds().to_le_bytes())
         }
         VariantValue::TimestampNtzMicros(v) | VariantValue::TimestampNtzNanos(v) => {
-            let micros = without_leap_second(*v).and_utc().timestamp_micros();
+            let micros = DateTime::from(*v).epoch_micros();
             let timestamp = Timestamp::clamped_from_microseconds(micros);
             w.scalar(TAG_TIMESTAMP, &timestamp.microseconds().to_le_bytes())
         }
@@ -193,18 +193,16 @@ fn flat_variant_value(bytes: &[u8], depth: usize) -> Result<VariantValue, String
         TAG_BINARY => VariantValue::Binary(p.to_vec()),
         TAG_UUID => VariantValue::Uuid(uuid::Uuid::from_bytes(payload_array(p))),
         TAG_DATE => {
-            VariantValue::Date(Date::from_days(i32::from_le_bytes(payload_array(p))).to_date())
+            VariantValue::Date(Date::from_days(i32::from_le_bytes(payload_array(p))).to_jiff())
         }
         TAG_TIME => VariantValue::Time(
-            Time::from_nanoseconds(u64::from_le_bytes(payload_array(p))).to_time(),
+            Time::from_nanoseconds(u64::from_le_bytes(payload_array(p))).to_jiff(),
         ),
         TAG_TIMESTAMP => VariantValue::TimestampNtzMicros(
-            Timestamp::from_microseconds(i64::from_le_bytes(payload_array(p)))
-                .to_dateTime()
-                .naive_utc(),
+            Timestamp::from_microseconds(i64::from_le_bytes(payload_array(p))).to_jiff(),
         ),
         TAG_TIMESTAMP_TZ => VariantValue::TimestampMicros(
-            TimestampTz::from_microseconds(i64::from_le_bytes(payload_array(p))).to_dateTime(),
+            Timestamp::from_microseconds(i64::from_le_bytes(payload_array(p))).to_jiff(),
         ),
         TAG_SHORT_INTERVAL | TAG_LONG_INTERVAL | TAG_GEO_POINT => {
             return Err(unencodable_variant(type_string(bytes)));
@@ -292,10 +290,12 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
+    use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
     use feldera_types::variant::{
         VariantDecimal4, VariantDecimal8, VariantDecimal16, VariantValue,
     };
+    use jiff::ToSpan;
+    use jiff::civil::DateTime;
     use parquet_variant::{Variant as ParquetVariant, VariantBuilder};
 
     use crate::flat_variant::casts::decimal_payload;
@@ -312,6 +312,30 @@ mod tests {
     /// The bounds `feldera_types::variant` checks are the Parquet variant's, so a decimal
     /// moves between the two decimal types without failing.
     const SAME_DECIMAL_BOUNDS: &str = "the two variant decimal types have the same bounds";
+
+    // `parquet_variant` has chrono types.
+
+    fn chrono_date(date: jiff::civil::Date) -> NaiveDate {
+        date.to_string().parse().unwrap()
+    }
+
+    fn chrono_time(time: jiff::civil::Time) -> NaiveTime {
+        time.to_string().parse().unwrap()
+    }
+
+    fn chrono_datetime(datetime: DateTime) -> NaiveDateTime {
+        datetime.to_string().parse().unwrap()
+    }
+
+    fn jiff_datetime(datetime: NaiveDateTime) -> DateTime {
+        format!("{datetime:?}").parse().unwrap()
+    }
+
+    /// The date and time `epoch_nanos` nanoseconds after 1970-01-01 00:00:00.
+    fn datetime(epoch_nanos: i128) -> DateTime {
+        let instant = jiff::Timestamp::from_nanosecond(epoch_nanos).unwrap();
+        jiff::tz::Offset::UTC.to_datetime(instant)
+    }
 
     /// A scalar `VariantValue` as the Parquet variant it mirrors.
     fn parquet_scalar(value: &VariantValue) -> ParquetVariant<'_, '_> {
@@ -338,12 +362,20 @@ mod tests {
             ),
             VariantValue::String(v) => ParquetVariant::from(v.as_str()),
             VariantValue::Binary(v) => ParquetVariant::Binary(v),
-            VariantValue::Date(v) => ParquetVariant::Date(*v),
-            VariantValue::Time(v) => ParquetVariant::Time(*v),
-            VariantValue::TimestampMicros(v) => ParquetVariant::TimestampMicros(*v),
-            VariantValue::TimestampNtzMicros(v) => ParquetVariant::TimestampNtzMicros(*v),
-            VariantValue::TimestampNanos(v) => ParquetVariant::TimestampNanos(*v),
-            VariantValue::TimestampNtzNanos(v) => ParquetVariant::TimestampNtzNanos(*v),
+            VariantValue::Date(v) => ParquetVariant::Date(chrono_date(*v)),
+            VariantValue::Time(v) => ParquetVariant::Time(chrono_time(*v)),
+            VariantValue::TimestampMicros(v) => {
+                ParquetVariant::TimestampMicros(chrono_datetime(*v).and_utc())
+            }
+            VariantValue::TimestampNtzMicros(v) => {
+                ParquetVariant::TimestampNtzMicros(chrono_datetime(*v))
+            }
+            VariantValue::TimestampNanos(v) => {
+                ParquetVariant::TimestampNanos(chrono_datetime(*v).and_utc())
+            }
+            VariantValue::TimestampNtzNanos(v) => {
+                ParquetVariant::TimestampNtzNanos(chrono_datetime(*v))
+            }
             VariantValue::Uuid(v) => ParquetVariant::Uuid(*v),
             VariantValue::List(_) | VariantValue::Object(_) => {
                 unreachable!("a container encodes element by element")
@@ -375,12 +407,20 @@ mod tests {
             ParquetVariant::String(v) => VariantValue::String(v.to_string()),
             ParquetVariant::ShortString(v) => VariantValue::String(v.as_str().to_string()),
             ParquetVariant::Binary(v) => VariantValue::Binary(v.to_vec()),
-            ParquetVariant::Date(v) => VariantValue::Date(v),
-            ParquetVariant::Time(v) => VariantValue::Time(v),
-            ParquetVariant::TimestampMicros(v) => VariantValue::TimestampMicros(v),
-            ParquetVariant::TimestampNtzMicros(v) => VariantValue::TimestampNtzMicros(v),
-            ParquetVariant::TimestampNanos(v) => VariantValue::TimestampNanos(v),
-            ParquetVariant::TimestampNtzNanos(v) => VariantValue::TimestampNtzNanos(v),
+            ParquetVariant::Date(v) => VariantValue::Date(v.to_string().parse().unwrap()),
+            ParquetVariant::Time(v) => VariantValue::Time(v.to_string().parse().unwrap()),
+            ParquetVariant::TimestampMicros(v) => {
+                VariantValue::TimestampMicros(jiff_datetime(v.naive_utc()))
+            }
+            ParquetVariant::TimestampNtzMicros(v) => {
+                VariantValue::TimestampNtzMicros(jiff_datetime(v))
+            }
+            ParquetVariant::TimestampNanos(v) => {
+                VariantValue::TimestampNanos(jiff_datetime(v.naive_utc()))
+            }
+            ParquetVariant::TimestampNtzNanos(v) => {
+                VariantValue::TimestampNtzNanos(jiff_datetime(v))
+            }
             ParquetVariant::Uuid(v) => VariantValue::Uuid(v),
             ParquetVariant::List(_) | ParquetVariant::Object(_) => {
                 unreachable!("a container decodes element by element")
@@ -408,8 +448,8 @@ mod tests {
     /// Every `VariantValue` arm, each paired with the `FlatVariant` it converts to.
     fn every_arm() -> Vec<(VariantValue, FlatVariant)> {
         let micros = 1_700_000_000_000_001;
-        let date = NaiveDate::from_ymd_opt(2020, 1, 2).unwrap();
-        let time = NaiveTime::from_hms_micro_opt(10, 20, 30, 400_500).unwrap();
+        let date = jiff::civil::date(2020, 1, 2);
+        let time = jiff::civil::time(10, 20, 30, 400_500_000);
         // Not a palindrome, so a swapped byte order shows.
         let uuid: [u8; 16] = std::array::from_fn(|i| i as u8);
         vec![
@@ -446,18 +486,18 @@ mod tests {
             ),
             (
                 VariantValue::Date(date),
-                FlatVariant::from(Date::from_date(date)),
+                FlatVariant::from(Date::from_jiff(date)),
             ),
             (
                 VariantValue::Time(time),
-                FlatVariant::from(Time::from_time(time)),
+                FlatVariant::from(Time::from_jiff(time)),
             ),
             (
-                VariantValue::TimestampMicros(Utc.timestamp_micros(micros).unwrap()),
+                VariantValue::TimestampMicros(datetime(i128::from(micros) * 1_000)),
                 FlatVariant::from(TimestampTz::from_microseconds(micros)),
             ),
             (
-                VariantValue::TimestampNtzMicros(Utc.timestamp_micros(micros).unwrap().naive_utc()),
+                VariantValue::TimestampNtzMicros(datetime(i128::from(micros) * 1_000)),
                 FlatVariant::from(Timestamp::from_microseconds(micros)),
             ),
             (
@@ -520,11 +560,11 @@ mod tests {
     /// encoding hold no finer unit, so the value reads back as the microsecond arm.
     #[test]
     fn nanosecond_timestamps_truncate_to_microseconds() {
-        let nanos = Utc.timestamp_nanos(1_700_000_000_000_001_999);
-        let micros = Utc.timestamp_micros(1_700_000_000_000_001).unwrap();
+        let nanos = datetime(1_700_000_000_000_001_999);
+        let micros = datetime(1_700_000_000_000_001_000);
         // Before the epoch a timestamp rounds down: -1.5 microseconds becomes -2.
-        let before_epoch = Utc.timestamp_nanos(-1_500);
-        let before_epoch_micros = Utc.timestamp_micros(-2).unwrap();
+        let before_epoch = datetime(-1_500);
+        let before_epoch_micros = datetime(-2_000);
         let cases = [
             (
                 VariantValue::TimestampNanos(nanos),
@@ -532,9 +572,9 @@ mod tests {
                 VariantValue::TimestampMicros(micros),
             ),
             (
-                VariantValue::TimestampNtzNanos(nanos.naive_utc()),
+                VariantValue::TimestampNtzNanos(nanos),
                 FlatVariant::from(Timestamp::from_microseconds(1_700_000_000_000_001)),
-                VariantValue::TimestampNtzMicros(micros.naive_utc()),
+                VariantValue::TimestampNtzMicros(micros),
             ),
             (
                 VariantValue::TimestampNanos(before_epoch),
@@ -542,9 +582,9 @@ mod tests {
                 VariantValue::TimestampMicros(before_epoch_micros),
             ),
             (
-                VariantValue::TimestampNtzNanos(before_epoch.naive_utc()),
+                VariantValue::TimestampNtzNanos(before_epoch),
                 FlatVariant::from(Timestamp::from_microseconds(-2)),
-                VariantValue::TimestampNtzMicros(before_epoch_micros.naive_utc()),
+                VariantValue::TimestampNtzMicros(before_epoch_micros),
             ),
         ];
         for (value, expected, truncated) in cases {
@@ -859,63 +899,17 @@ mod tests {
         }
     }
 
-    /// A leap second becomes the last nanosecond of the second before it, a TIME that every
-    /// later step can read.
-    #[test]
-    fn a_leap_second_becomes_the_last_nanosecond_before_it() {
-        let leap = NaiveTime::from_hms_milli_opt(23, 59, 59, 1_500).unwrap();
-        let last = NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap();
-        let flat = FlatVariant::from(&VariantValue::Time(leap));
-        assert_eq!(flat, FlatVariant::from(Time::from_time(last)));
-        assert_eq!(
-            VariantValue::try_from(&flat).unwrap(),
-            VariantValue::Time(last)
-        );
-        assert!(flat.to_json_string().is_ok());
-    }
-
-    /// A timestamp in a leap second becomes the last microsecond of the second before it.
-    #[test]
-    fn a_leap_second_timestamp_becomes_the_last_microsecond_before_it() {
-        let day = NaiveDate::from_ymd_opt(2024, 12, 31).unwrap();
-        let leap = day.and_hms_milli_opt(23, 59, 59, 1_500).unwrap();
-        let last = day.and_hms_micro_opt(23, 59, 59, 999_999).unwrap();
-        for (value, expected) in [
-            (
-                VariantValue::TimestampNtzMicros(leap),
-                VariantValue::TimestampNtzMicros(last),
-            ),
-            (
-                VariantValue::TimestampMicros(leap.and_utc()),
-                VariantValue::TimestampMicros(last.and_utc()),
-            ),
-        ] {
-            let flat = FlatVariant::from(&value);
-            assert_eq!(VariantValue::try_from(&flat).unwrap(), expected);
-        }
-    }
-
     /// A timestamp outside the SQL range becomes the nearest end of the range.
     #[test]
     fn far_timestamps_clamp_to_the_sql_range() {
-        let first = NaiveDate::from_ymd_opt(1, 1, 1)
-            .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc();
-        let last = NaiveDate::from_ymd_opt(9999, 12, 31)
-            .unwrap()
-            .and_hms_micro_opt(23, 59, 59, 999_999)
-            .unwrap()
-            .and_utc();
-        let one_microsecond = chrono::TimeDelta::microseconds(1);
+        let first = jiff::civil::date(1, 1, 1).at(0, 0, 0, 0);
+        let last = jiff::civil::date(9999, 12, 31).at(23, 59, 59, 999_999_000);
         for (timestamp, clamped) in [
-            (DateTime::<Utc>::MIN_UTC, first),
-            (first - one_microsecond, first),
+            (DateTime::MIN, first),
+            (first - 1.microsecond(), first),
             (first, first),
             (last, last),
-            (last + one_microsecond, last),
-            (DateTime::<Utc>::MAX_UTC, last),
+            (DateTime::MAX, last),
         ] {
             for (value, expected) in [
                 (
@@ -923,8 +917,8 @@ mod tests {
                     VariantValue::TimestampMicros(clamped),
                 ),
                 (
-                    VariantValue::TimestampNtzMicros(timestamp.naive_utc()),
-                    VariantValue::TimestampNtzMicros(clamped.naive_utc()),
+                    VariantValue::TimestampNtzMicros(timestamp),
+                    VariantValue::TimestampNtzMicros(clamped),
                 ),
             ] {
                 let flat = FlatVariant::from(&value);
@@ -940,10 +934,10 @@ mod tests {
     /// A TIME finer than a microsecond keeps its nanoseconds.
     #[test]
     fn a_time_finer_than_a_microsecond_keeps_its_nanoseconds() {
-        let time = NaiveTime::from_hms_nano_opt(10, 20, 30, 400_500_123).unwrap();
+        let time = jiff::civil::time(10, 20, 30, 400_500_123);
         let value = VariantValue::Time(time);
         let flat = FlatVariant::from(&value);
-        assert_eq!(flat, FlatVariant::from(Time::from_time(time)));
+        assert_eq!(flat, FlatVariant::from(Time::from_jiff(time)));
         assert_eq!(VariantValue::try_from(&flat).unwrap(), value);
     }
 
@@ -953,7 +947,7 @@ mod tests {
     fn far_nanosecond_timestamps_keep_their_microseconds() {
         // 3000-01-01T00:00:00.000001001Z, past the year 2262.
         let micros = 32_503_680_000_000_001;
-        let far = Utc.timestamp_micros(micros).unwrap() + chrono::TimeDelta::nanoseconds(1);
+        let far = datetime(i128::from(micros) * 1_000 + 1);
         let value = VariantValue::TimestampNanos(far);
         assert_eq!(
             FlatVariant::from(&value),
@@ -961,7 +955,7 @@ mod tests {
         );
         assert_eq!(
             VariantValue::try_from(&FlatVariant::from(&value)).unwrap(),
-            VariantValue::TimestampMicros(Utc.timestamp_micros(micros).unwrap())
+            VariantValue::TimestampMicros(datetime(i128::from(micros) * 1_000))
         );
     }
 }

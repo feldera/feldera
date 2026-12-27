@@ -5,7 +5,6 @@ use crate::share::{IcebergShareTableProvider, ShareReporter};
 use anyhow::{anyhow, bail, Error as AnyError, Result as AnyResult};
 use atomic::Atomic;
 use bytemuck::NoUninit;
-use chrono::{DateTime, Utc};
 use datafusion::arrow::array::{AsArray, BooleanArray};
 use datafusion::arrow::compute::{cast, filter_record_batch};
 use datafusion::arrow::datatypes::{DataType, Int64Type, Schema as ArrowSchema};
@@ -36,6 +35,7 @@ use feldera_adapterlib::{
     utils::job_queue::JobQueue,
     PipelineState,
 };
+use feldera_datetime::{DateTime, OffsetDateTime};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::adapter_stats::ConnectorHealth;
 use feldera_types::coordination::InputFloor;
@@ -65,6 +65,7 @@ use iceberg::{
     Runtime, TableIdent,
 };
 use iceberg_datafusion::{IcebergDataFusionConfig, IcebergTableProvider};
+use jiff::Timestamp;
 use log::{debug, info, trace, warn};
 use roaring::RoaringTreemap;
 use serde::{Deserialize, Serialize};
@@ -423,7 +424,7 @@ enum SnapshotDescr {
     /// Open specific snapshot id.
     SnapshotId(i64),
     /// Open
-    Timestamp(DateTime<Utc>),
+    Timestamp(DateTime),
 }
 
 /// Resume info persisted in each checkpoint for the Iceberg input connector.
@@ -1312,7 +1313,7 @@ impl IcebergInputReader {
             let status = endpoint.last_resume_status.lock().unwrap().clone();
             endpoint.queue.push_with_aux(
                 (None, Vec::new()),
-                Utc::now(),
+                Timestamp::now(),
                 QueueEntry::ResumeInfo(status),
             );
         }
@@ -1717,7 +1718,7 @@ impl IcebergInputEndpointInner {
         // transaction open until every host has committed its part.  During a
         // snapshot, every queue entry's resume info is `None`.
         self.queue.push_entry(
-            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None))
+            InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None))
                 .with_start_transaction_on_all_hosts(label.clone()),
             Vec::new(),
         );
@@ -1827,7 +1828,7 @@ impl IcebergInputEndpointInner {
                 datetime: Some(datetime),
                 ..
             } => {
-                let ts = DateTime::parse_from_rfc3339(datetime)
+                let ts = OffsetDateTime::parse_rfc3339(datetime)
                     .map_err(|e| {
                         ControllerError::invalid_transport_configuration(
                             &self.endpoint_name,
@@ -1836,7 +1837,7 @@ impl IcebergInputEndpointInner {
                     ),
                         )
                     })?
-                    .to_utc();
+                    .utc();
                 Ok(SnapshotDescr::Timestamp(ts))
             }
         }
@@ -2116,7 +2117,7 @@ impl IcebergInputEndpointInner {
                 let last_task = groups.last_position(&range).unwrap();
                 self.queue.push_entry(
                     InputQueueEntry::new_with_aux(
-                        Utc::now(),
+                        Timestamp::now(),
                         QueueEntry::ResumeInfo(Some(IcebergResumeInfo::snapshot_group(
                             snapshot_id,
                             last_task,
@@ -2341,7 +2342,7 @@ impl IcebergInputEndpointInner {
     fn push_snapshot_boundary(&self, snapshot_id: Option<i64>, timestamp: &str) {
         let resume_info = snapshot_id.map(|id| IcebergResumeInfo::snapshot_progress(id, timestamp));
         self.queue.push_entry(
-            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(resume_info))
+            InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(resume_info))
                 .with_commit_transaction(true),
             Vec::new(),
         );
@@ -2422,7 +2423,7 @@ impl IcebergInputEndpointInner {
         }
         self.queue.push_entry(
             InputQueueEntry::new_with_aux(
-                Utc::now(),
+                Timestamp::now(),
                 QueueEntry::ResumeInfo(Some(IcebergResumeInfo::eoi(Some(snapshot_id)))),
             )
             .with_commit_transaction(true),
@@ -2443,7 +2444,7 @@ impl IcebergInputEndpointInner {
     fn push_follow_boundary(&self, snapshot_id: i64) {
         self.queue.push_entry(
             InputQueueEntry::new_with_aux(
-                Utc::now(),
+                Timestamp::now(),
                 QueueEntry::ResumeInfo(Some(IcebergResumeInfo::follow(snapshot_id))),
             )
             .with_commit_transaction(true),
@@ -3022,7 +3023,7 @@ impl IcebergInputEndpointInner {
                     // already queued, but a restart from this boundary reads
                     // them again (at-least-once).
                     self.queue.push_entry(
-                        InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Rollback)
+                        InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::Rollback)
                             .with_commit_transaction(true),
                         Vec::new(),
                     );
@@ -3345,7 +3346,7 @@ impl IcebergInputEndpointInner {
                 // state without re-reading the snapshot.
                 self.queue.push_entry(
                     InputQueueEntry::new_with_aux(
-                        Utc::now(),
+                        Timestamp::now(),
                         QueueEntry::ResumeInfo(Some(IcebergResumeInfo::eoi(snapshot_id))),
                     )
                     .with_commit_transaction(true),
@@ -3362,7 +3363,7 @@ impl IcebergInputEndpointInner {
                 // restart follows the table from its first snapshot.
                 self.queue.push_entry(
                     InputQueueEntry::new_with_aux(
-                        Utc::now(),
+                        Timestamp::now(),
                         QueueEntry::ResumeInfo(Some(IcebergResumeInfo::follow_from_start())),
                     )
                     .with_commit_transaction(true),
@@ -3395,7 +3396,7 @@ impl IcebergInputEndpointInner {
             if !self.config.snapshot() {
                 self.queue.push_entry(
                     InputQueueEntry::new_with_aux(
-                        Utc::now(),
+                        Timestamp::now(),
                         QueueEntry::ResumeInfo(Some(IcebergResumeInfo::eoi(snapshot_id))),
                     ),
                     Vec::new(),
@@ -3657,7 +3658,7 @@ impl IcebergInputEndpointInner {
         match self.snapshot_descr()? {
             SnapshotDescr::SnapshotId(snapshot_id) => Ok(Some(snapshot_id)),
             SnapshotDescr::Timestamp(ts) => {
-                let ts_ms = ts.timestamp_millis();
+                let ts_ms = ts.epoch_millis();
                 match metadata
                     .history()
                     .iter()
@@ -3669,7 +3670,8 @@ impl IcebergInputEndpointInner {
                         &self.endpoint_name,
                         true,
                         anyhow!(
-                            "Iceberg connector configuration specifies timestamp {ts}; however Iceberg table does not contain a snapshot with the same or earlier timestamp"
+                            "Iceberg connector configuration specifies timestamp {}; however Iceberg table does not contain a snapshot with the same or earlier timestamp",
+                            ts.format_utc("%F %T%.f %Z")
                         ),
                     )),
                 }
@@ -3835,7 +3837,7 @@ impl IcebergInputEndpointInner {
                         *self.counted_snapshot_transaction.lock().unwrap() = None;
                     }
                     self.queue.push_entry(
-                        InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Rollback)
+                        InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::Rollback)
                             .with_commit_transaction(commit),
                         Vec::new(),
                     );
@@ -3944,11 +3946,11 @@ impl IcebergInputEndpointInner {
         // Job queue that parses record batches on the parser pool and pushes the
         // resulting buffers to the input queue in enqueue order.
         let job_queue = JobQueue::<
-            (FileBatch, DateTime<Utc>),
+            (FileBatch, Timestamp),
             (
                 Option<StagedInputBuffer>,
                 Vec<ParseError>,
-                DateTime<Utc>,
+                Timestamp,
                 Option<(String, u64)>,
             ),
         >::new(
@@ -3993,7 +3995,7 @@ impl IcebergInputEndpointInner {
         );
 
         // Use the timestamp when the batch was retrieved as the ingestion timestamp.
-        let mut timestamp = Utc::now();
+        let mut timestamp = Timestamp::now();
 
         while let Some(batch) = stream.next().await {
             wait_running(receiver).await;
@@ -4010,7 +4012,7 @@ impl IcebergInputEndpointInner {
             num_batches += 1;
             total_records += batch.0.num_rows();
             job_queue.push_job((batch, timestamp)).await;
-            timestamp = Utc::now();
+            timestamp = Timestamp::now();
         }
 
         job_queue.flush().await;
@@ -5681,7 +5683,6 @@ mod variant_tests {
 mod distributed_tests {
     use super::{validate_distributed, IcebergInputEndpointInner, QueueEntry};
     use anyhow::{Error as AnyError, Result as AnyResult};
-    use chrono::Utc;
     use datafusion::arrow::array::{Int64Array, RecordBatch};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::datasource::MemTable;
@@ -5697,6 +5698,7 @@ mod distributed_tests {
     use feldera_types::adapter_stats::ConnectorHealth;
     use feldera_types::config::{FtModel, PipelineConfig};
     use feldera_types::coordination::{Completion, InputDistribution, InputShard};
+    use jiff::Timestamp;
     use serde_json::{json, Value as JsonValue};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -6071,11 +6073,11 @@ mod distributed_tests {
     fn flush_stops_after_a_snapshot_group() {
         let consumer = Consumer::default();
         let endpoint = endpoint(json!({"mode": "snapshot"}), None, None, consumer.clone());
-        let data = || InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None));
+        let data = || InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None));
         endpoint.queue.push_entry(data(), Vec::new());
         endpoint.queue.push_entry(
             InputQueueEntry::new_with_aux(
-                Utc::now(),
+                Timestamp::now(),
                 QueueEntry::ResumeInfo(Some(group_position("f1", None))),
             ),
             Vec::new(),
@@ -6112,17 +6114,17 @@ mod distributed_tests {
             None,
             consumer.clone(),
         );
-        let data = || InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None));
+        let data = || InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None));
         endpoint.queue.push_entry(
             InputQueueEntry::new_with_aux(
-                Utc::now(),
+                Timestamp::now(),
                 QueueEntry::ResumeInfo(Some(group_position("f1", Some("snapshot-0")))),
             ),
             Vec::new(),
         );
         endpoint.queue.push_entry(data(), Vec::new());
         endpoint.queue.push_entry(
-            InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::Rollback)
+            InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::Rollback)
                 .with_commit_transaction(true),
             Vec::new(),
         );
@@ -6841,7 +6843,7 @@ mod distributed_tests {
             // The snapshot's first records start its transaction.
             let transaction = Some(Some("snapshot-0".to_string()));
             endpoint.queue.push_entry(
-                InputQueueEntry::new_with_aux(Utc::now(), QueueEntry::ResumeInfo(None))
+                InputQueueEntry::new_with_aux(Timestamp::now(), QueueEntry::ResumeInfo(None))
                     .with_start_transaction(transaction.clone()),
                 Vec::new(),
             );

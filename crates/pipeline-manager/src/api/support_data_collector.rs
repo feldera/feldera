@@ -22,10 +22,11 @@ use actix_web::HttpResponse;
 use actix_web::http::Method;
 use actix_web::rt::time::timeout;
 use awc::Client;
-use chrono::{DateTime, Utc};
+use feldera_datetime::DateTime;
 use feldera_types::adapter_stats::{INVALID_BYTES_MARKER, INVALID_FRAGMENT_MARKER};
 use feldera_types::error::{DetailedError, ErrorResponse, debug_detail};
 use futures_util::StreamExt;
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -665,7 +666,8 @@ pub struct SupportBundleData {
     /// data and must pass through export redaction.
     #[serde(default)]
     pub version: u32,
-    pub time: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub time: Timestamp,
     /// Formerly the graphviz circuit profile; always `Err(SKIPPED_BY_USER)` now.
     /// The field keeps its slot because stored bundles encode fields by position.
     pub legacy_dot_profile: BundleResult<Vec<u8>>,
@@ -695,7 +697,7 @@ impl SupportBundleData {
     pub(crate) fn test_data() -> Self {
         Self {
             version: Self::current_version(),
-            time: chrono::Utc::now(),
+            time: Timestamp::now(),
             legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![1, 2, 3]),
             heap_profile: Ok(vec![4, 5, 6]),
@@ -726,7 +728,8 @@ impl<'de> serde::Deserialize<'de> for SupportBundleData {
         struct Helper {
             #[serde(default)]
             version: u32,
-            time: DateTime<Utc>,
+            #[serde(with = "feldera_datetime::rfc3339")]
+            time: Timestamp,
             #[serde(default)]
             legacy_dot_profile: Option<BundleResult<Vec<u8>>>,
             #[serde(default)]
@@ -882,7 +885,7 @@ impl SupportBundleData {
 
         Ok(SupportBundleData {
             version: Self::current_version(),
-            time: chrono::Utc::now(),
+            time: Timestamp::now(),
             legacy_dot_profile: skipped(),
             json_circuit_profile,
             heap_profile,
@@ -1394,7 +1397,7 @@ fn pipeline_record(pipeline: &ExtendedPipelineDescr) -> serde_json::Value {
         "name": name,
         "description": description,
         "tags": tags,
-        "created_at": created_at,
+        "created_at": DateTime::from(*created_at),
         "version": version,
         "platform_version": platform_version,
         "runtime_config": runtime_config,
@@ -1404,7 +1407,7 @@ fn pipeline_record(pipeline: &ExtendedPipelineDescr) -> serde_json::Value {
         "program_config": program_config,
         "program_version": program_version,
         "program_status": program_status,
-        "program_status_since": program_status_since,
+        "program_status_since": DateTime::from(*program_status_since),
         "program_error": program_error,
         "program_info": program_info,
         "program_binary_source_checksum": program_binary_source_checksum,
@@ -1420,15 +1423,15 @@ fn pipeline_record(pipeline: &ExtendedPipelineDescr) -> serde_json::Value {
         "deployment_initial": deployment_initial,
         "bootstrap_policy": bootstrap_policy,
         "deployment_resources_status": deployment_resources_status,
-        "deployment_resources_status_since": deployment_resources_status_since,
+        "deployment_resources_status_since": DateTime::from(*deployment_resources_status_since),
         "deployment_resources_status_details": deployment_resources_status_details,
         "deployment_resources_desired_status": deployment_resources_desired_status,
-        "deployment_resources_desired_status_since": deployment_resources_desired_status_since,
+        "deployment_resources_desired_status_since": DateTime::from(*deployment_resources_desired_status_since),
         "deployment_runtime_status": deployment_runtime_status,
         "deployment_runtime_status_details": deployment_runtime_status_details,
-        "deployment_runtime_status_since": deployment_runtime_status_since,
+        "deployment_runtime_status_since": deployment_runtime_status_since.map(DateTime::from),
         "deployment_runtime_desired_status": deployment_runtime_desired_status,
-        "deployment_runtime_desired_status_since": deployment_runtime_desired_status_since,
+        "deployment_runtime_desired_status_since": deployment_runtime_desired_status_since.map(DateTime::from),
         "staged_program": staged_program,
         "max_program_version": max_program_version,
     })
@@ -1909,7 +1912,7 @@ mod tests {
     fn serialization_roundtrip() {
         let original = SupportBundleData {
             version: SupportBundleData::current_version(),
-            time: chrono::Utc::now(),
+            time: Timestamp::now(),
             legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![1, 2, 3]),
             heap_profile: Err("test error".to_string()),
@@ -1932,11 +1935,12 @@ mod tests {
     fn missing_collection_version_is_unproven() {
         #[derive(serde::Serialize)]
         struct WithoutVersion {
-            time: DateTime<Utc>,
+            #[serde(with = "feldera_datetime::rfc3339")]
+            time: Timestamp,
             logs: BundleResult<String>,
         }
         let data = WithoutVersion {
-            time: Utc::now(),
+            time: Timestamp::now(),
             logs: Ok("postgres://u:unversioned-secret-2136@host/db".to_string()),
         };
         let stored = rmp_serde::to_vec_named(&data).unwrap();
@@ -1956,11 +1960,12 @@ mod tests {
         #[derive(Debug, serde::Serialize)]
         struct LossySupportBundleData {
             version: u32,
-            time: DateTime<Utc>,
+            #[serde(with = "feldera_datetime::rfc3339")]
+            time: Timestamp,
         }
         let missing_fields_bundle = LossySupportBundleData {
             version: 0,
-            time: chrono::Utc::now(),
+            time: Timestamp::now(),
         };
         let serialized = rmp_serde::to_vec(&missing_fields_bundle).unwrap();
         let deserialized: SupportBundleData = rmp_serde::from_slice(&serialized).unwrap();
@@ -2037,7 +2042,8 @@ mod tests {
         #[derive(serde::Serialize)]
         struct V4Bundle {
             version: u32,
-            time: DateTime<Utc>,
+            #[serde(with = "feldera_datetime::rfc3339")]
+            time: Timestamp,
             circuit_profile: BundleResult<Vec<u8>>,
             json_circuit_profile: BundleResult<Vec<u8>>,
             heap_profile: BundleResult<Vec<u8>>,
@@ -2049,7 +2055,7 @@ mod tests {
             dataflow_graph: BundleResult<Vec<u8>>,
         }
 
-        let when = chrono::Utc::now();
+        let when = Timestamp::now();
         let v4 = V4Bundle {
             version: 4,
             time: when,
@@ -2295,7 +2301,7 @@ mod tests {
     async fn push_to_zip_with_ignores() {
         let bundle_data = SupportBundleData {
             version: SupportBundleData::current_version(),
-            time: chrono::Utc::now(),
+            time: Timestamp::now(),
             legacy_dot_profile: Err(SKIPPED_BY_USER.to_string()),
             json_circuit_profile: Ok(vec![
                 31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 171, 174, 5, 0, 67, 191, 166, 163, 2, 0, 0, 0,
@@ -2425,7 +2431,7 @@ mod tests {
         // An older collection ends after the pipeline events.
         let stored = rmp_serde::to_vec(&(
             data.version,
-            data.time,
+            DateTime::from(data.time),
             data.legacy_dot_profile,
             data.json_circuit_profile,
             data.heap_profile,

@@ -1,5 +1,4 @@
 use anyhow::Result as AnyResult;
-use chrono::Datelike;
 use clap::Parser;
 use dbsp::circuit::CircuitConfig;
 use dbsp::typed_batch::IndexedZSetReader;
@@ -9,6 +8,7 @@ use dbsp::{
     utils::Tup3,
 };
 use futures::{future, prelude::*};
+use jiff::ToSpan;
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex, MutexGuard},
@@ -47,9 +47,9 @@ fn build_circuit(
     });
     let monthly_totals = subset
         .map_index(|r| {
-            let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+            let date = jiff::civil::date(1970, 1, 1) + r.date.days();
             (
-                Tup3(r.location.clone(), date.year(), date.month() as u8),
+                Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
                 r.daily_vaccinations.unwrap_or(0),
             )
         })

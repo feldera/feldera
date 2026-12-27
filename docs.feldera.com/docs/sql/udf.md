@@ -846,7 +846,7 @@ owned [`VARIANT`](/sql/json/#the-variant-type) values with arms such as
 `VariantValue::Object`.
 For example, the Kafka connector may attach an attribute `kafka_timestamp`
 that holds a `VariantValue::TimestampNtzMicros`, which wraps a
-`chrono::NaiveDateTime`.
+[`jiff::civil::DateTime`](https://docs.rs/jiff/latest/jiff/civil/struct.DateTime.html).
 
 If the connector does not provide metadata, its value is `None`.
 

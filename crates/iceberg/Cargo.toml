@@ -34,7 +34,8 @@ iceberg-catalog-s3tables = { workspace = true }
 iceberg-storage-opendal = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-chrono = { workspace = true }
+feldera-datetime = { workspace = true }
+jiff = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 futures-util = { workspace = true }

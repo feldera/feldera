@@ -1,10 +1,10 @@
 use crate::db::error::DBError;
-use crate::db::operations::utils::maybe_unique_violation;
+use crate::db::operations::utils::{cut_to_micros, maybe_unique_violation};
 use crate::db::types::monitor::{
     ClusterMonitorEvent, ClusterMonitorEventId, ExtendedClusterMonitorEvent, NewClusterMonitorEvent,
 };
-use chrono::{DateTime, Utc};
 use deadpool_postgres::Transaction;
+use jiff::Timestamp;
 use std::time::Duration;
 use tokio_postgres::Row;
 use uuid::Uuid;
@@ -228,7 +228,7 @@ pub(crate) async fn delete_cluster_monitor_events_beyond_retention(
             ",
         )
         .await?;
-    let now_ts: DateTime<Utc> = txn.query_one(&stmt, &[]).await?.get(0);
+    let now_ts: Timestamp = txn.query_one(&stmt, &[]).await?.get(0);
     let retain_threshold = now_ts - Duration::from_secs((retention_hours as u64) * 3600);
 
     // Time-based retention
@@ -242,7 +242,7 @@ pub(crate) async fn delete_cluster_monitor_events_beyond_retention(
         .execute(
             &stmt,
             &[
-                &retain_threshold,
+                &cut_to_micros(retain_threshold),
                 &latest_event_id.is_none(),
                 &latest_event_id.map(|v| v.0),
             ],

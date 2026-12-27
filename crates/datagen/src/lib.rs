@@ -9,21 +9,21 @@ use std::fmt::Write;
 use std::hash::Hasher;
 use std::num::NonZeroU32;
 use std::ops::{Range, RangeInclusive};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration as StdDuration;
 
 use anyhow::{Result as AnyResult, anyhow, bail};
 use async_channel::Receiver as AsyncReceiver;
-use chrono::format::{Item, StrftimeItems};
-use chrono::{DateTime, Days, Duration, NaiveDate, NaiveTime, Timelike, Utc};
 use crossbeam::sync::{Parker, Unparker};
+use feldera_datetime::{Date, DateTime, OffsetDateTime, Time};
 use feldera_fxp::{DynamicDecimal, UniformDecimal, pow10};
 use feldera_types::config::FtModel;
 use governor::clock::DefaultClock;
 use governor::middleware::NoOpMiddleware;
 use governor::state::{InMemoryState, NotKeyed};
 use governor::{Jitter, Quota, RateLimiter};
+use jiff::Timestamp;
 use num_traits::{Bounded, ToPrimitive, clamp};
 use rand::distributions::{Alphanumeric, Uniform};
 use rand::rngs::SmallRng;
@@ -242,26 +242,21 @@ fn parse_range_for_date(
             Ok(Some((a, b)))
         }
         Some((Value::String(a), Value::String(b))) => {
-            let unix_date: NaiveDate = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-            let since = NaiveDate::signed_duration_since;
-            let a = NaiveDate::parse_from_str(a, "%Y-%m-%d").map_err(|e| {
+            let a = Date::parse(a, "%Y-%m-%d").map_err(|e| {
                 anyhow!(
                     "Invalid min date range for field {:?}: {}",
                     field.sql_name(),
                     e
                 )
             })?;
-            let b = NaiveDate::parse_from_str(b, "%Y-%m-%d").map_err(|e| {
+            let b = Date::parse(b, "%Y-%m-%d").map_err(|e| {
                 anyhow!(
                     "Invalid max date range for field {:?}: {}",
                     field.sql_name(),
                     e
                 )
             })?;
-            Ok(Some((
-                since(a, unix_date).num_days(),
-                since(b, unix_date).num_days(),
-            )))
+            Ok(Some((a.epoch_days().into(), b.epoch_days().into())))
         }
         _ => Err(anyhow!(
             "Range values must be integers or strings for field {:?}",
@@ -286,14 +281,14 @@ fn parse_range_for_time(
             Ok(Some((a, b)))
         }
         Some((Value::String(a), Value::String(b))) => {
-            let a = NaiveTime::parse_from_str(a, "%H:%M:%S").map_err(|e| {
+            let a = Time::parse(a, "%H:%M:%S").map_err(|e| {
                 anyhow!(
                     "Invalid min time range for field {:?}: {}",
                     field.sql_name(),
                     e
                 )
             })?;
-            let b = NaiveTime::parse_from_str(b, "%H:%M:%S").map_err(|e| {
+            let b = Time::parse(b, "%H:%M:%S").map_err(|e| {
                 anyhow!(
                     "Invalid max time range for field {:?}: {}",
                     field.sql_name(),
@@ -301,8 +296,8 @@ fn parse_range_for_time(
                 )
             })?;
             Ok(Some((
-                a.num_seconds_from_midnight() as i64 * 1000,
-                b.num_seconds_from_midnight() as i64 * 1000,
+                a.second_of_day() as i64 * 1000,
+                b.second_of_day() as i64 * 1000,
             )))
         }
         _ => Err(anyhow!(
@@ -328,21 +323,21 @@ fn parse_range_for_datetime(
             Ok(Some((a, b)))
         }
         Some((Value::String(a), Value::String(b))) => {
-            let a = DateTime::parse_from_rfc3339(a).map_err(|e| {
+            let a = OffsetDateTime::parse_rfc3339(a).map_err(|e| {
                 anyhow!(
                     "Invalid min datetime range for field {:?}: {}",
                     field.sql_name(),
                     e
                 )
             })?;
-            let b = DateTime::parse_from_rfc3339(b).map_err(|e| {
+            let b = OffsetDateTime::parse_rfc3339(b).map_err(|e| {
                 anyhow!(
                     "Invalid max datetime range for field {:?}: {}",
                     field.sql_name(),
                     e
                 )
             })?;
-            Ok(Some((a.timestamp_millis(), b.timestamp_millis())))
+            Ok(Some((a.utc().epoch_millis(), b.utc().epoch_millis())))
         }
         _ => Err(anyhow!(
             "Range values must be integers or strings for field {:?}",
@@ -861,7 +856,7 @@ impl InputGenerator {
                         {
                             buffer.extend(END_ARR);
 
-                            let timestamp = Utc::now();
+                            let timestamp = Timestamp::now();
                             let (parsed, errors) = parser.parse(&buffer, None);
                             consumer.parse_errors(errors);
                             let (buffer, hash_data) =
@@ -898,7 +893,7 @@ impl InputGenerator {
             }
             if n_records > 0 {
                 buffer.extend(END_ARR);
-                let timestamp = Utc::now();
+                let timestamp = Timestamp::now();
 
                 let (parsed, errors) = parser.parse(&buffer, None);
                 consumer.parse_errors(errors);
@@ -928,7 +923,7 @@ struct Completion {
     batch: Batch,
     buffer: Option<Box<dyn InputBuffer>>,
     hash_data: Vec<u8>,
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
 }
 
 struct Batch {
@@ -1078,12 +1073,6 @@ impl Drop for InputGenerator {
         self.request(InputReaderCommand::Disconnect);
     }
 }
-
-static YMD_FORMAT: LazyLock<Vec<Item<'static>>> = LazyLock::new(|| {
-    StrftimeItems::new("%Y-%m-%d")
-        .parse_to_owned()
-        .expect("%Y-%m-%d is a valid date format")
-});
 
 struct RecordGenerator<'a> {
     config: &'a GenerationPlan,
@@ -1402,7 +1391,12 @@ impl<'a> RecordGenerator<'a> {
             }
             let scale = settings.scale.try_into().unwrap_or(1u64);
 
-            let start_time = NaiveTime::MIN;
+            // A number of milliseconds past the end of the day wraps around to its start.
+            let time_at = |millis: u64| {
+                let second_of_day = (millis / 1_000 % 86_400) as u32;
+                Time::from_second_of_day(second_of_day, (millis % 1_000) as u32 * 1_000_000)
+                    .expect("a remainder of 86,400 seconds is a time of day")
+            };
 
             match (&settings.strategy, &settings.values) {
                 (DatagenStrategy::Increment, None) => {
@@ -1411,7 +1405,7 @@ impl<'a> RecordGenerator<'a> {
                     let val = min + val_in_range;
                     debug_assert!(val >= min && val < max);
 
-                    let t = start_time + Duration::milliseconds(val as i64);
+                    let t = time_at(val);
                     write!(str, "{}", t)?;
                 }
                 (DatagenStrategy::Increment, Some(values)) => {
@@ -1422,7 +1416,7 @@ impl<'a> RecordGenerator<'a> {
                 (DatagenStrategy::Uniform, None) => {
                     let dist = Uniform::from(min..max);
                     let val = rng.sample(dist) * scale;
-                    let t = start_time + Duration::milliseconds(val as i64);
+                    let t = time_at(val);
                     write!(str, "{}", t)?;
                 }
                 (DatagenStrategy::Uniform, Some(values)) => {
@@ -1434,7 +1428,7 @@ impl<'a> RecordGenerator<'a> {
                     let range = max - min;
                     let zipf = Zipf::new(range, settings.e as f64).unwrap();
                     let val = rng.sample(zipf) as u64 - 1;
-                    let t = start_time + Duration::milliseconds(val as i64);
+                    let t = time_at(val);
                     write!(str, "{}", t)?;
                 }
                 (DatagenStrategy::Zipf, Some(values)) => {
@@ -1479,8 +1473,6 @@ impl<'a> RecordGenerator<'a> {
                     field.name
                 ));
             }
-            let unix_date: NaiveDate = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-
             if let Some(nl) = Self::maybe_null(field, settings, rng) {
                 *obj = nl;
                 return Ok(());
@@ -1493,16 +1485,18 @@ impl<'a> RecordGenerator<'a> {
                 )
             };
 
+            let date_at = |epoch_days: i64| {
+                Date::from_epoch_days(epoch_days).ok_or_else(checked_days_arith_err)
+            };
+
             match (&settings.strategy, &settings.values) {
                 (DatagenStrategy::Increment, None) => {
                     let range = max - min;
                     let val_in_range = (incr as i64 * scale) % range;
                     let val = min + val_in_range;
                     debug_assert!(val >= min && val < max);
-                    let d = unix_date
-                        .checked_add_days(Days::new(val as u64))
-                        .ok_or_else(checked_days_arith_err)?;
-                    write!(str, "{}", d.format_with_items(YMD_FORMAT.as_slice().iter()))?;
+                    let d = date_at(val)?;
+                    write!(str, "{}", d.format("%Y-%m-%d"))?;
                 }
                 (DatagenStrategy::Increment, Some(values)) => {
                     let new_value = values[incr % values.len()].clone();
@@ -1512,16 +1506,8 @@ impl<'a> RecordGenerator<'a> {
                 (DatagenStrategy::Uniform, None) => {
                     let dist = Uniform::from(min..max);
                     let days = rng.sample(dist);
-                    let d = if days > 0 {
-                        unix_date
-                            .checked_add_days(Days::new(days.unsigned_abs() * scale.unsigned_abs()))
-                            .ok_or_else(checked_days_arith_err)?
-                    } else {
-                        unix_date
-                            .checked_sub_days(Days::new(days.unsigned_abs() * scale.unsigned_abs()))
-                            .ok_or_else(checked_days_arith_err)?
-                    };
-                    write!(str, "{}", d.format_with_items(YMD_FORMAT.as_slice().iter()))?;
+                    let d = date_at(days * scale.abs())?;
+                    write!(str, "{}", d.format("%Y-%m-%d"))?;
                 }
                 (DatagenStrategy::Uniform, Some(values)) => {
                     let new_value = values[rng.sample(Uniform::from(0..values.len()))].clone();
@@ -1533,16 +1519,8 @@ impl<'a> RecordGenerator<'a> {
                     let zipf = Zipf::new(range as u64, settings.e as f64).unwrap();
                     let val = rng.sample(zipf) as i64 - 1;
                     let days = clamp(min + val, min, max);
-                    let d = if days > 0 {
-                        unix_date
-                            .checked_add_days(Days::new(days as u64))
-                            .ok_or_else(checked_days_arith_err)?
-                    } else {
-                        unix_date
-                            .checked_sub_days(Days::new(days.unsigned_abs()))
-                            .ok_or_else(checked_days_arith_err)?
-                    };
-                    write!(str, "{}", d.format_with_items(YMD_FORMAT.as_slice().iter()))?;
+                    let d = date_at(days)?;
+                    write!(str, "{}", d.format("%Y-%m-%d"))?;
                 }
                 (DatagenStrategy::Zipf, Some(values)) => {
                     let zipf = Zipf::new(values.len() as u64, settings.e as f64).unwrap();
@@ -1593,23 +1571,16 @@ impl<'a> RecordGenerator<'a> {
             }
             let scale = settings.scale;
 
-            // We're allocating new strings here with `to_rfc_3339` instead of
-            // `write!(str, "{}", dt.format_with_items(self.rfc3339_format.as_slice().iter()))`
-            //
-            // You'd think this would be slower, but it turned out to be faster,
-            // maybe it uses a more optimized parser that isn't taken when creating
-            // a parser with `StrftimeItems::new()`?
-            //
-            // ```
-            // StrftimeItems::new("%+")
-            //    .parse_to_owned()
-            //    .expect("%+ is a valid date format");
-            // ```
+            // A `min` that is not a date starts at the epoch.
+            let start = DateTime::from_epoch_millis(min).unwrap_or(DateTime::UNIX_EPOCH);
+            let after_start = |millis: i64| {
+                DateTime::from_epoch_millis(start.epoch_millis() + millis)
+                    .expect("the timestamps of a range are dates")
+            };
             match (&settings.strategy, &settings.values) {
                 (DatagenStrategy::Increment, None) => {
                     let val = (incr as i64 * scale) % (max - min);
-                    let dt = DateTime::from_timestamp_millis(min).unwrap_or(DateTime::UNIX_EPOCH)
-                        + Duration::milliseconds(val);
+                    let dt = after_start(val);
                     *obj = Value::String(dt.to_rfc3339());
                 }
                 (DatagenStrategy::Increment, Some(values)) => {
@@ -1619,7 +1590,7 @@ impl<'a> RecordGenerator<'a> {
                 }
                 (DatagenStrategy::Uniform, None) => {
                     let dist = Uniform::from(min..max);
-                    let dt = DateTime::from_timestamp_millis(rng.sample(dist) * scale)
+                    let dt = DateTime::from_epoch_millis(rng.sample(dist) * scale)
                         .unwrap_or(DateTime::UNIX_EPOCH);
                     *obj = Value::String(dt.to_rfc3339());
                 }
@@ -1632,8 +1603,7 @@ impl<'a> RecordGenerator<'a> {
                     let range = max - min;
                     let zipf = Zipf::new(range as u64, settings.e as f64).unwrap();
                     let val = rng.sample(zipf) as i64 - 1;
-                    let dt = DateTime::from_timestamp_millis(min).unwrap_or(DateTime::UNIX_EPOCH)
-                        + Duration::milliseconds(val);
+                    let dt = after_start(val);
                     *obj = Value::String(dt.to_rfc3339());
                 }
                 (DatagenStrategy::Zipf, Some(values)) => {

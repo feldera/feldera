@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, time::Duration};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -36,19 +36,23 @@ pub enum CheckpointActivity {
         /// Why the checkpoint cannot proceed yet.
         reasons: Vec<TemporarySuspendError>,
         /// When the delay started (serialized as ISO 8601).
-        delayed_since: DateTime<Utc>,
+        #[serde(with = "feldera_datetime::rfc3339")]
+        #[schema(value_type = String, format = DateTime)]
+        delayed_since: Timestamp,
     },
 
     /// A checkpoint is currently being written to storage.
     InProgress {
         /// When the checkpoint write started (serialized as ISO 8601).
-        started_at: DateTime<Utc>,
+        #[serde(with = "feldera_datetime::rfc3339")]
+        #[schema(value_type = String, format = DateTime)]
+        started_at: Timestamp,
     },
 }
 
 impl CheckpointActivity {
     /// Returns `delayed_since` if this is `CheckpointActivity::Delayed`.
-    pub fn delayed_since(&self) -> Option<DateTime<Utc>> {
+    pub fn delayed_since(&self) -> Option<Timestamp> {
         match self {
             Self::Delayed { delayed_since, .. } => Some(*delayed_since),
             _ => None,
@@ -66,7 +70,9 @@ pub struct CheckpointFailure {
     pub error: String,
 
     /// When the failure occurred (serialized as ISO 8601).
-    pub failed_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub failed_at: Timestamp,
 }
 
 /// Response to a checkpoint request.

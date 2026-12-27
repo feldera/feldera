@@ -6,6 +6,7 @@ use anyhow::{Result as AnyResult, anyhow};
 use feldera_adapterlib::catalog::{DeCollectionStream, InputCollectionHandle};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::ParseError;
+use feldera_datetime::{Date, DateTime, Time};
 use feldera_storage::tokio::TOKIO;
 use feldera_types::config::FtModel;
 use feldera_types::error::debug_detail;
@@ -15,8 +16,9 @@ use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::postgres::PostgresReaderConfig;
 
+use super::datetime::PgValue;
 use super::tls::make_tls_connector;
-use chrono::{TimeZone, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::str::FromStr;
@@ -248,7 +250,7 @@ impl PostgresInputEndpointInner {
         let mut errors = Vec::new();
 
         // Set the ingestion timestamp to the time we start reading the next batch.
-        let mut timestamp = Utc::now();
+        let mut timestamp = Timestamp::now();
 
         for row in rows {
             let columns = row.columns();
@@ -298,34 +300,30 @@ impl PostgresInputEndpointInner {
                         json!(v)
                     }
                     Type::DATE => {
-                        let v: Option<chrono::NaiveDate> = row.get(col_idx);
-                        json!(v)
+                        let v: Option<PgValue<Date>> = row.get(col_idx);
+                        json!(v.map(|v| v.0.to_string()))
                     }
                     Type::DATE_ARRAY => {
-                        let v: Option<Vec<chrono::NaiveDate>> = row.get(col_idx);
-                        json!(v)
+                        let v: Option<Vec<PgValue<Date>>> = row.get(col_idx);
+                        json!(v.map(PgValue::texts))
                     }
                     Type::TIME => {
-                        let v: Option<chrono::NaiveTime> = row.get(col_idx);
-                        json!(v)
+                        let v: Option<PgValue<Time>> = row.get(col_idx);
+                        json!(v.map(|v| v.0.to_string()))
                     }
                     Type::TIME_ARRAY => {
-                        let v: Option<Vec<chrono::NaiveTime>> = row.get(col_idx);
-                        json!(v)
+                        let v: Option<Vec<PgValue<Time>>> = row.get(col_idx);
+                        json!(v.map(PgValue::texts))
                     }
                     Type::TIMESTAMP => {
-                        let v: Option<chrono::NaiveDateTime> = row.get(col_idx);
-                        let vutc = v.as_ref().map(|v| Utc.from_utc_datetime(v).to_rfc3339());
-                        json!(vutc)
+                        let v: Option<PgValue<DateTime>> = row.get(col_idx);
+                        json!(v.map(|v| v.0.to_rfc3339()))
                     }
                     Type::TIMESTAMP_ARRAY => {
-                        let v: Option<Vec<chrono::NaiveDateTime>> = row.get(col_idx);
-                        let vutc: Option<Vec<String>> = v.map(|v| {
-                            v.into_iter()
-                                .map(|v| Utc.from_utc_datetime(&v).to_rfc3339())
-                                .collect::<Vec<String>>()
-                        });
-                        json!(vutc)
+                        let v: Option<Vec<PgValue<DateTime>>> = row.get(col_idx);
+                        let texts: Option<Vec<String>> =
+                            v.map(|v| v.iter().map(|v| v.0.to_rfc3339()).collect());
+                        json!(texts)
                     }
                     Type::INT2 => {
                         let v: Option<i16> = row.get(col_idx);
@@ -425,7 +423,7 @@ impl PostgresInputEndpointInner {
             if bytes >= 1024 * 1024 * 2 {
                 self.queue
                     .push((input_stream.take_all(), errors), timestamp);
-                timestamp = Utc::now();
+                timestamp = Timestamp::now();
                 bytes = 0;
                 errors = Vec::new();
             }
