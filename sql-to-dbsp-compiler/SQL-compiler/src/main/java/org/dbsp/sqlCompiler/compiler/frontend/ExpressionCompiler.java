@@ -566,7 +566,7 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
             if (commonBase.is(IsDateType.class) && opcode == DBSPOpcode.SUB) {
                 expressionResultType = type;
             } else if (opcode == DBSPOpcode.DIV_NULL) {
-                expressionResultType = type;
+                expressionResultType = commonBase.withMayBeNull(true);
             } else if (opcode == DBSPOpcode.BW_AND ||
                     opcode == DBSPOpcode.BW_OR || opcode == DBSPOpcode.XOR ||
                     opcode == DBSPOpcode.MAX || opcode == DBSPOpcode.MIN ||
