@@ -2640,13 +2640,16 @@ pub fn hop_start(
 // The result is a lower bound for garbage collection, which may be below the
 // legal range of Timestamps, so it is not checked.
 #[doc(hidden)]
-pub fn hop_start_timestamp(
-    ts: Timestamp,
+pub fn hop_start_timestamp<T>(
+    ts: T,
     period: ShortInterval,
     size: ShortInterval,
     start: ShortInterval,
-) -> Timestamp {
-    Timestamp::from_microseconds(hop_start(ts, period, size, start))
+) -> T
+where
+    T: Into<Timestamp> + From<Timestamp>,
+{
+    Timestamp::from_microseconds(hop_start(ts.into(), period, size, start)).into()
 }
 
 #[doc(hidden)]

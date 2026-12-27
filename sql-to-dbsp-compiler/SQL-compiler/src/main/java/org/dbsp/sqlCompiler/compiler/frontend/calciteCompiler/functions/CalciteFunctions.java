@@ -488,9 +488,9 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
             new Func(SqlStdOperatorTable.STRUCT_ACCESS, "$STRUCT_ACCESS", SqlLibrary.STANDARD, "", FunctionDocumentation.NO_FILE, false),
             new Func(SqlStdOperatorTable.CARDINALITY, "CARDINALITY", SqlLibrary.STANDARD, "array#cardinality,map#cardinality",
                     "runtime_aggtest/illarg_tests/test_arr_map_type_fn.py", false),
-            new Func(SqlStdOperatorTable.TUMBLE, "TUMBLE", SqlLibrary.STANDARD, "table#tumble",
+            new Func(WindowTableFunctions.TUMBLE, "TUMBLE", SqlLibrary.STANDARD, "table#tumble",
                     "runtime_aggtest/illarg_tests/test_grammar_tbl_fn.py", false),
-            new Func(SqlStdOperatorTable.HOP, "HOP", SqlLibrary.STANDARD, "table#hop",
+            new Func(WindowTableFunctions.HOP, "HOP", SqlLibrary.STANDARD, "table#hop",
                     "runtime_aggtest/illarg_tests/test_grammar_tbl_fn.py", false),
             new Func(SqlStdOperatorTable.SESSION, "SESSION", SqlLibrary.STANDARD, "table#session",
                     FunctionDocumentation.NO_FILE, false),
@@ -739,14 +739,16 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
     public SqlOperatorTable getFunctions() {
         List<SqlOperator> operators = new ArrayList<>();
         operators.add(CustomFunctions.PercentRemainderOperator.INSTANCE);
+        operators.add(WindowTableFunctions.TUMBLE);
+        operators.add(WindowTableFunctions.HOP);
         for (Func func: this.toLoad) {
             if (func.library != SqlLibrary.STANDARD)
                 operators.add(func.function);
         }
         return SqlOperatorTables.chain(
-                // Every standard library function that CustomFunctions defines again must be hidden here.
+                // Every standard library function that Feldera defines again must be hidden here.
                 // The lookup finds this table first, so otherwise the Calcite function is used.
-                // These are the JSON_* functions, ABS, MOD, ROUND, SIGN, and %.
+                // These are the JSON_* functions, ABS, MOD, ROUND, SIGN, TUMBLE, HOP, and %.
                 new HidingOperatorTable(
                         SqlLibraryOperatorTableFactory.INSTANCE.getOperatorTable(SqlLibrary.STANDARD),
                         operator -> operator.getName().startsWith("JSON_") ||
@@ -754,6 +756,8 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                                 operator == SqlStdOperatorTable.MOD ||
                                 operator == SqlStdOperatorTable.ROUND ||
                                 operator == SqlStdOperatorTable.SIGN ||
+                                operator == SqlStdOperatorTable.TUMBLE ||
+                                operator == SqlStdOperatorTable.HOP ||
                                 operator == SqlStdOperatorTable.PERCENT_REMAINDER),
                 new CaseInsensitiveOperatorTable(
                         SpatialOperatorTable.instance().getOperatorList()),
