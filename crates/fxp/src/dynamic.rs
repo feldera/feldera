@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::{
-    Fixed, OutOfRange, ParseDecimalError, checked_pow10, debug_decimal, display_decimal,
-    parse_decimal, pow10, u256::I256,
+    Fixed, OutOfRange, ParseDecimalError, checked_pow10, debug_decimal, decimal_to_f64,
+    display_decimal, parse_decimal, pow10, u256::I256,
 };
 
 use num_traits::{CheckedDiv, CheckedMul};
@@ -495,11 +495,7 @@ try_to_unsigned_int!(usize);
 
 impl From<DynamicDecimal> for f64 {
     fn from(value: DynamicDecimal) -> Self {
-        match checked_pow10(value.exponent().into()) {
-            Some(divisor) => value.significand() as f64 / divisor as f64,
-            // The divisor does not fit in an `i128`, so parse the decimal digits.
-            None => value.to_string().parse().unwrap(),
-        }
+        decimal_to_f64(value.significand(), value.exponent().into())
     }
 }
 

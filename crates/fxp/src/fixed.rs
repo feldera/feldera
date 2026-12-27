@@ -8,9 +8,9 @@ use std::{
 use num_traits::{CheckedAdd, CheckedDiv, CheckedMul, CheckedSub, One, Zero};
 
 use crate::{
-    Halfway, OutOfRange, ParseDecimalError, checked_pow10, debug_decimal, display_decimal,
-    div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, pow10, round_inner, scaled_div,
-    scaled_rem, u256::I256,
+    Halfway, OutOfRange, ParseDecimalError, checked_pow10, debug_decimal, decimal_to_f64,
+    display_decimal, div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, pow10,
+    round_inner, scaled_div, scaled_rem, u256::I256,
 };
 
 /// Decimal real number with fixed precision and scale.
@@ -957,7 +957,7 @@ impl<const P: usize, const S: usize> TryFrom<f32> for Fixed<P, S> {
 
 impl<const P: usize, const S: usize> From<Fixed<P, S>> for f64 {
     fn from(value: Fixed<P, S>) -> Self {
-        value.0 as f64 / Fixed::<P, S>::scale() as f64
+        decimal_to_f64(value.0, S as u32)
     }
 }
 
