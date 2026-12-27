@@ -1,19 +1,26 @@
 package org.dbsp.sqlCompiler.compiler.frontend.calciteCompiler.optimizer;
 
 import org.apache.calcite.DataContexts;
+import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexExecutorImpl;
 import org.apache.calcite.rex.RexFieldAccess;
+import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.fun.SqlLibraryOperators;
 import org.apache.calcite.sql.type.SqlTypeName;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
+
+import static java.util.Objects.requireNonNull;
 
 /** Extension of the Calcite executor which evaluates some expressions using the Feldera SQL semantics.
  * It evaluates an expression as Calcite does only if the Calcite and Feldera semantics coincide;
@@ -97,6 +104,42 @@ public class FelderaRexExecutor extends RexExecutorImpl {
         return castNotEvaluated(call);
     }
 
+    static boolean isDecimalDivision(RexCall call) {
+        return call.getKind() == SqlKind.DIVIDE && call.getType().getSqlTypeName() == SqlTypeName.DECIMAL;
+    }
+
+    /** Replaces the DECIMAL divisions in a constant expression with their values, computed like the
+     * Feldera runtime: the exact quotient, rounded toward zero.  Calcite computes only 16 digits.
+     * A division that fails at runtime does not change. */
+    class DecimalDivisionEvaluator extends RexShuttle {
+        final RexBuilder rexBuilder;
+
+        DecimalDivisionEvaluator(RexBuilder rexBuilder) {
+            this.rexBuilder = rexBuilder;
+        }
+
+        @Override
+        public RexNode visitCall(RexCall call) {
+            if (!isDecimalDivision(call))
+                return super.visitCall(call);
+            List<RexNode> operands = new ArrayList<>();
+            FelderaRexExecutor.this.reduce(this.rexBuilder, call.getOperands(), operands);
+            if (!(operands.get(0) instanceof RexLiteral left) || !(operands.get(1) instanceof RexLiteral right))
+                return call;
+            RelDataType type = call.getType();
+            if (left.isNull() || right.isNull())
+                return this.rexBuilder.makeNullLiteral(type);
+            BigDecimal divisor = requireNonNull(right.getValueAs(BigDecimal.class));
+            if (divisor.signum() == 0)
+                return call;
+            BigDecimal quotient = requireNonNull(left.getValueAs(BigDecimal.class))
+                    .divide(divisor, type.getScale(), RoundingMode.DOWN);
+            if (quotient.precision() > type.getPrecision())
+                return call;
+            return this.rexBuilder.makeLiteral(quotient, type, true);
+        }
+    }
+
     /** True if Calcite evaluates the expression and all its sub-expressions as Feldera does */
     static boolean evaluatedAsFeldera(RexNode expression) {
         if (notEvaluated(expression.getType().getSqlTypeName()))
@@ -105,7 +148,7 @@ public class FelderaRexExecutor extends RexExecutorImpl {
             // Reads a field of a ROW
             return false;
         if (expression instanceof RexCall call) {
-            if (callNotEvaluated(call))
+            if (callNotEvaluated(call) || isDecimalDivision(call))
                 return false;
             for (RexNode operand : call.getOperands())
                 if (!evaluatedAsFeldera(operand))
@@ -118,7 +161,9 @@ public class FelderaRexExecutor extends RexExecutorImpl {
     public void reduce(RexBuilder rexBuilder, List<RexNode> constExps, List<RexNode> reducedValues) {
         List<Boolean> evaluate = new ArrayList<>();
         List<RexNode> evaluated = new ArrayList<>();
-        for (RexNode expression : constExps) {
+        DecimalDivisionEvaluator divisions = new DecimalDivisionEvaluator(rexBuilder);
+        for (RexNode constant : constExps) {
+            RexNode expression = constant.accept(divisions);
             boolean e = evaluatedAsFeldera(expression);
             evaluate.add(e);
             if (e)
