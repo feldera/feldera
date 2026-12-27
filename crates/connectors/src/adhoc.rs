@@ -510,7 +510,7 @@ pub(crate) async fn stream_adhoc_result(
         AdHocResultFormat::Parquet => {
             let file_name = format!(
                 "results_{}.parquet",
-                chrono::Utc::now().format("%Y%m%d_%H%M%S")
+                jiff::Timestamp::now().strftime("%Y%m%d_%H%M%S")
             );
             Ok(HttpResponse::Ok()
                 .insert_header(header::ContentDisposition::attachment(file_name))

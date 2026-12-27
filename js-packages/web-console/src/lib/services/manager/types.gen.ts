@@ -2318,7 +2318,7 @@ export type DevTweaks = {
    * wall-clock cadence from there:
    * `NOW() = now_offset + (wall_clock - wall_clock_at_start)`.
    *
-   * Any RFC 3339 timestamp parseable by `chrono::DateTime<Utc>` is
+   * Any RFC 3339 timestamp is
    * accepted (years `0001` through `9999`), in the past or future
    * relative to wall clock.
    *

@@ -1,7 +1,7 @@
-use chrono::{DateTime, TimeZone};
 use feldera_adapterlib::metrics::ValueType;
 use feldera_storage::histogram::ExponentialHistogramSnapshot;
 use itertools::Itertools;
+use jiff::Timestamp;
 use std::{
     fmt::{Display, Write},
     sync::atomic::{
@@ -744,14 +744,11 @@ from_atomic!(AtomicI32);
 from_atomic!(AtomicI64);
 from_atomic!(AtomicIsize);
 
-/// Represents `DateTime` in metrics as the number of seconds since the Unix
+/// Represents an instant in metrics as the number of seconds since the Unix
 /// epoch.
-impl<Tz> Value for DateTime<Tz>
-where
-    Tz: TimeZone,
-{
+impl Value for Timestamp {
     fn as_f64(&self) -> f64 {
-        (self.timestamp_micros() as f64) / 1_000_000.0
+        (self.as_microsecond() as f64) / 1_000_000.0
     }
 }
 

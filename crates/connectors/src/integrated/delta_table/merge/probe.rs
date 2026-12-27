@@ -1199,10 +1199,12 @@ mod test {
                     .unwrap();
             // The log alone is too low, so the check below is not vacuous.
             let stats: serde_json::Value = serde_json::from_str(&file.stats().unwrap()).unwrap();
-            let logged =
-                chrono::DateTime::parse_from_rfc3339(stats["maxValues"]["ts"].as_str().unwrap())
-                    .unwrap()
-                    .timestamp_micros();
+            let logged = feldera_datetime::OffsetDateTime::parse_rfc3339(
+                stats["maxValues"]["ts"].as_str().unwrap(),
+            )
+            .unwrap()
+            .utc()
+            .epoch_micros();
             assert!(
                 logged < real,
                 "{}: logged {logged}, real {real}",
@@ -1914,12 +1916,10 @@ mod test {
                 Default::default()
             })
             .into();
-        let max_date = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)
+        let max_date = feldera_datetime::Date::new(9999, 12, 31)
             .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_micros();
+            .midnight()
+            .epoch_micros();
         let key: ArrayRef =
             Arc::new(TimestampMicrosecondArray::from(vec![max_date]).with_timezone("UTC"));
         let mut chunk = LookupChunk::new(usize::MAX);

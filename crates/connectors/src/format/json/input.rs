@@ -597,7 +597,6 @@ pub mod test {
     use crate::test::{engine_test, parser, relations, render, rows};
     use JsonLines::{Multiple, Single};
     use JsonUpdateFormat::{Debezium, InsertDelete, Raw};
-    use chrono::DateTime;
     #[cfg(test)]
     use feldera_adapterlib::format::Splitter;
     use feldera_adapterlib::{
@@ -605,6 +604,7 @@ pub mod test {
         format::{InputBuffer, ParseError, Parser},
         test::{ConnectorTestEngine, InputOptions, Updates},
     };
+    use feldera_datetime::DateTime;
     use feldera_types::{
         config::FormatConfig,
         format::json::{JsonFlavor, JsonLines, JsonParserConfig, JsonUpdateFormat},
@@ -1310,9 +1310,10 @@ pub mod test {
         metadata.insert(
             "kafka_timestamp",
             VariantValue::TimestampNtzMicros(
-                DateTime::from_timestamp_millis(1763626606441)
+                DateTime::from_epoch_millis(1763626606441)
                     .unwrap()
-                    .naive_utc(),
+                    .try_into()
+                    .unwrap(),
             ),
         );
         metadata.insert("kafka_partition", VariantValue::Int32(10));

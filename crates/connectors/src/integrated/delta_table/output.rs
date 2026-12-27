@@ -20,7 +20,6 @@ use arrow::datatypes::{
     DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     SchemaRef as ArrowSchemaRef,
 };
-use chrono::Utc;
 use delta_kernel::engine::arrow_conversion::TryFromArrow;
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::table_properties::DataSkippingNumIndexedCols;
@@ -30,6 +29,7 @@ use deltalake::kernel::{
 };
 use deltalake::logstore::ObjectStoreRef;
 use feldera_storage::tokio::TOKIO;
+use jiff::Timestamp;
 
 use super::bounded_upload::bound_uploads;
 use deltalake::datafile::{DeltaWriterProperties, WriterStatsConfig};
@@ -1038,7 +1038,7 @@ impl WriterTask {
                 .with_application_transaction(Transaction::new_with_last_update(
                     &self.app_id,
                     txn_version,
-                    Some(Utc::now().timestamp_millis()),
+                    Some(Timestamp::now().as_millisecond()),
                 )),
         )
         .with_actions(
@@ -2213,7 +2213,7 @@ impl DeltaTableWriter {
             return Ok(());
         }
 
-        let micros = Utc::now().timestamp_micros();
+        let micros = Timestamp::now().as_microsecond();
 
         let span = info_span!(
             "delta_output",
@@ -4445,10 +4445,9 @@ pub mod parallel {
     /// Returns row `i` of [`value_relation`], in the default JSON flavor: each column a value that
     /// `i` decides.
     fn make_record(i: usize) -> Value {
-        let date = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap()
-            + chrono::Days::new((i % 100_000) as u64);
+        let date = feldera_datetime::Date::from_epoch_days((i % 100_000) as i64).unwrap();
         let timestamp =
-            chrono::DateTime::from_timestamp_millis(1704070800000 + i as i64 * 1000).unwrap();
+            feldera_datetime::DateTime::from_epoch_millis(1704070800000 + i as i64 * 1000).unwrap();
         json!({
             "bigint": i as i64,
             "binary": [i as u8, (i >> 8) as u8],
@@ -4462,7 +4461,7 @@ pub mod parallel {
             "string": format!("record_{i}"),
             "unused": if i.is_multiple_of(3) { None } else { Some(format!("unused_{i}")) },
             "timestamp_ntz": timestamp.format("%F %T%.f").to_string(),
-            "timestamp_tz": timestamp.format("%F %T%.f%:z").to_string(),
+            "timestamp_tz": timestamp.format_utc("%F %T%.f%:z").to_string(),
             "tinyint": (i % 120) as i8,
             "string_array": [format!("arr_{i}")],
             "struct1": {"id": i, "b": i.is_multiple_of(2), "i": i, "s": format!("s_{i}")},
@@ -4488,9 +4487,9 @@ pub mod parallel {
         let batch = build_insert_batch(engine, &records);
         let mut endpoint = make_endpoint(threads, &table_uri, true);
 
-        let before = chrono::Utc::now().timestamp_micros();
+        let before = jiff::Timestamp::now().as_microsecond();
         encode_batch(&mut endpoint, &batch);
-        let after = chrono::Utc::now().timestamp_micros();
+        let after = jiff::Timestamp::now().as_microsecond();
 
         let output = read_output(&table_uri);
         assert_eq!(output.len(), 100);

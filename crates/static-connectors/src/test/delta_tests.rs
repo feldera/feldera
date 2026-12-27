@@ -39,7 +39,6 @@ fn delta_test_record(bigint: i64) -> DeltaTestStruct {
 /// and reads the batch back the way the input connector does.
 #[test]
 fn delta_output_typed_variant_serialization_test() {
-    use chrono::NaiveDate;
     use feldera_sqllib::{ByteArray, Date, SqlDecimal, SqlString, Timestamp};
     use feldera_types::transport::delta_table::DeltaVariantEncoding;
 
@@ -49,9 +48,7 @@ fn delta_output_typed_variant_serialization_test() {
     let variant = SqlVariant::from(std::sync::Arc::new(BTreeMap::from([
         (
             key("date"),
-            SqlVariant::from(Date::from_date(
-                NaiveDate::from_ymd_opt(2026, 9, 1).unwrap(),
-            )),
+            SqlVariant::from(Date::from_jiff(jiff::civil::date(2026, 9, 1))),
         ),
         (
             key("dec"),
@@ -265,12 +262,12 @@ fn delta_absent_column_is_read_by_position_as_null() {
 fn delta_string_column_is_read_as_timestamp() {
     use arrow::array::{ArrayRef, StringArray};
     use arrow::datatypes::DataType;
-    use chrono::DateTime;
+    use feldera_datetime::DateTime;
     use std::sync::Arc;
 
     let records: Vec<DeltaTestStruct> = (0..50).map(|i| delta_test_record(i * 2)).collect();
     let strings: ArrayRef = Arc::new(StringArray::from_iter_values(records.iter().map(|r| {
-        DateTime::from_timestamp_micros(r.timestamp_ntz.microseconds())
+        DateTime::from_epoch_micros(r.timestamp_ntz.microseconds())
             .unwrap()
             .format("%Y-%m-%dT%H:%M:%S%.fZ")
             .to_string()

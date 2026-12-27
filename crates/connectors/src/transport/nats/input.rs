@@ -46,7 +46,6 @@ use async_nats::{
     jetstream::{self, consumer as nats_consumer, stream::ConsumerCreateStrictErrorKind},
 };
 
-use chrono::Utc;
 use config_utils::{translate_connect_options, translate_consumer_options};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
@@ -61,6 +60,7 @@ use feldera_types::{
     transport::nats::{self as cfg, NatsInputConfig},
 };
 use futures::StreamExt;
+use jiff::Timestamp;
 use metrics::{NatsInputMetrics, RetryState};
 use retry::RetryPolicy;
 use serde::{Deserialize, Serialize};
@@ -833,7 +833,10 @@ impl NatsReader {
                         Ok(metadata) => metadata,
                         Err(error) => break Err(error.into()),
                     };
-                    let timestamp = batches.last().map(|(ts, _)| *ts).unwrap_or_else(Utc::now);
+                    let timestamp = batches
+                        .last()
+                        .map(|(ts, _)| *ts)
+                        .unwrap_or_else(Timestamp::now);
                     let hash = hasher.map(|h| h.finish()).unwrap_or(0);
                     let resume = Resume::Replay {
                         hash,
@@ -1510,7 +1513,7 @@ async fn spawn_nats_reader(
                                 // Store the checkpoint position (the next sequence).
                                 state.next_sequence.store(info.stream_sequence + 1, Ordering::Release);
                                 let data = &message.payload;
-                                state.queue.push_with_aux(parser.parse(data, None), Utc::now(), info.stream_sequence);
+                                state.queue.push_with_aux(parser.parse(data, None), Timestamp::now(), info.stream_sequence);
                             }
                         }
                     }

@@ -15,7 +15,7 @@ use crate::format::json::JsonFlavor;
 #[derive(Clone, Debug)]
 pub enum TimeFormat {
     // String formatted using the specified format string:
-    // See [`chrono` documentation](https://docs.rs/chrono/0.4.31/chrono/format/strftime/)
+    // See [`feldera_datetime::format`]
     // for supported time formatting syntax.
     String(&'static str),
     /// Time specified in microseconds from the start of the day.
@@ -40,7 +40,7 @@ impl Default for TimeFormat {
 #[derive(Clone, Debug)]
 pub enum DateFormat {
     // String formatted using the specified format:
-    // See [`chrono` documentation](https://docs.rs/chrono/0.4.31/chrono/format/strftime/)
+    // See [`feldera_datetime::format`]
     // for supported date formatting syntax.
     String(&'static str),
     /// Date specified as the number of days since UNIX epoch.
@@ -62,7 +62,7 @@ pub enum TimestampFormat {
     #[default]
     Default,
     /// String formatted using the specified format:
-    /// See [`chrono` documentation](https://docs.rs/chrono/0.4.31/chrono/format/strftime/)
+    /// See [`feldera_datetime::format`]
     /// for supported formatting syntax.
     String(&'static str),
     /// Time specified in milliseconds since UNIX epoch.
@@ -70,7 +70,7 @@ pub enum TimestampFormat {
     /// Time specified in microseconds since UNIX epoch.
     MicrosSinceEpoch,
     /// Parsing: accepts microseconds since UNIX epoch, or a string in the
-    /// specified `chrono` format. Encoding: outputs microseconds.
+    /// specified `strftime` format. Encoding: outputs microseconds.
     MicrosSinceEpochOrString(&'static str),
     /// Time specified in the RFC 3339 format.
     Rfc3339,

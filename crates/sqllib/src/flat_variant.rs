@@ -857,6 +857,7 @@ pub(crate) fn sort_map_entries(out: &[u8], entries: &mut Vec<(Range<usize>, Rang
 ///
 /// A nanosecond timestamp is the one lossy step: `TAG_TIMESTAMP` holds
 /// microseconds.
+#[expect(deprecated, reason = "parquet_variant has chrono types")]
 fn encode_parquet_variant(
     w: &mut Writer,
     v: parquet_variant::Variant<'_, '_>,
@@ -1049,6 +1050,7 @@ pub(crate) fn flat_variant_object_key(key: &[u8]) -> Result<Cow<'_, str>, String
 
 /// Map one encoded scalar onto the Parquet variant type that holds it; the
 /// tag-driven twin of `variant_binary::to_parquet_scalar`.
+#[expect(deprecated, reason = "parquet_variant has chrono types")]
 fn flat_scalar_to_parquet(bytes: &[u8]) -> Result<parquet_variant::Variant<'_, '_>, String> {
     use crate::variant_binary::{parquet_decimal, parquet_u64, unencodable_variant};
     use parquet_variant::Variant as PqVariant;

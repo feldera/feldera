@@ -19,8 +19,11 @@ readme = { workspace = true }
 arcstr = { workspace = true, features = ["serde"] }
 base58 = { workspace = true }
 base64 = { workspace = true }
+# Only for `chrono_compat`, the conversions for user-defined functions, and the types of
+# `parquet-variant`.
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
+feldera-datetime = { workspace = true }
+jiff = { workspace = true }
 dbsp = { workspace = true }
 feldera-types = { workspace = true }
 flate2 = { workspace = true }

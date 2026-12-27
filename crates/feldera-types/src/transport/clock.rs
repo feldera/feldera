@@ -2,7 +2,7 @@ use std::cmp::max;
 use std::fmt::{self, Display, Formatter};
 use std::str::FromStr;
 
-use chrono::FixedOffset;
+use feldera_datetime::Offset;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use utoipa::ToSchema;
 
@@ -21,15 +21,15 @@ duration_setting!(
 ///
 /// Parsed from an ISO-8601 UTC offset string such as `"+05:30"` or
 /// `"-08:00"` and serialized back to the same form.  Wraps
-/// [`chrono::FixedOffset`], which accepts offsets strictly between -24 and
+/// [`Offset`], which accepts offsets strictly between -24 and
 /// +24 hours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ClockTimezoneOffset(FixedOffset);
+pub struct ClockTimezoneOffset(Offset);
 
 impl ClockTimezoneOffset {
     /// The offset in milliseconds east of UTC.
     pub fn offset_ms(&self) -> i64 {
-        i64::from(self.0.local_minus_utc()) * 1_000
+        i64::from(self.0.seconds()) * 1_000
     }
 }
 
@@ -37,7 +37,7 @@ impl FromStr for ClockTimezoneOffset {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        FixedOffset::from_str(s).map(Self).map_err(|e| {
+        Offset::from_str(s).map(Self).map_err(|e| {
             format!(
                 "invalid timezone offset {s:?} (expected a UTC offset such as \"+05:30\" or \"-08:00\"): {e}"
             )
@@ -263,7 +263,7 @@ mod test {
 
     #[test]
     fn timezone_offset_rejects_invalid_input() {
-        // Missing sign, garbage, out of chrono's (-24h, +24h) range, and
+        // Missing sign, garbage, outside (-24h, +24h), and
         // non-string JSON must all fail deserialization.
         for input in [
             serde_json::json!("05:30"),

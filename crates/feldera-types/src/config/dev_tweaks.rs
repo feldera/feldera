@@ -1,7 +1,7 @@
 use crate::size::{ConfigSize, LegacySizeUnit};
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use feldera_datetime::DateTime;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -369,7 +369,7 @@ pub struct DevTweaks {
     /// wall-clock cadence from there:
     /// `NOW() = now_offset + (wall_clock - wall_clock_at_start)`.
     ///
-    /// Any RFC 3339 timestamp parseable by `chrono::DateTime<Utc>` is
+    /// Any RFC 3339 timestamp is
     /// accepted (years `0001` through `9999`), in the past or future
     /// relative to wall clock.
     ///
@@ -385,7 +385,8 @@ pub struct DevTweaks {
     /// | offset    | no offset | jumps to wall clock (explicit opt-out of the anchor) |
     /// | no offset | offset    | wall-clock pace from the last journaled value; the new offset value is ignored |
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub now_offset: Option<DateTime<Utc>>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub now_offset: Option<DateTime>,
 
     /// Drive `NOW()` from an external HTTP endpoint instead of wall clock.
     ///
@@ -601,7 +602,7 @@ impl DevTweaks {
     /// Configured `now_offset` as milliseconds since the Unix epoch,
     /// or `None` if no override is set.
     pub fn now_offset_ms(&self) -> Option<i64> {
-        self.now_offset.map(|target| target.timestamp_millis())
+        self.now_offset.map(|target| target.epoch_millis())
     }
 
     pub fn now_http_driven(&self) -> bool {

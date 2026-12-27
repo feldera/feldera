@@ -95,9 +95,6 @@ pub enum BidTimeType {
     Other,
 }
 
-// This is used because we can't currently use chrono.Utc, which would simply
-// be Utc.timestamp_millis(b.date_time as i64).hour(), as it's waiting on a
-// release to fix a security issue.
 fn hour_for_millis(millis: u64) -> usize {
     let millis_for_day = millis % (24 * 60 * 60 * 1000);
     (millis_for_day / (60 * 60 * 1000)) as usize

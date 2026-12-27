@@ -8,7 +8,6 @@ use crate::{
     ControllerError, Encoder, OutputConsumer, OutputEndpoint, OutputEndpointCallbacks, RecordFormat,
 };
 use anyhow::{Result as AnyResult, anyhow};
-use chrono::Utc;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::transport::OutputBatchType;
 use feldera_iceberg::{
@@ -20,6 +19,7 @@ use feldera_types::error::debug_detail;
 use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::transport::iceberg::IcebergWriterConfig;
+use jiff::Timestamp;
 use std::cmp::min;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -575,7 +575,7 @@ impl Encoder for IcebergOutputEndpoint {
             endpoint = &*inner.endpoint_name,
             table = &*inner.config.table_name,
         );
-        let micros = Utc::now().timestamp_micros();
+        let micros = Timestamp::now().as_microsecond();
         let mut tasks = RangeTasks::new();
         // Panic safety: block_on() panics if called from a tokio async context.
         // encode() is called from the dedicated output thread (output_thread_func).

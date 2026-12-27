@@ -44,7 +44,6 @@ use anyhow::Error as AnyError;
 use anyhow::anyhow;
 use atomic::Atomic;
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use chrono::{DateTime, Utc};
 use cpu_time::ProcessTime;
 use crossbeam::sync::Unparker;
 use feldera_adapterlib::{
@@ -76,6 +75,7 @@ use feldera_types::{
     time_series::SampleStatistics,
     transaction::{CommitProgressSummary, ConcurrentBootstrapPhase},
 };
+use jiff::Timestamp;
 use parking_lot::{RwLock, RwLockReadGuard};
 use serde::{Deserialize, Serialize};
 use size_of::HumanBytes;
@@ -227,7 +227,7 @@ pub struct GlobalControllerMetrics {
     pub concurrent_bootstrap_progress: Mutex<Option<CommitProgressSummary>>,
 
     /// Time at which the pipeline process started, in seconds since the epoch.
-    pub start_time: DateTime<Utc>,
+    pub start_time: Timestamp,
 
     /// Uniquely identifies the pipeline process that started at `start_time`.
     ///
@@ -240,7 +240,7 @@ pub struct GlobalControllerMetrics {
     ///
     /// If this pipeline process was not started from a checkpoint, this is the
     /// same as `start_time`; otherwise, it is earlier.
-    pub initial_start_time: DateTime<Utc>,
+    pub initial_start_time: Timestamp,
 
     /// Current storage usage in bytes.
     pub storage_bytes: AtomicU64,
@@ -358,10 +358,10 @@ pub struct GlobalControllerMetrics {
 impl GlobalControllerMetrics {
     fn new(
         processed_records: u64,
-        initial_start_time: Option<DateTime<Utc>>,
+        initial_start_time: Option<Timestamp>,
         incarnation_uuid: Uuid,
     ) -> Self {
-        let start_time = Utc::now();
+        let start_time = Timestamp::now();
         let initial_start_time = initial_start_time.unwrap_or(start_time);
         Self {
             state: Atomic::new(PipelineState::Paused),
@@ -709,7 +709,7 @@ impl ControllerStatus {
     pub fn new(
         pipeline_config: PipelineConfig,
         processed_records: u64,
-        initial_start_time: Option<DateTime<Utc>>,
+        initial_start_time: Option<Timestamp>,
         incarnation_uuid: Uuid,
     ) -> Self {
         let (time_series_notifier, _) = broadcast::channel(1024); // Buffer for up to 1024 time series updates
@@ -1168,7 +1168,7 @@ impl ControllerStatus {
 
     pub fn processed_data(&self, amt: BufferSize) -> u64 {
         let new_processed_records = self.global_metrics.processed_data(amt);
-        let ts = Utc::now();
+        let ts = Timestamp::now();
         self.inputs.read().values().for_each(|input| {
             input.watermarks.update_processed(new_processed_records, ts);
         });
@@ -1457,7 +1457,7 @@ impl ControllerStatus {
 
     /// Notify all watermark trackers about a new value for `total_completed_records`.
     pub fn watermarks_update_completed(&self, total_completed_records: u64) {
-        let ts = Utc::now();
+        let ts = Timestamp::now();
         self.inputs.read().values().for_each(|input| {
             input
                 .watermarks
@@ -1941,8 +1941,8 @@ impl ControllerStatus {
             storage_mb_secs: self.global_metrics.storage_mb_secs.load(Ordering::Relaxed),
             disk_total_bytes: ctx.disk_usage.map(|usage| usage.total_bytes),
             disk_available_bytes: ctx.disk_usage.map(|usage| usage.available_bytes),
-            uptime_msecs: (Utc::now() - self.global_metrics.start_time)
-                .num_milliseconds()
+            uptime_msecs: (Timestamp::now() - self.global_metrics.start_time)
+                .as_millis()
                 .try_into()
                 .unwrap_or(0),
             rss_bytes: process_rss_bytes().unwrap_or_else(|| {
@@ -2479,7 +2479,7 @@ impl WatermarkTracker {
 
     /// Called when `total_processed_records` changes. Updates processed_at timestamps and
     /// `circuit_input_watermark`.
-    fn update_processed(&self, processed_records: u64, ts: DateTime<Utc>) {
+    fn update_processed(&self, processed_records: u64, ts: Timestamp) {
         self.0
             .lock()
             .unwrap()
@@ -2491,7 +2491,7 @@ impl WatermarkTracker {
     fn update_completed(
         &self,
         completed_records: u64,
-        ts: DateTime<Utc>,
+        ts: Timestamp,
         metrics: &InputEndpointMetrics,
     ) {
         self.0
@@ -2589,7 +2589,7 @@ impl WatermarkTrackerInner {
         }
     }
 
-    fn update_processed(&mut self, processed_records: u64, ts: DateTime<Utc>) {
+    fn update_processed(&mut self, processed_records: u64, ts: Timestamp) {
         self.total_processed_records = processed_records;
 
         mark_processed(&mut self.watermark_list, processed_records, ts);
@@ -2610,7 +2610,7 @@ impl WatermarkTrackerInner {
     fn update_completed(
         &mut self,
         completed_records: u64,
-        ts: DateTime<Utc>,
+        ts: Timestamp,
         metrics: &InputEndpointMetrics,
     ) {
         // Callers race, so this can arrive out of order. Work from the furthest count reached, so
@@ -2627,15 +2627,13 @@ impl WatermarkTrackerInner {
 
                 if let Ok(mut histogram) = metrics.processing_latency_micros_histogram.lock() {
                     histogram.record(
-                        processed_at.timestamp_micros()
-                            - entry.watermark.timestamp.timestamp_micros(),
+                        processed_at.as_microsecond() - entry.watermark.timestamp.as_microsecond(),
                     )
                 };
 
                 if let Ok(mut histogram) = metrics.completion_latency_micros_histogram.lock() {
-                    histogram.record(
-                        ts.timestamp_micros() - entry.watermark.timestamp.timestamp_micros(),
-                    )
+                    histogram
+                        .record(ts.as_microsecond() - entry.watermark.timestamp.as_microsecond())
                 };
             } else {
                 break;
@@ -2650,15 +2648,13 @@ impl WatermarkTrackerInner {
 
                 if let Ok(mut histogram) = metrics.processing_latency_micros_histogram.lock() {
                     histogram.record(
-                        processed_at.timestamp_micros()
-                            - entry.watermark.timestamp.timestamp_micros(),
+                        processed_at.as_microsecond() - entry.watermark.timestamp.as_microsecond(),
                     )
                 };
 
                 if let Ok(mut histogram) = metrics.completion_latency_micros_histogram.lock() {
-                    histogram.record(
-                        ts.timestamp_micros() - entry.watermark.timestamp.timestamp_micros(),
-                    )
+                    histogram
+                        .record(ts.as_microsecond() - entry.watermark.timestamp.as_microsecond())
                 };
 
                 if let Some(metadata) = entry.watermark.metadata {
@@ -2680,7 +2676,7 @@ impl WatermarkTrackerInner {
 struct WatermarkListEntry {
     watermark: Watermark,
     global_offset: u64,
-    processed_at: Option<DateTime<Utc>>,
+    processed_at: Option<Timestamp>,
 }
 
 /// Sets `processed_at` to `ts` in the entries of `list` that `processed_records` covers and that
@@ -2698,7 +2694,7 @@ struct WatermarkListEntry {
 fn mark_processed(
     list: &mut VecDeque<WatermarkListEntry>,
     processed_records: u64,
-    ts: DateTime<Utc>,
+    ts: Timestamp,
 ) -> Option<&WatermarkListEntry> {
     // The processed entries come first, because entries are marked in the order they were added.
     let first_unprocessed = list.partition_point(|entry| entry.processed_at.is_some());
@@ -3541,7 +3537,7 @@ impl ConnectorErrorList {
         let tag = tag.map(str::to_owned);
         let entry = self.errors.entry(tag.clone()).or_default();
         entry.push_back(ConnectorError {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             tag,
             index,
             message,
@@ -4005,10 +4001,10 @@ mod test {
     };
     use crate::format::BufferSize;
     use anyhow::anyhow;
-    use chrono::{DateTime, Utc};
     use crossbeam::sync::Parker;
     use feldera_types::config::InputEndpointConfig;
     use feldera_types::config::PipelineConfig;
+    use jiff::Timestamp;
     use serde_json::json;
     use std::sync::{Arc, atomic::Ordering};
     use uuid::Uuid;
@@ -4427,7 +4423,7 @@ mod test {
         // Watermark `i` covers the input up to record `i`.
         let newest = MAX_TRACKED_WATERMARKS as u64 + 5;
         for i in 1..=newest {
-            tracker.append(vec![Watermark::new(Utc::now(), Some(json!(i)))], i);
+            tracker.append(vec![Watermark::new(Timestamp::now(), Some(json!(i)))], i);
         }
         assert_eq!(
             tracker.0.lock().unwrap().watermark_with_metadata_list.len(),
@@ -4435,7 +4431,7 @@ mod test {
         );
 
         let complete = |records| {
-            tracker.update_completed(records, Utc::now(), &metrics);
+            tracker.update_completed(records, Timestamp::now(), &metrics);
             tracker
                 .completed_watermark()
                 .map(|watermark| watermark.metadata)
@@ -4452,7 +4448,7 @@ mod test {
     fn circuit_input_frontier_moves_in_a_transaction() {
         let tracker = WatermarkTracker::new();
         let metrics = InputEndpointMetrics::default();
-        let time = |secs| DateTime::from_timestamp(secs, 0).unwrap();
+        let time = |secs| jiff::Timestamp::from_second(secs).unwrap();
         let circuit_input = || {
             tracker
                 .circuit_input_watermark()
@@ -4666,7 +4662,7 @@ mod test {
 
         let restored = ConnectorErrorList::from_api_type(
             vec![ConnectorError {
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 index: 1,
                 tag: None,
                 message: "connect to stats-restore-secret-value refused".to_string(),
@@ -5144,7 +5140,7 @@ mod test {
     fn from_api_type_bounds_restored_messages() {
         let restored = ConnectorErrorList::from_api_type(
             vec![ConnectorError {
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 index: 1,
                 tag: Some("pg_exec".to_string()),
                 message: oversized_error(),

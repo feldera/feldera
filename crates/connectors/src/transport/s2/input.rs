@@ -5,7 +5,6 @@ use crate::{
 };
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow};
 use async_trait::async_trait;
-use chrono::Utc;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
 use feldera_adapterlib::transport::{InputCommandReceiver, Resume, Watermark};
@@ -17,6 +16,7 @@ use feldera_types::{
     transport::s2::{S2InputConfig, S2StartFrom},
 };
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
 use s2_sdk::{
     S2, S2Stream,
     types::{
@@ -764,7 +764,10 @@ fn flush_queue(shared: &LiveReaderShared, consumer: &dyn InputConsumer) -> Resul
         seq_num_range: seq_range,
         position_resolved: shared.position_resolved.load(Ordering::Acquire),
     })?;
-    let timestamp = batches.last().map(|(ts, _)| *ts).unwrap_or_else(Utc::now);
+    let timestamp = batches
+        .last()
+        .map(|(ts, _)| *ts)
+        .unwrap_or_else(Timestamp::now);
     let hash = hasher.map(|h| h.finish()).unwrap_or(0);
     let resume = Resume::Replay {
         hash,
@@ -922,9 +925,11 @@ fn process_live_batch(
         }
         expected_seq = record.seq_num + 1;
         ingest.next_seq = expected_seq;
-        ingest
-            .queue
-            .push_with_aux(parser.parse(&record.body, None), Utc::now(), record.seq_num);
+        ingest.queue.push_with_aux(
+            parser.parse(&record.body, None),
+            Timestamp::now(),
+            record.seq_num,
+        );
     }
 
     if let Some(tail) = &batch.tail {

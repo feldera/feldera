@@ -5,7 +5,6 @@ use super::{
 use crate::format::StreamSplitter;
 use crate::{InputBuffer, Parser};
 use anyhow::{Error as AnyError, Result as AnyResult, bail};
-use chrono::Utc;
 use crossbeam::sync::{Parker, Unparker};
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::format::BufferSize;
@@ -15,6 +14,7 @@ use feldera_types::program_schema::Relation;
 use feldera_types::secret_redaction::SecretRedactor;
 use feldera_types::size::ConfigSize;
 use feldera_types::transport::file::{FileInputConfig, FileOutputConfig};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::hash::Hasher;
@@ -232,7 +232,7 @@ impl FileInputReader {
                         if staged_buffers.is_empty() {
                             staged_buffers.push_back((
                                 parser.stage(std::mem::take(&mut staged_inputs)),
-                                timestamp.unwrap_or_else(Utc::now),
+                                timestamp.unwrap_or_else(Timestamp::now),
                                 std::mem::take(&mut staged_amt),
                                 staged_hasher.as_ref().map(|h| h.finish()),
                                 staged_range.take().unwrap_or({
@@ -331,7 +331,7 @@ impl FileInputReader {
                 if let Some(buffer) = buffer {
                     // Set the timestamp we start getting new data to be staged as ingestion timestamp.
                     if timestamp.is_none() {
-                        timestamp = Some(Utc::now());
+                        timestamp = Some(Timestamp::now());
                     }
 
                     let end = splitter.position();
@@ -350,7 +350,7 @@ impl FileInputReader {
                     if staged_amt.records >= consumer.max_batch_size() {
                         staged_buffers.push_back((
                             parser.stage(std::mem::take(&mut staged_inputs)),
-                            timestamp.unwrap_or_else(Utc::now),
+                            timestamp.unwrap_or_else(Timestamp::now),
                             std::mem::take(&mut staged_amt),
                             staged_hasher.as_ref().map(|h| h.finish()),
                             staged_range.take().unwrap(),

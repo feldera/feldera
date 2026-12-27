@@ -1997,7 +1997,7 @@ mod test {
     };
     use actix_web_httpauth::middleware::HttpAuthentication;
     use base64::Engine;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, encode};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2121,8 +2121,8 @@ mod test {
         OidcClaim {
             aud: None,
             client_id: Some("some-client".to_owned()),
-            exp: Utc::now().timestamp() + 1000,
-            iat: Utc::now().timestamp() + 1000,
+            exp: Timestamp::now().as_second() + 1000,
+            iat: Timestamp::now().as_second() + 1000,
             iss: "some-iss".to_owned(),
             sub: "some-sub".to_owned(),
             jti: Some("some-jti".to_owned()),
@@ -2752,7 +2752,10 @@ mod test {
     #[tokio::test]
     async fn login_validation_requires_audience_and_enforces_nbf() {
         for audience in [None, Some("some-client")] {
-            for nbf in [None, Some(serde_json::json!(Utc::now().timestamp() + 3600))] {
+            for nbf in [
+                None,
+                Some(serde_json::json!(Timestamp::now().as_second() + 3600)),
+            ] {
                 let mut claim = default_claim();
                 claim.aud = audience.map(|aud| serde_json::json!(aud));
                 if let Some(nbf) = &nbf {
@@ -2793,7 +2796,7 @@ mod test {
     #[tokio::test]
     async fn expired_token() {
         let mut claim = default_claim();
-        claim.exp = Utc::now().timestamp() - 10000;
+        claim.exp = Timestamp::now().as_second() - 10000;
         let validation = validation("some-client", "some-iss");
         let (token, decoding_key) = setup(claim).await;
         let req = test::TestRequest::get()
@@ -2997,7 +3000,7 @@ mod test {
             let header = res.headers().get("www-authenticate").cloned().unwrap();
             (header, test::read_body(res).await)
         };
-        let valid = Utc::now().timestamp() + 1000;
+        let valid = Timestamp::now().as_second() + 1000;
 
         let cases = [
             (

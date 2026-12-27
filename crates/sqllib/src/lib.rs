@@ -17,6 +17,7 @@ pub use boolean::*;
 #[doc(hidden)]
 pub mod casts;
 pub use casts::*;
+mod chrono_compat;
 #[doc(hidden)]
 pub mod decimal;
 pub use decimal::*;

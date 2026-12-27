@@ -73,7 +73,9 @@ fn main() {
 //! ```
 
 use anyhow::Result;
-use chrono::{NaiveDate, NaiveDateTime};
+use jiff::Timestamp;
+use jiff::civil::{Date, DateTime};
+use jiff::tz::Offset;
 use clap::Parser;
 use crossbeam::channel::bounded;
 use csv::Reader as CsvReader;
@@ -167,7 +169,8 @@ struct Demographics {
     long: F64,
     city_pop: u32,
     job: u32,
-    dob: NaiveDate,
+    #[serde(deserialize_with = "date_from_str")]
+    dob: Date,
 }
 
 #[derive(
@@ -188,8 +191,8 @@ struct Demographics {
 #[archive_attr(derive(Ord, Eq, PartialEq, PartialOrd))]
 #[archive(compare(PartialEq, PartialOrd))]
 struct Transaction {
-    #[serde(deserialize_with = "naive_date_time_from_str")]
-    trans_date_trans_time: NaiveDateTime,
+    #[serde(deserialize_with = "utc_date_time_from_str")]
+    trans_date_trans_time: Timestamp,
     cc_num: F64,
     merchant: u32,
     category: u32,
@@ -201,15 +204,16 @@ struct Transaction {
     is_fraud: u32,
 }
 
-fn naive_date_time_from_str<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<NaiveDateTime, D::Error> {
+fn date_from_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
     let s: String = serde::Deserialize::deserialize(d)?;
+    s.parse().map_err(D::Error::custom)
+}
 
-    match NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S") {
-        Ok(o) => Ok(o),
-        Err(err) => Err(D::Error::custom(err)),
-    }
+fn utc_date_time_from_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Timestamp, D::Error> {
+    let s: String = serde::Deserialize::deserialize(d)?;
+    DateTime::strptime("%Y-%m-%d %H:%M:%S", &s)
+        .and_then(|date_time| Offset::UTC.to_timestamp(date_time))
+        .map_err(D::Error::custom)
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -257,7 +261,7 @@ impl FraudBenchmark {
             let (transactions, htransactions) = circuit.add_input_zset::<Transaction>();
 
             let amounts = transactions.map_index(|t| {
-                let timestamp = t.trans_date_trans_time.and_utc().timestamp();
+                let timestamp = t.trans_date_trans_time.as_second();
                 (timestamp, Tup2(t.cc_num, t.amt))
             });
 
@@ -266,7 +270,7 @@ impl FraudBenchmark {
 
             let enriched_transactions: Stream<_, EnrichedTransactions> = transactions_by_ccnum
                 .join_index(&demographics_by_ccnum, |cc_num, tran, dem| {
-                    let timestamp = tran.trans_date_trans_time.and_utc().timestamp();
+                    let timestamp = tran.trans_date_trans_time.as_second();
                     Some((Tup2(*cc_num, timestamp), Tup2(tran.clone(), dem.clone())))
                 });
 

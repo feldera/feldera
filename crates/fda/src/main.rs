@@ -1,6 +1,5 @@
 //! A CLI App for the Feldera REST API.
 
-use chrono::Utc;
 use clap::{CommandFactory, Parser, ValueEnum};
 use clap_complete::CompleteEnv;
 use feldera_rest_api::types::*;
@@ -12,6 +11,7 @@ use feldera_types::error::ErrorResponse;
 use feldera_types::size::ConfigSize;
 use feldera_types::transport::clock::ClockAdvanceRequest;
 use futures_util::StreamExt;
+use jiff::Timestamp;
 use json_to_table::json_to_table;
 use log::{debug, error, info, trace, warn};
 use progenitor_client::ClientInfo;
@@ -47,7 +47,7 @@ pub(crate) const UPGRADE_NOTICE: &str = "Try upgrading to the latest CLI version
 use crate::adhoc::handle_adhoc_query;
 use crate::cli::*;
 use crate::shell::shell;
-use crate::util::{is_sensitive_header, parse_header, terminal_safe};
+use crate::util::{is_sensitive_header, parse_header, terminal_safe, time_with_age, utc_text};
 
 /// Creates a unique filename by appending a number to the base name if it already exists.
 fn unique_file(base: &str, extension: &str) -> Result<(PathBuf, File), std::io::Error> {
@@ -3068,11 +3068,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                         for event in response.iter() {
                             rows.push([
                                 event.event_id.to_string(),
-                                format!(
-                                    "{} ({:.0}s ago)",
-                                    event.recorded_at,
-                                    (Utc::now() - event.recorded_at).as_seconds_f64()
-                                ),
+                                time_with_age(event.recorded_at, Timestamp::now()),
                                 event.deployment_resources_status.to_string(),
                                 event
                                     .deployment_resources_status_details
@@ -3128,11 +3124,7 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                         for event in response.iter() {
                             rows.push([
                                 event.event_id.to_string(),
-                                format!(
-                                    "{} ({:.0}s ago)",
-                                    event.recorded_at,
-                                    (Utc::now() - event.recorded_at).as_seconds_f64()
-                                ),
+                                time_with_age(event.recorded_at, Timestamp::now()),
                                 event.deployment_resources_status.to_string(),
                                 event.deployment_resources_desired_status.to_string(),
                                 event
@@ -3187,21 +3179,18 @@ async fn pipeline(format: OutputFormat, action: PipelineAction, client: Client) 
                 .unwrap();
             match format {
                 OutputFormat::Text => {
-                    let mut rows = vec![];
-                    rows.push(["Field".to_string(), "Value".to_string()]);
-                    rows.push(["event_id".to_string(), response.event_id.to_string()]);
-                    rows.push([
-                        "recorded_at".to_string(),
-                        format!(
-                            "{} ({:.0}s ago)",
-                            response.recorded_at,
-                            (Utc::now() - response.recorded_at).as_seconds_f64()
-                        ),
-                    ]);
-                    rows.push([
-                        "deployment_resources_status".to_string(),
-                        response.deployment_resources_status.to_string(),
-                    ]);
+                    let mut rows = vec![
+                        ["Field".to_string(), "Value".to_string()],
+                        ["event_id".to_string(), response.event_id.to_string()],
+                        [
+                            "recorded_at".to_string(),
+                            time_with_age(response.recorded_at, Timestamp::now()),
+                        ],
+                        [
+                            "deployment_resources_status".to_string(),
+                            response.deployment_resources_status.to_string(),
+                        ],
+                    ];
                     if selector == PipelineMonitorEventFieldSelector::All {
                         rows.push([
                             "deployment_resources_status_details".to_string(),
@@ -3784,14 +3773,14 @@ async fn program(format: OutputFormat, action: ProgramAction, client: Client) {
                         "{:#?} (version {}, last updated {})",
                         response.program_status,
                         response.program_version.0,
-                        response.program_status_since
+                        utc_text(response.program_status_since)
                     );
                     if let Some(staged) = &response.staged_program {
                         println!(
                             "Staged: {:#?} (version {}, last updated {})",
                             staged.program_status,
                             staged.program_version.0,
-                            staged.program_status_since
+                            utc_text(staged.program_status_since)
                         );
                     }
                 }
@@ -3933,11 +3922,7 @@ async fn cluster(format: OutputFormat, action: ClusterAction, client: Client) {
                     for event in response.iter() {
                         rows.push([
                             event.id.to_string(),
-                            format!(
-                                "{} ({:.0}s ago)",
-                                event.recorded_at,
-                                (Utc::now() - event.recorded_at).as_seconds_f64()
-                            ),
+                            time_with_age(event.recorded_at, Timestamp::now()),
                             event.all_healthy.to_string(),
                             event.api_status.to_string(),
                             event.compiler_status.to_string(),
@@ -3982,11 +3967,7 @@ async fn cluster(format: OutputFormat, action: ClusterAction, client: Client) {
                     rows.push(["id".to_string(), response.id.to_string()]);
                     rows.push([
                         "recorded_at".to_string(),
-                        format!(
-                            "{} ({:.0}s ago)",
-                            response.recorded_at,
-                            (Utc::now() - response.recorded_at).as_seconds_f64()
-                        ),
+                        time_with_age(response.recorded_at, Timestamp::now()),
                     ]);
                     if let Some(stale) = response.stale {
                         rows.push(["stale".to_string(), stale.to_string()]);
@@ -4053,7 +4034,7 @@ async fn cluster(format: OutputFormat, action: ClusterAction, client: Client) {
             };
             match format {
                 OutputFormat::Text => {
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     if health.stale {
                         // The runner is a separate process only in the enterprise edition,
                         // hence the conditional phrasing rather than an edition lookup.
@@ -4081,16 +4062,8 @@ async fn cluster(format: OutputFormat, action: ClusterAction, client: Client) {
                         rows.push([
                             service.to_string(),
                             status.healthy.to_string(),
-                            format!(
-                                "{} ({:.0}s ago)",
-                                status.unchanged_since,
-                                (now - status.unchanged_since).as_seconds_f64()
-                            ),
-                            format!(
-                                "{} ({:.0}s ago)",
-                                status.checked_at,
-                                (now - status.checked_at).as_seconds_f64()
-                            ),
+                            time_with_age(status.unchanged_since, now),
+                            time_with_age(status.checked_at, now),
                             status.message.clone(),
                         ]);
                     }

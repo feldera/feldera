@@ -19,7 +19,7 @@
 //! [docs]: https://debezium.io/documentation/reference/stable/connectors/postgresql.html#postgresql-temporal-types
 
 use apache_avro::{BigDecimal, types::Value};
-use chrono::{DateTime, Timelike, Utc};
+use feldera_datetime::OffsetDateTime;
 use num_bigint::BigInt;
 
 /// Number of microseconds in a full day, used to normalize `ZonedTime`.
@@ -212,9 +212,9 @@ fn millis_to_micros(millis: i64) -> Result<i64, String> {
 
 /// Parse an ISO-8601 `ZonedTimestamp` string into microseconds since the epoch.
 fn parse_zoned_timestamp_micros(s: &str) -> Result<i64, String> {
-    let dt = DateTime::parse_from_rfc3339(s.trim())
+    let dt = OffsetDateTime::parse_rfc3339(s.trim())
         .map_err(|e| format!("invalid Debezium ZonedTimestamp '{s}': {e}"))?;
-    Ok(dt.timestamp_micros())
+    Ok(dt.utc().epoch_micros())
 }
 
 /// Parse an ISO-8601 `ZonedTime` string (e.g. `10:15:30+01:00`) into
@@ -226,11 +226,10 @@ fn parse_zoned_time_micros(s: &str) -> Result<i64, String> {
     let s = s.trim();
     // Reuse the RFC3339 parser by pinning the time to an arbitrary date. The
     // date is discarded after normalizing to UTC; only the time of day matters.
-    let dt = DateTime::parse_from_rfc3339(&format!("1970-01-01T{s}"))
+    let dt = OffsetDateTime::parse_rfc3339(&format!("1970-01-01T{s}"))
         .map_err(|e| format!("invalid Debezium ZonedTime '{s}': {e}"))?;
-    let time = dt.with_timezone(&Utc).time();
-    let micros =
-        time.num_seconds_from_midnight() as i64 * 1_000_000 + time.nanosecond() as i64 / 1_000;
+    let time = dt.utc().time();
+    let micros = i64::from(time.second_of_day()) * 1_000_000 + i64::from(time.nanosecond() / 1_000);
     Ok(micros.rem_euclid(MICROS_PER_DAY))
 }
 
@@ -318,9 +317,10 @@ mod test {
             ))
             .unwrap();
         // Equivalent UTC instant: 2011-12-03T09:15:30.030431Z.
-        let expected = DateTime::parse_from_rfc3339("2011-12-03T09:15:30.030431Z")
+        let expected = OffsetDateTime::parse_rfc3339("2011-12-03T09:15:30.030431Z")
             .unwrap()
-            .timestamp_micros();
+            .utc()
+            .epoch_micros();
         assert_eq!(micros, expected);
     }
 

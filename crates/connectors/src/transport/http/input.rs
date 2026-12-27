@@ -10,7 +10,6 @@ use actix_web::error::PayloadError;
 use actix_web::web::{Bytes, Payload};
 use anyhow::{Error as AnyError, Result as AnyResult, anyhow};
 use atomic::Atomic;
-use chrono::{DateTime, Utc};
 use circular_queue::CircularQueue;
 use feldera_adapterlib::diagnostic::ConnectorDiagnostic;
 use feldera_adapterlib::errors::controller::QuotesData;
@@ -25,6 +24,7 @@ use feldera_types::transport::http::{
     HTTP_INPUT_MAX_PAUSED_WAIT, HTTP_INPUT_MAX_REFUSAL_DRAIN, HttpInputConfig,
 };
 use futures_util::{Stream, StreamExt};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 use std::{
@@ -310,7 +310,7 @@ impl HttpInputEndpoint {
         chunk: &[u8],
         connector_metadata: Option<&RequestMetadata>,
         errors: &mut CircularQueue<ParseError>,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
     ) -> usize {
         let mut guard = self.inner.details.lock().unwrap();
         let details = guard.as_mut().unwrap();
@@ -411,7 +411,7 @@ impl HttpInputEndpoint {
         let mut pushed = false;
         let mut paused_tail_bytes = limits.tail_bytes;
         let mut eoi = false;
-        let mut timestamp = Utc::now();
+        let mut timestamp = Timestamp::now();
         let mut num_bytes = 0;
         let mut errors = CircularQueue::with_capacity(MAX_REPORTED_PARSE_ERRORS);
         let mut num_errors = 0;
@@ -468,7 +468,7 @@ impl HttpInputEndpoint {
 
             // Use the time when we started reading the next chunk of the payload as the
             // ingestion timestamp.
-            timestamp = Utc::now();
+            timestamp = Timestamp::now();
 
             // Check pipeline status at least every second.
             match timeout(Duration::from_millis(1_000), payload.next()).await {

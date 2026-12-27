@@ -3,7 +3,7 @@
 
 use crate::config::ResourceConfig;
 use crate::size::ConfigSize;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -91,7 +91,9 @@ pub struct Transition {
     /// `lastTransitionTime`, or `deletionTimestamp` for `Terminating`). If only `reason` changes,
     /// for example from `ContainerCreating` to `CrashLoopBackOff`, the time stays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_transition_time: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_transition_time: Option<Timestamp>,
 }
 
 impl Transition {
@@ -114,7 +116,7 @@ impl Transition {
         self
     }
 
-    pub fn with_last_transition_time(mut self, since: Option<DateTime<Utc>>) -> Self {
+    pub fn with_last_transition_time(mut self, since: Option<Timestamp>) -> Self {
         self.last_transition_time = since;
         self
     }
@@ -167,10 +169,14 @@ pub struct ProcessTermination {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub started_at: Option<Timestamp>,
     /// Identifies one termination: the same termination keeps the same time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub finished_at: Option<Timestamp>,
 }
 
 /// Storage volume of one host.

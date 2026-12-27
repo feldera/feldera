@@ -42,7 +42,6 @@ use crate::{
 use anyhow::anyhow;
 use arrow::array::{Array, Int64Array};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use chrono::Utc;
 use crossbeam::sync::{Parker, Unparker};
 use csv::{ReaderBuilder as CsvReaderBuilder, WriterBuilder as CsvWriterBuilder};
 use feldera_adapterlib::{
@@ -78,6 +77,7 @@ use feldera_types::{
     program_schema::{Relation, SqlIdentifier},
     transport::http::HttpInputConfig,
 };
+use jiff::Timestamp;
 use proptest::prelude::*;
 use serde_json::json;
 use std::{
@@ -718,7 +718,7 @@ pub(crate) const SUSPEND_OUTPUT_TIMEOUT_MS: u64 = 100_000;
 /// legibly with the controller's tracing logs when diagnosing timing issues.
 macro_rules! tprintln {
     ($($arg:tt)*) => {
-        println!("[{}] {}", chrono::Utc::now().format("%H:%M:%S%.6f"), format_args!($($arg)*))
+        println!("[{}] {}", jiff::Timestamp::now().strftime("%H:%M:%S%.6f"), format_args!($($arg)*))
     };
 }
 
@@ -7855,7 +7855,7 @@ impl TransactionalInputEndpoint {
         let mut guard = self.details.lock().unwrap();
         let details = guard.as_mut().unwrap();
         let parsed = details.parser.parse(data.as_bytes(), None);
-        details.queue.push(parsed, Utc::now());
+        details.queue.push(parsed, Timestamp::now());
         self.closed.store(true, Ordering::Release);
         guard.take();
     }
@@ -7864,7 +7864,7 @@ impl TransactionalInputEndpoint {
     /// has already opened it, ahead of the input queued next.
     fn start_transaction(&self, label: &str) {
         self.push_entry(
-            InputQueueEntry::new_with_aux(Utc::now(), ())
+            InputQueueEntry::new_with_aux(Timestamp::now(), ())
                 .with_start_transaction(Some(Some(label.to_string()))),
         );
     }
@@ -7874,7 +7874,7 @@ impl TransactionalInputEndpoint {
     /// has done this.
     fn commit_transaction(&self) {
         self.push_entry(
-            InputQueueEntry::new_with_aux(Utc::now(), ()).with_commit_transaction(true),
+            InputQueueEntry::new_with_aux(Timestamp::now(), ()).with_commit_transaction(true),
         );
     }
 
@@ -7883,7 +7883,7 @@ impl TransactionalInputEndpoint {
         let mut guard = self.details.lock().unwrap();
         let details = guard.as_mut().unwrap();
         let parsed = details.parser.parse(data.as_bytes(), None);
-        details.queue.push(parsed, Utc::now());
+        details.queue.push(parsed, Timestamp::now());
     }
 
     fn push_entry(&self, entry: InputQueueEntry<(), Box<dyn InputBuffer>>) {
@@ -8305,7 +8305,7 @@ impl ManualInputEndpoint {
         let mut guard = self.details.lock().unwrap();
         let details = guard.as_mut().unwrap();
         let parsed = details.parser.parse(data.as_bytes(), None);
-        details.queue.push(parsed, Utc::now());
+        details.queue.push(parsed, Timestamp::now());
     }
 
     /// Flushes the queued records to the circuit and reports them to the
@@ -13990,8 +13990,8 @@ pub fn suspend_barrier5(engine: &dyn PipelineTestEngine) {
 fn test_external_controller_status_serialization() {
     use crate::controller::stats::InputEndpointStatus;
     use crate::{ControllerStatus, OutputEndpointConfig, PipelineState};
-    use chrono::{TimeZone, Utc};
     use feldera_types::suspend::{PermanentSuspendError, SuspendError};
+    use jiff::Timestamp;
     use std::sync::atomic::Ordering;
     use uuid::Uuid;
 
@@ -14010,10 +14010,10 @@ fn test_external_controller_status_serialization() {
         status.set_bootstrap_in_progress(false);
 
         // Set public atomic fields
-        status.global_metrics.start_time = Utc.timestamp_opt(1700000000, 0).unwrap();
+        status.global_metrics.start_time = Timestamp::from_second(1700000000).unwrap();
         status.global_metrics.incarnation_uuid =
             Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
-        status.global_metrics.initial_start_time = Utc.timestamp_opt(1699999000, 0).unwrap();
+        status.global_metrics.initial_start_time = Timestamp::from_second(1699999000).unwrap();
         status
             .global_metrics
             .storage_bytes
@@ -15189,10 +15189,10 @@ pub fn base64_sponge_csv_preprocessor(engine: &dyn PipelineTestEngine) {
 /// during a coordinated checkpoint flow (prepare → delayed → in_progress → idle).
 #[engine_test(requires(Storage, Checkpoints, FaultTolerance))]
 pub fn checkpoint_activity_state_transitions(engine: &dyn PipelineTestEngine) {
-    use chrono::Utc;
     use feldera_types::checkpoint::CheckpointActivity;
     use feldera_types::coordination::CheckpointCoordination;
     use feldera_types::suspend::TemporarySuspendError;
+    use jiff::Timestamp;
 
     init_test_logger();
 
@@ -15278,7 +15278,7 @@ pub fn checkpoint_activity_state_transitions(engine: &dyn PipelineTestEngine) {
     // This sets coordination_prepare_checkpoint = true, which will
     // cause the checkpoint to stall in "Ready" state (only the
     // Coordination temporary error remains).
-    let before_prepare = Utc::now();
+    let before_prepare = Timestamp::now();
     controller.prepare_checkpoint(None);
 
     // Wait for the checkpoint coordination to reach Ready state.
@@ -15365,9 +15365,9 @@ pub fn checkpoint_activity_state_transitions(engine: &dyn PipelineTestEngine) {
 /// set during the write.
 #[engine_test(requires(Storage, Checkpoints, FaultTolerance))]
 pub fn checkpoint_activity_async_checkpoint(engine: &dyn PipelineTestEngine) {
-    use chrono::Utc;
     use feldera_types::checkpoint::CheckpointActivity;
     use feldera_types::coordination::CheckpointCoordination;
+    use jiff::Timestamp;
 
     init_test_logger();
 
@@ -15441,7 +15441,7 @@ pub fn checkpoint_activity_async_checkpoint(engine: &dyn PipelineTestEngine) {
     // Use the async start_checkpoint so we can observe the InProgress state
     // from another thread.
     let (sender, receiver) = oneshot::channel();
-    let before_checkpoint = Utc::now();
+    let before_checkpoint = Timestamp::now();
     controller.start_checkpoint(Box::new(move |result| sender.send(result).unwrap()));
 
     // Poll until we see either InProgress or Done.  The checkpoint may
@@ -18617,7 +18617,7 @@ pub fn a_synchronized_reader_pauses_on_held_records_and_resumes(engine: &dyn Pip
     queue.set_push_lower(Some(OrderKey::U64(0)));
     for _ in 0..20 {
         queue.push_entry(
-            InputQueueEntry::new_with_aux(chrono::Utc::now(), ())
+            InputQueueEntry::new_with_aux(Timestamp::now(), ())
                 .with_buffer(Some(Box::new(CountedRecords(1)))),
             Vec::new(),
         );

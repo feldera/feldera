@@ -1,5 +1,7 @@
 //! Shared helpers for rendering what the API returns.
 
+use feldera_datetime::DateTime;
+use jiff::Timestamp;
 use reqwest::header::{HeaderName, HeaderValue};
 
 /// Header names whose value is a credential, used to warn before one travels
@@ -65,9 +67,49 @@ pub fn terminal_safe(text: &str) -> String {
         .collect()
 }
 
+/// `2024-01-01 00:00:00.123 UTC`, for a `time` in UTC.
+pub fn utc_text(time: DateTime) -> String {
+    format!("{time} UTC")
+}
+
+/// [`utc_text`] with the age of `time` at `now`: `2024-01-01 00:00:00 UTC (5s ago)`.
+pub fn time_with_age(time: DateTime, now: Timestamp) -> String {
+    let now = DateTime::from(now);
+    let age_seconds = (now.epoch_seconds() - time.epoch_seconds()) as f64
+        + (f64::from(now.nanosecond()) - f64::from(time.nanosecond())) / 1e9;
+    format!("{} ({age_seconds:.0}s ago)", utc_text(time))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HeaderName, is_sensitive_header, parse_header, terminal_safe};
+    use super::{
+        HeaderName, Timestamp, is_sensitive_header, parse_header, terminal_safe, time_with_age,
+    };
+
+    /// A time shows its zone, only the digits its fraction needs, and its age in whole seconds.
+    #[test]
+    fn times_show_their_zone_and_age() {
+        for (time, now, expected) in [
+            (
+                "2024-01-01T00:00:00Z",
+                "2024-01-01T00:01:05Z",
+                "2024-01-01 00:00:00 UTC (65s ago)",
+            ),
+            (
+                "2024-01-01T00:00:00.120Z",
+                "2024-01-01T00:00:02.7Z",
+                "2024-01-01 00:00:00.120 UTC (3s ago)",
+            ),
+            (
+                "2024-01-01T00:00:03.000001Z",
+                "2024-01-01T00:00:01Z",
+                "2024-01-01 00:00:03.000001 UTC (-2s ago)",
+            ),
+        ] {
+            let time = time.parse::<Timestamp>().unwrap().into();
+            assert_eq!(time_with_age(time, now.parse().unwrap()), expected);
+        }
+    }
 
     /// Text the API returns is displayed, never obeyed: control and
     /// bidirectional-override characters must not reach the terminal.

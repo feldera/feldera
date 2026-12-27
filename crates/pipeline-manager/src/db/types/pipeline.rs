@@ -4,11 +4,11 @@ use crate::db::types::resources_status::{ResourcesDesiredStatus, ResourcesStatus
 use crate::db::types::storage::StorageStatus;
 use crate::db::types::utils::{validate_description, validate_tags};
 use crate::db::types::version::Version;
-use chrono::{DateTime, Utc};
 use feldera_types::error::ErrorResponse;
 use feldera_types::runtime_status::{
     BootstrapConfig, BootstrapPolicy, RuntimeDesiredStatus, RuntimeStatus,
 };
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fmt::Display;
@@ -328,7 +328,8 @@ pub struct ExtendedPipelineDescr {
     pub tags: Vec<String>,
 
     /// Timestamp when the pipeline was originally created.
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub created_at: Timestamp,
 
     /// Pipeline version, incremented every time name, runtime_config, program_code,
     /// udf_rust, udf_toml, program_config or platform_version is/are modified.
@@ -362,7 +363,8 @@ pub struct ExtendedPipelineDescr {
     pub program_status: ProgramStatus,
 
     /// Timestamp when the current program status was set.
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub program_status_since: Timestamp,
 
     /// Log, warning and error information about the program compilation.
     pub program_error: ProgramError,
@@ -425,7 +427,8 @@ pub struct ExtendedPipelineDescr {
     pub deployment_resources_status: ResourcesStatus,
 
     /// Timestamp when the `deployment_resources_status` last changed.
-    pub deployment_resources_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_resources_status_since: Timestamp,
 
     /// Details about the resources status.
     /// No assumptions should be made about the structure of this JSON value.
@@ -435,7 +438,8 @@ pub struct ExtendedPipelineDescr {
     pub deployment_resources_desired_status: ResourcesDesiredStatus,
 
     /// Timestamp when the `deployment_resources_desired_status` last changed.
-    pub deployment_resources_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_resources_desired_status_since: Timestamp,
 
     /// Observed runtime status of the current deployment.
     pub deployment_runtime_status: Option<RuntimeStatus>,
@@ -445,13 +449,15 @@ pub struct ExtendedPipelineDescr {
     pub deployment_runtime_status_details: Option<serde_json::Value>,
 
     /// Timestamp when the `deployment_runtime_status` observation last changed.
-    pub deployment_runtime_status_since: Option<DateTime<Utc>>,
+    #[serde(default, with = "feldera_datetime::rfc3339::option")]
+    pub deployment_runtime_status_since: Option<Timestamp>,
 
     /// Observed runtime desired status of the current deployment.
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
 
     /// Timestamp when the `deployment_runtime_desired_status` last changed.
-    pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    #[serde(default, with = "feldera_datetime::rfc3339::option")]
+    pub deployment_runtime_desired_status_since: Option<Timestamp>,
 
     /// The program that compiles next to the active program and replaces it at the next start.
     pub staged_program: Option<StagedProgram>,
@@ -473,7 +479,8 @@ pub struct StagedProgram {
     /// each program status update identifies one of the two programs.
     pub program_version: Version,
     pub program_status: ProgramStatus,
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub program_status_since: Timestamp,
     pub program_error: ProgramError,
     pub program_info: Option<serde_json::Value>,
     pub program_binary_source_checksum: Option<String>,
@@ -498,7 +505,8 @@ pub struct StagedProgramStatus {
     pub platform_version: String,
     pub program_version: Version,
     pub program_status: ProgramStatus,
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub program_status_since: Timestamp,
 }
 
 impl ExtendedPipelineDescr {
@@ -565,14 +573,16 @@ pub struct ExtendedPipelineDescrMonitoring {
     pub name: String,
     pub description: String,
     pub tags: Vec<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub created_at: Timestamp,
     pub version: Version,
     pub platform_version: String,
     pub runtime_config: serde_json::Value,
     pub program_config: serde_json::Value,
     pub program_version: Version,
     pub program_status: ProgramStatus,
-    pub program_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub program_status_since: Timestamp,
     pub deployment_error: Option<ErrorResponse>,
     pub deployment_config: Option<serde_json::Value>,
     pub deployment_location: Option<String>,
@@ -582,15 +592,19 @@ pub struct ExtendedPipelineDescrMonitoring {
     pub deployment_id: Option<Uuid>,
     pub deployment_initial: Option<RuntimeDesiredStatus>,
     pub deployment_resources_status: ResourcesStatus,
-    pub deployment_resources_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_resources_status_since: Timestamp,
     pub deployment_resources_desired_status: ResourcesDesiredStatus,
-    pub deployment_resources_desired_status_since: DateTime<Utc>,
+    #[serde(with = "feldera_datetime::rfc3339")]
+    pub deployment_resources_desired_status_since: Timestamp,
     pub deployment_runtime_status: Option<RuntimeStatus>,
     pub deployment_runtime_status_details: Option<serde_json::Value>,
-    pub deployment_runtime_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    pub deployment_runtime_status_since: Option<Timestamp>,
     pub deployment_runtime_desired_status: Option<RuntimeDesiredStatus>,
     pub bootstrap_policy: Option<BootstrapConfig>,
-    pub deployment_runtime_desired_status_since: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    pub deployment_runtime_desired_status_since: Option<Timestamp>,
     pub staged_program: Option<StagedProgramStatus>,
 }
 

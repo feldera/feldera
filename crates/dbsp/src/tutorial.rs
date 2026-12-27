@@ -170,7 +170,7 @@
 //!
 //! ```rust
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::utils::Tup2;
 //! # use dbsp::{RootCircuit, ZSet, ZSetHandle, Runtime};
@@ -227,7 +227,7 @@
 //!
 //! ```rust
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::utils::Tup2;
 //! # use dbsp::{RootCircuit, ZSet, ZSetHandle, Runtime};
@@ -306,7 +306,7 @@
 //! ```
 //! use rkyv::{Archive, Serialize};
 //! use size_of::SizeOf;
-//! use chrono::Datelike;
+//! use jiff::ToSpan;
 //! use dbsp::utils;
 //!
 //! #[derive(
@@ -353,7 +353,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::algebra::zset::ZWeight;
 //! # use dbsp::utils::Tup2;
@@ -436,7 +436,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::algebra::zset::ZWeight;
 //! # use dbsp::utils::Tup2;
@@ -516,7 +516,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::algebra::zset::ZWeight;
 //! # use dbsp::utils::Tup2;
@@ -599,7 +599,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::algebra::zset::ZWeight;
 //! # use dbsp::utils::Tup2;
@@ -711,9 +711,9 @@
 //! ```ignore
 //!     let monthly_totals = subset
 //!         .map_index(|r| {
-//!             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//!             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //!             (
-//!                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//!                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //!                 r.daily_vaccinations.unwrap_or(0),
 //!             )
 //!         })
@@ -737,7 +737,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::utils::{Tup2, Tup3};
 //! # use dbsp::{OrdIndexedZSet, OutputHandle, RootCircuit, ZSetHandle, ZWeight, IndexedZSetReader, Runtime};
@@ -783,9 +783,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })
@@ -894,7 +894,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::{
 //! #     operator::time_series::{RelOffset, RelRange},
@@ -943,9 +943,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })
@@ -1053,7 +1053,7 @@
 //! print the new kind of output:
 //! ```ignore
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::{
 //! #     operator::time_series::{RelOffset, RelRange},
@@ -1102,9 +1102,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })
@@ -1238,7 +1238,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::{
 //! #     utils::{Tup2, Tup3},
@@ -1310,9 +1310,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })
@@ -1398,7 +1398,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::{
 //! #     operator::time_series::{RelOffset, RelRange},
@@ -1449,9 +1449,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })
@@ -1517,7 +1517,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::{
 //! #     operator::time_series::{RelOffset, RelRange},
@@ -1568,9 +1568,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })
@@ -1639,7 +1639,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::{
 //! #     operator::time_series::{RelOffset, RelRange},
@@ -1690,9 +1690,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })
@@ -1723,7 +1723,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::{
 //! #     operator::time_series::{RelOffset, RelRange},
@@ -1774,9 +1774,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })
@@ -1868,7 +1868,7 @@
 //!
 //! ```
 //! # use anyhow::Result;
-//! # use chrono::Datelike;
+//! # use jiff::ToSpan;
 //! # use csv::Reader;
 //! # use dbsp::{
 //! #     utils::{Tup2, Tup3},
@@ -1940,9 +1940,9 @@
 //! #     });
 //! #     let monthly_totals = subset
 //! #         .map_index(|r| {
-//! #             let date = chrono::NaiveDate::from_epoch_days(r.date).unwrap();
+//! #             let date = jiff::civil::date(1970, 1, 1) + r.date.days();
 //! #             (
-//! #                 Tup3(r.location.clone(), date.year(), date.month() as u8),
+//! #                 Tup3(r.location.clone(), date.year() as i32, date.month() as u8),
 //! #                 r.daily_vaccinations.unwrap_or(0),
 //! #             )
 //! #         })

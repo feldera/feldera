@@ -3,8 +3,8 @@ use actix_web::{
     HttpMessage, HttpRequest, HttpResponse, get,
     web::{Data as WebData, ReqData},
 };
-use chrono::{DateTime, Utc};
 use feldera_cloud1_client::license::DisplaySchedule;
+use jiff::Timestamp;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -241,7 +241,9 @@ pub(crate) struct SessionInfo {
     /// login. The web console uses it to report a signup. Is `null` for
     /// principals that are not human logins, for users without memberships, and
     /// for users with a membership from before the manager recorded this time.
-    pub user_created_at: Option<DateTime<Utc>>,
+    #[serde(with = "feldera_datetime::rfc3339::option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub user_created_at: Option<Timestamp>,
 }
 
 impl SessionInfo {
@@ -250,7 +252,7 @@ impl SessionInfo {
         tenant_id: TenantId,
         role: Role,
         memberships: Vec<UserMembership>,
-        user_created_at: Option<DateTime<Utc>>,
+        user_created_at: Option<Timestamp>,
     ) -> Result<Self, ManagerError> {
         let tenant_name = state.db.get_tenant_name(tenant_id).await?;
         Ok(SessionInfo {

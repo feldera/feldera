@@ -7,7 +7,7 @@ pub(crate) enum SamplyStatus {
     #[default]
     Idle,
     InProgress {
-        expected_after: chrono::DateTime<chrono::Utc>,
+        expected_after: jiff::Timestamp,
     },
 }
 
@@ -18,7 +18,7 @@ pub(crate) struct SamplyState {
 }
 
 impl SamplyState {
-    pub(crate) fn start_profiling(&mut self, expected_after: chrono::DateTime<chrono::Utc>) {
+    pub(crate) fn start_profiling(&mut self, expected_after: jiff::Timestamp) {
         self.samply_status = SamplyStatus::InProgress { expected_after };
     }
 
