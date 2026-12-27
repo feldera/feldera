@@ -108,6 +108,14 @@ public class MonotoneFunctionsIncrementalTests extends StreamingTestBase {
         }
     }
 
+    /** A DECIMAL quotient of constants is a constant, so the key keeps the waterline of x */
+    @Test
+    public void constantDecimalDivision() {
+        this.expectRetainKeys("""
+                CREATE TABLE T (x DECIMAL(10, 2) NOT NULL LATENESS 0);
+                CREATE VIEW V AS SELECT COUNT(*) AS c FROM T GROUP BY x * (1.0 / 3);""", 1);
+    }
+
     /** CAST(ts AS TIME) keeps the time of day, which wraps at midnight.  The program runs with
      * and without LATENESS; no input row is late.  Expected outputs validated with Postgres. */
     @Test
