@@ -491,4 +491,24 @@ public class Regression4Tests extends SqlIoTest {
                  12345678901.234568 | false | 1
                 NULL                |       | 1""");
     }
+
+    /** DATE_ADD and DATE_SUB accept any interval expression */
+    @Test
+    public void issue8592() {
+        // Validated on Postgres, using CAST(d + interval AS DATE)
+        var ccs = this.getCCS("""
+                CREATE TABLE t (d DATE, n INT);
+                CREATE VIEW v AS SELECT d, DATE_ADD(d, INTERVAL '5' DAY) AS quoted,
+                DATE_SUB(d, INTERVAL '5' DAY) AS sub, DATE_ADD(d, INTERVAL 5 DAY) AS five,
+                DATE_ADD(d, INTERVAL n DAY) AS col, DATE_SUB(d, INTERVAL n MONTH) AS month,
+                DATE_ADD(d, INTERVAL '1-2' YEAR TO MONTH) AS ym, DATE_ADD(d, -INTERVAL '2' WEEK) AS neg,
+                DATE_ADD(d, INTERVAL '1' DAY * n) AS mul, DATE_ADD(d, INTERVAL 50 HOUR) AS hour FROM t;""");
+        ccs.step("INSERT INTO t VALUES ('2024-02-27', 3), ('2023-12-31', -1), ('2024-01-31', NULL), (NULL, 1);", """
+                 d          | quoted     | sub        | five       | col        | month      | ym         | neg        | mul        | hour       | weight
+                -----------------------------------------------------------------------------------------------------------------------------------
+                 2024-02-27 | 2024-03-03 | 2024-02-22 | 2024-03-03 | 2024-03-01 | 2023-11-27 | 2025-04-27 | 2024-02-13 | 2024-03-01 | 2024-02-29 | 1
+                 2023-12-31 | 2024-01-05 | 2023-12-26 | 2024-01-05 | 2023-12-30 | 2024-01-31 | 2025-02-28 | 2023-12-17 | 2023-12-30 | 2024-01-02 | 1
+                 2024-01-31 | 2024-02-05 | 2024-01-26 | 2024-02-05 |            |            | 2025-03-31 | 2024-01-17 |            | 2024-02-02 | 1
+                            |            |            |            |            |            |            |            |            |            | 1""");
+    }
 }

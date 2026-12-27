@@ -2306,10 +2306,11 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                         op1 = handleSecondParameter(cx, rexBuilder, call);
                     } else {
                         // BigQuery-style 'TIMESTAMP_ADD(timestamp, interval)'
-                        final SqlBasicCall operandCall = call.operand(1);
-                        qualifier = operandCall.operand(1);
-                        op1 = cx.convertExpression(operandCall.operand(0));
-                        op2 = cx.convertExpression(call.operand(0));
+                        // Differs from Calcite: the interval can be any expression
+                        return rexBuilder.makeCall(pos, cx.getValidator().getValidatedNodeType(call),
+                                SqlStdOperatorTable.DATETIME_PLUS,
+                                ImmutableList.of(cx.convertExpression(call.operand(0)),
+                                        cx.convertExpression(call.operand(1))));
                     }
                     break;
                 default:
@@ -2400,10 +2401,9 @@ public class ConvertletTable extends ReflectiveConvertletTable {
                 op2 = handleFirstParameter(cx, rexBuilder, call);
                 op1 = handleSecondParameter(cx, rexBuilder, call);
             } else {
-                final SqlBasicCall operandCall = call.operand(1);
-                qualifier = operandCall.operand(1);
-                op1 = cx.convertExpression(operandCall.operand(0));
-                op2 = cx.convertExpression(call.operand(0));
+                // Differs from Calcite: the interval can be any expression
+                return rexBuilder.makeCall(pos, SqlInternalOperators.MINUS_DATE2,
+                        cx.convertExpression(call.operand(0)), cx.convertExpression(call.operand(1)));
             }
             final TimeFrame timeFrame = cx.getValidator().validateTimeFrame(qualifier);
             final TimeUnit unit = first(timeFrame.unit(), TimeUnit.EPOCH);
