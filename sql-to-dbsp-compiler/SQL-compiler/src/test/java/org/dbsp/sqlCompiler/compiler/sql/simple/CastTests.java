@@ -1185,6 +1185,24 @@ public class CastTests extends SqlIoTest {
         return "'" + target + "=' || COALESCE(CAST(" + column + " AS VARCHAR), 'NULL') || '; '";
     }
 
+    /** The conversion of the elements to VARIANT cannot fail */
+    @Test
+    public void safeCastElementsToVariant() {
+        var ccs = this.getCCS("""
+                CREATE TABLE TV(A INT ARRAY, M MAP<VARCHAR, INT>, B INT NOT NULL);
+                CREATE VIEW V AS SELECT
+                  CAST(SAFE_CAST(A AS VARIANT ARRAY)[1] AS INT) AS X,
+                  CAST(SAFE_CAST(A AS VARIANT ARRAY)[2] AS INT) AS Y,
+                  CAST(SAFE_CAST(M AS MAP<VARCHAR, VARIANT>)['a'] AS INT) AS Z,
+                  CAST(SAFE_CAST(ARRAY[B] AS VARIANT ARRAY)[1] AS INT) AS W
+                FROM TV;""");
+        ccs.step("INSERT INTO TV VALUES (ARRAY[1, NULL], MAP['a', 5], 2), (NULL, NULL, 3);", """
+                 X | Y | Z | W | weight
+                ------------------------
+                 1 |   | 5 | 2 | 1
+                   |   |   | 3 | 1""");
+    }
+
     /** A safe and an unsafe cast of the same value to the same type */
     @Test
     public void safeAndUnsafeCast() {

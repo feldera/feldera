@@ -84,15 +84,14 @@ public class ExpandSafeCasts extends ExpressionTranslator {
         // Recursively apply the translation to the produced cast
         DBSPExpression expanded = this.analyze(cast).to(DBSPExpression.class);
 
-        if (expanded.is(DBSPCastExpression.class)) {
-            // The produced result must look like unwrap(cast(...)).
+        DBSPCastExpression outer = expanded.as(DBSPCastExpression.class);
+        if (outer != null && outer.safe.isUnwrap()) {
+            // The produced result looks like unwrap(cast(...)).
             // Strip the outer unwrap cast
-            DBSPCastExpression outer = expanded.to(DBSPCastExpression.class);
             Utilities.enforce(outer.getType().sameType(dest.withMayBeNull(true)));
-            Utilities.enforce(outer.safe.isUnwrap());
             expanded = outer.source;
         } else {
-            // The conversion didn't require applying any casts, but we still need to produce a SqlResult
+            // The conversion cannot fail, e.g., a cast to VARIANT, but we still need to produce a SqlResult
             // This function converts T to SqlResult<T> using Ok().
             expanded = new DBSPApplyExpression(node, "wrap_sql_result", functionResultType, expanded);
         }
