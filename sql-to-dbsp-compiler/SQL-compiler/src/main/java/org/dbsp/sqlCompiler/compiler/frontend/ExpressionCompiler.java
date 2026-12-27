@@ -517,6 +517,15 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
         }
     }
 
+    /** Convert an integer to a DECIMAL without a fraction; other expressions do not change */
+    static DBSPExpression integerToDecimal(CalciteObject node, DBSPExpression expression) {
+        DBSPTypeInteger type = expression.getType().as(DBSPTypeInteger.class);
+        if (type == null)
+            return expression;
+        return expression.cast(node, new DBSPTypeDecimal(node, type.getPrecision(), 0, type.mayBeNull),
+                DBSPCastExpression.CastType.SqlUnsafe);
+    }
+
     public static DBSPExpression makeBinaryExpression(
             CalciteObject node, DBSPType type, DBSPOpcode opcode,
             DBSPExpression left, DBSPExpression right) {
@@ -525,6 +534,14 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                 return type.none();
             if (right.is(DBSPLiteral.class) && right.to(DBSPLiteral.class).isNull())
                 return type.none();
+        }
+
+        if (opcode == DBSPOpcode.DIV || opcode == DBSPOpcode.DIV_NULL || opcode == DBSPOpcode.MOD) {
+            // The operands can have different DECIMAL types
+            if (right.getType().is(DBSPTypeDecimal.class))
+                left = integerToDecimal(node, left);
+            else if (left.getType().is(DBSPTypeDecimal.class))
+                right = integerToDecimal(node, right);
         }
 
         // Unfortunately Calcite does not insert implicit casts, so operations

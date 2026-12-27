@@ -228,7 +228,7 @@ public class DBSPTypeInteger extends DBSPTypeBaseType
             case 8 -> 3;
             case 16 -> 5;
             case 32 -> 10;
-            case 64 -> 19;
+            case 64 -> this.signed ? 19 : 20;
             case 128 -> 38;
             default -> throw new UnsupportedException(this.getNode());
         };

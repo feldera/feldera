@@ -413,4 +413,27 @@ public class Regression4Tests extends SqlIoTest {
                     "CREATE VIEW v AS SELECT BROUND(" + argument + ", 1) FROM t;",
                     "Supported form(s): DECIMAL, INTEGER");
     }
+
+    /** Operations of an integer with many digits and a DECIMAL with a fraction */
+    @Test
+    public void issue8587() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (s SMALLINT, n INT, b BIGINT, u BIGINT UNSIGNED, d DECIMAL(6, 5), e DECIMAL(38, 20),
+                g DECIMAL(38, 35));
+                CREATE VIEW v AS SELECT s / 1.0825 AS sd, n / 3.00000 AS nd, DIV_NULL(n, 3.00000) AS nn, n % 2.5 AS nm,
+                d / n AS dn, d % n AS dm, b % 2.5 AS bm, u % 2.5 AS um, b / e AS be, n / g AS ng, NULLIF(n, 1.5) AS nf,
+                NULLIF(u, 1.5) AS uf, ARRAY_CONTAINS(ARRAY[n], 2147483647.0) AS c
+                FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES
+                (10, 1000000, 3000000000000000000, 18446744073709551615, 1.5, 0.5, 0.5),
+                (32767, 2147483647, 9223372036854775807, 15000000000000000000, 9.99999, 2, 0.7),
+                (-32768, -2147483648, -9223372036854775808, 0, -9.99999, 2.5, -99.7);""", """
+                 sd            | nd                 | nn                 | nm   | dn                 | dm       | bm   | um | be                          | ng                | nf          | uf                   | c     | weight
+                ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                 9.237875      | 333333.3333333     | 333333.3333333     | 0.0  | 0.0000015000000000 | 1.50000  | 0.0  | 0  | 6000000000000000000.000000  | 2000000.000000    | 1000000     | 18446744073709551615 | false | 1
+                 30269.745958  | 715827882.3333333  | 715827882.3333333  | 2.0  | 0.0000000046566082 | 9.99999  | 2.0  | 0  | 4611686018427387903.500000  | 3067833781.428571 | 2147483647  | 15000000000000000000 | true  | 1
+                 -30270.669745 | -715827882.6666666 | -715827882.6666666 | -0.5 | 0.0000000046566082 | -9.99999 | -0.5 | 0  | -3689348814741910323.200000 | 21539454.844533   | -2147483648 | 0                    | false | 1""");
+    }
 }
