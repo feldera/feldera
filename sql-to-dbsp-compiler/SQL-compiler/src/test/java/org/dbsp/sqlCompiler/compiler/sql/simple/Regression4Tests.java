@@ -624,4 +624,27 @@ public class Regression4Tests extends SqlIoTest {
                      hop    | 2024-07-01 03:00:00 +00:00 | 2024-07-01 05:00:00 +00:00 | 1""");
         }
     }
+
+    /** The DESCRIPTOR of the time column of a window function must have one column */
+    @Test
+    public void timeDescriptorColumns() {
+        for (String columns : List.of("", "z, z", "z, y")) {
+            for (String window : List.of(
+                    "TUMBLE(TABLE t, DESCRIPTOR(%s), INTERVAL '1' HOUR)",
+                    "TUMBLE(data => TABLE t, size => INTERVAL '1' HOUR, timecol => DESCRIPTOR(%s))",
+                    "HOP(TABLE t, DESCRIPTOR(%s), INTERVAL '1' HOUR, INTERVAL '2' HOUR)",
+                    "SESSION(TABLE t, DESCRIPTOR(%s), DESCRIPTOR(k), INTERVAL '1' HOUR)")) {
+                String function = window.substring(0, window.indexOf('('));
+                this.statementsFailingInCompilation("""
+                        CREATE TABLE t (k INT, z TIMESTAMP, y TIMESTAMP);
+                        CREATE VIEW v AS SELECT * FROM TABLE(""" + window.formatted(columns) + ");",
+                        "The time DESCRIPTOR of '" + function + "' must have exactly one column");
+            }
+        }
+        // The key of a session can have several columns
+        this.getCC("""
+                CREATE TABLE t (k INT, j INT, z TIMESTAMP);
+                CREATE VIEW v AS SELECT * FROM TABLE(
+                SESSION(TABLE t, DESCRIPTOR(z), DESCRIPTOR(k, j), INTERVAL '1' HOUR));""");
+    }
 }
