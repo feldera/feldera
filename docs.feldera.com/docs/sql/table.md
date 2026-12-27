@@ -30,10 +30,10 @@ absolute time), and that’s why tumbling sometimes is named as “fixed
 windowing”. The first parameter of the `TUMBLE` table function is a
 table parameter.
 
-The `timecol` must have a `TIMESTAMP` type.  The `size` must be a
-"short" SQL interval type (e.g., `DAYS` or shorter), because "long"
-SQL interval values are not constant values (e.g., the duration of a
-month is not a constant).
+The `timecol` must have a `TIMESTAMP` or `TIMESTAMP WITH TIME ZONE`
+type.  The `size` must be a "short" SQL interval type (e.g., `DAYS` or
+shorter), because "long" SQL interval values are not constant values
+(e.g., the duration of a month is not a constant).
 
 #### Syntax:
 
@@ -84,11 +84,12 @@ HOP(data, DESCRIPTOR(timecol), slide, size [, offset ])
 
 Indicates a hopping window for `timecol`, covering rows within the
 interval of `size`, shifting every `slide` and optionally aligned at
-`offset`.  The type of the `timecol` has to be `TIMESTAMP`.  The
-intervals must be compile-time constants, and be expressed as a
-"short" interval (i.e., days or smaller time units), because "long"
-SQL interval values are not constant values (e.g., the duration of a
-month is not a constant).  `slide` and `size` must be positive.
+`offset`.  The type of the `timecol` has to be `TIMESTAMP` or
+`TIMESTAMP WITH TIME ZONE`.  The intervals must be compile-time
+constants, and be expressed as a "short" interval (i.e., days or
+smaller time units), because "long" SQL interval values are not
+constant values (e.g., the duration of a month is not a constant).
+`slide` and `size` must be positive.
 
 Here is an example:
 

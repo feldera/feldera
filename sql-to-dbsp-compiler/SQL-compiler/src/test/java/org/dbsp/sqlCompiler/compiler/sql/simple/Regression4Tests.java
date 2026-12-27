@@ -573,4 +573,55 @@ public class Regression4Tests extends SqlIoTest {
                 -----------------------------------------------
                    |   |   |    |    |   |    |   |   | 1""");
     }
+
+    /** CONVERT_TIMEZONE of a TIMESTAMP WITH TIME ZONE and of a DATE */
+    @Test
+    public void issue8596ConvertTimezone() {
+        // Validated on Postgres, using z AT TIME ZONE 'Europe/Berlin'
+        var ccs = this.getCCS("""
+                CREATE TABLE t (z TIMESTAMP WITH TIME ZONE, n TIMESTAMP WITH TIME ZONE NOT NULL, d DATE);
+                CREATE VIEW v AS SELECT CONVERT_TIMEZONE('UTC', 'Europe/Berlin', z) AS z,
+                CONVERT_TIMEZONE('UTC', 'Europe/Berlin', n) AS n,
+                CONVERT_TIMEZONE('UTC', 'Europe/Berlin', d) AS d FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES
+                (TIMESTAMP WITH TIME ZONE '2024-06-30 23:00:00 America/New_York',
+                 TIMESTAMP WITH TIME ZONE '2024-01-15 10:20:30 UTC', DATE '2024-07-01'),
+                (NULL, TIMESTAMP WITH TIME ZONE '2024-05-17 10:20:30 UTC', NULL);""", """
+                 z                   | n                   | d                   | weight
+                --------------------------------------------------------------------------
+                 2024-07-01 05:00:00 | 2024-01-15 11:20:30 | 2024-07-01 02:00:00 | 1
+                                     | 2024-05-17 12:20:30 |                     | 1""");
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t (a TIME);
+                CREATE VIEW v AS SELECT CONVERT_TIMEZONE('UTC', 'Europe/Berlin', a) FROM t;""",
+                "Cannot apply 'convert_timezone'");
+    }
+
+    /** TUMBLE and HOP over a TIMESTAMP WITH TIME ZONE column */
+    @Test
+    public void issue8596Windows() {
+        for (String nullable : List.of("", " NOT NULL")) {
+            // Validated in time zone UTC: TUMBLE on DuckDB using time_bucket, HOP on Postgres
+            // using generate_series
+            var ccs = this.getCCS("""
+                    CREATE TABLE t ("Z" TIMESTAMP, z TIMESTAMP WITH TIME ZONE %s);
+                    CREATE VIEW v AS
+                    SELECT 'tumble' AS w, CAST(window_start AS VARCHAR) AS s, CAST(window_end AS VARCHAR) AS e
+                    FROM TABLE(TUMBLE(TABLE t, DESCRIPTOR(z), INTERVAL '1' HOUR))
+                    UNION ALL SELECT 'offset', CAST(window_start AS VARCHAR), CAST(window_end AS VARCHAR)
+                    FROM TABLE(TUMBLE(TABLE t, DESCRIPTOR(z), INTERVAL '1' HOUR, INTERVAL '25' MINUTE))
+                    UNION ALL SELECT 'hop', CAST(window_start AS VARCHAR), CAST(window_end AS VARCHAR)
+                    FROM TABLE(HOP(data => TABLE t, timecol => DESCRIPTOR(z), slide => INTERVAL '1' HOUR,
+                                   size => INTERVAL '2' HOUR));""".formatted(nullable)).withStringTrim();
+            ccs.step("""
+                    INSERT INTO t VALUES (NULL, TIMESTAMP WITH TIME ZONE '2024-06-30 23:10:00 America/New_York');""", """
+                     w      | s                          | e                          | weight
+                    ---------------------------------------------------------------------------
+                     tumble | 2024-07-01 03:00:00 +00:00 | 2024-07-01 04:00:00 +00:00 | 1
+                     offset | 2024-07-01 02:25:00 +00:00 | 2024-07-01 03:25:00 +00:00 | 1
+                     hop    | 2024-07-01 02:00:00 +00:00 | 2024-07-01 04:00:00 +00:00 | 1
+                     hop    | 2024-07-01 03:00:00 +00:00 | 2024-07-01 05:00:00 +00:00 | 1""");
+        }
+    }
 }

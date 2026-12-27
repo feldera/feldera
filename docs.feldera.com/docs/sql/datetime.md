@@ -200,7 +200,7 @@ integer or floating point type rounds down to whole milliseconds.
     <td><a id="convert_timezone"></a><code>CONVERT_TIMEZONE</code>(tz1, tz2, timestamp).</td>
     <td></td>
     <td><code>TIMESTAMP</code></td>
-    <td>Converts the value of a timestamp from timezone tz1 to timezone tz2. The timezones are specified as <code>CHAR</code> values.  If the conversion fails, or if a timezone cannot be parsed as as IANA timezone or as a fixed offset timezone (e.g, <code>+08:00</code>), the result is <code>NULL</code></td>
+    <td>Converts the value of a timestamp from timezone tz1 to timezone tz2. The timezones are specified as <code>CHAR</code> values.  If the conversion fails, or if a timezone cannot be parsed as as IANA timezone or as a fixed offset timezone (e.g, <code>+08:00</code>), the result is <code>NULL</code>. For a <code>TIMESTAMP WITH TIME ZONE</code> value the function converts its value in the UTC time zone, so tz1 should be <code>'UTC'</code>.</td>
     <td><code>CONVERT_TIMEZONE('America/New_York', 'America/Los_Angeles', TIMESTAMP '2008-03-05 12:25:29')</code> => <code>2008-03-05 09:25:29</code></td>
   </tr>
   <tr>
