@@ -118,7 +118,7 @@ public class CalciteOptimizer implements IWritesLogs {
         @Override
         public RelNode optimize(RelNode rel, int level) {
             HepProgram program = this.getProgram(rel, level);
-            HepPlanner planner = new HepPlanner(program);
+            HepPlanner planner = new PlannerWithTopology(program);
             // Without this mode each rule match walks the whole plan
             planner.setLargePlanMode(true);
             planner.setRoot(rel);
@@ -580,9 +580,16 @@ public class CalciteOptimizer implements IWritesLogs {
                 this.builder.addMatchOrder(HepMatchOrder.BOTTOM_UP);
                 this.addRules(level,
                         new FilterJoinRule.JoinConditionPushRule(),
-                        new FilterJoinRule.FilterIntoJoinRule(),
+                        new FilterJoinRule.FilterIntoJoinRule()
                         // CoreRules.JOIN_CONDITION_PUSH,
                         // CoreRules.FILTER_INTO_JOIN,
+                );
+                // A collection: a filter pushed through a join can reach a projection, and the reverse
+                this.addRuleCollection(level,
+                        new FilterJoinRule.JoinConditionPushRule(),
+                        new FilterJoinRule.FilterIntoUnsharedJoinRule(),
+                        new FilterProjectUnsharedJoinRule());
+                this.addRules(level,
                         CoreRules.JOIN_PUSH_EXPRESSIONS,
                         CoreRules.JOIN_EXPAND_OR_TO_UNION_RULE,
                         CoreRules.EXPAND_FILTER_DISJUNCTION_GLOBAL,

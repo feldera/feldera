@@ -10,9 +10,11 @@ import org.dbsp.sqlCompiler.circuit.operator.DBSPLeftJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPMapIndexOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPSimpleOperator;
 import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinBaseOperator;
+import org.dbsp.sqlCompiler.circuit.operator.DBSPStarJoinFilterMapOperator;
 import org.dbsp.sqlCompiler.compiler.CompilerOptions;
 import org.dbsp.sqlCompiler.compiler.frontend.calciteObject.CalciteObject;
 import org.dbsp.sqlCompiler.compiler.sql.tools.Change;
+import org.dbsp.sqlCompiler.compiler.sql.tools.CompilerCircuitStream;
 import org.dbsp.sqlCompiler.compiler.sql.tools.SqlIoTest;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.CircuitVisitor;
 import org.dbsp.sqlCompiler.compiler.visitors.outer.monotonicity.SeparateIntegrators;
@@ -1274,5 +1276,158 @@ public class IncrementalRegression2Tests extends SqlIoTest {
                  k | n | weight
                 ----------------
                  1 | 2 | 1""");
+    }
+
+    // The columns are NOT NULL: a join on a nullable column adds filters for NULL keys
+    static final String ISSUE_8462_TABLES = """
+            CREATE TABLE a (x INT NOT NULL, p INT NOT NULL);
+            CREATE TABLE b (y INT NOT NULL, q INT NOT NULL);
+            CREATE TABLE c (z INT NOT NULL);
+            CREATE TABLE d (u INT NOT NULL, r INT NOT NULL);
+            """;
+
+    static final String ISSUE_8462_DATA = """
+            INSERT INTO a VALUES (1, 3), (2, 3), (1, 4);
+            INSERT INTO b VALUES (2, 3), (5, 3), (2, 4);
+            INSERT INTO c VALUES (4);
+            INSERT INTO d VALUES (5, 50);""";
+
+    /** Check that the filters on tables a and b run before the joins */
+    static void checkFiltersBeforeJoins(CompilerCircuitStream ccs) {
+        ccs.visit(new CircuitVisitor(ccs.compiler) {
+            int filteredTables = 0;
+
+            @Override
+            public void postorder(DBSPJoinFilterMapOperator operator) {
+                Assert.assertNull(operator.filter);
+            }
+
+            @Override
+            public void postorder(DBSPLeftJoinFilterMapOperator operator) {
+                Assert.assertNull(operator.filter);
+            }
+
+            @Override
+            public void postorder(DBSPStarJoinFilterMapOperator operator) {
+                Assert.assertNull(operator.filter);
+            }
+
+            @Override
+            public void postorder(DBSPFlatMapIndexOperator operator) {
+                this.filteredTables++;
+            }
+
+            @Override
+            public void endVisit() {
+                Assert.assertEquals(2, this.filteredTables);
+            }
+        });
+    }
+
+    @Test
+    public void issue8462() {
+        var ccs = this.getCCS(ISSUE_8462_TABLES + """
+                CREATE VIEW v AS
+                SELECT a.p, b.q, c.z
+                FROM a CROSS JOIN b
+                LEFT JOIN c ON c.z = b.q + 1
+                WHERE a.x = 1 AND b.y = 2;""");
+        checkFiltersBeforeJoins(ccs);
+        // Validated on Postgres
+        ccs.step(ISSUE_8462_DATA, """
+                 p | q | z  | weight
+                ---------------------
+                 3 | 3 | 4  | 1
+                 4 | 3 | 4  | 1
+                 3 | 4 |NULL| 1
+                 4 | 4 |NULL| 1""");
+    }
+
+    @Test
+    public void issue8462JoinCondition() {
+        var ccs = this.getCCS(ISSUE_8462_TABLES + """
+                CREATE VIEW v AS
+                SELECT a.p, b.q, c.z
+                FROM a JOIN b ON a.p = b.q
+                LEFT JOIN c ON c.z = b.q + 1
+                WHERE a.x = 1 AND b.y = 2;""");
+        checkFiltersBeforeJoins(ccs);
+        // Validated on Postgres
+        ccs.step(ISSUE_8462_DATA, """
+                 p | q | z  | weight
+                ---------------------
+                 3 | 3 | 4  | 1
+                 4 | 4 |NULL| 1""");
+    }
+
+    @Test
+    public void issue8462InnerJoins() {
+        var ccs = this.getCCS(ISSUE_8462_TABLES + """
+                CREATE VIEW v AS
+                SELECT a.p, b.q, c.z
+                FROM a CROSS JOIN b
+                JOIN c ON c.z = b.q + 1
+                WHERE a.x = 1 AND b.y = 2;""");
+        checkFiltersBeforeJoins(ccs);
+        // Validated on Postgres
+        ccs.step(ISSUE_8462_DATA, """
+                 p | q | z | weight
+                --------------------
+                 3 | 3 | 4 | 1
+                 4 | 3 | 4 | 1""");
+    }
+
+    @Test
+    public void issue8462Nested() {
+        // The filter crosses two projections and two joins
+        var ccs = this.getCCS(ISSUE_8462_TABLES + """
+                CREATE VIEW v AS
+                SELECT t.p, t.w, t.z, d.r
+                FROM (SELECT s.x, s.y, s.p, s.w + 1 AS w, c.z
+                      FROM (SELECT a.x, a.p, b.y, b.q + 1 AS w FROM a CROSS JOIN b) s
+                      LEFT JOIN c ON c.z = s.w) t
+                LEFT JOIN d ON d.u = t.w
+                WHERE t.x = 1 AND t.y = 2;""");
+        checkFiltersBeforeJoins(ccs);
+        // Validated on Postgres
+        ccs.step(ISSUE_8462_DATA, """
+                 p | w | z  | r  | weight
+                --------------------------
+                 3 | 5 | 4  | 50 | 1
+                 4 | 5 | 4  | 50 | 1
+                 3 | 6 |NULL|NULL| 1
+                 4 | 6 |NULL|NULL| 1""");
+    }
+
+    @Test
+    public void issue8462SharedJoin() {
+        // Pushing the two filters would duplicate the inner join
+        var ccs = this.getCCS(ISSUE_8462_TABLES + """
+                CREATE VIEW v AS
+                WITH j AS (SELECT a.x, a.p, b.q FROM a JOIN b ON a.p = b.q)
+                SELECT j.p, c.z FROM j LEFT JOIN c ON c.z = j.q + 1 WHERE j.x = 1
+                UNION ALL
+                SELECT j.p + 100, c.z FROM j LEFT JOIN c ON c.z = j.q + 1 WHERE j.x <> 1;""");
+        ccs.visit(new CircuitVisitor(ccs.compiler) {
+            int joins = 0;
+
+            @Override
+            public void postorder(DBSPJoinBaseOperator operator) {
+                this.joins++;
+            }
+
+            @Override
+            public void endVisit() {
+                // One inner join and two left joins
+                Assert.assertEquals(3, this.joins);
+            }
+        });
+        // Validated on Postgres
+        ccs.step(ISSUE_8462_DATA, """
+                 p   | z  | weight
+                -------------------
+                 3   | 4  | 2
+                 4   |NULL| 1
+                 103 | 4  | 2""");
     }
 }

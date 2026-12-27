@@ -411,4 +411,15 @@ public abstract class FilterJoinRule extends RelRule<DefaultOptRuleConfig<Filter
                                     b0.operand(Filter.class).oneInput(b1 ->
                                             b1.operand(Join.class).anyInputs()));
     }
+
+    /** Version of {@link FilterIntoJoinRule} that only matches a join that has no other consumers */
+    public static class FilterIntoUnsharedJoinRule extends FilterIntoJoinRule {
+        /** Creates a FilterIntoUnsharedJoinRule. */
+        protected FilterIntoUnsharedJoinRule() {}
+
+        @Override public boolean matches(RelOptRuleCall call) {
+            PlannerWithTopology planner = (PlannerWithTopology) call.getPlanner();
+            return planner.readsUnsharedJoin(call.rel(0));
+        }
+    }
 }
