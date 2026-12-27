@@ -299,4 +299,47 @@ public class TimeWindowGCIncrementalTests extends StreamingTestBase {
         // 04:40.  The row of 03:00 enters the windows with an upper bound, below the waterline
         tester.advance(at(400));
     }
+
+    /** GC of TUMBLE and HOP windows over a TIMESTAMP WITH TIME ZONE column */
+    @Test
+    public void timestampWithTimeZone() {
+        // Validated on Postgres, using date_trunc and generate_series, without the late row
+        String window = "SELECT '%s' AS w, CAST(window_start AS VARCHAR) AS s, COUNT(*) AS c, SUM(x) AS x " +
+                "FROM %s GROUP BY window_start";
+        var ccs = this.getCCS(("""
+                CREATE TABLE T (ts TIMESTAMP WITH TIME ZONE NOT NULL LATENESS INTERVAL 1 HOUR, x INT NOT NULL);
+                CREATE VIEW V AS\n""" + window.formatted("tumble", TUMBLE) + "\nUNION ALL " +
+                window.formatted("hop", HOP) + ";").replace("{T}", "T")).withStringTrim();
+        CountGCOperators operators = new CountGCOperators(ccs.compiler);
+        ccs.visit(operators);
+        Assert.assertEquals("KK", operators.kinds());
+        ccs.step("""
+                INSERT INTO T VALUES (TIMESTAMP WITH TIME ZONE '2024-03-10 22:10:00 UTC', 1),
+                (TIMESTAMP WITH TIME ZONE '2024-03-10 22:50:00 UTC', 2);""", """
+                 w      | s                          | c | x | weight
+                ------------------------------------------------------
+                 tumble | 2024-03-10 22:00:00 +00:00 | 2 | 3 | 1
+                 hop    | 2024-03-10 21:30:00 +00:00 | 1 | 1 | 1
+                 hop    | 2024-03-10 22:00:00 +00:00 | 2 | 3 | 1
+                 hop    | 2024-03-10 22:30:00 +00:00 | 1 | 2 | 1""");
+        // The waterline moves to 22:40
+        ccs.step("INSERT INTO T VALUES (TIMESTAMP WITH TIME ZONE '2024-03-10 23:40:00 UTC', 4);", """
+                 w      | s                          | c | x | weight
+                ------------------------------------------------------
+                 tumble | 2024-03-10 23:00:00 +00:00 | 1 | 4 | 1
+                 hop    | 2024-03-10 23:00:00 +00:00 | 1 | 4 | 1
+                 hop    | 2024-03-10 23:30:00 +00:00 | 1 | 4 | 1""");
+        // The first row is late, and the second one is not
+        ccs.step("""
+                INSERT INTO T VALUES (TIMESTAMP WITH TIME ZONE '2024-03-10 21:00:00 UTC', 8),
+                (TIMESTAMP WITH TIME ZONE '2024-03-10 23:05:00 UTC', 16);""", """
+                 w      | s                          | c | x  | weight
+                -------------------------------------------------------
+                 tumble | 2024-03-10 23:00:00 +00:00 | 1 | 4  | -1
+                 tumble | 2024-03-10 23:00:00 +00:00 | 2 | 20 | 1
+                 hop    | 2024-03-10 22:30:00 +00:00 | 1 | 2  | -1
+                 hop    | 2024-03-10 22:30:00 +00:00 | 2 | 18 | 1
+                 hop    | 2024-03-10 23:00:00 +00:00 | 1 | 4  | -1
+                 hop    | 2024-03-10 23:00:00 +00:00 | 2 | 20 | 1""");
+    }
 }

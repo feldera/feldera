@@ -146,6 +146,7 @@ import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeLongInterval;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeNull;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeReal;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeString;
+import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestamp;
 import org.dbsp.sqlCompiler.ir.type.primitive.DBSPTypeTimestampTz;
 import org.dbsp.util.IWritesLogs;
 import org.dbsp.util.Linq;
@@ -2209,6 +2210,11 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                         validateArgCount(node, operationName, ops.size(), 3);
                         ops.set(0, this.makeTimezone(node, ops.get(0)));
                         ops.set(1, this.makeTimezone(node, ops.get(1)));
+                        DBSPExpression timestamp = ops.get(2);
+                        if (timestamp.getType().is(DBSPTypeTimestampTz.class))
+                            ops.set(2, timestamp.cast(node,
+                                    DBSPTypeTimestamp.create(timestamp.getType().mayBeNull),
+                                    DBSPCastExpression.CastType.SqlUnsafe));
                         // Returns NULL for a non-NULL timestamp that is out of range
                         return compileStrictFunction(false, call, node, type, ops, 3);
                     }

@@ -641,7 +641,7 @@ public class CustomFunctions {
         private ConvertTimezoneFunction() {
             super("CONVERT_TIMEZONE",
                     ReturnTypes.TIMESTAMP.andThen(SqlTypeTransforms.FORCE_NULLABLE),
-                    CHARACTER_CHARACTER_DATETIME,
+                    family(SqlTypeFamily.CHARACTER, SqlTypeFamily.CHARACTER, SqlTypeFamily.TIMESTAMP),
                     SqlFunctionCategory.TIMEDATE, "datetime#convert_timezone",
                     FunctionDocumentation.NO_FILE);
         }
