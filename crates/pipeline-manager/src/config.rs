@@ -207,7 +207,7 @@ fn default_sql_compiler_path() -> String {
 }
 
 /// The `feldera-udf` release that Gen2 UDFs build against by default.
-const DEFAULT_GEN2_UDF_SDK_VERSION: &str = "0.0.1";
+const DEFAULT_GEN2_UDF_SDK_VERSION: &str = "0.0.2";
 
 /// Default location of the Rust compilation `Cargo.lock`.
 fn default_compilation_cargo_lock_path() -> String {
@@ -2037,7 +2037,7 @@ pub struct CompilerConfig {
     pub gen2_udf_sdk_path: Option<String>,
 
     /// The crates.io release of `feldera-udf` that the Rust UDFs of Gen2 programs build
-    /// against (default: 0.0.1). Mutually exclusive with `--gen2-udf-sdk-path`.
+    /// against (default: 0.0.2). Mutually exclusive with `--gen2-udf-sdk-path`.
     #[serde(default)]
     #[arg(
         long,
@@ -2122,7 +2122,8 @@ impl CompilerConfig {
         {
             return Err(AnyError::msg(format!(
                 "the Gen2 UDF SDK version '{version}' is not a version: \
-                 '--gen2-udf-sdk-version' must name a 'feldera-udf' release, such as '0.0.1'"
+                 '--gen2-udf-sdk-version' must name a 'feldera-udf' release, such as \
+                 '{DEFAULT_GEN2_UDF_SDK_VERSION}'"
             )));
         }
         if let Some(prebuilt_binaries_directory) = &self.prebuilt_binaries_directory {
