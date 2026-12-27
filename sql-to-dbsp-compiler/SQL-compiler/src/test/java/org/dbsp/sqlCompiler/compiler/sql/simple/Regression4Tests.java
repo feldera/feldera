@@ -450,4 +450,27 @@ public class Regression4Tests extends SqlIoTest {
                  -715827882.6666666 | -3689348814741910323.200000 | 0.0000000046566082 | 0.190476 |
                 (1 row)""");
     }
+
+    /** DIV_NULL of a signed and an unsigned integer with the same width */
+    @Test
+    public void issue8590() {
+        // Validated on DuckDB, using //
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a TINYINT, ua TINYINT UNSIGNED, b SMALLINT, ub SMALLINT UNSIGNED,
+                c INT, uc INT UNSIGNED NOT NULL, d BIGINT NOT NULL, ud BIGINT UNSIGNED NOT NULL);
+                CREATE VIEW v AS SELECT DIV_NULL(a, ua) AS a, DIV_NULL(b, ub) AS b, DIV_NULL(c, uc) AS c,
+                DIV_NULL(d, ud) AS d, DIV_NULL(uc, c) AS cr, DIV_NULL(d, uc) AS w FROM t;""");
+        ccs.step("""
+                INSERT INTO t VALUES
+                (127, 2, 32767, 1, 2147483647, 2, 9223372036854775807, 1),
+                (100, 255, 100, 65535, 100, 4294967295, 100, 18446744073709551615),
+                (1, 0, 1, 0, 1, 0, 1, 0),
+                (NULL, 1, 1, NULL, NULL, 1, 0, 1);""", """
+                 a  | b     | c          | d                   | cr       | w                   | weight
+                ----------------------------------------------------------------------------------------
+                 63 | 32767 | 1073741823 | 9223372036854775807 | 0        | 4611686018427387903 | 1
+                 0  | 0     | 0          | 0                   | 42949672 | 0                   | 1
+                    |       |            |                     | 0        |                     | 1
+                    |       |            | 0                   |          | 0                   | 1""");
+    }
 }
