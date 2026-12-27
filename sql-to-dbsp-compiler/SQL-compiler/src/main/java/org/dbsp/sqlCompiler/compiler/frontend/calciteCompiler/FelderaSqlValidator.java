@@ -5,13 +5,18 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.sql.SqlAggFunction;
 import org.apache.calcite.sql.SqlCall;
 import org.apache.calcite.sql.SqlDataTypeSpec;
+import org.apache.calcite.sql.SqlIntervalQualifier;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlOperator;
 import org.apache.calcite.sql.SqlOperatorTable;
 import org.apache.calcite.sql.SqlSelectKeyword;
+import org.apache.calcite.sql.fun.SqlDatePartFunction;
 import org.apache.calcite.sql.fun.SqlInOperator;
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.parser.SqlParserPos;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.sql.validate.SelectScope;
 import org.apache.calcite.sql.validate.SqlValidatorCatalogReader;
 import org.apache.calcite.sql.validate.SqlValidatorImpl;
@@ -44,12 +49,17 @@ import java.util.function.UnaryOperator;
  * </ul>
  *
  * <p>Also rejects {@code SIMILAR TO}, {@code MODE(DISTINCT ...)}, {@code WITHIN DISTINCT},
- * {@code DISTINCT} in window aggregates, and data types with a charset other than UTF-8. */
+ * {@code DISTINCT} in window aggregates, data types with a charset other than UTF-8, and
+ * operations that need the date of a TIME value. */
 public class FelderaSqlValidator extends SqlValidatorImpl {
     public static final Documentation.Link DISTINCT_WINDOW_DOCUMENTATION =
             new Documentation.Link("sql/unsupported-operations", "distinct-in-window-aggregates");
     public static final Documentation.Link WITHIN_DISTINCT_DOCUMENTATION =
             new Documentation.Link("sql/unsupported-operations", "within-distinct-not-supported");
+
+    /** The functions that extract a part of a TIME value */
+    private static final Set<SqlOperator> TIME_PARTS = Set.of(
+            SqlStdOperatorTable.HOUR, SqlStdOperatorTable.MINUTE, SqlStdOperatorTable.SECOND);
 
     /** Maps a position in the statement to the position reported to the user */
     private final UnaryOperator<SqlParserPos> sourcePositionRemap;
@@ -180,13 +190,43 @@ public class FelderaSqlValidator extends SqlValidatorImpl {
         }
     }
 
+    /** True if the type of 'node' is known, and it is TIME */
+    private boolean isTime(SqlNode node) {
+        RelDataType type = this.getValidatedNodeTypeIfKnown(node);
+        return type != null && type.getSqlTypeName() == SqlTypeName.TIME;
+    }
+
+    /** Throw if 'call' is the subtraction of two TIME values, and the unit of the result is
+     * a MONTH or longer */
+    private void checkTimeDifference(SqlCall call, SqlNode left, SqlNode right, SqlIntervalQualifier unit) {
+        if (unit.isYearMonth() && this.isTime(left) && this.isTime(right))
+            throw new CompilationError("The difference between two TIME values cannot be expressed in " + unit,
+                    this.getPositionRange(call));
+    }
+
+    /** Throw if 'call' needs the date of a TIME value */
+    private void checkTimeOperands(SqlCall call) {
+        SqlOperator operator = call.getOperator();
+        if (operator instanceof SqlDatePartFunction) {
+            if (this.isTime(call.operand(0)) && !TIME_PARTS.contains(operator))
+                throw new CompilationError(Utilities.singleQuote(operator.getName()) +
+                        " cannot be applied to a TIME value", this.getPositionRange(call));
+        } else if (operator == SqlStdOperatorTable.TIMESTAMP_DIFF) {
+            this.checkTimeDifference(call, call.operand(1), call.operand(2), call.operand(0));
+        } else if (operator == SqlStdOperatorTable.MINUS_DATE) {
+            this.checkTimeDifference(call, call.operand(0), call.operand(1), call.operand(2));
+        }
+    }
+
     @Override
     public RelDataType deriveType(SqlValidatorScope scope, SqlNode expr) {
         this.checkRowComparison(scope, expr);
         RelDataType type = super.deriveType(scope, expr);
         // After the derivation, which resolves the functions named in the call
-        if (expr instanceof SqlCall call)
+        if (expr instanceof SqlCall call) {
             this.checkUnsupported(call);
+            this.checkTimeOperands(call);
+        }
         return type;
     }
 }

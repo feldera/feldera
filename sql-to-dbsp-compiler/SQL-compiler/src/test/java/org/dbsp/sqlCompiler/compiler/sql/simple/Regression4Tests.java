@@ -5,6 +5,7 @@ import org.dbsp.util.Linq;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.List;
 import java.util.Map;
 
 public class Regression4Tests extends SqlIoTest {
@@ -525,5 +526,37 @@ public class Regression4Tests extends SqlIoTest {
                 ----------------------------------------
                  hello| abc| a  .| a  .| x| 1
                 NULL   | |NULL  |NULL  | x| 1""");
+    }
+
+    /** Operations that need the date of a TIME value */
+    @Test
+    public void issue8595Time() {
+        for (String function : List.of("YEAR", "QUARTER", "MONTH", "WEEK", "DAYOFYEAR", "DAYOFMONTH", "DAYOFWEEK"))
+            this.statementsFailingInCompilation("""
+                    CREATE TABLE t (a TIME);
+                    CREATE VIEW v AS SELECT %s(a) FROM t;""".formatted(function),
+                    "'%s' cannot be applied to a TIME value".formatted(function));
+        for (String unit : List.of("MONTH", "QUARTER", "YEAR"))
+            this.statementsFailingInCompilation("""
+                    CREATE TABLE t (a TIME, b TIME NOT NULL);
+                    CREATE VIEW v AS SELECT TIMESTAMPDIFF(%s, a, b) FROM t;""".formatted(unit),
+                    "The difference between two TIME values cannot be expressed in " + unit);
+        this.statementsFailingInCompilation("""
+                CREATE TABLE t (a TIME, b TIME);
+                CREATE VIEW v AS SELECT CAST((b - a) MONTH AS VARCHAR) FROM t;""",
+                "The difference between two TIME values cannot be expressed in MONTH");
+    }
+
+    /** The slide and the size of a HOP window must be positive */
+    @Test
+    public void issue8595Hop() {
+        String minute = "INTERVAL '1' MINUTE";
+        for (String interval : List.of("INTERVAL '0' MINUTE", "INTERVAL '-2' MINUTE", "CAST(NULL AS INTERVAL MINUTE)"))
+            for (String arguments : List.of(interval + ", " + minute, minute + ", " + interval))
+                this.statementsFailingInCompilation("""
+                        CREATE TABLE t (ts TIMESTAMP);
+                        CREATE VIEW v AS SELECT window_start FROM TABLE(
+                          HOP(TABLE t, DESCRIPTOR(ts), %s));""".formatted(arguments),
+                        "Hopping window interval must be positive");
     }
 }

@@ -592,6 +592,31 @@ public class CalciteToDBSPCompiler extends RelVisitor
         return ref.getIndex();
     }
 
+    /** Compile an interval of a TUMBLE or HOP window, which must be a positive constant.
+     * @param window  Kind of window, for error messages. */
+    DBSPShortIntervalLiteral compileWindowInterval(ExpressionCompiler compiler, RexNode operand, String window) {
+        DBSPExpression interval = compiler.compile(operand);
+        Simplify simplify = new Simplify(this.compiler.compiler());
+        interval = simplify.apply(interval).to(DBSPExpression.class);
+        if (interval.getType().is(DBSPTypeLongInterval.class)) {
+            throw new UnsupportedException(
+                    window + " window intervals must be 'short' SQL intervals (days and lower)",
+                    interval.getNode());
+        }
+        if (!interval.is(DBSPShortIntervalLiteral.class)) {
+            throw new UnsupportedException(
+                    window + " window interval must be a constant",
+                    interval.getNode());
+        }
+        DBSPShortIntervalLiteral result = interval.to(DBSPShortIntervalLiteral.class);
+        if (result.isNull() || !result.gt0()) {
+            throw new UnsupportedException(
+                    window + " window interval must be positive",
+                    interval.getNode());
+        }
+        return result;
+    }
+
     void compileTumble(LogicalTableFunctionScan scan, RexCall call) {
         IntermediateRel node = CalciteObject.create(scan);
         DBSPTypeTuple type = this.convertType(
@@ -616,25 +641,7 @@ public class CalciteToDBSPCompiler extends RelVisitor
         DBSPVariablePath row = inputRowType.ref().var();
         ExpressionCompiler expressionCompiler = new ExpressionCompiler(scan, row, this.compiler);
         Utilities.enforce(call.operandCount() == 2 || call.operandCount() == 3);
-        DBSPExpression interval = expressionCompiler.compile(operands.get(1));
-        Simplify simplify = new Simplify(this.compiler.compiler());
-        interval = simplify.apply(interval).to(DBSPExpression.class);
-        if (interval.getType().is(DBSPTypeLongInterval.class)) {
-            throw new UnsupportedException(
-                    "Tumbling window intervals must be 'short' SQL intervals (days and lower)",
-                    interval.getNode());
-        }
-        if (!interval.is(DBSPShortIntervalLiteral.class)) {
-            throw new UnsupportedException(
-                    "Tumbling window interval must be a constant",
-                    interval.getNode());
-        }
-        DBSPShortIntervalLiteral intValue = interval.to(DBSPShortIntervalLiteral.class);
-        if (!intValue.gt0()) {
-            throw new UnsupportedException(
-                    "Tumbling window interval must be positive",
-                    interval.getNode());
-        }
+        DBSPExpression interval = this.compileWindowInterval(expressionCompiler, operands.get(1), "Tumbling");
         DBSPExpression start = null;
         if (call.operandCount() == 3)
             start = expressionCompiler.compile(operands.get(2));
@@ -685,18 +692,9 @@ public class CalciteToDBSPCompiler extends RelVisitor
         List<RexNode> operands = call.getOperands();
         Utilities.enforce(call.operandCount() == 3 || call.operandCount() == 4);
         int timestampIndex = this.getDescriptor(operands.get(0));
-        // Need to do a few more checks, Calcite should be doing these really.
-        DBSPExpression interval = expressionCompiler.compile(operands.get(1));
-        if (!interval.getType().is(DBSPTypeShortInterval.class)) {
-            throw new UnsupportedException("Hopping window intervals must be 'short' SQL intervals (days and lower)",
-                    interval.getNode());
-        }
+        DBSPExpression interval = this.compileWindowInterval(expressionCompiler, operands.get(1), "Hopping");
+        DBSPExpression size = this.compileWindowInterval(expressionCompiler, operands.get(2), "Hopping");
         DBSPExpression start;
-        DBSPExpression size = expressionCompiler.compile(operands.get(2));
-        if (!size.getType().is(DBSPTypeShortInterval.class)) {
-            throw new UnsupportedException("Hopping window intervals must be 'short' SQL intervals (days and lower)",
-                    size.getNode());
-        }
         if (call.operandCount() == 4)
             start = expressionCompiler.compile(operands.get(3));
         else
