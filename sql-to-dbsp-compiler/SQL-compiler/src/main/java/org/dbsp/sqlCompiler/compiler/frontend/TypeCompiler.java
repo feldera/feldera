@@ -109,6 +109,14 @@ public class TypeCompiler implements ICompilerComponent {
         return null;
     }
 
+    /** A DECIMAL type that holds the values of an integer type and of a DECIMAL type.
+     * The precision is limited to the maximum, so very large integers may not fit. */
+    static DBSPTypeDecimal commonType(DBSPTypeInteger integer, DBSPTypeDecimal decimal, boolean mayBeNull) {
+        int integerDigits = Math.max(integer.getPrecision(), decimal.precision - decimal.scale);
+        int precision = Math.min(integerDigits + decimal.scale, DBSPTypeDecimal.MAX_PRECISION);
+        return new DBSPTypeDecimal(decimal.getNode(), precision, decimal.scale, mayBeNull);
+    }
+
     /**
      * Given operands for an operation that requires identical types on left and right,
      * compute the type that both operands must be cast to.
@@ -237,9 +245,7 @@ public class TypeCompiler implements ICompilerComponent {
             }
             if (rd != null) {
                 // INT op DECIMAL
-                // widen the DECIMAL type enough to hold the left type
-                return new DBSPTypeDecimal(rd.getNode(),
-                        Math.max(ln.getPrecision(), rn.getPrecision()), rd.scale, anyNull);
+                return commonType(li, rd, anyNull);
             }
         }
         if (lf != null) {
@@ -261,9 +267,8 @@ public class TypeCompiler implements ICompilerComponent {
         }
         if (ld != null) {
             if (ri != null) {
-                // DECIMAL op INTEGER, make a decimal wide enough to hold result
-                return new DBSPTypeDecimal(right.getNode(),
-                        Math.max(ln.getPrecision(), rn.getPrecision()), ld.scale, anyNull);
+                // DECIMAL op INTEGER
+                return commonType(ri, ld, anyNull);
             }
             if (rf != null) {
                 // DECIMAL op FLOAT, convert to DOUBLE

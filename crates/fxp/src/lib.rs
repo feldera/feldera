@@ -384,6 +384,27 @@ fn scaled_rem(value: i128, shift: usize, divisor: i128) -> i128 {
     }
 }
 
+/// Returns `value * 10**shift / divisor`, rounded toward zero, or `None` if it
+/// is out of range for `i128`.
+///
+/// # Panic
+///
+/// Panics if `divisor` is zero or `shift > 76`.
+fn scaled_div(value: i128, shift: usize, divisor: i128) -> Option<i128> {
+    // Only powers of 10 up to 38 fit in `i128`, so a larger shift needs two
+    // divisions.
+    let first = shift.min(38);
+    let quotient = I256::from_product(value, pow10(first)).narrowing_div(divisor)?;
+    if shift == first {
+        return Some(quotient);
+    }
+    let factor = pow10(shift - first);
+    let remainder = scaled_rem(value, first, divisor);
+    // `|remainder| < |divisor|`, so the second quotient is less than `factor`
+    let fraction = I256::from_product(remainder, factor).narrowing_div(divisor)?;
+    quotient.checked_mul(factor)?.checked_add(fraction)
+}
+
 /// Returns `value * 10**exponent`, rounding to even if `exponent` is negative,
 /// or `None` if the result would be out of range for `i128`.
 fn i128_mul_pow10_round_even(value: i128, exponent: i32) -> Option<i128> {
