@@ -511,4 +511,19 @@ public class Regression4Tests extends SqlIoTest {
                  2024-01-31 | 2024-02-05 | 2024-01-26 | 2024-02-05 |            |            | 2025-03-31 | 2024-01-17 |            | 2024-02-02 | 1
                             |            |            |            |            |            |            |            |            |            | 1""");
     }
+
+    /** CONCAT with one argument */
+    @Test
+    public void issue8594() {
+        // Validated on Postgres, except the CHAR column: Feldera keeps the trailing spaces
+        var ccs = this.getCCS("""
+                CREATE TABLE t (a VARCHAR, b VARCHAR(3) NOT NULL, c CHAR(3));
+                CREATE VIEW v AS SELECT CONCAT(a) AS a, CONCAT(b) AS b, CONCAT(c) || '.' AS c,
+                CONCAT(c, '') || '.' AS c2, CONCAT('x') AS x FROM t;""");
+        ccs.step("INSERT INTO t VALUES ('hello', 'abc', 'a'), (NULL, '', NULL);", """
+                 a     | b   | c    | c2   | x | weight
+                ----------------------------------------
+                 hello| abc| a  .| a  .| x| 1
+                NULL   | |NULL  |NULL  | x| 1""");
+    }
 }

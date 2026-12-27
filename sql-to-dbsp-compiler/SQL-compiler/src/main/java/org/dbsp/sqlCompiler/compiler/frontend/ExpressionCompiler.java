@@ -1948,6 +1948,8 @@ public class ExpressionCompiler extends RexVisitorImpl<DBSPExpression>
                                         "Support for CONCAT() with arguments of type " + e.getType().asSqlString(), node);
                             }
                         }
+                        if (ops.size() == 1)
+                            return ops.get(0).cast(node, type, DBSPCastExpression.CastType.SqlUnsafe);
                         return makeBinaryExpressions(node, type, DBSPOpcode.CONCAT, ops);
                     }
                     case "concat_ws": {
