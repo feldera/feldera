@@ -473,4 +473,22 @@ public class Regression4Tests extends SqlIoTest {
                     |       |            |                     | 0        |                     | 1
                     |       |            | 0                   |          | 0                   | 1""");
     }
+
+    /** The cast of a DECIMAL to DOUBLE gives the closest DOUBLE, for columns and for constants */
+    @Test
+    public void decimalToDouble() {
+        // Validated on Postgres
+        var ccs = this.getCCS("""
+                CREATE TABLE t (d DECIMAL(38, 18));
+                CREATE VIEW v AS SELECT CAST(CAST(d AS DOUBLE) AS VARCHAR) AS d,
+                CAST(d AS DOUBLE) = CAST(CAST(123456789.12 AS DECIMAL(38, 18)) AS DOUBLE) AS same FROM t;""")
+                .withStringTrim();
+        ccs.step("INSERT INTO t VALUES (123456789.12), (-0.545), (12345678901.234567891), (NULL);", """
+                 d                  | same  | weight
+                -------------------------------------
+                 123456789.12       | true  | 1
+                 -0.545             | false | 1
+                 12345678901.234568 | false | 1
+                NULL                |       | 1""");
+    }
 }

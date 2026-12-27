@@ -405,6 +405,18 @@ fn scaled_div(value: i128, shift: usize, divisor: i128) -> Option<i128> {
     quotient.checked_mul(factor)?.checked_add(fraction)
 }
 
+/// Returns the `f64` closest to `value / 10**scale`.
+fn decimal_to_f64(value: i128, scale: u32) -> f64 {
+    // Integers up to `2**53` and powers of 10 up to `10**22` are exact in `f64`,
+    // so only the division rounds.
+    if value.unsigned_abs() <= 1 << 53 && scale <= 22 {
+        return value as f64 / pow10(scale as usize) as f64;
+    }
+    let mut buf = SmallVec::<[u8; 64]>::new();
+    write!(&mut buf, "{value}e-{scale}").unwrap();
+    str::from_utf8(&buf).unwrap().parse().unwrap()
+}
+
 /// Returns `value * 10**exponent`, rounding to even if `exponent` is negative,
 /// or `None` if the result would be out of range for `i128`.
 fn i128_mul_pow10_round_even(value: i128, exponent: i32) -> Option<i128> {
@@ -462,6 +474,36 @@ fn _invalid_constant_test() {}
 mod test {
     use crate::{DynamicDecimal, Fixed, ParseDecimalError};
     use std::fmt::Write;
+
+    #[test]
+    fn to_f64() {
+        // Validated on Postgres
+        for (text, expected) in [
+            ("0", 0.0),
+            ("0.545", 0.545),
+            ("123456789.12", 123456789.12),
+            ("-1234567.891", -1234567.891),
+            ("12345678901.234567891", 12345678901.234568),
+            ("-98765432109.876543211", -98765432109.87654),
+            ("99999999999999999999.99", 1e20),
+            // 2**53 + 1.5
+            ("9007199254740993.5", 9007199254740994.0),
+        ] {
+            let fixed: Fixed<38, 18> = text.parse().unwrap();
+            assert_eq!(f64::from(fixed), expected);
+            let dynamic: DynamicDecimal = text.parse().unwrap();
+            assert_eq!(f64::from(dynamic), expected);
+        }
+
+        // The values and scales around the limits of the exact division
+        for value in [1, 7, (1 << 53) - 1, 1 << 53, (1 << 53) + 1, i128::MAX / 7] {
+            for scale in [0, 1, 21, 22, 23, 38] {
+                let expected: f64 = format!("{value}e-{scale}").parse().unwrap();
+                assert_eq!(f64::from(DynamicDecimal::new(value, scale)), expected);
+                assert_eq!(f64::from(DynamicDecimal::new(-value, scale)), -expected);
+            }
+        }
+    }
 
     #[test]
     fn from_str() {
