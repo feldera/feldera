@@ -9,8 +9,8 @@ use num_traits::{CheckedAdd, CheckedDiv, CheckedMul, CheckedSub, One, Zero};
 
 use crate::{
     Halfway, OutOfRange, ParseDecimalError, checked_pow10, debug_decimal, display_decimal,
-    div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, pow10, round_inner, scaled_rem,
-    u256::I256,
+    div_ceil, div_floor, i128_mul_pow10_round_even, parse_decimal, pow10, round_inner, scaled_div,
+    scaled_rem, u256::I256,
 };
 
 /// Decimal real number with fixed precision and scale.
@@ -842,17 +842,10 @@ impl<const P0: usize, const S0: usize> Fixed<P0, S0> {
             None
         } else {
             let shift_left = (S1 + S2).saturating_sub(S0);
-            if shift_left > 38 {
-                // A shift this big would exceed the range of I256, so we can't
-                // calculate it, but the ultimate result would also overflow, so
-                // we don't have to.
-                None
-            } else {
-                Fixed::try_new_with_exponent(
-                    I256::from_product(self.0, pow10(shift_left)).narrowing_div(other.0)?,
-                    -(S0.saturating_sub(S1 + S2) as i32),
-                )
-            }
+            Fixed::try_new_with_exponent(
+                scaled_div(self.0, shift_left, other.0)?,
+                -(S0.saturating_sub(S1 + S2) as i32),
+            )
         }
     }
 
@@ -1526,6 +1519,24 @@ mod test {
             f38_0(123.0).checked_div_generic::<38, 38, 38, 38>(f38_38("0.456")),
             None
         );
+
+        // Quotients that need a shift by more than 38 digits.
+        fn div35(a: &str, b: &str) -> Option<String> {
+            let a: Fixed<38, 0> = a.parse().unwrap();
+            let b: Fixed<38, 35> = b.parse().unwrap();
+            a.checked_div_generic::<38, 35, 38, 6>(b)
+                .map(|quotient| quotient.to_string())
+        }
+        assert_eq!(div35("5", "0.5").unwrap(), "10");
+        assert_eq!(div35("0", "0.5").unwrap(), "0");
+        assert_eq!(div35("-2147483648", "0.7").unwrap(), "-3067833782.857142");
+        assert_eq!(div35("2147483647", "-999.7").unwrap(), "-2148128.085425");
+        assert_eq!(
+            div35("12345678901234567890123456789012", "1").unwrap(),
+            "12345678901234567890123456789012"
+        );
+        assert_eq!(div35("12345678901234567890123456789012", "0.1"), None);
+        assert_eq!(div35("5", "0"), None);
 
         // General case.
         for a in -999..=999 {
