@@ -492,7 +492,7 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                     "runtime_aggtest/illarg_tests/test_grammar_tbl_fn.py", false),
             new Func(WindowTableFunctions.HOP, "HOP", SqlLibrary.STANDARD, "table#hop",
                     "runtime_aggtest/illarg_tests/test_grammar_tbl_fn.py", false),
-            new Func(SqlStdOperatorTable.SESSION, "SESSION", SqlLibrary.STANDARD, "table#session",
+            new Func(WindowTableFunctions.SESSION, "SESSION", SqlLibrary.STANDARD, "table#session",
                     FunctionDocumentation.NO_FILE, false),
 
             // SqlLibraryOperators operators
@@ -741,6 +741,7 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
         operators.add(CustomFunctions.PercentRemainderOperator.INSTANCE);
         operators.add(WindowTableFunctions.TUMBLE);
         operators.add(WindowTableFunctions.HOP);
+        operators.add(WindowTableFunctions.SESSION);
         for (Func func: this.toLoad) {
             if (func.library != SqlLibrary.STANDARD)
                 operators.add(func.function);
@@ -748,7 +749,7 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
         return SqlOperatorTables.chain(
                 // Every standard library function that Feldera defines again must be hidden here.
                 // The lookup finds this table first, so otherwise the Calcite function is used.
-                // These are the JSON_* functions, ABS, MOD, ROUND, SIGN, TUMBLE, HOP, and %.
+                // These are the JSON_* functions, ABS, MOD, ROUND, SIGN, TUMBLE, HOP, SESSION, and %.
                 new HidingOperatorTable(
                         SqlLibraryOperatorTableFactory.INSTANCE.getOperatorTable(SqlLibrary.STANDARD),
                         operator -> operator.getName().startsWith("JSON_") ||
@@ -758,6 +759,7 @@ public class CalciteFunctions implements FunctionDocumentation.FunctionRegistry 
                                 operator == SqlStdOperatorTable.SIGN ||
                                 operator == SqlStdOperatorTable.TUMBLE ||
                                 operator == SqlStdOperatorTable.HOP ||
+                                operator == SqlStdOperatorTable.SESSION ||
                                 operator == SqlStdOperatorTable.PERCENT_REMAINDER),
                 new CaseInsensitiveOperatorTable(
                         SpatialOperatorTable.instance().getOperatorList()),
