@@ -13,6 +13,7 @@ import org.dbsp.sqlCompiler.ir.expression.DBSPDerefExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPFieldExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPHandleErrorExpression;
+import org.dbsp.sqlCompiler.ir.expression.DBSPIsNullExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLazyExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPLetExpression;
 import org.dbsp.sqlCompiler.ir.expression.DBSPPathExpression;
@@ -105,6 +106,17 @@ public class ImplementStatics extends ExpressionTranslator {
             DBSPExpression result = new DBSPHandleErrorExpression(
                     expression.getNode(), this.index++, expression.runtimeBehavior, source, expression.hasSourcePosition);
             this.map(expression, result);
+        }
+
+        @Override
+        public void postorder(DBSPIsNullExpression expression) {
+            // Use the factory method, which simplifies e.g. a clone of a static immediately
+            // followed by is_null.  Other visitors that later traverse the initializer of
+            // the resulting static (e.g. to look for comparators) simplify it the same way,
+            // so building it unsimplified here would make the static's initializer appear to
+            // change, which is not allowed once the static's name is computed from it.
+            DBSPExpression source = this.getE(expression.expression);
+            this.map(expression, source.is_null());
         }
     }
 
