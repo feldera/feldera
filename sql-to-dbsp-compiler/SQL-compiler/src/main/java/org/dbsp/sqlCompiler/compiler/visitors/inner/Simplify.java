@@ -255,6 +255,9 @@ public class Simplify extends ExpressionTranslator {
             return null;
         DBSPTypeArray type = expression.getType().to(DBSPTypeArray.class);
         DBSPType elementType = type.getElementType();
+        if (expression.safe.isSafe() && !elementType.mayBeNull)
+            // A safe cast of an element needs a nullable type
+            return null;
         List<DBSPExpression> elements = new ArrayList<>();
         for (DBSPExpression element : array.data) {
             DBSPExpression cast = element.cast(expression.getNode(), elementType, expression.safe);
