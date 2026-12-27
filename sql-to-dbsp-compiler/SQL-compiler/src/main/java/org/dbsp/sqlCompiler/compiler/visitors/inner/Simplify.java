@@ -276,6 +276,9 @@ public class Simplify extends ExpressionTranslator {
     DBSPExpression simplifyCast(DBSPCastExpression expression, DBSPExpression source) {
         DBSPType type = expression.getType();
         DBSPExpression result = source.cast(expression.getNode(), type, expression.safe);
+        if (expression.safe == DBSPCastExpression.CastType.SqlExact)
+            // Becomes a safe cast and a comparison, which can be simplified
+            return result;
         // (array<T>)(array<unknown>)a -> array<T>.
         // This should not be necessary, but there is a bug in Calcite somewhere
         if (source.is(DBSPCastExpression.class)) {

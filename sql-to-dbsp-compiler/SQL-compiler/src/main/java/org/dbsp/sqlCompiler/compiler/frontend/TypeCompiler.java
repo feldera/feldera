@@ -274,7 +274,7 @@ public class TypeCompiler implements ICompilerComponent {
                 int scale = Math.max(ld.scale, rd.scale);
                 int before = Math.max(ld.precision - ld.scale, rd.precision - rd.scale);
                 int precision = before + scale;
-                if (precision < DBSPTypeDecimal.MAX_PRECISION) {
+                if (precision <= DBSPTypeDecimal.MAX_PRECISION) {
                     return new DBSPTypeDecimal(ld.getNode(), precision, scale, anyNull);
                 } else {
                     throw new CompilationError(error + "Could not derive a common type between " +
