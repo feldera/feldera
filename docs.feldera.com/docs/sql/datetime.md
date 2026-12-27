@@ -110,7 +110,7 @@ not allowed between quotes.
 |<a id="time_extract"></a>`EXTRACT(*unit* FROM time)` | `*unit*` is a time unit from `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND` | `BIGINT` | Extracts the specified part | `EXTRACT(HOUR FROM '17:23:59')` => `17` |
 | <a id="make_time"></a>`MAKE_TIME(hour, minute, second)` | Any numeric type; last argument can be fractional | `TIME` | Creates a `TIME` from a hour, minute, second; returns `NULL` if the `TIME` is invalid. | `MAKE_TIME(20, 1, 1)` => `20:01:01` |
 |<a id="time_trunc"></a>`TIME_TRUNC(time, *unit*)` | `*unit*` is a time unit, as described above, between `HOUR` and `SECOND` | `TIME` |  Rounds down the time to the specified time unit | `TIME_TRUNC('12:34:56.78', MINUTE)` => `12:34:00` |
-|<a id="timestamp_timestampdiff"></a>`TIMESTAMPDIFF(*unit*, left, right)` | *unit* is a time unit | `INT` | Computes the difference (right - left) between two time values and expresses the result in the specified time units. | |
+|<a id="timestamp_timestampdiff"></a>`TIMESTAMPDIFF(*unit*, left, right)` | *unit* is a time unit of a `WEEK` or shorter | `INT` | Computes the difference (right - left) between two time values and expresses the result in the specified time units. | |
 
  The following abbreviations can be used as well:
 

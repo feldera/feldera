@@ -88,7 +88,7 @@ interval of `size`, shifting every `slide` and optionally aligned at
 intervals must be compile-time constants, and be expressed as a
 "short" interval (i.e., days or smaller time units), because "long"
 SQL interval values are not constant values (e.g., the duration of a
-month is not a constant).
+month is not a constant).  `slide` and `size` must be positive.
 
 Here is an example:
 
